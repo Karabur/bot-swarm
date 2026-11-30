@@ -113,6 +113,18 @@ pub enum VaultError {
     #[error("askpass request rejected")]
     AskpassRejected,
 
+    /// The supplied HTTP URL was malformed or missing a host.
+    #[error("invalid HTTP URL: {0}")]
+    InvalidHttpUrl(String),
+
+    /// Secret substitution was attempted over a non-HTTPS scheme.
+    #[error("HTTPS scheme required when substituting secrets, got '{0}'")]
+    InsecureScheme(String),
+
+    /// Outbound HTTP request execution failed.
+    #[error("HTTP transport error: {0}")]
+    HttpTransport(String),
+
     /// An internal synchronization lock was poisoned.
     #[error("internal lock poisoned")]
     LockPoisoned,

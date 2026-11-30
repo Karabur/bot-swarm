@@ -1,1 +1,52 @@
-//! QuickJS plugin sandbox, TypeScript stripper, WinterCG shim, workflows engine, and 3-layer overlay.
+//! QuickJS plugin sandbox, TypeScript stripper, WinterCG shim, workflows engine,
+//! 3-layer overlay, snapshots, 3-way merge reconciliation, and zero-Git upstream PR client.
+
+pub mod error;
+pub mod importer;
+pub mod manifest;
+pub mod overlay;
+pub mod qjs_runtime;
+pub mod reconcile;
+pub mod registry;
+pub mod sanitizer;
+pub mod snapshots;
+pub mod ts_strip;
+pub mod upstream_pr;
+pub mod workflows;
+
+pub use error::{PluginError, Result};
+pub use importer::{export_zip, extract_zip_bytes_safely, import_zip, validate_zip_entry_name, zip_dir_to_bytes};
+pub use manifest::{
+    validate_package_id, ExtensionKind, ExtensionManifest, ExtensionPermissions, PermissionDelta,
+    SettingFieldSchema, SettingFieldType, WindowConfig, SUPPORTED_API_VERSION,
+};
+pub use overlay::{
+    compute_dir_tree_hash, compute_upstream_content_hash, OverlayResolver, PackageLayer,
+    ResolvedPackage,
+};
+pub use qjs_runtime::{
+    run_package_verification, PackageVerificationResult, PluginHostDeps, PluginRuntime,
+    PluginRuntimeConfig, DEFAULT_EXECUTION_BUDGET_MS, DEFAULT_MEMORY_LIMIT_BYTES,
+};
+pub use reconcile::{
+    check_upgrade_status, preview_three_way_merge, retire_local_override, FileMergeResult,
+    ThreeWayMergePreview, UpgradeStatus,
+};
+pub use registry::{
+    CatalogDescriptor, CatalogItem, CatalogSpec, ContextConnectorSpec, ExtensionRegistry,
+    IntegrationTriggerSpec, LaunchParamField, LaunchParamFieldType, PluginAgentToolSpec,
+};
+pub use sanitizer::{DiffSanitizer, RedactionFinding, RedactionKind};
+pub use snapshots::PackageSnapshotManager;
+pub use ts_strip::strip_typescript;
+pub use upstream_pr::{
+    DeviceFlowStartResponse, DeviceTokenPollResult, GitHubPrClient, UpstreamPrRequest,
+    UpstreamPrResult,
+};
+pub use workflows::{
+    define_workflow_in_dir, find_workflow_in_dirs, list_workflows_in_dirs,
+    register_workflows_catalog, ConditionExpr, StepExecutionOutput, WorkflowEngine,
+    WorkflowEvalContext, WorkflowEvent, WorkflowExecContext, WorkflowJournal, WorkflowRunOutcome,
+    WorkflowRunState, WorkflowRunStatus, WorkflowSpec, WorkflowStepSpec,
+    DEFAULT_MAX_LOOP_ITERATIONS, DEFAULT_STEP_TIMEOUT_SEC, HARD_MAX_LOOP_ITERATIONS,
+};

@@ -1,0 +1,348 @@
+//! External CLI harness runner (`claude`, `codex`, `gemini`) inside OS sandbox (`T3.7`).
+
+pub mod claude;
+pub mod codex;
+pub mod gemini;
+
+use crate::api_runner::builtin_tools::SecretScrubberAdapter;
+use crate::error::{HarnessError, Result};
+use crate::runner::{AgentRunner, BoxFuture, HarnessCancelToken, HarnessEvent, TurnOutcome, TurnRequest};
+use bs_mcp::{ENV_MCP_SOCK, ENV_MCP_TOKEN};
+use bs_proto::{PolicyAction, PolicyDecision, PolicyGate, SessionState, SubagentId};
+use bs_sandbox::{SandboxRunner, SandboxSpec, TextScrubber};
+use bs_vault::SecretScrubber;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use ulid::Ulid;
+
+/// Supported external CLI harness adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliHarnessKind {
+    Claude,
+    Codex,
+    Gemini,
+}
+
+/// Parses `"cli:claude"`, `"cli:codex"`, `"cli:gemini"` (or bare `"claude"`, `"codex"`, `"gemini"`).
+pub fn parse_cli_harness_spec(spec: &str) -> Result<CliHarnessKind> {
+    let normalized = spec.strip_prefix("cli:").unwrap_or(spec);
+    match normalized {
+        "claude" => Ok(CliHarnessKind::Claude),
+        "codex" => Ok(CliHarnessKind::Codex),
+        "gemini" => Ok(CliHarnessKind::Gemini),
+        other => Err(HarnessError::InvalidHarnessSpec(format!(
+            "unsupported CLI harness `{other}` in `{spec}`"
+        ))),
+    }
+}
+
+/// Binary paths and ephemeral MCP config directory for [`CliHarnessRunner`].
+#[derive(Debug, Clone)]
+pub struct CliHarnessConfig {
+    pub bot_swarm_bin: PathBuf,
+    pub claude_bin: PathBuf,
+    pub codex_bin: PathBuf,
+    pub gemini_bin: PathBuf,
+    pub mcp_config_dir: PathBuf,
+}
+
+impl Default for CliHarnessConfig {
+    fn default() -> Self {
+        let bot_swarm_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bot-swarm"));
+        Self {
+            bot_swarm_bin,
+            claude_bin: PathBuf::from("claude"),
+            codex_bin: PathBuf::from("codex"),
+            gemini_bin: PathBuf::from("gemini"),
+            mcp_config_dir: std::env::temp_dir(),
+        }
+    }
+}
+
+/// Accumulated parsing state across NDJSON lines emitted by a CLI subprocess.
+#[derive(Debug, Default)]
+pub struct CliParseState {
+    pub external_session_id: Option<String>,
+    pub final_message: Option<String>,
+    pub last_assistant_text: String,
+    pub tool_calls_executed: usize,
+    pub active_tools: HashMap<String, String>,
+    pub active_subagents: HashMap<String, SubagentId>,
+}
+
+/// Builds the ephemeral `mcp.json` configuration pointing at `bot-swarm internal-mcp-stdio`.
+pub fn build_mcp_config_json(
+    bot_swarm_bin: &Path,
+    mcp_sock_path: Option<&Path>,
+    mcp_token: Option<&str>,
+) -> Value {
+    let mut env = serde_json::Map::new();
+    if let Some(sock) = mcp_sock_path {
+        env.insert(
+            ENV_MCP_SOCK.to_owned(),
+            Value::String(sock.to_string_lossy().into_owned()),
+        );
+    }
+    if let Some(tok) = mcp_token {
+        env.insert(ENV_MCP_TOKEN.to_owned(), Value::String(tok.to_owned()));
+    }
+
+    json!({
+        "mcpServers": {
+            "bot-swarm": {
+                "command": bot_swarm_bin.to_string_lossy(),
+                "args": ["internal-mcp-stdio"],
+                "env": Value::Object(env),
+            }
+        }
+    })
+}
+
+struct EphemeralMcpConfig {
+    path: PathBuf,
+}
+
+impl EphemeralMcpConfig {
+    fn create(dir: &Path, session_id: &str, payload: &Value) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let unique = Ulid::new().to_string().to_lowercase();
+        let path = dir.join(format!("bs-mcp-{session_id}-{unique}.json"));
+        let bytes = serde_json::to_vec_pretty(payload)?;
+        std::fs::write(&path, bytes)?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralMcpConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Executes external CLIs (`claude`, `codex`, `gemini`) inside [`SandboxRunner`] with
+/// Core MCP injection, scrubbed streams, zero-hang closed stdin, and instant cancellation.
+pub struct CliHarnessRunner {
+    config: CliHarnessConfig,
+    policy_gate: Arc<dyn PolicyGate>,
+    sandbox_runner: Arc<dyn SandboxRunner>,
+    scrubber: Arc<SecretScrubber>,
+}
+
+impl CliHarnessRunner {
+    /// Creates a new [`CliHarnessRunner`] using the supplied `config`, `policy_gate`,
+    /// `sandbox_runner`, and `scrubber`.
+    pub fn new(
+        config: CliHarnessConfig,
+        policy_gate: Arc<dyn PolicyGate>,
+        sandbox_runner: Arc<dyn SandboxRunner>,
+        scrubber: Arc<SecretScrubber>,
+    ) -> Self {
+        Self {
+            config,
+            policy_gate,
+            sandbox_runner,
+            scrubber,
+        }
+    }
+
+    fn binary_for(&self, kind: CliHarnessKind) -> &Path {
+        match kind {
+            CliHarnessKind::Claude => &self.config.claude_bin,
+            CliHarnessKind::Codex => &self.config.codex_bin,
+            CliHarnessKind::Gemini => &self.config.gemini_bin,
+        }
+    }
+}
+
+impl AgentRunner for CliHarnessRunner {
+    fn run_turn<'a>(
+        &'a self,
+        req: TurnRequest,
+        events_tx: mpsc::Sender<HarnessEvent>,
+        mut cancel: HarnessCancelToken,
+    ) -> BoxFuture<'a, Result<TurnOutcome>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(HarnessError::Cancelled);
+            }
+
+            let kind = parse_cli_harness_spec(&req.harness)?;
+            let binary = self.binary_for(kind).to_path_buf();
+
+            // SEC-U4: Gate external CLI spawn through PolicyGate::check(ExecSpawn).
+            let policy_ctx = req.principal.to_policy_context();
+            let policy_action = PolicyAction::ExecSpawn {
+                binary: binary.to_string_lossy().into_owned(),
+                cwd: req.workspace_root.clone(),
+            };
+            match self.policy_gate.check(&policy_ctx, &policy_action) {
+                PolicyDecision::Allow => {}
+                PolicyDecision::Deny { reason } => return Err(HarnessError::PolicyDenied(reason)),
+                PolicyDecision::RequireUserApproval { prompt } => {
+                    return Err(HarnessError::PolicyDenied(format!(
+                        "user approval required: {prompt}"
+                    )));
+                }
+            }
+
+            let mcp_json = build_mcp_config_json(
+                &self.config.bot_swarm_bin,
+                req.mcp_sock_path.as_deref(),
+                req.mcp_token.as_deref(),
+            );
+            let mcp_file = EphemeralMcpConfig::create(
+                &self.config.mcp_config_dir,
+                req.principal.session_id.as_str(),
+                &mcp_json,
+            )?;
+
+            let args = match kind {
+                CliHarnessKind::Claude => claude::build_claude_args(&req, mcp_file.path()),
+                CliHarnessKind::Codex => codex::build_codex_args(&req, mcp_file.path()),
+                CliHarnessKind::Gemini => gemini::build_gemini_args(&req, mcp_file.path()),
+            };
+
+            let mut spec = SandboxSpec::new(&req.workspace_root);
+            spec.readable_paths.push(req.workspace_root.clone());
+            spec.readable_paths.push(mcp_file.path().to_path_buf());
+            spec.writable_paths.push(req.workspace_root.clone());
+            spec.denied_paths.extend(req.denied_paths.iter().cloned());
+            spec.allow_network = req.allow_network_in_sandbox;
+            spec.env
+                .extend(req.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+            if let Some(ref sock) = req.mcp_sock_path {
+                spec.env.insert(
+                    ENV_MCP_SOCK.to_owned(),
+                    sock.to_string_lossy().into_owned(),
+                );
+            }
+            if let Some(ref tok) = req.mcp_token {
+                spec.env.insert(ENV_MCP_TOKEN.to_owned(), tok.clone());
+            }
+
+            let scrubber: Arc<dyn TextScrubber> =
+                Arc::new(SecretScrubberAdapter(Arc::clone(&self.scrubber)));
+            let mut child = self
+                .sandbox_runner
+                .spawn(&spec, &binary, &args, scrubber)
+                .await?;
+
+            // Zero Headless Hang Guarantee: close child stdin immediately so headless CLIs
+            // never block waiting for interactive TTY input.
+            drop(child.take_stdin());
+
+            let mut stdout_reader = child.take_stdout();
+            let stderr_reader = child.take_stderr();
+            let stderr_task = tokio::spawn(async move {
+                match stderr_reader {
+                    Some(mut reader) => reader.read_all_scrubbed().await.unwrap_or_default(),
+                    None => String::new(),
+                }
+            });
+
+            let mut parse_state = CliParseState::default();
+            let mut cancelled = false;
+
+            if let Some(ref mut reader) = stdout_reader {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            cancelled = true;
+                            let _ = child.kill().await;
+                            break;
+                        }
+                        line_res = reader.next_line_scrubbed() => {
+                            let line = match line_res? {
+                                Some(l) => l,
+                                None => break,
+                            };
+                            let events = match kind {
+                                CliHarnessKind::Claude => {
+                                    claude::parse_ndjson_line(&line, &req, &mut parse_state)?
+                                }
+                                CliHarnessKind::Codex => {
+                                    codex::parse_ndjson_line(&line, &mut parse_state)?
+                                }
+                                CliHarnessKind::Gemini => {
+                                    gemini::parse_ndjson_line(&line, &mut parse_state)?
+                                }
+                            };
+                            for ev in events {
+                                let _ = events_tx.send(ev).await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cancelled {
+                let _ = child.wait().await;
+                stderr_task.abort();
+                for (_call_id, sub_id) in parse_state.active_subagents.drain() {
+                    let _ = events_tx
+                        .send(HarnessEvent::SubagentFinished {
+                            subagent_id: sub_id,
+                            status: SessionState::Cancelled,
+                        })
+                        .await;
+                }
+                return Err(HarnessError::Cancelled);
+            }
+
+            let status = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    stderr_task.abort();
+                    return Err(HarnessError::Cancelled);
+                }
+                res = child.wait() => res?,
+            };
+            let stderr_text = stderr_task.await.unwrap_or_default();
+
+            for (_call_id, sub_id) in parse_state.active_subagents.drain() {
+                let _ = events_tx
+                    .send(HarnessEvent::SubagentFinished {
+                        subagent_id: sub_id,
+                        status: if status.success() {
+                            SessionState::Completed
+                        } else {
+                            SessionState::Failed
+                        },
+                    })
+                    .await;
+            }
+
+            if !status.success() && parse_state.final_message.is_none() {
+                return Err(HarnessError::ToolExecution(format!(
+                    "CLI harness `{}` exited with status {:?}: {}",
+                    binary.display(),
+                    status.code(),
+                    stderr_text.trim()
+                )));
+            }
+
+            let final_message = parse_state
+                .final_message
+                .unwrap_or(parse_state.last_assistant_text);
+
+            Ok(TurnOutcome {
+                final_message,
+                external_session_id: parse_state.external_session_id,
+                tool_calls_executed: parse_state.tool_calls_executed,
+                cancelled: false,
+            })
+        })
+    }
+}

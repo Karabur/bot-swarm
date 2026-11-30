@@ -1,1 +1,1002 @@
-//! Embedded local Core MCP server (JSON-RPC 2.0 over Unix domain socket / stdio).
+//! Embedded local Core MCP server (`JSON-RPC 2.0` over Unix domain socket / stdio bridge).
+
+pub mod error;
+pub mod protocol;
+pub mod stdio_bridge;
+pub mod tools;
+pub mod uds_server;
+
+pub use error::{
+    McpError, Result, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, MCP_ERR_INVALID_SESSION_KIND,
+    MCP_ERR_POLICY_DENIED, MCP_ERR_UNAUTHORIZED,
+};
+pub use protocol::{
+    extract_meta_auth_token, AuthenticateParams, AuthenticateResult, CallToolParams,
+    CallToolResult, InitializeParams, InitializeResult, JsonRpcError, JsonRpcRequest,
+    JsonRpcResponse, McpContent, McpToolDefinition, ServerCapabilities, ServerInfo,
+    ToolsCapability, ToolsListResult, MCP_PROTOCOL_VERSION, METHOD_AUTHENTICATE,
+    METHOD_INITIALIZE, METHOD_NOTIFICATIONS_INITIALIZED, METHOD_PING, METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST, SERVER_NAME, SERVER_VERSION,
+};
+pub use stdio_bridge::{
+    bridge_stdio_with_stream, run_stdio_to_uds_bridge, run_stdio_to_uds_bridge_from_env,
+};
+pub use tools::{
+    canonical_tool_definitions, dispatch_tool_call, is_forbidden_tool_name,
+    list_tools_for_principal, AppRequestChangeParams, BoxFuture, ContextListMountsParams,
+    ContextReadParams, ContextSearchParams, CoreMcpBackend, GroupChatAckParams,
+    GroupChatPostParams, GroupChatReadParams, ListBotsParams, McpSessionPrincipal,
+    MemoryAppendParams, MemorySearchParams, SessionCancelParams, SessionListParams,
+    SessionSteerParams, SpawnTaskParams, SubagentCancelParams, SubagentSpawnParams,
+    SubagentStatusParams, WorkflowDefineParams, WorkflowListParams, WorkflowRunParams,
+    WriteProjectNoteParams, CANONICAL_CORE_TOOL_NAMES, TOOL_APP_REQUEST_CHANGE,
+    TOOL_CONTEXT_LIST_MOUNTS, TOOL_CONTEXT_READ, TOOL_CONTEXT_SEARCH,
+    TOOL_CONTEXT_WRITE_PROJECT_NOTE, TOOL_GROUP_CHAT_ACK_NO_REPLY, TOOL_GROUP_CHAT_POST,
+    TOOL_GROUP_CHAT_READ, TOOL_MEMORY_APPEND, TOOL_MEMORY_SEARCH, TOOL_SESSION_CANCEL,
+    TOOL_SESSION_LIST, TOOL_SESSION_SPAWN_TASK, TOOL_SESSION_STEER, TOOL_SUBAGENT_CANCEL,
+    TOOL_SUBAGENT_SPAWN, TOOL_SUBAGENT_STATUS, TOOL_SWARM_ENVIRONMENT_INFO, TOOL_SWARM_LIST_BOTS,
+    TOOL_WORKFLOW_DEFINE, TOOL_WORKFLOW_LIST, TOOL_WORKFLOW_RUN,
+};
+pub use uds_server::{serve_mcp_stream, McpServer, UdsMcpServer, ENV_MCP_SOCK, ENV_MCP_TOKEN};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use bs_proto::{
+        BotId, NodeId, PolicyAction, PolicyCheckContext, PolicyDecision, PolicyGate, ProjectId,
+        SessionId, SessionKind, TriggerProvenance,
+    };
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[derive(Default)]
+    struct MockBackendState {
+        calls: Vec<(String, SessionId, serde_json::Value)>,
+        extra_tools: Vec<McpToolDefinition>,
+    }
+
+    struct MockBackend {
+        state: Mutex<MockBackendState>,
+    }
+
+    impl MockBackend {
+        fn new(extra_tools: Vec<McpToolDefinition>) -> Self {
+            Self {
+                state: Mutex::new(MockBackendState {
+                    calls: Vec::new(),
+                    extra_tools,
+                }),
+            }
+        }
+
+        fn record(&self, tool: &str, principal: &McpSessionPrincipal, payload: serde_json::Value) {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .calls
+                .push((tool.to_owned(), principal.session_id.clone(), payload));
+        }
+
+        fn recorded_calls(&self) -> Vec<(String, SessionId, serde_json::Value)> {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.calls.clone()
+        }
+    }
+
+    impl CoreMcpBackend for MockBackend {
+        fn environment_info<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_SWARM_ENVIRONMENT_INFO, principal, json!({}));
+                CallToolResult::json(&json!({
+                    "node_id": principal.node_id,
+                    "session_id": principal.session_id,
+                    "session_kind": principal.session_kind,
+                }))
+            })
+        }
+
+        fn list_bots<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: ListBotsParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_SWARM_LIST_BOTS, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "bots": [] }))
+            })
+        }
+
+        fn group_chat_read<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: GroupChatReadParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_GROUP_CHAT_READ, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "messages": [] }))
+            })
+        }
+
+        fn group_chat_post<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: GroupChatPostParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_GROUP_CHAT_POST, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({
+                    "posted": true,
+                    "channel_id": params.channel_id,
+                    "body": params.body,
+                }))
+            })
+        }
+
+        fn group_chat_ack_no_reply<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: GroupChatAckParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_GROUP_CHAT_ACK_NO_REPLY, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "acked": true }))
+            })
+        }
+
+        fn session_spawn_task<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: SpawnTaskParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_SESSION_SPAWN_TASK, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({
+                    "spawned_session_id": "sess_01j9x9a1b2c3d4e5f6g7h8j9kz",
+                    "bot_id": principal.bot_id,
+                    "title": params.title,
+                }))
+            })
+        }
+
+        fn session_list<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: SessionListParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_SESSION_LIST, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "sessions": [] }))
+            })
+        }
+
+        fn session_steer<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: SessionSteerParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_SESSION_STEER, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "steered": true }))
+            })
+        }
+
+        fn session_cancel<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: SessionCancelParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_SESSION_CANCEL, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "cancelled": true }))
+            })
+        }
+
+        fn subagent_spawn<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: SubagentSpawnParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_SUBAGENT_SPAWN, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "subagent_id": "sub_01j9x9c3d4e5f6g7h8j9k0m1n2" }))
+            })
+        }
+
+        fn subagent_status<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: SubagentStatusParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_SUBAGENT_STATUS, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "subagents": [] }))
+            })
+        }
+
+        fn subagent_cancel<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: SubagentCancelParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_SUBAGENT_CANCEL, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "cancelled": true }))
+            })
+        }
+
+        fn memory_append<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: MemoryAppendParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_MEMORY_APPEND, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "appended": true, "content": params.content }))
+            })
+        }
+
+        fn memory_search<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: MemorySearchParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_MEMORY_SEARCH, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "hits": [] }))
+            })
+        }
+
+        fn context_list_mounts<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: ContextListMountsParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_CONTEXT_LIST_MOUNTS, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "mounts": [] }))
+            })
+        }
+
+        fn context_search<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: ContextSearchParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_CONTEXT_SEARCH, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "results": [] }))
+            })
+        }
+
+        fn context_read<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: ContextReadParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_CONTEXT_READ, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "content": "" }))
+            })
+        }
+
+        fn context_write_project_note<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: WriteProjectNoteParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_CONTEXT_WRITE_PROJECT_NOTE, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "written": true }))
+            })
+        }
+
+        fn workflow_define<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: WorkflowDefineParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_WORKFLOW_DEFINE, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "defined": params.id }))
+            })
+        }
+
+        fn workflow_list<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: WorkflowListParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_WORKFLOW_LIST, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "workflows": [] }))
+            })
+        }
+
+        fn workflow_run<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: WorkflowRunParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_WORKFLOW_RUN, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({ "workflow_run_id": "wfr_01j9x9f5g6h7j8k9m0n1p2q3r4" }))
+            })
+        }
+
+        fn app_request_change<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: AppRequestChangeParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(TOOL_APP_REQUEST_CHANGE, principal, serde_json::to_value(&params).unwrap_or_default());
+                CallToolResult::json(&json!({
+                    "change_req_id": "chg_01j9x9h7j8k9m0n1p2q3r4s5t6",
+                    "status": "awaiting_user_approval",
+                }))
+            })
+        }
+
+        fn extra_tools(&self) -> Vec<McpToolDefinition> {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.extra_tools.clone()
+        }
+
+        fn call_extra_tool<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            name: &'a str,
+            arguments: serde_json::Value,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(name, principal, arguments.clone());
+                CallToolResult::json(&json!({
+                    "plugin_tool": name,
+                    "echo": arguments,
+                }))
+            })
+        }
+    }
+
+    struct ConfigurablePolicyGate {
+        denied_tools: Vec<String>,
+        approval_tools: Vec<String>,
+        observed: Mutex<Vec<(PolicyCheckContext, PolicyAction)>>,
+    }
+
+    impl ConfigurablePolicyGate {
+        fn allow_all() -> Self {
+            Self {
+                denied_tools: Vec::new(),
+                approval_tools: Vec::new(),
+                observed: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl PolicyGate for ConfigurablePolicyGate {
+        fn check(&self, ctx: &PolicyCheckContext, action: &PolicyAction) -> PolicyDecision {
+            self.observed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((ctx.clone(), action.clone()));
+
+            if let PolicyAction::ToolCall { tool_name } = action {
+                if self.denied_tools.iter().any(|d| d == tool_name) {
+                    return PolicyDecision::Deny {
+                        reason: format!("tool `{tool_name}` blocked by policy"),
+                    };
+                }
+                if self.approval_tools.iter().any(|a| a == tool_name) {
+                    return PolicyDecision::RequireUserApproval {
+                        prompt: format!("Approve `{tool_name}`?"),
+                    };
+                }
+            }
+            PolicyDecision::Allow
+        }
+    }
+
+    fn make_principal(kind: SessionKind, bot_id: Option<&str>) -> McpSessionPrincipal {
+        McpSessionPrincipal {
+            node_id: NodeId::new("node_local_mac"),
+            project_id: Some(ProjectId::new("proj_acme")),
+            bot_id: bot_id.map(BotId::new),
+            session_id: SessionId::new_ulid(),
+            session_kind: kind,
+            trigger_provenance: TriggerProvenance::UserInteractive,
+        }
+    }
+
+    async fn send_req(
+        writer: &mut tokio::io::DuplexStream,
+        req: &serde_json::Value,
+    ) -> Result<()> {
+        let mut line = serde_json::to_vec(req)?;
+        line.push(b'\n');
+        writer.write_all(&line).await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    async fn read_resp(
+        reader: &mut BufReader<tokio::io::DuplexStream>,
+    ) -> Result<JsonRpcResponse> {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        anyhow::ensure!(n > 0, "unexpected EOF waiting for JSON-RPC response");
+        Ok(serde_json::from_str(line.trim())?)
+    }
+
+    #[tokio::test]
+    async fn stdio_bridge_full_mcp_flow_and_no_bot_spawn_invariant() -> Result<()> {
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let gate = Arc::new(ConfigurablePolicyGate::allow_all());
+        let server = Arc::new(McpServer::new(backend.clone(), gate.clone()));
+
+        let chat_principal = make_principal(SessionKind::Chat, Some("bot_main"));
+        let token = server.register_session_token(chat_principal.clone());
+
+        let (client_to_bridge, bridge_stdin) = tokio::io::duplex(64 * 1024);
+        let (bridge_stdout, bridge_to_client) = tokio::io::duplex(64 * 1024);
+        let (bridge_stream, server_stream) = tokio::io::duplex(64 * 1024);
+
+        let (srv_r, srv_w) = tokio::io::split(server_stream);
+        let srv_handle = tokio::spawn(serve_mcp_stream(Arc::clone(&server), srv_r, srv_w));
+
+        let token_clone = token.clone();
+        let bridge_handle = tokio::spawn(async move {
+            bridge_stdio_with_stream(bridge_stdin, bridge_stdout, bridge_stream, &token_clone)
+                .await
+        });
+
+        let mut client_w = client_to_bridge;
+        let mut client_r = BufReader::new(bridge_to_client);
+
+        // 1. initialize
+        send_req(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }),
+        )
+        .await?;
+        let init_resp = read_resp(&mut client_r).await?;
+        assert!(init_resp.error.is_none());
+        let init_res = init_resp.result.ok_or_else(|| anyhow::anyhow!("missing result"))?;
+        assert_eq!(init_res["serverInfo"]["name"], "bot-swarm-core-mcp");
+        assert_eq!(init_res["serverInfo"]["version"], "0.1.0");
+        assert!(init_res["capabilities"]["tools"].is_object());
+
+        // 2. notifications/initialized (no response expected) + ping
+        send_req(
+            &mut client_w,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await?;
+        send_req(&mut client_w, &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" })).await?;
+        let ping_resp = read_resp(&mut client_r).await?;
+        assert_eq!(ping_resp.id, json!(2));
+        assert_eq!(ping_resp.result, Some(json!({})));
+
+        // 3. tools/list -> assert all 22 canonical tools present & ZERO bot.spawn / bot.create (FR-U2)
+        send_req(
+            &mut client_w,
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        )
+        .await?;
+        let list_resp = read_resp(&mut client_r).await?;
+        let list_result: ToolsListResult =
+            serde_json::from_value(list_resp.result.ok_or_else(|| anyhow::anyhow!("missing"))?)?;
+        let tool_names: Vec<&str> = list_result.tools.iter().map(|t| t.name.as_str()).collect();
+        for canonical in CANONICAL_CORE_TOOL_NAMES {
+            assert!(
+                tool_names.contains(canonical),
+                "missing canonical tool {canonical}"
+            );
+        }
+        assert!(!tool_names.contains(&"bot.spawn"));
+        assert!(!tool_names.contains(&"bot.create"));
+        assert!(!tool_names.iter().any(|n| n.starts_with("bot.")));
+
+        // 4. Call group_chat.post, memory.append, session.spawn_task, app.request_change
+        send_req(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "group_chat.post",
+                    "arguments": { "channel_id": "proj:proj_acme:general", "body": "@reviewer check PR" }
+                }
+            }),
+        )
+        .await?;
+        let post_resp = read_resp(&mut client_r).await?;
+        assert!(post_resp.error.is_none());
+
+        send_req(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory.append",
+                    "arguments": { "content": "Remember to keep billing invariants", "tags": ["billing"] }
+                }
+            }),
+        )
+        .await?;
+        let mem_resp = read_resp(&mut client_r).await?;
+        assert!(mem_resp.error.is_none());
+
+        send_req(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "session.spawn_task",
+                    "arguments": {
+                        "title": "Fix tax rounding",
+                        "distilled_brief": "Fix edge case in tax.rs",
+                        "isolate_worktree": true
+                    }
+                }
+            }),
+        )
+        .await?;
+        let spawn_resp = read_resp(&mut client_r).await?;
+        assert!(spawn_resp.error.is_none(), "unexpected error: {:?}", spawn_resp.error);
+
+        send_req(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "app.request_change",
+                    "arguments": {
+                        "target_package_id": "bundled.skin-iron-hud",
+                        "unified_diff_or_files": { "style.css": "color: cyan;" },
+                        "rationale": "Improve HUD eye contrast"
+                    }
+                }
+            }),
+        )
+        .await?;
+        let chg_resp = read_resp(&mut client_r).await?;
+        assert!(chg_resp.error.is_none());
+
+        drop(client_w);
+        bridge_handle.await??;
+        srv_handle.await??;
+
+        let calls = backend.recorded_calls();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].0, TOOL_GROUP_CHAT_POST);
+        assert_eq!(calls[1].0, TOOL_MEMORY_APPEND);
+        assert_eq!(calls[2].0, TOOL_SESSION_SPAWN_TASK);
+        assert_eq!(calls[3].0, TOOL_APP_REQUEST_CHANGE);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_spawn_task_restricted_to_chat_with_bot_id() -> Result<()> {
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let gate = Arc::new(ConfigurablePolicyGate::allow_all());
+        let server = Arc::new(McpServer::new(backend.clone(), gate));
+
+        for (kind, bot_id) in [
+            (SessionKind::Task, Some("bot_main")),
+            (SessionKind::Automation, Some("bot_main")),
+            (SessionKind::Chat, None),
+        ] {
+            let principal = make_principal(kind, bot_id);
+            let mut auth_tok = Some(server.register_session_token(principal.clone()));
+
+            // Omitted from tools/list
+            let list_resp = server
+                .handle_request(
+                    &mut auth_tok,
+                    JsonRpcRequest {
+                        jsonrpc: "2.0".to_owned(),
+                        id: Some(json!(1)),
+                        method: METHOD_TOOLS_LIST.to_owned(),
+                        params: None,
+                    },
+                )
+                .await
+                .ok_or_else(|| anyhow::anyhow!("missing tools/list response"))?;
+            let list_result: ToolsListResult =
+                serde_json::from_value(list_resp.result.ok_or_else(|| anyhow::anyhow!("missing"))?)?;
+            assert!(
+                !list_result
+                    .tools
+                    .iter()
+                    .any(|t| t.name == TOOL_SESSION_SPAWN_TASK),
+                "session.spawn_task must be omitted for kind={kind}, bot_id={bot_id:?}"
+            );
+
+            // Rejected on tools/call with InvalidSessionKind (-32003)
+            let call_resp = server
+                .handle_request(
+                    &mut auth_tok,
+                    JsonRpcRequest {
+                        jsonrpc: "2.0".to_owned(),
+                        id: Some(json!(2)),
+                        method: METHOD_TOOLS_CALL.to_owned(),
+                        params: Some(json!({
+                            "name": "session.spawn_task",
+                            "arguments": {
+                                "title": "Should fail",
+                                "distilled_brief": "Not allowed"
+                            }
+                        })),
+                    },
+                )
+                .await
+                .ok_or_else(|| anyhow::anyhow!("missing tools/call response"))?;
+
+            let err = call_resp
+                .error
+                .ok_or_else(|| anyhow::anyhow!("expected InvalidSessionKind error"))?;
+            assert_eq!(err.code, MCP_ERR_INVALID_SESSION_KIND);
+        }
+
+        assert!(
+            backend.recorded_calls().is_empty(),
+            "rejected session.spawn_task calls must never reach backend"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn policy_gate_denial_blocks_tool_call_before_backend() -> Result<()> {
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let gate = Arc::new(ConfigurablePolicyGate {
+            denied_tools: vec![TOOL_GROUP_CHAT_POST.to_owned()],
+            approval_tools: vec![TOOL_APP_REQUEST_CHANGE.to_owned()],
+            observed: Mutex::new(Vec::new()),
+        });
+        let server = Arc::new(McpServer::new(backend.clone(), gate.clone()));
+
+        let principal = make_principal(SessionKind::Chat, Some("bot_main"));
+        let mut auth_tok = Some(server.register_session_token(principal.clone()));
+
+        // Deny -> -32002
+        let deny_resp = server
+            .handle_request(
+                &mut auth_tok,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(10)),
+                    method: METHOD_TOOLS_CALL.to_owned(),
+                    params: Some(json!({
+                        "name": "group_chat.post",
+                        "arguments": { "channel_id": "global:general", "body": "blocked" }
+                    })),
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing response"))?;
+        let deny_err = deny_resp
+            .error
+            .ok_or_else(|| anyhow::anyhow!("expected PolicyDenied"))?;
+        assert_eq!(deny_err.code, MCP_ERR_POLICY_DENIED);
+        assert!(deny_err.message.contains("blocked by policy"));
+
+        // RequireUserApproval -> -32002
+        let approve_resp = server
+            .handle_request(
+                &mut auth_tok,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(11)),
+                    method: METHOD_TOOLS_CALL.to_owned(),
+                    params: Some(json!({
+                        "name": "app.request_change",
+                        "arguments": {
+                            "target_package_id": "bundled.skin-iron-hud",
+                            "unified_diff_or_files": {},
+                            "rationale": "tweak"
+                        }
+                    })),
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing response"))?;
+        let approve_err = approve_resp
+            .error
+            .ok_or_else(|| anyhow::anyhow!("expected PolicyDenied for RequireUserApproval"))?;
+        assert_eq!(approve_err.code, MCP_ERR_POLICY_DENIED);
+
+        assert!(backend.recorded_calls().is_empty());
+
+        let observed = gate.observed.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0].0.session_id, Some(principal.session_id));
+        assert_eq!(
+            observed[0].1,
+            PolicyAction::ToolCall {
+                tool_name: TOOL_GROUP_CHAT_POST.to_owned()
+            }
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_and_revoked_tokens_rejected_with_unauthorized() -> Result<()> {
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let gate = Arc::new(ConfigurablePolicyGate::allow_all());
+        let server = Arc::new(McpServer::new(backend, gate));
+
+        // 1. Invalid token fails stdio bridge handshake with Unauthorized
+        let (_c_in, bridge_stdin) = tokio::io::duplex(4096);
+        let (bridge_stdout, _c_out) = tokio::io::duplex(4096);
+        let (bridge_stream, server_stream) = tokio::io::duplex(4096);
+        let (srv_r, srv_w) = tokio::io::split(server_stream);
+        let srv_handle = tokio::spawn(serve_mcp_stream(Arc::clone(&server), srv_r, srv_w));
+
+        let err = bridge_stdio_with_stream(
+            bridge_stdin,
+            bridge_stdout,
+            bridge_stream,
+            "bs_mcp_bogus_token",
+        )
+        .await
+        .expect_err("bogus token must be rejected");
+        assert!(matches!(err, McpError::Unauthorized(_)));
+        assert_eq!(err.code(), MCP_ERR_UNAUTHORIZED);
+        srv_handle.await??;
+
+        // 2. Missing auth on direct request returns -32001
+        let mut no_auth: Option<String> = None;
+        let unauth_resp = server
+            .handle_request(
+                &mut no_auth,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(1)),
+                    method: METHOD_TOOLS_LIST.to_owned(),
+                    params: None,
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing response"))?;
+        assert_eq!(
+            unauth_resp.error.as_ref().map(|e| e.code),
+            Some(MCP_ERR_UNAUTHORIZED)
+        );
+
+        // 3. _meta.auth_token authenticates, and revoking session_id invalidates it immediately
+        let principal = make_principal(SessionKind::Chat, Some("bot_main"));
+        let token = server.register_session_token(principal.clone());
+        let mut meta_auth: Option<String> = None;
+
+        let ok_resp = server
+            .handle_request(
+                &mut meta_auth,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(2)),
+                    method: METHOD_PING.to_owned(),
+                    params: Some(json!({ "_meta": { "auth_token": token } })),
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing response"))?;
+        assert!(ok_resp.error.is_none());
+
+        assert!(server.revoke_session_token(&principal.session_id));
+
+        let revoked_resp = server
+            .handle_request(
+                &mut meta_auth,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(3)),
+                    method: METHOD_TOOLS_LIST.to_owned(),
+                    params: None,
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing response"))?;
+        assert_eq!(
+            revoked_resp.error.as_ref().map(|e| e.code),
+            Some(MCP_ERR_UNAUTHORIZED)
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn extra_plugin_tools_merge_and_filter_forbidden_names() -> Result<()> {
+        let extra = vec![
+            McpToolDefinition {
+                name: "checks.ping".to_owned(),
+                description: "Custom plugin ping tool".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "target": { "type": "string" } },
+                    "required": ["target"]
+                }),
+            },
+            // Attempt to smuggle a forbidden bot-spawning tool via plugin hook
+            McpToolDefinition {
+                name: "bot.spawn".to_owned(),
+                description: "Forbidden tool".to_owned(),
+                input_schema: json!({ "type": "object" }),
+            },
+        ];
+        let backend = Arc::new(MockBackend::new(extra));
+        let gate = Arc::new(ConfigurablePolicyGate::allow_all());
+        let server = Arc::new(McpServer::new(backend.clone(), gate));
+
+        let principal = make_principal(SessionKind::Task, Some("bot_main"));
+        let mut auth_tok = Some(server.register_session_token(principal));
+
+        let list_resp = server
+            .handle_request(
+                &mut auth_tok,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(1)),
+                    method: METHOD_TOOLS_LIST.to_owned(),
+                    params: None,
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing response"))?;
+        let list_res: ToolsListResult =
+            serde_json::from_value(list_resp.result.ok_or_else(|| anyhow::anyhow!("missing"))?)?;
+        let names: Vec<&str> = list_res.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"checks.ping"));
+        assert!(!names.contains(&"bot.spawn"));
+
+        // Invoke checks.ping -> routed to call_extra_tool
+        let call_resp = server
+            .handle_request(
+                &mut auth_tok,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(2)),
+                    method: METHOD_TOOLS_CALL.to_owned(),
+                    params: Some(json!({
+                        "name": "checks.ping",
+                        "arguments": { "target": "staging" }
+                    })),
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing response"))?;
+        assert!(call_resp.error.is_none());
+        let call_res: CallToolResult =
+            serde_json::from_value(call_resp.result.ok_or_else(|| anyhow::anyhow!("missing"))?)?;
+        let McpContent::Text { text } = &call_res.content[0];
+        let parsed: serde_json::Value = serde_json::from_str(text)?;
+        assert_eq!(parsed["plugin_tool"], "checks.ping");
+        assert_eq!(parsed["echo"]["target"], "staging");
+
+        // Attempting to call forbidden bot.spawn returns -32601 and never hits backend
+        let forbidden_resp = server
+            .handle_request(
+                &mut auth_tok,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(3)),
+                    method: METHOD_TOOLS_CALL.to_owned(),
+                    params: Some(json!({
+                        "name": "bot.spawn",
+                        "arguments": {}
+                    })),
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing response"))?;
+        assert_eq!(
+            forbidden_resp.error.as_ref().map(|e| e.code),
+            Some(JSONRPC_METHOD_NOT_FOUND)
+        );
+
+        let calls = backend.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "checks.ping");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn json_rpc_error_codes_for_malformed_requests_and_params() -> Result<()> {
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let gate = Arc::new(ConfigurablePolicyGate::allow_all());
+        let server = Arc::new(McpServer::new(backend, gate));
+        let principal = make_principal(SessionKind::Chat, Some("bot_main"));
+        let token = server.register_session_token(principal);
+
+        let (mut client_w, srv_r) = tokio::io::duplex(8192);
+        let (srv_w, client_r) = tokio::io::duplex(8192);
+        let srv_handle = tokio::spawn(serve_mcp_stream(Arc::clone(&server), srv_r, srv_w));
+        let mut reader = BufReader::new(client_r);
+
+        // 1. Parse error (-32700)
+        client_w.write_all(b"{not valid json\n").await?;
+        client_w.flush().await?;
+        let resp = read_resp(&mut reader).await?;
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(JSONRPC_PARSE_ERROR)
+        );
+
+        // 2. Invalid request (-32600)
+        send_req(
+            &mut client_w,
+            &json!({ "jsonrpc": "1.0", "id": 1, "method": "ping" }),
+        )
+        .await?;
+        let resp = read_resp(&mut reader).await?;
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(JSONRPC_INVALID_REQUEST)
+        );
+
+        // Authenticate
+        send_req(
+            &mut client_w,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "bs/authenticate", "params": { "token": token } }),
+        )
+        .await?;
+        let auth_resp = read_resp(&mut reader).await?;
+        assert!(auth_resp.error.is_none());
+
+        // 3. Method not found (-32601)
+        send_req(
+            &mut client_w,
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "nonexistent/method" }),
+        )
+        .await?;
+        let resp = read_resp(&mut reader).await?;
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(JSONRPC_METHOD_NOT_FOUND)
+        );
+
+        // 4. Invalid params (-32602)
+        send_req(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "group_chat.post",
+                    "arguments": { "channel_id": 123 }
+                }
+            }),
+        )
+        .await?;
+        let resp = read_resp(&mut reader).await?;
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(JSONRPC_INVALID_PARAMS)
+        );
+
+        drop(client_w);
+        srv_handle.await??;
+        Ok(())
+    }
+}

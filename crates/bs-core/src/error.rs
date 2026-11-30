@@ -30,6 +30,22 @@ pub enum CoreError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// Vault secret store, lease, or HTTP injection error.
+    #[error("vault error: {0}")]
+    Vault(#[from] bs_vault::VaultError),
+
+    /// Project context connector or path containment error.
+    #[error("context error: {0}")]
+    Context(#[from] crate::context::ContextError),
+
+    /// Plugin manifest, QuickJS sandbox, overlay, or snapshot error.
+    #[error("plugin error: {0}")]
+    Plugin(#[from] bs_plugins::PluginError),
+
+    /// Invalid cron or interval trigger schedule.
+    #[error("invalid trigger schedule: {0}")]
+    InvalidSchedule(String),
+
     /// PolicyGate denied the requested operation (`SEC-U4`).
     #[error("policy denied: {reason}")]
     PolicyDenied { reason: String },

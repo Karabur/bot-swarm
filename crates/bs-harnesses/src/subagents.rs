@@ -1,0 +1,253 @@
+//! Recursive ad-hoc subagent manager (`T3.5`, `FR-U2`, `FR-S1`, `SEC-U4`).
+
+use crate::error::{HarnessError, Result};
+use crate::runner::{BoxFuture, HarnessCancelToken, HarnessEvent};
+use bs_mcp::McpSessionPrincipal;
+use bs_proto::{ActivityKind, PolicyAction, PolicyDecision, PolicyGate, SessionState, SubagentId, WorldSubagent};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+/// Default maximum recursive nesting depth for ephemeral ad-hoc subagents (`T3.5`).
+pub const DEFAULT_MAX_SUBAGENT_DEPTH: u8 = 4;
+
+/// Object-safe async execution callback for a spawned ephemeral subagent.
+pub trait SubagentExecutor: Send + Sync {
+    /// Executes the focused subagent prompt using `subagent_cancel` for cancellation.
+    fn execute<'a>(
+        &'a self,
+        subagent: &'a WorldSubagent,
+        prompt: &'a str,
+        events_tx: mpsc::Sender<HarnessEvent>,
+        subagent_cancel: HarnessCancelToken,
+    ) -> BoxFuture<'a, Result<String>>;
+}
+
+#[derive(Clone)]
+struct SubagentEntry {
+    world: WorldSubagent,
+    depth: u8,
+    cancel: HarnessCancelToken,
+}
+
+/// Handle to a running background subagent returned by [`SubagentManager::spawn_async`].
+pub struct SpawnedSubagent {
+    pub subagent_id: SubagentId,
+    pub depth: u8,
+    pub world: WorldSubagent,
+    pub cancel: HarnessCancelToken,
+    pub handle: JoinHandle<Result<String>>,
+}
+
+/// Manages recursive ephemeral subagents with depth limits, `PolicyGate`, and cascading cancellation.
+pub struct SubagentManager {
+    policy_gate: Arc<dyn PolicyGate>,
+    executor: Arc<dyn SubagentExecutor>,
+    max_depth: u8,
+    entries: Arc<Mutex<HashMap<SubagentId, SubagentEntry>>>,
+}
+
+impl SubagentManager {
+    /// Creates a [`SubagentManager`] with `DEFAULT_MAX_SUBAGENT_DEPTH` (`4`).
+    pub fn new(policy_gate: Arc<dyn PolicyGate>, executor: Arc<dyn SubagentExecutor>) -> Self {
+        Self::with_max_depth(policy_gate, executor, DEFAULT_MAX_SUBAGENT_DEPTH)
+    }
+
+    /// Creates a [`SubagentManager`] with an explicit maximum nesting depth.
+    pub fn with_max_depth(
+        policy_gate: Arc<dyn PolicyGate>,
+        executor: Arc<dyn SubagentExecutor>,
+        max_depth: u8,
+    ) -> Self {
+        Self {
+            policy_gate,
+            executor,
+            max_depth,
+            entries: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Returns the configured maximum subagent nesting depth.
+    pub fn max_depth(&self) -> u8 {
+        self.max_depth
+    }
+
+    /// Spawns an ephemeral subagent in the background and returns its [`SpawnedSubagent`] handle.
+    pub async fn spawn_async(
+        &self,
+        principal: &McpSessionPrincipal,
+        parent_subagent_id: Option<SubagentId>,
+        role: impl Into<String>,
+        prompt: impl Into<String>,
+        root_cancel: &HarnessCancelToken,
+        events_tx: mpsc::Sender<HarnessEvent>,
+    ) -> Result<SpawnedSubagent> {
+        let role = role.into();
+        let prompt = prompt.into();
+
+        let (depth, parent_cancel) = match &parent_subagent_id {
+            Some(pid) => {
+                let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                let parent = guard
+                    .get(pid)
+                    .ok_or_else(|| HarnessError::SubagentNotFound(pid.to_string()))?;
+                (parent.depth.saturating_add(1), parent.cancel.clone())
+            }
+            None => (1u8, root_cancel.clone()),
+        };
+
+        if depth > self.max_depth {
+            return Err(HarnessError::MaxSubagentDepthExceeded {
+                depth,
+                max_depth: self.max_depth,
+            });
+        }
+
+        // SEC-U4: Gate subagent spawn through PolicyGate.
+        let policy_ctx = principal.to_policy_context();
+        let policy_action = PolicyAction::SubagentSpawn {
+            depth,
+            role: role.clone(),
+        };
+        match self.policy_gate.check(&policy_ctx, &policy_action) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::Deny { reason } => return Err(HarnessError::PolicyDenied(reason)),
+            PolicyDecision::RequireUserApproval { prompt } => {
+                return Err(HarnessError::PolicyDenied(format!(
+                    "user approval required: {prompt}"
+                )));
+            }
+        }
+
+        let subagent_id = SubagentId::new_ulid();
+        let child_cancel = parent_cancel.child_token();
+        let world = WorldSubagent {
+            id: subagent_id.clone(),
+            session_id: principal.session_id.clone(),
+            parent_subagent_id,
+            role,
+            state: SessionState::Acting,
+            activity: ActivityKind::Thinking,
+        };
+
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                subagent_id.clone(),
+                SubagentEntry {
+                    world: world.clone(),
+                    depth,
+                    cancel: child_cancel.clone(),
+                },
+            );
+        }
+
+        let _ = events_tx
+            .send(HarnessEvent::SubagentSpawned(world.clone()))
+            .await;
+
+        let executor = Arc::clone(&self.executor);
+        let entries = Arc::clone(&self.entries);
+        let task_world = world.clone();
+        let task_id = subagent_id.clone();
+        let mut task_cancel = child_cancel.clone();
+        let task_events = events_tx.clone();
+
+        let handle = tokio::spawn(async move {
+            let outcome = if task_cancel.is_cancelled() {
+                Err(HarnessError::Cancelled)
+            } else {
+                let exec_fut = executor.execute(
+                    &task_world,
+                    &prompt,
+                    task_events.clone(),
+                    task_cancel.clone(),
+                );
+                tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => Err(HarnessError::Cancelled),
+                    res = exec_fut => res,
+                }
+            };
+
+            let final_state = match &outcome {
+                Ok(_) => SessionState::Completed,
+                Err(HarnessError::Cancelled) => SessionState::Cancelled,
+                Err(_) => SessionState::Failed,
+            };
+
+            {
+                let mut guard = entries.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get_mut(&task_id) {
+                    entry.world.state = final_state;
+                    entry.world.activity = ActivityKind::Idle;
+                }
+            }
+
+            let _ = task_events
+                .send(HarnessEvent::SubagentFinished {
+                    subagent_id: task_id,
+                    status: final_state,
+                })
+                .await;
+
+            outcome
+        });
+
+        Ok(SpawnedSubagent {
+            subagent_id,
+            depth,
+            world,
+            cancel: child_cancel,
+            handle,
+        })
+    }
+
+    /// Spawns a subagent and awaits its completion, returning `(subagent_id, output)`.
+    pub async fn spawn_and_await(
+        &self,
+        principal: &McpSessionPrincipal,
+        parent_subagent_id: Option<SubagentId>,
+        role: impl Into<String>,
+        prompt: impl Into<String>,
+        root_cancel: &HarnessCancelToken,
+        events_tx: mpsc::Sender<HarnessEvent>,
+    ) -> Result<(SubagentId, String)> {
+        let spawned = self
+            .spawn_async(
+                principal,
+                parent_subagent_id,
+                role,
+                prompt,
+                root_cancel,
+                events_tx,
+            )
+            .await?;
+        let id = spawned.subagent_id;
+        let output = spawned
+            .handle
+            .await
+            .map_err(|err| HarnessError::ToolExecution(format!("subagent task panicked: {err}")))??;
+        Ok((id, output))
+    }
+
+    /// Returns the current [`WorldSubagent`] snapshot for one or all tracked subagents.
+    pub fn status(&self, subagent_id: Option<&SubagentId>) -> Vec<WorldSubagent> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match subagent_id {
+            Some(id) => guard.get(id).map(|e| vec![e.world.clone()]).unwrap_or_default(),
+            None => guard.values().map(|e| e.world.clone()).collect(),
+        }
+    }
+
+    /// Cancels `subagent_id` and all nested child subagents via [`HarnessCancelToken`].
+    pub fn cancel_subagent(&self, subagent_id: &SubagentId) -> bool {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(subagent_id) else {
+            return false;
+        };
+        entry.cancel.cancel();
+        true
+    }
+}

@@ -8,18 +8,38 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+axum.workspace = true
+bs-plugins.workspace = true
 bs-proto.workspace = true
 bs-sandbox.workspace = true
 bs-storage.workspace = true
 bs-vault.workspace = true
 chrono.workspace = true
+croner.workspace = true
+diffy.workspace = true
+futures-util.workspace = true
+globset.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+notify.workspace = true
+regex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
+toml.workspace = true
 tracing.workspace = true
 ulid.workspace = true
+url.workspace = true
+walkdir.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
 tempfile.workspace = true
+tower.workspace = true

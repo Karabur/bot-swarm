@@ -1,0 +1,296 @@
+//! `AgentRunner` trait, normalized `HarnessEvent` telemetry, and hierarchical `HarnessCancelToken` (`T3.5`).
+
+use crate::error::Result;
+use bs_mcp::McpSessionPrincipal;
+use bs_proto::{ActivityKind, SessionState, SubagentId, WorldSubagent};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use tokio::sync::{mpsc, watch};
+
+/// Object-safe boxed future returned by [`AgentRunner`] and [`crate::SubagentExecutor`].
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Lightweight hierarchical cancellation token backed by `tokio::sync::watch`.
+///
+/// Cancelling a parent token immediately propagates to all child tokens created via
+/// [`HarnessCancelToken::child_token`], while cancelling a child leaves its parent intact.
+#[derive(Clone, Debug)]
+pub struct HarnessCancelToken {
+    tx: Arc<watch::Sender<bool>>,
+    rx: watch::Receiver<bool>,
+    parent: Option<Box<HarnessCancelToken>>,
+}
+
+impl Default for HarnessCancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HarnessCancelToken {
+    /// Creates an uncancelled root cancellation token.
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self {
+            tx: Arc::new(tx),
+            rx,
+            parent: None,
+        }
+    }
+
+    /// Triggers cancellation on this token and all descendant child tokens.
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    /// Returns `true` if this token or any ancestor token has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+            || self
+                .parent
+                .as_deref()
+                .is_some_and(HarnessCancelToken::is_cancelled)
+    }
+
+    /// Creates a child token that automatically cancels whenever `self` cancels.
+    pub fn child_token(&self) -> Self {
+        let (tx, rx) = watch::channel(self.is_cancelled());
+        let tx = Arc::new(tx);
+
+        if !self.is_cancelled() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let mut parent_rx = self.rx.clone();
+                let child_tx = Arc::clone(&tx);
+                handle.spawn(async move {
+                    while !*parent_rx.borrow() {
+                        if parent_rx.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = child_tx.send(true);
+                });
+            }
+        }
+
+        Self {
+            tx,
+            rx,
+            parent: Some(Box::new(self.clone())),
+        }
+    }
+
+    /// Waits asynchronously until this token (or any ancestor) is cancelled.
+    pub async fn cancelled(&mut self) {
+        while !self.is_cancelled() {
+            if self.rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Normalized live telemetry events emitted by both Native API and CLI harnesses into the World Graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HarnessEvent {
+    ThinkingDelta(String),
+    ToolStarted {
+        call_id: String,
+        tool_name: String,
+        activity_kind: ActivityKind,
+        summary: String,
+    },
+    ToolFinished {
+        call_id: String,
+        tool_name: String,
+        is_error: bool,
+    },
+    SubagentSpawned(WorldSubagent),
+    SubagentFinished {
+        subagent_id: SubagentId,
+        status: SessionState,
+    },
+    AssistantMessage(String),
+    ExternalSessionId(String),
+    PermissionPrompt {
+        prompt_id: String,
+        description: String,
+    },
+}
+
+/// Conversational role for prior turn messages passed to Native API runners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRole {
+    User,
+    Assistant,
+}
+
+/// A prior message in a multi-turn conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+}
+
+/// Input parameters for a single [`AgentRunner::run_turn`] execution.
+#[derive(Debug, Clone)]
+pub struct TurnRequest {
+    pub principal: McpSessionPrincipal,
+    /// Harness descriptor (`"api:anthropic/claude-..."`, `"cli:claude"`, etc.).
+    pub harness: String,
+    pub workspace_root: PathBuf,
+    pub system_preamble: String,
+    pub prompt: String,
+    pub history: Vec<ChatMessage>,
+    /// Prior external CLI session ID for `--resume` continuity (`T3.7`).
+    pub external_session_id: Option<String>,
+    /// Ephemeral `{{BS_SECRET:...}}` lease placeholder for Native API authentication (`T3.6`).
+    pub api_secret_lease: Option<String>,
+    /// Optional API base URL override (e.g., Ollama or test endpoint).
+    pub api_base_url: Option<String>,
+    /// Unix socket path for `BS_MCP_SOCK` passed to external CLI harnesses.
+    pub mcp_sock_path: Option<PathBuf>,
+    /// Per-session bearer token for `BS_MCP_TOKEN` passed to external CLI harnesses.
+    pub mcp_token: Option<String>,
+    /// Extra environment variables passed into sandboxed command invocations.
+    pub extra_env: HashMap<String, String>,
+    /// Additional paths explicitly denied inside sandboxed executions.
+    pub denied_paths: Vec<PathBuf>,
+    /// Whether sandboxed subprocesses may access the network.
+    pub allow_network_in_sandbox: bool,
+    /// Safety cap on sequential tool-calling iterations in a single turn.
+    pub max_tool_turns: usize,
+}
+
+impl TurnRequest {
+    /// Creates a [`TurnRequest`] with default limits and empty optional overrides.
+    pub fn new(
+        principal: McpSessionPrincipal,
+        harness: impl Into<String>,
+        workspace_root: impl Into<PathBuf>,
+        prompt: impl Into<String>,
+    ) -> Self {
+        Self {
+            principal,
+            harness: harness.into(),
+            workspace_root: workspace_root.into(),
+            system_preamble: String::new(),
+            prompt: prompt.into(),
+            history: Vec::new(),
+            external_session_id: None,
+            api_secret_lease: None,
+            api_base_url: None,
+            mcp_sock_path: None,
+            mcp_token: None,
+            extra_env: HashMap::new(),
+            denied_paths: Vec::new(),
+            allow_network_in_sandbox: false,
+            max_tool_turns: 16,
+        }
+    }
+}
+
+/// Final summary returned when [`AgentRunner::run_turn`] completes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnOutcome {
+    pub final_message: String,
+    pub external_session_id: Option<String>,
+    pub tool_calls_executed: usize,
+    pub cancelled: bool,
+}
+
+/// Object-safe async runner abstraction implemented by Native API and CLI harness backends.
+pub trait AgentRunner: Send + Sync {
+    /// Executes a single turn, streaming [`HarnessEvent`]s and honoring `cancel`.
+    fn run_turn<'a>(
+        &'a self,
+        req: TurnRequest,
+        events_tx: mpsc::Sender<HarnessEvent>,
+        cancel: HarnessCancelToken,
+    ) -> BoxFuture<'a, Result<TurnOutcome>>;
+}
+
+/// Maps built-in, Core MCP, and external CLI tool names to [`ActivityKind`] for spatial skins.
+pub fn activity_kind_for_tool(tool_name: &str, arguments: Option<&serde_json::Value>) -> ActivityKind {
+    // Strip Claude MCP prefix if present (e.g. `mcp__bot-swarm__group_chat.post`).
+    let normalized = tool_name
+        .strip_prefix("mcp__bot-swarm__")
+        .unwrap_or(tool_name);
+
+    match normalized {
+        "fs_read"
+        | "glob"
+        | "grep"
+        | "Read"
+        | "Glob"
+        | "Grep"
+        | "LS"
+        | "context.list_mounts"
+        | "context.search"
+        | "context.read"
+        | "memory.search"
+        | "swarm.environment_info"
+        | "swarm.list_bots"
+        | "session.list"
+        | "subagent.status"
+        | "workflow.list" => ActivityKind::Reading,
+
+        "fs_edit"
+        | "Edit"
+        | "Write"
+        | "MultiEdit"
+        | "NotebookEdit"
+        | "context.write_project_note"
+        | "memory.append"
+        | "workflow.define"
+        | "app.request_change" => ActivityKind::Editing,
+
+        "group_chat.read" | "group_chat.post" | "group_chat.ack_no_reply" => {
+            ActivityKind::Chatting
+        }
+
+        "session.spawn_task"
+        | "session.steer"
+        | "session.cancel"
+        | "subagent.spawn"
+        | "subagent.cancel"
+        | "workflow.run"
+        | "Task" => ActivityKind::Thinking,
+
+        "exec" | "Bash" | "command_execution" => classify_exec_activity(arguments),
+
+        _ => ActivityKind::RunningCli,
+    }
+}
+
+fn classify_exec_activity(arguments: Option<&serde_json::Value>) -> ActivityKind {
+    let cmd_text = arguments.and_then(|args| {
+        args.get("command")
+            .or_else(|| args.get("cmd"))
+            .or_else(|| args.get("program"))
+            .and_then(|v| v.as_str())
+    });
+
+    let Some(cmd) = cmd_text else {
+        return ActivityKind::RunningCli;
+    };
+
+    let lower = cmd.to_ascii_lowercase();
+    if lower.contains("git commit") || lower.contains("git merge") {
+        ActivityKind::Committing
+    } else if lower.contains("cargo test")
+        || lower.contains("pytest")
+        || lower.contains("npm test")
+        || lower.contains("vitest")
+        || lower.contains("jest")
+    {
+        ActivityKind::Testing
+    } else {
+        ActivityKind::RunningCli
+    }
+}

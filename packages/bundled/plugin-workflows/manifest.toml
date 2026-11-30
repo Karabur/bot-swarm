@@ -1,0 +1,13 @@
+id = "plugin-workflows"
+name = "Built-in Deterministic Workflows"
+description = "Provides the built-in Workflows catalog and deterministic step validation helpers."
+kind = "plugin"
+version = "0.1.0"
+api_version = 1
+entry = "plugin.ts"
+form_factors = ["desktop", "headless"]
+
+[permissions]
+exec = []
+net = []
+fs = []

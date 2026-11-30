@@ -1,0 +1,682 @@
+//! Persistent cron & interval trigger scheduler with OS sleep/wake catch-up (`T4.1`, `FR-U4`, `FR-U14`, `SEC-S2`).
+
+use crate::error::{CoreError, Result};
+use crate::scheduler::SessionScheduler;
+use crate::triggers::{dispatch_trigger_action, load_trusted_bot_manifest, WorkflowTriggerEvent};
+use bs_proto::{
+    BotId, BotManifest, CatchUpPolicy, NodeId, PolicyGate, ProjectId, SessionId, TriggerAction,
+    TriggerProvenance, TriggerSpec,
+};
+use bs_storage::{StorageDb, TimerCursorRecord};
+use chrono::{DateTime, TimeZone, Utc};
+use croner::Cron;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+use tokio::sync::broadcast;
+
+/// Wall-clock vs monotonic-clock divergence threshold indicating OS sleep/wake (`30s`).
+pub const SLEEP_JUMP_THRESHOLD_MS: i64 = 30_000;
+
+/// Controllable clock abstraction for deterministic scheduling & sleep/wake testing.
+pub trait Clock: Send + Sync {
+    /// Current wall-clock Unix epoch time in milliseconds.
+    fn now_ms(&self) -> i64;
+    /// Monotonically increasing process uptime in milliseconds (pauses during OS sleep).
+    fn monotonic_ms(&self) -> u64;
+}
+
+/// Production [`Clock`] backed by `Utc::now()` and `std::time::Instant`.
+#[derive(Debug)]
+pub struct SystemClock {
+    epoch: Instant,
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemClock {
+    /// Creates a [`SystemClock`] anchored at `Instant::now()`.
+    pub fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+        }
+    }
+}
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        Utc::now().timestamp_millis()
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+}
+
+/// Deterministic controllable [`Clock`] for unit tests (including simulated laptop sleep jumps).
+#[derive(Debug)]
+pub struct ManualTestClock {
+    wall_ms: AtomicI64,
+    monotonic_ms: AtomicU64,
+}
+
+impl ManualTestClock {
+    /// Creates a [`ManualTestClock`] initialized at `initial_wall_ms` and `0` monotonic ms.
+    pub fn new(initial_wall_ms: i64) -> Self {
+        Self {
+            wall_ms: AtomicI64::new(initial_wall_ms),
+            monotonic_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Advances both wall clock and monotonic clock together (normal awake elapsed time).
+    pub fn advance_ms(&self, delta_ms: i64) {
+        self.wall_ms.fetch_add(delta_ms, Ordering::SeqCst);
+        if delta_ms > 0 {
+            self.monotonic_ms
+                .fetch_add(delta_ms as u64, Ordering::SeqCst);
+        }
+    }
+
+    /// Simulates OS sleep: advances `wall_ms` by `sleep_ms` while `monotonic_ms` stays unchanged.
+    pub fn simulate_sleep_ms(&self, sleep_ms: i64) {
+        self.wall_ms.fetch_add(sleep_ms, Ordering::SeqCst);
+    }
+
+    /// Sets the wall clock directly.
+    pub fn set_wall_ms(&self, wall_ms: i64) {
+        self.wall_ms.store(wall_ms, Ordering::SeqCst);
+    }
+
+    /// Sets the monotonic clock directly.
+    pub fn set_monotonic_ms(&self, monotonic_ms: u64) {
+        self.monotonic_ms.store(monotonic_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualTestClock {
+    fn now_ms(&self) -> i64 {
+        self.wall_ms.load(Ordering::SeqCst)
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        self.monotonic_ms.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ParsedSchedule {
+    Cron { expr: String, parsed: Box<Cron> },
+    Interval { interval_ms: i64 },
+}
+
+impl ParsedSchedule {
+    fn next_fire_after(&self, after_ms: i64) -> Result<i64> {
+        match self {
+            Self::Cron { parsed, .. } => {
+                let dt: DateTime<Utc> = Utc
+                    .timestamp_millis_opt(after_ms)
+                    .single()
+                    .ok_or_else(|| {
+                        CoreError::InvalidSchedule(format!("invalid timestamp {after_ms}"))
+                    })?;
+                let next = parsed
+                    .find_next_occurrence(&dt, false)
+                    .map_err(|err| CoreError::InvalidSchedule(err.to_string()))?;
+                Ok(next.timestamp_millis())
+            }
+            Self::Interval { interval_ms } => Ok(after_ms.saturating_add(*interval_ms)),
+        }
+    }
+
+    fn summary(&self) -> String {
+        match self {
+            Self::Cron { expr, .. } => format!("cron:{expr}"),
+            Self::Interval { interval_ms } => format!("interval:{}s", interval_ms / 1000),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RegisteredTimerTrigger {
+    trigger_key: String,
+    project_id: Option<ProjectId>,
+    bot_id: BotId,
+    schedule: ParsedSchedule,
+    catch_up: CatchUpPolicy,
+    action: TriggerAction,
+}
+
+#[derive(Debug, Default)]
+struct TickWatermark {
+    last_wall_ms: Option<i64>,
+    last_mono_ms: Option<u64>,
+}
+
+/// Persistent cron & interval scheduler backed by `timer_cursors` (`WorkflowsRepo`),
+/// `ConfigTrustVerifier` (`SEC-S2`), OS sleep/wake catch-up policies, and a global `paused` flag.
+pub struct TriggerScheduler {
+    node_id: NodeId,
+    db: StorageDb,
+    scheduler: Arc<SessionScheduler>,
+    policy_gate: Arc<dyn PolicyGate>,
+    clock: Arc<dyn Clock>,
+    paused: Arc<AtomicBool>,
+    triggers: RwLock<HashMap<String, RegisteredTimerTrigger>>,
+    watermark: Mutex<TickWatermark>,
+    workflow_tx: broadcast::Sender<WorkflowTriggerEvent>,
+}
+
+impl std::fmt::Debug for TriggerScheduler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TriggerScheduler")
+            .field("node_id", &self.node_id)
+            .field("paused", &self.paused.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl TriggerScheduler {
+    /// Creates a new [`TriggerScheduler`] sharing `paused` and `clock`.
+    pub fn new(
+        node_id: NodeId,
+        db: StorageDb,
+        scheduler: Arc<SessionScheduler>,
+        policy_gate: Arc<dyn PolicyGate>,
+        clock: Arc<dyn Clock>,
+        paused: Arc<AtomicBool>,
+    ) -> Self {
+        let (workflow_tx, _) = broadcast::channel(128);
+        Self {
+            node_id,
+            db,
+            scheduler,
+            policy_gate,
+            clock,
+            paused,
+            triggers: RwLock::new(HashMap::new()),
+            watermark: Mutex::new(TickWatermark::default()),
+            workflow_tx,
+        }
+    }
+
+    /// Returns a clone of the shared *Pause All Bots & Triggers* atomic flag (`FR-U14`).
+    pub fn paused_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.paused)
+    }
+
+    /// Sets the global pause state (`FR-U14`).
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
+
+    /// Returns `true` if triggers are globally paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Subscribes to deterministic workflow trigger dispatches.
+    pub fn subscribe_workflows(&self) -> broadcast::Receiver<WorkflowTriggerEvent> {
+        self.workflow_tx.subscribe()
+    }
+
+    /// Loads `[[triggers]]` (`TriggerSpec::Timer`) from `bot_toml_path` ONLY when
+    /// `ConfigTrustVerifier::verify_file` returns `TrustStatus::Trusted` (`SEC-S2`).
+    ///
+    /// Returns `Ok(false)` and removes any prior triggers for `(project_id, bot_id)` if untrusted.
+    pub async fn load_bot_manifest(
+        &self,
+        project_id: Option<ProjectId>,
+        bot_id: BotId,
+        bot_toml_path: &Path,
+    ) -> Result<bool> {
+        let Some(manifest) = load_trusted_bot_manifest(&self.db, bot_toml_path).await? else {
+            self.remove_bot_triggers(project_id.as_ref(), &bot_id);
+            return Ok(false);
+        };
+        self.register_trusted_manifest(project_id, bot_id, &manifest)
+            .await?;
+        Ok(true)
+    }
+
+    /// Registers all `TriggerSpec::Timer` entries from a verified-trusted [`BotManifest`]
+    /// and ensures each has an initialized [`TimerCursorRecord`] in SQLite.
+    pub async fn register_trusted_manifest(
+        &self,
+        project_id: Option<ProjectId>,
+        bot_id: BotId,
+        manifest: &BotManifest,
+    ) -> Result<usize> {
+        self.remove_bot_triggers(project_id.as_ref(), &bot_id);
+        let now_ms = self.clock.now_ms();
+        let mut new_triggers = Vec::new();
+
+        for (idx, spec) in manifest.triggers.iter().enumerate() {
+            if let TriggerSpec::Timer {
+                id,
+                cron,
+                interval_sec,
+                catch_up,
+                action,
+            } = spec
+            {
+                let schedule = parse_timer_schedule(cron.as_deref(), *interval_sec)?;
+                let suffix = id.clone().unwrap_or_else(|| format!("timer_{idx}"));
+                let scope = project_id
+                    .as_ref()
+                    .map(|p| p.as_str())
+                    .unwrap_or("global");
+                let trigger_key = format!("timer:{scope}:{bot_id}:{suffix}");
+
+                if self
+                    .db
+                    .workflows()
+                    .get_timer_cursor(&trigger_key)
+                    .await?
+                    .is_none()
+                {
+                    let next_fire_ms = schedule.next_fire_after(now_ms)?;
+                    self.db
+                        .workflows()
+                        .upsert_timer_cursor(&TimerCursorRecord {
+                            trigger_key: trigger_key.clone(),
+                            last_fired_ms: 0,
+                            next_fire_ms,
+                        })
+                        .await?;
+                }
+
+                new_triggers.push(RegisteredTimerTrigger {
+                    trigger_key,
+                    project_id: project_id.clone(),
+                    bot_id: bot_id.clone(),
+                    schedule,
+                    catch_up: *catch_up,
+                    action: action.clone(),
+                });
+            }
+        }
+
+        let count = new_triggers.len();
+        {
+            let mut guard = self
+                .triggers
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for t in new_triggers {
+                guard.insert(t.trigger_key.clone(), t);
+            }
+        }
+
+        Ok(count)
+    }
+
+    /// Removes all timer triggers registered for `(project_id, bot_id)`.
+    pub fn remove_bot_triggers(&self, project_id: Option<&ProjectId>, bot_id: &BotId) {
+        let mut guard = self
+            .triggers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, t| !(t.project_id.as_ref() == project_id && &t.bot_id == bot_id));
+    }
+
+    /// Evaluates all registered timer triggers at the current clock reading, persisting updated
+    /// cursors and applying `CatchUpPolicy` when OS sleep/wake jumps are detected.
+    pub async fn tick(&self) -> Result<Vec<SessionId>> {
+        let now_ms = self.clock.now_ms();
+        let mono_ms = self.clock.monotonic_ms();
+
+        let wake_detected = {
+            let mut wm = self
+                .watermark
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let jumped = match (wm.last_wall_ms, wm.last_mono_ms) {
+                (Some(prev_wall), Some(prev_mono)) => {
+                    let wall_delta = now_ms.saturating_sub(prev_wall);
+                    let mono_delta = mono_ms.saturating_sub(prev_mono) as i64;
+                    wall_delta.saturating_sub(mono_delta) > SLEEP_JUMP_THRESHOLD_MS
+                }
+                _ => false,
+            };
+            wm.last_wall_ms = Some(now_ms);
+            wm.last_mono_ms = Some(mono_ms);
+            jumped
+        };
+
+        if self.is_paused() {
+            return Ok(Vec::new());
+        }
+
+        let registered: Vec<RegisteredTimerTrigger> = {
+            let guard = self
+                .triggers
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.values().cloned().collect()
+        };
+
+        let mut spawned = Vec::new();
+        for trig in registered {
+            let cursor = match self
+                .db
+                .workflows()
+                .get_timer_cursor(&trig.trigger_key)
+                .await?
+            {
+                Some(c) => c,
+                None => {
+                    let next_fire_ms = trig.schedule.next_fire_after(now_ms)?;
+                    let init = TimerCursorRecord {
+                        trigger_key: trig.trigger_key.clone(),
+                        last_fired_ms: 0,
+                        next_fire_ms,
+                    };
+                    self.db.workflows().upsert_timer_cursor(&init).await?;
+                    init
+                }
+            };
+
+            if now_ms < cursor.next_fire_ms {
+                continue;
+            }
+
+            // Compute next future fire slot strictly > now_ms (never replaying missed back-to-back ticks).
+            let next_future_ms = trig.schedule.next_fire_after(now_ms)?;
+
+            let missed_multiple_or_slept =
+                wake_detected || now_ms.saturating_sub(cursor.next_fire_ms) > SLEEP_JUMP_THRESHOLD_MS;
+
+            if trig.catch_up == CatchUpPolicy::SkipMissed && missed_multiple_or_slept {
+                self.db
+                    .workflows()
+                    .upsert_timer_cursor(&TimerCursorRecord {
+                        trigger_key: trig.trigger_key.clone(),
+                        last_fired_ms: cursor.last_fired_ms,
+                        next_fire_ms: next_future_ms,
+                    })
+                    .await?;
+                continue;
+            }
+
+            // CatchUpPolicy::RunOnceOnWake (or normal due tick): fire at most 1 automation session
+            // and advance `next_fire_ms` strictly into the future.
+            self.db
+                .workflows()
+                .upsert_timer_cursor(&TimerCursorRecord {
+                    trigger_key: trig.trigger_key.clone(),
+                    last_fired_ms: now_ms,
+                    next_fire_ms: next_future_ms,
+                })
+                .await?;
+
+            let summary = trig.schedule.summary();
+            let session_id = dispatch_trigger_action(
+                &self.node_id,
+                &self.scheduler,
+                self.policy_gate.as_ref(),
+                Some(&self.workflow_tx),
+                trig.project_id,
+                trig.bot_id,
+                summary.clone(),
+                format!("Scheduled: {summary}"),
+                TriggerProvenance::Timer,
+                &trig.action,
+                None,
+            )
+            .await?;
+
+            spawned.push(session_id);
+        }
+
+        Ok(spawned)
+    }
+
+    /// Runs a periodic background polling loop checking timers every `poll_interval`.
+    pub fn spawn_loop(
+        self: &Arc<Self>,
+        poll_interval: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(poll_interval);
+            loop {
+                ticker.tick().await;
+                if let Err(err) = this.tick().await {
+                    tracing::warn!(error = %err, "trigger scheduler tick failed");
+                }
+            }
+        })
+    }
+}
+
+fn parse_timer_schedule(cron: Option<&str>, interval_sec: Option<u64>) -> Result<ParsedSchedule> {
+    if let Some(expr) = cron {
+        let parsed = Cron::new(expr)
+            .parse()
+            .map_err(|err| CoreError::InvalidSchedule(format!("invalid cron `{expr}`: {err}")))?;
+        return Ok(ParsedSchedule::Cron {
+            expr: expr.to_owned(),
+            parsed: Box::new(parsed),
+        });
+    }
+    if let Some(sec) = interval_sec {
+        if sec == 0 {
+            return Err(CoreError::InvalidSchedule(
+                "interval_sec must be greater than 0".to_owned(),
+            ));
+        }
+        return Ok(ParsedSchedule::Interval {
+            interval_ms: (sec as i64).saturating_mul(1000),
+        });
+    }
+    Err(CoreError::InvalidSchedule(
+        "timer trigger must specify either `cron` or `interval_sec`".to_owned(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy_gate::AllowAllV1PolicyGate;
+    use crate::scheduler::{BoxFuture, CancellationToken, SessionExecutor, SessionTurnContext, SessionTurnResult};
+    use crate::world_hub::WorldHub;
+    use anyhow::Result;
+    use bs_proto::{BotManifest, SessionKind, SessionState};
+    use bs_sandbox::WorktreeManager;
+    use bs_storage::ConfigTrustVerifier;
+    use tempfile::TempDir;
+
+    struct NoopExecutor;
+
+    impl SessionExecutor for NoopExecutor {
+        fn execute_turn(
+            &self,
+            ctx: SessionTurnContext,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, crate::error::Result<SessionTurnResult>> {
+            Box::pin(async move {
+                Ok(SessionTurnResult::completed(format!("ok: {}", ctx.title)))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn six_hour_sleep_fires_once_on_wake_and_ignores_untrusted_bot_toml() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let exec = Arc::new(NoopExecutor);
+        let sess_sched = Arc::new(SessionScheduler::new(
+            node_id.clone(),
+            db.clone(),
+            Arc::clone(&hub),
+            gate.clone(),
+            exec,
+            Arc::new(WorktreeManager::new()),
+        ));
+
+        // 2026-01-01 00:00:00 UTC
+        let start_ms = 1_767_225_600_000i64;
+        let clock = Arc::new(ManualTestClock::new(start_ms));
+        let paused = Arc::new(AtomicBool::new(false));
+        let trig_sched = TriggerScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&sess_sched),
+            gate,
+            clock.clone(),
+            Arc::clone(&paused),
+        );
+
+        let bot_id = BotId::new("bot_cron");
+        let bot_toml = dir.path().join("bot.toml");
+        let toml_raw = r#"
+name = "CronBot"
+harness = "claude"
+
+[[triggers]]
+id = "quarter_hourly"
+kind = "timer"
+cron = "*/15 * * * *"
+catch_up = "run_once_on_wake"
+action = { session_prompt = "Run 15m check" }
+"#;
+        tokio::fs::write(&bot_toml, toml_raw).await?;
+
+        // 1. Untrusted bot.toml MUST NOT register triggers (SEC-S2).
+        let loaded_untrusted = trig_sched
+            .load_bot_manifest(None, bot_id.clone(), &bot_toml)
+            .await?;
+        assert!(!loaded_untrusted);
+        assert!(trig_sched.tick().await?.is_empty());
+
+        // 2. Trust bot.toml -> triggers load and initialize timer cursor at +15m.
+        ConfigTrustVerifier::trust_file(&db, &bot_toml, "user").await?;
+        let loaded_trusted = trig_sched
+            .load_bot_manifest(None, bot_id.clone(), &bot_toml)
+            .await?;
+        assert!(loaded_trusted);
+
+        // Initial tick before 15m fires 0 sessions.
+        assert!(trig_sched.tick().await?.is_empty());
+
+        // 3. Simulate 6-hour laptop sleep (24 missed 15m intervals!).
+        let six_hours_ms = 6 * 60 * 60 * 1000;
+        clock.simulate_sleep_ms(six_hours_ms);
+
+        let fired = trig_sched.tick().await?;
+        assert_eq!(fired.len(), 1, "RunOnceOnWake must fire exactly 1 session");
+
+        let cursor = db
+            .workflows()
+            .get_timer_cursor("timer:global:bot_cron:quarter_hourly")
+            .await?
+            .expect("cursor persisted");
+        assert_eq!(cursor.last_fired_ms, start_ms + six_hours_ms);
+        assert!(
+            cursor.next_fire_ms > start_ms + six_hours_ms,
+            "next_fire_ms must advance strictly into the future"
+        );
+
+        let sess = db
+            .sessions()
+            .get_session(&fired[0])
+            .await?
+            .expect("session created");
+        assert_eq!(sess.kind, SessionKind::Automation);
+        assert_eq!(sess.trigger_provenance, Some(TriggerProvenance::Timer));
+
+        // Immediate subsequent tick does not fire again.
+        assert!(trig_sched.tick().await?.is_empty());
+
+        // 4. Global paused flag suppresses firing even when next_fire_ms arrives.
+        paused.store(true, Ordering::SeqCst);
+        clock.advance_ms(20 * 60 * 1000);
+        assert!(trig_sched.tick().await?.is_empty());
+
+        // 5. External modification makes bot.toml UntrustedModified -> triggers removed.
+        paused.store(false, Ordering::SeqCst);
+        tokio::fs::write(&bot_toml, format!("{toml_raw}\n# tampered\n")).await?;
+        assert!(
+            !trig_sched
+                .load_bot_manifest(None, bot_id.clone(), &bot_toml)
+                .await?
+        );
+        assert!(trig_sched.tick().await?.is_empty());
+
+        // Silence unused SessionState import check in test scope.
+        let _ = SessionState::Completed;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skip_missed_policy_advances_cursor_without_firing_after_sleep() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let sess_sched = Arc::new(SessionScheduler::new(
+            node_id.clone(),
+            db.clone(),
+            hub,
+            gate.clone(),
+            Arc::new(NoopExecutor),
+            Arc::new(WorktreeManager::new()),
+        ));
+
+        let clock = Arc::new(ManualTestClock::new(1_767_225_600_000));
+        let paused = Arc::new(AtomicBool::new(false));
+        let trig_sched = TriggerScheduler::new(
+            node_id,
+            db.clone(),
+            sess_sched,
+            gate,
+            clock.clone(),
+            paused,
+        );
+
+        let manifest = BotManifest {
+            id: Some(BotId::new("bot_skip")),
+            name: "SkipBot".to_owned(),
+            role: None,
+            harness: "claude".to_owned(),
+            max_concurrent_sessions: 2,
+            triggers: vec![TriggerSpec::Timer {
+                id: Some("interval_5m".to_owned()),
+                cron: None,
+                interval_sec: Some(300),
+                catch_up: CatchUpPolicy::SkipMissed,
+                action: TriggerAction::SessionPrompt {
+                    session_prompt: "ping".to_owned(),
+                },
+            }],
+            allowed_secrets: Vec::new(),
+        };
+        trig_sched
+            .register_trusted_manifest(None, BotId::new("bot_skip"), &manifest)
+            .await?;
+
+        assert!(trig_sched.tick().await?.is_empty());
+        clock.simulate_sleep_ms(3_600_000);
+        let fired = trig_sched.tick().await?;
+        assert!(fired.is_empty(), "SkipMissed must not fire catch-up session");
+
+        let cursor = db
+            .workflows()
+            .get_timer_cursor("timer:global:bot_skip:interval_5m")
+            .await?
+            .expect("cursor exists");
+        assert!(cursor.next_fire_ms > clock.now_ms());
+        Ok(())
+    }
+}

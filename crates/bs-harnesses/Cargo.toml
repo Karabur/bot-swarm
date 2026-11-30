@@ -4,8 +4,27 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
-bs-proto.workspace = true
-
 [lints]
 workspace = true
+
+[dependencies]
+bs-mcp.workspace = true
+bs-proto.workspace = true
+bs-sandbox.workspace = true
+bs-vault.workspace = true
+futures-util.workspace = true
+globset.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+http.workspace = true
+tempfile.workspace = true

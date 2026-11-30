@@ -1,0 +1,460 @@
+//! Native LLM API streaming tool-calling agent loop (`T3.6`, `FR-S7`, `SEC-U3`, `SEC-U4`).
+
+pub mod anthropic;
+pub mod builtin_tools;
+pub mod gemini;
+pub mod openai_compat;
+
+use crate::api_runner::builtin_tools::{
+    builtin_tool_definitions, execute_builtin_tool, is_builtin_tool, BuiltinToolContext,
+};
+use crate::error::{HarnessError, Result};
+use crate::runner::{
+    activity_kind_for_tool, BoxFuture, ChatRole, HarnessCancelToken, HarnessEvent, TurnOutcome,
+    TurnRequest, AgentRunner,
+};
+use crate::subagents::SubagentManager;
+use bs_mcp::{
+    dispatch_tool_call, list_tools_for_principal, CallToolParams, CallToolResult, CoreMcpBackend,
+    McpContent, McpSessionPrincipal, McpToolDefinition, TOOL_SUBAGENT_CANCEL, TOOL_SUBAGENT_SPAWN,
+    TOOL_SUBAGENT_STATUS,
+};
+use bs_proto::{PolicyAction, PolicyDecision, PolicyGate, SubagentId};
+use bs_sandbox::SandboxRunner;
+use bs_vault::{SecretScrubber, VaultHttpClient};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+/// Parsed provider and model extracted from `"api:<provider>/<model>"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiProviderKind {
+    Anthropic { model: String },
+    OpenAi { model: String },
+    Gemini { model: String },
+    Ollama { model: String },
+}
+
+/// Parses `"api:anthropic/<model>"`, `"api:openai/<model>"`, `"api:gemini/<model>"`, or `"api:ollama/<model>"`.
+pub fn parse_api_harness_spec(spec: &str) -> Result<ApiProviderKind> {
+    let rest = spec.strip_prefix("api:").ok_or_else(|| {
+        HarnessError::InvalidHarnessSpec(format!(
+            "API harness spec must start with `api:`, got `{spec}`"
+        ))
+    })?;
+    let (provider, model) = rest.split_once('/').ok_or_else(|| {
+        HarnessError::InvalidHarnessSpec(format!(
+            "API harness spec must be `api:<provider>/<model>`, got `{spec}`"
+        ))
+    })?;
+    if model.trim().is_empty() {
+        return Err(HarnessError::InvalidHarnessSpec(format!(
+            "API harness spec missing model name: `{spec}`"
+        )));
+    }
+    match provider {
+        "anthropic" => Ok(ApiProviderKind::Anthropic {
+            model: model.to_owned(),
+        }),
+        "openai" => Ok(ApiProviderKind::OpenAi {
+            model: model.to_owned(),
+        }),
+        "gemini" => Ok(ApiProviderKind::Gemini {
+            model: model.to_owned(),
+        }),
+        "ollama" => Ok(ApiProviderKind::Ollama {
+            model: model.to_owned(),
+        }),
+        other => Err(HarnessError::InvalidHarnessSpec(format!(
+            "unsupported API provider `{other}` in `{spec}`"
+        ))),
+    }
+}
+
+/// Normalized conversation item exchanged with provider adapters.
+#[derive(Debug, Clone)]
+pub enum ApiTurnMessage {
+    User(String),
+    Assistant {
+        text: String,
+        tool_calls: Vec<ApiToolCall>,
+    },
+    ToolResult {
+        tool_call_id: String,
+        tool_name: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
+/// Normalized tool invocation requested by an LLM provider.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// Normalized parsed completion from an LLM provider turn.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ApiProviderResponse {
+    pub thinking: Vec<String>,
+    pub text: String,
+    pub tool_calls: Vec<ApiToolCall>,
+}
+
+/// Native HTTP/SSE tool-calling [`AgentRunner`] backed by [`VaultHttpClient`],
+/// [`SandboxRunner`], [`SecretScrubber`], and [`CoreMcpBackend`].
+pub struct ApiAgentRunner {
+    http_client: Arc<VaultHttpClient>,
+    policy_gate: Arc<dyn PolicyGate>,
+    sandbox_runner: Arc<dyn SandboxRunner>,
+    scrubber: Arc<SecretScrubber>,
+    mcp_backend: Arc<dyn CoreMcpBackend>,
+    subagent_manager: Option<Arc<SubagentManager>>,
+}
+
+impl ApiAgentRunner {
+    /// Creates a new [`ApiAgentRunner`] without an optional direct [`SubagentManager`].
+    pub fn new(
+        http_client: Arc<VaultHttpClient>,
+        policy_gate: Arc<dyn PolicyGate>,
+        sandbox_runner: Arc<dyn SandboxRunner>,
+        scrubber: Arc<SecretScrubber>,
+        mcp_backend: Arc<dyn CoreMcpBackend>,
+    ) -> Self {
+        Self {
+            http_client,
+            policy_gate,
+            sandbox_runner,
+            scrubber,
+            mcp_backend,
+            subagent_manager: None,
+        }
+    }
+
+    /// Attaches a [`SubagentManager`] to handle `subagent.*` tool calls directly.
+    pub fn with_subagent_manager(mut self, subagents: Arc<SubagentManager>) -> Self {
+        self.subagent_manager = Some(subagents);
+        self
+    }
+
+    async fn execute_tool(
+        &self,
+        req: &TurnRequest,
+        call: &ApiToolCall,
+        events_tx: &mpsc::Sender<HarnessEvent>,
+        cancel: &HarnessCancelToken,
+    ) -> Result<CallToolResult> {
+        if is_builtin_tool(&call.name) {
+            let ctx = BuiltinToolContext {
+                workspace_root: &req.workspace_root,
+                principal: &req.principal,
+                policy_gate: self.policy_gate.as_ref(),
+                sandbox_runner: self.sandbox_runner.as_ref(),
+                scrubber: &self.scrubber,
+                denied_paths: &req.denied_paths,
+                extra_env: &req.extra_env,
+                allow_network: req.allow_network_in_sandbox,
+            };
+            return execute_builtin_tool(&ctx, &call.name, call.arguments.clone()).await;
+        }
+
+        if let Some(ref mgr) = self.subagent_manager {
+            if matches!(
+                call.name.as_str(),
+                TOOL_SUBAGENT_SPAWN | TOOL_SUBAGENT_STATUS | TOOL_SUBAGENT_CANCEL
+            ) {
+                return self
+                    .execute_subagent_tool(mgr, &req.principal, call, events_tx, cancel)
+                    .await;
+            }
+        }
+
+        let res = dispatch_tool_call(
+            self.mcp_backend.as_ref(),
+            self.policy_gate.as_ref(),
+            &req.principal,
+            CallToolParams {
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+                meta: None,
+            },
+        )
+        .await?;
+        Ok(res)
+    }
+
+    async fn execute_subagent_tool(
+        &self,
+        mgr: &SubagentManager,
+        principal: &McpSessionPrincipal,
+        call: &ApiToolCall,
+        events_tx: &mpsc::Sender<HarnessEvent>,
+        cancel: &HarnessCancelToken,
+    ) -> Result<CallToolResult> {
+        match self.policy_gate.check(
+            &principal.to_policy_context(),
+            &PolicyAction::ToolCall {
+                tool_name: call.name.clone(),
+            },
+        ) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::Deny { reason } => return Err(HarnessError::PolicyDenied(reason)),
+            PolicyDecision::RequireUserApproval { prompt } => {
+                return Err(HarnessError::PolicyDenied(format!(
+                    "user approval required: {prompt}"
+                )));
+            }
+        }
+
+        #[derive(Deserialize)]
+        struct SpawnArgs {
+            role: String,
+            prompt: String,
+            #[serde(default)]
+            parent_subagent_id: Option<SubagentId>,
+        }
+        #[derive(Deserialize)]
+        struct StatusArgs {
+            #[serde(default)]
+            subagent_id: Option<SubagentId>,
+        }
+        #[derive(Deserialize)]
+        struct CancelArgs {
+            subagent_id: SubagentId,
+        }
+
+        match call.name.as_str() {
+            TOOL_SUBAGENT_SPAWN => {
+                let args: SpawnArgs = serde_json::from_value(call.arguments.clone())?;
+                let (id, output) = mgr
+                    .spawn_and_await(
+                        principal,
+                        args.parent_subagent_id,
+                        args.role,
+                        args.prompt,
+                        cancel,
+                        events_tx.clone(),
+                    )
+                    .await?;
+                Ok(CallToolResult::json(&json!({
+                    "subagent_id": id,
+                    "output": output,
+                }))?)
+            }
+            TOOL_SUBAGENT_STATUS => {
+                let args: StatusArgs = if call.arguments.is_null() {
+                    StatusArgs { subagent_id: None }
+                } else {
+                    serde_json::from_value(call.arguments.clone())?
+                };
+                let items = mgr.status(args.subagent_id.as_ref());
+                Ok(CallToolResult::json(&json!({ "subagents": items }))?)
+            }
+            TOOL_SUBAGENT_CANCEL => {
+                let args: CancelArgs = serde_json::from_value(call.arguments.clone())?;
+                let cancelled = mgr.cancel_subagent(&args.subagent_id);
+                Ok(CallToolResult::json(&json!({ "cancelled": cancelled }))?)
+            }
+            other => Err(HarnessError::ToolExecution(format!(
+                "unsupported subagent tool `{other}`"
+            ))),
+        }
+    }
+}
+
+impl AgentRunner for ApiAgentRunner {
+    fn run_turn<'a>(
+        &'a self,
+        req: TurnRequest,
+        events_tx: mpsc::Sender<HarnessEvent>,
+        mut cancel: HarnessCancelToken,
+    ) -> BoxFuture<'a, Result<TurnOutcome>> {
+        Box::pin(async move {
+            let provider = parse_api_harness_spec(&req.harness)?;
+            let mut tools: Vec<McpToolDefinition> = builtin_tool_definitions();
+            tools.extend(list_tools_for_principal(
+                self.mcp_backend.as_ref(),
+                &req.principal,
+            ));
+
+            let mut messages: Vec<ApiTurnMessage> = req
+                .history
+                .iter()
+                .map(|m| match m.role {
+                    ChatRole::User => ApiTurnMessage::User(m.content.clone()),
+                    ChatRole::Assistant => ApiTurnMessage::Assistant {
+                        text: m.content.clone(),
+                        tool_calls: Vec::new(),
+                    },
+                })
+                .collect();
+            messages.push(ApiTurnMessage::User(req.prompt.clone()));
+
+            let max_turns = req.max_tool_turns.max(1);
+            let mut tool_calls_executed = 0usize;
+
+            for _turn_idx in 0..max_turns {
+                if cancel.is_cancelled() {
+                    return Err(HarnessError::Cancelled);
+                }
+
+                let http_req = match &provider {
+                    ApiProviderKind::Anthropic { model } => anthropic::build_request(
+                        model,
+                        req.api_base_url.as_deref(),
+                        req.api_secret_lease.as_deref(),
+                        &req.system_preamble,
+                        &messages,
+                        &tools,
+                    )?,
+                    ApiProviderKind::OpenAi { model } => openai_compat::build_request(
+                        model,
+                        req.api_base_url.as_deref(),
+                        false,
+                        req.api_secret_lease.as_deref(),
+                        &req.system_preamble,
+                        &messages,
+                        &tools,
+                    )?,
+                    ApiProviderKind::Ollama { model } => openai_compat::build_request(
+                        model,
+                        req.api_base_url.as_deref(),
+                        true,
+                        req.api_secret_lease.as_deref(),
+                        &req.system_preamble,
+                        &messages,
+                        &tools,
+                    )?,
+                    ApiProviderKind::Gemini { model } => gemini::build_request(
+                        model,
+                        req.api_base_url.as_deref(),
+                        req.api_secret_lease.as_deref(),
+                        &req.system_preamble,
+                        &messages,
+                        &tools,
+                    )?,
+                };
+
+                let resp = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(HarnessError::Cancelled),
+                    sent = self.http_client.send(&req.principal.session_id, http_req) => sent?,
+                };
+
+                if !resp.status.is_success() {
+                    let body_err = self
+                        .scrubber
+                        .scrub_str(&String::from_utf8_lossy(&resp.body));
+                    return Err(HarnessError::Http(format!(
+                        "provider returned HTTP {}: {body_err}",
+                        resp.status
+                    )));
+                }
+
+                let parsed = match &provider {
+                    ApiProviderKind::Anthropic { .. } => anthropic::parse_response(&resp.body)?,
+                    ApiProviderKind::OpenAi { .. } | ApiProviderKind::Ollama { .. } => {
+                        openai_compat::parse_response(&resp.body)?
+                    }
+                    ApiProviderKind::Gemini { .. } => gemini::parse_response(&resp.body)?,
+                };
+
+                for thought in &parsed.thinking {
+                    let _ = events_tx
+                        .send(HarnessEvent::ThinkingDelta(thought.clone()))
+                        .await;
+                }
+
+                if parsed.tool_calls.is_empty() {
+                    let final_text = self.scrubber.scrub_str(&parsed.text);
+                    let _ = events_tx
+                        .send(HarnessEvent::AssistantMessage(final_text.clone()))
+                        .await;
+                    return Ok(TurnOutcome {
+                        final_message: final_text,
+                        external_session_id: None,
+                        tool_calls_executed,
+                        cancelled: false,
+                    });
+                }
+
+                messages.push(ApiTurnMessage::Assistant {
+                    text: parsed.text.clone(),
+                    tool_calls: parsed.tool_calls.clone(),
+                });
+
+                for call in &parsed.tool_calls {
+                    if cancel.is_cancelled() {
+                        return Err(HarnessError::Cancelled);
+                    }
+
+                    let activity_kind = activity_kind_for_tool(&call.name, Some(&call.arguments));
+                    let summary = format_tool_summary(&call.name, &call.arguments);
+                    let _ = events_tx
+                        .send(HarnessEvent::ToolStarted {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            activity_kind,
+                            summary,
+                        })
+                        .await;
+
+                    let outcome = self.execute_tool(&req, call, &events_tx, &cancel).await;
+                    tool_calls_executed += 1;
+
+                    let (content, is_error) = match outcome {
+                        Ok(res) => {
+                            let text = flatten_call_result(&res);
+                            (self.scrubber.scrub_str(&text), res.is_error)
+                        }
+                        Err(HarnessError::Cancelled) => return Err(HarnessError::Cancelled),
+                        Err(err) => (self.scrubber.scrub_str(&err.to_string()), true),
+                    };
+
+                    let _ = events_tx
+                        .send(HarnessEvent::ToolFinished {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            is_error,
+                        })
+                        .await;
+
+                    messages.push(ApiTurnMessage::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        content,
+                        is_error,
+                    });
+                }
+            }
+
+            Err(HarnessError::ToolExecution(format!(
+                "exceeded max_tool_turns ({max_turns}) without final assistant response"
+            )))
+        })
+    }
+}
+
+fn format_tool_summary(name: &str, args: &Value) -> String {
+    let detail = args
+        .get("path")
+        .or_else(|| args.get("program"))
+        .or_else(|| args.get("pattern"))
+        .or_else(|| args.get("channel_id"))
+        .and_then(|v| v.as_str());
+    match detail {
+        Some(d) => format!("{name}({d})"),
+        None => name.to_owned(),
+    }
+}
+
+fn flatten_call_result(res: &CallToolResult) -> String {
+    res.content
+        .iter()
+        .map(|McpContent::Text { text }| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}

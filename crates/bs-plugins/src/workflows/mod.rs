@@ -1,0 +1,16 @@
+//! Built-in deterministic workflows schema, durable SQLite journal, and execution engine (`T5.3`).
+
+pub mod engine;
+pub mod journal;
+pub mod schema;
+
+pub use engine::{
+    define_workflow_in_dir, find_workflow_in_dirs, list_workflows_in_dirs,
+    register_workflows_catalog, WorkflowEngine, WorkflowEvent, WorkflowExecContext,
+    WorkflowRunOutcome,
+};
+pub use journal::{WorkflowJournal, WorkflowRunState, WorkflowRunStatus};
+pub use schema::{
+    ConditionExpr, StepExecutionOutput, WorkflowEvalContext, WorkflowSpec, WorkflowStepSpec,
+    DEFAULT_MAX_LOOP_ITERATIONS, DEFAULT_STEP_TIMEOUT_SEC, HARD_MAX_LOOP_ITERATIONS,
+};

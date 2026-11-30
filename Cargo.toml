@@ -54,14 +54,32 @@ hex = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 notify = "7"
 
-# Vault, secrets & utilities
-keyring = { version = "3", features = ["apple-native"] }
-zeroize = { version = "1", features = ["derive"] }
+# Vault, secrets, HTTP & utilities
 aho-corasick = "1"
+axum = { version = "0.7", features = ["ws"] }
 base64 = "0.22"
-urlencoding = "2"
+croner = "2"
+diffy = "0.4"
+futures-util = "0.3"
+globset = "0.4"
+hmac = "0.12"
+http = "1"
+http-body-util = "0.1"
+keyring = { version = "3", features = ["apple-native"] }
 rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rquickjs = { version = "0.8", features = ["futures", "loader"] }
+semver = { version = "1", features = ["serde"] }
+subtle = "2"
 tempfile = "3"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tower = { version = "0.5", features = ["util"] }
+url = "2"
+urlencoding = "2"
+walkdir = "2"
+zeroize = { version = "1", features = ["derive"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 lto = "thin"

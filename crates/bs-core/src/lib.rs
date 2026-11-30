@@ -1,13 +1,29 @@
 //! Core orchestrator: PolicyGate interceptor, Semantic World Graph hub,
-//! typed SessionScheduler, GroupChatRouter, and PromptBuilder (`T1.6`, `T3.1`, `T3.2`, `T3.3`).
+//! typed SessionScheduler, GroupChatRouter, PromptBuilder, Trigger Bus,
+//! Composable Multi-Source Project Context Connectors, and Deterministic ApprovalGate
+//! (`T1.6`, `T3.1`–`T3.3`, `T4.1`–`T4.6`, `T5.5`).
 
+pub mod approval_gate;
+pub mod context;
 pub mod error;
 pub mod group_chat;
 pub mod policy_gate;
 pub mod prompt_builder;
 pub mod scheduler;
+pub mod triggers;
 pub mod world_hub;
 
+pub use approval_gate::{
+    ApprovalGate, ApprovalResolution, ChangeSubmissionOutcome, ProposedFileChange,
+    ReloadNotification, UserApprovalDecision, DEFAULT_VERIFICATION_TIMEOUT_MS,
+};
+
+pub use context::{
+    ContextBoxFuture, ContextConnector, ContextError, ContextItemContent, ContextItemMeta,
+    ContextMountSummary, ContextSearchHit, GoogleDriveConnector, LinearConnector,
+    LocalDirConnector, MockSshTransport, OpenSshCliTransport, ProjectContextManager,
+    SshDirConnector, SshTarget, SshTransport, SyncStats, MAX_CONTEXT_ITEM_BYTES,
+};
 pub use error::{CoreError, Result};
 pub use group_chat::{
     global_channel_id, parse_mentions, project_channel_id, slug_from_bot_id, GroupChatParticipant,
@@ -21,5 +37,11 @@ pub use prompt_builder::{
 pub use scheduler::{
     BackgroundSessionRequest, BoxFuture, CancellationToken, RegisteredProject, SessionExecutor,
     SessionScheduler, SessionTurnContext, SessionTurnResult, TaskCallbackEvent,
+};
+pub use triggers::{
+    webhook_router, Clock, EnvEvent, EnvTriggerEngine, IntegrationDispatcher, IntegrationEvent,
+    ManualTestClock, SlackFrameOutcome, SlackSocketClient, SystemClock, TriggerScheduler,
+    WebhookHookConfig, WebhookState, WorkflowTriggerEvent, DEFAULT_FS_DEBOUNCE_MS,
+    SLEEP_JUMP_THRESHOLD_MS,
 };
 pub use world_hub::{WorldHub, MAX_RECENT_FLOWS, WORLD_DELTA_CHANNEL_CAPACITY};
