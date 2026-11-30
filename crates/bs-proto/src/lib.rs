@@ -1,0 +1,25 @@
+//! Pure domain types, canonical IDs, config schemas, World Graph types, and `PolicyGate` traits.
+
+pub mod config;
+pub mod hlc;
+pub mod ids;
+pub mod policy;
+pub mod world;
+
+pub use config::{
+    BotManifest, CatchUpPolicy, ContextMountSpec, EnvEventKind, ProjectManifest, TriggerAction,
+    TriggerSpec, DEFAULT_MAX_CONCURRENT_SESSIONS,
+};
+pub use hlc::{ClockDriftError, HlcClock, HlcParseError, HlcTimestamp, MAX_CLOCK_DRIFT_MS};
+pub use ids::{
+    BotId, ChangeReqId, IdParseError, NodeId, ProjectId, SecretLeaseId, SessionId, SubagentId,
+    WorkflowRunId,
+};
+pub use policy::{
+    PolicyAction, PolicyCheckContext, PolicyDecision, PolicyGate, TriggerProvenance,
+};
+pub use world::{
+    ActivityKind, BotState, DagStepStatus, DagStepView, FlowEdge, FlowKind, SessionKind,
+    SessionState, WorldBot, WorldDelta, WorldEntity, WorldEntityKind, WorldNode, WorldProject,
+    WorldSession, WorldSnapshot, WorldSubagent,
+};

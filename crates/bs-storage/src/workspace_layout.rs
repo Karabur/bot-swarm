@@ -1,0 +1,415 @@
+//! Hybrid disk workspace layout for global `~/.bot-swarm`, repo-backed `.bot-swarm/`,
+//! cloud-anchored projects, and Bot workspace files (`T1.4`).
+
+use crate::bot_memory::{load_recent_memory_entries_sync, MemoryEntry};
+use crate::error::{Result, StorageError};
+use bs_proto::{BotManifest, ProjectId, ProjectManifest};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use ulid::Ulid;
+
+/// Application-wide directory layout rooted at `home_dir` (e.g., `~/.bot-swarm` or a `TempDir`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPaths {
+    home_dir: PathBuf,
+}
+
+impl AppPaths {
+    /// Creates an [`AppPaths`] rooted at `home_dir`.
+    pub fn new(home_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            home_dir: home_dir.into(),
+        }
+    }
+
+    /// Resolves the default production root (`$HOME/.bot-swarm`).
+    pub fn default_home() -> Result<Self> {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or(StorageError::MissingHomeDir)?;
+        Ok(Self::new(PathBuf::from(home).join(".bot-swarm")))
+    }
+
+    /// Returns the root home directory (`~/.bot-swarm`).
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
+    }
+
+    /// Path to the central SQLite database (`<home>/state.db`).
+    pub fn state_db_path(&self) -> PathBuf {
+        self.home_dir.join("state.db")
+    }
+
+    /// Path to the local node identity file (`<home>/node.json`).
+    pub fn node_json_path(&self) -> PathBuf {
+        self.home_dir.join("node.json")
+    }
+
+    /// Path to the encrypted Vault / keystore metadata directory (`<home>/vault/`).
+    pub fn vault_dir(&self) -> PathBuf {
+        self.home_dir.join("vault")
+    }
+
+    /// Path to global Bot workspaces (`<home>/bots/`).
+    pub fn bots_dir(&self) -> PathBuf {
+        self.home_dir.join("bots")
+    }
+
+    /// Path to a specific global Bot workspace (`<home>/bots/<slug>/`).
+    pub fn bot_dir(&self, bot_slug: &str) -> Result<PathBuf> {
+        validate_slug(bot_slug)?;
+        Ok(self.bots_dir().join(bot_slug))
+    }
+
+    /// Path to a specific global Bot workspace wrapper (`<home>/bots/<slug>/`).
+    pub fn bot_workspace(&self, bot_slug: &str) -> Result<BotWorkspacePaths> {
+        Ok(BotWorkspacePaths::new(self.bot_dir(bot_slug)?))
+    }
+
+    /// Path to cloud-anchored project workspaces (`<home>/projects/`).
+    pub fn projects_dir(&self) -> PathBuf {
+        self.home_dir.join("projects")
+    }
+
+    /// Path to a specific cloud-anchored project workspace (`<home>/projects/<project_id>/`).
+    pub fn project_dir(&self, project_id: &ProjectId) -> Result<PathBuf> {
+        validate_slug(project_id.as_str())?;
+        Ok(self.projects_dir().join(project_id.as_str()))
+    }
+
+    /// Root directory for extension packages (`<home>/packages/`).
+    pub fn packages_dir(&self) -> PathBuf {
+        self.home_dir.join("packages")
+    }
+
+    /// User/agent-authored local package overrides (`<home>/packages/local/`).
+    pub fn packages_local_dir(&self) -> PathBuf {
+        self.packages_dir().join("local")
+    }
+
+    /// Installed third-party/registry packages (`<home>/packages/installed/`).
+    pub fn packages_installed_dir(&self) -> PathBuf {
+        self.packages_dir().join("installed")
+    }
+
+    /// Official bundled packages (`<home>/packages/bundled/`).
+    pub fn packages_bundled_dir(&self) -> PathBuf {
+        self.packages_dir().join("bundled")
+    }
+
+    /// Ensures the base application directory hierarchy exists on disk.
+    pub async fn ensure_base_dirs(&self) -> Result<()> {
+        let dirs = [
+            self.home_dir.clone(),
+            self.bots_dir(),
+            self.projects_dir(),
+            self.vault_dir(),
+            self.packages_local_dir(),
+            self.packages_installed_dir(),
+            self.packages_bundled_dir(),
+        ];
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            for dir in dirs {
+                fs::create_dir_all(dir)?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+}
+
+/// Directory paths inside a single Bot workspace (`bot.toml`, `SOUL.md`, `AGENTS.md`, `memory/`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotWorkspacePaths {
+    pub root: PathBuf,
+}
+
+impl BotWorkspacePaths {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn bot_toml(&self) -> PathBuf {
+        self.root.join("bot.toml")
+    }
+
+    pub fn soul_md(&self) -> PathBuf {
+        self.root.join("SOUL.md")
+    }
+
+    pub fn agents_md(&self) -> PathBuf {
+        self.root.join("AGENTS.md")
+    }
+
+    pub fn memory_dir(&self) -> PathBuf {
+        self.root.join("memory")
+    }
+
+    pub fn memory_entries_dir(&self) -> PathBuf {
+        self.memory_dir().join("entries")
+    }
+}
+
+/// Backing mode for a Project's configuration and workspace files (`FR-U9`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectBacking {
+    /// Stored inside a local repository's `.bot-swarm/` folder.
+    RepoBacked { repo_root: PathBuf },
+    /// Stored under `~/.bot-swarm/projects/<project_id>/` when no local repo exists.
+    CloudAnchored,
+}
+
+/// Directory paths for either a repo-backed or cloud-anchored Project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectPaths {
+    backing: ProjectBacking,
+    config_root: PathBuf,
+}
+
+impl ProjectPaths {
+    /// Constructs [`ProjectPaths`] for a local repo-backed project (`<repo>/.bot-swarm/`).
+    pub fn for_repo(repo_root: impl Into<PathBuf>) -> Self {
+        let repo_root = repo_root.into();
+        let config_root = repo_root.join(".bot-swarm");
+        Self {
+            backing: ProjectBacking::RepoBacked { repo_root },
+            config_root,
+        }
+    }
+
+    /// Constructs [`ProjectPaths`] for a cloud-anchored project (`<home>/projects/<id>/`).
+    pub fn for_cloud(app_paths: &AppPaths, project_id: &ProjectId) -> Result<Self> {
+        let config_root = app_paths.project_dir(project_id)?;
+        Ok(Self {
+            backing: ProjectBacking::CloudAnchored,
+            config_root,
+        })
+    }
+
+    /// Returns whether this project is repo-backed or cloud-anchored.
+    pub fn backing(&self) -> &ProjectBacking {
+        &self.backing
+    }
+
+    /// Returns `true` if backed by a local `<repo>/.bot-swarm/` directory.
+    pub fn is_repo_backed(&self) -> bool {
+        matches!(self.backing, ProjectBacking::RepoBacked { .. })
+    }
+
+    /// Returns the configuration root (`<repo>/.bot-swarm` or `<home>/projects/<id>`).
+    pub fn config_root(&self) -> &Path {
+        &self.config_root
+    }
+
+    /// Returns the repository root if repo-backed.
+    pub fn repo_root(&self) -> Option<&Path> {
+        match &self.backing {
+            ProjectBacking::RepoBacked { repo_root } => Some(repo_root.as_path()),
+            ProjectBacking::CloudAnchored => None,
+        }
+    }
+
+    pub fn project_toml(&self) -> PathBuf {
+        self.config_root.join("project.toml")
+    }
+
+    pub fn context_dir(&self) -> PathBuf {
+        self.config_root.join("context")
+    }
+
+    pub fn context_cache_dir(&self) -> PathBuf {
+        self.config_root.join("context-cache")
+    }
+
+    pub fn workflows_dir(&self) -> PathBuf {
+        self.config_root.join("workflows")
+    }
+
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.config_root.join("worktrees")
+    }
+
+    pub fn bots_dir(&self) -> PathBuf {
+        self.config_root.join("bots")
+    }
+
+    pub fn bot_workspace(&self, bot_slug: &str) -> Result<BotWorkspacePaths> {
+        validate_slug(bot_slug)?;
+        Ok(BotWorkspacePaths::new(self.bots_dir().join(bot_slug)))
+    }
+
+    /// Initializes the on-disk project workspace directory structure and writes `project.toml`.
+    pub async fn init_project_workspace(&self, manifest: &ProjectManifest) -> Result<()> {
+        let paths = self.clone();
+        let manifest_toml = toml::to_string_pretty(manifest)?;
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            fs::create_dir_all(&paths.config_root)?;
+            fs::create_dir_all(paths.context_dir())?;
+
+            if paths.is_repo_backed() {
+                fs::create_dir_all(paths.workflows_dir())?;
+                fs::create_dir_all(paths.bots_dir())?;
+            } else {
+                fs::create_dir_all(paths.context_cache_dir())?;
+                fs::create_dir_all(paths.worktrees_dir())?;
+            }
+
+            atomic_write_file_sync(&paths.project_toml(), manifest_toml.as_bytes())?;
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Reads and parses `project.toml` from this project workspace.
+    pub async fn load_project_manifest(&self) -> Result<ProjectManifest> {
+        let path = self.project_toml();
+        tokio::task::spawn_blocking(move || -> Result<ProjectManifest> {
+            let raw = fs::read_to_string(&path)?;
+            Ok(toml::from_str(&raw)?)
+        })
+        .await?
+    }
+}
+
+/// Loaded system context for a Bot workspace (`bot.toml` + `SOUL.md` + `AGENTS.md` + recent memory).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotContext {
+    pub manifest: BotManifest,
+    pub soul_md: String,
+    pub agents_md: String,
+    pub recent_memories: Vec<MemoryEntry>,
+    pub combined_system_context: String,
+}
+
+/// Initializes a Bot workspace directory with `bot.toml`, `SOUL.md`, `AGENTS.md`, and `memory/entries/`.
+pub async fn init_bot_workspace(
+    bot_dir: &Path,
+    manifest: &BotManifest,
+    soul_md: &str,
+    agents_md: &str,
+) -> Result<BotWorkspacePaths> {
+    let paths = BotWorkspacePaths::new(bot_dir);
+    let manifest_toml = toml::to_string_pretty(manifest)?;
+    let soul = soul_md.to_owned();
+    let agents = agents_md.to_owned();
+
+    tokio::task::spawn_blocking(move || -> Result<BotWorkspacePaths> {
+        fs::create_dir_all(paths.memory_entries_dir())?;
+        atomic_write_file_sync(&paths.bot_toml(), manifest_toml.as_bytes())?;
+        atomic_write_file_sync(&paths.soul_md(), soul.as_bytes())?;
+        atomic_write_file_sync(&paths.agents_md(), agents.as_bytes())?;
+        Ok(paths)
+    })
+    .await?
+}
+
+/// Loads `bot.toml`, `SOUL.md`, `AGENTS.md`, and up to `recent_limit` recent memory entries
+/// without holding file locks.
+pub async fn load_bot_context(bot_dir: &Path, recent_limit: usize) -> Result<BotContext> {
+    let paths = BotWorkspacePaths::new(bot_dir);
+
+    tokio::task::spawn_blocking(move || -> Result<BotContext> {
+        let bot_toml_raw = fs::read_to_string(paths.bot_toml())?;
+        let manifest: BotManifest = toml::from_str(&bot_toml_raw)?;
+
+        let soul_md = read_optional_string(&paths.soul_md())?;
+        let agents_md = read_optional_string(&paths.agents_md())?;
+        let recent_memories = load_recent_memory_entries_sync(&paths.root, recent_limit)?;
+
+        let combined_system_context =
+            compose_system_context(&soul_md, &agents_md, &recent_memories);
+
+        Ok(BotContext {
+            manifest,
+            soul_md,
+            agents_md,
+            recent_memories,
+            combined_system_context,
+        })
+    })
+    .await?
+}
+
+fn compose_system_context(
+    soul_md: &str,
+    agents_md: &str,
+    recent_memories: &[MemoryEntry],
+) -> String {
+    let mut parts = Vec::new();
+    if !soul_md.trim().is_empty() {
+        parts.push(soul_md.trim().to_owned());
+    }
+    if !agents_md.trim().is_empty() {
+        parts.push(agents_md.trim().to_owned());
+    }
+    if !recent_memories.is_empty() {
+        let mut memory_block = String::from("## Recent Memory\n");
+        for entry in recent_memories {
+            memory_block.push_str("\n### ");
+            memory_block.push_str(&entry.file_name);
+            memory_block.push('\n');
+            memory_block.push_str(entry.content.trim());
+            memory_block.push('\n');
+        }
+        parts.push(memory_block);
+    }
+    parts.join("\n\n")
+}
+
+fn read_optional_string(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(s),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(crate) fn atomic_write_file_sync(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        StorageError::InvalidArgument(format!("path `{}` has no parent directory", path.display()))
+    })?;
+    fs::create_dir_all(parent)?;
+
+    let tmp_name = format!(".{}.tmp", Ulid::new().to_string().to_lowercase());
+    let tmp_path = parent.join(tmp_name);
+
+    let write_result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+
+    Ok(())
+}
+
+fn validate_slug(slug: &str) -> Result<()> {
+    if slug.trim().is_empty()
+        || slug == "."
+        || slug == ".."
+        || slug.contains('/')
+        || slug.contains('\\')
+        || slug.contains('\0')
+    {
+        return Err(StorageError::InvalidArgument(format!(
+            "invalid workspace slug `{slug}`"
+        )));
+    }
+    Ok(())
+}

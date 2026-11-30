@@ -1,0 +1,62 @@
+//! Error and result types for `bs-storage`.
+
+use thiserror::Error;
+
+/// Unified error type returned by storage, workspace, memory, and config-trust operations.
+#[derive(Debug, Error)]
+pub enum StorageError {
+    /// Underlying SQLite error.
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    /// Filesystem or OS IO error.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// JSON serialization or deserialization error.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// TOML deserialization error.
+    #[error("toml parse error: {0}")]
+    TomlDe(#[from] toml::de::Error),
+
+    /// TOML serialization error.
+    #[error("toml serialize error: {0}")]
+    TomlSer(#[from] toml::ser::Error),
+
+    /// Filesystem watcher (`notify`) error.
+    #[error("file watcher error: {0}")]
+    Notify(#[from] notify::Error),
+
+    /// Canonical identifier parse error.
+    #[error("identifier parse error: {0}")]
+    IdParse(#[from] bs_proto::IdParseError),
+
+    /// HLC timestamp parse error.
+    #[error("hlc parse error: {0}")]
+    HlcParse(#[from] bs_proto::HlcParseError),
+
+    /// Blocking background task failed to join.
+    #[error("background task join error: {0}")]
+    TaskJoin(#[from] tokio::task::JoinError),
+
+    /// The dedicated SQLite writer worker thread has shut down.
+    #[error("storage database worker thread is closed")]
+    WorkerClosed,
+
+    /// Invalid state or enum string encountered in persisted storage.
+    #[error("invalid persisted value for {field}: `{value}`")]
+    InvalidPersistedValue { field: &'static str, value: String },
+
+    /// Caller provided an invalid path segment, slug, or argument.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    /// Failed to resolve the user home directory.
+    #[error("could not resolve user home directory")]
+    MissingHomeDir,
+}
+
+/// Convenience result alias for `bs-storage`.
+pub type Result<T> = std::result::Result<T, StorageError>;

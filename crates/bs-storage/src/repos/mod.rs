@@ -1,0 +1,62 @@
+//! Typed async CRUD repositories backed by [`crate::db::StorageDb`].
+
+pub mod audit;
+pub mod bots;
+pub mod group_chat;
+pub mod packages;
+pub mod projects;
+pub mod sessions;
+pub mod workflows;
+
+pub use audit::{AuditLogRecord, AuditRepo, NewAuditLog};
+pub use bots::{BotRecord, BotsRepo};
+pub use group_chat::{GroupChatRepo, GroupMessageRecord, PeerSyncCursorRecord};
+pub use packages::{
+    ChangeRequestRecord, ChangeRequestStatus, PackageSnapshotRecord, PackagesRepo, PluginKvRecord,
+};
+pub use projects::{ProjectRecord, ProjectsRepo};
+pub use sessions::{NewSessionEvent, SessionEventRecord, SessionRecord, SessionsRepo};
+pub use workflows::{TimerCursorRecord, WorkflowRunRecord, WorkflowStepRecord, WorkflowsRepo};
+
+use crate::error::{Result, StorageError};
+use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+
+/// Persisted trust state for a project or bot manifest (`SEC-S2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredTrustStatus {
+    Trusted,
+    PendingConfigTrust,
+    UntrustedNew,
+    UntrustedModified,
+}
+
+impl StoredTrustStatus {
+    /// Returns the canonical snake_case string stored in SQLite.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Trusted => "trusted",
+            Self::PendingConfigTrust => "pending_config_trust",
+            Self::UntrustedNew => "untrusted_new",
+            Self::UntrustedModified => "untrusted_modified",
+        }
+    }
+}
+
+impl FromStr for StoredTrustStatus {
+    type Err = StorageError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "trusted" => Ok(Self::Trusted),
+            "pending_config_trust" => Ok(Self::PendingConfigTrust),
+            "untrusted_new" => Ok(Self::UntrustedNew),
+            "untrusted_modified" => Ok(Self::UntrustedModified),
+            other => Err(StorageError::InvalidPersistedValue {
+                field: "trust_status",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}

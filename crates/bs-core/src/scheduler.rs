@@ -1,0 +1,1901 @@
+//! Typed Session Scheduler (`chat` / `task` / `automation`), dual concurrency lanes per Bot,
+//! `spawn_task_from_chat`, live steer/cancel, and `TaskCallbackEvent` delivery (`T3.2`, `FR-S2`, `FR-S3`).
+
+use crate::error::{CoreError, Result};
+use crate::policy_gate::enforce_policy;
+use crate::world_hub::WorldHub;
+use bs_proto::{
+    ActivityKind, BotId, BotManifest, ContextMountSpec, FlowEdge, FlowKind, NodeId, PolicyAction,
+    PolicyCheckContext, PolicyGate, ProjectId, ProjectManifest, SessionId, SessionKind,
+    SessionState, TriggerProvenance, WorldBot, WorldSession, DEFAULT_MAX_CONCURRENT_SESSIONS,
+};
+use bs_sandbox::{TaskWorktree, WorktreeManager};
+use bs_storage::{load_bot_context, NewSessionEvent, SessionRecord, StorageDb};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
+
+/// Boxed `Send` future returned by [`SessionExecutor`].
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+const CALLBACK_CHANNEL_CAPACITY: usize = 512;
+
+/// Lightweight cooperative cancellation token built on `tokio::sync::watch`
+/// with hierarchical child propagation.
+#[derive(Debug, Clone)]
+pub struct CancellationToken {
+    inner: Arc<CancelNode>,
+}
+
+#[derive(Debug)]
+struct CancelNode {
+    tx: Arc<tokio::sync::watch::Sender<bool>>,
+    rx: tokio::sync::watch::Receiver<bool>,
+    children: Mutex<Vec<Weak<CancelNode>>>,
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancellationToken {
+    /// Creates an uncancelled root token.
+    pub fn new() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        Self {
+            inner: Arc::new(CancelNode {
+                tx: Arc::new(tx),
+                rx,
+                children: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Triggers cancellation on this token and all descendant child tokens.
+    pub fn cancel(&self) {
+        self.inner.cancel_recursive();
+    }
+
+    /// Returns `true` if cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        *self.inner.rx.borrow()
+    }
+
+    /// Creates a child token that automatically cancels when this token is cancelled.
+    pub fn child_token(&self) -> Self {
+        if self.is_cancelled() {
+            let child = Self::new();
+            child.cancel();
+            return child;
+        }
+        let child = Self::new();
+        {
+            let mut children = self
+                .inner
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            children.retain(|weak| weak.strong_count() > 0);
+            children.push(Arc::downgrade(&child.inner));
+        }
+        if self.is_cancelled() {
+            child.cancel();
+        }
+        child
+    }
+
+    /// Resolves once cancellation has been triggered.
+    pub async fn cancelled(&self) {
+        let mut rx = self.inner.rx.clone();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+impl CancelNode {
+    fn cancel_recursive(&self) {
+        let _ = self.tx.send(true);
+        let children = {
+            let mut guard = self
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let drained: Vec<Arc<CancelNode>> =
+                guard.iter().filter_map(Weak::upgrade).collect();
+            guard.clear();
+            drained
+        };
+        for child in children {
+            child.cancel_recursive();
+        }
+    }
+}
+
+/// Execution context passed to [`SessionExecutor::execute_turn`].
+#[derive(Debug)]
+pub struct SessionTurnContext {
+    pub session_id: SessionId,
+    pub node_id: NodeId,
+    pub project_id: Option<ProjectId>,
+    pub bot_id: Option<BotId>,
+    pub kind: SessionKind,
+    pub origin_session_id: Option<SessionId>,
+    pub title: String,
+    pub input_prompt: String,
+    pub distilled_brief: Option<String>,
+    pub context_refs: Vec<String>,
+    pub workflow_id: Option<String>,
+    pub system_context: String,
+    pub worktree_path: Option<PathBuf>,
+    pub worktree_branch: Option<String>,
+    pub steer_rx: mpsc::UnboundedReceiver<String>,
+}
+
+/// Result returned by [`SessionExecutor::execute_turn`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTurnResult {
+    pub output_text: String,
+    pub summary: String,
+    pub final_state: SessionState,
+}
+
+impl SessionTurnResult {
+    /// Creates a successful completion result.
+    pub fn completed(output_text: impl Into<String>) -> Self {
+        let output = output_text.into();
+        let summary = truncate_summary(&output, 160);
+        Self {
+            output_text: output,
+            summary,
+            final_state: SessionState::Completed,
+        }
+    }
+
+    /// Creates a result indicating the session paused awaiting human input.
+    pub fn waiting_input(prompt: impl Into<String>) -> Self {
+        let msg = prompt.into();
+        let summary = truncate_summary(&msg, 160);
+        Self {
+            output_text: msg,
+            summary,
+            final_state: SessionState::WaitingInput,
+        }
+    }
+
+    /// Creates a failed turn result.
+    pub fn failed(reason: impl Into<String>) -> Self {
+        let msg = reason.into();
+        let summary = truncate_summary(&msg, 160);
+        Self {
+            output_text: msg,
+            summary,
+            final_state: SessionState::Failed,
+        }
+    }
+}
+
+/// Pluggable turn execution backend (implemented by `bs-harnesses` in Phase 3B or mock executors in tests).
+pub trait SessionExecutor: Send + Sync {
+    /// Executes a single turn for `ctx`, honoring `cancel` and any live instructions on `ctx.steer_rx`.
+    fn execute_turn(
+        &self,
+        ctx: SessionTurnContext,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<SessionTurnResult>>;
+}
+
+/// Structured callback injected into an `origin_session_id` chat session when a spawned task
+/// transitions to `Completed`, `Failed`, or `WaitingInput`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCallbackEvent {
+    pub task_session_id: SessionId,
+    pub title: String,
+    pub status: SessionState,
+    pub summary: String,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+}
+
+/// Request parameters for launching a background `task` or `automation` session.
+#[derive(Debug, Clone)]
+pub struct BackgroundSessionRequest {
+    pub project_id: Option<ProjectId>,
+    pub bot_id: Option<BotId>,
+    pub kind: SessionKind,
+    pub title: String,
+    pub prompt: String,
+    pub distilled_brief: Option<String>,
+    pub context_refs: Vec<String>,
+    pub workflow_id: Option<String>,
+    pub isolate_worktree: bool,
+    pub trigger_provenance: Option<TriggerProvenance>,
+}
+
+/// Project metadata registered with [`SessionScheduler`] for context manifests and git worktrees.
+#[derive(Debug, Clone)]
+pub struct RegisteredProject {
+    pub project_id: ProjectId,
+    pub name: String,
+    pub manifest: ProjectManifest,
+    pub repo_root: Option<PathBuf>,
+    pub worktrees_base_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct RegisteredBot {
+    manifest: BotManifest,
+    workspace_dir: Option<PathBuf>,
+}
+
+struct BotBackgroundLane {
+    queue_tx: mpsc::UnboundedSender<QueuedBackgroundJob>,
+}
+
+struct QueuedBackgroundJob {
+    session_id: SessionId,
+    record: SessionRecord,
+    input_prompt: String,
+    distilled_brief: Option<String>,
+    context_refs: Vec<String>,
+    workflow_id: Option<String>,
+    system_context: String,
+    worktree_path: Option<PathBuf>,
+    cancel: CancellationToken,
+    steer_rx: mpsc::UnboundedReceiver<String>,
+}
+
+struct ChatTurn {
+    input_prompt: String,
+    system_context: String,
+    done_tx: oneshot::Sender<Result<SessionTurnResult>>,
+}
+
+struct ChatSessionWorker {
+    tx: mpsc::UnboundedSender<ChatTurn>,
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveSessionHandle {
+    kind: SessionKind,
+    steer_tx: Arc<Mutex<mpsc::UnboundedSender<String>>>,
+    cancel: Arc<Mutex<CancellationToken>>,
+}
+
+/// Orchestrates typed sessions across two per-Bot concurrency lanes:
+/// 1. Unbounded interactive `chat` lane with strict per-session FIFO turn serialization.
+/// 2. Bounded background `task` + `automation` worker pool capped at `max_concurrent_sessions`.
+pub struct SessionScheduler {
+    node_id: NodeId,
+    db: StorageDb,
+    world_hub: Arc<WorldHub>,
+    policy_gate: Arc<dyn PolicyGate>,
+    executor: Arc<dyn SessionExecutor>,
+    worktree_manager: Arc<WorktreeManager>,
+    bots: RwLock<HashMap<(Option<ProjectId>, BotId), RegisteredBot>>,
+    projects: RwLock<HashMap<ProjectId, RegisteredProject>>,
+    background_lanes: Mutex<HashMap<String, BotBackgroundLane>>,
+    chat_workers: Mutex<HashMap<SessionId, ChatSessionWorker>>,
+    active_sessions: Arc<RwLock<HashMap<SessionId, ActiveSessionHandle>>>,
+    callback_tx: broadcast::Sender<(SessionId, TaskCallbackEvent)>,
+}
+
+impl std::fmt::Debug for SessionScheduler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionScheduler")
+            .field("node_id", &self.node_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionScheduler {
+    /// Creates a new [`SessionScheduler`].
+    pub fn new(
+        node_id: NodeId,
+        db: StorageDb,
+        world_hub: Arc<WorldHub>,
+        policy_gate: Arc<dyn PolicyGate>,
+        executor: Arc<dyn SessionExecutor>,
+        worktree_manager: Arc<WorktreeManager>,
+    ) -> Self {
+        let (callback_tx, _) = broadcast::channel(CALLBACK_CHANNEL_CAPACITY);
+        Self {
+            node_id,
+            db,
+            world_hub,
+            policy_gate,
+            executor,
+            worktree_manager,
+            bots: RwLock::new(HashMap::new()),
+            projects: RwLock::new(HashMap::new()),
+            background_lanes: Mutex::new(HashMap::new()),
+            chat_workers: Mutex::new(HashMap::new()),
+            active_sessions: Arc::new(RwLock::new(HashMap::new())),
+            callback_tx,
+        }
+    }
+
+    /// Registers a persistent Bot manifest and optional workspace directory for system context loading
+    /// and per-Bot background pool sizing (`max_concurrent_sessions`).
+    pub fn register_bot(
+        &self,
+        scope_project_id: Option<ProjectId>,
+        bot_id: BotId,
+        manifest: BotManifest,
+        workspace_dir: Option<PathBuf>,
+    ) {
+        let max_conc = manifest.max_concurrent_sessions.max(1);
+        let registered = RegisteredBot {
+            manifest: manifest.clone(),
+            workspace_dir,
+        };
+        {
+            let mut guard = self
+                .bots
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert((scope_project_id.clone(), bot_id.clone()), registered);
+        }
+
+        // Ensure the background lane exists with the configured concurrency cap.
+        let lane_key = bot_lane_key(scope_project_id.as_ref(), &bot_id);
+        let mut lanes = self
+            .background_lanes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lanes
+            .entry(lane_key)
+            .or_insert_with(|| self.spawn_background_lane(max_conc));
+
+        // Ensure Bot exists in WorldHub.
+        let existing_in_world = self
+            .world_hub
+            .snapshot()
+            .bots
+            .into_iter()
+            .any(|b| b.id == bot_id && b.project_id == scope_project_id);
+        if !existing_in_world {
+            self.world_hub.upsert_bot(WorldBot {
+                id: bot_id,
+                node_id: self.node_id.clone(),
+                project_id: scope_project_id,
+                name: manifest.name,
+                role: manifest.role,
+                state: bs_proto::BotState::Idle,
+                activity: ActivityKind::Idle,
+                paused: false,
+            });
+        }
+    }
+
+    /// Registers a Project for context manifest summaries and isolated git worktree creation.
+    pub fn register_project(&self, project: RegisteredProject) {
+        let mut guard = self
+            .projects
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(project.project_id.clone(), project);
+    }
+
+    /// Subscribes to [`TaskCallbackEvent`] notifications routed back to `origin_session_id`.
+    pub fn subscribe_task_callbacks(&self) -> broadcast::Receiver<(SessionId, TaskCallbackEvent)> {
+        self.callback_tx.subscribe()
+    }
+
+    /// Creates an interactive `SessionKind::Chat` session without occupying any background worker slot.
+    pub async fn start_chat_session(
+        &self,
+        project_id: Option<ProjectId>,
+        bot_id: Option<BotId>,
+        channel_key: Option<String>,
+        title: String,
+        trigger_provenance: Option<TriggerProvenance>,
+    ) -> Result<SessionId> {
+        let session_id = SessionId::new_ulid();
+        let policy_ctx = PolicyCheckContext {
+            node_id: self.node_id.clone(),
+            project_id: project_id.clone(),
+            bot_id: bot_id.clone(),
+            session_id: Some(session_id.clone()),
+            session_kind: Some(SessionKind::Chat),
+            trigger_provenance: trigger_provenance
+                .clone()
+                .or(Some(TriggerProvenance::UserInteractive)),
+        };
+        enforce_policy(
+            self.policy_gate.as_ref(),
+            &policy_ctx,
+            &PolicyAction::SessionStart {
+                kind: SessionKind::Chat,
+            },
+        )?;
+
+        let now = now_ms_i64();
+        let record = SessionRecord {
+            session_id: session_id.clone(),
+            project_id,
+            bot_id,
+            kind: SessionKind::Chat,
+            channel_key,
+            origin_session_id: None,
+            title,
+            state: SessionState::Completed,
+            worktree_path: None,
+            worktree_branch: None,
+            trigger_provenance: trigger_provenance.or(Some(TriggerProvenance::UserInteractive)),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+
+        self.db.sessions().upsert_session(&record).await?;
+        self.world_hub
+            .upsert_session(session_record_to_world(&self.node_id, &record, ActivityKind::Idle));
+
+        Ok(session_id)
+    }
+
+    /// Enqueues a chat turn onto the session's dedicated interactive FIFO queue.
+    ///
+    /// Returns a oneshot receiver yielding the turn's result once complete. This path never waits
+    /// on `max_concurrent_sessions`.
+    pub async fn submit_chat_turn(
+        &self,
+        session_id: &SessionId,
+        user_message: String,
+    ) -> Result<oneshot::Receiver<Result<SessionTurnResult>>> {
+        let record = self
+            .db
+            .sessions()
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))?;
+
+        if record.kind != SessionKind::Chat {
+            return Err(CoreError::InvalidOperation(format!(
+                "session `{session_id}` is `{}`, expected `chat`",
+                record.kind
+            )));
+        }
+
+        let now = now_ms_i64();
+        self.db
+            .sessions()
+            .append_session_event(&NewSessionEvent {
+                session_id: session_id.clone(),
+                seq: None,
+                role: "user".to_owned(),
+                payload: serde_json::json!({ "text": user_message }),
+                created_at_ms: now,
+            })
+            .await?;
+
+        let system_context = self
+            .load_bot_system_context(record.project_id.as_ref(), record.bot_id.as_ref())
+            .await;
+
+        let worker_tx = self.ensure_chat_worker(record);
+        let (done_tx, done_rx) = oneshot::channel();
+        worker_tx
+            .send(ChatTurn {
+                input_prompt: user_message,
+                system_context,
+                done_tx,
+            })
+            .map_err(|_| CoreError::ChannelClosed("chat session worker"))?;
+
+        Ok(done_rx)
+    }
+
+    /// Convenience helper that submits an interactive chat turn and awaits its completion.
+    pub async fn run_chat_turn(
+        &self,
+        session_id: &SessionId,
+        user_message: String,
+    ) -> Result<SessionTurnResult> {
+        let rx = self.submit_chat_turn(session_id, user_message).await?;
+        rx.await
+            .map_err(|_| CoreError::ChannelClosed("chat turn completion"))?
+    }
+
+    /// Starts a background `task` or `automation` session in the Bot's bounded worker pool.
+    ///
+    /// Sessions exceeding `max_concurrent_sessions` enter `SessionState::Queued` in SQLite and
+    /// `WorldHub` and promote FIFO when permits free up.
+    pub async fn start_background_session(
+        &self,
+        req: BackgroundSessionRequest,
+    ) -> Result<SessionId> {
+        if !matches!(req.kind, SessionKind::Task | SessionKind::Automation) {
+            return Err(CoreError::InvalidOperation(format!(
+                "start_background_session requires `task` or `automation`, got `{}`",
+                req.kind
+            )));
+        }
+        let session_id = SessionId::new_ulid();
+        self.enqueue_background_session(session_id.clone(), None, req)
+            .await?;
+        Ok(session_id)
+    }
+
+    /// Spawns an isolated `SessionKind::Task` from an active `SessionKind::Chat` session (`FR-U3`, `FR-S2`).
+    ///
+    /// Seeds the task **only** with `SOUL.md` + `AGENTS.md` + recent Bot `memory/` + Project Context
+    /// Manifest + `distilled_brief` + `context_refs` (never raw noisy chat history).
+    pub async fn spawn_task_from_chat(
+        &self,
+        origin_session_id: &SessionId,
+        title: String,
+        distilled_brief: String,
+        context_refs: Vec<String>,
+        isolate_worktree: bool,
+        workflow_id: Option<String>,
+    ) -> Result<SessionId> {
+        let origin = self
+            .db
+            .sessions()
+            .get_session(origin_session_id)
+            .await?
+            .ok_or_else(|| CoreError::SessionNotFound(origin_session_id.clone()))?;
+
+        if origin.kind != SessionKind::Chat {
+            return Err(CoreError::InvalidOperation(format!(
+                "spawn_task_from_chat requires a `chat` origin session, got `{}`",
+                origin.kind
+            )));
+        }
+
+        let task_session_id = SessionId::new_ulid();
+        let req = BackgroundSessionRequest {
+            project_id: origin.project_id.clone(),
+            bot_id: origin.bot_id.clone(),
+            kind: SessionKind::Task,
+            title: title.clone(),
+            prompt: distilled_brief.clone(),
+            distilled_brief: Some(distilled_brief),
+            context_refs,
+            workflow_id,
+            isolate_worktree,
+            trigger_provenance: origin.trigger_provenance.clone(),
+        };
+
+        self.enqueue_background_session(
+            task_session_id.clone(),
+            Some(origin_session_id.clone()),
+            req,
+        )
+        .await?;
+
+        self.world_hub.emit_flow(FlowEdge {
+            id: format!("flow_{}", ulid::Ulid::new().to_string().to_lowercase()),
+            timestamp_ms: now_ms_u64(),
+            from_id: origin_session_id.to_string(),
+            to_id: task_session_id.to_string(),
+            kind: FlowKind::TaskSpawned,
+            summary: title,
+        });
+
+        Ok(task_session_id)
+    }
+
+    /// Sends a high-priority live steering instruction to a running or queued session.
+    pub async fn steer_session(&self, session_id: &SessionId, instruction: String) -> Result<()> {
+        let handle = {
+            let guard = self
+                .active_sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(session_id).cloned()
+        };
+
+        let Some(handle) = handle else {
+            return Err(CoreError::SessionNotFound(session_id.clone()));
+        };
+
+        self.db
+            .sessions()
+            .append_session_event(&NewSessionEvent {
+                session_id: session_id.clone(),
+                seq: None,
+                role: "steer".to_owned(),
+                payload: serde_json::json!({ "instruction": instruction }),
+                created_at_ms: now_ms_i64(),
+            })
+            .await?;
+
+        let tx = {
+            let guard = handle
+                .steer_tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.clone()
+        };
+        tx.send(instruction)
+            .map_err(|_| CoreError::ChannelClosed("session steer receiver"))?;
+
+        Ok(())
+    }
+
+    /// Cancels a running or queued session immediately via its [`CancellationToken`].
+    pub async fn cancel_session(&self, session_id: &SessionId) -> Result<()> {
+        let handle = {
+            let guard = self
+                .active_sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(session_id).cloned()
+        };
+
+        if let Some(handle) = handle {
+            let token = {
+                let guard = handle
+                    .cancel
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.clone()
+            };
+            token.cancel();
+
+            // Also cancel active chat turn token if this is a chat session.
+            if handle.kind == SessionKind::Chat {
+                let chat_cancel = {
+                    let guard = self
+                        .chat_workers
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.get(session_id).and_then(|w| {
+                        w.active_cancel
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone()
+                    })
+                };
+                if let Some(ct) = chat_cancel {
+                    ct.cancel();
+                }
+            }
+        } else if self.db.sessions().get_session(session_id).await?.is_none() {
+            return Err(CoreError::SessionNotFound(session_id.clone()));
+        }
+
+        let now = now_ms_i64();
+        let _ = self
+            .db
+            .sessions()
+            .update_session_state(session_id, SessionState::Cancelled, now)
+            .await?;
+
+        if let Some(mut record) = self.db.sessions().get_session(session_id).await? {
+            record.state = SessionState::Cancelled;
+            record.updated_at_ms = now;
+            self.world_hub.upsert_session(session_record_to_world(
+                &self.node_id,
+                &record,
+                ActivityKind::Idle,
+            ));
+        }
+
+        Ok(())
+    }
+
+    async fn enqueue_background_session(
+        &self,
+        session_id: SessionId,
+        origin_session_id: Option<SessionId>,
+        req: BackgroundSessionRequest,
+    ) -> Result<()> {
+        let policy_ctx = PolicyCheckContext {
+            node_id: self.node_id.clone(),
+            project_id: req.project_id.clone(),
+            bot_id: req.bot_id.clone(),
+            session_id: Some(session_id.clone()),
+            session_kind: Some(req.kind),
+            trigger_provenance: req.trigger_provenance.clone(),
+        };
+        enforce_policy(
+            self.policy_gate.as_ref(),
+            &policy_ctx,
+            &PolicyAction::SessionStart { kind: req.kind },
+        )?;
+
+        let worktree = if req.isolate_worktree {
+            self.maybe_create_worktree(
+                req.project_id.as_ref(),
+                req.bot_id.as_ref(),
+                &session_id,
+                &req.title,
+            )
+            .await?
+        } else {
+            None
+        };
+
+        let system_context = self
+            .build_distilled_task_system_context(
+                req.project_id.as_ref(),
+                req.bot_id.as_ref(),
+                req.distilled_brief.as_deref(),
+                &req.context_refs,
+            )
+            .await;
+
+        let now = now_ms_i64();
+        let record = SessionRecord {
+            session_id: session_id.clone(),
+            project_id: req.project_id.clone(),
+            bot_id: req.bot_id.clone(),
+            kind: req.kind,
+            channel_key: None,
+            origin_session_id,
+            title: req.title.clone(),
+            state: SessionState::Queued,
+            worktree_path: worktree
+                .as_ref()
+                .map(|wt| wt.worktree_path.to_string_lossy().into_owned()),
+            worktree_branch: worktree.as_ref().map(|wt| wt.branch_name.clone()),
+            trigger_provenance: req.trigger_provenance,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+
+        self.db.sessions().upsert_session(&record).await?;
+        self.db
+            .sessions()
+            .append_session_event(&NewSessionEvent {
+                session_id: session_id.clone(),
+                seq: None,
+                role: "task_seed".to_owned(),
+                payload: serde_json::json!({
+                    "prompt": req.prompt,
+                    "distilled_brief": req.distilled_brief,
+                    "context_refs": req.context_refs,
+                    "workflow_id": req.workflow_id,
+                }),
+                created_at_ms: now,
+            })
+            .await?;
+
+        self.world_hub.upsert_session(session_record_to_world(
+            &self.node_id,
+            &record,
+            ActivityKind::Idle,
+        ));
+
+        let cancel = CancellationToken::new();
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        {
+            let mut active = self
+                .active_sessions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.insert(
+                session_id.clone(),
+                ActiveSessionHandle {
+                    kind: req.kind,
+                    steer_tx: Arc::new(Mutex::new(steer_tx)),
+                    cancel: Arc::new(Mutex::new(cancel.clone())),
+                },
+            );
+        }
+
+        let lane_tx = self
+            .ensure_background_lane(req.project_id.as_ref(), req.bot_id.as_ref())
+            .await;
+        lane_tx
+            .send(QueuedBackgroundJob {
+                session_id,
+                record,
+                input_prompt: req.prompt,
+                distilled_brief: req.distilled_brief,
+                context_refs: req.context_refs,
+                workflow_id: req.workflow_id,
+                system_context,
+                worktree_path: worktree.map(|wt| wt.worktree_path),
+                cancel,
+                steer_rx,
+            })
+            .map_err(|_| CoreError::ChannelClosed("bot background lane"))?;
+
+        Ok(())
+    }
+
+    async fn maybe_create_worktree(
+        &self,
+        project_id: Option<&ProjectId>,
+        bot_id: Option<&BotId>,
+        session_id: &SessionId,
+        slug: &str,
+    ) -> Result<Option<TaskWorktree>> {
+        let Some(proj_id) = project_id else {
+            return Ok(None);
+        };
+        let proj = {
+            let guard = self
+                .projects
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(proj_id).cloned()
+        };
+        let Some(proj) = proj else {
+            return Ok(None);
+        };
+
+        let repo_root = proj.repo_root.or_else(|| {
+            proj.manifest.context.iter().find_map(|mount| match mount {
+                ContextMountSpec::LocalDir { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+        });
+        let Some(repo_root) = repo_root else {
+            return Ok(None);
+        };
+
+        let worktrees_base = proj
+            .worktrees_base_dir
+            .unwrap_or_else(|| repo_root.join(".bot-swarm").join("worktrees"));
+        let effective_bot = bot_id
+            .cloned()
+            .unwrap_or_else(|| BotId::new("bot_contractor"));
+
+        let wt = self
+            .worktree_manager
+            .create_task_worktree(&repo_root, &worktrees_base, &effective_bot, session_id, slug)
+            .await?;
+        Ok(Some(wt))
+    }
+
+    async fn load_bot_system_context(
+        &self,
+        project_id: Option<&ProjectId>,
+        bot_id: Option<&BotId>,
+    ) -> String {
+        let Some(bot_id) = bot_id else {
+            return String::new();
+        };
+        let workspace_dir = {
+            let guard = self
+                .bots
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .get(&(project_id.cloned(), bot_id.clone()))
+                .or_else(|| guard.get(&(None, bot_id.clone())))
+                .and_then(|b| b.workspace_dir.clone())
+        };
+        let Some(dir) = workspace_dir else {
+            return String::new();
+        };
+        match load_bot_context(&dir, 8).await {
+            Ok(ctx) => ctx.combined_system_context,
+            Err(err) => {
+                tracing::debug!(error = %err, bot_dir = %dir.display(), "unable to load bot context");
+                String::new()
+            }
+        }
+    }
+
+    async fn build_distilled_task_system_context(
+        &self,
+        project_id: Option<&ProjectId>,
+        bot_id: Option<&BotId>,
+        distilled_brief: Option<&str>,
+        context_refs: &[String],
+    ) -> String {
+        let mut sections = Vec::new();
+        let bot_ctx = self.load_bot_system_context(project_id, bot_id).await;
+        if !bot_ctx.trim().is_empty() {
+            sections.push(bot_ctx);
+        }
+
+        if let Some(proj_id) = project_id {
+            let proj = {
+                let guard = self
+                    .projects
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.get(proj_id).cloned()
+            };
+            if let Some(proj) = proj {
+                let mut proj_summary =
+                    format!("## Project Context Manifest\nProject: {} ({})", proj.name, proj.project_id);
+                if !proj.manifest.context.is_empty() {
+                    proj_summary.push_str("\nMounts:");
+                    for mount in &proj.manifest.context {
+                        proj_summary.push_str(&format!("\n- {mount:?}"));
+                    }
+                }
+                sections.push(proj_summary);
+            }
+        }
+
+        if let Some(brief) = distilled_brief {
+            if !brief.trim().is_empty() {
+                sections.push(format!("## Distilled Task Brief\n{}", brief.trim()));
+            }
+        }
+
+        if !context_refs.is_empty() {
+            let refs_list = context_refs
+                .iter()
+                .map(|r| format!("- {r}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            sections.push(format!("## Context References\n{refs_list}"));
+        }
+
+        sections.join("\n\n")
+    }
+
+    async fn ensure_background_lane(
+        &self,
+        project_id: Option<&ProjectId>,
+        bot_id: Option<&BotId>,
+    ) -> mpsc::UnboundedSender<QueuedBackgroundJob> {
+        let Some(bot_id) = bot_id else {
+            let mut lanes = self
+                .background_lanes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let lane = lanes
+                .entry("__standalone__".to_owned())
+                .or_insert_with(|| self.spawn_background_lane(DEFAULT_MAX_CONCURRENT_SESSIONS));
+            return lane.queue_tx.clone();
+        };
+
+        let lane_key = bot_lane_key(project_id, bot_id);
+        {
+            let lanes = self
+                .background_lanes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = lanes.get(&lane_key) {
+                return existing.queue_tx.clone();
+            }
+        }
+
+        // Look up configured concurrency from registered bot or persisted DB record.
+        let mut max_conc = {
+            let guard = self
+                .bots
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .get(&(project_id.cloned(), bot_id.clone()))
+                .or_else(|| guard.get(&(None, bot_id.clone())))
+                .map(|b| b.manifest.max_concurrent_sessions)
+        };
+        if max_conc.is_none() {
+            if let Ok(Some(rec)) = self.db.bots().get_bot(project_id, bot_id).await {
+                max_conc = Some(rec.manifest.max_concurrent_sessions);
+            }
+        }
+        let permit_count = max_conc.unwrap_or(DEFAULT_MAX_CONCURRENT_SESSIONS).max(1);
+
+        let mut lanes = self
+            .background_lanes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lane = lanes
+            .entry(lane_key)
+            .or_insert_with(|| self.spawn_background_lane(permit_count));
+        lane.queue_tx.clone()
+    }
+
+    fn spawn_background_lane(&self, max_concurrent_sessions: usize) -> BotBackgroundLane {
+        let semaphore = Arc::new(Semaphore::new(max_concurrent_sessions.max(1)));
+        let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueuedBackgroundJob>();
+
+        let sem_clone = Arc::clone(&semaphore);
+        let node_id = self.node_id.clone();
+        let db = self.db.clone();
+        let world_hub = Arc::clone(&self.world_hub);
+        let executor = Arc::clone(&self.executor);
+        let active_sessions = Arc::clone(&self.active_sessions);
+        let callback_tx = self.callback_tx.clone();
+
+        tokio::spawn(async move {
+            while let Some(job) = queue_rx.recv().await {
+                if job.cancel.is_cancelled() {
+                    let mut active = active_sessions
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    active.remove(&job.session_id);
+                    continue;
+                }
+
+                let permit = tokio::select! {
+                    biased;
+                    _ = job.cancel.cancelled() => {
+                        let mut active = active_sessions
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        active.remove(&job.session_id);
+                        continue;
+                    }
+                    acquired = sem_clone.clone().acquire_owned() => {
+                        match acquired {
+                            Ok(permit) => permit,
+                            Err(_) => break,
+                        }
+                    }
+                };
+
+                if job.cancel.is_cancelled() {
+                    drop(permit);
+                    let mut active = active_sessions
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    active.remove(&job.session_id);
+                    continue;
+                }
+
+                let node_c = node_id.clone();
+                let db_c = db.clone();
+                let hub_c = Arc::clone(&world_hub);
+                let exec_c = Arc::clone(&executor);
+                let active_c = Arc::clone(&active_sessions);
+                let cb_tx = callback_tx.clone();
+
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let sid = job.session_id.clone();
+                    execute_background_job(node_c, db_c, hub_c, exec_c, cb_tx, job).await;
+                    let mut active = active_c
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    active.remove(&sid);
+                });
+            }
+        });
+
+        BotBackgroundLane { queue_tx }
+    }
+
+    fn ensure_chat_worker(&self, record: SessionRecord) -> mpsc::UnboundedSender<ChatTurn> {
+        let session_id = record.session_id.clone();
+        let mut workers = self
+            .chat_workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = workers.get(&session_id) {
+            return existing.tx.clone();
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<ChatTurn>();
+        let active_cancel = Arc::new(Mutex::new(None::<CancellationToken>));
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel::<String>();
+        let steer_tx_handle = Arc::new(Mutex::new(steer_tx));
+
+        {
+            let mut active = self
+                .active_sessions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.insert(
+                session_id.clone(),
+                ActiveSessionHandle {
+                    kind: SessionKind::Chat,
+                    steer_tx: Arc::clone(&steer_tx_handle),
+                    cancel: Arc::new(Mutex::new(CancellationToken::new())),
+                },
+            );
+        }
+
+        let node_id = self.node_id.clone();
+        let db = self.db.clone();
+        let world_hub = Arc::clone(&self.world_hub);
+        let executor = Arc::clone(&self.executor);
+        let active_cancel_c = Arc::clone(&active_cancel);
+
+        tokio::spawn(async move {
+            let mut steer_rx = Some(steer_rx);
+            while let Some(turn) = rx.recv().await {
+                let turn_cancel = CancellationToken::new();
+                {
+                    let mut guard = active_cancel_c
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *guard = Some(turn_cancel.clone());
+                }
+
+                let now = now_ms_i64();
+                let _ = db
+                    .sessions()
+                    .update_session_state(&record.session_id, SessionState::Thinking, now)
+                    .await;
+                let mut live_rec = record.clone();
+                live_rec.state = SessionState::Thinking;
+                live_rec.updated_at_ms = now;
+                world_hub.upsert_session(session_record_to_world(
+                    &node_id,
+                    &live_rec,
+                    ActivityKind::Chatting,
+                ));
+
+                let turn_steer_rx = steer_rx.take().unwrap_or_else(|| {
+                    let (_, rx_fallback) = mpsc::unbounded_channel();
+                    rx_fallback
+                });
+
+                let ctx = SessionTurnContext {
+                    session_id: record.session_id.clone(),
+                    node_id: node_id.clone(),
+                    project_id: record.project_id.clone(),
+                    bot_id: record.bot_id.clone(),
+                    kind: SessionKind::Chat,
+                    origin_session_id: None,
+                    title: record.title.clone(),
+                    input_prompt: turn.input_prompt,
+                    distilled_brief: None,
+                    context_refs: Vec::new(),
+                    workflow_id: None,
+                    system_context: turn.system_context,
+                    worktree_path: None,
+                    worktree_branch: None,
+                    steer_rx: turn_steer_rx,
+                };
+
+                let exec_res = executor.execute_turn(ctx, turn_cancel.clone()).await;
+
+                // Install a fresh steer channel for the next sequential turn on this chat session.
+                let (next_tx, next_rx) = mpsc::unbounded_channel();
+                {
+                    let mut guard = steer_tx_handle
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *guard = next_tx;
+                }
+                steer_rx = Some(next_rx);
+
+                let finish_now = now_ms_i64();
+                match exec_res {
+                    Ok(result) => {
+                        let _ = db
+                            .sessions()
+                            .append_session_event(&NewSessionEvent {
+                                session_id: record.session_id.clone(),
+                                seq: None,
+                                role: "assistant".to_owned(),
+                                payload: serde_json::json!({
+                                    "text": result.output_text,
+                                    "summary": result.summary,
+                                    "final_state": result.final_state,
+                                }),
+                                created_at_ms: finish_now,
+                            })
+                            .await;
+                        let _ = db
+                            .sessions()
+                            .update_session_state(
+                                &record.session_id,
+                                result.final_state,
+                                finish_now,
+                            )
+                            .await;
+                        live_rec.state = result.final_state;
+                        live_rec.updated_at_ms = finish_now;
+                        world_hub.upsert_session(session_record_to_world(
+                            &node_id,
+                            &live_rec,
+                            activity_for_final_state(result.final_state),
+                        ));
+                        let _ = turn.done_tx.send(Ok(result));
+                    }
+                    Err(err) => {
+                        let fail_state = if matches!(err, CoreError::Cancelled)
+                            || turn_cancel.is_cancelled()
+                        {
+                            SessionState::Cancelled
+                        } else {
+                            SessionState::Failed
+                        };
+                        let _ = db
+                            .sessions()
+                            .update_session_state(&record.session_id, fail_state, finish_now)
+                            .await;
+                        live_rec.state = fail_state;
+                        live_rec.updated_at_ms = finish_now;
+                        world_hub.upsert_session(session_record_to_world(
+                            &node_id,
+                            &live_rec,
+                            ActivityKind::Idle,
+                        ));
+                        let _ = turn.done_tx.send(Err(err));
+                    }
+                }
+
+                let mut guard = active_cancel_c
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *guard = None;
+            }
+        });
+
+        workers.insert(
+            session_id,
+            ChatSessionWorker {
+                tx: tx.clone(),
+                active_cancel,
+            },
+        );
+        tx
+    }
+}
+
+async fn execute_background_job(
+    node_id: NodeId,
+    db: StorageDb,
+    world_hub: Arc<WorldHub>,
+    executor: Arc<dyn SessionExecutor>,
+    callback_tx: broadcast::Sender<(SessionId, TaskCallbackEvent)>,
+    mut job: QueuedBackgroundJob,
+) {
+    let start_now = now_ms_i64();
+    let _ = db
+        .sessions()
+        .update_session_state(&job.session_id, SessionState::Thinking, start_now)
+        .await;
+    job.record.state = SessionState::Thinking;
+    job.record.updated_at_ms = start_now;
+    world_hub.upsert_session(session_record_to_world(
+        &node_id,
+        &job.record,
+        ActivityKind::Thinking,
+    ));
+
+    let ctx = SessionTurnContext {
+        session_id: job.session_id.clone(),
+        node_id: node_id.clone(),
+        project_id: job.record.project_id.clone(),
+        bot_id: job.record.bot_id.clone(),
+        kind: job.record.kind,
+        origin_session_id: job.record.origin_session_id.clone(),
+        title: job.record.title.clone(),
+        input_prompt: job.input_prompt,
+        distilled_brief: job.distilled_brief,
+        context_refs: job.context_refs,
+        workflow_id: job.workflow_id,
+        system_context: job.system_context,
+        worktree_path: job.worktree_path,
+        worktree_branch: job.record.worktree_branch.clone(),
+        steer_rx: job.steer_rx,
+    };
+
+    let result = executor.execute_turn(ctx, job.cancel.clone()).await;
+    let end_now = now_ms_i64();
+
+    let (final_state, summary, output_text) = match result {
+        Ok(res) => (res.final_state, res.summary, res.output_text),
+        Err(CoreError::Cancelled) => (
+            SessionState::Cancelled,
+            "Task cancelled".to_owned(),
+            String::new(),
+        ),
+        Err(err) => {
+            let msg = err.to_string();
+            (SessionState::Failed, truncate_summary(&msg, 160), msg)
+        }
+    };
+
+    let _ = db
+        .sessions()
+        .append_session_event(&NewSessionEvent {
+            session_id: job.session_id.clone(),
+            seq: None,
+            role: "assistant".to_owned(),
+            payload: serde_json::json!({
+                "text": output_text,
+                "summary": summary,
+                "final_state": final_state,
+            }),
+            created_at_ms: end_now,
+        })
+        .await;
+
+    let _ = db
+        .sessions()
+        .update_session_state(&job.session_id, final_state, end_now)
+        .await;
+
+    job.record.state = final_state;
+    job.record.updated_at_ms = end_now;
+    world_hub.upsert_session(session_record_to_world(
+        &node_id,
+        &job.record,
+        activity_for_final_state(final_state),
+    ));
+
+    if matches!(
+        final_state,
+        SessionState::Completed | SessionState::Failed | SessionState::WaitingInput
+    ) {
+        if let Some(origin_id) = job.record.origin_session_id.clone() {
+            let callback = TaskCallbackEvent {
+                task_session_id: job.session_id.clone(),
+                title: job.record.title.clone(),
+                status: final_state,
+                summary: summary.clone(),
+                worktree_branch: job.record.worktree_branch.clone(),
+            };
+
+            if let Ok(payload) = serde_json::to_value(&callback) {
+                let _ = db
+                    .sessions()
+                    .append_session_event(&NewSessionEvent {
+                        session_id: origin_id.clone(),
+                        seq: None,
+                        role: "system_task_callback".to_owned(),
+                        payload,
+                        created_at_ms: end_now,
+                    })
+                    .await;
+            }
+
+            let _ = callback_tx.send((origin_id.clone(), callback));
+
+            world_hub.emit_flow(FlowEdge {
+                id: format!("flow_{}", ulid::Ulid::new().to_string().to_lowercase()),
+                timestamp_ms: end_now.max(0) as u64,
+                from_id: job.session_id.to_string(),
+                to_id: origin_id.to_string(),
+                kind: FlowKind::TaskCallback,
+                summary,
+            });
+        }
+    }
+}
+
+fn bot_lane_key(project_id: Option<&ProjectId>, bot_id: &BotId) -> String {
+    match project_id {
+        Some(pid) => format!("{pid}::{bot_id}"),
+        None => format!("::{bot_id}"),
+    }
+}
+
+fn session_record_to_world(
+    node_id: &NodeId,
+    rec: &SessionRecord,
+    activity: ActivityKind,
+) -> WorldSession {
+    WorldSession {
+        id: rec.session_id.clone(),
+        kind: rec.kind,
+        node_id: node_id.clone(),
+        project_id: rec.project_id.clone(),
+        bot_id: rec.bot_id.clone(),
+        origin_session_id: rec.origin_session_id.clone(),
+        title: rec.title.clone(),
+        state: rec.state,
+        activity,
+        worktree_branch: rec.worktree_branch.clone(),
+        progress: None,
+        complexity: None,
+        dag_steps: Vec::new(),
+        created_at_ms: rec.created_at_ms.max(0) as u64,
+        updated_at_ms: rec.updated_at_ms.max(0) as u64,
+    }
+}
+
+fn activity_for_final_state(state: SessionState) -> ActivityKind {
+    match state {
+        SessionState::WaitingInput => ActivityKind::WaitingHuman,
+        _ => ActivityKind::Idle,
+    }
+}
+
+fn truncate_summary(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}...")
+    } else {
+        taken
+    }
+}
+
+fn now_ms_i64() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+fn now_ms_u64() -> u64 {
+    Utc::now().timestamp_millis().max(0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy_gate::{AllowAllV1PolicyGate, RuleMockPolicyGate};
+    use anyhow::Result;
+    use bs_proto::PolicyDecision;
+    use bs_storage::init_bot_workspace;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+    use tokio::process::Command;
+    use tokio::sync::Notify;
+
+    struct RecordedContext {
+        session_id: SessionId,
+        system_context: String,
+        worktree_path: Option<PathBuf>,
+    }
+
+    struct ControlledMockExecutor {
+        task_release: Arc<Notify>,
+        recorded_contexts: Mutex<Vec<RecordedContext>>,
+        recorded_steers: Mutex<Vec<(SessionId, String)>>,
+    }
+
+    impl ControlledMockExecutor {
+        fn new() -> Self {
+            Self {
+                task_release: Arc::new(Notify::new()),
+                recorded_contexts: Mutex::new(Vec::new()),
+                recorded_steers: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl SessionExecutor for ControlledMockExecutor {
+        fn execute_turn(
+            &self,
+            mut ctx: SessionTurnContext,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'_, crate::error::Result<SessionTurnResult>> {
+            Box::pin(async move {
+                {
+                    let mut guard = self
+                        .recorded_contexts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    guard.push(RecordedContext {
+                        session_id: ctx.session_id.clone(),
+                        system_context: ctx.system_context.clone(),
+                        worktree_path: ctx.worktree_path.clone(),
+                    });
+                }
+
+                match ctx.kind {
+                    SessionKind::Chat => {
+                        // Interactive chat completes immediately without blocking on tasks.
+                        Ok(SessionTurnResult::completed(format!(
+                            "chat-reply: {}",
+                            ctx.input_prompt
+                        )))
+                    }
+                    SessionKind::Task | SessionKind::Automation => {
+                        if ctx.input_prompt.contains("hold") {
+                            tokio::select! {
+                                _ = self.task_release.notified() => {}
+                                _ = cancel.cancelled() => {
+                                    return Err(CoreError::Cancelled);
+                                }
+                            }
+                        } else if ctx.input_prompt.contains("wait_steer") {
+                            tokio::select! {
+                                steer = ctx.steer_rx.recv() => {
+                                    if let Some(msg) = steer {
+                                        let mut s = self.recorded_steers.lock().unwrap_or_else(|p| p.into_inner());
+                                        s.push((ctx.session_id.clone(), msg));
+                                    }
+                                }
+                                _ = cancel.cancelled() => {
+                                    return Err(CoreError::Cancelled);
+                                }
+                            }
+                        }
+
+                        if cancel.is_cancelled() {
+                            return Err(CoreError::Cancelled);
+                        }
+
+                        Ok(SessionTurnResult::completed(format!(
+                            "task-done: {}",
+                            ctx.title
+                        )))
+                    }
+                }
+            })
+        }
+    }
+
+    async fn git(repo: &Path, args: &[&str]) -> Result<()> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .await?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    async fn init_temp_git_repo() -> Result<TempDir> {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]).await?;
+        git(root, &["config", "user.name", "Bot Swarm Test"]).await?;
+        git(root, &["config", "user.email", "test@botswarm.local"]).await?;
+        tokio::fs::write(root.join("README.md"), "# Test Repo\n").await?;
+        git(root, &["add", "README.md"]).await?;
+        git(root, &["commit", "-m", "init"]).await?;
+        Ok(dir)
+    }
+
+    #[tokio::test]
+    async fn chat_completes_under_50ms_while_background_pool_is_saturated_and_queues_fifo(
+    ) -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let wt_mgr = Arc::new(WorktreeManager::new());
+
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&hub),
+            gate,
+            Arc::clone(&exec) as Arc<dyn SessionExecutor>,
+            wt_mgr,
+        );
+
+        let bot_id = BotId::new("bot_worker");
+        scheduler.register_bot(
+            None,
+            bot_id.clone(),
+            BotManifest {
+                id: Some(bot_id.clone()),
+                name: "Worker".to_owned(),
+                role: Some("Builder".to_owned()),
+                harness: "claude".to_owned(),
+                max_concurrent_sessions: 2,
+                triggers: Vec::new(),
+                allowed_secrets: Vec::new(),
+            },
+            None,
+        );
+
+        // Saturate max_concurrent_sessions = 2 with 3 background tasks (2 running, 1 queued).
+        let mut task_ids = Vec::new();
+        for i in 1..=3 {
+            let sid = scheduler
+                .start_background_session(BackgroundSessionRequest {
+                    project_id: None,
+                    bot_id: Some(bot_id.clone()),
+                    kind: SessionKind::Task,
+                    title: format!("Task {i}"),
+                    prompt: "hold until notified".to_owned(),
+                    distilled_brief: None,
+                    context_refs: Vec::new(),
+                    workflow_id: None,
+                    isolate_worktree: false,
+                    trigger_provenance: Some(TriggerProvenance::UserInteractive),
+                })
+                .await?;
+            task_ids.push(sid);
+        }
+
+        // Wait briefly until tasks 1 & 2 are Thinking and task 3 remains Queued.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = hub.snapshot();
+            let s1 = snap.sessions.iter().find(|s| s.id == task_ids[0]).map(|s| s.state);
+            let s2 = snap.sessions.iter().find(|s| s.id == task_ids[1]).map(|s| s.state);
+            let s3 = snap.sessions.iter().find(|s| s.id == task_ids[2]).map(|s| s.state);
+            if s1 == Some(SessionState::Thinking)
+                && s2 == Some(SessionState::Thinking)
+                && s3 == Some(SessionState::Queued)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for 2 Thinking + 1 Queued");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Interactive chat on the SAME bot must complete in < 50ms despite saturated background pool!
+        let chat_id = scheduler
+            .start_chat_session(None, Some(bot_id.clone()), Some("dm:bot_worker".to_owned()), "DM".to_owned(), None)
+            .await?;
+
+        let started = Instant::now();
+        let reply = scheduler
+            .run_chat_turn(&chat_id, "Status check?".to_owned())
+            .await?;
+        let elapsed = started.elapsed();
+        assert_eq!(reply.output_text, "chat-reply: Status check?");
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "chat turn took {elapsed:?}, expected < 50ms"
+        );
+
+        // Release 1 running task -> task 3 promotes Queued -> Thinking.
+        exec.task_release.notify_one();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = hub.snapshot();
+            let s3 = snap.sessions.iter().find(|s| s.id == task_ids[2]).map(|s| s.state);
+            if matches!(s3, Some(SessionState::Thinking | SessionState::Completed)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "task 3 did not promote from Queued");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Release remaining tasks so everything completes cleanly.
+        exec.task_release.notify_waiters();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = hub.snapshot();
+            let all_done = task_ids.iter().all(|id| {
+                snap.sessions
+                    .iter()
+                    .find(|s| &s.id == id)
+                    .is_some_and(|s| s.state == SessionState::Completed)
+            });
+            if all_done {
+                break;
+            }
+            if Instant::now() >= deadline {
+                exec.task_release.notify_waiters();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn spawn_task_from_chat_isolates_context_creates_worktree_and_delivers_callback(
+    ) -> Result<()> {
+        let dir = TempDir::new()?;
+        let repo = init_temp_git_repo().await?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let wt_mgr = Arc::new(WorktreeManager::new());
+
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&hub),
+            gate,
+            Arc::clone(&exec) as Arc<dyn SessionExecutor>,
+            wt_mgr,
+        );
+
+        let project_id = ProjectId::new("proj_billing");
+        let bot_id = BotId::new("bot_main");
+        let bot_dir = dir.path().join("bots").join("bot_main");
+        let bot_manifest = BotManifest {
+            id: Some(bot_id.clone()),
+            name: "Main".to_owned(),
+            role: Some("Engineer".to_owned()),
+            harness: "claude".to_owned(),
+            max_concurrent_sessions: 2,
+            triggers: Vec::new(),
+            allowed_secrets: Vec::new(),
+        };
+        init_bot_workspace(&bot_dir, &bot_manifest, "# SOUL\nStay focused.", "# AGENTS\nWrite tests.").await?;
+
+        scheduler.register_project(RegisteredProject {
+            project_id: project_id.clone(),
+            name: "Billing".to_owned(),
+            manifest: ProjectManifest {
+                project_id: project_id.clone(),
+                name: "Billing".to_owned(),
+                context: vec![ContextMountSpec::LocalDir {
+                    path: repo.path().to_path_buf(),
+                    label: Some("repo".to_owned()),
+                }],
+            },
+            repo_root: Some(repo.path().to_path_buf()),
+            worktrees_base_dir: Some(dir.path().join("worktrees")),
+        });
+        scheduler.register_bot(Some(project_id.clone()), bot_id.clone(), bot_manifest, Some(bot_dir));
+
+        let mut callbacks_rx = scheduler.subscribe_task_callbacks();
+
+        let chat_id = scheduler
+            .start_chat_session(
+                Some(project_id),
+                Some(bot_id),
+                Some("dm:bot_main".to_owned()),
+                "Chat".to_owned(),
+                None,
+            )
+            .await?;
+
+        // Put noisy raw chat chatter in origin session.
+        scheduler
+            .run_chat_turn(&chat_id, "NOISY_RAW_CHAT_BANTER_12345".to_owned())
+            .await?;
+
+        let task_id = scheduler
+            .spawn_task_from_chat(
+                &chat_id,
+                "Fix tax rounding".to_owned(),
+                "Update tax rounding to half-even in billing.rs".to_owned(),
+                vec!["src/billing.rs".to_owned()],
+                true,
+                None,
+            )
+            .await?;
+
+        let (cb_origin, cb_event) =
+            tokio::time::timeout(Duration::from_secs(2), callbacks_rx.recv()).await??;
+        assert_eq!(cb_origin, chat_id);
+        assert_eq!(cb_event.task_session_id, task_id);
+        assert_eq!(cb_event.status, SessionState::Completed);
+        assert!(cb_event.worktree_branch.as_deref().is_some_and(|b| b.starts_with("bs/main/fix-tax-rounding-")));
+
+        // Verify task received distilled context + SOUL/AGENTS, NEVER raw noisy chat chatter.
+        {
+            let contexts = exec.recorded_contexts.lock().unwrap_or_else(|p| p.into_inner());
+            let task_ctx = contexts
+                .iter()
+                .find(|c| c.session_id == task_id)
+                .expect("task should have executed");
+            assert!(task_ctx.system_context.contains("Stay focused."));
+            assert!(task_ctx
+                .system_context
+                .contains("Update tax rounding to half-even"));
+            assert!(task_ctx.system_context.contains("src/billing.rs"));
+            assert!(!task_ctx
+                .system_context
+                .contains("NOISY_RAW_CHAT_BANTER_12345"));
+            assert!(task_ctx.worktree_path.as_ref().is_some_and(|p| p.exists()));
+        }
+
+        // Verify callback persisted on origin session and FlowEdge emitted (task -> chat).
+        let origin_events = db.sessions().list_session_events(&chat_id, None, None).await?;
+        assert!(origin_events.iter().any(|e| e.role == "system_task_callback"));
+
+        let snap = hub.snapshot();
+        assert!(snap.recent_flows.iter().any(|f| {
+            f.kind == FlowKind::TaskCallback
+                && f.from_id == task_id.to_string()
+                && f.to_id == chat_id.to_string()
+        }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steer_cancel_child_token_and_policy_denial_work() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+
+        let gate = Arc::new(RuleMockPolicyGate::new(db.clone()).with_rule(|_, action| {
+            if matches!(
+                action,
+                PolicyAction::SessionStart {
+                    kind: SessionKind::Automation
+                }
+            ) {
+                Some(PolicyDecision::Deny {
+                    reason: "automations disabled in test".to_owned(),
+                })
+            } else {
+                None
+            }
+        }));
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&hub),
+            gate,
+            Arc::clone(&exec) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        );
+
+        // Policy denial blocks Automation session start.
+        let denied = scheduler
+            .start_background_session(BackgroundSessionRequest {
+                project_id: None,
+                bot_id: None,
+                kind: SessionKind::Automation,
+                title: "Denied Auto".to_owned(),
+                prompt: "run".to_owned(),
+                distilled_brief: None,
+                context_refs: Vec::new(),
+                workflow_id: None,
+                isolate_worktree: false,
+                trigger_provenance: Some(TriggerProvenance::Timer),
+            })
+            .await;
+        assert!(matches!(denied, Err(CoreError::PolicyDenied { .. })));
+
+        // Steer unblocks waiting task.
+        let steer_task = scheduler
+            .start_background_session(BackgroundSessionRequest {
+                project_id: None,
+                bot_id: None,
+                kind: SessionKind::Task,
+                title: "Steerable".to_owned(),
+                prompt: "wait_steer".to_owned(),
+                distilled_brief: None,
+                context_refs: Vec::new(),
+                workflow_id: None,
+                isolate_worktree: false,
+                trigger_provenance: Some(TriggerProvenance::UserInteractive),
+            })
+            .await?;
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        scheduler
+            .steer_session(&steer_task, "Use approach B".to_owned())
+            .await?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(rec) = db.sessions().get_session(&steer_task).await? {
+                if rec.state == SessionState::Completed {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "steered task did not finish");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        {
+            let steers = exec.recorded_steers.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(steers.len(), 1);
+            assert_eq!(steers[0].1, "Use approach B");
+        }
+
+        // Cancel stops a held task.
+        let held_task = scheduler
+            .start_background_session(BackgroundSessionRequest {
+                project_id: None,
+                bot_id: None,
+                kind: SessionKind::Task,
+                title: "Cancelable".to_owned(),
+                prompt: "hold".to_owned(),
+                distilled_brief: None,
+                context_refs: Vec::new(),
+                workflow_id: None,
+                isolate_worktree: false,
+                trigger_provenance: Some(TriggerProvenance::UserInteractive),
+            })
+            .await?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        scheduler.cancel_session(&held_task).await?;
+        let rec = db
+            .sessions()
+            .get_session(&held_task)
+            .await?
+            .expect("session exists");
+        assert_eq!(rec.state, SessionState::Cancelled);
+
+        // Child CancellationToken propagates from parent.
+        let parent = CancellationToken::new();
+        let child = parent.child_token();
+        let grandchild = child.child_token();
+        assert!(!grandchild.is_cancelled());
+        parent.cancel();
+        assert!(child.is_cancelled());
+        assert!(grandchild.is_cancelled());
+        Ok(())
+    }
+}

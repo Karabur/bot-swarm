@@ -1,0 +1,14 @@
+{
+  "name": "bot-swarm",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "packages/*",
+    "packages/bundled/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "echo \"No frontend packages built yet\"",
+    "typecheck": "echo \"No frontend packages to typecheck yet\""
+  }
+}

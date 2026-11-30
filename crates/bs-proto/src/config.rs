@@ -1,0 +1,463 @@
+//! TOML/JSON manifest schemas for `project.toml` and `bot.toml`.
+
+use crate::ids::{BotId, ProjectId};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Default background worker concurrency cap per Bot (`max_concurrent_sessions`).
+pub const DEFAULT_MAX_CONCURRENT_SESSIONS: usize = 4;
+
+fn default_max_concurrent_sessions() -> usize {
+    DEFAULT_MAX_CONCURRENT_SESSIONS
+}
+
+fn default_empty_toml_table() -> toml::Value {
+    toml::Value::Table(toml::map::Map::new())
+}
+
+/// Canonical manifest stored in `<repo>/.bot-swarm/project.toml` or `~/.bot-swarm/projects/<id>/project.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectManifest {
+    /// Logical project identifier shared across federated nodes.
+    pub project_id: ProjectId,
+    /// Human-readable project display name.
+    pub name: String,
+    /// Composable local, SSH, cloud, and plugin context mounts.
+    #[serde(default)]
+    pub context: Vec<ContextMountSpec>,
+}
+
+/// Context mount source declared in a project's `[[context]]` table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContextMountSpec {
+    /// Local filesystem directory mounted into the sandbox (supports git worktrees).
+    LocalDir {
+        path: PathBuf,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    /// Remote directory accessed over Vault-backed Core SSH/SFTP MCP tools.
+    SshDir {
+        host: String,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        user: Option<String>,
+        path: String,
+        credential: String,
+    },
+    /// Google Drive folder exposed via Core MCP tools and optional local cache mirror.
+    GoogleDrive {
+        folder_id: String,
+        credential: String,
+        #[serde(default)]
+        cache_mirror: bool,
+    },
+    /// Linear team/project tracker exposed via Core MCP tools and optional cache mirror.
+    Linear {
+        team: String,
+        #[serde(default)]
+        project: Option<String>,
+        credential: String,
+        #[serde(default)]
+        cache_mirror: bool,
+    },
+    /// Third-party or bundled connector plugin mount.
+    Plugin {
+        connector_id: String,
+        #[serde(default = "default_empty_toml_table")]
+        config: toml::Value,
+        #[serde(default)]
+        credential: Option<String>,
+    },
+}
+
+/// Canonical manifest stored in a Bot's `bot.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BotManifest {
+    /// Optional explicit Bot ID; falls back to `bot_<slug>` derived from the workspace directory.
+    #[serde(default)]
+    pub id: Option<BotId>,
+    /// Human-readable display name.
+    pub name: String,
+    /// Optional role summary shown in the World Graph and system context.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Execution harness identifier (e.g. `"claude"`, `"codex"`, `"gemini"`, `"api:anthropic/claude-sonnet-4-5"`).
+    pub harness: String,
+    /// Maximum concurrent background `task` + `automation` sessions (`chat` stays unblocked).
+    #[serde(default = "default_max_concurrent_sessions")]
+    pub max_concurrent_sessions: usize,
+    /// Event triggers that spawn `automation` sessions on this Bot.
+    #[serde(default)]
+    pub triggers: Vec<TriggerSpec>,
+    /// Names of Vault secrets this Bot is permitted to lease via placeholders.
+    #[serde(default)]
+    pub allowed_secrets: Vec<String>,
+}
+
+/// Sleep/wake catch-up behavior for missed timer triggers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatchUpPolicy {
+    /// Fire once upon wake if one or more scheduled occurrences were missed while asleep.
+    #[default]
+    RunOnceOnWake,
+    /// Drop missed occurrences and wait for the next future occurrence.
+    SkipMissed,
+}
+
+/// OS and runtime lifecycle events subscribed to by `environment` triggers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvEventKind {
+    #[serde(alias = "app.started")]
+    AppStarted,
+    #[serde(alias = "screen.unlocked")]
+    ScreenUnlocked,
+    #[serde(alias = "screen.locked")]
+    ScreenLocked,
+    #[serde(alias = "node.online")]
+    NodeOnline,
+    #[serde(alias = "fs.changed")]
+    FsChanged,
+    #[serde(alias = "power.on_battery")]
+    PowerOnBattery,
+    #[serde(alias = "power.ac_connected")]
+    PowerAcConnected,
+}
+
+/// Trigger specification declared in a Bot's `[[triggers]]` list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TriggerSpec {
+    /// Cron or fixed-interval timer trigger.
+    Timer {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        cron: Option<String>,
+        #[serde(default)]
+        interval_sec: Option<u64>,
+        #[serde(default)]
+        catch_up: CatchUpPolicy,
+        action: TriggerAction,
+    },
+    /// OS / application lifecycle event trigger.
+    Environment {
+        #[serde(default)]
+        id: Option<String>,
+        event: EnvEventKind,
+        #[serde(default)]
+        cooldown_sec: Option<u64>,
+        action: TriggerAction,
+    },
+    /// External connector event trigger (e.g. GitHub webhook, Slack socket).
+    Integration {
+        #[serde(default)]
+        id: Option<String>,
+        connector: String,
+        event: String,
+        #[serde(default)]
+        filter: Option<serde_json::Value>,
+        #[serde(default)]
+        cooldown_sec: Option<u64>,
+        action: TriggerAction,
+    },
+}
+
+/// Action executed when a trigger fires.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TriggerAction {
+    /// Start an `automation` session with the specified prompt.
+    SessionPrompt { session_prompt: String },
+    /// Run a deterministic workflow with optional structured parameters.
+    Workflow {
+        workflow: String,
+        #[serde(default)]
+        params: Option<serde_json::Value>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+
+    #[test]
+    fn parse_exact_architecture_bot_toml() -> Result<()> {
+        let raw = r#"
+name = "Release-Guardian"
+harness = "claude"                   # or "api:anthropic/claude-sonnet", "codex", etc.
+max_concurrent_sessions = 4          # Caps background task + automation pool (chat stays unblocked)
+
+[[triggers]]
+kind = "timer"
+cron = "0 9 * * 1-5"
+action = { session_prompt = "Check overnight Linear blockers and post summary to group chat." }
+
+[[triggers]]
+kind = "environment"
+event = "screen.unlocked"            # app.started | screen.unlocked | node.online | fs.changed
+cooldown_sec = 1800
+action = { session_prompt = "Summarize completed task and automation sessions while I was away." }
+
+[[triggers]]
+kind = "integration"
+connector = "github"
+event = "pull_request.merged"        # Outbound socket (Slack), HMAC webhook (Tailscale/LAN), or polling
+action = { workflow = "post-merge-verify" }
+"#;
+
+        let manifest: BotManifest = toml::from_str(raw)?;
+        assert_eq!(manifest.id, None);
+        assert_eq!(manifest.name, "Release-Guardian");
+        assert_eq!(manifest.harness, "claude");
+        assert_eq!(manifest.max_concurrent_sessions, 4);
+        assert_eq!(manifest.triggers.len(), 3);
+
+        match &manifest.triggers[0] {
+            TriggerSpec::Timer {
+                cron,
+                catch_up,
+                action,
+                ..
+            } => {
+                assert_eq!(cron.as_deref(), Some("0 9 * * 1-5"));
+                assert_eq!(*catch_up, CatchUpPolicy::RunOnceOnWake);
+                assert_eq!(
+                    action,
+                    &TriggerAction::SessionPrompt {
+                        session_prompt:
+                            "Check overnight Linear blockers and post summary to group chat."
+                                .to_owned(),
+                    }
+                );
+            }
+            other => anyhow::bail!("expected Timer trigger, got {other:?}"),
+        }
+
+        match &manifest.triggers[1] {
+            TriggerSpec::Environment {
+                event,
+                cooldown_sec,
+                action,
+                ..
+            } => {
+                assert_eq!(*event, EnvEventKind::ScreenUnlocked);
+                assert_eq!(*cooldown_sec, Some(1800));
+                assert_eq!(
+                    action,
+                    &TriggerAction::SessionPrompt {
+                        session_prompt:
+                            "Summarize completed task and automation sessions while I was away."
+                                .to_owned(),
+                    }
+                );
+            }
+            other => anyhow::bail!("expected Environment trigger, got {other:?}"),
+        }
+
+        match &manifest.triggers[2] {
+            TriggerSpec::Integration {
+                connector,
+                event,
+                action,
+                ..
+            } => {
+                assert_eq!(connector, "github");
+                assert_eq!(event, "pull_request.merged");
+                assert_eq!(
+                    action,
+                    &TriggerAction::Workflow {
+                        workflow: "post-merge-verify".to_owned(),
+                        params: None,
+                    }
+                );
+            }
+            other => anyhow::bail!("expected Integration trigger, got {other:?}"),
+        }
+
+        // JSON round-trip preserves structure cleanly.
+        let json = serde_json::to_string(&manifest)?;
+        let round_trip: BotManifest = serde_json::from_str(&json)?;
+        assert_eq!(round_trip, manifest);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_exact_architecture_project_toml() -> Result<()> {
+        let raw = r#"
+project_id = "proj_acme_billing"     # Shared across federated nodes participating in this project
+name = "Acme Billing"
+
+[[context]]
+kind = "local_dir"
+path = "."                           # Mounted into nono; supports per-task git worktrees
+
+[[context]]
+kind = "ssh_dir"
+host = "staging.internal"
+path = "/srv/billing"
+credential = "{{BS_SECRET:staging_ssh}}" # Accessed via Vault-backed Core SSH/SFTP MCP tools
+
+[[context]]
+kind = "google_drive"
+folder_id = "1AbCdEfGhIjKlMnOp"
+credential = "{{BS_SECRET:gdrive_oauth}}" # Live Core MCP tools + optional context-cache/ mirror
+
+[[context]]
+kind = "linear"
+team = "ACME"
+credential = "{{BS_SECRET:linear_token}}"
+"#;
+
+        let manifest: ProjectManifest = toml::from_str(raw)?;
+        assert_eq!(manifest.project_id, ProjectId::new("proj_acme_billing"));
+        assert_eq!(manifest.name, "Acme Billing");
+        assert_eq!(manifest.context.len(), 4);
+
+        assert_eq!(
+            manifest.context[0],
+            ContextMountSpec::LocalDir {
+                path: PathBuf::from("."),
+                label: None,
+            }
+        );
+        assert_eq!(
+            manifest.context[1],
+            ContextMountSpec::SshDir {
+                host: "staging.internal".to_owned(),
+                port: None,
+                user: None,
+                path: "/srv/billing".to_owned(),
+                credential: "{{BS_SECRET:staging_ssh}}".to_owned(),
+            }
+        );
+        assert_eq!(
+            manifest.context[2],
+            ContextMountSpec::GoogleDrive {
+                folder_id: "1AbCdEfGhIjKlMnOp".to_owned(),
+                credential: "{{BS_SECRET:gdrive_oauth}}".to_owned(),
+                cache_mirror: false,
+            }
+        );
+        assert_eq!(
+            manifest.context[3],
+            ContextMountSpec::Linear {
+                team: "ACME".to_owned(),
+                project: None,
+                credential: "{{BS_SECRET:linear_token}}".to_owned(),
+                cache_mirror: false,
+            }
+        );
+
+        let serialized = toml::to_string(&manifest)?;
+        let reparsed: ProjectManifest = toml::from_str(&serialized)?;
+        assert_eq!(reparsed, manifest);
+        Ok(())
+    }
+
+    #[test]
+    fn bot_manifest_defaults_and_workflow_params_work() -> Result<()> {
+        let raw = r#"
+name = "Builder"
+harness = "api:anthropic/claude-sonnet-4-5"
+allowed_secrets = ["github_token"]
+
+[[triggers]]
+kind = "environment"
+event = "app.started"
+action = { workflow = "boot-check", params = { strict = true, retries = 2 } }
+"#;
+        let manifest: BotManifest = toml::from_str(raw)?;
+        assert_eq!(manifest.max_concurrent_sessions, 4);
+        assert_eq!(manifest.allowed_secrets, vec!["github_token"]);
+
+        match &manifest.triggers[0] {
+            TriggerSpec::Environment { event, action, .. } => {
+                assert_eq!(*event, EnvEventKind::AppStarted);
+                assert_eq!(
+                    action,
+                    &TriggerAction::Workflow {
+                        workflow: "boot-check".to_owned(),
+                        params: Some(serde_json::json!({ "strict": true, "retries": 2 })),
+                    }
+                );
+            }
+            other => anyhow::bail!("expected Environment trigger, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn env_event_kind_accepts_both_dot_and_snake_case() -> Result<()> {
+        let cases = [
+            ("\"app.started\"", EnvEventKind::AppStarted),
+            ("\"app_started\"", EnvEventKind::AppStarted),
+            ("\"screen.unlocked\"", EnvEventKind::ScreenUnlocked),
+            ("\"screen_unlocked\"", EnvEventKind::ScreenUnlocked),
+            ("\"screen.locked\"", EnvEventKind::ScreenLocked),
+            ("\"node.online\"", EnvEventKind::NodeOnline),
+            ("\"fs.changed\"", EnvEventKind::FsChanged),
+            ("\"power.on_battery\"", EnvEventKind::PowerOnBattery),
+            ("\"power.ac_connected\"", EnvEventKind::PowerAcConnected),
+        ];
+
+        for (raw, expected) in cases {
+            let parsed: EnvEventKind = serde_json::from_str(raw)?;
+            assert_eq!(parsed, expected, "failed for {raw}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_context_mount_parses_with_default_or_custom_config() -> Result<()> {
+        let raw = r#"
+project_id = "proj_custom"
+name = "Custom"
+
+[[context]]
+kind = "plugin"
+connector_id = "notion"
+
+[[context]]
+kind = "plugin"
+connector_id = "jira"
+credential = "{{BS_SECRET:jira_token}}"
+config = { base_url = "https://jira.example.com", max_pages = 10 }
+"#;
+        let manifest: ProjectManifest = toml::from_str(raw)?;
+        assert_eq!(manifest.context.len(), 2);
+        match &manifest.context[0] {
+            ContextMountSpec::Plugin {
+                connector_id,
+                config,
+                credential,
+            } => {
+                assert_eq!(connector_id, "notion");
+                assert_eq!(config, &toml::Value::Table(Default::default()));
+                assert_eq!(credential, &None);
+            }
+            other => anyhow::bail!("expected Plugin mount, got {other:?}"),
+        }
+        match &manifest.context[1] {
+            ContextMountSpec::Plugin {
+                connector_id,
+                config,
+                credential,
+            } => {
+                assert_eq!(connector_id, "jira");
+                assert_eq!(credential.as_deref(), Some("{{BS_SECRET:jira_token}}"));
+                assert_eq!(
+                    config.get("base_url").and_then(|v| v.as_str()),
+                    Some("https://jira.example.com")
+                );
+            }
+            other => anyhow::bail!("expected Plugin mount, got {other:?}"),
+        }
+        Ok(())
+    }
+}

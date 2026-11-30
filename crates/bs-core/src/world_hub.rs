@@ -1,0 +1,863 @@
+//! Live Semantic World Graph store and delta broadcaster (`T3.1`, `FR-S1`).
+
+use crate::error::Result;
+use bs_proto::{
+    ActivityKind, BotId, BotState, ChangeReqId, FlowEdge, NodeId, ProjectId, SessionId,
+    SessionKind, SessionState, SubagentId, WorldBot, WorldDelta, WorldEntity, WorldEntityKind,
+    WorldNode, WorldProject, WorldSession, WorldSnapshot, WorldSubagent,
+};
+use bs_storage::{StorageDb, StoredTrustStatus};
+use chrono::Utc;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::RwLock;
+use tokio::sync::broadcast;
+
+/// Maximum number of recent [`FlowEdge`] events retained in [`WorldHub`].
+pub const MAX_RECENT_FLOWS: usize = 500;
+
+/// Broadcast channel capacity for live [`WorldDelta`] subscribers.
+pub const WORLD_DELTA_CHANNEL_CAPACITY: usize = 2048;
+
+#[derive(Debug, Default)]
+struct WorldState {
+    nodes: BTreeMap<NodeId, WorldNode>,
+    projects: BTreeMap<ProjectId, WorldProject>,
+    bots: BTreeMap<(Option<ProjectId>, BotId), WorldBot>,
+    sessions: BTreeMap<SessionId, WorldSession>,
+    subagents: BTreeMap<SubagentId, WorldSubagent>,
+    recent_flows: VecDeque<FlowEdge>,
+}
+
+/// In-memory Semantic World Graph store with storage hydration, snapshot synthesis,
+/// and ordered [`WorldDelta`] broadcasting (`FR-S1`).
+#[derive(Debug)]
+pub struct WorldHub {
+    local_node_id: NodeId,
+    state: RwLock<WorldState>,
+    deltas_tx: broadcast::Sender<WorldDelta>,
+}
+
+impl WorldHub {
+    /// Creates a new [`WorldHub`] seeded with the local host [`WorldNode`].
+    pub fn new(local_node: WorldNode) -> Self {
+        let local_node_id = local_node.id.clone();
+        let mut initial = WorldState::default();
+        initial.nodes.insert(local_node_id.clone(), local_node);
+        let (deltas_tx, _) = broadcast::channel(WORLD_DELTA_CHANNEL_CAPACITY);
+        Self {
+            local_node_id,
+            state: RwLock::new(initial),
+            deltas_tx,
+        }
+    }
+
+    /// Convenience constructor creating a default local [`WorldNode`] for `node_id`.
+    pub fn with_local_node_id(node_id: NodeId) -> Self {
+        let local_node = WorldNode {
+            id: node_id.clone(),
+            name: node_id.as_str().to_owned(),
+            online: true,
+            os: std::env::consts::OS.to_owned(),
+            is_local: true,
+            last_seen_ms: Some(now_ms_u64()),
+        };
+        Self::new(local_node)
+    }
+
+    /// Returns the local [`NodeId`] associated with this hub.
+    pub fn local_node_id(&self) -> &NodeId {
+        &self.local_node_id
+    }
+
+    /// Hydrates projects, persistent bots, and persisted sessions from [`StorageDb`].
+    pub async fn hydrate_from_storage(&self, db: &StorageDb) -> Result<()> {
+        let projects = db.projects().list_projects().await?;
+        let bots = db.bots().list_all_bots().await?;
+        let sessions = db.sessions().list_sessions(None, None).await?;
+
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        guard.projects.clear();
+        for rec in projects {
+            let proj = WorldProject {
+                id: rec.project_id.clone(),
+                name: rec.name,
+                node_id: self.local_node_id.clone(),
+                anchor_path: Some(rec.anchor_path),
+                pending_config_trust: rec.trust_status != StoredTrustStatus::Trusted,
+            };
+            guard.projects.insert(rec.project_id, proj);
+        }
+
+        guard.bots.clear();
+        for rec in bots {
+            let base_state = if rec.trust_status != StoredTrustStatus::Trusted {
+                BotState::PendingConfigTrust
+            } else if rec.paused {
+                BotState::Paused
+            } else {
+                BotState::Idle
+            };
+            let bot = WorldBot {
+                id: rec.bot_id.clone(),
+                node_id: self.local_node_id.clone(),
+                project_id: rec.scope_project_id.clone(),
+                name: rec.manifest.name,
+                role: rec.manifest.role,
+                state: base_state,
+                activity: ActivityKind::Idle,
+                paused: rec.paused,
+            };
+            guard.bots.insert((rec.scope_project_id, rec.bot_id), bot);
+        }
+
+        guard.sessions.clear();
+        for rec in sessions {
+            let activity = default_activity_for_session(rec.kind, rec.state);
+            let sess = WorldSession {
+                id: rec.session_id.clone(),
+                kind: rec.kind,
+                node_id: self.local_node_id.clone(),
+                project_id: rec.project_id,
+                bot_id: rec.bot_id,
+                origin_session_id: rec.origin_session_id,
+                title: rec.title,
+                state: rec.state,
+                activity,
+                worktree_branch: rec.worktree_branch,
+                progress: None,
+                complexity: None,
+                dag_steps: Vec::new(),
+                created_at_ms: rec.created_at_ms.max(0) as u64,
+                updated_at_ms: rec.updated_at_ms.max(0) as u64,
+            };
+            guard.sessions.insert(rec.session_id, sess);
+        }
+
+        // Recompute aggregate state and activity for hydrated bots.
+        let bot_keys: Vec<(Option<ProjectId>, BotId)> = guard.bots.keys().cloned().collect();
+        for key in bot_keys {
+            let (agg_state, agg_activity) =
+                compute_scope_rollup(&guard.sessions, key.0.as_ref(), &key.1);
+            if let Some(bot) = guard.bots.get_mut(&key) {
+                bot.state = resolve_bot_state(bot.state, bot.paused, agg_state);
+                bot.activity = agg_activity;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns a point-in-time [`WorldSnapshot`].
+    ///
+    /// For any standalone session where `bot_id.is_none()`, synthesizes an ephemeral contractor
+    /// [`WorldBot`] (`role = Some("ephemeral_contractor")`) in the snapshot so spatial skins
+    /// never encounter dangling sessions.
+    pub fn snapshot(&self) -> WorldSnapshot {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        build_snapshot(&guard)
+    }
+
+    /// Atomically captures a [`WorldSnapshot`] and opens a live [`broadcast::Receiver<WorldDelta>`]
+    /// under the state lock so no deltas are missed between snapshot and subscription.
+    pub fn snapshot_and_subscribe(&self) -> (WorldSnapshot, broadcast::Receiver<WorldDelta>) {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rx = self.deltas_tx.subscribe();
+        (build_snapshot(&guard), rx)
+    }
+
+    /// Subscribes to live [`WorldDelta`] events (buffer capacity `2048`).
+    pub fn subscribe(&self) -> broadcast::Receiver<WorldDelta> {
+        self.deltas_tx.subscribe()
+    }
+
+    /// Inserts or updates a [`WorldNode`] and broadcasts `EntityUpserted`.
+    pub fn upsert_node(&self, node: WorldNode) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.nodes.insert(node.id.clone(), node.clone());
+        let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
+            entity: WorldEntity::Node(node),
+        });
+    }
+
+    /// Inserts or updates a [`WorldProject`] and broadcasts `EntityUpserted`.
+    pub fn upsert_project(&self, project: WorldProject) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.projects.insert(project.id.clone(), project.clone());
+        let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
+            entity: WorldEntity::Project(project),
+        });
+    }
+
+    /// Inserts or updates a [`WorldBot`] and broadcasts `EntityUpserted`.
+    pub fn upsert_bot(&self, bot: WorldBot) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .bots
+            .insert((bot.project_id.clone(), bot.id.clone()), bot.clone());
+        let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
+            entity: WorldEntity::Bot(bot),
+        });
+    }
+
+    /// Inserts or updates a [`WorldSession`], updates the owning Bot's aggregate state if present,
+    /// and broadcasts the corresponding [`WorldDelta`]s in linearizable order.
+    pub fn upsert_session(&self, session: WorldSession) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let bot_id = session.bot_id.clone();
+        let project_id = session.project_id.clone();
+        guard.sessions.insert(session.id.clone(), session.clone());
+
+        let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
+            entity: WorldEntity::Session(session),
+        });
+
+        if let Some(bot_id) = bot_id {
+            if let Some(key) = find_bot_key(&guard.bots, project_id.as_ref(), &bot_id) {
+                let (agg_state, agg_activity) =
+                    compute_scope_rollup(&guard.sessions, key.0.as_ref(), &key.1);
+                if let Some(bot) = guard.bots.get_mut(&key) {
+                    let next_state = resolve_bot_state(bot.state, bot.paused, agg_state);
+                    if bot.state != next_state || bot.activity != agg_activity {
+                        bot.state = next_state;
+                        bot.activity = agg_activity;
+                        let updated_bot = bot.clone();
+                        let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
+                            entity: WorldEntity::Bot(updated_bot),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes a session and its associated subagents from the live World Graph.
+    pub fn remove_session(&self, session_id: &SessionId) -> bool {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(removed_session) = guard.sessions.remove(session_id) else {
+            return false;
+        };
+
+        let child_subagents: Vec<SubagentId> = guard
+            .subagents
+            .values()
+            .filter(|sub| &sub.session_id == session_id)
+            .map(|sub| sub.id.clone())
+            .collect();
+        for sub_id in child_subagents {
+            if guard.subagents.remove(&sub_id).is_some() {
+                let _ = self.deltas_tx.send(WorldDelta::EntityRemoved {
+                    entity_kind: WorldEntityKind::Subagent,
+                    id: sub_id.into_inner(),
+                });
+            }
+        }
+
+        let _ = self.deltas_tx.send(WorldDelta::EntityRemoved {
+            entity_kind: WorldEntityKind::Session,
+            id: session_id.as_str().to_owned(),
+        });
+
+        if let Some(bot_id) = removed_session.bot_id {
+            if let Some(key) =
+                find_bot_key(&guard.bots, removed_session.project_id.as_ref(), &bot_id)
+            {
+                let (agg_state, agg_activity) =
+                    compute_scope_rollup(&guard.sessions, key.0.as_ref(), &key.1);
+                if let Some(bot) = guard.bots.get_mut(&key) {
+                    let next_state = resolve_bot_state(bot.state, bot.paused, agg_state);
+                    if bot.state != next_state || bot.activity != agg_activity {
+                        bot.state = next_state;
+                        bot.activity = agg_activity;
+                        let updated_bot = bot.clone();
+                        let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
+                            entity: WorldEntity::Bot(updated_bot),
+                        });
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
+    /// Inserts or updates a [`WorldSubagent`] and broadcasts `EntityUpserted`.
+    pub fn upsert_subagent(&self, subagent: WorldSubagent) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.subagents.insert(subagent.id.clone(), subagent.clone());
+        let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
+            entity: WorldEntity::Subagent(subagent),
+        });
+    }
+
+    /// Removes a [`WorldSubagent`] by ID and broadcasts `EntityRemoved` if it existed.
+    pub fn remove_subagent(&self, subagent_id: &SubagentId) -> bool {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.subagents.remove(subagent_id).is_some() {
+            let _ = self.deltas_tx.send(WorldDelta::EntityRemoved {
+                entity_kind: WorldEntityKind::Subagent,
+                id: subagent_id.as_str().to_owned(),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Appends a [`FlowEdge`] into the bounded ring buffer (cap `500`) and broadcasts `FlowEmitted`.
+    pub fn emit_flow(&self, flow: FlowEdge) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.recent_flows.len() >= MAX_RECENT_FLOWS {
+            guard.recent_flows.pop_front();
+        }
+        guard.recent_flows.push_back(flow.clone());
+        let _ = self.deltas_tx.send(WorldDelta::FlowEmitted { flow });
+    }
+
+    /// Broadcasts an [`WorldDelta::ApprovalRequested`] event.
+    pub fn emit_approval_requested(
+        &self,
+        change_req_id: ChangeReqId,
+        target_package_id: String,
+        rationale: String,
+        bot_id: Option<BotId>,
+        session_id: Option<SessionId>,
+    ) {
+        let _ = self.deltas_tx.send(WorldDelta::ApprovalRequested {
+            change_req_id,
+            target_package_id,
+            rationale,
+            bot_id,
+            session_id,
+        });
+    }
+
+    /// Broadcasts a [`WorldDelta::ApprovalResolved`] event.
+    pub fn emit_approval_resolved(
+        &self,
+        change_req_id: ChangeReqId,
+        approved: bool,
+        reviewer_note: Option<String>,
+    ) {
+        let _ = self.deltas_tx.send(WorldDelta::ApprovalResolved {
+            change_req_id,
+            approved,
+            reviewer_note,
+        });
+    }
+
+    /// Computes a Bot's deterministic aggregate [`BotState`] across its sessions
+    /// (`NeedsInput` > `Error` > `Working` > `Idle`).
+    pub fn compute_bot_aggregate_state(&self, bot_id: &BotId) -> BotState {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        aggregate_bot_state_from_sessions(
+            guard
+                .sessions
+                .values()
+                .filter(|s| s.bot_id.as_ref() == Some(bot_id)),
+        )
+    }
+}
+
+fn build_snapshot(state: &WorldState) -> WorldSnapshot {
+    let mut bots: Vec<WorldBot> = state.bots.values().cloned().collect();
+
+    // Synthesize transient contractor WorldBots for standalone sessions (`bot_id == None`).
+    for session in state.sessions.values() {
+        if session.bot_id.is_none() {
+            bots.push(synthesize_contractor_bot(session));
+        }
+    }
+
+    WorldSnapshot {
+        generated_at_ms: now_ms_u64(),
+        nodes: state.nodes.values().cloned().collect(),
+        projects: state.projects.values().cloned().collect(),
+        bots,
+        sessions: state.sessions.values().cloned().collect(),
+        subagents: state.subagents.values().cloned().collect(),
+        recent_flows: state.recent_flows.iter().cloned().collect(),
+    }
+}
+
+fn synthesize_contractor_bot(session: &WorldSession) -> WorldBot {
+    let state = session_state_to_bot_state(session.state);
+    WorldBot {
+        id: BotId::new(format!("contractor_{}", session.id.as_str())),
+        node_id: session.node_id.clone(),
+        project_id: session.project_id.clone(),
+        name: format!("Contractor: {}", session.title),
+        role: Some("ephemeral_contractor".to_owned()),
+        state,
+        activity: session.activity,
+        paused: false,
+    }
+}
+
+fn find_bot_key(
+    bots: &BTreeMap<(Option<ProjectId>, BotId), WorldBot>,
+    project_id: Option<&ProjectId>,
+    bot_id: &BotId,
+) -> Option<(Option<ProjectId>, BotId)> {
+    let exact = (project_id.cloned(), bot_id.clone());
+    if bots.contains_key(&exact) {
+        return Some(exact);
+    }
+    let global = (None, bot_id.clone());
+    if bots.contains_key(&global) {
+        return Some(global);
+    }
+    bots.keys().find(|(_, id)| id == bot_id).cloned()
+}
+
+fn compute_scope_rollup(
+    sessions: &BTreeMap<SessionId, WorldSession>,
+    project_id: Option<&ProjectId>,
+    bot_id: &BotId,
+) -> (BotState, ActivityKind) {
+    let matching: Vec<&WorldSession> = sessions
+        .values()
+        .filter(|s| s.bot_id.as_ref() == Some(bot_id) && s.project_id.as_ref() == project_id)
+        .collect();
+
+    let agg_state = aggregate_bot_state_from_sessions(matching.iter().copied());
+    let agg_activity = matching
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.state,
+                SessionState::WaitingInput | SessionState::Thinking | SessionState::Acting
+            )
+        })
+        .max_by_key(|s| (state_priority(s.state), s.updated_at_ms))
+        .map(|s| s.activity)
+        .unwrap_or(ActivityKind::Idle);
+
+    (agg_state, agg_activity)
+}
+
+fn resolve_bot_state(current: BotState, paused: bool, session_agg: BotState) -> BotState {
+    if session_agg != BotState::Idle {
+        return session_agg;
+    }
+    if current == BotState::PendingConfigTrust {
+        return BotState::PendingConfigTrust;
+    }
+    if paused {
+        return BotState::Paused;
+    }
+    BotState::Idle
+}
+
+fn aggregate_bot_state_from_sessions<'a>(
+    sessions: impl IntoIterator<Item = &'a WorldSession>,
+) -> BotState {
+    let mut best_priority = 0u8;
+    let mut best_state = BotState::Idle;
+
+    for sess in sessions {
+        let candidate = session_state_to_bot_state(sess.state);
+        let priority = bot_state_priority(candidate);
+        if priority > best_priority {
+            best_priority = priority;
+            best_state = candidate;
+        }
+    }
+
+    best_state
+}
+
+fn session_state_to_bot_state(state: SessionState) -> BotState {
+    match state {
+        SessionState::WaitingInput => BotState::NeedsInput,
+        SessionState::Failed => BotState::Error,
+        SessionState::Queued | SessionState::Thinking | SessionState::Acting => BotState::Working,
+        SessionState::Completed | SessionState::Cancelled => BotState::Idle,
+    }
+}
+
+fn bot_state_priority(state: BotState) -> u8 {
+    match state {
+        BotState::NeedsInput => 4,
+        BotState::Error => 3,
+        BotState::Working => 2,
+        BotState::Idle | BotState::Paused | BotState::PendingConfigTrust => 1,
+    }
+}
+
+fn state_priority(state: SessionState) -> u8 {
+    match state {
+        SessionState::WaitingInput => 4,
+        SessionState::Acting | SessionState::Thinking => 3,
+        SessionState::Failed => 2,
+        SessionState::Queued | SessionState::Completed | SessionState::Cancelled => 1,
+    }
+}
+
+fn default_activity_for_session(kind: SessionKind, state: SessionState) -> ActivityKind {
+    match state {
+        SessionState::WaitingInput => ActivityKind::WaitingHuman,
+        SessionState::Thinking => ActivityKind::Thinking,
+        SessionState::Acting => match kind {
+            SessionKind::Chat => ActivityKind::Chatting,
+            SessionKind::Task | SessionKind::Automation => ActivityKind::Editing,
+        },
+        SessionState::Queued
+        | SessionState::Completed
+        | SessionState::Failed
+        | SessionState::Cancelled => ActivityKind::Idle,
+    }
+}
+
+fn now_ms_u64() -> u64 {
+    Utc::now().timestamp_millis().max(0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use bs_proto::{BotManifest, FlowKind, ProjectManifest};
+    use bs_storage::{BotRecord, ProjectRecord, SessionRecord};
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+
+    fn apply_delta_to_snapshot(snap: &mut WorldSnapshot, delta: WorldDelta) {
+        match delta {
+            WorldDelta::EntityUpserted { entity } => match entity {
+                WorldEntity::Node(node) => {
+                    if let Some(existing) = snap.nodes.iter_mut().find(|n| n.id == node.id) {
+                        *existing = node;
+                    } else {
+                        snap.nodes.push(node);
+                    }
+                }
+                WorldEntity::Project(project) => {
+                    if let Some(existing) = snap.projects.iter_mut().find(|p| p.id == project.id) {
+                        *existing = project;
+                    } else {
+                        snap.projects.push(project);
+                    }
+                }
+                WorldEntity::Bot(bot) => {
+                    if let Some(existing) = snap
+                        .bots
+                        .iter_mut()
+                        .find(|b| b.id == bot.id && b.project_id == bot.project_id)
+                    {
+                        *existing = bot;
+                    } else {
+                        snap.bots.push(bot);
+                    }
+                }
+                WorldEntity::Session(session) => {
+                    if let Some(existing) = snap.sessions.iter_mut().find(|s| s.id == session.id) {
+                        *existing = session;
+                    } else {
+                        snap.sessions.push(session);
+                    }
+                }
+                WorldEntity::Subagent(sub) => {
+                    if let Some(existing) = snap.subagents.iter_mut().find(|s| s.id == sub.id) {
+                        *existing = sub;
+                    } else {
+                        snap.subagents.push(sub);
+                    }
+                }
+            },
+            WorldDelta::EntityRemoved { entity_kind, id } => match entity_kind {
+                WorldEntityKind::Subagent => snap.subagents.retain(|s| s.id.as_str() != id),
+                WorldEntityKind::Session => snap.sessions.retain(|s| s.id.as_str() != id),
+                WorldEntityKind::Bot => snap.bots.retain(|b| b.id.as_str() != id),
+                WorldEntityKind::Project => snap.projects.retain(|p| p.id.as_str() != id),
+                WorldEntityKind::Node => snap.nodes.retain(|n| n.id.as_str() != id),
+            },
+            WorldDelta::FlowEmitted { flow } => {
+                if snap.recent_flows.len() >= MAX_RECENT_FLOWS {
+                    snap.recent_flows.remove(0);
+                }
+                snap.recent_flows.push(flow);
+            }
+            WorldDelta::ApprovalRequested { .. } | WorldDelta::ApprovalResolved { .. } => {}
+        }
+    }
+
+    fn normalize_snapshot(snap: &mut WorldSnapshot) {
+        snap.generated_at_ms = 0;
+        snap.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        snap.projects.sort_by(|a, b| a.id.cmp(&b.id));
+        snap.bots
+            .sort_by(|a, b| (&a.project_id, &a.id).cmp(&(&b.project_id, &b.id)));
+        snap.sessions.sort_by(|a, b| a.id.cmp(&b.id));
+        snap.subagents.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
+    #[tokio::test]
+    async fn hydrate_subscribe_parallel_deltas_match_fresh_snapshot() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+
+        let project_id = ProjectId::new("proj_acme");
+        let bot_id = BotId::new("bot_main");
+        let hydrated_sess_id = SessionId::new_ulid();
+
+        db.projects()
+            .upsert_project(&ProjectRecord {
+                project_id: project_id.clone(),
+                name: "Acme".to_owned(),
+                anchor_path: dir.path().to_string_lossy().into_owned(),
+                repo_path: None,
+                manifest: ProjectManifest {
+                    project_id: project_id.clone(),
+                    name: "Acme".to_owned(),
+                    context: Vec::new(),
+                },
+                trust_status: StoredTrustStatus::Trusted,
+                updated_at_ms: 1000,
+            })
+            .await?;
+
+        db.bots()
+            .upsert_bot(&BotRecord {
+                scope_project_id: Some(project_id.clone()),
+                bot_id: bot_id.clone(),
+                workspace_path: dir.path().join("bot").to_string_lossy().into_owned(),
+                manifest: BotManifest {
+                    id: Some(bot_id.clone()),
+                    name: "Main".to_owned(),
+                    role: Some("Coordinator".to_owned()),
+                    harness: "claude".to_owned(),
+                    max_concurrent_sessions: 4,
+                    triggers: Vec::new(),
+                    allowed_secrets: Vec::new(),
+                },
+                trust_status: StoredTrustStatus::Trusted,
+                paused: false,
+                updated_at_ms: 1000,
+            })
+            .await?;
+
+        db.sessions()
+            .upsert_session(&SessionRecord {
+                session_id: hydrated_sess_id.clone(),
+                project_id: Some(project_id.clone()),
+                bot_id: Some(bot_id.clone()),
+                kind: SessionKind::Chat,
+                channel_key: Some("dm:bot_main".to_owned()),
+                origin_session_id: None,
+                title: "Main Chat".to_owned(),
+                state: SessionState::Completed,
+                worktree_path: None,
+                worktree_branch: None,
+                trigger_provenance: None,
+                created_at_ms: 1000,
+                updated_at_ms: 1000,
+            })
+            .await?;
+
+        let hub = std::sync::Arc::new(WorldHub::with_local_node_id(NodeId::new("node_local")));
+        hub.hydrate_from_storage(&db).await?;
+
+        let (mut accumulated, mut rx) = hub.snapshot_and_subscribe();
+        assert_eq!(accumulated.projects.len(), 1);
+        assert_eq!(accumulated.bots.len(), 1);
+        assert_eq!(accumulated.sessions.len(), 1);
+
+        // Run parallel session/subagent/flow mutations across tasks.
+        let mut handles = Vec::new();
+        for idx in 0..4usize {
+            let hub_c = std::sync::Arc::clone(&hub);
+            let proj_c = project_id.clone();
+            let bot_c = bot_id.clone();
+            handles.push(tokio::spawn(async move {
+                let sess_id = SessionId::new_ulid();
+                let sub_id = SubagentId::new_ulid();
+                let now = 2000 + idx as u64;
+
+                hub_c.upsert_session(WorldSession {
+                    id: sess_id.clone(),
+                    kind: SessionKind::Task,
+                    node_id: NodeId::new("node_local"),
+                    project_id: Some(proj_c),
+                    bot_id: Some(bot_c),
+                    origin_session_id: None,
+                    title: format!("Task {idx}"),
+                    state: SessionState::Acting,
+                    activity: ActivityKind::Editing,
+                    worktree_branch: None,
+                    progress: Some(0.5),
+                    complexity: Some(2),
+                    dag_steps: Vec::new(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                });
+
+                hub_c.upsert_subagent(WorldSubagent {
+                    id: sub_id.clone(),
+                    session_id: sess_id.clone(),
+                    parent_subagent_id: None,
+                    role: format!("worker-{idx}"),
+                    state: SessionState::Acting,
+                    activity: ActivityKind::RunningCli,
+                });
+
+                hub_c.emit_flow(FlowEdge {
+                    id: format!("flow_{idx}"),
+                    timestamp_ms: now,
+                    from_id: sess_id.to_string(),
+                    to_id: sub_id.to_string(),
+                    kind: FlowKind::SubagentSpawned,
+                    summary: format!("Spawned worker-{idx}"),
+                });
+
+                if idx % 2 == 0 {
+                    assert!(hub_c.remove_subagent(&sub_id));
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.await?;
+        }
+
+        while let Ok(delta) = rx.try_recv() {
+            apply_delta_to_snapshot(&mut accumulated, delta);
+        }
+
+        let mut fresh = hub.snapshot();
+        normalize_snapshot(&mut accumulated);
+        normalize_snapshot(&mut fresh);
+        assert_eq!(accumulated, fresh);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_synthesizes_ephemeral_contractor_for_standalone_sessions() {
+        let hub = WorldHub::with_local_node_id(NodeId::new("node_local"));
+        let standalone_id = SessionId::new_ulid();
+
+        hub.upsert_session(WorldSession {
+            id: standalone_id.clone(),
+            kind: SessionKind::Task,
+            node_id: NodeId::new("node_local"),
+            project_id: None,
+            bot_id: None,
+            origin_session_id: None,
+            title: "One-off fix".to_owned(),
+            state: SessionState::Thinking,
+            activity: ActivityKind::Reading,
+            worktree_branch: None,
+            progress: None,
+            complexity: None,
+            dag_steps: Vec::new(),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        });
+
+        let snap = hub.snapshot();
+        assert_eq!(snap.sessions.len(), 1);
+        assert_eq!(snap.bots.len(), 1);
+        let contractor = &snap.bots[0];
+        assert_eq!(contractor.role.as_deref(), Some("ephemeral_contractor"));
+        assert_eq!(contractor.state, BotState::Working);
+        assert_eq!(contractor.activity, ActivityKind::Reading);
+        assert!(contractor.id.as_str().contains(standalone_id.as_str()));
+    }
+
+    #[test]
+    fn aggregate_bot_state_respects_priority_and_flow_buffer_caps_at_500() {
+        let hub = WorldHub::with_local_node_id(NodeId::new("node_local"));
+        let bot_id = BotId::new("bot_main");
+        let mut sessions = HashMap::new();
+
+        for (name, state) in [
+            ("done", SessionState::Completed),
+            ("work", SessionState::Acting),
+            ("err", SessionState::Failed),
+            ("need", SessionState::WaitingInput),
+        ] {
+            let sid = SessionId::new_ulid();
+            sessions.insert(name, sid.clone());
+            hub.upsert_session(WorldSession {
+                id: sid,
+                kind: SessionKind::Task,
+                node_id: NodeId::new("node_local"),
+                project_id: None,
+                bot_id: Some(bot_id.clone()),
+                origin_session_id: None,
+                title: name.to_owned(),
+                state,
+                activity: ActivityKind::Idle,
+                worktree_branch: None,
+                progress: None,
+                complexity: None,
+                dag_steps: Vec::new(),
+                created_at_ms: 10,
+                updated_at_ms: 10,
+            });
+        }
+
+        // NeedsInput > Error > Working > Idle
+        assert_eq!(hub.compute_bot_aggregate_state(&bot_id), BotState::NeedsInput);
+
+        hub.remove_session(&sessions["need"]);
+        assert_eq!(hub.compute_bot_aggregate_state(&bot_id), BotState::Error);
+
+        hub.remove_session(&sessions["err"]);
+        assert_eq!(hub.compute_bot_aggregate_state(&bot_id), BotState::Working);
+
+        hub.remove_session(&sessions["work"]);
+        assert_eq!(hub.compute_bot_aggregate_state(&bot_id), BotState::Idle);
+
+        for i in 0..550 {
+            hub.emit_flow(FlowEdge {
+                id: format!("flow_{i}"),
+                timestamp_ms: i as u64,
+                from_id: "a".to_owned(),
+                to_id: "b".to_owned(),
+                kind: FlowKind::GroupMessage,
+                summary: format!("msg {i}"),
+            });
+        }
+        let snap = hub.snapshot();
+        assert_eq!(snap.recent_flows.len(), MAX_RECENT_FLOWS);
+        assert_eq!(snap.recent_flows[0].id, "flow_50");
+        assert_eq!(snap.recent_flows[499].id, "flow_549");
+    }
+}

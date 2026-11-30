@@ -1,0 +1,448 @@
+//! Semantic World Graph types, live state enums, snapshots, and deltas.
+
+use crate::ids::{BotId, ChangeReqId, NodeId, ProjectId, SessionId, SubagentId};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Typed execution lane for a session (`chat` | `task` | `automation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    /// Interactive command bridge (DM or Group Chat) running in an unblocked priority lane.
+    Chat,
+    /// Focused goal-driven execution spawned from chat or by the user (supports git worktrees).
+    Task,
+    /// Autonomous event-driven run spawned by the Trigger Bus.
+    Automation,
+}
+
+impl SessionKind {
+    /// Returns the canonical snake_case string representation.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Task => "task",
+            Self::Automation => "automation",
+        }
+    }
+}
+
+impl fmt::Display for SessionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lifecycle state of a session or subagent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Queued,
+    Thinking,
+    Acting,
+    WaitingInput,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl SessionState {
+    /// Returns the canonical snake_case string representation.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Thinking => "thinking",
+            Self::Acting => "acting",
+            Self::WaitingInput => "waiting_input",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl fmt::Display for SessionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Aggregate operational state of a persistent Bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotState {
+    Idle,
+    Working,
+    NeedsInput,
+    Error,
+    Paused,
+    PendingConfigTrust,
+}
+
+impl BotState {
+    /// Returns the canonical snake_case string representation.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::NeedsInput => "needs_input",
+            Self::Error => "error",
+            Self::Paused => "paused",
+            Self::PendingConfigTrust => "pending_config_trust",
+        }
+    }
+}
+
+impl fmt::Display for BotState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Fine-grained current activity rendered by skins (icons, animations, status chips).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    #[default]
+    Idle,
+    Thinking,
+    Reading,
+    Editing,
+    RunningCli,
+    Testing,
+    Committing,
+    Chatting,
+    WaitingHuman,
+}
+
+/// Execution status of a deterministic workflow step inside a session's DAG view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DagStepStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Skipped,
+}
+
+/// Visual summary of a single workflow step within a [`WorldSession`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DagStepView {
+    pub step_id: String,
+    pub label: String,
+    pub status: DagStepStatus,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub iteration: u32,
+}
+
+/// Physical or virtual host participating in the swarm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldNode {
+    pub id: NodeId,
+    pub name: String,
+    pub online: bool,
+    pub os: String,
+    pub is_local: bool,
+    #[serde(default)]
+    pub last_seen_ms: Option<u64>,
+}
+
+/// Logical project anchored on a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldProject {
+    pub id: ProjectId,
+    pub name: String,
+    pub node_id: NodeId,
+    #[serde(default)]
+    pub anchor_path: Option<String>,
+    #[serde(default)]
+    pub pending_config_trust: bool,
+}
+
+/// Persistent Bot entity in the World Graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldBot {
+    pub id: BotId,
+    pub node_id: NodeId,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    pub name: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    pub state: BotState,
+    #[serde(default)]
+    pub activity: ActivityKind,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+/// Typed session entity (`chat`, `task`, or `automation`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldSession {
+    pub id: SessionId,
+    pub kind: SessionKind,
+    pub node_id: NodeId,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub bot_id: Option<BotId>,
+    #[serde(default)]
+    pub origin_session_id: Option<SessionId>,
+    pub title: String,
+    pub state: SessionState,
+    #[serde(default)]
+    pub activity: ActivityKind,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub progress: Option<f32>,
+    #[serde(default)]
+    pub complexity: Option<u8>,
+    #[serde(default)]
+    pub dag_steps: Vec<DagStepView>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Ad-hoc recursive subagent spawned within an active session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldSubagent {
+    pub id: SubagentId,
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub parent_subagent_id: Option<SubagentId>,
+    pub role: String,
+    pub state: SessionState,
+    #[serde(default)]
+    pub activity: ActivityKind,
+}
+
+/// Semantic kind of interaction edge connecting two World Graph entities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowKind {
+    GroupMessage,
+    TaskSpawned,
+    TaskCallback,
+    SubagentSpawned,
+    WorkflowStep,
+    ApprovalEvent,
+    ContextAccess,
+}
+
+/// Directed causal or communication edge emitted between World Graph entities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowEdge {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub from_id: String,
+    pub to_id: String,
+    pub kind: FlowKind,
+    pub summary: String,
+}
+
+/// Full point-in-time World Graph snapshot delivered to skins and remote clients.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorldSnapshot {
+    pub generated_at_ms: u64,
+    #[serde(default)]
+    pub nodes: Vec<WorldNode>,
+    #[serde(default)]
+    pub projects: Vec<WorldProject>,
+    #[serde(default)]
+    pub bots: Vec<WorldBot>,
+    #[serde(default)]
+    pub sessions: Vec<WorldSession>,
+    #[serde(default)]
+    pub subagents: Vec<WorldSubagent>,
+    #[serde(default)]
+    pub recent_flows: Vec<FlowEdge>,
+}
+
+/// Discriminated union of World Graph entity payloads for upsert deltas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "entity_kind", rename_all = "snake_case")]
+pub enum WorldEntity {
+    Node(WorldNode),
+    Project(WorldProject),
+    Bot(WorldBot),
+    Session(WorldSession),
+    Subagent(WorldSubagent),
+}
+
+/// Entity category tag used when removing an entity from the World Graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldEntityKind {
+    Node,
+    Project,
+    Bot,
+    Session,
+    Subagent,
+}
+
+/// Incremental mutation event streamed to live World Graph subscribers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorldDelta {
+    EntityUpserted {
+        entity: WorldEntity,
+    },
+    EntityRemoved {
+        entity_kind: WorldEntityKind,
+        id: String,
+    },
+    FlowEmitted {
+        flow: FlowEdge,
+    },
+    ApprovalRequested {
+        change_req_id: ChangeReqId,
+        target_package_id: String,
+        rationale: String,
+        #[serde(default)]
+        bot_id: Option<BotId>,
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
+    ApprovalResolved {
+        change_req_id: ChangeReqId,
+        approved: bool,
+        #[serde(default)]
+        reviewer_note: Option<String>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+
+    #[test]
+    fn world_snapshot_and_deltas_json_round_trip() -> Result<()> {
+        let node_id = NodeId::new("node_local_mac");
+        let project_id = ProjectId::new("proj_acme_billing");
+        let bot_id = BotId::new("bot_main");
+        let chat_id = SessionId::new("sess_01j9x9a1b2c3d4e5f6g7h8j9k0");
+        let task_id = SessionId::new("sess_01j9x9a1b2c3d4e5f6g7h8j9k1");
+        let sub_id = SubagentId::new("sub_01j9x9c3d4e5f6g7h8j9k0m1n2");
+
+        let snapshot = WorldSnapshot {
+            generated_at_ms: 1_764_470_000_500,
+            nodes: vec![WorldNode {
+                id: node_id.clone(),
+                name: "MacBook Pro".to_owned(),
+                online: true,
+                os: "macos".to_owned(),
+                is_local: true,
+                last_seen_ms: Some(1_764_470_000_500),
+            }],
+            projects: vec![WorldProject {
+                id: project_id.clone(),
+                name: "Acme Billing".to_owned(),
+                node_id: node_id.clone(),
+                anchor_path: Some("/Users/dev/acme".to_owned()),
+                pending_config_trust: false,
+            }],
+            bots: vec![WorldBot {
+                id: bot_id.clone(),
+                node_id: node_id.clone(),
+                project_id: Some(project_id.clone()),
+                name: "Main".to_owned(),
+                role: Some("Coordinator".to_owned()),
+                state: BotState::Working,
+                activity: ActivityKind::Editing,
+                paused: false,
+            }],
+            sessions: vec![WorldSession {
+                id: task_id.clone(),
+                kind: SessionKind::Task,
+                node_id,
+                project_id: Some(project_id),
+                bot_id: Some(bot_id.clone()),
+                origin_session_id: Some(chat_id.clone()),
+                title: "Implement billing tax fix".to_owned(),
+                state: SessionState::Acting,
+                activity: ActivityKind::Testing,
+                worktree_branch: Some("bs/main/billing-tax-fix".to_owned()),
+                progress: Some(0.65),
+                complexity: Some(3),
+                dag_steps: vec![DagStepView {
+                    step_id: "run_tests".to_owned(),
+                    label: "Run unit tests".to_owned(),
+                    status: DagStepStatus::Running,
+                    depends_on: vec!["edit_code".to_owned()],
+                    iteration: 1,
+                }],
+                created_at_ms: 1_764_470_000_100,
+                updated_at_ms: 1_764_470_000_500,
+            }],
+            subagents: vec![WorldSubagent {
+                id: sub_id.clone(),
+                session_id: task_id.clone(),
+                parent_subagent_id: None,
+                role: "test-runner".to_owned(),
+                state: SessionState::Acting,
+                activity: ActivityKind::RunningCli,
+            }],
+            recent_flows: vec![FlowEdge {
+                id: "flow_1".to_owned(),
+                timestamp_ms: 1_764_470_000_200,
+                from_id: chat_id.to_string(),
+                to_id: task_id.to_string(),
+                kind: FlowKind::TaskSpawned,
+                summary: "Spawned billing tax fix task".to_owned(),
+            }],
+        };
+
+        let snapshot_json = serde_json::to_string(&snapshot)?;
+        let decoded_snapshot: WorldSnapshot = serde_json::from_str(&snapshot_json)?;
+        assert_eq!(decoded_snapshot, snapshot);
+
+        let deltas = vec![
+            WorldDelta::EntityUpserted {
+                entity: WorldEntity::Subagent(WorldSubagent {
+                    id: sub_id.clone(),
+                    session_id: task_id.clone(),
+                    parent_subagent_id: None,
+                    role: "test-runner".to_owned(),
+                    state: SessionState::Completed,
+                    activity: ActivityKind::Idle,
+                }),
+            },
+            WorldDelta::EntityRemoved {
+                entity_kind: WorldEntityKind::Subagent,
+                id: sub_id.into_inner(),
+            },
+            WorldDelta::FlowEmitted {
+                flow: FlowEdge {
+                    id: "flow_2".to_owned(),
+                    timestamp_ms: 1_764_470_000_900,
+                    from_id: task_id.to_string(),
+                    to_id: chat_id.to_string(),
+                    kind: FlowKind::TaskCallback,
+                    summary: "Tax fix tests passed".to_owned(),
+                },
+            },
+            WorldDelta::ApprovalRequested {
+                change_req_id: ChangeReqId::new("chg_01j9x9h7j8k9m0n1p2q3r4s5t6"),
+                target_package_id: "bundled.skin-classic-dashboard".to_owned(),
+                rationale: "Adjust header spacing".to_owned(),
+                bot_id: Some(bot_id),
+                session_id: Some(task_id),
+            },
+            WorldDelta::ApprovalResolved {
+                change_req_id: ChangeReqId::new("chg_01j9x9h7j8k9m0n1p2q3r4s5t6"),
+                approved: true,
+                reviewer_note: Some("Looks good".to_owned()),
+            },
+        ];
+
+        let deltas_json = serde_json::to_string(&deltas)?;
+        let decoded_deltas: Vec<WorldDelta> = serde_json::from_str(&deltas_json)?;
+        assert_eq!(decoded_deltas, deltas);
+        Ok(())
+    }
+}

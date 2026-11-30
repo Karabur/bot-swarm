@@ -1,0 +1,273 @@
+//! Async-safe SQLite connection wrapper, WAL setup, and idempotent schema migrations.
+
+use crate::error::{Result, StorageError};
+use crate::repos::{
+    AuditRepo, BotsRepo, GroupChatRepo, PackagesRepo, ProjectsRepo, SessionsRepo, WorkflowsRepo,
+};
+use chrono::Utc;
+use rusqlite::{params, Connection, OpenFlags};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
+use tracing::debug;
+
+const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("migrations/001_initial.sql"))];
+
+type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
+
+#[derive(Debug)]
+struct StorageDbInner {
+    path: Option<PathBuf>,
+    write_tx: mpsc::UnboundedSender<WriteJob>,
+    read_pool: Mutex<Vec<Connection>>,
+}
+
+/// Async-safe handle to the local Bot Swarm SQLite database (`state.db`).
+///
+/// Writes are serialized on a dedicated background OS thread so `tokio` worker
+/// threads never block and intra-process write contention never triggers `SQLITE_BUSY`.
+/// For file-backed databases in WAL mode, concurrent reads run on `tokio::task::spawn_blocking`
+/// using pooled read-only connections.
+#[derive(Debug, Clone)]
+pub struct StorageDb {
+    inner: Arc<StorageDbInner>,
+}
+
+impl StorageDb {
+    /// Opens (or creates) a file-backed SQLite database at `path` with WAL mode,
+    /// foreign keys enabled, and a 5,000 ms busy timeout.
+    pub async fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        let path_for_open = path.clone();
+
+        let (conn, write_tx) = tokio::task::spawn_blocking(move || -> Result<_> {
+            if let Some(parent) = path_for_open.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let conn = open_writer_connection(&path_for_open)?;
+            let tx = spawn_writer_thread(conn)?;
+            // Pre-warm one read connection so WAL is initialized.
+            let read_conn = open_reader_connection(&path_for_open)?;
+            Ok((read_conn, tx))
+        })
+        .await??;
+
+        Ok(Self {
+            inner: Arc::new(StorageDbInner {
+                path: Some(path),
+                write_tx,
+                read_pool: Mutex::new(vec![conn]),
+            }),
+        })
+    }
+
+    /// Opens a file-backed SQLite database at `path` and immediately applies pending migrations.
+    pub async fn open_and_migrate(path: impl Into<PathBuf>) -> Result<Self> {
+        let db = Self::open(path).await?;
+        db.run_migrations().await?;
+        Ok(db)
+    }
+
+    /// Opens an isolated in-memory SQLite database (useful for lightweight unit tests).
+    pub async fn open_in_memory() -> Result<Self> {
+        let write_tx = tokio::task::spawn_blocking(|| -> Result<_> {
+            let conn = Connection::open_in_memory()?;
+            configure_common_pragmas(&conn)?;
+            spawn_writer_thread(conn)
+        })
+        .await??;
+
+        Ok(Self {
+            inner: Arc::new(StorageDbInner {
+                path: None,
+                write_tx,
+                read_pool: Mutex::new(Vec::new()),
+            }),
+        })
+    }
+
+    /// Returns the filesystem path of the database, or `None` for an in-memory instance.
+    pub fn path(&self) -> Option<&Path> {
+        self.inner.path.as_deref()
+    }
+
+    /// Executes a blocking write operation on the dedicated SQLite writer thread.
+    pub async fn write<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let job: WriteJob = Box::new(move |conn| {
+            let result = f(conn);
+            let _ = resp_tx.send(result);
+        });
+
+        self.inner
+            .write_tx
+            .send(job)
+            .map_err(|_| StorageError::WorkerClosed)?;
+
+        resp_rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+
+    /// Executes a blocking read-only operation without blocking `tokio` worker threads.
+    pub async fn read<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let Some(db_path) = self.inner.path.clone() else {
+            return self.write(move |conn| f(conn)).await;
+        };
+
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || -> Result<T> {
+            let conn = take_or_open_reader(&inner, &db_path)?;
+            let res = f(&conn);
+            return_reader(&inner, conn);
+            res
+        })
+        .await?
+    }
+
+    /// Applies any unapplied schema migrations in ascending version order (idempotent).
+    pub async fn run_migrations(&self) -> Result<()> {
+        self.write(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at_ms INTEGER NOT NULL
+                );",
+            )?;
+
+            let applied: HashSet<i64> = {
+                let mut stmt = tx.prepare("SELECT version FROM schema_migrations")?;
+                let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+                let mut versions = HashSet::new();
+                for version in rows {
+                    versions.insert(version?);
+                }
+                versions
+            };
+
+            for &(version, sql) in MIGRATIONS {
+                if !applied.contains(&version) {
+                    debug!(migration_version = version, "applying sqlite migration");
+                    tx.execute_batch(sql)?;
+                    let now_ms = Utc::now().timestamp_millis();
+                    tx.execute(
+                        "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                        params![version, now_ms],
+                    )?;
+                }
+            }
+
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Returns a handle to the `projects` repository.
+    pub fn projects(&self) -> ProjectsRepo {
+        ProjectsRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the `bots` repository.
+    pub fn bots(&self) -> BotsRepo {
+        BotsRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the `sessions` and `session_events` repository.
+    pub fn sessions(&self) -> SessionsRepo {
+        SessionsRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the `group_messages` and `peer_sync_cursors` repository.
+    pub fn group_chat(&self) -> GroupChatRepo {
+        GroupChatRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the `timer_cursors`, `workflow_runs`, and `workflow_steps` repository.
+    pub fn workflows(&self) -> WorkflowsRepo {
+        WorkflowsRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the `plugin_kv`, `package_snapshots`, and `change_requests` repository.
+    pub fn packages(&self) -> PackagesRepo {
+        PackagesRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the `audit_logs` repository.
+    pub fn audit(&self) -> AuditRepo {
+        AuditRepo::new(self.clone())
+    }
+}
+
+fn configure_common_pragmas(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    Ok(())
+}
+
+fn open_writer_connection(path: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    Ok(conn)
+}
+
+fn open_reader_connection(path: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA query_only = ON;",
+    )?;
+    Ok(conn)
+}
+
+fn take_or_open_reader(inner: &StorageDbInner, path: &Path) -> Result<Connection> {
+    if let Ok(mut pool) = inner.read_pool.lock() {
+        if let Some(conn) = pool.pop() {
+            return Ok(conn);
+        }
+    }
+    open_reader_connection(path)
+}
+
+fn return_reader(inner: &StorageDbInner, conn: Connection) {
+    const MAX_POOLED_READERS: usize = 8;
+    if let Ok(mut pool) = inner.read_pool.lock() {
+        if pool.len() < MAX_POOLED_READERS {
+            pool.push(conn);
+        }
+    }
+}
+
+fn spawn_writer_thread(mut conn: Connection) -> Result<mpsc::UnboundedSender<WriteJob>> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<WriteJob>();
+    std::thread::Builder::new()
+        .name("bs-storage-writer".to_owned())
+        .spawn(move || {
+            while let Some(job) = rx.blocking_recv() {
+                job(&mut conn);
+            }
+        })?;
+    Ok(tx)
+}

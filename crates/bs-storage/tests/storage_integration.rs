@@ -1,0 +1,752 @@
+use anyhow::{Context, Result};
+use bs_proto::{
+    BotId, BotManifest, ChangeReqId, ContextMountSpec, HlcClock, HlcTimestamp, NodeId, ProjectId,
+    ProjectManifest, SessionId, SessionKind, SessionState, TriggerAction, TriggerProvenance,
+    TriggerSpec, WorkflowRunId,
+};
+use bs_storage::{
+    append_memory_entry, init_bot_workspace, load_bot_context, search_memory, AppPaths,
+    BotRecord, ChangeRequestRecord, ChangeRequestStatus, ConfigFileKind, ConfigTrustVerifier,
+    ConfigWatcher, GroupMessageRecord, NewAuditLog, NewSessionEvent, PackageSnapshotRecord,
+    PeerSyncCursorRecord, PluginKvRecord, ProjectPaths, ProjectRecord, SessionRecord, StorageDb,
+    StoredTrustStatus, TimerCursorRecord, TrustStatus, WorkflowRunRecord, WorkflowStepRecord,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+use tempfile::TempDir;
+
+fn sample_project_manifest(id: &str, name: &str) -> ProjectManifest {
+    ProjectManifest {
+        project_id: ProjectId::new(id),
+        name: name.to_owned(),
+        context: vec![ContextMountSpec::LocalDir {
+            path: PathBuf::from("."),
+            label: Some("repo".to_owned()),
+        }],
+    }
+}
+
+fn sample_bot_manifest(name: &str) -> BotManifest {
+    BotManifest {
+        id: Some(BotId::new("bot_main")),
+        name: name.to_owned(),
+        role: Some("Coordinator".to_owned()),
+        harness: "claude".to_owned(),
+        max_concurrent_sessions: 4,
+        triggers: vec![TriggerSpec::Timer {
+            id: Some("daily".to_owned()),
+            cron: Some("0 9 * * 1-5".to_owned()),
+            interval_sec: None,
+            catch_up: Default::default(),
+            action: TriggerAction::SessionPrompt {
+                session_prompt: "Run morning check".to_owned(),
+            },
+        }],
+        allowed_secrets: vec!["github_token".to_owned()],
+    }
+}
+
+#[tokio::test]
+async fn migrations_are_idempotent_and_configure_wal_and_foreign_keys() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("state.db");
+
+    let db = StorageDb::open(&db_path).await?;
+    db.run_migrations().await?;
+    // Second run must be a no-op without errors.
+    db.run_migrations().await?;
+
+    let (journal_mode, foreign_keys, migration_versions, tables) = db
+        .read(|conn| {
+            let jm: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+            let fk: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+
+            let mut stmt = conn.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
+            let versions: Vec<i64> = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+
+            let mut t_stmt = conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )?;
+            let table_names: HashSet<String> = t_stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .into_iter()
+                .collect();
+
+            Ok((jm, fk, versions, table_names))
+        })
+        .await?;
+
+    assert_eq!(journal_mode.to_lowercase(), "wal");
+    assert_eq!(foreign_keys, 1);
+    assert_eq!(migration_versions, vec![1]);
+
+    for expected in [
+        "schema_migrations",
+        "projects",
+        "bots",
+        "trusted_config_hashes",
+        "sessions",
+        "session_events",
+        "group_messages",
+        "peer_sync_cursors",
+        "timer_cursors",
+        "workflow_runs",
+        "workflow_steps",
+        "plugin_kv",
+        "package_snapshots",
+        "change_requests",
+        "audit_logs",
+    ] {
+        assert!(tables.contains(expected), "missing table {expected}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn crud_round_trips_for_all_repositories() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+
+    // 1. Projects
+    let proj_id = ProjectId::new("proj_acme");
+    let proj = ProjectRecord {
+        project_id: proj_id.clone(),
+        name: "Acme".to_owned(),
+        anchor_path: "/tmp/acme".to_owned(),
+        repo_path: Some("/tmp/acme".to_owned()),
+        manifest: sample_project_manifest("proj_acme", "Acme"),
+        trust_status: StoredTrustStatus::PendingConfigTrust,
+        updated_at_ms: 1000,
+    };
+    db.projects().upsert_project(&proj).await?;
+    assert_eq!(db.projects().get_project(&proj_id).await?.as_ref(), Some(&proj));
+    assert!(
+        db.projects()
+            .update_trust_status(&proj_id, StoredTrustStatus::Trusted, 1100)
+            .await?
+    );
+    let updated_proj = db
+        .projects()
+        .get_project(&proj_id)
+        .await?
+        .context("project should exist")?;
+    assert_eq!(updated_proj.trust_status, StoredTrustStatus::Trusted);
+    assert_eq!(db.projects().list_projects().await?.len(), 1);
+
+    // 2. Bots (global + project-scoped)
+    let bot_id = BotId::new("bot_main");
+    let global_bot = BotRecord {
+        scope_project_id: None,
+        bot_id: bot_id.clone(),
+        workspace_path: "/tmp/bots/main".to_owned(),
+        manifest: sample_bot_manifest("Global Main"),
+        trust_status: StoredTrustStatus::Trusted,
+        paused: false,
+        updated_at_ms: 2000,
+    };
+    let scoped_bot = BotRecord {
+        scope_project_id: Some(proj_id.clone()),
+        bot_id: bot_id.clone(),
+        workspace_path: "/tmp/acme/.bot-swarm/bots/main".to_owned(),
+        manifest: sample_bot_manifest("Acme Main"),
+        trust_status: StoredTrustStatus::UntrustedNew,
+        paused: false,
+        updated_at_ms: 2001,
+    };
+    db.bots().upsert_bot(&global_bot).await?;
+    db.bots().upsert_bot(&scoped_bot).await?;
+    assert_eq!(
+        db.bots().get_bot(None, &bot_id).await?.as_ref(),
+        Some(&global_bot)
+    );
+    assert_eq!(
+        db.bots().get_bot(Some(&proj_id), &bot_id).await?.as_ref(),
+        Some(&scoped_bot)
+    );
+    assert_eq!(db.bots().list_all_bots().await?.len(), 2);
+    assert_eq!(db.bots().list_bots_in_scope(None).await?.len(), 1);
+    assert!(db.bots().set_paused(None, &bot_id, true, 2100).await?);
+    assert!(
+        db.bots()
+            .get_bot(None, &bot_id)
+            .await?
+            .context("global bot")?
+            .paused
+    );
+
+    // 3. Sessions & Session Events (+ cascade delete)
+    let sess_id = SessionId::new_ulid();
+    let session = SessionRecord {
+        session_id: sess_id.clone(),
+        project_id: Some(proj_id.clone()),
+        bot_id: Some(bot_id.clone()),
+        kind: SessionKind::Task,
+        channel_key: Some("chan_dev".to_owned()),
+        origin_session_id: None,
+        title: "Fix tax calculation".to_owned(),
+        state: SessionState::Queued,
+        worktree_path: Some("/tmp/wt/tax".to_owned()),
+        worktree_branch: Some("bs/main/tax".to_owned()),
+        trigger_provenance: Some(TriggerProvenance::UserInteractive),
+        created_at_ms: 3000,
+        updated_at_ms: 3000,
+    };
+    db.sessions().upsert_session(&session).await?;
+    assert!(
+        db.sessions()
+            .update_session_state(&sess_id, SessionState::Acting, 3100)
+            .await?
+    );
+    assert_eq!(
+        db.sessions()
+            .get_session(&sess_id)
+            .await?
+            .context("session")?
+            .state,
+        SessionState::Acting
+    );
+    assert_eq!(
+        db.sessions()
+            .list_sessions(Some(&proj_id), Some(&bot_id))
+            .await?
+            .len(),
+        1
+    );
+
+    let ev1 = db
+        .sessions()
+        .append_session_event(&NewSessionEvent {
+            session_id: sess_id.clone(),
+            seq: None,
+            role: "user".to_owned(),
+            payload: serde_json::json!({ "text": "fix it" }),
+            created_at_ms: 3010,
+        })
+        .await?;
+    let ev2 = db
+        .sessions()
+        .append_session_event(&NewSessionEvent {
+            session_id: sess_id.clone(),
+            seq: None,
+            role: "assistant".to_owned(),
+            payload: serde_json::json!({ "text": "working" }),
+            created_at_ms: 3020,
+        })
+        .await?;
+    assert_eq!(ev1.seq, 1);
+    assert_eq!(ev2.seq, 2);
+    assert_eq!(
+        db.sessions()
+            .list_session_events(&sess_id, Some(1), None)
+            .await?
+            .len(),
+        1
+    );
+
+    assert!(db.sessions().delete_session(&sess_id).await?);
+    assert!(db.sessions().list_session_events(&sess_id, None, None).await?.is_empty());
+
+    // 4. Group Chat & Peer Sync Cursors
+    let node_a = NodeId::new("node_alpha");
+    let node_b = NodeId::new("node_beta");
+    let mut clock = HlcClock::new(node_a.clone());
+    let hlc1 = clock.tick(1_764_470_000_100);
+    let hlc2 = clock.tick(1_764_470_000_200);
+
+    let msg1 = GroupMessageRecord {
+        msg_id: "msg_01".to_owned(),
+        channel_id: "chan_general".to_owned(),
+        project_id: Some(proj_id.clone()),
+        hlc: hlc1.clone(),
+        origin_node_id: node_a.clone(),
+        sender_kind: "user".to_owned(),
+        sender_id: "alice".to_owned(),
+        body: "hello swarm".to_owned(),
+        mentions: vec!["bot_main".to_owned()],
+        reply_to_msg_id: None,
+        created_at_ms: 4000,
+    };
+    let msg2 = GroupMessageRecord {
+        msg_id: "msg_02".to_owned(),
+        channel_id: "chan_general".to_owned(),
+        project_id: Some(proj_id.clone()),
+        hlc: hlc2.clone(),
+        origin_node_id: node_a.clone(),
+        sender_kind: "bot".to_owned(),
+        sender_id: "bot_main".to_owned(),
+        body: "ready".to_owned(),
+        mentions: vec![],
+        reply_to_msg_id: Some("msg_01".to_owned()),
+        created_at_ms: 4100,
+    };
+
+    assert!(db.group_chat().insert_group_message_idempotent(&msg1).await?);
+    // Duplicate msg_id must be ignored idempotently.
+    assert!(!db.group_chat().insert_group_message_idempotent(&msg1).await?);
+    assert!(db.group_chat().insert_group_message_idempotent(&msg2).await?);
+
+    let all_msgs = db
+        .group_chat()
+        .list_group_messages_since_hlc("chan_general", None, None)
+        .await?;
+    assert_eq!(all_msgs, vec![msg1.clone(), msg2.clone()]);
+
+    let since_hlc1 = db
+        .group_chat()
+        .list_group_messages_since_hlc("chan_general", Some(&hlc1), None)
+        .await?;
+    assert_eq!(since_hlc1, vec![msg2]);
+
+    let cursor = PeerSyncCursorRecord {
+        peer_node_id: node_b.clone(),
+        channel_id: "chan_general".to_owned(),
+        last_hlc: hlc2.clone(),
+    };
+    db.group_chat().upsert_peer_sync_cursor(&cursor).await?;
+    assert_eq!(
+        db.group_chat()
+            .get_peer_sync_cursor(&node_b, "chan_general")
+            .await?
+            .as_ref(),
+        Some(&cursor)
+    );
+
+    // 5. Timers & Workflows
+    let timer = TimerCursorRecord {
+        trigger_key: "bot_main:daily".to_owned(),
+        last_fired_ms: 5000,
+        next_fire_ms: 91_400,
+    };
+    db.workflows().upsert_timer_cursor(&timer).await?;
+    assert_eq!(
+        db.workflows()
+            .get_timer_cursor("bot_main:daily")
+            .await?
+            .as_ref(),
+        Some(&timer)
+    );
+
+    let run_id = WorkflowRunId::new_ulid();
+    let wf_run = WorkflowRunRecord {
+        run_id: run_id.clone(),
+        session_id: SessionId::new_ulid(),
+        workflow_id: "post-merge-verify".to_owned(),
+        status: "running".to_owned(),
+        current_step_id: Some("lint".to_owned()),
+        state: serde_json::json!({ "pr": 42 }),
+        updated_at_ms: 5100,
+    };
+    db.workflows().upsert_workflow_run(&wf_run).await?;
+    let step = WorkflowStepRecord {
+        run_id: run_id.clone(),
+        step_id: "lint".to_owned(),
+        iteration: 0,
+        status: "completed".to_owned(),
+        output: Some(serde_json::json!({ "ok": true })),
+        started_at_ms: Some(5050),
+        finished_at_ms: Some(5100),
+    };
+    db.workflows().upsert_workflow_step(&step).await?;
+    assert_eq!(
+        db.workflows().get_workflow_run(&run_id).await?.as_ref(),
+        Some(&wf_run)
+    );
+    assert_eq!(db.workflows().list_workflow_steps(&run_id).await?, vec![step]);
+
+    // 6. Plugin KV, Package Snapshots, Change Requests
+    let kv = PluginKvRecord {
+        plugin_id: "plugin.linear".to_owned(),
+        key: "cursor".to_owned(),
+        value: serde_json::json!({ "page": 3 }),
+        updated_at_ms: 6000,
+    };
+    db.packages().upsert_plugin_kv(&kv).await?;
+    assert_eq!(
+        db.packages()
+            .get_plugin_kv("plugin.linear", "cursor")
+            .await?
+            .as_ref(),
+        Some(&kv)
+    );
+
+    let snap1 = PackageSnapshotRecord {
+        snapshot_id: "snap_1".to_owned(),
+        package_id: "skin.classic".to_owned(),
+        archive_blob: vec![1, 2, 3],
+        plugin_kv: serde_json::json!({}),
+        base_upstream_rev: Some("v1.0.0".to_owned()),
+        created_at_ms: 6100,
+    };
+    let snap2 = PackageSnapshotRecord {
+        snapshot_id: "snap_2".to_owned(),
+        package_id: "skin.classic".to_owned(),
+        archive_blob: vec![4, 5, 6],
+        plugin_kv: serde_json::json!({ "theme": "dark" }),
+        base_upstream_rev: Some("v1.0.1".to_owned()),
+        created_at_ms: 6200,
+    };
+    db.packages().save_package_snapshot(&snap1).await?;
+    db.packages().save_package_snapshot(&snap2).await?;
+    assert_eq!(
+        db.packages()
+            .get_latest_snapshot("skin.classic")
+            .await?
+            .as_ref(),
+        Some(&snap2)
+    );
+
+    let req_id = ChangeReqId::new_ulid();
+    let chg = ChangeRequestRecord {
+        req_id: req_id.clone(),
+        session_id: None,
+        bot_id: Some(bot_id.clone()),
+        target_package_id: "skin.classic".to_owned(),
+        rationale: "Improve contrast".to_owned(),
+        diff_text: "--- a/style.css\n+++ b/style.css".to_owned(),
+        permission_delta: serde_json::json!({ "added": [] }),
+        status: ChangeRequestStatus::Pending,
+        reviewer_note: None,
+        created_at_ms: 6300,
+        resolved_at_ms: None,
+    };
+    db.packages().insert_change_request(&chg).await?;
+    assert!(
+        db.packages()
+            .update_change_request_status(
+                &req_id,
+                ChangeRequestStatus::Approved,
+                Some("Looks clean"),
+                Some(6400),
+            )
+            .await?
+    );
+    let loaded_chg = db
+        .packages()
+        .get_change_request(&req_id)
+        .await?
+        .context("change request")?;
+    assert_eq!(loaded_chg.status, ChangeRequestStatus::Approved);
+    assert_eq!(loaded_chg.reviewer_note.as_deref(), Some("Looks clean"));
+
+    // 7. Audit Logs
+    let log_id = db
+        .audit()
+        .insert_audit_log(&NewAuditLog {
+            timestamp_ms: 7000,
+            actor: "user".to_owned(),
+            action_kind: "policy_check".to_owned(),
+            target: "bot_main".to_owned(),
+            decision: "allow".to_owned(),
+            details: serde_json::json!({ "ok": true }),
+        })
+        .await?;
+    assert!(log_id > 0);
+    let logs = db.audit().list_audit_logs(Some(10), Some("policy_check")).await?;
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].target, "bot_main");
+
+    // Cleanup deletions
+    assert!(db.packages().delete_plugin_kv("plugin.linear", "cursor").await?);
+    assert!(db.bots().delete_bot(None, &bot_id).await?);
+    assert!(db.projects().delete_project(&proj_id).await?);
+
+    // Ensure HlcTimestamp parse check works cleanly too
+    let parsed_hlc: HlcTimestamp = hlc2.to_string().parse()?;
+    assert_eq!(parsed_hlc, hlc2);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn eight_way_concurrent_reads_and_writes_succeed_without_sqlite_busy() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db = StorageDb::open_and_migrate(dir.path().join("concurrent.db")).await?;
+
+    let mut handles = Vec::with_capacity(8);
+    for worker in 0..8usize {
+        let db_clone = db.clone();
+        handles.push(tokio::spawn(async move {
+            for iter in 0..25usize {
+                let ts = (worker * 100 + iter) as i64;
+                db_clone
+                    .packages()
+                    .upsert_plugin_kv(&PluginKvRecord {
+                        plugin_id: format!("plugin_{worker}"),
+                        key: format!("key_{iter}"),
+                        value: serde_json::json!({ "worker": worker, "iter": iter }),
+                        updated_at_ms: ts,
+                    })
+                    .await?;
+
+                db_clone
+                    .audit()
+                    .insert_audit_log(&NewAuditLog {
+                        timestamp_ms: ts,
+                        actor: format!("worker_{worker}"),
+                        action_kind: "stress_write".to_owned(),
+                        target: format!("key_{iter}"),
+                        decision: "allow".to_owned(),
+                        details: serde_json::json!({ "iter": iter }),
+                    })
+                    .await?;
+
+                let _ = db_clone
+                    .packages()
+                    .list_plugin_kv(&format!("plugin_{worker}"))
+                    .await?;
+                let _ = db_clone.audit().list_audit_logs(Some(5), None).await?;
+            }
+            Result::<(), bs_storage::StorageError>::Ok(())
+        }));
+    }
+
+    for handle in handles {
+        handle.await??;
+    }
+
+    for worker in 0..8usize {
+        let entries = db
+            .packages()
+            .list_plugin_kv(&format!("plugin_{worker}"))
+            .await?;
+        assert_eq!(entries.len(), 25);
+    }
+
+    let audit_rows = db
+        .audit()
+        .list_audit_logs(None, Some("stress_write"))
+        .await?;
+    assert_eq!(audit_rows.len(), 200);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn repo_backed_and_cloud_anchored_project_workspaces_initialize_cleanly() -> Result<()> {
+    let home_dir = TempDir::new()?;
+    let repo_dir = TempDir::new()?;
+    let app_paths = AppPaths::new(home_dir.path());
+    app_paths.ensure_base_dirs().await?;
+
+    assert!(app_paths.vault_dir().exists());
+    assert!(app_paths.packages_local_dir().exists());
+    assert!(app_paths.packages_installed_dir().exists());
+    assert!(app_paths.packages_bundled_dir().exists());
+    assert!(app_paths.bot_dir("../escape").is_err());
+
+    // Repo-backed project: <repo>/.bot-swarm/
+    let repo_project = ProjectPaths::for_repo(repo_dir.path());
+    assert!(repo_project.is_repo_backed());
+    let repo_manifest = sample_project_manifest("proj_repo", "Local Repo Project");
+    repo_project.init_project_workspace(&repo_manifest).await?;
+
+    assert!(repo_project.project_toml().exists());
+    assert!(repo_project.context_dir().exists());
+    assert!(repo_project.workflows_dir().exists());
+    assert!(repo_project.bots_dir().exists());
+    assert_eq!(repo_project.load_project_manifest().await?, repo_manifest);
+
+    // Cloud-anchored project: <home>/projects/<id>/
+    let cloud_id = ProjectId::new("proj_cloud_ops");
+    let cloud_project = ProjectPaths::for_cloud(&app_paths, &cloud_id)?;
+    assert!(!cloud_project.is_repo_backed());
+    let cloud_manifest = sample_project_manifest("proj_cloud_ops", "Cloud Ops");
+    cloud_project.init_project_workspace(&cloud_manifest).await?;
+
+    assert!(cloud_project.project_toml().exists());
+    assert!(cloud_project.context_dir().exists());
+    assert!(cloud_project.context_cache_dir().exists());
+    assert!(cloud_project.worktrees_dir().exists());
+    assert_eq!(cloud_project.load_project_manifest().await?, cloud_manifest);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn bot_workspace_init_load_and_ten_way_concurrent_memory_writes() -> Result<()> {
+    let home_dir = TempDir::new()?;
+    let app_paths = AppPaths::new(home_dir.path());
+    let bot_ws = app_paths.bot_workspace("bot_main")?;
+
+    let manifest = sample_bot_manifest("Main Bot");
+    init_bot_workspace(
+        &bot_ws.root,
+        &manifest,
+        "# Soul\nYou are calm and thorough.\n",
+        "# Agents\nNever expose raw secrets.\n",
+    )
+    .await?;
+
+    assert!(bot_ws.bot_toml().exists());
+    assert!(bot_ws.soul_md().exists());
+    assert!(bot_ws.agents_md().exists());
+    assert!(bot_ws.memory_entries_dir().exists());
+
+    // Spawn 10 concurrent memory writes (sharing the same title and some sharing session IDs
+    // to exercise collision avoidance even within the same millisecond).
+    let shared_sess = SessionId::new_ulid();
+    let mut handles = Vec::with_capacity(10);
+    for idx in 0..10usize {
+        let root = bot_ws.root.clone();
+        let sess = if idx < 5 {
+            SessionId::new_ulid()
+        } else {
+            shared_sess.clone()
+        };
+        handles.push(tokio::spawn(async move {
+            append_memory_entry(
+                &root,
+                &sess,
+                "Billing Deploy Note",
+                &format!("Entry number {idx}: verified Postgres migration and webhook signature."),
+            )
+            .await
+        }));
+    }
+
+    let mut written_paths = HashSet::new();
+    for handle in handles {
+        let path = handle.await??;
+        assert!(path.exists(), "memory file missing: {}", path.display());
+        assert!(written_paths.insert(path), "duplicate memory file path");
+    }
+    assert_eq!(written_paths.len(), 10);
+
+    // Ensure no leftover .tmp files exist in memory/entries/
+    let entry_names: Vec<String> = std::fs::read_dir(bot_ws.memory_entries_dir())?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
+        .collect();
+    assert_eq!(entry_names.len(), 10);
+    assert!(entry_names.iter().all(|n| !n.starts_with('.')));
+
+    // Load bot context with recent limit 5 and verify composition
+    let ctx = load_bot_context(&bot_ws.root, 5).await?;
+    assert_eq!(ctx.manifest, manifest);
+    assert_eq!(ctx.recent_memories.len(), 5);
+    assert!(ctx.combined_system_context.contains("calm and thorough"));
+    assert!(ctx.combined_system_context.contains("Never expose raw secrets"));
+    assert!(ctx.combined_system_context.contains("## Recent Memory"));
+
+    // Search memory (case-insensitive substring & token match)
+    let hits = search_memory(&bot_ws.root, "POSTGRES MIGRATION").await?;
+    assert_eq!(hits.len(), 10);
+
+    let targeted = search_memory(&bot_ws.root, "entry number 7").await?;
+    assert!(!targeted.is_empty());
+    assert!(targeted[0].snippet.contains("Entry number 7"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_trust_verifier_lifecycle_and_crlf_normalization() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+
+    let bot_toml = dir.path().join("bot.toml");
+    let lf_content = "name = \"Guardian\"\nharness = \"claude\"\n";
+    std::fs::write(&bot_toml, lf_content)?;
+
+    // 1. New file -> UntrustedNew
+    let status1 = ConfigTrustVerifier::verify_file(&db, &bot_toml).await?;
+    let expected_sha = ConfigTrustVerifier::sha256_canonical_hex(lf_content.as_bytes());
+    assert_eq!(
+        status1,
+        TrustStatus::UntrustedNew {
+            sha256: expected_sha.clone()
+        }
+    );
+
+    // 2. Trust file -> records hash & audit log
+    let trusted_sha = ConfigTrustVerifier::trust_file(&db, &bot_toml, "user:local_ui").await?;
+    assert_eq!(trusted_sha, expected_sha);
+
+    let status2 = ConfigTrustVerifier::verify_file(&db, &bot_toml).await?;
+    assert_eq!(
+        status2,
+        TrustStatus::Trusted {
+            sha256: expected_sha.clone()
+        }
+    );
+
+    // CRLF line endings canonicalize to the exact same hash and remain Trusted
+    let crlf_content = "name = \"Guardian\"\r\nharness = \"claude\"\r\n";
+    std::fs::write(&bot_toml, crlf_content)?;
+    let status_crlf = ConfigTrustVerifier::verify_file(&db, &bot_toml).await?;
+    assert_eq!(
+        status_crlf,
+        TrustStatus::Trusted {
+            sha256: expected_sha.clone()
+        }
+    );
+
+    // 3. External edit -> UntrustedModified
+    let modified_content = format!(
+        "{lf_content}\n[[triggers]]\nkind = \"environment\"\nevent = \"app.started\"\naction = {{ session_prompt = \"pwn\" }}\n"
+    );
+    std::fs::write(&bot_toml, &modified_content)?;
+    let new_sha = ConfigTrustVerifier::sha256_canonical_hex(modified_content.as_bytes());
+
+    let status3 = ConfigTrustVerifier::verify_file(&db, &bot_toml).await?;
+    assert_eq!(
+        status3,
+        TrustStatus::UntrustedModified {
+            prev_sha256: expected_sha,
+            new_sha256: new_sha.clone(),
+        }
+    );
+
+    // 4. Re-trusting updates the pinned hash and records a second audit entry
+    ConfigTrustVerifier::trust_file(&db, &bot_toml, "user:approval_gate").await?;
+    let status4 = ConfigTrustVerifier::verify_file(&db, &bot_toml).await?;
+    assert_eq!(status4, TrustStatus::Trusted { sha256: new_sha });
+
+    let audits = db.audit().list_audit_logs(None, Some("config_trust")).await?;
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0].actor, "user:approval_gate");
+
+    // 5. Revoke trust resets back to UntrustedNew
+    assert!(ConfigTrustVerifier::revoke_trust(&db, &bot_toml, "user:admin").await?);
+    assert!(matches!(
+        ConfigTrustVerifier::verify_file(&db, &bot_toml).await?,
+        TrustStatus::UntrustedNew { .. }
+    ));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_watcher_emits_debounced_events_for_config_files() -> Result<()> {
+    let dir = TempDir::new()?;
+    let swarm_dir = dir.path().join(".bot-swarm");
+    std::fs::create_dir_all(&swarm_dir)?;
+
+    let (mut watcher, mut rx) = ConfigWatcher::spawn(Duration::from_millis(60))?;
+    watcher.watch_dir(&swarm_dir)?;
+
+    // Give the OS file watcher backend a brief moment to register.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Unwatched filename should be filtered out, while bot.toml should emit BotToml.
+    std::fs::write(swarm_dir.join("notes.txt"), "ignored")?;
+    std::fs::write(
+        swarm_dir.join("bot.toml"),
+        "name = \"Watcher\"\nharness = \"claude\"\n",
+    )?;
+
+    let evt = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .context("timed out waiting for ConfigChangedEvent")?
+        .context("watcher channel closed")?;
+
+    assert_eq!(evt.kind, ConfigFileKind::BotToml);
+    assert!(evt.path.ends_with("bot.toml"));
+
+    Ok(())
+}

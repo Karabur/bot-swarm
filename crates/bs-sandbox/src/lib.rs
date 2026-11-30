@@ -1,0 +1,19 @@
+//! OS sandboxing (`nono` / macOS Seatbelt / fallback POSIX user runner) and git worktree management.
+
+pub mod fallback_user_runner;
+pub mod nono_runner;
+pub mod policy;
+pub mod worktree;
+
+pub use fallback_user_runner::{DirectUnsandboxedTestRunner, SeparateUserFallbackRunner};
+pub use nono_runner::{
+    build_nono_cli_args, canonicalize_best_effort, generate_seatbelt_profile,
+    is_nested_seatbelt_eperm, KernelSandboxBackend, KernelSandboxRunner, SandboxInvocation,
+};
+pub use policy::{
+    new_sandbox_run_id, BoxFuture, NoopScrubber, SandboxError, SandboxRunner, SandboxSpec,
+    SandboxedChild, SandboxedOutput, ScrubbedReader, TextScrubber,
+};
+pub use worktree::{
+    MergeOutcome, TaskWorktree, WorktreeError, WorktreeManager, WorktreeSummary,
+};

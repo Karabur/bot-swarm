@@ -1,0 +1,623 @@
+//! Git worktree isolation and branch lifecycle management (`T2.6`, `FR-S13`).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use bs_proto::{BotId, SessionId};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::process::Command;
+use tokio::sync::Mutex;
+
+/// Metadata describing an isolated git worktree checked out for a single Bot task session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskWorktree {
+    /// Task session identifier owning this worktree.
+    pub session_id: SessionId,
+    /// Bot identifier owning this worktree.
+    pub bot_id: BotId,
+    /// Dedicated git branch created for this task (`bs/<bot_slug>/<slug>-<short_sess_id>`).
+    pub branch_name: String,
+    /// Filesystem path of the checked-out worktree directory.
+    pub worktree_path: PathBuf,
+    /// Commit SHA from which `branch_name` was branched.
+    pub base_commit: String,
+}
+
+/// Summary of tracked and untracked changes inside a [`TaskWorktree`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeSummary {
+    /// Sorted list of files modified, added, deleted, or untracked relative to `base_commit`.
+    pub changed_files: Vec<String>,
+    /// Raw output of `git status --porcelain`.
+    pub porcelain_status: String,
+    /// Unified diff of all tracked changes compared against `base_commit`.
+    pub unified_diff: String,
+}
+
+impl WorktreeSummary {
+    /// Returns the number of changed files reported in [`Self::changed_files`].
+    pub fn changed_files_count(&self) -> usize {
+        self.changed_files.len()
+    }
+}
+
+/// Result of attempting to integrate a [`TaskWorktree`] branch back into the repository's `HEAD`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeOutcome {
+    /// Branch fast-forwarded or merged cleanly into `HEAD` at `commit_sha`.
+    MergedCleanly {
+        /// Resulting `HEAD` commit SHA on the target branch.
+        commit_sha: String,
+    },
+    /// Worktree branch had no commits ahead of `HEAD`.
+    NoChanges,
+    /// Merge produced conflicts; the merge was aborted cleanly so `HEAD` remains untouched.
+    ConflictDetected {
+        /// Paths of files with unmerged conflict markers.
+        conflicting_files: Vec<String>,
+    },
+}
+
+/// Errors returned by [`WorktreeManager`].
+#[derive(Debug, Error)]
+pub enum WorktreeError {
+    /// A `git` subprocess exited with a non-zero status.
+    #[error("git command `{}` failed (exit {exit_code:?}): {stderr}", args.join(" "))]
+    GitCommandFailed {
+        /// Arguments passed directly to `git`.
+        args: Vec<String>,
+        /// Process exit code if available.
+        exit_code: Option<i32>,
+        /// Captured stderr output.
+        stderr: String,
+    },
+
+    /// Provided identifier or slug was invalid for worktree/branch creation.
+    #[error("invalid worktree parameter: {0}")]
+    InvalidInput(String),
+
+    /// Filesystem or process-spawning I/O error.
+    #[error("worktree I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Manages per-session `git worktree` checkouts, diffs, merges, and cleanup.
+///
+/// All `git` commands are executed directly with explicit argument vectors via
+/// [`tokio::process::Command`] (never `sh -c`).
+#[derive(Debug)]
+pub struct WorktreeManager {
+    git_binary: PathBuf,
+    merge_lock: Mutex<()>,
+}
+
+impl Default for WorktreeManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorktreeManager {
+    /// Creates a manager invoking `git` from `PATH`.
+    pub fn new() -> Self {
+        Self {
+            git_binary: PathBuf::from("git"),
+            merge_lock: Mutex::new(()),
+        }
+    }
+
+    /// Creates a manager using a specific `git` binary path.
+    pub fn with_git_binary(git_binary: impl Into<PathBuf>) -> Self {
+        Self {
+            git_binary: git_binary.into(),
+            merge_lock: Mutex::new(()),
+        }
+    }
+
+    /// Creates branch `bs/<bot_slug>/<slug>-<short_sess_id>` from `HEAD` and checks out a
+    /// dedicated worktree at `<worktrees_base_dir>/<session_id>`.
+    pub async fn create_task_worktree(
+        &self,
+        repo_root: &Path,
+        worktrees_base_dir: &Path,
+        bot_id: &BotId,
+        session_id: &SessionId,
+        slug: &str,
+    ) -> Result<TaskWorktree, WorktreeError> {
+        if bot_id.as_str().trim().is_empty() {
+            return Err(WorktreeError::InvalidInput(
+                "bot_id cannot be empty".to_owned(),
+            ));
+        }
+        if session_id.as_str().trim().is_empty() {
+            return Err(WorktreeError::InvalidInput(
+                "session_id cannot be empty".to_owned(),
+            ));
+        }
+
+        let bot_slug = sanitize_branch_component(
+            bot_id
+                .as_str()
+                .strip_prefix("bot_")
+                .unwrap_or(bot_id.as_str()),
+            "bot",
+        );
+        let task_slug = sanitize_branch_component(slug, "task");
+        let short_sess_id = short_session_suffix(session_id.as_str());
+        let branch_name = format!("bs/{bot_slug}/{task_slug}-{short_sess_id}");
+        let worktree_path = worktrees_base_dir.join(session_id.as_str());
+
+        tokio::fs::create_dir_all(worktrees_base_dir).await?;
+
+        let base_commit = self
+            .run_git_checked(repo_root, &["rev-parse", "HEAD"])
+            .await?
+            .trim()
+            .to_owned();
+
+        let wt_path_str = worktree_path.to_string_lossy().into_owned();
+        self.run_git_checked(
+            repo_root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch_name,
+                &wt_path_str,
+                &base_commit,
+            ],
+        )
+        .await?;
+
+        tracing::debug!(
+            branch = %branch_name,
+            worktree = %worktree_path.display(),
+            base_commit = %base_commit,
+            "created isolated task git worktree"
+        );
+
+        Ok(TaskWorktree {
+            session_id: session_id.clone(),
+            bot_id: bot_id.clone(),
+            branch_name,
+            worktree_path,
+            base_commit,
+        })
+    }
+
+    /// Inspects committed and uncommitted changes in `wt` relative to `wt.base_commit`.
+    pub async fn inspect_worktree_diff(
+        &self,
+        wt: &TaskWorktree,
+    ) -> Result<WorktreeSummary, WorktreeError> {
+        let porcelain_status = self
+            .run_git_checked(&wt.worktree_path, &["status", "--porcelain"])
+            .await?;
+
+        let changed_names_raw = self
+            .run_git_checked(&wt.worktree_path, &["diff", &wt.base_commit, "--name-only"])
+            .await?;
+
+        let unified_diff = self
+            .run_git_checked(&wt.worktree_path, &["diff", &wt.base_commit])
+            .await?;
+
+        let mut files = BTreeSet::new();
+        for line in changed_names_raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                files.insert(trimmed.to_owned());
+            }
+        }
+        for line in porcelain_status.lines() {
+            if let Some(untracked) = line.strip_prefix("?? ") {
+                let trimmed = untracked.trim();
+                if !trimmed.is_empty() {
+                    files.insert(trimmed.to_owned());
+                }
+            }
+        }
+
+        Ok(WorktreeSummary {
+            changed_files: files.into_iter().collect(),
+            porcelain_status,
+            unified_diff,
+        })
+    }
+
+    /// Integrates `wt.branch_name` into the current `HEAD` of `repo_root` via fast-forward or
+    /// `git merge --no-edit`.
+    ///
+    /// If merge conflicts occur, runs `git merge --abort` so `repo_root` stays clean and returns
+    /// [`MergeOutcome::ConflictDetected`].
+    pub async fn merge_worktree_fast_forward_or_check(
+        &self,
+        repo_root: &Path,
+        wt: &TaskWorktree,
+    ) -> Result<MergeOutcome, WorktreeError> {
+        let _guard = self.merge_lock.lock().await;
+
+        let rev_range = format!("HEAD..{}", wt.branch_name);
+        let ahead_raw = self
+            .run_git_checked(repo_root, &["rev-list", "--count", &rev_range])
+            .await?;
+        let ahead_count: u64 = ahead_raw.trim().parse().unwrap_or(0);
+        if ahead_count == 0 {
+            return Ok(MergeOutcome::NoChanges);
+        }
+
+        let head_before = self
+            .run_git_checked(repo_root, &["rev-parse", "HEAD"])
+            .await?
+            .trim()
+            .to_owned();
+
+        let merge_output = self
+            .run_git_raw(repo_root, &["merge", "--no-edit", &wt.branch_name])
+            .await?;
+
+        if merge_output.status.success() {
+            let commit_sha = self
+                .run_git_checked(repo_root, &["rev-parse", "HEAD"])
+                .await?
+                .trim()
+                .to_owned();
+            if commit_sha == head_before {
+                return Ok(MergeOutcome::NoChanges);
+            }
+            return Ok(MergeOutcome::MergedCleanly { commit_sha });
+        }
+
+        // Check whether conflicts occurred and abort cleanly if a merge is in progress.
+        let unmerged_raw = self
+            .run_git_raw(repo_root, &["diff", "--name-only", "--diff-filter=U"])
+            .await?;
+        let conflicting_files: Vec<String> = String::from_utf8_lossy(&unmerged_raw.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+
+        let merge_head_exists = self
+            .run_git_raw(repo_root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .await?
+            .status
+            .success();
+
+        if merge_head_exists || !conflicting_files.is_empty() {
+            if merge_head_exists {
+                self.run_git_checked(repo_root, &["merge", "--abort"]).await?;
+            }
+            return Ok(MergeOutcome::ConflictDetected { conflicting_files });
+        }
+
+        Err(WorktreeError::GitCommandFailed {
+            args: vec![
+                "merge".to_owned(),
+                "--no-edit".to_owned(),
+                wt.branch_name.clone(),
+            ],
+            exit_code: merge_output.status.code(),
+            stderr: String::from_utf8_lossy(&merge_output.stderr).into_owned(),
+        })
+    }
+
+    /// Removes the worktree directory (`git worktree remove --force`), prunes metadata, and
+    /// optionally deletes `wt.branch_name` (`git branch -D`).
+    pub async fn cleanup_worktree(
+        &self,
+        repo_root: &Path,
+        wt: &TaskWorktree,
+        delete_branch: bool,
+    ) -> Result<(), WorktreeError> {
+        let wt_path_str = wt.worktree_path.to_string_lossy().into_owned();
+        self.run_git_checked(repo_root, &["worktree", "remove", "--force", &wt_path_str])
+            .await?;
+
+        self.run_git_checked(repo_root, &["worktree", "prune"])
+            .await?;
+
+        if delete_branch {
+            self.run_git_checked(repo_root, &["branch", "-D", &wt.branch_name])
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    async fn run_git_checked(&self, cwd: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+        let output = self.run_git_raw(cwd, args).await?;
+        if !output.status.success() {
+            return Err(WorktreeError::GitCommandFailed {
+                args: args.iter().map(|s| (*s).to_owned()).collect(),
+                exit_code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    async fn run_git_raw(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+    ) -> Result<std::process::Output, WorktreeError> {
+        let mut cmd = Command::new(&self.git_binary);
+        cmd.arg("-C")
+            .arg(cwd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        Ok(cmd.output().await?)
+    }
+}
+
+fn sanitize_branch_component(raw: &str, fallback: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || lower == '_' {
+            cleaned.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !cleaned.is_empty() {
+            cleaned.push('-');
+            prev_dash = true;
+        }
+    }
+
+    let trimmed = cleaned.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn short_session_suffix(session_id: &str) -> String {
+    // Take the random tail of the ULID so concurrent sessions created in the same
+    // millisecond still produce distinct branch names.
+    let sanitized = sanitize_branch_component(session_id, "sess");
+    let char_count = sanitized.chars().count();
+    if char_count <= 8 {
+        sanitized
+    } else {
+        sanitized.chars().skip(char_count - 8).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use tempfile::TempDir;
+
+    async fn git(repo: &Path, args: &[&str]) -> Result<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .await?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    async fn init_temp_repo() -> Result<TempDir> {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]).await?;
+        git(root, &["config", "user.name", "Bot Swarm Test"]).await?;
+        git(root, &["config", "user.email", "test@botswarm.local"]).await?;
+        tokio::fs::write(root.join("README.md"), "# Initial\n").await?;
+        git(root, &["add", "README.md"]).await?;
+        git(root, &["commit", "-m", "initial commit"]).await?;
+        Ok(dir)
+    }
+
+    #[tokio::test]
+    async fn parallel_worktrees_modify_inspect_merge_and_cleanup() -> Result<()> {
+        let repo_dir = init_temp_repo().await?;
+        let wt_base_dir = TempDir::new()?;
+        let manager = WorktreeManager::new();
+
+        let bot_a = BotId::new("bot_alpha");
+        let bot_b = BotId::new("bot_beta");
+        let sess_a = SessionId::new_ulid();
+        let sess_b = SessionId::new_ulid();
+
+        let (wt_a, wt_b) = tokio::try_join!(
+            manager.create_task_worktree(
+                repo_dir.path(),
+                wt_base_dir.path(),
+                &bot_a,
+                &sess_a,
+                "feature-a",
+            ),
+            manager.create_task_worktree(
+                repo_dir.path(),
+                wt_base_dir.path(),
+                &bot_b,
+                &sess_b,
+                "feature-b",
+            )
+        )?;
+
+        assert!(wt_a.branch_name.starts_with("bs/alpha/feature-a-"));
+        assert!(wt_b.branch_name.starts_with("bs/beta/feature-b-"));
+        assert_ne!(wt_a.branch_name, wt_b.branch_name);
+        assert!(wt_a.worktree_path.exists());
+        assert!(wt_b.worktree_path.exists());
+
+        // Concurrently modify and commit distinct files in both worktrees.
+        let wt_a_path = wt_a.worktree_path.clone();
+        let wt_b_path = wt_b.worktree_path.clone();
+        let commit_a = async {
+            tokio::fs::write(wt_a_path.join("alpha.txt"), "alpha work\n").await?;
+            git(&wt_a_path, &["add", "alpha.txt"]).await?;
+            git(&wt_a_path, &["commit", "-m", "add alpha.txt"]).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let commit_b = async {
+            tokio::fs::write(wt_b_path.join("beta.txt"), "beta work\n").await?;
+            git(&wt_b_path, &["add", "beta.txt"]).await?;
+            git(&wt_b_path, &["commit", "-m", "add beta.txt"]).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(commit_a, commit_b)?;
+
+        // Inspect diffs on both worktrees.
+        let summary_a = manager.inspect_worktree_diff(&wt_a).await?;
+        assert_eq!(summary_a.changed_files, vec!["alpha.txt"]);
+        assert_eq!(summary_a.changed_files_count(), 1);
+        assert!(summary_a.unified_diff.contains("+alpha work"));
+
+        let summary_b = manager.inspect_worktree_diff(&wt_b).await?;
+        assert_eq!(summary_b.changed_files, vec!["beta.txt"]);
+        assert!(summary_b.unified_diff.contains("+beta work"));
+
+        // Merge both cleanly into main (first fast-forwards, second creates clean merge commit).
+        let outcome_a = manager
+            .merge_worktree_fast_forward_or_check(repo_dir.path(), &wt_a)
+            .await?;
+        assert!(matches!(outcome_a, MergeOutcome::MergedCleanly { .. }));
+
+        let outcome_b = manager
+            .merge_worktree_fast_forward_or_check(repo_dir.path(), &wt_b)
+            .await?;
+        assert!(matches!(outcome_b, MergeOutcome::MergedCleanly { .. }));
+
+        // Re-merging an already-merged branch returns NoChanges.
+        let outcome_again = manager
+            .merge_worktree_fast_forward_or_check(repo_dir.path(), &wt_a)
+            .await?;
+        assert_eq!(outcome_again, MergeOutcome::NoChanges);
+
+        assert_eq!(
+            tokio::fs::read_to_string(repo_dir.path().join("alpha.txt")).await?,
+            "alpha work\n"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(repo_dir.path().join("beta.txt")).await?,
+            "beta work\n"
+        );
+
+        // Clean up both worktrees and delete their branches.
+        manager.cleanup_worktree(repo_dir.path(), &wt_a, true).await?;
+        manager.cleanup_worktree(repo_dir.path(), &wt_b, true).await?;
+        assert!(!wt_a.worktree_path.exists());
+        assert!(!wt_b.worktree_path.exists());
+
+        let branches = git(repo_dir.path(), &["branch", "--list"]).await?;
+        assert!(!branches.contains(&wt_a.branch_name));
+        assert!(!branches.contains(&wt_b.branch_name));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conflicting_worktrees_abort_cleanly_and_report_conflicts() -> Result<()> {
+        let repo_dir = init_temp_repo().await?;
+        let wt_base_dir = TempDir::new()?;
+        let manager = WorktreeManager::new();
+
+        let bot = BotId::new("bot_main");
+        let wt1 = manager
+            .create_task_worktree(
+                repo_dir.path(),
+                wt_base_dir.path(),
+                &bot,
+                &SessionId::new_ulid(),
+                "edit-one",
+            )
+            .await?;
+        let wt2 = manager
+            .create_task_worktree(
+                repo_dir.path(),
+                wt_base_dir.path(),
+                &bot,
+                &SessionId::new_ulid(),
+                "edit-two",
+            )
+            .await?;
+
+        // Both modify README.md in conflicting ways.
+        tokio::fs::write(wt1.worktree_path.join("README.md"), "# From WT1\n").await?;
+        git(&wt1.worktree_path, &["add", "README.md"]).await?;
+        git(&wt1.worktree_path, &["commit", "-m", "wt1 readme"]).await?;
+
+        tokio::fs::write(wt2.worktree_path.join("README.md"), "# From WT2\n").await?;
+        git(&wt2.worktree_path, &["add", "README.md"]).await?;
+        git(&wt2.worktree_path, &["commit", "-m", "wt2 readme"]).await?;
+
+        let merge1 = manager
+            .merge_worktree_fast_forward_or_check(repo_dir.path(), &wt1)
+            .await?;
+        assert!(matches!(merge1, MergeOutcome::MergedCleanly { .. }));
+
+        let merge2 = manager
+            .merge_worktree_fast_forward_or_check(repo_dir.path(), &wt2)
+            .await?;
+        assert_eq!(
+            merge2,
+            MergeOutcome::ConflictDetected {
+                conflicting_files: vec!["README.md".to_owned()],
+            }
+        );
+
+        // Main must remain clean with wt1's content and no lingering MERGE_HEAD.
+        let status = git(repo_dir.path(), &["status", "--porcelain"]).await?;
+        assert!(status.trim().is_empty(), "expected clean main, got: {status}");
+        assert_eq!(
+            tokio::fs::read_to_string(repo_dir.path().join("README.md")).await?,
+            "# From WT1\n"
+        );
+
+        manager.cleanup_worktree(repo_dir.path(), &wt1, true).await?;
+        manager.cleanup_worktree(repo_dir.path(), &wt2, true).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inspect_worktree_diff_reports_uncommitted_and_untracked_files() -> Result<()> {
+        let repo_dir = init_temp_repo().await?;
+        let wt_base_dir = TempDir::new()?;
+        let manager = WorktreeManager::new();
+
+        let wt = manager
+            .create_task_worktree(
+                repo_dir.path(),
+                wt_base_dir.path(),
+                &BotId::new("bot_main"),
+                &SessionId::new_ulid(),
+                "dirty-inspect",
+            )
+            .await?;
+
+        tokio::fs::write(wt.worktree_path.join("README.md"), "# Edited\n").await?;
+        tokio::fs::write(wt.worktree_path.join("untracked.txt"), "new file\n").await?;
+
+        let summary = manager.inspect_worktree_diff(&wt).await?;
+        assert_eq!(
+            summary.changed_files,
+            vec!["README.md".to_owned(), "untracked.txt".to_owned()]
+        );
+        assert!(summary.porcelain_status.contains(" M README.md"));
+        assert!(summary.porcelain_status.contains("?? untracked.txt"));
+        assert!(summary.unified_diff.contains("+# Edited"));
+
+        manager.cleanup_worktree(repo_dir.path(), &wt, true).await?;
+        Ok(())
+    }
+}

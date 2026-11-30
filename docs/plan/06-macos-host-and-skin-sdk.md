@@ -1,0 +1,134 @@
+# Phase 6: macOS Desktop Host (Tauri v2), `skin://` Protocol, Native Tray, Trusted Core Modals, & Shared Skin SDK
+
+> **Pre-Read Required:** [`00-workspace-and-conventions.md`](./00-workspace-and-conventions.md)
+> **Milestone:** `v1.0-mac` (Desktop Shell & Dogfooded Skin SDK)
+> **Satisfies:** `FR-U1`, `FR-U10`, `FR-U11`, `FR-U13`, `FR-U14`, `FR-S1`, `FR-S6`, `NFR-S1`–`S5`, `SEC-U1`, `SEC-S3`.
+
+---
+
+## Task `T6.1`: Tauri v2 macOS Daemon App, `skin://` Protocol, & Typed IPC (`apps/bs-desktop`)
+
+- **Depends On:** `T3.1`, `T4.1`–`T4.6`, `T5.1`–`T5.6`
+- **Files to Create:**
+  - `apps/bs-desktop/{Cargo.toml, tauri.conf.json, build.rs}`
+  - `apps/bs-desktop/src/{main.rs, skin_protocol.rs, ipc_commands.rs}`
+- **Implementation Details (`FR-U1`, `NFR-S1`, `NFR-S2`):**
+  1. **Always-On Tray Daemon Lifecycle:** Intercept `WindowEvent::CloseRequested` on the main skin window (`api.prevent_close()`), destroying/hiding the WebView while `bs-core` continues running in the background (~15–30 MB tray-only RAM per `NFR-S3`), and recreating the WebView in `<150ms` when reopened!
+  2. **Custom `skin://` Asset Protocol (`skin_protocol.rs`):**
+     - Register `register_asynchronous_uri_scheme_protocol("skin", ...)`:
+       - `skin://sdk/<path>` serves compiled `@bot-swarm/skin-sdk` JS/CSS modules from embedded/bundled assets.
+       - `skin://active/<path>` resolves against the active skin's directory via the 3-layer `OverlayResolver` (`T5.4`) with path-traversal protection and injects a strict `Content-Security-Policy` (`default-src 'self' skin:; connect-src ipc: http://ipc.localhost; object-src 'none'`).
+  3. **Typed Skin IPC Commands (`ipc_commands.rs`):**
+     - Expose **only** user/skin operational commands to `skin://active` windows: `world_get_snapshot`, `chat_send_message`, `group_chat_post`, `session_spawn_task`, `session_steer`, `session_cancel`, `worktree_get_diff`, `worktree_merge`, `catalog_list`, `catalog_launch`, `bot_read_workspace`, `bot_save_workspace` *(auto-trusts `bot.toml` hash via `T1.5` when saved by user)*, `project_save_manifest`, `plugin_get_settings`, `plugin_save_settings`, `skin_set_hit_regions`, `package_import_zip`, `package_rollback`, `package_submit_upstream_pr`.
+     - **Security Boundary (`SEC-S3`):** `approval_resolve` is **NOT** callable from `skin://active` windows—only from the dedicated `core-approval` WebView label (`T6.4`)!
+- **Verification:**
+  - `cargo check -p bs-desktop` + integration test verifying `skin://active/index.html` and `skin://sdk/index.js` serve with expected CSP headers, `../../etc/passwd` returns `403`, and `approval_resolve` rejects calls originating from window label `"main-skin"`.
+
+---
+
+## Task `T6.2`: Polygon Click-Through Hit-Testing, Multi-Monitor Clamping, & FPS Throttling (`apps/bs-desktop`)
+
+- **Depends On:** `T6.1`
+- **Files to Create:**
+  - `apps/bs-desktop/src/window_manager.rs`
+  - `apps/bs-desktop/src/hit_test.rs`
+- **Implementation Details (`FR-U14`, `NFR-S3`, `NFR-S5`):**
+  1. **Skin Window Configuration:** When switching skins, apply `manifest.window` (`transparent`, `decorations`, `always_on_top`, `default_size`).
+  2. **Polygon / Mask Click-Through (`hit_test.rs`):**
+     - Skins with `click_through_transparent = true` call `skin_set_hit_regions(polygons: Vec<Vec<[f32; 2]>>)` whenever layout/pose changes.
+     - While `click_through_transparent` is active, run a lightweight native cursor poller (`60 Hz` only when cursor is within 40px of window bounds; `5 Hz` when far away) reading macOS `NSEvent::mouseLocation`, running point-in-polygon (`ray-casting`) against `polygons`, and toggling `window.set_ignore_cursor_events(!is_inside_opaque_region)`—avoiding the classic WebView dead-zone where ignored windows stop receiving `mousemove`!
+  3. **Multi-Monitor / DPI Coordinate Clamping (`FR-U14`):**
+     - Persist window position per skin; on startup and `MonitorChanged` events, verify at least a `80x80` logical pixel region of the window intersects an active monitor's visible work area—if stranded off-screen (e.g., external monitor unplugged), re-center smoothly onto the primary monitor!
+  4. **Battery & Occlusion Throttling (`NFR-S3`):**
+     - Emit `bs://power-throttle` (`target_fps = 60 | 15 | 0`) to the active skin based on battery state (`T4.2`), window occlusion (`NSWindowOcclusionState`), and user idle timer.
+- **Verification:**
+  - Unit tests for ray-casting point-in-polygon hit-testing (concave helmet polygon + holes) and off-screen multi-monitor bounding-box clamping across Retina `scale_factor = 2.0` displays.
+  - `cargo test -p bs-desktop`
+
+---
+
+## Task `T6.3`: Native OS System Tray Safe-Mode Menu (`apps/bs-desktop`)
+
+- **Depends On:** `T5.4`, `T6.1`
+- **Files to Create:**
+  - `apps/bs-desktop/src/tray.rs`
+- **Implementation Details (`FR-U14`):**
+  - Build native macOS menu-bar tray icon (`tauri::tray::TrayIconBuilder`) updated live from `WorldGraph` aggregate status (`idle` / `working` / `needs_attention` badge) and operating **100% independently of WebView JS**:
+    - *Show / Focus Bot Swarm*
+    - *Command Palette (`Cmd+Shift+Space`)*
+    - *Switch Skin ->* (`Classic Dashboard (Safe Default)`, plus all discovered skins)
+    - *Emergency: Rollback Last Local Change* (invokes `snapshots::rollback_latest` + reloads Default Skin)
+    - *Pause / Resume All Bots & Triggers* (toggles atomic flag in `T4.1`)
+    - *View Audit Log* (opens trusted Core inspector)
+    - *Quit Bot Swarm* (gracefully cancels active sessions or confirms if `task`s are running)
+- **Verification:**
+  - Smoke test breaking `packages/local/broken-skin/index.html` with syntax garbage -> clicking *Switch Skin -> Classic Dashboard (Safe Default)* and *Rollback Last Local Change* from native tray restores working UI in `<1s`.
+
+---
+
+## Task `T6.4`: Unspoofable Trusted Core Windows (`core-approval://` + TouchID & `Cmd+K` Palette) (`apps/bs-desktop`)
+
+- **Depends On:** `T5.5`, `T6.1`
+- **Files to Create:**
+  - `apps/bs-desktop/src/trusted_ui/{mod.rs, approval_window.rs, touchid_macos.rs, palette_window.rs}`
+  - `apps/bs-desktop/trusted-assets/{approval.html, approval.ts, palette.html, palette.ts}` (compiled into Rust binary via `include_bytes!`, **never** overridable by `packages/local/`!)
+- **Implementation Details (`SEC-U1`, `SEC-S3`, `FR-S6`):**
+  1. **Isolated `core-approval://` Window (`approval_window.rs`):**
+     - Spawned by Rust Core whenever an item enters the approval queue:
+       - `ChangeRequest` (`T5.5`): renders side-by-side unified diff + highlighted `PermissionDelta` badges (`exec`, `net`, `fs`) + rationale + requesting Bot/Session provenance.
+       - Untrusted `bot.toml` / `project.toml` (`T1.5`): shows exact config diff before trusting new `[[triggers]]` or `[[context]]` mounts.
+       - One-off high-risk Secret / `SUDO_ASKPASS` prompt (`T2.4`).
+     - Supports optional **macOS TouchID (`LAContext::evaluatePolicy`)** (`touchid_macos.rs`) on `Approve` for `sudo` and `exec`-adding `ChangeRequest`s!
+     - `approval_resolve` Tauri command strictly checks `webview_window.label() == "core-approval"`.
+  2. **Built-in `Cmd+K` Core Command Palette (`palette_window.rs` — `FR-S6`):**
+     - Global shortcut (`Cmd+Shift+Space` / `Cmd+K` when focused) opens a crisp, Core-hosted launcher overlay capable of listing/launching **Workflows & Plugin Catalogs**, switching skins, or messaging any Bot—guaranteeing minimal skins (like `skin-iron-hud`) never lose access to new logic features!
+- **Verification:**
+  - Security test asserting `approval_resolve` invoked from any non-`"core-approval"` window returns `Err(SecurityViolation)`, and verifying `ChangeRequest` approve/reject flow end-to-end.
+
+---
+
+## Task `T6.5`: `@bot-swarm/skin-sdk` Core Runtime, Reactive `WorldStore`, & Theme Tokens (`packages/skin-sdk`)
+
+- **Depends On:** `T6.1`
+- **Files to Create:**
+  - `packages/skin-sdk/{package.json, tsconfig.json, vite.config.ts}`
+  - `packages/skin-sdk/src/{index.ts, ipc.ts, world-store.ts, theme.css, drawer-host.ts}`
+- **Implementation Details (`FR-U11`, `FR-S1`):**
+  - Zero heavy framework lock-in: build with standard **Custom Elements (Web Components / Lit or vanilla typed CustomElements)** + Shadow DOM / CSS Custom Properties (`--bs-bg`, `--bs-surface`, `--bs-text`, `--bs-accent`, `--bs-font-sans`, `--bs-font-mono`, `--bs-border-radius`) so an RPG pixel-art skin can style SDK drawers with pixel fonts/borders just by setting CSS variables!
+  - `WorldStore` (`world-store.ts`):
+    - Hydrates via `world_get_snapshot()`, subscribes to `bs://world-delta` and `bs://power-throttle` events, exposes reactive selectors (`getProjects()`, `getBots(projectId)`, `getSessions(botId, kind)`, `getSubagentTree(sessionId)`, `getRecentFlows(filter)`), and reconnects cleanly on `<1s` skin hot-reload.
+  - `<bs-drawer-host>`: reusable slide-over / modal container any spatial skin can summon programmatically (`sdk.openBotChat(botId)`, `sdk.openSessionInspector(sessionId)`, `sdk.openWorkflowLauncher(projectId)`, `sdk.openBotEditor(botId)`).
+- **Verification:**
+  - Vitest unit tests in `packages/skin-sdk` testing `WorldStore` snapshot hydration + all `WorldDelta` patch cases + selector reactivity.
+  - `npm test --workspace=@bot-swarm/skin-sdk`
+
+---
+
+## Task `T6.6`: `@bot-swarm/skin-sdk` Swarm, Chat, Task, & Workspace Components (`packages/skin-sdk`)
+
+- **Depends On:** `T6.5`
+- **Files to Create:**
+  - `packages/skin-sdk/src/components/{node-project-switcher.ts, context-mounts-manager.ts, bot-roster.ts, bot-workspace-editor.ts, chat-pane.ts, active-sessions-rail.ts, session-inspector.ts}`
+- **Implementation Details (`FR-U2`, `FR-U3`, `FR-U6`, `FR-U11`, `FR-S13`):**
+  - Implement all core operational widgets used by the Default Skin:
+    1. `<bs-node-project-switcher>` & `<bs-context-mounts-manager>`: switch/create Projects and add/test `local_dir`, `ssh_dir`, `google_drive`, and `linear` context mounts (`project.toml`).
+    2. `<bs-bot-roster>` & `<bs-bot-workspace-editor>`: view Project/Global Bots (with live session badges) and edit `SOUL.md`, `AGENTS.md`, `bot.toml` (including visual/TOML `[[triggers]]` editor), and `memory/` entries.
+    3. `<bs-chat-pane>`: supports both 1:1 Bot `chat` and Many-to-Many Project Group Chat (`@bot` autocomplete, streaming markdown + syntax-highlighted code blocks, quick *"Spin off as Task"* action button, and inline `TaskCallbackEvent` completion/merge cards).
+    4. `<bs-active-sessions-rail>` & `<bs-session-inspector>`: live list of parallel `task` and `automation` sessions per Bot/Project; clicking any session shows streaming tool calls, nested `Subagent` tree, live **Steer / Cancel** controls, and—when a `task` has a `worktree_branch`—a built-in **Unified Diff + 1-Click Merge / Discard** bar (`FR-S13`)!
+- **Verification:**
+  - Component tests (`vitest` + `happy-dom`) mounting each `<bs-*>` element against a mock `WorldStore` & IPC stub and verifying user interactions emit exact typed IPC payloads.
+
+---
+
+## Task `T6.7`: `@bot-swarm/skin-sdk` Catalogs/Workflows Launcher, Plugin Settings, & Overlay Manager (`packages/skin-sdk`)
+
+- **Depends On:** `T6.5`
+- **Files to Create:**
+  - `packages/skin-sdk/src/components/{catalog-launcher.ts, workflow-dag-view.ts, plugin-settings-form.ts, package-manager.ts}`
+- **Implementation Details (`FR-U8`, `FR-U11`, `FR-U12`, `FR-U13`, `FR-S6`):**
+  1. `<bs-catalog-launcher>`: queries `catalog_list()` (rendering **Workflows** and any custom plugin catalogs) and auto-generates a launch form from `launch_schema` (`Prompt` textarea, `FileList` workspace picker, `ContextItems` selector across GDrive/Linear/SSH mounts, target `Bot`/`Project` dropdown).
+  2. `<bs-workflow-dag-view>`: renders `WorldSession::dag_steps` (sequential steps, conditional branches, active loop iteration counter, step statuses) as a clean interactive SVG graph.
+  3. `<bs-plugin-settings-form>`: renders `manifest.toml` `[settings]` schemas (`FR-U13`) for any skin or plugin.
+  4. `<bs-package-manager>`: lists bundled/installed/local packages, imports/exports `.zip` packages, triggers 1-click snapshot rollback, shows **Override Graduation** banners (`T5.6`), and walks through sanitized **Zero-Git Upstream PR submission** (`T5.6`).
+- **Verification:**
+  - Component tests verifying schema-to-form rendering across all `LaunchParamField` and `SettingFieldSchema` types, DAG SVG rendering for branched/looping workflows, and bundle build (`npm run build --workspace=@bot-swarm/skin-sdk`).

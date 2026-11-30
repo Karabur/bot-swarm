@@ -1,0 +1,287 @@
+//! Repository for the `group_messages` and `peer_sync_cursors` tables.
+
+use crate::db::StorageDb;
+use crate::error::Result;
+use bs_proto::{HlcTimestamp, NodeId, ProjectId};
+use rusqlite::{params, OptionalExtension, Row};
+use std::str::FromStr;
+
+/// Persisted row in the `group_messages` causal log table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMessageRecord {
+    pub msg_id: String,
+    pub channel_id: String,
+    pub project_id: Option<ProjectId>,
+    pub hlc: HlcTimestamp,
+    pub origin_node_id: NodeId,
+    pub sender_kind: String,
+    pub sender_id: String,
+    pub body: String,
+    pub mentions: Vec<String>,
+    pub reply_to_msg_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Persisted replication watermark in `peer_sync_cursors`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSyncCursorRecord {
+    pub peer_node_id: NodeId,
+    pub channel_id: String,
+    pub last_hlc: HlcTimestamp,
+}
+
+/// Async CRUD repository for group chat messages and peer HLC replication cursors.
+#[derive(Debug, Clone)]
+pub struct GroupChatRepo {
+    db: StorageDb,
+}
+
+impl GroupChatRepo {
+    pub fn new(db: StorageDb) -> Self {
+        Self { db }
+    }
+
+    /// Inserts a group message idempotently by `msg_id`.
+    ///
+    /// Returns `Ok(true)` if the message was newly inserted, or `Ok(false)` if
+    /// a message with the same `msg_id` was already present (e.g., duplicate gossip).
+    pub async fn insert_group_message_idempotent(&self, msg: &GroupMessageRecord) -> Result<bool> {
+        let msg_id = msg.msg_id.clone();
+        let channel_id = msg.channel_id.clone();
+        let project_id = msg.project_id.as_ref().map(|p| p.as_str().to_owned());
+        let hlc = msg.hlc.to_string();
+        let origin_node_id = msg.origin_node_id.as_str().to_owned();
+        let sender_kind = msg.sender_kind.clone();
+        let sender_id = msg.sender_id.clone();
+        let body = msg.body.clone();
+        let mentions_json = serde_json::to_string(&msg.mentions)?;
+        let reply_to_msg_id = msg.reply_to_msg_id.clone();
+        let created_at_ms = msg.created_at_ms;
+
+        self.db
+            .write(move |conn| {
+                let inserted = conn.execute(
+                    "INSERT OR IGNORE INTO group_messages (
+                        msg_id, channel_id, project_id, hlc, origin_node_id,
+                        sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        msg_id,
+                        channel_id,
+                        project_id,
+                        hlc,
+                        origin_node_id,
+                        sender_kind,
+                        sender_id,
+                        body,
+                        mentions_json,
+                        reply_to_msg_id,
+                        created_at_ms
+                    ],
+                )?;
+                Ok(inserted > 0)
+            })
+            .await
+    }
+
+    /// Fetches a single group message by `msg_id`.
+    pub async fn get_group_message(&self, msg_id: &str) -> Result<Option<GroupMessageRecord>> {
+        let id = msg_id.to_owned();
+        self.db
+            .read(move |conn| {
+                let row = conn
+                    .query_row(
+                        "SELECT msg_id, channel_id, project_id, hlc, origin_node_id,
+                                sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms
+                         FROM group_messages
+                         WHERE msg_id = ?1",
+                        params![id],
+                        RawGroupMessageRow::from_row,
+                    )
+                    .optional()?;
+                match row {
+                    Some(raw) => Ok(Some(raw.into_record()?)),
+                    None => Ok(None),
+                }
+            })
+            .await
+    }
+
+    /// Lists messages in `channel_id` with `hlc > since_hlc` (or all if `None`), ordered by `hlc ASC`.
+    pub async fn list_group_messages_since_hlc(
+        &self,
+        channel_id: &str,
+        since_hlc: Option<&HlcTimestamp>,
+        limit: Option<usize>,
+    ) -> Result<Vec<GroupMessageRecord>> {
+        let channel = channel_id.to_owned();
+        let since_str = since_hlc.map(ToString::to_string);
+        let limit_val = limit.map(|l| l as i64).unwrap_or(-1);
+
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT msg_id, channel_id, project_id, hlc, origin_node_id,
+                            sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms
+                     FROM group_messages
+                     WHERE channel_id = ?1
+                       AND (?2 IS NULL OR hlc > ?2)
+                     ORDER BY hlc ASC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![channel, since_str, limit_val],
+                    RawGroupMessageRow::from_row,
+                )?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?.into_record()?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// Inserts or updates the replication cursor for `(peer_node_id, channel_id)`.
+    pub async fn upsert_peer_sync_cursor(&self, cursor: &PeerSyncCursorRecord) -> Result<()> {
+        let peer_node_id = cursor.peer_node_id.as_str().to_owned();
+        let channel_id = cursor.channel_id.clone();
+        let last_hlc = cursor.last_hlc.to_string();
+
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO peer_sync_cursors (peer_node_id, channel_id, last_hlc)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(peer_node_id, channel_id) DO UPDATE SET
+                        last_hlc = excluded.last_hlc",
+                    params![peer_node_id, channel_id, last_hlc],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Fetches the replication cursor for `(peer_node_id, channel_id)`.
+    pub async fn get_peer_sync_cursor(
+        &self,
+        peer_node_id: &NodeId,
+        channel_id: &str,
+    ) -> Result<Option<PeerSyncCursorRecord>> {
+        let peer = peer_node_id.as_str().to_owned();
+        let channel = channel_id.to_owned();
+        self.db
+            .read(move |conn| {
+                let row = conn
+                    .query_row(
+                        "SELECT peer_node_id, channel_id, last_hlc
+                         FROM peer_sync_cursors
+                         WHERE peer_node_id = ?1 AND channel_id = ?2",
+                        params![peer, channel],
+                        RawPeerCursorRow::from_row,
+                    )
+                    .optional()?;
+                match row {
+                    Some(raw) => Ok(Some(raw.into_record()?)),
+                    None => Ok(None),
+                }
+            })
+            .await
+    }
+
+    /// Lists all channel sync cursors for a given peer node.
+    pub async fn list_peer_sync_cursors(
+        &self,
+        peer_node_id: &NodeId,
+    ) -> Result<Vec<PeerSyncCursorRecord>> {
+        let peer = peer_node_id.as_str().to_owned();
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT peer_node_id, channel_id, last_hlc
+                     FROM peer_sync_cursors
+                     WHERE peer_node_id = ?1
+                     ORDER BY channel_id ASC",
+                )?;
+                let rows = stmt.query_map(params![peer], RawPeerCursorRow::from_row)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?.into_record()?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+}
+
+struct RawGroupMessageRow {
+    msg_id: String,
+    channel_id: String,
+    project_id: Option<String>,
+    hlc: String,
+    origin_node_id: String,
+    sender_kind: String,
+    sender_id: String,
+    body: String,
+    mentions_json: String,
+    reply_to_msg_id: Option<String>,
+    created_at_ms: i64,
+}
+
+impl RawGroupMessageRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            msg_id: row.get(0)?,
+            channel_id: row.get(1)?,
+            project_id: row.get(2)?,
+            hlc: row.get(3)?,
+            origin_node_id: row.get(4)?,
+            sender_kind: row.get(5)?,
+            sender_id: row.get(6)?,
+            body: row.get(7)?,
+            mentions_json: row.get(8)?,
+            reply_to_msg_id: row.get(9)?,
+            created_at_ms: row.get(10)?,
+        })
+    }
+
+    fn into_record(self) -> Result<GroupMessageRecord> {
+        Ok(GroupMessageRecord {
+            msg_id: self.msg_id,
+            channel_id: self.channel_id,
+            project_id: self.project_id.as_deref().map(ProjectId::from_str).transpose()?,
+            hlc: HlcTimestamp::from_str(&self.hlc)?,
+            origin_node_id: NodeId::from_str(&self.origin_node_id)?,
+            sender_kind: self.sender_kind,
+            sender_id: self.sender_id,
+            body: self.body,
+            mentions: serde_json::from_str(&self.mentions_json)?,
+            reply_to_msg_id: self.reply_to_msg_id,
+            created_at_ms: self.created_at_ms,
+        })
+    }
+}
+
+struct RawPeerCursorRow {
+    peer_node_id: String,
+    channel_id: String,
+    last_hlc: String,
+}
+
+impl RawPeerCursorRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            peer_node_id: row.get(0)?,
+            channel_id: row.get(1)?,
+            last_hlc: row.get(2)?,
+        })
+    }
+
+    fn into_record(self) -> Result<PeerSyncCursorRecord> {
+        Ok(PeerSyncCursorRecord {
+            peer_node_id: NodeId::from_str(&self.peer_node_id)?,
+            channel_id: self.channel_id,
+            last_hlc: HlcTimestamp::from_str(&self.last_hlc)?,
+        })
+    }
+}
