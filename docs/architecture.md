@@ -1,0 +1,280 @@
+# Suggested Architecture
+
+> **Attribution Note**
+> Architectural mechanisms below combine your explicit structural decisions (`FR-U*`, `NFR-U*`, `SEC-U*` from [requirements.md](./requirements.md)) with **AI-Suggested** protocols, crates, and guardrails (`FR-S*`, `NFR-S*`, `SEC-S*`).
+
+---
+
+## 1. Federated System Topology & Phased Node Modes (`FR-U1`, `FR-U7`, `NFR-U1`–`U4`)
+
+Rollout targets **macOS Desktop first (Phase 1)**, **Linux GUI + Headless Daemon & Federation second (Phase 2)**, and a **straightforward fixed-UI Mobile client third (Phase 3)** (with Windows deferred unless demand emerges):
+
+```mermaid
+flowchart TD
+    subgraph Mobile["Phase 3: Mobile Client (Remote UI Only — Fixed Straightforward UI, No Skins)"]
+        MUI["Minimal Remote Client (Projects, Group Chat, Bot Control, Approvals)"]
+    end
+
+    subgraph NodeA["Phase 1+: macOS / Linux Desktop Node (GUI + Background Daemon)"]
+        A_L3["Layer 3: Default Skin & Custom Skins (Built on Shared Skin SDK via skin://) + Native Tray"]
+        A_L2["Layer 2: Workflows, Context & Integration Connectors, Logic Plugins (QuickJS)"]
+        A_L1["Layer 1: Rust Core (Bots, Typed Sessions, Trigger Bus, nono Sandbox, Vault, Approval Gate, SQLite)"]
+        A_L3 <--> A_L1
+        A_L2 <--> A_L1
+    end
+
+    subgraph NodeB["Phase 2+: Linux Headless Node (Daemon Only — Syslog Output)"]
+        B_LOG["OS System Log (journald / syslog)"]
+        B_L2["Layer 2: Workflows, Context & Integration Connectors, Logic Plugins (QuickJS)"]
+        B_L1["Layer 1: Rust Core (Bots, Typed Sessions, Trigger Bus, nono Sandbox, Vault, Approval Gate, SQLite)"]
+        B_L2 <--> B_L1
+        B_L1 --> B_LOG
+    end
+
+    MUI <-->|"mTLS / Tailscale Peer API (World Graph + Signed Approvals)"| A_L1
+    MUI <-->|"mTLS / Tailscale Peer API (World Graph + Signed Approvals)"| B_L1
+    A_L1 <-->|"Leaderless Peer Federation over LAN / Tailscale (Causal Gossip + RPC)"| B_L1
+```
+
+### Federation & Cross-Node Project Model (`FR-U7`, `FR-S10`, `SEC-S4`)
+- **Authoritative Local Ownership (Zero Elections):** Each node owns its local Bots, Triggers, Sessions, and local state—avoiding Raft/Paxos consensus and split-brain failures when laptops sleep.
+- **Shared `Project ID`, Independent Local State:** Multiple paired nodes (authenticated via mTLS/Noise or verified Tailscale identity) can participate in the same logical **`Project ID`**, keeping independent local disk/context state while syncing Group Chat, Bot rosters, and explicitly shared runtime context via causal append-only logs (Hybrid Logical Clocks + peer cursor gossip).
+
+---
+
+## 2. Core Swarm Model: Typed Sessions, Dual Harnesses, Triggers, & Project Context
+
+```mermaid
+flowchart LR
+    User["User DM / Group Chat"] <-->|"Always Responsive"| Chat["chat Session (Command Bridge)"]
+    Chat -->|"session.spawn_task (Distilled Context)"| Task1["task Session 1 (Focused Scope)"]
+    Chat -->|"session.spawn_task (In Parallel)"| Task2["task Session 2 (Focused Scope)"]
+    Trig["Event Trigger (Timer / OS / PR Merged)"] -->|"Autonomous Wake"| Auto["automation Session"]
+
+    Bot["Persistent Bot (SOUL.md, AGENTS.md, memory/)"] --- Chat
+    Bot --- Task1
+    Bot --- Task2
+    Bot --- Auto
+
+    Task1 --> SA1["Ad-Hoc Subagent"]
+    SA1 --> SA2["Nested Subagent"]
+```
+
+### 2.1 Typed Concurrent Sessions (`chat` | `task` | `automation`) & Subagents (`FR-U2`, `FR-U3`, `FR-S2`, `FR-S3`)
+Every Bot owns a persistent, user-editable workspace (`SOUL.md`, `AGENTS.md`, `bot.toml`, `memory/`). **Bots cannot create or start new Bots**, but a single Bot runs **multiple concurrent Agent Sessions**, typed by purpose:
+
+1. **`chat` Sessions (Interactive Command Bridge):**
+   - Each conversation channel (1:1 User DM vs. a Project Group Chat channel) maps to a distinct `chat` session thread on that Bot, enforcing anti-loop group-chat turn routing (`@bot` addressing, `ack_no_reply`, max autonomous bot-to-bot turns per `FR-S9`).
+   - Runs in a **dedicated interactive priority lane** separate from the background worker cap so talking to a Bot is never blocked by heavy background jobs (while turns *within* the same session execute sequentially/steerably in order).
+   - Equipped with Core MCP tools (`session.spawn_task`, `session.list`, `session.steer`, `session.cancel`): when asked to work on a task separately, the Bot distills the relevant context/files from `chat` and launches a parallel **`task` session**, keeping `chat` clean and immediately available to plan and launch the next task.
+2. **`task` Sessions (Focused Goal-Driven Execution):**
+   - Spawned from a `chat` session (`origin_session_id` tracked) or directly by the user; standalone bot-less sessions (`bot_id = null`) are also supported as temporary contractor/mercenary entities.
+   - Operates in a **focused context scope** (distilled brief + selected files/context mounts + Bot's `SOUL.md`/`AGENTS.md`), spawns **ad-hoc recursive Subagents** for fine-grained parallel steps, and posts lightweight completion or `needs_input` callbacks back to the originating `chat`.
+   - **Git Worktree Lifecycle (`FR-S13`):** Mutating `task` (or `automation`) sessions on a shared local repo run inside isolated `git worktree` checkouts (`bs/<bot>/<task-slug>`), surfacing a Diff / Merge / PR action upon completion and auto-pruning finished/discarded worktrees.
+3. **`automation` Sessions (Event-Driven Runs):**
+   - Spawned automatically by the **Event Trigger Bus** (`timer`, `environment`, or `integration` events) to run an autonomous prompt or deterministic **Workflow** (`FR-U4`, `FR-U8`), sharing the Bot's bounded `max_concurrent_sessions` background pool with `task` sessions.
+
+- **Conflict-Free Memory & Project-State Hygiene (`FR-U5`, `FR-S3`):** Concurrent sessions write Bot `memory/` via append-only entry files (`memory/entries/<ts>-<session_id>.md`) or Core-serialized atomic writes, while system context guides Project-bound Bots to store shared project knowledge inside the **Project's context**.
+
+### 2.2 Dual-Backend Harness Runner (`FR-U2`, `FR-S7`)
+Rust Core provides tool and telemetry parity across both execution backends:
+- **Native API Agent Backend:** Built-in Rust agent loop talking directly to configured LLM APIs (Anthropic, OpenAI, Gemini, Ollama/local) with native file/search, `nono`-sandboxed `exec`, recursive subagent spawning, and Core MCP tools.
+- **External CLI Harness Backend:** Wraps installed CLI agents (`claude`, `codex`, `gemini`) inside `nono` in structured non-interactive `stream-json` mode (bridging permission prompts to Core UI so background runs never hang on TTY) and injects the **Local Core MCP Server** (Group Chat, `session.spawn_task`, Project Context Connectors, Workflows, `ChangeRequest`).
+
+### 2.3 Event Trigger Bus (`bot.toml`) & Composable Project Context (`project.toml`) (`FR-U4`, `FR-U6`, `FR-S4`, `FR-S5`)
+
+Example **`bot.toml`** (inside a Bot's workspace):
+```toml
+name = "Release-Guardian"
+harness = "claude"                   # or "api:anthropic/claude-sonnet", "codex", etc.
+max_concurrent_sessions = 4          # Caps background task + automation pool (chat stays unblocked)
+
+[[triggers]]
+kind = "timer"
+cron = "0 9 * * 1-5"
+action = { session_prompt = "Check overnight Linear blockers and post summary to group chat." }
+
+[[triggers]]
+kind = "environment"
+event = "screen.unlocked"            # app.started | screen.unlocked | node.online | fs.changed
+cooldown_sec = 1800
+action = { session_prompt = "Summarize completed task and automation sessions while I was away." }
+
+[[triggers]]
+kind = "integration"
+connector = "github"
+event = "pull_request.merged"        # Outbound socket (Slack), HMAC webhook (Tailscale/LAN), or polling
+action = { workflow = "post-merge-verify" }
+```
+
+Example **`project.toml`** (combining local, SSH, and cloud context sources):
+```toml
+project_id = "proj_acme_billing"     # Shared across federated nodes participating in this project
+name = "Acme Billing"
+
+[[context]]
+kind = "local_dir"
+path = "."                           # Mounted into nono; supports per-task git worktrees
+
+[[context]]
+kind = "ssh_dir"
+host = "staging.internal"
+path = "/srv/billing"
+credential = "{{BS_SECRET:staging_ssh}}" # Accessed via Vault-backed Core SSH/SFTP MCP tools
+
+[[context]]
+kind = "google_drive"
+folder_id = "1AbCdEfGhIjKlMnOp"
+credential = "{{BS_SECRET:gdrive_oauth}}" # Live Core MCP tools + optional context-cache/ mirror
+
+[[context]]
+kind = "linear"
+team = "ACME"
+credential = "{{BS_SECRET:linear_token}}"
+```
+
+### 2.4 Disk Layout (`FR-U2`, `FR-U9`)
+```text
+<local-project-folder>/              # Projects with a primary local repo/folder
+└── .bot-swarm/
+    ├── project.toml                 # Shared Project ID + [[context]] mounts (hash-pinned in state.db)
+    ├── context/                     # Shared project-level notes/state written by Project Bots & users
+    ├── workflows/                   # Git-versionable deterministic Workflow pipelines (*.yaml / *.toml)
+    └── bots/<bot-slug>/             # Optional repo-committed Project Bot workspaces:
+        ├── bot.toml                 #   Provider/harness, max_concurrent_sessions, [[triggers]] (hash-pinned)
+        ├── SOUL.md                  #   Bot persona & style (user-editable)
+        ├── AGENTS.md                #   Operating instructions & conventions (user-editable)
+        └── memory/                  #   Append-safe episodic notes & state (user-editable)
+
+~/.bot-swarm/
+├── bots/<bot-slug>/                 # Global Bots (and private/non-repo Project Bot workspaces)
+├── projects/<project-id>/           # Local anchor for purely remote/cloud projects + worktrees/ + context-cache/
+├── state.db                         # Typed session logs, timers, workflow checkpoints, trusted config hashes
+├── vault/                           # Encrypted vault on headless Linux (macOS uses OS Keychain)
+└── packages/                        # 3-layer extension overlay: local/ > installed/ (.zip/git) > bundled/
+```
+
+---
+
+## 3. Layer 3: Desktop Skins, Skin SDK (`skin://sdk`), & World Graph
+
+### 3.1 Dogfooded Skin SDK & Typed Session Mapping (`FR-U11`, `FR-S1`)
+- **Every UI component in the Default Skin (Classic Dashboard) is built as part of the Shared Skin SDK (`skin://sdk`)**—including the `chat` pane, active `task` / `automation` rail, worktree diff/merge reviewer, Bot Workspace & Trigger Editor (`SOUL.md` / `AGENTS.md` / `bot.toml`), Project Context Manager, and Workflow Launcher.
+- Custom skins build their 2D/SVG/WebGL world over the **Semantic World Graph** (`NFR-S2` <1s hot-reload) and mount CSS-themeable Skin SDK drawers on demand:
+
+| Graph Primitive | Iron Man HUD | Classic Dashboard (Default Skin) | Software Factory | Sci-Fi Pipelines | Pixel-Art RPG Islands |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`Node` / `Project`** | Global health rollup | Node, Project, & Context sidebar | Factory floors & loading docks | Server & cloud clusters | **Islands** + portals to cloud/SSH mounts |
+| **`Bot` + `chat` Session** | Eye state + quick chat | Always-ready Main Chat pane | **Foreman / Worker** at the comms desk | Central AI core console | **Named Hero** at the command tent |
+| **`task` Sessions (`0..N`)** | Active task indicator | Parallel Task cards + branch merge | **Dedicated Work Orders** on assembly benches | Branched execution conduits | **Quest Runs** fighting Monsters (`HP = 1 - progress`) |
+| **`automation` Sessions** | Event pulse cues | Automation feed & trigger runs | **Automated Sensor / Conveyor Stations** | Event-sparked autonomous pipes | **Watchtower / Patrol Encounters** |
+| **`Subagents` & `Flow`** | Activity shimmer | Nested subagent tree & message stream | **Helper drones** & item hand-offs | Dynamic sub-nodes & **glowing packets** | **Summoned minions** & spell/attack effects |
+
+### 3.2 Windowing, Native Tray Safe Mode, & Lifecycle (`FR-U14`, `NFR-S1`, `NFR-S3`, `NFR-S5`)
+- **Custom `skin://` Protocol + Polygon Hit-Testing:** Serves skins in native OS WebViews without localhost ports; transparent floating desktop skins publish hit-region polygons/masks to Rust Core for cursor click-through on macOS and Linux/X11 (with clean rectangular fallback on Wayland compositors that block global cursor queries).
+- **Native OS Tray Escape Hatch:** Built into Rust Core (`tray-icon`) outside WebView control (*Reset to Default Skin*, *Rollback Last Change*, *Pause All Bots & Triggers*, *Audit Log*).
+- **OS Lifecycle:** Multi-monitor/DPI coordinate clamping, sleep/wake cron catch-up policies, native OS environment listeners (`NSWorkspace` on macOS, `logind` on Linux), battery/occluded FPS throttling, and structured `journald`/`syslog` logging on headless nodes.
+
+---
+
+## 4. Layer 2: Built-in Workflows, Connectors, & Extension Manifest
+
+### 4.1 Built-in Deterministic Workflows & Catalogs (`FR-U8`, `FR-S6`, `FR-S8`)
+Ships on Day 1 as a built-in official package (forkable into `packages/local/`):
+- Supports deterministic steps, conditional branches, and bounded loops (`max_iterations` + step timeouts) with steps like *"run `claude` agent with this prompt"* or *"commit changes"*.
+- Runnable manually as a `task` session, spawned from `chat` (`session.spawn_task` with `workflow`), called by agents (`workflow.define` / `workflow.run`), or bound to an Event Trigger as an `automation` session—persisting checkpoints in `state.db` and registering a browsable Catalog + typed Launch Schema rendered by the Skin SDK and Core `Cmd+K` Command Palette.
+
+### 4.2 Sandboxed Plugin Runtime & `manifest.toml` (`FR-U13`, `NFR-S4`)
+Logic plugins and connectors run in per-plugin isolated QuickJS contexts (~1–2 MB overhead, WinterCG shim + fast TypeScript stripping). Every skin, plugin, or bundle uses one `manifest.toml` contract:
+
+```toml
+id = "bundled.deterministic-workflows"
+kind = "plugin"                      # "skin" | "plugin" | "bundle"
+version = "1.0.0"
+api_version = 1
+base_upstream_rev = "sha256:9f86d08..." # Present when forked into packages/local/
+
+[window]                             # Optional (for skins)
+transparent = false
+decorations = true
+click_through_transparent = false
+
+[settings.default_max_iterations]    # Rendered skin-agnostically via Skin SDK (FR-U13)
+type = "integer"
+default = 5
+label = "Default Max Loop Iterations"
+
+[permissions]
+exec = ["claude", "git"]             # Scoped to approved Project mounts / worktrees
+net = []
+fs = ["$PROJECT_ROOT"]
+```
+
+---
+
+## 5. Core Security: `nono` Sandboxing, Config Pinning, Approvals, & Secrets
+
+### 5.1 Pre-Wired Policy Control Gates (`SEC-U4`, `RES-1`)
+Every sensitive action passes through a synchronous **`PolicyGate` trait** in Rust Core:
+- `on_trigger_fire`, `on_session_start` *(carries `session.kind`: `chat` | `task` | `automation` and trigger provenance)*, `on_subagent_spawn`, `on_tool_call`, `on_context_access`, `on_exec_spawn`, `on_group_chat_route`, `on_secret_request`.
+- **v1 Behavior:** Deterministic **allow-all pass-through** (aside from mandatory `SEC-U1`/`SEC-U2`/`SEC-U3` rules below) so role/taint isolation policies plug in later without refactoring.
+
+### 5.2 `nono` Sandboxing & `direnv`-Style Config Hash-Pinning (`SEC-U2`, `SEC-S2`, `RES-2`)
+- **Primary Path (`nono` Kernel Sandbox):** Embed/wrap **`nono`** (`nolabs-ai/nono` — **Seatbelt** on macOS in Phase 1, **Landlock** on Linux in Phase 2). Each CLI session gets read/write access only to its assigned Project's local mounts (or isolated `git worktree`) and its own Bot `memory/`, blocking `~/.bot-swarm/packages/` (`SEC-U1`), global sibling Bots, and personal user files (`~/.ssh`, `~/.aws`, `~/.gnupg`). *(Fallback: dedicated unprivileged OS user if kernel sandbox edge cases arise in `RES-2`.)*
+- **Config Hash-Pinning (`direnv allow`-Style):** Because `.bot-swarm/` can live inside a Git-tracked project folder (and Linux Landlock rules are strictly additive on parent paths), Rust Core stores cryptographic hashes of user-trusted `project.toml` and `bot.toml` configs in `state.db`. Edits made through Bot Swarm's UI auto-update the trusted hash; external modifications on disk (e.g., from `git pull` or a rogue script inside the repo) cannot silently activate new `[[triggers]]`, mounts, or permissions until confirmed by the user.
+
+### 5.3 Deterministic Out-of-AI Approval Gate (`FR-U10`, `SEC-U1`, `SEC-S3`)
+```mermaid
+sequenceDiagram
+    participant Bot as Bot / Session
+    participant Core as Rust Core (Deterministic Gate)
+    participant Sandbox as Verification Sandbox
+    participant TrustedUI as Native Core Approval Dialog / Paired Client
+
+    Bot->>Core: Submit ChangeRequest (diff + target package + rationale)
+    Core->>Sandbox: Lint + validate manifest + run sandboxed test.js
+    Sandbox-->>Core: Validation result
+    Core->>TrustedUI: Show sanitized diff + permission delta (unspoofable Core UI)
+    TrustedUI-->>Core: Native or Ed25519-Signed User Approve / Reject
+    Core->>Core: If approved: snapshot code + plugin state, write packages/local/, hot-reload (<1s)
+    Core-->>Bot: ApprovalResult (applied | rejected)
+```
+
+### 5.4 Host-Level Secret Placeholders & Vault Unlock (`SEC-U3`, `SEC-S1`)
+1. **Vault Storage & Unlock:** Phase 1 macOS uses native **macOS Keychain** (`keyring`); Phase 2 headless Linux uses an encrypted vault defaulting to **Remote Unlock ("Unseal")** over Tailscale/LAN (key in server RAM only), with optional **`systemd-creds` / TPM2** auto-unlock.
+2. **Sink-Scoped Substitution (Never `ps`-Visible `argv`):** Sessions receive placeholders (`{{BS_SECRET:slack_token}}`); Core injects real secrets strictly into policy-approved sinks (domain-checked localhost credential proxy for `curl`/HTTP/OAuth, `SUDO_ASKPASS` PTY helper for `sudo`, Vault-managed SSH sockets) and scrubs subprocess `stdout`/`stderr`/logs with an **Aho-Corasick streaming redactor**.
+
+---
+
+## 6. Update-Safe Overlays & Upstream Contribution Flow (`FR-U12`, `FR-S11`, `FR-S12`, `SEC-S5`)
+
+- **3-Layer Resolution:** `packages/local/` (user-approved overrides + snapshotted plugin state) > `packages/installed/` (`.zip`/Git imports) > `bundled/` (Default Skin + Skin SDK, Workflows, core Connectors).
+- **Non-Blocking Updates & Upstream PRs:** Core updates via signed bundles; local overrides keep running via `api_version` compatibility, support async 3-way merge (`diffy`) + **Override Graduation**, and submit secret/PII-sanitized PRs over HTTPS (GitHub Device OAuth or relay) with zero `git` CLI setup required.
+
+---
+
+## 7. Suggested Technology Stack
+
+| Subsystem | Primary Choice | Phase Introduced | Rationale |
+| :--- | :--- | :--- | :--- |
+| **Core Runtime & Triggers** | Rust + `tokio` + `rusqlite` + OS event hooks | Phase 1 (macOS) | Single codebase powering Desktop/Headless, typed sessions, cron timers, & OS hooks. |
+| **Desktop UI & Skin SDK** | **Tauri v2** (`wry` + `tao`) + Web Components / TS SDK | Phase 1 (macOS) | Native `WKWebView` (macOS) & `WebKitGTK` (Linux), `skin://` protocol, native tray. |
+| **CLI Process Sandbox** | **`nono`** crate / CLI (fallback: separate OS user) | Phase 1 (macOS) | Kernel Seatbelt (macOS) & Landlock (Linux) scoping Bot/Project dirs & blocking `~/.ssh`/`~/.bot-swarm`. |
+| **Logic & Connectors** | **`rquickjs`** + WinterCG shim + Core MCP Server | Phase 1 (macOS) | <2 MB overhead, instant hot-reload, unified Workflows + Context & Trigger connectors. |
+| **Secrets & Redaction** | `keyring` + `aho-corasick` + Core Proxy / `ASKPASS` | Phase 1 (macOS) | Native macOS Keychain first; remote-unsealed vault on Linux; output scrubbing everywhere. |
+| **Federation & Syslog** | QUIC/HTTPS WebSockets + mDNS/Tailscale + `tracing-journald` | Phase 2 (Linux) | Leaderless peer sync over LAN/Tailscale + native Linux headless logging. |
+| **Mobile Remote Client** | Lightweight Fixed Tauri Mobile or Tailscale Web App | Phase 3 (Mobile) | Minimal-effort fixed remote UI without custom skin complexity. |
+
+---
+
+## 8. Open Spikes & Phase 1 Vertical Slice
+
+### Targeted Spikes (`RES-1`–`RES-3`)
+1. **`RES-2` (`nono` Spike — First in Phase 1):** Validate `nono` Seatbelt profiles on macOS wrapping `claude` + `git` with worktree isolation, `~/.ssh` / `~/.bot-swarm/packages` blocking, and localhost credential proxy access.
+2. **`RES-1` (Policy Gate Rules — Ongoing):** Prototype taint/role policies over `PolicyGate` (`session.kind` + trigger provenance) without blocking Phase 1 delivery.
+3. **`RES-3` (Mobile Custom-Logic UI — Phase 3):** Design lightweight schema-driven action sheets on Mobile v1 for triggering Workflows.
+
+### Phase 1 macOS Vertical Slice Milestone
+- Native Rust + Tauri v2 macOS daemon & tray with **Default Dashboard Skin** built from `skin://sdk` + **1 spatial skin** (e.g., Software Factory or RPG Islands) consuming the live World Graph.
+- Project with `.bot-swarm/` (`Main` Bot + peer Bot in Group Chat), unblocked `chat` spawning parallel worktree-isolated `task` sessions (`claude` CLI + native API), plus 1 timer/environment `automation` trigger and built-in **Deterministic Workflows**.
+- macOS Keychain placeholder substitution (`{{BS_SECRET:...}}`) + unspoofable Core `ChangeRequest` approval hot-reloading a live skin/workflow tweak in <1s.
