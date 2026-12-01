@@ -5,19 +5,26 @@ export const SHARED_COMPONENT_CSS = `
 :host {
   display: block;
   box-sizing: border-box;
-  font-family: var(--bs-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-  color: var(--bs-text, #eef1f7);
+  font-family: var(--bs-font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif);
+  color: var(--bs-text, #eceff4);
   font-size: 13px;
   line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
 }
 *, *::before, *::after {
   box-sizing: border-box;
 }
+.bs-root {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
 .bs-panel {
-  background: var(--bs-surface, #171a23);
-  border: 1px solid var(--bs-border, #2c3344);
-  border-radius: var(--bs-radius, 8px);
-  padding: 12px;
+  background: var(--bs-panel-bg, var(--bs-surface, #1a1e28));
+  border: var(--bs-panel-border, 1px solid var(--bs-border, rgba(255, 255, 255, 0.07)));
+  border-radius: var(--bs-panel-radius, var(--bs-radius, 8px));
+  padding: var(--bs-panel-padding, 12px);
 }
 .bs-header {
   display: flex;

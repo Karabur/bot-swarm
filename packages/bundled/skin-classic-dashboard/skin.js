@@ -12,6 +12,7 @@ function mountClassicDashboard(container, opts) {
   const { store, client, drawer } = sdk;
   let activeProjectId = store.getProjects()[0]?.id;
   let activeBotId = store.getBots(activeProjectId)[0]?.id ?? "bot_main";
+  let tasksPinnedOpen = null;
   const shell = document.createElement("div");
   shell.className = "dash-shell";
   const switcher = new BsNodeProjectSwitcher();
@@ -36,52 +37,63 @@ function mountClassicDashboard(container, opts) {
   const drawerHost = drawer.host instanceof BsDrawerHost ? drawer.host : new BsDrawerHost();
   drawerHost.store = store;
   drawerHost.client = client;
-  const topbar = document.createElement("header");
-  topbar.className = "dash-topbar";
-  const brand = document.createElement("div");
-  brand.className = "dash-brand";
-  brand.textContent = "Bot Swarm \xB7 Classic Dashboard";
-  topbar.appendChild(brand);
-  const actions = document.createElement("div");
-  actions.className = "dash-actions";
-  const addAction = (label, testId, onClick) => {
+  const sidebar = document.createElement("aside");
+  sidebar.className = "dash-sidebar";
+  const sidebarScroll = document.createElement("div");
+  sidebarScroll.className = "dash-sidebar-scroll";
+  sidebarScroll.append(switcher, roster);
+  const sidebarFooter = document.createElement("footer");
+  sidebarFooter.className = "dash-sidebar-footer";
+  const makeFooterBtn = (label, action, onClick) => {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "dash-btn";
+    btn.className = "dash-tool-btn";
+    btn.dataset.action = action;
     btn.textContent = label;
-    btn.dataset.action = testId;
     btn.addEventListener("click", onClick);
-    actions.appendChild(btn);
+    return btn;
   };
-  addAction("Toggle Group Chat", "toggle-chat-mode", () => {
-    chat.mode = chat.mode === "dm" ? "group" : "dm";
+  sidebarFooter.append(
+    makeFooterBtn("\u26A1 Workflows", "open-workflows", () => {
+      drawer.openWorkflowLauncher(activeProjectId);
+    }),
+    makeFooterBtn("\u2295 Context", "open-context", () => {
+      drawer.openContextManager(activeProjectId ?? "proj_workspace");
+    }),
+    makeFooterBtn("\u270E Agent Soul", "open-bot-editor", () => {
+      drawer.openBotEditor(activeBotId);
+    }),
+    makeFooterBtn("\u229E Extensions", "open-packages", () => {
+      drawer.openPackageManager();
+    })
+  );
+  sidebar.append(sidebarScroll, sidebarFooter);
+  const stage = document.createElement("main");
+  stage.className = "dash-stage";
+  const stageActions = document.createElement("div");
+  stageActions.className = "dash-stage-actions";
+  const tasksToggleBtn = document.createElement("button");
+  tasksToggleBtn.type = "button";
+  tasksToggleBtn.className = "dash-pill-btn";
+  tasksToggleBtn.dataset.action = "toggle-tasks-rail";
+  stageActions.appendChild(tasksToggleBtn);
+  stage.append(stageActions, chat);
+  const tasksDrawer = document.createElement("aside");
+  tasksDrawer.className = "dash-tasks-drawer";
+  tasksDrawer.appendChild(sessionsRail);
+  const syncTasksDrawer = () => {
+    const bgTasks = store.getSessions({ projectId: activeProjectId }).filter((s) => s.kind !== "chat");
+    const shouldShow = tasksPinnedOpen !== null ? tasksPinnedOpen : bgTasks.length > 0;
+    tasksDrawer.dataset.collapsed = String(!shouldShow);
+    tasksToggleBtn.dataset.active = String(shouldShow);
+    tasksToggleBtn.textContent = bgTasks.length > 0 ? `Tasks \xB7 ${bgTasks.length}` : "Tasks";
+  };
+  tasksToggleBtn.addEventListener("click", () => {
+    const currentlyCollapsed = tasksDrawer.dataset.collapsed === "true";
+    tasksPinnedOpen = currentlyCollapsed;
+    syncTasksDrawer();
   });
-  addAction("Workflows", "open-workflows", () => {
-    drawer.openWorkflowLauncher(activeProjectId);
-  });
-  addAction("Context Mounts", "open-context", () => {
-    drawer.openContextManager(activeProjectId ?? "proj_default");
-  });
-  addAction("Bot Editor", "open-bot-editor", () => {
-    drawer.openBotEditor(activeBotId);
-  });
-  addAction("Packages", "open-packages", () => {
-    drawer.openPackageManager();
-  });
-  topbar.appendChild(actions);
-  const grid = document.createElement("main");
-  grid.className = "dash-grid";
-  const leftCol = document.createElement("section");
-  leftCol.className = "dash-col";
-  leftCol.append(switcher, roster);
-  const centerCol = document.createElement("section");
-  centerCol.className = "dash-col";
-  centerCol.append(chat);
-  const rightCol = document.createElement("section");
-  rightCol.className = "dash-col";
-  rightCol.append(sessionsRail);
-  grid.append(leftCol, centerCol, rightCol);
-  shell.append(topbar, grid, drawerHost);
+  shell.append(sidebar, stage, tasksDrawer, drawerHost);
   container.replaceChildren(shell);
   switcher.addEventListener("bs-project-select", (ev) => {
     const detail = ev.detail;
@@ -89,12 +101,29 @@ function mountClassicDashboard(container, opts) {
     roster.projectId = activeProjectId;
     chat.projectId = activeProjectId;
     sessionsRail.projectId = activeProjectId;
+    syncTasksDrawer();
+    chat.focusInput();
+  });
+  roster.addEventListener("bs-group-select", () => {
+    chat.mode = "group";
+    chat.channelId = "workspace";
+    chat.focusInput();
   });
   roster.addEventListener("bs-bot-select", (ev) => {
     const detail = ev.detail;
     activeBotId = detail.botId;
     chat.mode = "dm";
     chat.botId = activeBotId;
+    chat.focusInput();
+  });
+  roster.addEventListener("bs-bot-edit", (ev) => {
+    const detail = ev.detail;
+    activeBotId = detail.botId;
+    drawer.openBotEditor(detail.botId);
+  });
+  chat.addEventListener("bs-task-spawned", () => {
+    tasksPinnedOpen = true;
+    syncTasksDrawer();
   });
   sessionsRail.addEventListener("bs-session-select", (ev) => {
     const detail = ev.detail;
@@ -103,6 +132,30 @@ function mountClassicDashboard(container, opts) {
   chat.addEventListener("bs-inspect-session", (ev) => {
     const detail = ev.detail;
     drawer.openSessionInspector(detail.sessionId);
+  });
+  window.addEventListener("keydown", (ev) => {
+    if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
+    if (ev.key === "0") {
+      ev.preventDefault();
+      roster.groupActive = true;
+      chat.mode = "group";
+      chat.channelId = "workspace";
+      chat.focusInput();
+      return;
+    }
+    const idx = Number(ev.key) - 1;
+    if (idx >= 0 && idx < 9) {
+      const bots = store.getBots(activeProjectId);
+      const target = bots[idx];
+      if (target) {
+        ev.preventDefault();
+        activeBotId = target.id;
+        roster.selectedBotId = activeBotId;
+        chat.mode = "dm";
+        chat.botId = activeBotId;
+        chat.focusInput();
+      }
+    }
   });
   store.subscribe(() => {
     const projects = store.getProjects();
@@ -119,9 +172,13 @@ function mountClassicDashboard(container, opts) {
       roster.selectedBotId = activeBotId;
       chat.botId = activeBotId;
     }
+    syncTasksDrawer();
   });
+  syncTasksDrawer();
   if (opts?.autoConnect !== false) {
-    void store.connect();
+    void store.connect().then(() => {
+      chat.focusInput();
+    });
   }
   return sdk;
 }

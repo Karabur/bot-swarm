@@ -3,41 +3,139 @@ import type { BotId, ProjectId } from "../types.js";
 import { clearElement, el } from "../utils/dom.js";
 
 const EXTRA_CSS = `
-.bs-bot-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: calc(var(--bs-radius, 8px) - 2px);
-  border: 1px solid var(--bs-border, #2c3344);
-  background: var(--bs-surface-elevated, #1f2430);
-  cursor: pointer;
-  width: 100%;
-  text-align: left;
-  color: inherit;
-  font-family: inherit;
-}
-.bs-bot-card[data-selected="true"] {
-  border-color: var(--bs-accent, #5b8cff);
-}
-.bs-bot-meta {
+.bs-roster {
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
-.bs-bot-name {
+.bs-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px 4px;
+}
+.bs-section-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--bs-text-muted, #8b95a7);
+}
+.bs-nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+  color: var(--bs-text-muted, #8b95a7);
+  font-family: inherit;
+  transition: background 120ms ease, color 120ms ease;
+}
+.bs-nav-item:hover {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--bs-text, #eceff4);
+}
+.bs-nav-item[data-selected="true"] {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--bs-text, #eceff4);
+}
+.bs-nav-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.bs-hash {
+  width: 14px;
+  text-align: center;
   font-weight: 600;
   font-size: 13px;
+  color: var(--bs-text-muted, #8b95a7);
+  flex-shrink: 0;
+}
+.bs-bot-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.bs-bot-name {
+  font-weight: 500;
+  font-size: 13px;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bs-bot-sub {
+  font-size: 11px;
+  color: var(--bs-text-muted, #8b95a7);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bs-nav-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.bs-count-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(94, 139, 255, 0.18);
+  color: var(--bs-accent, #5e8bff);
+}
+.bs-count-pill[data-session-count="0"] {
+  display: none;
+}
+.bs-row-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.bs-edit-trigger {
+  position: absolute;
+  right: 6px;
+  opacity: 0;
+  appearance: none;
+  background: var(--bs-surface-elevated, #212633);
+  color: var(--bs-text-muted, #8b95a7);
+  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  border-radius: 5px;
+  width: 22px;
+  height: 22px;
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+.bs-row-wrap:hover .bs-edit-trigger {
+  opacity: 1;
+}
+.bs-edit-trigger:hover {
+  color: var(--bs-text, #eceff4);
 }
 `;
 
-/** `<bs-bot-roster>` — persistent Bots list with status dots and active session counts. */
+/** `<bs-bot-roster>` — unified 1-click channel & persistent agents navigation list. */
 export class BsBotRoster extends BsElement {
   static readonly tagName = "bs-bot-roster";
 
   private _projectId?: ProjectId | null;
   private _selectedBotId?: BotId;
+  private _groupActive = false;
 
   constructor() {
     super(EXTRA_CSS);
@@ -58,63 +156,133 @@ export class BsBotRoster extends BsElement {
 
   set selectedBotId(val: BotId | undefined) {
     this._selectedBotId = val;
+    if (val) this._groupActive = false;
+    this.render();
+  }
+
+  get groupActive(): boolean {
+    return this._groupActive;
+  }
+
+  set groupActive(val: boolean) {
+    this._groupActive = val;
     this.render();
   }
 
   protected render(): void {
     clearElement(this.bodyEl);
     const bots = this.store.getBots(this._projectId);
-    const panel = el("div", { className: "bs-panel bs-col" });
+    const panel = el("div", { className: "bs-panel bs-roster" });
+
     panel.appendChild(
-      el("div", { className: "bs-header" }, [
-        el("h3", { className: "bs-title", text: "Bot Roster" }),
-        el("span", { className: "bs-badge", text: `${bots.length} bots` }),
+      el("div", { className: "bs-section-head" }, [
+        el("span", { className: "bs-section-label", text: "Channels" }),
+      ]),
+    );
+
+    // 1-click Workspace Group Chat channel
+    panel.appendChild(
+      el(
+        "button",
+        {
+          className: "bs-nav-item",
+          attrs: {
+            type: "button",
+            "data-action": "select-group-chat",
+            "data-selected": String(this._groupActive),
+          },
+          onClick: () => {
+            this._groupActive = true;
+            this.emitEvent("bs-group-select", { channelId: "workspace" });
+            this.render();
+          },
+        },
+        [
+          el("div", { className: "bs-nav-left" }, [
+            el("span", { className: "bs-hash", text: "#" }),
+            el("span", { className: "bs-bot-name", text: "workspace" }),
+          ]),
+        ],
+      ),
+    );
+
+    panel.appendChild(
+      el("div", { className: "bs-section-head" }, [
+        el("span", { className: "bs-section-label", text: "Agents" }),
       ]),
     );
 
     if (bots.length === 0) {
-      panel.appendChild(el("div", { className: "bs-muted", text: "No bots registered." }));
+      panel.appendChild(
+        el("div", {
+          className: "bs-muted",
+          attrs: { style: "padding: 4px 8px;" },
+          text: "No agents configured.",
+        }),
+      );
     }
 
     for (const bot of bots) {
       const agg = this.store.getBotAggregateState(bot.id);
+      const isSelected = !this._groupActive && bot.id === this._selectedBotId;
+      const subtitle =
+        bot.activity && bot.activity !== "idle"
+          ? bot.activity.replace(/_/g, " ")
+          : (bot.role ?? "");
+
+      const wrap = el("div", { className: "bs-row-wrap" });
       const card = el(
         "button",
         {
-          className: "bs-bot-card",
+          className: "bs-nav-item bs-bot-card",
           attrs: {
             type: "button",
             "data-bot-id": bot.id,
-            "data-selected": String(bot.id === this._selectedBotId),
+            "data-selected": String(isSelected),
           },
           onClick: () => {
+            this._groupActive = false;
             this._selectedBotId = bot.id;
             this.emitEvent("bs-bot-select", { botId: bot.id, bot });
             this.render();
           },
         },
         [
-          el("div", { className: "bs-row" }, [
+          el("div", { className: "bs-nav-left" }, [
             el("span", { className: `bs-dot bs-dot-${agg.state}` }),
             el("div", { className: "bs-bot-meta" }, [
               el("span", { className: "bs-bot-name", text: bot.name }),
-              el("span", {
-                className: "bs-muted",
-                text: `${bot.role ?? "Agent"} · ${bot.activity}`,
-              }),
+              subtitle
+                ? el("span", { className: "bs-bot-sub", text: subtitle })
+                : null,
             ]),
           ]),
-          el("div", { className: "bs-row" }, [
+          el("div", { className: "bs-nav-right" }, [
             el("span", {
-              className: "bs-badge",
+              className: "bs-count-pill",
               attrs: { "data-session-count": String(agg.activeSessionCount) },
-              text: `${agg.activeSessionCount} active`,
+              text: `${agg.activeSessionCount}`,
             }),
-            el("span", { className: "bs-badge", text: agg.state }),
           ]),
         ],
       );
-      panel.appendChild(card);
+
+      const editBtn = el("button", {
+        className: "bs-edit-trigger",
+        text: "✎",
+        attrs: {
+          type: "button",
+          "data-edit-bot": bot.id,
+          title: `Edit ${bot.name}`,
+        },
+        onClick: (ev) => {
+          ev.stopPropagation();
+          this.emitEvent("bs-bot-edit", { botId: bot.id, bot });
+        },
+      });
+
+      wrap.append(card, editBtn);
+      panel.appendChild(wrap);
     }
 
     this.bodyEl.appendChild(panel);

@@ -1,16 +1,18 @@
 :root,
 :host {
-  --bs-bg: #0f1117;
-  --bs-surface: #171a23;
-  --bs-surface-elevated: #1f2430;
-  --bs-border: #2c3344;
-  --bs-text: #eef1f7;
-  --bs-text-muted: #98a2b3;
-  --bs-accent: #5b8cff;
+  --bs-bg: #111318;
+  --bs-canvas: #151820;
+  --bs-surface: #1a1e28;
+  --bs-surface-elevated: #212633;
+  --bs-border: rgba(255, 255, 255, 0.07);
+  --bs-border-strong: rgba(255, 255, 255, 0.13);
+  --bs-text: #eceff4;
+  --bs-text-muted: #8b95a7;
+  --bs-accent: #5e8bff;
   --bs-success: #3ecf8e;
   --bs-warning: #f5a623;
   --bs-danger: #f05a5a;
-  --bs-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  --bs-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
   --bs-font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --bs-radius: 8px;
   --bs-border-radius: var(--bs-radius);

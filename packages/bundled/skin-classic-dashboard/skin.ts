@@ -13,7 +13,7 @@ export interface ClassicDashboardOptions {
   autoConnect?: boolean;
 }
 
-/** Mounts the default Classic Dashboard composed 100% from `@bot-swarm/skin-sdk`. */
+/** Mounts the lean, native split-view Classic Dashboard composed 100% from `@bot-swarm/skin-sdk`. */
 export function mountClassicDashboard(
   container: HTMLElement,
   opts?: ClassicDashboardOptions,
@@ -23,6 +23,7 @@ export function mountClassicDashboard(
 
   let activeProjectId = store.getProjects()[0]?.id;
   let activeBotId = store.getBots(activeProjectId)[0]?.id ?? "bot_main";
+  let tasksPinnedOpen: boolean | null = null; // null = auto-open when tasks > 0
 
   const shell = document.createElement("div");
   shell.className = "dash-shell";
@@ -50,70 +51,109 @@ export function mountClassicDashboard(
   sessionsRail.client = client;
   sessionsRail.projectId = activeProjectId;
 
-  const drawerHost = drawer.host instanceof BsDrawerHost ? drawer.host : new BsDrawerHost();
+  const drawerHost =
+    drawer.host instanceof BsDrawerHost ? drawer.host : new BsDrawerHost();
   drawerHost.store = store;
   drawerHost.client = client;
 
-  const topbar = document.createElement("header");
-  topbar.className = "dash-topbar";
-  const brand = document.createElement("div");
-  brand.className = "dash-brand";
-  brand.textContent = "Bot Swarm · Classic Dashboard";
-  topbar.appendChild(brand);
+  // Left Sidebar: Workspace + Channels/Agents + quiet utility footer
+  const sidebar = document.createElement("aside");
+  sidebar.className = "dash-sidebar";
 
-  const actions = document.createElement("div");
-  actions.className = "dash-actions";
-  const addAction = (label: string, testId: string, onClick: () => void): void => {
+  const sidebarScroll = document.createElement("div");
+  sidebarScroll.className = "dash-sidebar-scroll";
+  sidebarScroll.append(switcher, roster);
+
+  const sidebarFooter = document.createElement("footer");
+  sidebarFooter.className = "dash-sidebar-footer";
+
+  const makeFooterBtn = (
+    label: string,
+    action: string,
+    onClick: () => void,
+  ): HTMLButtonElement => {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "dash-btn";
+    btn.className = "dash-tool-btn";
+    btn.dataset.action = action;
     btn.textContent = label;
-    btn.dataset.action = testId;
     btn.addEventListener("click", onClick);
-    actions.appendChild(btn);
+    return btn;
   };
 
-  addAction("Toggle Group Chat", "toggle-chat-mode", () => {
-    chat.mode = chat.mode === "dm" ? "group" : "dm";
-  });
-  addAction("Workflows", "open-workflows", () => {
-    drawer.openWorkflowLauncher(activeProjectId);
-  });
-  addAction("Context Mounts", "open-context", () => {
-    drawer.openContextManager(activeProjectId ?? "proj_default");
-  });
-  addAction("Bot Editor", "open-bot-editor", () => {
-    drawer.openBotEditor(activeBotId);
-  });
-  addAction("Packages", "open-packages", () => {
-    drawer.openPackageManager();
-  });
-  topbar.appendChild(actions);
+  sidebarFooter.append(
+    makeFooterBtn("⚡ Workflows", "open-workflows", () => {
+      drawer.openWorkflowLauncher(activeProjectId);
+    }),
+    makeFooterBtn("⊕ Context", "open-context", () => {
+      drawer.openContextManager(activeProjectId ?? "proj_workspace");
+    }),
+    makeFooterBtn("✎ Agent Soul", "open-bot-editor", () => {
+      drawer.openBotEditor(activeBotId);
+    }),
+    makeFooterBtn("⊞ Extensions", "open-packages", () => {
+      drawer.openPackageManager();
+    }),
+  );
 
-  const grid = document.createElement("main");
-  grid.className = "dash-grid";
-  const leftCol = document.createElement("section");
-  leftCol.className = "dash-col";
-  leftCol.append(switcher, roster);
+  sidebar.append(sidebarScroll, sidebarFooter);
 
-  const centerCol = document.createElement("section");
-  centerCol.className = "dash-col";
-  centerCol.append(chat);
+  // Center Stage: Full-height conversation + top-right contextual Tasks pill
+  const stage = document.createElement("main");
+  stage.className = "dash-stage";
 
-  const rightCol = document.createElement("section");
-  rightCol.className = "dash-col";
-  rightCol.append(sessionsRail);
+  const stageActions = document.createElement("div");
+  stageActions.className = "dash-stage-actions";
 
-  grid.append(leftCol, centerCol, rightCol);
-  shell.append(topbar, grid, drawerHost);
+  const tasksToggleBtn = document.createElement("button");
+  tasksToggleBtn.type = "button";
+  tasksToggleBtn.className = "dash-pill-btn";
+  tasksToggleBtn.dataset.action = "toggle-tasks-rail";
+
+  stageActions.appendChild(tasksToggleBtn);
+  stage.append(stageActions, chat);
+
+  // Right Progressive-Disclosure Tasks Rail (collapses cleanly when 0 tasks exist)
+  const tasksDrawer = document.createElement("aside");
+  tasksDrawer.className = "dash-tasks-drawer";
+  tasksDrawer.appendChild(sessionsRail);
+
+  const syncTasksDrawer = (): void => {
+    const bgTasks = store
+      .getSessions({ projectId: activeProjectId })
+      .filter((s) => s.kind !== "chat");
+    const shouldShow =
+      tasksPinnedOpen !== null ? tasksPinnedOpen : bgTasks.length > 0;
+    tasksDrawer.dataset.collapsed = String(!shouldShow);
+    tasksToggleBtn.dataset.active = String(shouldShow);
+    tasksToggleBtn.textContent =
+      bgTasks.length > 0 ? `Tasks · ${bgTasks.length}` : "Tasks";
+  };
+
+  tasksToggleBtn.addEventListener("click", () => {
+    const currentlyCollapsed = tasksDrawer.dataset.collapsed === "true";
+    tasksPinnedOpen = currentlyCollapsed;
+    syncTasksDrawer();
+  });
+
+  shell.append(sidebar, stage, tasksDrawer, drawerHost);
   container.replaceChildren(shell);
 
+  // Wire seamless 1-click interactions
   switcher.addEventListener("bs-project-select", (ev) => {
     const detail = (ev as CustomEvent<{ projectId: string }>).detail;
     activeProjectId = detail.projectId;
     roster.projectId = activeProjectId;
     chat.projectId = activeProjectId;
     sessionsRail.projectId = activeProjectId;
+    syncTasksDrawer();
+    chat.focusInput();
+  });
+
+  roster.addEventListener("bs-group-select", () => {
+    chat.mode = "group";
+    chat.channelId = "workspace";
+    chat.focusInput();
   });
 
   roster.addEventListener("bs-bot-select", (ev) => {
@@ -121,6 +161,18 @@ export function mountClassicDashboard(
     activeBotId = detail.botId;
     chat.mode = "dm";
     chat.botId = activeBotId;
+    chat.focusInput();
+  });
+
+  roster.addEventListener("bs-bot-edit", (ev) => {
+    const detail = (ev as CustomEvent<{ botId: string }>).detail;
+    activeBotId = detail.botId;
+    drawer.openBotEditor(detail.botId);
+  });
+
+  chat.addEventListener("bs-task-spawned", () => {
+    tasksPinnedOpen = true;
+    syncTasksDrawer();
   });
 
   sessionsRail.addEventListener("bs-session-select", (ev) => {
@@ -131,6 +183,32 @@ export function mountClassicDashboard(
   chat.addEventListener("bs-inspect-session", (ev) => {
     const detail = (ev as CustomEvent<{ sessionId: string }>).detail;
     drawer.openSessionInspector(detail.sessionId);
+  });
+
+  // Global macOS keyboard shortcuts: ⌘0 -> #workspace, ⌘1..⌘9 -> Bots 1..9
+  window.addEventListener("keydown", (ev) => {
+    if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
+    if (ev.key === "0") {
+      ev.preventDefault();
+      roster.groupActive = true;
+      chat.mode = "group";
+      chat.channelId = "workspace";
+      chat.focusInput();
+      return;
+    }
+    const idx = Number(ev.key) - 1;
+    if (idx >= 0 && idx < 9) {
+      const bots = store.getBots(activeProjectId);
+      const target = bots[idx];
+      if (target) {
+        ev.preventDefault();
+        activeBotId = target.id;
+        roster.selectedBotId = activeBotId;
+        chat.mode = "dm";
+        chat.botId = activeBotId;
+        chat.focusInput();
+      }
+    }
   });
 
   store.subscribe(() => {
@@ -148,10 +226,15 @@ export function mountClassicDashboard(
       roster.selectedBotId = activeBotId;
       chat.botId = activeBotId;
     }
+    syncTasksDrawer();
   });
 
+  syncTasksDrawer();
+
   if (opts?.autoConnect !== false) {
-    void store.connect();
+    void store.connect().then(() => {
+      chat.focusInput();
+    });
   }
   return sdk;
 }

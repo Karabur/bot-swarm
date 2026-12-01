@@ -11,59 +11,316 @@ import { clearElement, el } from "../utils/dom.js";
 import { renderSafeMarkdown } from "../utils/markdown.js";
 
 const EXTRA_CSS = `
-.bs-chat-shell { display: flex; flex-direction: column; gap: 10px; }
-.bs-chat-list {
+:host {
+  height: 100%;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-height: 420px;
+  min-height: 0;
+}
+.bs-chat-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  gap: 0;
+}
+.bs-chat-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--bs-border, rgba(255, 255, 255, 0.07));
+  flex-shrink: 0;
+}
+.bs-chat-identity {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.bs-chat-heading {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0;
+  color: var(--bs-text, #eceff4);
+}
+.bs-chat-role {
+  font-size: 12px;
+  color: var(--bs-text-muted, #8b95a7);
+}
+.bs-chat-scroll {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 4px 0;
+  padding: 20px 24px 12px;
+  display: flex;
+  flex-direction: column;
+}
+.bs-chat-column {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  flex: 1;
+}
+.bs-empty-stage {
+  margin: auto 0;
+  padding: 28px 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 14px;
+}
+.bs-empty-monogram {
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  background: rgba(94, 139, 255, 0.14);
+  border: 1px solid rgba(94, 139, 255, 0.28);
+  color: var(--bs-accent, #5e8bff);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 15px;
+}
+.bs-empty-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--bs-text, #eceff4);
+  margin: 0;
+}
+.bs-empty-sub {
+  font-size: 12.5px;
+  color: var(--bs-text-muted, #8b95a7);
+  max-width: 420px;
+  margin: -6px 0 0;
+}
+.bs-starter-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.bs-starter-chip {
+  appearance: none;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  color: var(--bs-text, #eceff4);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.bs-starter-chip:hover {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: var(--bs-border-strong, rgba(255, 255, 255, 0.16));
 }
 .bs-msg {
-  padding: 8px 10px;
-  border-radius: calc(var(--bs-radius, 8px) - 2px);
-  border: 1px solid var(--bs-border, #2c3344);
-  background: var(--bs-surface-elevated, #1f2430);
+  position: relative;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  transition: background 120ms ease;
+}
+.bs-msg:hover {
+  background: rgba(255, 255, 255, 0.025);
 }
 .bs-msg[data-sender-kind="user"] {
-  border-color: var(--bs-accent, #5b8cff);
-  background: rgba(91, 140, 255, 0.10);
+  align-self: flex-end;
+  max-width: 85%;
+  background: rgba(94, 139, 255, 0.13);
+  border-color: rgba(94, 139, 255, 0.24);
 }
 .bs-msg-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 4px;
+  gap: 10px;
+  margin-bottom: 3px;
 }
-.bs-msg-author { font-weight: 600; font-size: 12px; }
-.bs-msg-actions { display: flex; gap: 6px; margin-top: 6px; }
-.bs-callback-card {
+.bs-msg-author {
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--bs-text, #eceff4);
+}
+.bs-msg[data-sender-kind="user"] .bs-msg-head {
+  display: none;
+}
+.bs-msg-body {
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+.bs-msg-actions {
+  display: flex;
+  gap: 6px;
   margin-top: 6px;
-  padding: 8px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.bs-msg:hover .bs-msg-actions,
+.bs-msg:focus-within .bs-msg-actions {
+  opacity: 1;
+}
+.bs-ghost-action {
+  appearance: none;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  color: var(--bs-text-muted, #8b95a7);
   border-radius: 6px;
-  border: 1px solid var(--bs-border, #2c3344);
-  background: var(--bs-bg, #0f1117);
+  padding: 3px 8px;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.bs-ghost-action:hover {
+  color: var(--bs-text, #eceff4);
+  border-color: var(--bs-border-strong, rgba(255, 255, 255, 0.16));
+}
+.bs-callback-card {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  background: rgba(255, 255, 255, 0.03);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
-.bs-composer { position: relative; display: flex; flex-direction: column; gap: 6px; }
+.bs-composer-dock {
+  flex-shrink: 0;
+  padding: 8px 24px 18px;
+}
+.bs-composer-wrap {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bs-composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bs-surface, #1a1e28);
+  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.12));
+  border-radius: 12px;
+  padding: 10px 12px 8px;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.bs-composer-box:focus-within {
+  border-color: rgba(94, 139, 255, 0.55);
+  box-shadow: 0 0 0 3px rgba(94, 139, 255, 0.12);
+}
+.bs-composer-input {
+  width: 100%;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--bs-text, #eceff4);
+  font-family: var(--bs-font-sans, sans-serif);
+  font-size: 13.5px;
+  line-height: 1.45;
+  resize: none;
+  min-height: 22px;
+  max-height: 150px;
+  padding: 0;
+}
+.bs-composer-input::placeholder {
+  color: var(--bs-text-muted, #8b95a7);
+}
+.bs-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.bs-composer-hints {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.bs-mention-pill {
+  appearance: none;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid transparent;
+  color: var(--bs-text-muted, #8b95a7);
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.bs-mention-pill:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--bs-text, #eceff4);
+}
+.bs-composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.bs-task-shortcut-btn {
+  appearance: none;
+  background: transparent;
+  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  color: var(--bs-text-muted, #8b95a7);
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+.bs-task-shortcut-btn:hover {
+  color: var(--bs-text, #eceff4);
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--bs-border-strong, rgba(255, 255, 255, 0.16));
+}
+.bs-send-btn {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: none;
+  background: var(--bs-accent, #5e8bff);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: opacity 120ms ease, transform 80ms ease;
+}
+.bs-send-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
 .bs-autocomplete {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  padding: 6px;
-  border-radius: 6px;
-  border: 1px solid var(--bs-accent, #5b8cff);
-  background: var(--bs-surface-elevated, #1f2430);
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.14));
+  background: var(--bs-surface-elevated, #212633);
 }
 `;
 
 export type ChatMode = "dm" | "group";
 
-/** `<bs-chat-pane>` — 1:1 Bot DM & Group Chat with `@bot` autocomplete, Spin off as Task, and callback cards. */
+/** `<bs-chat-pane>` — full-height minimalist conversation & command bar with 1-keystroke task spin-off. */
 export class BsChatPane extends BsElement {
   static readonly tagName = "bs-chat-pane";
 
@@ -71,7 +328,7 @@ export class BsChatPane extends BsElement {
   private _botId?: BotId;
   private _projectId?: ProjectId;
   private _sessionId?: SessionId;
-  private _channelId = "general";
+  private _channelId = "workspace";
   private _messages: ChatMessage[] = [];
   private draft = "";
   private mentionPrefix: string | null = null;
@@ -136,6 +393,12 @@ export class BsChatPane extends BsElement {
     this.render();
   }
 
+  focusInput(): void {
+    this.root
+      .querySelector<HTMLTextAreaElement>('[data-field="chat-input"]')
+      ?.focus();
+  }
+
   addMessage(msg: ChatMessage): void {
     this._messages = [...this._messages, msg];
     this.render();
@@ -146,11 +409,19 @@ export class BsChatPane extends BsElement {
       msg_id: `cb_${cb.task_session_id}_${Date.now()}`,
       sender_kind: "system",
       sender_id: cb.task_session_id,
-      sender_name: "Task Callback",
+      sender_name: "Task Completed",
       body: cb.summary,
       created_at_ms: Date.now(),
       task_callback: cb,
     });
+  }
+
+  private resolveActiveBot(): WorldBot | undefined {
+    const bots = this.store.getBots(this._projectId);
+    if (this._botId) {
+      return bots.find((b) => b.id === this._botId) ?? this.store.getBots().find((b) => b.id === this._botId);
+    }
+    return bots[0];
   }
 
   private getMentionSuggestions(): WorldBot[] {
@@ -171,16 +442,24 @@ export class BsChatPane extends BsElement {
 
   private applyMention(bot: WorldBot): void {
     const slug = bot.id.replace(/^bot_/, "");
-    this.draft = this.draft.replace(
-      /(?:^|\s)@([a-zA-Z0-9_-]*)$/,
-      (full) => (full.startsWith(" ") ? " " : "") + `@${slug} `,
-    );
+    if (/(?:^|\s)@([a-zA-Z0-9_-]*)$/.test(this.draft)) {
+      this.draft = this.draft.replace(
+        /(?:^|\s)@([a-zA-Z0-9_-]*)$/,
+        (full) => (full.startsWith(" ") ? " " : "") + `@${slug} `,
+      );
+    } else {
+      const sep = this.draft.length > 0 && !this.draft.endsWith(" ") ? " " : "";
+      this.draft = `${this.draft}${sep}@${slug} `;
+    }
     this.mentionPrefix = null;
     this.render();
     const input = this.root.querySelector<HTMLTextAreaElement>(
       '[data-field="chat-input"]',
     );
-    input?.focus();
+    if (input) {
+      input.focus();
+      input.setSelectionRange(this.draft.length, this.draft.length);
+    }
   }
 
   async sendCurrentDraft(): Promise<void> {
@@ -229,6 +508,32 @@ export class BsChatPane extends BsElement {
     } finally {
       this.sending = false;
       this.render();
+      this.focusInput();
+    }
+  }
+
+  async spawnDraftAsTask(overridePrompt?: string): Promise<void> {
+    const prompt = (overridePrompt ?? this.draft).trim();
+    if (!prompt) return;
+    this.errorMsg = null;
+    if (!overridePrompt) {
+      this.draft = "";
+    }
+    const title = prompt.split("\n")[0].slice(0, 64) || "Background task";
+    try {
+      const session = await this.client.session_spawn_task({
+        bot_id: this._botId ?? this.store.getBots(this._projectId)[0]?.id ?? "bot_main",
+        project_id: this._projectId ?? null,
+        origin_session_id: this._sessionId ?? null,
+        title,
+        prompt,
+        isolate_worktree: true,
+      });
+      this.emitEvent("bs-task-spawned", { session });
+      this.render();
+    } catch (err) {
+      this.errorMsg = err instanceof Error ? err.message : String(err);
+      this.render();
     }
   }
 
@@ -254,25 +559,73 @@ export class BsChatPane extends BsElement {
   protected render(): void {
     clearElement(this.bodyEl);
     const panel = el("div", { className: "bs-panel bs-chat-shell" });
-    const titleText =
+    const activeBot = this.resolveActiveBot();
+    const bots = this.store.getBots(this._projectId);
+
+    const heading =
       this._mode === "group"
-        ? `Group Chat · #${this._channelId}`
-        : `Chat · ${this._botId ?? "Main Bot"}`;
+        ? `# ${this._channelId}`
+        : (activeBot?.name ?? this._botId ?? "Main Coordinator");
+    const roleLabel =
+      this._mode === "group"
+        ? `${bots.length} agents listening`
+        : (activeBot?.role ?? "");
 
     panel.appendChild(
-      el("div", { className: "bs-header" }, [
-        el("h3", { className: "bs-title", text: titleText }),
-        el("span", { className: "bs-badge", text: this._mode.toUpperCase() }),
+      el("header", { className: "bs-chat-topbar" }, [
+        el("div", { className: "bs-chat-identity" }, [
+          this._mode === "group"
+            ? null
+            : el("span", {
+                className: `bs-dot bs-dot-${activeBot?.state ?? "idle"}`,
+              }),
+          el("h3", { className: "bs-chat-heading", text: heading }),
+          roleLabel
+            ? el("span", { className: "bs-chat-role", text: roleLabel })
+            : null,
+        ]),
       ]),
     );
 
-    const list = el("div", { className: "bs-chat-list" });
+    const scrollArea = el("div", { className: "bs-chat-scroll" });
+    const col = el("div", { className: "bs-chat-column" });
+
     if (this._messages.length === 0) {
-      list.appendChild(
-        el("div", {
-          className: "bs-muted",
-          text: "No messages yet. Type @ to mention a bot.",
-        }),
+      const monogram = (heading.replace(/^#\s*/, "")[0] ?? "B").toUpperCase();
+      col.appendChild(
+        el("div", { className: "bs-empty-stage" }, [
+          el("div", { className: "bs-empty-monogram", text: monogram }),
+          el("p", {
+            className: "bs-empty-title",
+            text:
+              this._mode === "group"
+                ? `Collaborate in #${this._channelId}`
+                : `Ask ${heading} anything`,
+          }),
+          el("p", {
+            className: "bs-empty-sub",
+            text: "Press Enter to chat instantly, or ⌘Enter to spin off a parallel background task.",
+          }),
+          el("div", { className: "bs-starter-row" }, [
+            el("button", {
+              className: "bs-starter-chip",
+              text: "Summarize workspace status",
+              attrs: { type: "button" },
+              onClick: () => {
+                this.draft = "Summarize the current workspace status and next priorities.";
+                void this.sendCurrentDraft();
+              },
+            }),
+            el("button", {
+              className: "bs-starter-chip",
+              text: "⚡ Audit codebase in background task",
+              attrs: { type: "button" },
+              onClick: () => {
+                void this.spawnDraftAsTask("Audit repository health and test coverage");
+              },
+            }),
+          ]),
+        ]),
       );
     }
 
@@ -290,10 +643,9 @@ export class BsChatPane extends BsElement {
             className: "bs-msg-author",
             text: msg.sender_name ?? msg.sender_id,
           }),
-          el("span", {
-            className: "bs-muted",
-            text: msg.streaming ? "streaming..." : msg.sender_kind,
-          }),
+          msg.streaming
+            ? el("span", { className: "bs-muted", text: "generating…" })
+            : null,
         ]),
       );
 
@@ -304,40 +656,45 @@ export class BsChatPane extends BsElement {
       if (msg.task_callback) {
         const cb = msg.task_callback;
         msgEl.appendChild(
-          el("div", { className: "bs-callback-card", attrs: { "data-task-callback": cb.task_session_id } }, [
-            el("div", { className: "bs-row" }, [
-              el("span", { className: `bs-dot bs-dot-${cb.status}` }),
-              el("strong", { text: cb.title }),
-              el("span", { className: "bs-badge", text: cb.status }),
-            ]),
-            cb.worktree_branch
-              ? el("span", {
-                  className: "bs-muted",
-                  text: `Branch: ${cb.worktree_branch}`,
-                })
-              : null,
-            el("div", { className: "bs-row" }, [
-              el("button", {
-                className: "bs-btn",
-                text: "Inspect Session",
-                attrs: { type: "button", "data-action": "inspect-callback" },
-                onClick: () => {
-                  this.emitEvent("bs-inspect-session", {
-                    sessionId: cb.task_session_id,
-                  });
-                },
-              }),
-            ]),
-          ]),
+          el(
+            "div",
+            {
+              className: "bs-callback-card",
+              attrs: { "data-task-callback": cb.task_session_id },
+            },
+            [
+              el("div", { className: "bs-row" }, [
+                el("span", { className: `bs-dot bs-dot-${cb.status}` }),
+                el("strong", { text: cb.title }),
+                el("span", { className: "bs-badge", text: cb.status }),
+              ]),
+              cb.worktree_branch
+                ? el("span", {
+                    className: "bs-muted",
+                    text: `Branch: ${cb.worktree_branch}`,
+                  })
+                : null,
+              el("div", { className: "bs-row" }, [
+                el("button", {
+                  className: "bs-ghost-action",
+                  text: "Inspect Task →",
+                  attrs: { type: "button", "data-action": "inspect-callback" },
+                  onClick: () => {
+                    this.emitEvent("bs-inspect-session", {
+                      sessionId: cb.task_session_id,
+                    });
+                  },
+                }),
+              ]),
+            ],
+          ),
         );
-      }
-
-      if (!msg.task_callback) {
+      } else {
         msgEl.appendChild(
           el("div", { className: "bs-msg-actions" }, [
             el("button", {
-              className: "bs-btn",
-              text: "Spin off as Task",
+              className: "bs-ghost-action",
+              text: "↗ Spin off as Task",
               attrs: {
                 type: "button",
                 "data-action": "spin-off-task",
@@ -349,11 +706,15 @@ export class BsChatPane extends BsElement {
         );
       }
 
-      list.appendChild(msgEl);
+      col.appendChild(msgEl);
     }
-    panel.appendChild(list);
 
-    const composer = el("div", { className: "bs-composer" });
+    scrollArea.appendChild(col);
+    panel.appendChild(scrollArea);
+
+    const composerDock = el("div", { className: "bs-composer-dock" });
+    const composerWrap = el("div", { className: "bs-composer-wrap" });
+
     const suggestions = this.getMentionSuggestions();
     if (suggestions.length > 0) {
       const ac = el("div", {
@@ -371,22 +732,37 @@ export class BsChatPane extends BsElement {
           }),
         );
       }
-      composer.appendChild(ac);
+      composerWrap.appendChild(ac);
     }
 
+    const composerBox = el("div", { className: "bs-composer-box" });
     const input = el("textarea", {
-      className: "bs-textarea",
+      className: "bs-composer-input",
       attrs: {
+        rows: "1",
         placeholder:
           this._mode === "group"
-            ? "Message group chat (use @bot to wake specific bots)..."
-            : "Message bot...",
+            ? `Message #${this._channelId} (@ to mention an agent)…`
+            : `Message ${heading}…`,
         "data-field": "chat-input",
       },
     });
     input.value = this.draft;
+
+    const autoSize = (ta: HTMLTextAreaElement): void => {
+      ta.style.height = "auto";
+      ta.style.height = `${Math.min(150, Math.max(22, ta.scrollHeight))}px`;
+    };
+
     input.addEventListener("input", () => {
       this.draft = input.value;
+      autoSize(input);
+      const sendBtn = this.root.querySelector<HTMLButtonElement>(
+        '[data-action="send-chat"]',
+      );
+      if (sendBtn) {
+        sendBtn.disabled = !this.draft.trim() || this.sending;
+      }
       const hadSuggestions = this.mentionPrefix !== null;
       this.updateMentionState(this.draft);
       if (hadSuggestions || this.mentionPrefix !== null) {
@@ -400,30 +776,83 @@ export class BsChatPane extends BsElement {
         }
       }
     });
+
     input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
+        ev.preventDefault();
+        void this.spawnDraftAsTask();
+        return;
+      }
       if (ev.key === "Enter" && !ev.shiftKey) {
         ev.preventDefault();
         void this.sendCurrentDraft();
       }
     });
 
-    composer.appendChild(input);
-    composer.appendChild(
-      el("div", { className: "bs-row" }, [
-        el("button", {
-          className: "bs-btn bs-btn-primary",
-          text: this.sending ? "Sending..." : "Send",
-          attrs: { type: "button", "data-action": "send-chat" },
-          onClick: () => void this.sendCurrentDraft(),
+    const quickMentions = el("div", { className: "bs-composer-hints" });
+    if (this._mode === "group") {
+      for (const bot of bots.slice(0, 4)) {
+        const slug = bot.id.replace(/^bot_/, "");
+        quickMentions.appendChild(
+          el("button", {
+            className: "bs-mention-pill",
+            text: `@${slug}`,
+            attrs: { type: "button", title: `Mention ${bot.name}` },
+            onClick: () => this.applyMention(bot),
+          }),
+        );
+      }
+    } else {
+      quickMentions.appendChild(
+        el("span", {
+          className: "bs-muted",
+          attrs: { style: "font-size: 11px;" },
+          text: "↵ send · ⌘↵ background task",
         }),
-      ]),
-    );
-    panel.appendChild(composer);
-
-    if (this.errorMsg) {
-      panel.appendChild(el("div", { className: "bs-error", text: this.errorMsg }));
+      );
     }
 
+    const actions = el("div", { className: "bs-composer-actions" }, [
+      el("button", {
+        className: "bs-task-shortcut-btn",
+        text: "⚡ Task",
+        attrs: {
+          type: "button",
+          "data-action": "spawn-draft-task",
+          title: "Run prompt as an isolated background Task (⌘Enter)",
+        },
+        onClick: () => void this.spawnDraftAsTask(),
+      }),
+      el("button", {
+        className: "bs-send-btn",
+        text: "↑",
+        attrs: {
+          type: "button",
+          "data-action": "send-chat",
+          title: "Send message (Enter)",
+          ...(this.sending ? { disabled: "disabled" } : {}),
+        },
+        onClick: () => void this.sendCurrentDraft(),
+      }),
+    ]);
+
+    composerBox.append(
+      input,
+      el("div", { className: "bs-composer-bar" }, [quickMentions, actions]),
+    );
+    composerWrap.appendChild(composerBox);
+
+    if (this.errorMsg) {
+      composerWrap.appendChild(
+        el("div", { className: "bs-error", text: this.errorMsg }),
+      );
+    }
+
+    composerDock.appendChild(composerWrap);
+    panel.appendChild(composerDock);
     this.bodyEl.appendChild(panel);
+
+    // Keep latest message scrolled into view
+    scrollArea.scrollTop = scrollArea.scrollHeight;
   }
 }
