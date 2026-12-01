@@ -5,7 +5,7 @@ pub mod palette_window;
 pub mod touchid_macos;
 
 use crate::error::{DesktopError, Result};
-use crate::skin_protocol::{SkinAssetResponse, SKIN_CSP};
+use crate::skin_protocol::{SkinAssetResponse, TRUSTED_CORE_CSP};
 
 /// Trusted window label for deterministic `SEC-U1` / `SEC-S3` approval resolution.
 pub const TRUSTED_WINDOW_APPROVAL: &str = "core-approval";
@@ -33,19 +33,19 @@ pub fn resolve_trusted_asset(rel_path: &str, window_label: &str) -> Result<SkinA
         (TRUSTED_WINDOW_APPROVAL, "" | "index.html" | "approval.html") => Ok(SkinAssetResponse {
             status: 200,
             content_type: "text/html; charset=utf-8",
-            csp: SKIN_CSP,
+            csp: TRUSTED_CORE_CSP,
             body: APPROVAL_HTML.as_bytes().to_vec(),
         }),
         (TRUSTED_WINDOW_PALETTE, "" | "index.html" | "palette.html") => Ok(SkinAssetResponse {
             status: 200,
             content_type: "text/html; charset=utf-8",
-            csp: SKIN_CSP,
+            csp: TRUSTED_CORE_CSP,
             body: PALETTE_HTML.as_bytes().to_vec(),
         }),
         (TRUSTED_WINDOW_AUDIT, "" | "index.html" | "audit.html") => Ok(SkinAssetResponse {
             status: 200,
             content_type: "text/html; charset=utf-8",
-            csp: SKIN_CSP,
+            csp: TRUSTED_CORE_CSP,
             body: AUDIT_HTML.as_bytes().to_vec(),
         }),
         (TRUSTED_WINDOW_APPROVAL | TRUSTED_WINDOW_PALETTE | TRUSTED_WINDOW_AUDIT, other) => {

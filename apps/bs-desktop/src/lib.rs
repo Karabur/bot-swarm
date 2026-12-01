@@ -16,16 +16,21 @@ pub mod window_manager;
 pub use error::{DesktopError, Result};
 pub use state::{DesktopHostState, DEFAULT_SKIN_ID};
 
-use crate::ipc_commands::ensure_trusted_approval_caller;
+use crate::ipc_commands::{
+    bot_save_workspace_impl, ensure_trusted_approval_caller, project_save_manifest_impl,
+};
 use crate::skin_protocol::{error_to_http_response, resolve_skin_request_for_window};
 use crate::trusted_ui::approval_window::open_or_focus_approval_window;
 use crate::trusted_ui::{resolve_trusted_asset, TRUSTED_WINDOW_APPROVAL};
 use crate::window_manager::{
     clamp_main_window_if_needed, open_or_recreate_main_skin_window, EVENT_WORLD_DELTA,
 };
-use bs_proto::WorldDelta;
+use bs_plugins::overlay::copy_dir_recursive;
+use bs_plugins::register_workflows_catalog;
+use bs_proto::{BotManifest, ProjectId, ProjectManifest, WorldDelta};
 use bs_storage::AppPaths;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use tauri::{Emitter, Manager, WindowEvent};
 
 /// Resolves the default `packages/skin-sdk/dist` directory relative to the `.app/Contents/Resources`
@@ -49,6 +54,131 @@ pub fn resolve_default_sdk_dist_dir() -> PathBuf {
         return manifest_sdk;
     }
     PathBuf::from("packages/skin-sdk/dist")
+}
+
+/// Resolves the bundled packages directory (`Contents/Resources/bundled` inside `.app`,
+/// or `packages/bundled` in workspace/dev builds).
+pub fn resolve_default_bundled_dir() -> Option<PathBuf> {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(macos_dir) = exe_path.parent() {
+            let res_bundled = macos_dir.join("..").join("Resources").join("bundled");
+            if res_bundled.is_dir() {
+                return Some(res_bundled);
+            }
+        }
+    }
+    let manifest_bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("packages")
+        .join("bundled");
+    if manifest_bundled.is_dir() {
+        return Some(manifest_bundled);
+    }
+    None
+}
+
+fn sync_bundled_packages(src_bundled: &Path, dst_bundled: &Path) {
+    let Ok(entries) = fs::read_dir(src_bundled) else {
+        return;
+    };
+    let _ = fs::create_dir_all(dst_bundled);
+    for entry in entries.flatten() {
+        let src_pkg = entry.path();
+        if !src_pkg.is_dir() {
+            continue;
+        }
+        let manifest_path = src_pkg.join("manifest.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let dir_name = bs_plugins::ExtensionManifest::from_file(&manifest_path)
+            .ok()
+            .map(|m| m.id)
+            .or_else(|| entry.file_name().to_str().map(ToOwned::to_owned));
+        if let Some(target_name) = dir_name {
+            let dst_pkg = dst_bundled.join(target_name);
+            let _ = copy_dir_recursive(&src_pkg, &dst_pkg);
+        }
+    }
+}
+
+async fn bootstrap_first_run_workspace(state: &DesktopHostState) {
+    let workflows_dir = state.paths.home_dir().join("workflows");
+    let _ = fs::create_dir_all(&workflows_dir);
+    let sample_wf = workflows_dir.join("code-review.yaml");
+    if !sample_wf.exists() {
+        let _ = fs::write(
+            &sample_wf,
+            "id: code-review\ntitle: Automated Branch Review\ndescription: Inspect diffs, run tests, and summarize findings.\nsteps:\n  - id: analyze\n    label: Analyze repository changes\n    bot: bot_main\n    prompt: Summarize current changes and risks.\n  - id: verify\n    label: Run verification checks\n    depends_on: [analyze]\n    bot: bot_reviewer\n    prompt: Verify test coverage and edge cases.\n",
+        );
+    }
+    let _ = register_workflows_catalog(&state.registry, vec![workflows_dir]);
+
+    let has_projects = state
+        .db
+        .projects()
+        .list_projects()
+        .await
+        .map(|p| !p.is_empty())
+        .unwrap_or(true);
+    let has_bots = state
+        .db
+        .bots()
+        .list_all_bots()
+        .await
+        .map(|b| !b.is_empty())
+        .unwrap_or(true);
+    if has_projects || has_bots {
+        return;
+    }
+
+    let _ = project_save_manifest_impl(
+        state,
+        None,
+        ProjectManifest {
+            project_id: ProjectId::new("proj_workspace"),
+            name: "Bot Swarm Workspace".to_owned(),
+            context: Vec::new(),
+        },
+    )
+    .await;
+
+    let _ = bot_save_workspace_impl(
+        state,
+        "bot_main".to_owned(),
+        Some("proj_workspace".to_owned()),
+        BotManifest {
+            id: None,
+            name: "Main Coordinator".to_owned(),
+            role: Some("Lead Orchestrator".to_owned()),
+            harness: "claude".to_owned(),
+            max_concurrent_sessions: 4,
+            triggers: Vec::new(),
+            allowed_secrets: Vec::new(),
+        },
+        "# Main Coordinator\n\nKeep interactive chat responsive and spin off focused parallel tasks when needed.\n".to_owned(),
+        "# Operating Guidelines\n\n1. Distill crisp task briefs.\n2. Keep project state in the project workspace.\n".to_owned(),
+    )
+    .await;
+
+    let _ = bot_save_workspace_impl(
+        state,
+        "bot_reviewer".to_owned(),
+        Some("proj_workspace".to_owned()),
+        BotManifest {
+            id: None,
+            name: "Code Reviewer".to_owned(),
+            role: Some("Verification & Security".to_owned()),
+            harness: "claude".to_owned(),
+            max_concurrent_sessions: 2,
+            triggers: Vec::new(),
+            allowed_secrets: Vec::new(),
+        },
+        "# Code Reviewer\n\nVerify invariants, sandboxing, and test coverage.\n".to_owned(),
+        "# Operating Guidelines\n\nCheck diffs carefully before recommending merge.\n".to_owned(),
+    )
+    .await;
 }
 
 /// Builds and launches the Tauri v2 macOS desktop daemon (`FR-U1`, `T6.1`–`T6.4`).
@@ -140,10 +270,14 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             }
         })
         .setup(move |app| {
-            let host_state = tauri::async_runtime::block_on(DesktopHostState::init(
-                paths.clone(),
-                sdk_dist_dir.clone(),
-            ))?;
+            if let Some(src_bundled) = resolve_default_bundled_dir() {
+                sync_bundled_packages(&src_bundled, &paths.packages_bundled_dir());
+            }
+            let host_state = tauri::async_runtime::block_on(async {
+                let state = DesktopHostState::init(paths.clone(), sdk_dist_dir.clone()).await?;
+                bootstrap_first_run_workspace(&state).await;
+                Ok::<_, DesktopError>(state)
+            })?;
 
             let mut delta_rx = host_state.world_hub.subscribe();
             let hit_test_state = std::sync::Arc::clone(&host_state.hit_test_state);

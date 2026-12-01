@@ -133,6 +133,23 @@ export function mountClassicDashboard(
     drawer.openSessionInspector(detail.sessionId);
   });
 
+  store.subscribe(() => {
+    const projects = store.getProjects();
+    if (!activeProjectId && projects.length > 0) {
+      activeProjectId = projects[0].id;
+      switcher.selectedProjectId = activeProjectId;
+      roster.projectId = activeProjectId;
+      chat.projectId = activeProjectId;
+      sessionsRail.projectId = activeProjectId;
+    }
+    const bots = store.getBots(activeProjectId);
+    if (bots.length > 0 && !bots.some((b) => b.id === activeBotId)) {
+      activeBotId = bots[0].id;
+      roster.selectedBotId = activeBotId;
+      chat.botId = activeBotId;
+    }
+  });
+
   if (opts?.autoConnect !== false) {
     void store.connect();
   }

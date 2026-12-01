@@ -6,8 +6,11 @@ use http::{header, Response, StatusCode};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// Strict Content-Security-Policy injected into every `skin://` and trusted UI response.
-pub const SKIN_CSP: &str = "default-src 'self' skin: data: blob:; style-src 'self' 'unsafe-inline' skin:; connect-src ipc: http://ipc.localhost; object-src 'none'";
+/// Strict Content-Security-Policy injected into every `skin://` response.
+pub const SKIN_CSP: &str = "default-src 'self' skin: data: blob:; style-src 'self' 'unsafe-inline' skin:; connect-src 'self' skin: ipc: http://ipc.localhost; object-src 'none'";
+
+/// Content-Security-Policy for compiled-in Core trusted windows (`core-approval`, `core-palette`, `core-audit`).
+pub const TRUSTED_CORE_CSP: &str = "default-src 'self' skin: core-approval: data: blob:; script-src 'self' 'unsafe-inline' skin:; style-src 'self' 'unsafe-inline' skin:; connect-src 'self' skin: core-approval: ipc: http://ipc.localhost; object-src 'none'";
 
 /// Resolved HTTP response payload produced by [`resolve_skin_uri`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,7 +375,7 @@ mod tests {
         assert_eq!(html_resp.status, 200);
         assert_eq!(html_resp.content_type, "text/html; charset=utf-8");
         assert!(html_resp.csp.contains("object-src 'none'"));
-        assert!(html_resp.csp.contains("connect-src ipc: http://ipc.localhost"));
+        assert!(html_resp.csp.contains("connect-src 'self' skin: ipc: http://ipc.localhost"));
         assert_eq!(html_resp.body, b"<html><body>Skin</body></html>");
 
         let sdk_resp = resolve_skin_uri("skin://sdk/index.js", &active_dir, &sdk_dir)?;
