@@ -21,7 +21,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [workspace.lints.clippy]
-unwrap_used = "warn"
+unwrap_used = "deny"
 
 [workspace.dependencies]
 # Internal workspace crates

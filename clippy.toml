@@ -1,0 +1,4 @@
+# Production code must not panic on `unwrap()` (see docs/plan/00 §4 and the
+# workspace `[workspace.lints.clippy]` table). Tests may unwrap freely.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
