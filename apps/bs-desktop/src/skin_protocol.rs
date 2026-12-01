@@ -7,10 +7,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 /// Strict Content-Security-Policy injected into every `skin://` response.
-pub const SKIN_CSP: &str = "default-src 'self' skin: data: blob:; style-src 'self' 'unsafe-inline' skin:; connect-src 'self' skin: ipc: http://ipc.localhost; object-src 'none'";
+pub const SKIN_CSP: &str = "default-src 'self' skin: data: blob:; script-src 'self' 'unsafe-inline' skin: blob:; style-src 'self' 'unsafe-inline' skin:; img-src 'self' skin: data: blob:; font-src 'self' skin: data:; connect-src 'self' skin: ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'";
 
 /// Content-Security-Policy for compiled-in Core trusted windows (`core-approval`, `core-palette`, `core-audit`).
-pub const TRUSTED_CORE_CSP: &str = "default-src 'self' skin: core-approval: data: blob:; script-src 'self' 'unsafe-inline' skin:; style-src 'self' 'unsafe-inline' skin:; connect-src 'self' skin: core-approval: ipc: http://ipc.localhost; object-src 'none'";
+pub const TRUSTED_CORE_CSP: &str = "default-src 'self' skin: core-approval: data: blob:; script-src 'self' 'unsafe-inline' skin:; style-src 'self' 'unsafe-inline' skin:; connect-src 'self' skin: core-approval: ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'";
 
 /// Resolved HTTP response payload produced by [`resolve_skin_uri`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,11 +22,14 @@ pub struct SkinAssetResponse {
 }
 
 impl SkinAssetResponse {
-    /// Converts this resolved asset into a standard `http::Response<Vec<u8>>` with security headers.
+    /// Converts this resolved asset into a standard `http::Response<Vec<u8>>` with security and CORS headers.
     pub fn into_http_response(self) -> Response<Vec<u8>> {
         Response::builder()
             .status(StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
             .header(header::CONTENT_TYPE, self.content_type)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
             .header("Content-Security-Policy", self.csp)
             .header("X-Content-Type-Options", "nosniff")
             .header(header::CACHE_CONTROL, "no-store")
@@ -48,6 +51,7 @@ pub fn error_to_http_response(err: &DesktopError) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header("Content-Security-Policy", SKIN_CSP)
         .header("X-Content-Type-Options", "nosniff")
         .body(err.to_string().into_bytes())
@@ -194,7 +198,19 @@ fn parse_skin_namespace_and_rel(uri: &str) -> Result<(String, String)> {
                     "missing namespace host in `{uri}`"
                 )));
             }
-            (host, path)
+            if host == "localhost" {
+                let mut parts = path.splitn(2, '/');
+                let ns = parts.next().unwrap_or_default().to_owned();
+                let rel = parts.next().unwrap_or_default().to_owned();
+                if ns.is_empty() {
+                    return Err(DesktopError::InvalidArgument(format!(
+                        "missing namespace segment in `{uri}`"
+                    )));
+                }
+                (ns, rel)
+            } else {
+                (host, path)
+            }
         }
         "http" | "https" if parsed.host_str() == Some("skin.localhost") => {
             let trimmed = parsed.path().trim_start_matches('/');

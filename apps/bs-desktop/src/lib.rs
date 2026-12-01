@@ -188,6 +188,17 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
 
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("skin", |ctx, request, responder| {
+            if request.method() == http::Method::OPTIONS {
+                let preflight = http::Response::builder()
+                    .status(http::StatusCode::NO_CONTENT)
+                    .header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header(http::header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+                    .header(http::header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
+                    .body(Vec::new())
+                    .unwrap_or_else(|_| http::Response::new(Vec::new()));
+                responder.respond(preflight);
+                return;
+            }
             let uri = request.uri().to_string();
             let window_label = ctx.webview_label().to_owned();
             let app = ctx.app_handle().clone();

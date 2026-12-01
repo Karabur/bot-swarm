@@ -4,7 +4,13 @@
   "description": "Default capability for Bot Swarm skin and trusted core windows",
   "windows": ["main-skin", "core-approval", "core-palette", "core-audit"],
   "remote": {
-    "urls": ["skin://*", "core-approval://*"]
+    "urls": [
+      "skin://*",
+      "skin://*/*",
+      "http://skin.localhost/*",
+      "core-approval://*",
+      "core-approval://*/*"
+    ]
   },
   "permissions": [
     "core:default"
