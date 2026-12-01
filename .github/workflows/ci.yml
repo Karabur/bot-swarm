@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  macos:
+    name: macOS (full workspace + TypeScript)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # rustup reads rust-toolchain.toml (pinned channel + rustfmt + clippy).
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: npm ci
+        run: npm ci
+
+      # bs-desktop's Tauri build script bundles packages/skin-sdk/dist, so the
+      # TypeScript packages must be built before any cargo step compiles it.
+      - name: Build TypeScript packages
+        run: npm run build
+
+      - name: npm run typecheck
+        run: npm run typecheck
+
+      - name: npm test
+        run: npm test
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # The interactive Keychain test is #[ignore]. The live Seatbelt test runs
+      # natively here (no outer sandbox on the runner).
+      - name: cargo test
+        run: cargo test --workspace
+
+  linux:
+    name: Linux (headless daemon + core crates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      # bs-desktop and bs-mobile (Tauri/WebKitGTK) are not built on Linux; the
+      # headless daemon is the supported Linux target.
+      - name: cargo clippy (core + headless)
+        run: >-
+          cargo clippy --locked --all-targets
+          -p bs-proto -p bs-storage -p bs-vault -p bs-sandbox -p bs-mcp
+          -p bs-harnesses -p bs-plugins -p bs-core -p bs-federation -p bs-headless
+          -- -D warnings
+
+      - name: cargo test (core + headless)
+        run: >-
+          cargo test --locked
+          -p bs-proto -p bs-storage -p bs-vault -p bs-sandbox -p bs-mcp
+          -p bs-harnesses -p bs-plugins -p bs-core -p bs-federation -p bs-headless
