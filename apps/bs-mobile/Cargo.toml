@@ -1,0 +1,49 @@
+[package]
+name = "bs-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "bs_mobile"
+path = "src-tauri/src/lib.rs"
+
+[[bin]]
+name = "bot-swarm-mobile"
+path = "src-tauri/src/main.rs"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bs-federation = { path = "../../crates/bs-federation", default-features = false, features = ["client"] }
+bs-proto.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+keyring.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tauri = { version = "2" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ulid.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+bs-core.workspace = true
+bs-federation = { path = "../../crates/bs-federation", features = ["server"] }
+bs-headless = { path = "../bs-headless" }
+bs-plugins.workspace = true
+bs-storage.workspace = true
+bs-vault.workspace = true
+tempfile.workspace = true

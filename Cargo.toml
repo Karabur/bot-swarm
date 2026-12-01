@@ -12,6 +12,7 @@ members = [
     "crates/bs-federation",
     "apps/bs-desktop",
     "apps/bs-headless",
+    "apps/bs-mobile",
 ]
 
 [workspace.package]

@@ -1,16 +1,27 @@
 //! Ed25519-signed remote approval envelopes and deterministic verifier (`T8.6`, `SEC-S3`).
 
+#[cfg(feature = "server")]
 use crate::error::{FederationError, Result};
-use crate::identity::{parse_ed25519_pubkey_hex, DeviceIdentity, PeerRole};
+use crate::identity::DeviceIdentity;
+#[cfg(feature = "server")]
+use crate::identity::{parse_ed25519_pubkey_hex, PeerRole};
+#[cfg(feature = "server")]
 use crate::pairing::{PairedPeerRecord, PairedPeersStore};
+#[cfg(feature = "server")]
 use bs_core::{ApprovalGate, ApprovalResolution, UserApprovalDecision};
 use bs_proto::{ChangeReqId, NodeId};
+#[cfg(feature = "server")]
 use bs_storage::{ChangeRequestRecord, StorageDb};
-use ed25519_dalek::{Signature, Signer, SigningKey};
+#[cfg(feature = "server")]
+use ed25519_dalek::Signature;
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "server")]
 use std::collections::HashSet;
+#[cfg(feature = "server")]
 use std::sync::Mutex;
+#[cfg(feature = "server")]
 use subtle::ConstantTimeEq;
 
 /// Maximum permitted clock skew between signing time and verification time (120 seconds).
@@ -25,6 +36,7 @@ pub fn compute_canonical_payload_sha256(bytes: &[u8]) -> String {
 ///
 /// Any tampering with `req_id`, `target_package_id`, `rationale`, `diff_text`, or
 /// `permission_delta` produces a different digest and causes verification to fail.
+#[cfg(feature = "server")]
 pub fn compute_change_request_payload_sha256(req: &ChangeRequestRecord) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(b"botswarm-change-req-v1\0");
@@ -144,6 +156,7 @@ pub fn canonical_approval_signing_bytes(
 /// 4. Signer is present in `paired_peers` with **`PeerRole::AdminClient`** (`PeerNode` rejected!).
 /// 5. Strict Ed25519 signature verification over canonical bytes.
 /// 6. Single-use replay protection persisted in SQLite (`consumed_signed_approvals`) + RAM.
+#[cfg(feature = "server")]
 pub struct SignedApprovalVerifier {
     local_node_id: NodeId,
     db: StorageDb,
@@ -152,6 +165,7 @@ pub struct SignedApprovalVerifier {
     replay_cache: Mutex<HashSet<(NodeId, ChangeReqId)>>,
 }
 
+#[cfg(feature = "server")]
 impl std::fmt::Debug for SignedApprovalVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SignedApprovalVerifier")
@@ -161,6 +175,7 @@ impl std::fmt::Debug for SignedApprovalVerifier {
     }
 }
 
+#[cfg(feature = "server")]
 impl SignedApprovalVerifier {
     /// Creates a [`SignedApprovalVerifier`] with the default 120-second freshness window.
     pub fn new(local_node_id: NodeId, db: StorageDb) -> Self {
@@ -373,12 +388,13 @@ fn push_len_prefixed(buf: &mut Vec<u8>, slice: &[u8]) {
     buf.extend_from_slice(slice);
 }
 
+#[cfg(feature = "server")]
 fn push_len_prefixed_hash(hasher: &mut Sha256, slice: &[u8]) {
     hasher.update((slice.len() as u32).to_be_bytes());
     hasher.update(slice);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
     use anyhow::Result;

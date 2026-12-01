@@ -7,12 +7,17 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["server"]
+client = []
+server = ["dep:bs-core", "dep:bs-storage", "dep:bs-vault"]
+
 [dependencies]
 base64.workspace = true
-bs-core.workspace = true
+bs-core = { workspace = true, optional = true }
 bs-proto.workspace = true
-bs-storage.workspace = true
-bs-vault.workspace = true
+bs-storage = { workspace = true, optional = true }
+bs-vault = { workspace = true, optional = true }
 chrono.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true
@@ -31,6 +36,7 @@ subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 ulid.workspace = true
 url.workspace = true
@@ -38,4 +44,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+bs-core.workspace = true
+bs-storage.workspace = true
+bs-vault.workspace = true
 tempfile.workspace = true

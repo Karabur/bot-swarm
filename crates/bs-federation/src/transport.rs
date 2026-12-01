@@ -1,5 +1,5 @@
-//! Mutually authenticated `rustls` transport pinned strictly against `paired_peers`
-//! and bidirectional framed JSON-RPC [`PeerRpcMessage`] (`T8.4`, `SEC-S4`).
+//! Mutually authenticated `rustls` transport (framed TCP and mTLS WebSocket) pinned
+//! strictly against `paired_peers`, with bidirectional JSON-RPC [`PeerRpcMessage`] (`T8.4`, `T9.1`, `SEC-S4`).
 
 use crate::causal_sync::{ContextSnippetHandoff, WireGroupMessage};
 use crate::discovery::FEDERATION_WIRE_VERSION;
@@ -7,10 +7,17 @@ use crate::error::{FederationError, Result};
 use crate::identity::{
     cert_fingerprint_sha256, ensure_rustls_crypto_provider, DeviceIdentity, PeerRole,
 };
-use crate::pairing::{PairedPeerRecord, PairedPeersStore};
+use crate::pairing::PairedPeerRecord;
+#[cfg(feature = "server")]
+use crate::pairing::PairedPeersStore;
 use crate::signed_approvals::SignedApprovalEnvelope;
-use bs_proto::{ChangeReqId, HlcTimestamp, NodeId, ProjectId, WorldDelta, WorldSnapshot};
-use bs_vault::VaultLockState;
+use bs_proto::{
+    BotId, ChangeReqId, HlcTimestamp, NodeId, ProjectId, RemoteCatalogWithItems, RemoteNodeStatus,
+    RemotePendingApprovalsBundle, RemoteSessionControlAction, SessionId, VaultLockState,
+    WorkflowRunId, WorldDelta, WorldSnapshot,
+};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -22,23 +29,76 @@ use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{accept_async, client_async, WebSocketStream};
 
 /// Maximum framed RPC payload size (16 MiB).
 pub const MAX_RPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// In-memory synchronized lookup cache of `paired_peers` keyed by lowercase certificate SHA-256 hex,
 /// enabling lock-free synchronous certificate verification inside `rustls` handshake callbacks.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PairedPeersRegistry {
-    store: PairedPeersStore,
+    #[cfg(feature = "server")]
+    store: Option<PairedPeersStore>,
     by_cert_fp: RwLock<HashMap<String, PairedPeerRecord>>,
 }
 
 impl PairedPeersRegistry {
+    /// Creates an empty in-memory [`PairedPeersRegistry`] (usable in client-only mode).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an in-memory [`PairedPeersRegistry`] pre-populated with `records`.
+    pub fn from_records(records: impl IntoIterator<Item = PairedPeerRecord>) -> Self {
+        let mut map = HashMap::new();
+        for rec in records {
+            map.insert(rec.cert_sha256_hex.to_ascii_lowercase(), rec);
+        }
+        Self {
+            #[cfg(feature = "server")]
+            store: None,
+            by_cert_fp: RwLock::new(map),
+        }
+    }
+
+    /// Inserts or updates `record` in the in-memory certificate pin cache.
+    pub fn insert_in_memory(&self, record: PairedPeerRecord) {
+        let mut guard = self
+            .by_cert_fp
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(record.cert_sha256_hex.to_ascii_lowercase(), record);
+    }
+
+    /// Removes all pinned entries matching `peer_id` from the in-memory cache.
+    pub fn remove_in_memory(&self, peer_id: &NodeId) -> bool {
+        let mut guard = self
+            .by_cert_fp
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = guard.len();
+        guard.retain(|_, rec| &rec.peer_id != peer_id);
+        guard.len() < before
+    }
+
+    /// Returns a snapshot of all currently cached [`PairedPeerRecord`]s sorted by `peer_id`.
+    pub fn list_cached(&self) -> Vec<PairedPeerRecord> {
+        let guard = self
+            .by_cert_fp
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out: Vec<PairedPeerRecord> = guard.values().cloned().collect();
+        out.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+        out
+    }
+
     /// Loads all `paired_peers` rows from SQLite into an in-memory pinned registry.
+    #[cfg(feature = "server")]
     pub async fn load_from_store(store: PairedPeersStore) -> Result<Self> {
         let registry = Self {
-            store,
+            store: Some(store),
             by_cert_fp: RwLock::new(HashMap::new()),
         };
         registry.refresh().await?;
@@ -46,8 +106,12 @@ impl PairedPeersRegistry {
     }
 
     /// Reloads the in-memory certificate pin cache from SQLite `paired_peers`.
+    #[cfg(feature = "server")]
     pub async fn refresh(&self) -> Result<()> {
-        let peers = self.store.list_peers().await?;
+        let Some(ref store) = self.store else {
+            return Ok(());
+        };
+        let peers = store.list_peers().await?;
         let mut guard = self
             .by_cert_fp
             .write()
@@ -59,26 +123,26 @@ impl PairedPeersRegistry {
         Ok(())
     }
 
-    /// Persists `record` into SQLite and updates the in-memory certificate pin cache atomically.
+    /// Persists `record` into SQLite (if store-backed) and updates the in-memory pin cache atomically.
+    #[cfg(feature = "server")]
     pub async fn upsert_and_cache(&self, record: &PairedPeerRecord) -> Result<()> {
-        self.store.upsert_peer(record).await?;
-        let mut guard = self
-            .by_cert_fp
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(record.cert_sha256_hex.to_ascii_lowercase(), record.clone());
+        if let Some(ref store) = self.store {
+            store.upsert_peer(record).await?;
+        }
+        self.insert_in_memory(record.clone());
         Ok(())
     }
 
-    /// Removes `peer_id` from SQLite and the in-memory pin cache.
+    /// Removes `peer_id` from SQLite (if store-backed) and the in-memory pin cache.
+    #[cfg(feature = "server")]
     pub async fn remove_and_uncache(&self, peer_id: &NodeId) -> Result<bool> {
-        let removed = self.store.remove_peer(peer_id).await?;
-        let mut guard = self
-            .by_cert_fp
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.retain(|_, rec| &rec.peer_id != peer_id);
-        Ok(removed)
+        let removed_store = if let Some(ref store) = self.store {
+            store.remove_peer(peer_id).await?
+        } else {
+            false
+        };
+        let removed_mem = self.remove_in_memory(peer_id);
+        Ok(removed_store || removed_mem)
     }
 
     /// Looks up a paired peer synchronously by X.509 certificate SHA-256 hex fingerprint.
@@ -109,7 +173,7 @@ pub struct PeerHello {
     pub role: PeerRole,
 }
 
-/// Framed bidirectional JSON-RPC message sent over an mTLS [`PeerConnection`].
+/// Framed bidirectional JSON-RPC message sent over an mTLS [`PeerConnection`] or [`WsPeerConnection`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum PeerRpcMessage {
@@ -163,6 +227,86 @@ pub enum PeerRpcMessage {
         accepted: bool,
         #[serde(default)]
         error: Option<String>,
+    },
+    NodeStatusReq,
+    NodeStatusResp(RemoteNodeStatus),
+    NodeSetPausedReq {
+        paused: bool,
+    },
+    NodeSetPausedResp {
+        paused: bool,
+    },
+    PendingApprovalsReq,
+    PendingApprovalsResp(RemotePendingApprovalsBundle),
+    SendChatReq {
+        channel_id: String,
+        #[serde(default)]
+        project_id: Option<ProjectId>,
+        #[serde(default)]
+        bot_id: Option<BotId>,
+        body: String,
+        #[serde(default)]
+        mentions: Vec<String>,
+    },
+    SendChatResp {
+        msg_id: String,
+        hlc: HlcTimestamp,
+    },
+    SpinOffTaskReq {
+        #[serde(default)]
+        project_id: Option<ProjectId>,
+        bot_id: BotId,
+        #[serde(default)]
+        origin_session_id: Option<SessionId>,
+        title: String,
+        prompt: String,
+        #[serde(default)]
+        use_worktree: bool,
+    },
+    SpinOffTaskResp {
+        session_id: SessionId,
+    },
+    SessionControlReq {
+        session_id: SessionId,
+        action: RemoteSessionControlAction,
+    },
+    SessionControlResp {
+        session_id: SessionId,
+        ok: bool,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    CatalogListReq {
+        #[serde(default)]
+        project_id: Option<ProjectId>,
+    },
+    CatalogListResp {
+        node_id: NodeId,
+        catalogs: Vec<RemoteCatalogWithItems>,
+    },
+    CatalogLaunchReq {
+        catalog_id: String,
+        item_id: String,
+        #[serde(default)]
+        project_id: Option<ProjectId>,
+        #[serde(default)]
+        bot_id: Option<BotId>,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
+    CatalogLaunchResp {
+        session_id: SessionId,
+        #[serde(default)]
+        workflow_run_id: Option<WorkflowRunId>,
+    },
+    ContextSearchReq {
+        project_id: ProjectId,
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ContextSearchResp {
+        items: Vec<String>,
     },
 }
 
@@ -238,39 +382,8 @@ where
         })
         .await?;
 
-        let Some(msg) = self.recv().await? else {
-            return Err(FederationError::Protocol(
-                "peer disconnected before sending Hello".to_owned(),
-            ));
-        };
-
-        match msg {
-            PeerRpcMessage::Hello {
-                wire_version,
-                node_id,
-                role,
-            } => {
-                if wire_version != FEDERATION_WIRE_VERSION {
-                    return Err(FederationError::Protocol(format!(
-                        "unsupported federation wire_version {wire_version} (expected {FEDERATION_WIRE_VERSION})"
-                    )));
-                }
-                if node_id != self.peer.peer_id {
-                    return Err(FederationError::IdentityMismatch(format!(
-                        "peer Hello node_id `{node_id}` does not match mTLS cert peer_id `{}`",
-                        self.peer.peer_id
-                    )));
-                }
-                Ok(PeerHello {
-                    wire_version,
-                    node_id,
-                    role,
-                })
-            }
-            other => Err(FederationError::Protocol(format!(
-                "expected Hello message, got {other:?}"
-            ))),
-        }
+        let msg = self.recv().await?;
+        verify_hello_msg(msg, &self.peer.peer_id)
     }
 
     /// Gracefully shuts down the underlying TLS stream.
@@ -280,13 +393,220 @@ where
     }
 }
 
-/// Accepts an incoming mTLS peer connection over `stream`, rejecting any client whose X.509
-/// certificate SHA-256 is not pinned in `registry` during the TLS handshake (`RequireAnyAuthenticatedClient`).
-pub async fn accept_mtls<S>(
+/// Mutually authenticated TLS WebSocket peer connection carrying JSON [`PeerRpcMessage`] frames.
+pub struct WsPeerConnection<S> {
+    ws: WebSocketStream<S>,
+    peer: PairedPeerRecord,
+}
+
+impl<S> std::fmt::Debug for WsPeerConnection<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsPeerConnection")
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Write half of a split [`WsPeerConnection`].
+pub struct WsPeerSender<S> {
+    sink: SplitSink<WebSocketStream<S>, WsMessage>,
+}
+
+/// Read half of a split [`WsPeerConnection`].
+pub struct WsPeerReceiver<S> {
+    stream: SplitStream<WebSocketStream<S>>,
+}
+
+impl<S> std::fmt::Debug for WsPeerSender<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsPeerSender").finish_non_exhaustive()
+    }
+}
+
+impl<S> std::fmt::Debug for WsPeerReceiver<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsPeerReceiver").finish_non_exhaustive()
+    }
+}
+
+impl<S> WsPeerConnection<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    /// Returns the authenticated [`PairedPeerRecord`] bound to this mTLS WebSocket session.
+    pub fn peer(&self) -> &PairedPeerRecord {
+        &self.peer
+    }
+
+    /// Serializes `msg` as a JSON text WebSocket frame and flushes it.
+    pub async fn send(&mut self, msg: &PeerRpcMessage) -> Result<()> {
+        let payload = encode_ws_rpc_text(msg)?;
+        self.ws.send(WsMessage::Text(payload)).await?;
+        Ok(())
+    }
+
+    /// Receives the next JSON [`PeerRpcMessage`] from WebSocket frames, returning `Ok(None)` on close/EOF.
+    pub async fn recv(&mut self) -> Result<Option<PeerRpcMessage>> {
+        while let Some(frame_res) = self.ws.next().await {
+            match frame_res {
+                Ok(WsMessage::Text(txt)) => return decode_ws_rpc_bytes(txt.as_bytes()).map(Some),
+                Ok(WsMessage::Binary(bin)) => return decode_ws_rpc_bytes(&bin).map(Some),
+                Ok(WsMessage::Ping(payload)) => {
+                    let _ = self.ws.send(WsMessage::Pong(payload)).await;
+                }
+                Ok(WsMessage::Pong(_)) | Ok(WsMessage::Frame(_)) => {}
+                Ok(WsMessage::Close(_)) => return Ok(None),
+                Err(err) if is_ws_clean_close(&err) => return Ok(None),
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Exchanges `Hello` frames over the WebSocket session, verifying `wire_version == 1`
+    /// and matching `peer_id`.
+    pub async fn negotiate_hello(
+        &mut self,
+        local_id: &NodeId,
+        local_role: PeerRole,
+    ) -> Result<PeerHello> {
+        self.send(&PeerRpcMessage::Hello {
+            wire_version: FEDERATION_WIRE_VERSION,
+            node_id: local_id.clone(),
+            role: local_role,
+        })
+        .await?;
+
+        let msg = self.recv().await?;
+        verify_hello_msg(msg, &self.peer.peer_id)
+    }
+
+    /// Gracefully closes the WebSocket connection.
+    pub async fn close(&mut self) -> Result<()> {
+        match self.ws.close(None).await {
+            Ok(()) => Ok(()),
+            Err(err) if is_ws_clean_close(&err) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Splits the WebSocket connection into independent [`WsPeerSender`] and [`WsPeerReceiver`] halves.
+    pub fn into_split(self) -> (WsPeerSender<S>, WsPeerReceiver<S>, PairedPeerRecord) {
+        let (sink, stream) = self.ws.split();
+        (WsPeerSender { sink }, WsPeerReceiver { stream }, self.peer)
+    }
+}
+
+impl<S> WsPeerSender<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    /// Serializes and sends a [`PeerRpcMessage`] over the WebSocket sink.
+    pub async fn send(&mut self, msg: &PeerRpcMessage) -> Result<()> {
+        let payload = encode_ws_rpc_text(msg)?;
+        self.sink.send(WsMessage::Text(payload)).await?;
+        Ok(())
+    }
+
+    /// Closes the WebSocket write half.
+    pub async fn close(&mut self) -> Result<()> {
+        match self.sink.close().await {
+            Ok(()) => Ok(()),
+            Err(err) if is_ws_clean_close(&err) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+impl<S> WsPeerReceiver<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    /// Receives the next [`PeerRpcMessage`] from the WebSocket stream, returning `Ok(None)` on EOF/close.
+    pub async fn recv(&mut self) -> Result<Option<PeerRpcMessage>> {
+        while let Some(frame_res) = self.stream.next().await {
+            match frame_res {
+                Ok(WsMessage::Text(txt)) => return decode_ws_rpc_bytes(txt.as_bytes()).map(Some),
+                Ok(WsMessage::Binary(bin)) => return decode_ws_rpc_bytes(&bin).map(Some),
+                Ok(WsMessage::Ping(_)) | Ok(WsMessage::Pong(_)) | Ok(WsMessage::Frame(_)) => {}
+                Ok(WsMessage::Close(_)) => return Ok(None),
+                Err(err) if is_ws_clean_close(&err) => return Ok(None),
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn encode_ws_rpc_text(msg: &PeerRpcMessage) -> Result<String> {
+    let payload = serde_json::to_string(msg)?;
+    if payload.len() > MAX_RPC_FRAME_BYTES {
+        return Err(FederationError::Protocol(format!(
+            "outgoing RPC frame ({} bytes) exceeds max ({MAX_RPC_FRAME_BYTES})",
+            payload.len()
+        )));
+    }
+    Ok(payload)
+}
+
+fn decode_ws_rpc_bytes(bytes: &[u8]) -> Result<PeerRpcMessage> {
+    if bytes.is_empty() || bytes.len() > MAX_RPC_FRAME_BYTES {
+        return Err(FederationError::Protocol(format!(
+            "invalid incoming RPC frame length {}",
+            bytes.len()
+        )));
+    }
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+fn is_ws_clean_close(err: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(
+        err,
+        tokio_tungstenite::tungstenite::Error::ConnectionClosed
+            | tokio_tungstenite::tungstenite::Error::AlreadyClosed
+    )
+}
+
+fn verify_hello_msg(msg: Option<PeerRpcMessage>, expected_peer_id: &NodeId) -> Result<PeerHello> {
+    let Some(msg) = msg else {
+        return Err(FederationError::Protocol(
+            "peer disconnected before sending Hello".to_owned(),
+        ));
+    };
+
+    match msg {
+        PeerRpcMessage::Hello {
+            wire_version,
+            node_id,
+            role,
+        } => {
+            if wire_version != FEDERATION_WIRE_VERSION {
+                return Err(FederationError::Protocol(format!(
+                    "unsupported federation wire_version {wire_version} (expected {FEDERATION_WIRE_VERSION})"
+                )));
+            }
+            if &node_id != expected_peer_id {
+                return Err(FederationError::IdentityMismatch(format!(
+                    "peer Hello node_id `{node_id}` does not match mTLS cert peer_id `{expected_peer_id}`"
+                )));
+            }
+            Ok(PeerHello {
+                wire_version,
+                node_id,
+                role,
+            })
+        }
+        other => Err(FederationError::Protocol(format!(
+            "expected Hello message, got {other:?}"
+        ))),
+    }
+}
+
+async fn accept_mtls_tls<S>(
     stream: S,
     identity: &DeviceIdentity,
     registry: Arc<PairedPeersRegistry>,
-) -> Result<PeerConnection<tokio_rustls::server::TlsStream<S>>>
+) -> Result<(tokio_rustls::server::TlsStream<S>, PairedPeerRecord)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -315,20 +635,15 @@ where
         .lookup_by_cert_sha256(&fp)
         .ok_or_else(|| FederationError::UnknownPeer(fp))?;
 
-    Ok(PeerConnection {
-        stream: tls_stream,
-        peer,
-    })
+    Ok((tls_stream, peer))
 }
 
-/// Initiates an outbound mTLS connection over `stream`, authenticating with `identity` and
-/// verifying the server's X.509 certificate SHA-256 against `registry` (and optional `expected_peer`).
-pub async fn connect_mtls<S>(
+async fn connect_mtls_tls<S>(
     stream: S,
     identity: &DeviceIdentity,
     registry: Arc<PairedPeersRegistry>,
     expected_peer: Option<&NodeId>,
-) -> Result<PeerConnection<tokio_rustls::client::TlsStream<S>>>
+) -> Result<(tokio_rustls::client::TlsStream<S>, PairedPeerRecord)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -363,6 +678,38 @@ where
         .lookup_by_cert_sha256(&fp)
         .ok_or_else(|| FederationError::UnknownPeer(fp))?;
 
+    Ok((tls_stream, peer))
+}
+
+/// Accepts an incoming mTLS peer connection over `stream`, rejecting any client whose X.509
+/// certificate SHA-256 is not pinned in `registry` during the TLS handshake (`RequireAnyAuthenticatedClient`).
+pub async fn accept_mtls<S>(
+    stream: S,
+    identity: &DeviceIdentity,
+    registry: Arc<PairedPeersRegistry>,
+) -> Result<PeerConnection<tokio_rustls::server::TlsStream<S>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (tls_stream, peer) = accept_mtls_tls(stream, identity, registry).await?;
+    Ok(PeerConnection {
+        stream: tls_stream,
+        peer,
+    })
+}
+
+/// Initiates an outbound mTLS connection over `stream`, authenticating with `identity` and
+/// verifying the server's X.509 certificate SHA-256 against `registry` (and optional `expected_peer`).
+pub async fn connect_mtls<S>(
+    stream: S,
+    identity: &DeviceIdentity,
+    registry: Arc<PairedPeersRegistry>,
+    expected_peer: Option<&NodeId>,
+) -> Result<PeerConnection<tokio_rustls::client::TlsStream<S>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (tls_stream, peer) = connect_mtls_tls(stream, identity, registry, expected_peer).await?;
     Ok(PeerConnection {
         stream: tls_stream,
         peer,
@@ -392,6 +739,60 @@ pub async fn connect_mtls_tcp(
 ) -> Result<PeerConnection<tokio_rustls::client::TlsStream<TcpStream>>> {
     let stream = TcpStream::connect(endpoint).await?;
     connect_mtls(stream, identity, registry, expected_peer).await
+}
+
+/// Accepts an incoming mTLS WebSocket peer connection over `stream`.
+pub async fn accept_mtls_ws<S>(
+    stream: S,
+    identity: &DeviceIdentity,
+    registry: Arc<PairedPeersRegistry>,
+) -> Result<WsPeerConnection<tokio_rustls::server::TlsStream<S>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (tls_stream, peer) = accept_mtls_tls(stream, identity, registry).await?;
+    let ws = accept_async(tls_stream).await?;
+    Ok(WsPeerConnection { ws, peer })
+}
+
+/// Initiates an outbound mTLS WebSocket connection over `stream`.
+pub async fn connect_mtls_ws<S>(
+    stream: S,
+    identity: &DeviceIdentity,
+    registry: Arc<PairedPeersRegistry>,
+    expected_peer: Option<&NodeId>,
+) -> Result<WsPeerConnection<tokio_rustls::client::TlsStream<S>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (tls_stream, peer) = connect_mtls_tls(stream, identity, registry, expected_peer).await?;
+    let (ws, _resp) = client_async("wss://localhost/ws", tls_stream).await?;
+    Ok(WsPeerConnection { ws, peer })
+}
+
+/// Production TCP convenience wrapper accepting an incoming mTLS WebSocket peer on `listener`.
+pub async fn accept_mtls_ws_tcp(
+    listener: &TcpListener,
+    identity: &DeviceIdentity,
+    registry: Arc<PairedPeersRegistry>,
+) -> Result<(
+    WsPeerConnection<tokio_rustls::server::TlsStream<TcpStream>>,
+    SocketAddr,
+)> {
+    let (stream, addr) = listener.accept().await?;
+    let conn = accept_mtls_ws(stream, identity, registry).await?;
+    Ok((conn, addr))
+}
+
+/// Production TCP convenience wrapper dialing `endpoint` (`host:port`) over mTLS WebSocket.
+pub async fn connect_mtls_ws_tcp(
+    endpoint: &str,
+    identity: &DeviceIdentity,
+    registry: Arc<PairedPeersRegistry>,
+    expected_peer: Option<&NodeId>,
+) -> Result<WsPeerConnection<tokio_rustls::client::TlsStream<TcpStream>>> {
+    let stream = TcpStream::connect(endpoint).await?;
+    connect_mtls_ws(stream, identity, registry, expected_peer).await
 }
 
 #[derive(Debug)]
@@ -529,16 +930,91 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pairing::{
-        client_complete_pairing_at, server_accept_pairing_at, PairingTicketStore,
-    };
     use anyhow::Result;
-    use bs_storage::StorageDb;
-    use tempfile::TempDir;
 
+    #[tokio::test]
+    async fn mtls_ws_round_trip_and_split_in_client_mode() -> Result<()> {
+        let node_id = NodeId::new("node_srv");
+        let client_id = NodeId::new("client_mob");
+        let srv_id = DeviceIdentity::generate(node_id.clone(), PeerRole::PeerNode)?;
+        let cli_id = DeviceIdentity::generate(client_id.clone(), PeerRole::AdminClient)?;
+        let now_ms = 1_764_470_000_000;
+
+        let reg_srv = Arc::new(PairedPeersRegistry::from_records([PairedPeerRecord {
+            peer_id: client_id.clone(),
+            role: PeerRole::AdminClient,
+            ed25519_pubkey_hex: cli_id.ed25519_pubkey_hex(),
+            cert_sha256_hex: cli_id.cert_sha256_hex().to_owned(),
+            last_endpoint: None,
+            paired_at_ms: now_ms,
+        }]));
+        let reg_cli = Arc::new(PairedPeersRegistry::from_records([PairedPeerRecord {
+            peer_id: node_id.clone(),
+            role: PeerRole::PeerNode,
+            ed25519_pubkey_hex: srv_id.ed25519_pubkey_hex(),
+            cert_sha256_hex: srv_id.cert_sha256_hex().to_owned(),
+            last_endpoint: None,
+            paired_at_ms: now_ms,
+        }]));
+
+        let (s_ws, c_ws) = tokio::io::duplex(65536);
+        let (srv_res, cli_res) = tokio::join!(
+            accept_mtls_ws(s_ws, &srv_id, Arc::clone(&reg_srv)),
+            connect_mtls_ws(c_ws, &cli_id, Arc::clone(&reg_cli), Some(&node_id))
+        );
+        let mut srv_ws = srv_res?;
+        let mut cli_ws = cli_res?;
+
+        let (h_cli, h_srv) = tokio::join!(
+            cli_ws.negotiate_hello(&client_id, PeerRole::AdminClient),
+            srv_ws.negotiate_hello(&node_id, PeerRole::PeerNode)
+        );
+        assert_eq!(h_cli?.wire_version, FEDERATION_WIRE_VERSION);
+        assert_eq!(h_srv?.wire_version, FEDERATION_WIRE_VERSION);
+
+        let (mut cli_tx, mut cli_rx, cli_peer) = cli_ws.into_split();
+        assert_eq!(cli_peer.peer_id, node_id);
+
+        cli_tx.send(&PeerRpcMessage::NodeStatusReq).await?;
+        let req = srv_ws.recv().await?.expect("received NodeStatusReq");
+        assert!(matches!(req, PeerRpcMessage::NodeStatusReq));
+
+        srv_ws
+            .send(&PeerRpcMessage::NodeStatusResp(RemoteNodeStatus {
+                node_id: node_id.clone(),
+                vault_state: VaultLockState::Locked,
+                active_session_count: 1,
+                paused: false,
+                pending_approval_count: 2,
+            }))
+            .await?;
+
+        let resp = cli_rx.recv().await?.expect("received NodeStatusResp");
+        match resp {
+            PeerRpcMessage::NodeStatusResp(status) => {
+                assert_eq!(status.node_id, node_id);
+                assert_eq!(status.vault_state, VaultLockState::Locked);
+                assert_eq!(status.pending_approval_count, 2);
+            }
+            other => panic!("unexpected rpc frame: {other:?}"),
+        }
+
+        cli_tx.close().await?;
+        let _ = srv_ws.recv().await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "server")]
     #[tokio::test]
     async fn unpaired_fails_pairing_succeeds_mtls_negotiates_v1_and_rogue_cert_rejected(
     ) -> Result<()> {
+        use crate::pairing::{
+            client_complete_pairing_at, server_accept_pairing_at, PairedPeersStore,
+            PairingTicketStore,
+        };
+        use bs_storage::StorageDb;
+        use tempfile::TempDir;
+
         let dir_a = TempDir::new()?;
         let dir_b = TempDir::new()?;
         let db_a = StorageDb::open_and_migrate(dir_a.path().join("a.db")).await?;

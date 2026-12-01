@@ -5,11 +5,12 @@
   "type": "module",
   "workspaces": [
     "packages/*",
-    "packages/bundled/*"
+    "packages/bundled/*",
+    "apps/bs-mobile"
   ],
   "scripts": {
-    "build": "npm run build --workspace=@bot-swarm/skin-sdk",
-    "typecheck": "tsc -b packages/skin-sdk",
+    "build": "npm run build --workspace=@bot-swarm/skin-sdk && npm run build --workspace=@bot-swarm/mobile",
+    "typecheck": "tsc -b packages/skin-sdk && npm run typecheck --workspace=@bot-swarm/mobile",
     "test": "vitest run"
   },
   "devDependencies": {

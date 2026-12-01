@@ -7,10 +7,12 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum FederationError {
     /// Underlying storage / SQLite error.
+    #[cfg(feature = "server")]
     #[error("storage error: {0}")]
     Storage(#[from] bs_storage::StorageError),
 
     /// Core orchestrator error (e.g. `ApprovalGate`).
+    #[cfg(feature = "server")]
     #[error("core error: {0}")]
     Core(#[from] bs_core::CoreError),
 
@@ -62,6 +64,10 @@ pub enum FederationError {
     #[error("tls error: {0}")]
     Tls(#[from] rustls::Error),
 
+    /// WebSocket transport or framing error.
+    #[error("websocket error: {0}")]
+    WebSocket(String),
+
     /// Invalid TLS DNS/server name.
     #[error("invalid tls server name: {0}")]
     InvalidServerName(String),
@@ -112,6 +118,12 @@ pub enum FederationError {
     /// Tailscale or LAN discovery backend failure.
     #[error("discovery error: {0}")]
     Discovery(String),
+}
+
+impl From<tokio_tungstenite::tungstenite::Error> for FederationError {
+    fn from(err: tokio_tungstenite::tungstenite::Error) -> Self {
+        Self::WebSocket(err.to_string())
+    }
 }
 
 /// Convenience result alias for `bs-federation`.

@@ -4,6 +4,11 @@
 /dist
 packages/*/dist
 apps/bs-desktop/gen
+apps/bs-mobile/gen
+apps/bs-mobile/dist/*.js
+apps/bs-mobile/dist/*.map
+apps/bs-mobile/dist/*.css
+*.tsbuildinfo
 .DS_Store
 *.db-wal
 *.db-shm

@@ -4,6 +4,7 @@ pub mod config;
 pub mod hlc;
 pub mod ids;
 pub mod policy;
+pub mod remote;
 pub mod world;
 
 pub use config::{
@@ -17,6 +18,12 @@ pub use ids::{
 };
 pub use policy::{
     PolicyAction, PolicyCheckContext, PolicyDecision, PolicyGate, TriggerProvenance,
+};
+pub use remote::{
+    RemoteAskpassPrompt, RemoteCatalogDescriptor, RemoteCatalogItem, RemoteCatalogWithItems,
+    RemoteLaunchParamField, RemoteLaunchParamFieldType, RemoteNodeStatus,
+    RemotePendingApprovalsBundle, RemotePendingChangeRequest, RemoteSessionControlAction,
+    RemoteUntrustedConfig, VaultLockState,
 };
 pub use world::{
     ActivityKind, BotState, DagStepStatus, DagStepView, FlowEdge, FlowKind, SessionKind,

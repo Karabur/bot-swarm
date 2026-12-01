@@ -1,6 +1,6 @@
 //! Multi-node Semantic World Graph aggregator (`T8.6`, `FR-U7`).
 
-use bs_core::MAX_RECENT_FLOWS;
+const MAX_RECENT_FLOWS: usize = 256;
 use bs_proto::{
     BotId, FlowEdge, NodeId, ProjectId, SessionId, SubagentId, WorldBot, WorldDelta, WorldEntity,
     WorldEntityKind, WorldNode, WorldProject, WorldSession, WorldSnapshot, WorldSubagent,

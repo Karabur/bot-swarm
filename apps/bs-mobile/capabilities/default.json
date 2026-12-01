@@ -1,0 +1,8 @@
+{
+  "identifier": "default",
+  "description": "Default capability for Bot Swarm Mobile remote client",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

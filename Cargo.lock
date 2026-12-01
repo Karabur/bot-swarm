@@ -499,6 +499,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tracing",
  "ulid",
  "url",
@@ -552,6 +553,7 @@ dependencies = [
  "tracing",
  "tracing-journald",
  "tracing-subscriber",
+ "ulid",
 ]
 
 [[package]]
@@ -567,6 +569,38 @@ dependencies = [
  "tokio",
  "tracing",
  "ulid",
+]
+
+[[package]]
+name = "bs-mobile"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bs-core",
+ "bs-federation",
+ "bs-headless",
+ "bs-plugins",
+ "bs-proto",
+ "bs-storage",
+ "bs-vault",
+ "chrono",
+ "ed25519-dalek",
+ "hex",
+ "keyring",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tauri",
+ "tauri-build",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ulid",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -608,10 +642,8 @@ name = "bs-proto"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "serde",
  "serde_json",
- "serde_yaml",
  "thiserror 2.0.21",
  "toml 0.8.23",
  "ulid",
@@ -664,7 +696,6 @@ dependencies = [
  "base64 0.22.1",
  "bs-proto",
  "chacha20poly1305",
- "chrono",
  "hex",
  "http",
  "http-body-util",

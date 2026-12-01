@@ -1,6 +1,6 @@
 //! Node-to-node federation: Ed25519/X.509 device identity, `bspair://` TLS-exporter pairing,
-//! LAN mDNS & Tailscale LocalAPI discovery, mTLS RPC transport, leaderless HLC causal log sync,
-//! remote Semantic World Graph aggregation, and Ed25519-signed remote approvals (`T8.4`–`T8.6`).
+//! LAN mDNS & Tailscale LocalAPI discovery, mTLS RPC & WebSocket transport, leaderless HLC causal
+//! log sync, remote Semantic World Graph aggregation, and Ed25519-signed remote approvals (`T8.4`–`T8.6`, `T9.1`).
 
 pub mod causal_sync;
 pub mod discovery;
@@ -11,9 +11,9 @@ pub mod remote_world;
 pub mod signed_approvals;
 pub mod transport;
 
-pub use causal_sync::{
-    BotMentionWakeup, CausalSyncEngine, ContextSnippetHandoff, SyncIngestResult, WireGroupMessage,
-};
+pub use causal_sync::{ContextSnippetHandoff, WireGroupMessage};
+#[cfg(feature = "server")]
+pub use causal_sync::{BotMentionWakeup, CausalSyncEngine, SyncIngestResult};
 pub use discovery::{
     parse_tailscale_status_json, DiscoveryBoxFuture, InMemoryLanDiscoveryBackend,
     LanDiscoveryBackend, MdnsServiceAnnouncement, MockTailscaleTransport,
@@ -27,17 +27,24 @@ pub use identity::{
     verify_ed25519_signature_hex, DeviceIdentity, PeerRole,
 };
 pub use pairing::{
+    client_complete_pairing_raw, client_complete_pairing_raw_at, client_connect_pairing_raw_tcp,
+    PairedPeerRecord, PairingTicket, PAIRING_EXPORTER_LABEL, PAIRING_TTL_MS,
+};
+#[cfg(feature = "server")]
+pub use pairing::{
     client_complete_pairing, client_complete_pairing_at, client_connect_pairing_tcp,
-    server_accept_pairing, server_accept_pairing_at, server_accept_pairing_tcp, PairedPeerRecord,
-    PairedPeersStore, PairingTicket, PairingTicketStore, PAIRING_EXPORTER_LABEL, PAIRING_TTL_MS,
+    server_accept_pairing, server_accept_pairing_at, server_accept_pairing_tcp, PairedPeersStore,
+    PairingTicketStore,
 };
 pub use remote_world::FederatedWorldAggregator;
 pub use signed_approvals::{
-    canonical_approval_signing_bytes, compute_canonical_payload_sha256,
-    compute_change_request_payload_sha256, SignedApprovalEnvelope, SignedApprovalVerifier,
+    canonical_approval_signing_bytes, compute_canonical_payload_sha256, SignedApprovalEnvelope,
     MAX_APPROVAL_SKEW_MS,
 };
+#[cfg(feature = "server")]
+pub use signed_approvals::{compute_change_request_payload_sha256, SignedApprovalVerifier};
 pub use transport::{
-    accept_mtls, accept_mtls_tcp, connect_mtls, connect_mtls_tcp, PairedPeersRegistry,
-    PeerConnection, PeerHello, PeerRpcMessage, MAX_RPC_FRAME_BYTES,
+    accept_mtls, accept_mtls_tcp, accept_mtls_ws, accept_mtls_ws_tcp, connect_mtls,
+    connect_mtls_tcp, connect_mtls_ws, connect_mtls_ws_tcp, PairedPeersRegistry, PeerConnection,
+    PeerHello, PeerRpcMessage, WsPeerConnection, WsPeerReceiver, WsPeerSender, MAX_RPC_FRAME_BYTES,
 };

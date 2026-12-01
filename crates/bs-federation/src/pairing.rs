@@ -1,30 +1,42 @@
 //! 1-time TLS exporter pairing ceremony (`bspair://...`) and `paired_peers` SQLite store (`T8.4`).
 
 use crate::error::{FederationError, Result};
+#[cfg(feature = "server")]
+use crate::identity::cert_fingerprint_sha256;
 use crate::identity::{
-    cert_fingerprint_sha256, ensure_rustls_crypto_provider, verify_ed25519_signature_hex,
-    DeviceIdentity, PeerRole,
+    ensure_rustls_crypto_provider, verify_ed25519_signature_hex, DeviceIdentity, PeerRole,
 };
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use bs_proto::NodeId;
+#[cfg(feature = "server")]
 use bs_storage::StorageDb;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+#[cfg(feature = "server")]
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "server")]
 use std::net::SocketAddr;
+#[cfg(feature = "server")]
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "server")]
+use std::sync::Mutex;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio::net::TcpStream;
+#[cfg(feature = "server")]
+use tokio::net::TcpListener;
+use tokio_rustls::TlsConnector;
+#[cfg(feature = "server")]
+use tokio_rustls::TlsAcceptor;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -50,11 +62,13 @@ pub struct PairedPeerRecord {
 }
 
 /// Async SQLite repository managing the `paired_peers` table via [`StorageDb`].
+#[cfg(feature = "server")]
 #[derive(Debug, Clone)]
 pub struct PairedPeersStore {
     db: StorageDb,
 }
 
+#[cfg(feature = "server")]
 impl PairedPeersStore {
     /// Creates a new [`PairedPeersStore`] backed by `db`.
     pub fn new(db: StorageDb) -> Self {
@@ -254,6 +268,7 @@ impl PairedPeersStore {
     }
 }
 
+#[cfg(feature = "server")]
 fn row_tuple_to_record(
     raw: (String, String, String, String, Option<String>, i64),
 ) -> Result<PairedPeerRecord> {
@@ -444,6 +459,7 @@ impl PairingTicket {
     }
 }
 
+#[cfg(feature = "server")]
 #[derive(Clone)]
 struct IssuedTicket {
     ticket: PairingTicket,
@@ -451,17 +467,20 @@ struct IssuedTicket {
 }
 
 /// Thread-safe registry enforcing single-use consumption and TTL on issued [`PairingTicket`]s.
+#[cfg(feature = "server")]
 #[derive(Default)]
 pub struct PairingTicketStore {
     tickets: Mutex<Vec<IssuedTicket>>,
 }
 
+#[cfg(feature = "server")]
 impl std::fmt::Debug for PairingTicketStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PairingTicketStore").finish_non_exhaustive()
     }
 }
 
+#[cfg(feature = "server")]
 impl PairingTicketStore {
     /// Creates an empty [`PairingTicketStore`].
     pub fn new() -> Self {
@@ -571,6 +590,7 @@ struct PairingServerAccept {
 /// Validates the client's certificate fingerprint, Ed25519 key ownership, and constant-time
 /// HMAC proof over the RFC 9266 TLS exporter material (`EXPORTER-botswarm-pair-v1`), consumes
 /// the ticket single-use, and persists the peer in `paired_peers`.
+#[cfg(feature = "server")]
 pub async fn server_accept_pairing<S>(
     stream: S,
     identity: &DeviceIdentity,
@@ -593,6 +613,7 @@ where
 }
 
 /// Same as [`server_accept_pairing`], with an explicit `now_ms` timestamp for deterministic TTL tests.
+#[cfg(feature = "server")]
 pub async fn server_accept_pairing_at<S>(
     stream: S,
     identity: &DeviceIdentity,
@@ -685,39 +706,37 @@ where
     Ok(record)
 }
 
-/// Client-side `rustls` pairing ceremony over an arbitrary `AsyncRead + AsyncWrite` stream.
+/// Client-side `rustls` pairing ceremony over an arbitrary `AsyncRead + AsyncWrite` stream
+/// without requiring a SQLite [`PairedPeersStore`] (usable by thin mobile/client targets).
 ///
 /// Verifies the server certificate SHA-256 matches `ticket.cert_sha256` during the TLS handshake,
 /// exchanges mutual HMAC proofs over the RFC 9266 TLS exporter key material, verifies the server's
-/// Ed25519 signature, and persists the server in `paired_peers`.
-pub async fn client_complete_pairing<S>(
+/// Ed25519 signature, and returns the verified [`PairedPeerRecord`].
+pub async fn client_complete_pairing_raw<S>(
     stream: S,
-    identity: &DeviceIdentity,
+    client_identity: &DeviceIdentity,
     ticket: &PairingTicket,
-    peers: &PairedPeersStore,
-    remote_endpoint: Option<String>,
+    server_endpoint_hint: Option<String>,
 ) -> Result<PairedPeerRecord>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    client_complete_pairing_at(
+    client_complete_pairing_raw_at(
         stream,
-        identity,
+        client_identity,
         ticket,
-        peers,
-        remote_endpoint,
+        server_endpoint_hint,
         Utc::now().timestamp_millis(),
     )
     .await
 }
 
-/// Same as [`client_complete_pairing`], with an explicit `now_ms` timestamp for deterministic TTL tests.
-pub async fn client_complete_pairing_at<S>(
+/// Same as [`client_complete_pairing_raw`], with an explicit `now_ms` timestamp for deterministic TTL tests.
+pub async fn client_complete_pairing_raw_at<S>(
     stream: S,
-    identity: &DeviceIdentity,
+    client_identity: &DeviceIdentity,
     ticket: &PairingTicket,
-    peers: &PairedPeersStore,
-    remote_endpoint: Option<String>,
+    server_endpoint_hint: Option<String>,
     now_ms: i64,
 ) -> Result<PairedPeerRecord>
 where
@@ -748,21 +767,21 @@ where
     let client_mac_input = build_pairing_mac_input(
         &exporter,
         b"client-pair",
-        identity.peer_id(),
-        identity.role(),
-        &identity.ed25519_pubkey_hex(),
-        identity.cert_sha256_hex(),
+        client_identity.peer_id(),
+        client_identity.role(),
+        &client_identity.ed25519_pubkey_hex(),
+        client_identity.cert_sha256_hex(),
     );
     let client_mac = compute_hmac_sha256(ticket.secret.as_ref(), &client_mac_input)?;
-    let client_sig_msg = build_ed25519_binding_bytes(&exporter, identity.cert_sha256_hex());
-    let client_sig = identity.sign(&client_sig_msg);
+    let client_sig_msg = build_ed25519_binding_bytes(&exporter, client_identity.cert_sha256_hex());
+    let client_sig = client_identity.sign(&client_sig_msg);
 
     let hello = PairingClientHello {
-        peer_id: identity.peer_id().clone(),
-        role: identity.role(),
-        ed25519_pubkey_hex: identity.ed25519_pubkey_hex(),
-        cert_sha256_hex: identity.cert_sha256_hex().to_owned(),
-        cert_der_b64: BASE64_STANDARD.encode(identity.cert_der()),
+        peer_id: client_identity.peer_id().clone(),
+        role: client_identity.role(),
+        ed25519_pubkey_hex: client_identity.ed25519_pubkey_hex(),
+        cert_sha256_hex: client_identity.cert_sha256_hex().to_owned(),
+        cert_der_b64: BASE64_STANDARD.encode(client_identity.cert_der()),
         client_hmac_hex: hex::encode(client_mac),
         ed25519_sig_hex: hex::encode(client_sig.to_bytes()),
     };
@@ -795,20 +814,80 @@ where
 
     let _ = tls_stream.shutdown().await;
 
-    let endpoint = remote_endpoint.or_else(|| Some(format!("{}:{}", ticket.host, ticket.port)));
-    let record = PairedPeerRecord {
+    let endpoint = server_endpoint_hint.or_else(|| Some(format!("{}:{}", ticket.host, ticket.port)));
+    Ok(PairedPeerRecord {
         peer_id: accept.peer_id,
         role: accept.role,
         ed25519_pubkey_hex: accept.ed25519_pubkey_hex.to_ascii_lowercase(),
         cert_sha256_hex: ticket.cert_sha256.clone(),
         last_endpoint: endpoint,
         paired_at_ms: now_ms,
-    };
+    })
+}
+
+/// Production TCP convenience wrapper connecting to `ticket.host:ticket.port` and completing pairing
+/// without SQLite storage.
+pub async fn client_connect_pairing_raw_tcp(
+    client_identity: &DeviceIdentity,
+    ticket: &PairingTicket,
+    now_ms: i64,
+) -> Result<PairedPeerRecord> {
+    if ticket.is_expired(now_ms) {
+        return Err(FederationError::PairingTicketExpired);
+    }
+    let endpoint = format!("{}:{}", ticket.host, ticket.port);
+    let stream = TcpStream::connect(&endpoint).await?;
+    client_complete_pairing_raw_at(stream, client_identity, ticket, Some(endpoint), now_ms).await
+}
+
+/// Client-side `rustls` pairing ceremony over an arbitrary `AsyncRead + AsyncWrite` stream.
+///
+/// Verifies the server certificate SHA-256 matches `ticket.cert_sha256` during the TLS handshake,
+/// exchanges mutual HMAC proofs over the RFC 9266 TLS exporter key material, verifies the server's
+/// Ed25519 signature, and persists the server in `paired_peers`.
+#[cfg(feature = "server")]
+pub async fn client_complete_pairing<S>(
+    stream: S,
+    identity: &DeviceIdentity,
+    ticket: &PairingTicket,
+    peers: &PairedPeersStore,
+    remote_endpoint: Option<String>,
+) -> Result<PairedPeerRecord>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    client_complete_pairing_at(
+        stream,
+        identity,
+        ticket,
+        peers,
+        remote_endpoint,
+        Utc::now().timestamp_millis(),
+    )
+    .await
+}
+
+/// Same as [`client_complete_pairing`], with an explicit `now_ms` timestamp for deterministic TTL tests.
+#[cfg(feature = "server")]
+pub async fn client_complete_pairing_at<S>(
+    stream: S,
+    identity: &DeviceIdentity,
+    ticket: &PairingTicket,
+    peers: &PairedPeersStore,
+    remote_endpoint: Option<String>,
+    now_ms: i64,
+) -> Result<PairedPeerRecord>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let record =
+        client_complete_pairing_raw_at(stream, identity, ticket, remote_endpoint, now_ms).await?;
     peers.upsert_peer(&record).await?;
     Ok(record)
 }
 
 /// Production TCP convenience wrapper accepting a single incoming pairing connection on `listener`.
+#[cfg(feature = "server")]
 pub async fn server_accept_pairing_tcp(
     listener: &TcpListener,
     identity: &DeviceIdentity,
@@ -828,6 +907,7 @@ pub async fn server_accept_pairing_tcp(
 }
 
 /// Production TCP convenience wrapper connecting to `ticket.host:ticket.port` and completing pairing.
+#[cfg(feature = "server")]
 pub async fn client_connect_pairing_tcp(
     identity: &DeviceIdentity,
     ticket: &PairingTicket,
@@ -1020,6 +1100,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "server")]
     #[tokio::test]
     async fn pairing_ceremony_rejects_expired_wrong_secret_and_replay() -> Result<()> {
         let server_id = DeviceIdentity::generate(NodeId::new("node_server"), PeerRole::PeerNode)?;

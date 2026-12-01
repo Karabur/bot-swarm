@@ -55,7 +55,9 @@ describe("Bundled v1 skins (T7.1 - T7.3)", () => {
       resolve(...parts: string[]): string;
     };
     const cwd = (globalThis as unknown as { process: { cwd(): string } }).process.cwd();
-    const base = path.resolve(cwd, "../bundled/skin-classic-dashboard");
+    const base = cwd.endsWith("skin-sdk")
+      ? path.resolve(cwd, "../bundled/skin-classic-dashboard")
+      : path.resolve(cwd, "packages/bundled/skin-classic-dashboard");
     for (const file of ["skin.ts", "skin.js", "index.html", "style.css", "test.ts"]) {
       const content = fs.readFileSync(path.resolve(base, file), "utf8");
       expect(content).not.toContain("__TAURI__");

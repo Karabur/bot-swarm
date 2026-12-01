@@ -1,15 +1,25 @@
 //! Leaderless HLC causal log sync for shared `ProjectId`s, Group Chat anti-entropy gossip,
 //! and explicit cross-node context snippet handoffs (`T8.5`, `FR-U7`, `FR-S10`).
 
+#[cfg(feature = "server")]
 use crate::error::Result;
+#[cfg(feature = "server")]
 use crate::transport::{PeerConnection, PeerRpcMessage};
+#[cfg(feature = "server")]
 use bs_core::{parse_mentions, slug_from_bot_id, GroupChatParticipant};
-use bs_proto::{BotId, HlcClock, HlcTimestamp, NodeId, ProjectId};
+use bs_proto::{BotId, HlcTimestamp, NodeId, ProjectId};
+#[cfg(feature = "server")]
+use bs_proto::HlcClock;
+#[cfg(feature = "server")]
 use bs_storage::{GroupMessageRecord, PeerSyncCursorRecord, StorageDb};
+#[cfg(feature = "server")]
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "server")]
 use std::collections::HashSet;
+#[cfg(feature = "server")]
 use std::sync::{Arc, Mutex, RwLock};
+#[cfg(feature = "server")]
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Wire-serializable group chat message replicated across federated nodes.
@@ -31,6 +41,7 @@ pub struct WireGroupMessage {
     pub created_at_ms: i64,
 }
 
+#[cfg(feature = "server")]
 impl From<&GroupMessageRecord> for WireGroupMessage {
     fn from(rec: &GroupMessageRecord) -> Self {
         Self {
@@ -49,6 +60,7 @@ impl From<&GroupMessageRecord> for WireGroupMessage {
     }
 }
 
+#[cfg(feature = "server")]
 impl From<WireGroupMessage> for GroupMessageRecord {
     fn from(msg: WireGroupMessage) -> Self {
         Self {
@@ -85,6 +97,7 @@ pub struct ContextSnippetHandoff {
 }
 
 /// Notification emitted when a newly synced remote group chat message `@mentions` local Bot(s).
+#[cfg(feature = "server")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotMentionWakeup {
     pub channel_id: String,
@@ -98,6 +111,7 @@ pub struct BotMentionWakeup {
 }
 
 /// Summary returned after ingesting a batch of remote group chat messages.
+#[cfg(feature = "server")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncIngestResult {
     pub channel_id: String,
@@ -107,7 +121,9 @@ pub struct SyncIngestResult {
     pub woken_bots: Vec<BotId>,
 }
 
+#[cfg(feature = "server")]
 type MentionCallback = Arc<dyn Fn(BotMentionWakeup) + Send + Sync>;
+#[cfg(feature = "server")]
 type SnippetCallback = Arc<dyn Fn(ContextSnippetHandoff) + Send + Sync>;
 
 /// Leaderless HLC causal log anti-entropy engine (`FR-U7`, `FR-S10`).
@@ -115,6 +131,7 @@ type SnippetCallback = Arc<dyn Fn(ContextSnippetHandoff) + Send + Sync>;
 /// Replicates `group_messages` using `peer_sync_cursors` and `HlcClock::observe`,
 /// performs idempotent deduplicated inserts (`INSERT OR IGNORE`), invokes local `@mention`
 /// wakeup hooks for newly arrived messages, and handles explicit `share_context_snippet` handoffs.
+#[cfg(feature = "server")]
 pub struct CausalSyncEngine {
     local_node_id: NodeId,
     db: StorageDb,
@@ -125,6 +142,7 @@ pub struct CausalSyncEngine {
     received_snippets: Mutex<Vec<ContextSnippetHandoff>>,
 }
 
+#[cfg(feature = "server")]
 impl std::fmt::Debug for CausalSyncEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CausalSyncEngine")
@@ -133,6 +151,7 @@ impl std::fmt::Debug for CausalSyncEngine {
     }
 }
 
+#[cfg(feature = "server")]
 impl CausalSyncEngine {
     /// Creates a new [`CausalSyncEngine`] for `local_node_id` backed by `db`.
     pub fn new(local_node_id: NodeId, db: StorageDb) -> Self {
@@ -534,7 +553,7 @@ impl CausalSyncEngine {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
     use crate::identity::{DeviceIdentity, PeerRole};

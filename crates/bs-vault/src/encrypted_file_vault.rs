@@ -39,17 +39,7 @@ const DEFAULT_ARGON2_M_COST_KIB: u32 = 19_456;
 const DEFAULT_ARGON2_T_COST: u32 = 2;
 const DEFAULT_ARGON2_P_COST: u32 = 1;
 
-/// Lifecycle lock state of an [`EncryptedFileVault`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VaultLockState {
-    /// No `vault.enc` exists on disk yet; [`EncryptedFileVault::initialize_with_passphrase`] must run first.
-    Uninitialized,
-    /// `vault.enc` exists on disk, and no master key or plaintext secrets are present in RAM.
-    Locked,
-    /// Master key and decrypted secrets are unlocked in zeroized RAM.
-    Unlocked,
-}
+pub use bs_proto::VaultLockState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct KdfParamsJson {
