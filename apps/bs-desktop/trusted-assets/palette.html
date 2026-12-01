@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bot Swarm — Command Palette</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #10141f;
+      --panel: #171d2c;
+      --border: #2a344a;
+      --text: #eef2fa;
+      --muted: #8f9db6;
+      --accent: #4f8cff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .search-wrap {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+    }
+    input:focus { border-color: var(--accent); }
+    ul {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+    li {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 9px 12px;
+      border-radius: 7px;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+    li:hover, li.selected {
+      background: var(--panel);
+      border-color: var(--border);
+    }
+    .kind {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--accent);
+      margin-right: 8px;
+    }
+    .sub { font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="search-wrap">
+    <input id="query" type="text" autofocus placeholder="Search workflows, skins, or bots (Cmd+K)..." />
+  </div>
+  <ul id="results"></ul>
+
+  <script>
+    const invoke = window.__TAURI__?.core?.invoke;
+    let items = [];
+    let selectedIdx = 0;
+
+    function esc(s) {
+      return String(s ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
+    }
+
+    async function hydrate() {
+      if (!invoke) return;
+      const [catalogs, skins, snapshot] = await Promise.all([
+        invoke("catalog_list").catch(() => []),
+        invoke("skin_list_available").catch(() => []),
+        invoke("world_get_snapshot").catch(() => ({ bots: [] })),
+      ]);
+
+      items = [];
+      for (const cat of catalogs || []) {
+        for (const item of cat.items || []) {
+          items.push({
+            kind: "workflow",
+            title: item.title,
+            subtitle: `${cat.title} · ${item.id}`,
+            action: () => invoke("catalog_launch", {
+              catalogId: cat.descriptor.catalog_id,
+              itemId: item.id,
+              projectId: null,
+              botId: null,
+              params: {},
+            }),
+          });
+        }
+      }
+      for (const skin of skins || []) {
+        items.push({
+          kind: "skin",
+          title: skin.name || skin.id,
+          subtitle: skin.active ? "Active skin" : `Switch to ${skin.layer} skin`,
+          action: () => invoke("skin_activate", { skinId: skin.id }),
+        });
+      }
+      for (const bot of snapshot?.bots || []) {
+        items.push({
+          kind: "bot",
+          title: `Message ${bot.name}`,
+          subtitle: `${bot.id} · ${bot.state}`,
+          action: async () => {
+            const msg = window.prompt(`Send message to ${bot.name}:`);
+            if (msg && msg.trim()) {
+              await invoke("chat_send_message", {
+                botId: bot.id,
+                projectId: bot.project_id || null,
+                sessionId: null,
+                message: msg.trim(),
+              });
+            }
+          },
+        });
+      }
+      render();
+    }
+
+    function filtered() {
+      const q = (document.getElementById("query").value || "").trim().toLowerCase();
+      if (!q) return items;
+      return items.filter((it) =>
+        it.title.toLowerCase().includes(q) ||
+        it.subtitle.toLowerCase().includes(q) ||
+        it.kind.toLowerCase().includes(q)
+      );
+    }
+
+    function render() {
+      const list = filtered();
+      if (selectedIdx >= list.length) selectedIdx = Math.max(0, list.length - 1);
+      const ul = document.getElementById("results");
+      if (list.length === 0) {
+        ul.innerHTML = `<li class="sub">No matching commands</li>`;
+        return;
+      }
+      ul.innerHTML = list.map((it, idx) => `
+        <li class="${idx === selectedIdx ? "selected" : ""}" data-idx="${idx}">
+          <div><span class="kind">${esc(it.kind)}</span>${esc(it.title)}</div>
+          <div class="sub">${esc(it.subtitle)}</div>
+        </li>
+      `).join("");
+
+      for (const li of ul.querySelectorAll("li[data-idx]")) {
+        li.addEventListener("click", async () => {
+          const idx = Number(li.getAttribute("data-idx"));
+          await list[idx]?.action();
+        });
+      }
+    }
+
+    document.getElementById("query").addEventListener("input", () => {
+      selectedIdx = 0;
+      render();
+    });
+    window.addEventListener("keydown", async (ev) => {
+      const list = filtered();
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        selectedIdx = Math.min(list.length - 1, selectedIdx + 1);
+        render();
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        selectedIdx = Math.max(0, selectedIdx - 1);
+        render();
+      } else if (ev.key === "Enter" && list[selectedIdx]) {
+        ev.preventDefault();
+        await list[selectedIdx].action();
+      }
+    });
+
+    hydrate();
+  </script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+id = "bundled.skin-classic-dashboard"
+name = "Classic Dashboard"
+description = "Default Bot Swarm multi-pane operational dashboard composed 100% from @bot-swarm/skin-sdk."
+kind = "skin"
+version = "0.1.0"
+api_version = 1
+entry = "index.html"
+form_factors = ["desktop"]
+
+[window]
+transparent = false
+decorations = true
+width = 1280
+height = 820
+default_size = [1280, 820]
+
+[permissions]
+exec = []
+net = []
+fs = []

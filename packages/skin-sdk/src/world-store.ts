@@ -1,0 +1,372 @@
+import { getDefaultSkinClient, type SkinSdkClient } from "./ipc.js";
+import type {
+  ApprovalRequestState,
+  BotAggregateState,
+  BotId,
+  BotState,
+  FlowEdge,
+  FlowKind,
+  NodeId,
+  PowerThrottleEvent,
+  ProjectId,
+  SessionId,
+  SessionKind,
+  SubagentTreeNode,
+  WorldBot,
+  WorldDelta,
+  WorldNode,
+  WorldProject,
+  WorldSession,
+  WorldSnapshot,
+  WorldSubagent,
+} from "./types.js";
+
+const MAX_RECENT_FLOWS = 250;
+
+export interface SessionFilter {
+  projectId?: ProjectId;
+  botId?: BotId;
+  kind?: SessionKind;
+}
+
+export interface FlowFilter {
+  limit?: number;
+  kind?: FlowKind;
+  entityId?: string;
+}
+
+/** Reactive client-side World Graph store hydrated via IPC and patched by `WorldDelta`. */
+export class WorldStore {
+  private readonly client: SkinSdkClient;
+  private nodes = new Map<NodeId, WorldNode>();
+  private projects = new Map<ProjectId, WorldProject>();
+  private bots = new Map<BotId, WorldBot>();
+  private sessions = new Map<SessionId, WorldSession>();
+  private subagents = new Map<string, WorldSubagent>();
+  private recentFlows: FlowEdge[] = [];
+  private approvals = new Map<string, ApprovalRequestState>();
+  private powerThrottle: PowerThrottleEvent = { target_fps: 60 };
+  private generatedAtMs = 0;
+  private listeners = new Set<() => void>();
+  private unsubs: Array<() => void> = [];
+  private connected = false;
+
+  constructor(client?: SkinSdkClient) {
+    this.client = client ?? getDefaultSkinClient();
+  }
+
+  /** Subscribes to any store state change. Returns an unsubscribe function. */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(): void {
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  /** Fetches a fresh `WorldSnapshot` from Core and replaces current state. */
+  async hydrate(): Promise<WorldSnapshot> {
+    const snapshot = await this.client.world_get_snapshot();
+    this.loadSnapshot(snapshot);
+    return snapshot;
+  }
+
+  /** Replaces store state directly from a `WorldSnapshot` (useful in tests/previews). */
+  loadSnapshot(snapshot: WorldSnapshot): void {
+    this.generatedAtMs = snapshot.generated_at_ms;
+    this.nodes = new Map(snapshot.nodes.map((n) => [n.id, n]));
+    this.projects = new Map(snapshot.projects.map((p) => [p.id, p]));
+    this.bots = new Map(snapshot.bots.map((b) => [b.id, b]));
+    this.sessions = new Map(snapshot.sessions.map((s) => [s.id, s]));
+    this.subagents = new Map(snapshot.subagents.map((sub) => [sub.id, sub]));
+    this.recentFlows = [...snapshot.recent_flows]
+      .sort((a, b) => b.timestamp_ms - a.timestamp_ms)
+      .slice(0, MAX_RECENT_FLOWS);
+    this.emit();
+  }
+
+  /** Hydrates and attaches live `bs://world-delta`, `bs://power-throttle`, and `bs://skin-reload` listeners. */
+  async connect(): Promise<void> {
+    if (this.connected) {
+      return;
+    }
+    this.connected = true;
+    const [unsubDelta, unsubThrottle, unsubReload] = await Promise.all([
+      this.client.onWorldDelta((delta) => this.applyDelta(delta)),
+      this.client.onPowerThrottle((ev) => this.applyPowerThrottle(ev)),
+      this.client.onSkinReload(() => {
+        void this.hydrate();
+      }),
+    ]);
+    this.unsubs = [unsubDelta, unsubThrottle, unsubReload];
+    await this.hydrate();
+  }
+
+  /** Detaches all event listeners cleanly. */
+  disconnect(): void {
+    for (const unsub of this.unsubs) {
+      unsub();
+    }
+    this.unsubs = [];
+    this.connected = false;
+  }
+
+  /** Disconnects and reconnects, re-hydrating the snapshot (for `<1s` hot-reload). */
+  async reconnect(): Promise<void> {
+    this.disconnect();
+    await this.connect();
+  }
+
+  applyPowerThrottle(ev: PowerThrottleEvent): void {
+    this.powerThrottle = { ...ev };
+    this.emit();
+  }
+
+  /** Applies an incremental `WorldDelta` mutation and notifies subscribers. */
+  applyDelta(delta: WorldDelta): void {
+    switch (delta.type) {
+      case "entity_upserted": {
+        const { entity } = delta;
+        switch (entity.entity_kind) {
+          case "node": {
+            const { entity_kind: _k, ...node } = entity;
+            this.nodes.set(node.id, node);
+            break;
+          }
+          case "project": {
+            const { entity_kind: _k, ...project } = entity;
+            this.projects.set(project.id, project);
+            break;
+          }
+          case "bot": {
+            const { entity_kind: _k, ...bot } = entity;
+            this.bots.set(bot.id, bot);
+            break;
+          }
+          case "session": {
+            const { entity_kind: _k, ...session } = entity;
+            this.sessions.set(session.id, session);
+            break;
+          }
+          case "subagent": {
+            const { entity_kind: _k, ...subagent } = entity;
+            this.subagents.set(subagent.id, subagent);
+            break;
+          }
+        }
+        break;
+      }
+      case "entity_removed": {
+        switch (delta.entity_kind) {
+          case "node":
+            this.nodes.delete(delta.id);
+            break;
+          case "project":
+            this.projects.delete(delta.id);
+            break;
+          case "bot":
+            this.bots.delete(delta.id);
+            break;
+          case "session":
+            this.sessions.delete(delta.id);
+            break;
+          case "subagent":
+            this.subagents.delete(delta.id);
+            break;
+        }
+        break;
+      }
+      case "flow_emitted": {
+        const filtered = this.recentFlows.filter((f) => f.id !== delta.flow.id);
+        this.recentFlows = [delta.flow, ...filtered]
+          .sort((a, b) => b.timestamp_ms - a.timestamp_ms)
+          .slice(0, MAX_RECENT_FLOWS);
+        break;
+      }
+      case "approval_requested": {
+        this.approvals.set(delta.change_req_id, {
+          change_req_id: delta.change_req_id,
+          target_package_id: delta.target_package_id,
+          rationale: delta.rationale,
+          bot_id: delta.bot_id,
+          session_id: delta.session_id,
+          resolved: false,
+        });
+        break;
+      }
+      case "approval_resolved": {
+        const existing = this.approvals.get(delta.change_req_id);
+        if (existing) {
+          this.approvals.set(delta.change_req_id, {
+            ...existing,
+            resolved: true,
+            approved: delta.approved,
+            reviewer_note: delta.reviewer_note,
+          });
+        } else {
+          this.approvals.set(delta.change_req_id, {
+            change_req_id: delta.change_req_id,
+            target_package_id: "",
+            rationale: "",
+            resolved: true,
+            approved: delta.approved,
+            reviewer_note: delta.reviewer_note,
+          });
+        }
+        break;
+      }
+    }
+    this.emit();
+  }
+
+  getSnapshot(): WorldSnapshot {
+    return {
+      generated_at_ms: this.generatedAtMs,
+      nodes: this.getNodes(),
+      projects: this.getProjects(),
+      bots: this.getBots(),
+      sessions: this.getSessions(),
+      subagents: Array.from(this.subagents.values()),
+      recent_flows: [...this.recentFlows],
+    };
+  }
+
+  getNodes(): WorldNode[] {
+    return Array.from(this.nodes.values());
+  }
+
+  getProjects(nodeId?: NodeId): WorldProject[] {
+    const all = Array.from(this.projects.values());
+    if (!nodeId) {
+      return all;
+    }
+    return all.filter((p) => p.node_id === nodeId);
+  }
+
+  getBots(projectId?: ProjectId | null): WorldBot[] {
+    const all = Array.from(this.bots.values());
+    if (projectId === undefined) {
+      return all;
+    }
+    if (projectId === null) {
+      return all.filter((b) => !b.project_id);
+    }
+    return all.filter((b) => b.project_id === projectId || !b.project_id);
+  }
+
+  getBotAggregateState(botId: BotId): BotAggregateState {
+    const bot = this.bots.get(botId);
+    const sessions = this.getSessions({ botId });
+    const activeSessions = sessions.filter(
+      (s) =>
+        s.state === "queued" ||
+        s.state === "thinking" ||
+        s.state === "acting" ||
+        s.state === "waiting_input",
+    );
+
+    let state: BotState = bot?.state ?? "idle";
+    if (bot?.paused) {
+      state = "paused";
+    } else if (bot?.state === "pending_config_trust") {
+      state = "pending_config_trust";
+    } else if (activeSessions.some((s) => s.state === "waiting_input")) {
+      state = "needs_input";
+    } else if (activeSessions.length > 0 && state === "idle") {
+      state = "working";
+    }
+
+    return {
+      bot,
+      state,
+      activeSessionCount: activeSessions.length,
+      sessions,
+    };
+  }
+
+  getSessions(filter?: SessionFilter): WorldSession[] {
+    let result = Array.from(this.sessions.values());
+    if (filter?.projectId !== undefined) {
+      result = result.filter((s) => s.project_id === filter.projectId);
+    }
+    if (filter?.botId !== undefined) {
+      result = result.filter((s) => s.bot_id === filter.botId);
+    }
+    if (filter?.kind !== undefined) {
+      result = result.filter((s) => s.kind === filter.kind);
+    }
+    return result.sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+  }
+
+  getSession(sessionId: SessionId): WorldSession | undefined {
+    return this.sessions.get(sessionId);
+  }
+
+  getSubagentTree(sessionId: SessionId): SubagentTreeNode[] {
+    const items = Array.from(this.subagents.values()).filter(
+      (s) => s.session_id === sessionId,
+    );
+    const nodeMap = new Map<string, SubagentTreeNode>();
+    for (const item of items) {
+      nodeMap.set(item.id, { subagent: item, children: [] });
+    }
+    const roots: SubagentTreeNode[] = [];
+    for (const item of items) {
+      const treeNode = nodeMap.get(item.id);
+      if (!treeNode) continue;
+      if (item.parent_subagent_id && nodeMap.has(item.parent_subagent_id)) {
+        nodeMap.get(item.parent_subagent_id)?.children.push(treeNode);
+      } else {
+        roots.push(treeNode);
+      }
+    }
+    return roots;
+  }
+
+  getRecentFlows(limitOrFilter?: number | FlowFilter): FlowEdge[] {
+    let items = this.recentFlows;
+    let limit = 50;
+    if (typeof limitOrFilter === "number") {
+      limit = limitOrFilter;
+    } else if (limitOrFilter) {
+      if (limitOrFilter.kind) {
+        items = items.filter((f) => f.kind === limitOrFilter.kind);
+      }
+      if (limitOrFilter.entityId) {
+        const eid = limitOrFilter.entityId;
+        items = items.filter((f) => f.from_id === eid || f.to_id === eid);
+      }
+      if (limitOrFilter.limit !== undefined) {
+        limit = limitOrFilter.limit;
+      }
+    }
+    return items.slice(0, Math.max(0, limit));
+  }
+
+  getPendingApprovals(): ApprovalRequestState[] {
+    return Array.from(this.approvals.values()).filter((a) => !a.resolved);
+  }
+
+  getAllApprovals(): ApprovalRequestState[] {
+    return Array.from(this.approvals.values());
+  }
+
+  getPowerThrottle(): PowerThrottleEvent {
+    return { ...this.powerThrottle };
+  }
+}
+
+let defaultStore: WorldStore | null = null;
+
+/** Returns the shared default `WorldStore` instance. */
+export function getDefaultWorldStore(): WorldStore {
+  if (!defaultStore) {
+    defaultStore = new WorldStore(getDefaultSkinClient());
+  }
+  return defaultStore;
+}

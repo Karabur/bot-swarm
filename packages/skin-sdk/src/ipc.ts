@@ -1,0 +1,350 @@
+import type {
+  BotId,
+  BotWorkspaceFiles,
+  CatalogListEntry,
+  ChatMessage,
+  PluginSettingsPayload,
+  PowerThrottleEvent,
+  ProjectId,
+  ProjectManifest,
+  PackageSummary,
+  SessionId,
+  SkinInfo,
+  SkinReloadEvent,
+  UpstreamPrRequest,
+  UpstreamPrResult,
+  WorldDelta,
+  WorldSession,
+  WorldSnapshot,
+  WorktreeDiffResponse,
+  WorktreeMergeResponse,
+} from "./types.js";
+
+/** Transport abstraction allowing Tauri IPC in desktop and mocks in tests/previews. */
+export interface SkinIpcTransport {
+  invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  listen<T = unknown>(
+    event: string,
+    cb: (payload: T) => void,
+  ): Promise<() => void>;
+}
+
+interface TauriWindowLike {
+  __TAURI__?: {
+    core?: {
+      invoke?: <T = unknown>(
+        cmd: string,
+        args?: Record<string, unknown>,
+      ) => Promise<T>;
+    };
+    event?: {
+      listen?: <T = unknown>(
+        event: string,
+        cb: (event: { payload: T }) => void,
+      ) => Promise<() => void>;
+    };
+  };
+  __TAURI_INTERNALS__?: {
+    invoke?: <T = unknown>(
+      cmd: string,
+      args?: Record<string, unknown>,
+    ) => Promise<T>;
+  };
+}
+
+let customTransport: SkinIpcTransport | null = null;
+
+/** Overrides the active IPC transport (primarily for unit tests and standalone previews). */
+export function setSkinIpcTransport(transport: SkinIpcTransport | null): void {
+  customTransport = transport;
+}
+
+/** Creates a Tauri v2 backed transport reading `window.__TAURI__` / `window.__TAURI_INTERNALS__`. */
+export function createTauriIpcTransport(): SkinIpcTransport {
+  return {
+    async invoke<T = unknown>(
+      cmd: string,
+      args?: Record<string, unknown>,
+    ): Promise<T> {
+      const win = globalThis as unknown as TauriWindowLike;
+      const invokeFn =
+        win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke;
+      if (!invokeFn) {
+        throw new Error(
+          `SkinIpcTransport: no Tauri invoke handler available for command "${cmd}". Call setSkinIpcTransport() in tests/previews.`,
+        );
+      }
+      return invokeFn<T>(cmd, args);
+    },
+    async listen<T = unknown>(
+      event: string,
+      cb: (payload: T) => void,
+    ): Promise<() => void> {
+      const win = globalThis as unknown as TauriWindowLike;
+      const listenFn = win.__TAURI__?.event?.listen;
+      if (!listenFn) {
+        return () => {};
+      }
+      return listenFn<T>(event, (ev) => {
+        cb(ev.payload);
+      });
+    },
+  };
+}
+
+/** Returns the active IPC transport (custom override if set, otherwise Tauri bridge). */
+export function getSkinIpcTransport(): SkinIpcTransport {
+  return customTransport ?? createTauriIpcTransport();
+}
+
+export interface ChatSendMessageArgs {
+  bot_id: BotId;
+  project_id?: ProjectId | null;
+  session_id?: SessionId | null;
+  body: string;
+}
+
+export interface ChatSendResult {
+  session_id: SessionId;
+  message: ChatMessage;
+  reply?: ChatMessage | null;
+}
+
+export interface GroupChatPostArgs {
+  channel_id: string;
+  project_id?: ProjectId | null;
+  body: string;
+  reply_to_msg_id?: string | null;
+}
+
+export interface GroupChatPostResult {
+  msg_id: string;
+  woken_bots: BotId[];
+  paused_for_turn_limit: boolean;
+  pause_banner?: string | null;
+}
+
+export interface SessionSpawnTaskArgs {
+  bot_id?: BotId | null;
+  project_id?: ProjectId | null;
+  origin_session_id?: SessionId | null;
+  title: string;
+  prompt: string;
+  isolate_worktree?: boolean;
+  context_refs?: string[];
+}
+
+export interface CatalogLaunchArgs {
+  catalog_id: string;
+  item_id: string;
+  params: Record<string, unknown>;
+}
+
+export interface CatalogLaunchResult {
+  session_id?: SessionId | null;
+  workflow_run_id?: string | null;
+  status: string;
+}
+
+export interface BotSaveWorkspaceArgs {
+  bot_id: BotId;
+  soul_md: string;
+  agents_md: string;
+  bot_toml: string;
+}
+
+/** Typed RPC & event client wrapping the Tauri `skin://` IPC contract. */
+export class SkinSdkClient {
+  private readonly overrideTransport?: SkinIpcTransport;
+
+  constructor(transport?: SkinIpcTransport) {
+    this.overrideTransport = transport;
+  }
+
+  private get transport(): SkinIpcTransport {
+    return this.overrideTransport ?? getSkinIpcTransport();
+  }
+
+  world_get_snapshot(): Promise<WorldSnapshot> {
+    return this.transport.invoke<WorldSnapshot>("world_get_snapshot");
+  }
+
+  chat_send_message(args: ChatSendMessageArgs): Promise<ChatSendResult> {
+    return this.transport.invoke<ChatSendResult>("chat_send_message", {
+      ...args,
+    });
+  }
+
+  group_chat_post(args: GroupChatPostArgs): Promise<GroupChatPostResult> {
+    return this.transport.invoke<GroupChatPostResult>("group_chat_post", {
+      ...args,
+    });
+  }
+
+  session_spawn_task(args: SessionSpawnTaskArgs): Promise<WorldSession> {
+    return this.transport.invoke<WorldSession>("session_spawn_task", {
+      ...args,
+    });
+  }
+
+  session_steer(args: {
+    session_id: SessionId;
+    instruction: string;
+  }): Promise<void> {
+    return this.transport.invoke<void>("session_steer", args);
+  }
+
+  session_cancel(args: { session_id: SessionId }): Promise<void> {
+    return this.transport.invoke<void>("session_cancel", args);
+  }
+
+  worktree_get_diff(args: {
+    session_id: SessionId;
+  }): Promise<WorktreeDiffResponse> {
+    return this.transport.invoke<WorktreeDiffResponse>(
+      "worktree_get_diff",
+      args,
+    );
+  }
+
+  worktree_merge(args: {
+    session_id: SessionId;
+    discard?: boolean;
+  }): Promise<WorktreeMergeResponse> {
+    return this.transport.invoke<WorktreeMergeResponse>("worktree_merge", args);
+  }
+
+  catalog_list(args?: {
+    catalog_id?: string;
+    project_id?: ProjectId | null;
+  }): Promise<CatalogListEntry[]> {
+    return this.transport.invoke<CatalogListEntry[]>(
+      "catalog_list",
+      args ? { ...args } : undefined,
+    );
+  }
+
+  catalog_launch(args: CatalogLaunchArgs): Promise<CatalogLaunchResult> {
+    return this.transport.invoke<CatalogLaunchResult>("catalog_launch", {
+      ...args,
+    });
+  }
+
+  bot_read_workspace(args: { bot_id: BotId }): Promise<BotWorkspaceFiles> {
+    return this.transport.invoke<BotWorkspaceFiles>("bot_read_workspace", args);
+  }
+
+  bot_save_workspace(
+    args: BotSaveWorkspaceArgs,
+  ): Promise<{ saved: boolean; config_hash?: string }> {
+    return this.transport.invoke<{ saved: boolean; config_hash?: string }>(
+      "bot_save_workspace",
+      { ...args },
+    );
+  }
+
+  project_save_manifest(args: {
+    manifest: ProjectManifest;
+  }): Promise<{ saved: boolean; project_id: ProjectId }> {
+    return this.transport.invoke<{ saved: boolean; project_id: ProjectId }>(
+      "project_save_manifest",
+      args,
+    );
+  }
+
+  plugin_get_settings(args: {
+    plugin_id: string;
+  }): Promise<PluginSettingsPayload> {
+    return this.transport.invoke<PluginSettingsPayload>(
+      "plugin_get_settings",
+      args,
+    );
+  }
+
+  plugin_save_settings(args: {
+    plugin_id: string;
+    values: Record<string, unknown>;
+  }): Promise<{ saved: boolean }> {
+    return this.transport.invoke<{ saved: boolean }>(
+      "plugin_save_settings",
+      args,
+    );
+  }
+
+  skin_set_hit_regions(args: {
+    polygons: Array<Array<[number, number]>>;
+  }): Promise<void> {
+    return this.transport.invoke<void>("skin_set_hit_regions", args);
+  }
+
+  skin_list_available(): Promise<SkinInfo[]> {
+    return this.transport.invoke<SkinInfo[]>("skin_list_available");
+  }
+
+  skin_activate(args: { skin_id: string }): Promise<void> {
+    return this.transport.invoke<void>("skin_activate", args);
+  }
+
+  package_list_all(): Promise<PackageSummary[]> {
+    return this.transport.invoke<PackageSummary[]>("package_list_all");
+  }
+
+  package_import_zip(args: {
+    filename: string;
+    bytes_base64: string;
+  }): Promise<PackageSummary> {
+    return this.transport.invoke<PackageSummary>("package_import_zip", args);
+  }
+
+  package_rollback(args: {
+    package_id: string;
+    snapshot_id?: string;
+  }): Promise<{ rolled_back: boolean; snapshot_id?: string }> {
+    return this.transport.invoke<{ rolled_back: boolean; snapshot_id?: string }>(
+      "package_rollback",
+      args,
+    );
+  }
+
+  package_graduate_override(args: {
+    package_id: string;
+  }): Promise<{ graduated: boolean; package_id: string }> {
+    return this.transport.invoke<{ graduated: boolean; package_id: string }>(
+      "package_graduate_override",
+      args,
+    );
+  }
+
+  package_submit_upstream_pr(
+    args: UpstreamPrRequest,
+  ): Promise<UpstreamPrResult> {
+    return this.transport.invoke<UpstreamPrResult>(
+      "package_submit_upstream_pr",
+      { ...args },
+    );
+  }
+
+  onWorldDelta(cb: (delta: WorldDelta) => void): Promise<() => void> {
+    return this.transport.listen<WorldDelta>("bs://world-delta", cb);
+  }
+
+  onPowerThrottle(
+    cb: (ev: PowerThrottleEvent) => void,
+  ): Promise<() => void> {
+    return this.transport.listen<PowerThrottleEvent>("bs://power-throttle", cb);
+  }
+
+  onSkinReload(cb: (ev: SkinReloadEvent) => void): Promise<() => void> {
+    return this.transport.listen<SkinReloadEvent>("bs://skin-reload", cb);
+  }
+}
+
+let defaultClient: SkinSdkClient | null = null;
+
+/** Returns the shared default `SkinSdkClient` instance. */
+export function getDefaultSkinClient(): SkinSdkClient {
+  if (!defaultClient) {
+    defaultClient = new SkinSdkClient();
+  }
+  return defaultClient;
+}

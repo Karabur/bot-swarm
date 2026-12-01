@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bot Swarm — Core Security Approval</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c0f16;
+      --panel: #141925;
+      --border: #273043;
+      --text: #edf2f8;
+      --muted: #93a1b8;
+      --accent: #4f8cff;
+      --danger: #ff5c6c;
+      --warn: #f5a623;
+      --ok: #38c976;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+      margin-bottom: 16px;
+    }
+    .trust-pill {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(79, 140, 255, 0.16);
+      color: #8bb4ff;
+      border: 1px solid rgba(79, 140, 255, 0.35);
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .meta {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 8px 16px;
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+    .meta strong { color: var(--text); }
+    .badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 14px; }
+    .badge {
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #1a2130;
+    }
+    .badge.exec { border-color: var(--danger); color: #ff9ba5; background: rgba(255, 92, 108, 0.14); }
+    .badge.net { border-color: var(--warn); color: #ffd084; background: rgba(245, 166, 35, 0.14); }
+    .badge.fs { border-color: var(--accent); color: #9fc0ff; background: rgba(79, 140, 255, 0.14); }
+    .badge.safe { border-color: var(--ok); color: #8ae7b0; background: rgba(56, 201, 118, 0.12); }
+    pre.diff {
+      margin: 0;
+      padding: 12px;
+      border-radius: 8px;
+      background: #090c12;
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      overflow-x: auto;
+      max-height: 280px;
+      white-space: pre;
+    }
+    .diff-add { color: #7ee787; }
+    .diff-del { color: #ff7b72; }
+    .diff-hunk { color: #79c0ff; }
+    textarea {
+      width: 100%;
+      margin-top: 12px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0c1018;
+      color: var(--text);
+      font-family: inherit;
+      resize: vertical;
+      min-height: 54px;
+    }
+    .actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+      margin-top: 12px;
+    }
+    button {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      color: var(--text);
+      background: #1d2536;
+    }
+    button.approve { background: #1e6b43; border-color: #2ea064; }
+    button.reject { background: #6b222a; border-color: #b43947; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .empty { color: var(--muted); text-align: center; padding: 48px 16px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h2 style="margin:0;font-size:17px;">Core Security Approval Queue</h2>
+      <div style="font-size:12px;color:var(--muted);">Deterministic out-of-AI gate (SEC-U1 / SEC-S3)</div>
+    </div>
+    <span class="trust-pill">core-approval:// isolated</span>
+  </header>
+
+  <main id="queue"><div class="empty">Loading pending approvals...</div></main>
+
+  <script>
+    const invoke = window.__TAURI__?.core?.invoke;
+
+    function esc(s) {
+      return String(s ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
+    }
+
+    function renderDiff(diffText) {
+      const lines = String(diffText || "(no file diff)").split("\n");
+      return lines.map((line) => {
+        if (line.startsWith("+") && !line.startsWith("+++")) {
+          return `<span class="diff-add">${esc(line)}</span>`;
+        }
+        if (line.startsWith("-") && !line.startsWith("---")) {
+          return `<span class="diff-del">${esc(line)}</span>`;
+        }
+        if (line.startsWith("@@")) {
+          return `<span class="diff-hunk">${esc(line)}</span>`;
+        }
+        return esc(line);
+      }).join("\n");
+    }
+
+    function renderBadges(delta) {
+      const items = [];
+      for (const e of delta?.added_exec || []) items.push(`<span class="badge exec">+exec: ${esc(e)}</span>`);
+      for (const n of delta?.added_net || []) items.push(`<span class="badge net">+net: ${esc(n)}</span>`);
+      for (const f of delta?.added_fs || []) items.push(`<span class="badge fs">+fs: ${esc(f)}</span>`);
+      for (const e of delta?.removed_exec || []) items.push(`<span class="badge safe">-exec: ${esc(e)}</span>`);
+      for (const n of delta?.removed_net || []) items.push(`<span class="badge safe">-net: ${esc(n)}</span>`);
+      for (const f of delta?.removed_fs || []) items.push(`<span class="badge safe">-fs: ${esc(f)}</span>`);
+      if (items.length === 0) {
+        items.push(`<span class="badge safe">No permission escalation</span>`);
+      }
+      return items.join("");
+    }
+
+    async function resolveReq(reqId, approved) {
+      const noteEl = document.getElementById(`note-${reqId}`);
+      const note = noteEl ? noteEl.value.trim() || null : null;
+      await invoke("approval_resolve", { reqId, approved, note });
+      await loadQueue();
+    }
+
+    async function loadQueue() {
+      const root = document.getElementById("queue");
+      if (!invoke) {
+        root.innerHTML = `<div class="empty">Tauri IPC bridge unavailable.</div>`;
+        return;
+      }
+      try {
+        const items = await invoke("approval_list_pending");
+        if (!items || items.length === 0) {
+          root.innerHTML = `<div class="empty">No pending approvals. All packages &amp; configs are clean.</div>`;
+          return;
+        }
+        root.innerHTML = items.map((item) => `
+          <section class="card">
+            <div class="meta">
+              <div><strong>Package:</strong> ${esc(item.target_package_id)}</div>
+              <div><strong>Request:</strong> ${esc(item.req_id)}</div>
+              <div><strong>Bot:</strong> ${esc(item.bot_id || "user/core")}</div>
+              <div><strong>Session:</strong> ${esc(item.session_id || "n/a")}</div>
+            </div>
+            <div style="font-size:13px;margin-bottom:8px;"><strong>Rationale:</strong> ${esc(item.rationale)}</div>
+            <div class="badges">${renderBadges(item.permission_delta)}</div>
+            <pre class="diff">${renderDiff(item.diff_text)}</pre>
+            <textarea id="note-${esc(item.req_id)}" placeholder="Optional reviewer note..."></textarea>
+            <div class="actions">
+              <button class="reject" onclick="resolveReq('${esc(item.req_id)}', false)">Reject</button>
+              <button class="approve" onclick="resolveReq('${esc(item.req_id)}', true)">Approve${item.requires_touchid ? " (TouchID)" : ""}</button>
+            </div>
+          </section>
+        `).join("");
+      } catch (err) {
+        root.innerHTML = `<div class="empty" style="color:var(--danger);">Error: ${esc(err)}</div>`;
+      }
+    }
+
+    window.resolveReq = resolveReq;
+    loadQueue();
+  </script>
+</body>
+</html>

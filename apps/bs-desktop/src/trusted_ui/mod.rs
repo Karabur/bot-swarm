@@ -1,0 +1,82 @@
+//! Unspoofable Core-owned trusted UI windows (`core-approval`, `core-palette`, TouchID) (`T6.4`).
+
+pub mod approval_window;
+pub mod palette_window;
+pub mod touchid_macos;
+
+use crate::error::{DesktopError, Result};
+use crate::skin_protocol::{SkinAssetResponse, SKIN_CSP};
+
+/// Trusted window label for deterministic `SEC-U1` / `SEC-S3` approval resolution.
+pub const TRUSTED_WINDOW_APPROVAL: &str = "core-approval";
+/// Trusted window label for the Core `Cmd+K` / `Cmd+Shift+Space` Command Palette.
+pub const TRUSTED_WINDOW_PALETTE: &str = "core-palette";
+/// Trusted window label for the Core Audit Log viewer.
+pub const TRUSTED_WINDOW_AUDIT: &str = "core-audit";
+
+/// Compiled-in approval UI HTML (never overridable by `packages/local/`).
+pub const APPROVAL_HTML: &str = include_str!("../../trusted-assets/approval.html");
+/// Compiled-in command palette HTML (never overridable by `packages/local/`).
+pub const PALETTE_HTML: &str = include_str!("../../trusted-assets/palette.html");
+
+const AUDIT_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Bot Swarm — Audit Log</title>
+<style>body{margin:0;padding:20px;background:#0c0f16;color:#edf2f8;font-family:-apple-system,sans-serif;}</style>
+</head><body><h2>Bot Swarm Core Audit Inspector</h2><p>Read-only audit log view hosted from compiled Core assets.</p></body></html>"#;
+
+/// Serves compiled-in trusted HTML assets exclusively to matching Core window labels.
+///
+/// Never reads from `packages/local/` (`SEC-S3`).
+pub fn resolve_trusted_asset(rel_path: &str, window_label: &str) -> Result<SkinAssetResponse> {
+    let trimmed = rel_path.trim_start_matches('/');
+    match (window_label, trimmed) {
+        (TRUSTED_WINDOW_APPROVAL, "" | "index.html" | "approval.html") => Ok(SkinAssetResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            csp: SKIN_CSP,
+            body: APPROVAL_HTML.as_bytes().to_vec(),
+        }),
+        (TRUSTED_WINDOW_PALETTE, "" | "index.html" | "palette.html") => Ok(SkinAssetResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            csp: SKIN_CSP,
+            body: PALETTE_HTML.as_bytes().to_vec(),
+        }),
+        (TRUSTED_WINDOW_AUDIT, "" | "index.html" | "audit.html") => Ok(SkinAssetResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            csp: SKIN_CSP,
+            body: AUDIT_HTML.as_bytes().to_vec(),
+        }),
+        (TRUSTED_WINDOW_APPROVAL | TRUSTED_WINDOW_PALETTE | TRUSTED_WINDOW_AUDIT, other) => {
+            Err(DesktopError::NotFound(format!(
+                "trusted core asset `{other}` not found"
+            )))
+        }
+        _ => Err(DesktopError::UntrustedWindowCaller {
+            label: window_label.to_owned(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_assets_reject_main_skin_and_serve_core_windows() {
+        let err = resolve_trusted_asset("approval.html", "main-skin")
+            .expect_err("main-skin must not read core-approval assets");
+        assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
+
+        let approval = resolve_trusted_asset("approval.html", TRUSTED_WINDOW_APPROVAL)
+            .expect("core-approval must load embedded approval.html");
+        assert_eq!(approval.status, 200);
+        assert!(String::from_utf8_lossy(&approval.body).contains("Core Security Approval Queue"));
+
+        let palette = resolve_trusted_asset("palette.html", TRUSTED_WINDOW_PALETTE)
+            .expect("core-palette must load embedded palette.html");
+        assert_eq!(palette.status, 200);
+        assert!(String::from_utf8_lossy(&palette.body).contains("Command Palette"));
+    }
+}

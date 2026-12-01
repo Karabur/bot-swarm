@@ -1,0 +1,29 @@
+id = "bundled.skin-iron-hud"
+name = "Iron HUD"
+description = "Transparent frameless floating polygon-hit-tested HUD skin."
+kind = "skin"
+version = "0.1.0"
+api_version = 1
+entry = "index.html"
+form_factors = ["desktop"]
+
+[window]
+transparent = true
+decorations = false
+always_on_top = true
+polygon_hit_test = true
+click_through_transparent = true
+width = 300
+height = 360
+default_size = [300, 360]
+
+[settings.eye_idle_color]
+type = "string"
+label = "Idle Eye Glow Color"
+description = "Hex color used for helmet eye glow when all bots are idle."
+default = "#38bdf8"
+
+[permissions]
+exec = []
+net = []
+fs = []

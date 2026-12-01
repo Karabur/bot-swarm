@@ -2,13 +2,20 @@
   "name": "bot-swarm",
   "private": true,
   "version": "0.1.0",
+  "type": "module",
   "workspaces": [
     "packages/*",
-    "packages/bundled/*",
-    "apps/*"
+    "packages/bundled/*"
   ],
   "scripts": {
-    "build": "echo \"No frontend packages built yet\"",
-    "typecheck": "echo \"No frontend packages to typecheck yet\""
+    "build": "npm run build --workspace=@bot-swarm/skin-sdk",
+    "typecheck": "tsc -b packages/skin-sdk",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "happy-dom": "^17.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
   }
 }

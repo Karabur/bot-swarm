@@ -1,0 +1,695 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  BsActiveSessionsRail,
+  BsBotRoster,
+  BsBotWorkspaceEditor,
+  BsCatalogLauncher,
+  BsChatPane,
+  BsContextMountsManager,
+  BsDrawerHost,
+  BsNodeProjectSwitcher,
+  BsPackageManager,
+  BsPluginSettingsForm,
+  BsSessionInspector,
+  BsWorkflowDagView,
+  DrawerController,
+  SkinSdkClient,
+  WorldStore,
+  registerAllSkinSdkElements,
+  setSkinIpcTransport,
+} from "../src/index.js";
+import { MockIpcTransport, createSampleSnapshot } from "./mock-ipc.js";
+
+describe("@bot-swarm/skin-sdk custom elements", () => {
+  let transport: MockIpcTransport;
+  let client: SkinSdkClient;
+  let store: WorldStore;
+
+  beforeEach(() => {
+    document.body.innerHTML = "";
+    registerAllSkinSdkElements();
+    transport = new MockIpcTransport();
+    setSkinIpcTransport(transport);
+    client = new SkinSdkClient(transport);
+    store = new WorldStore(client);
+    store.loadSnapshot(createSampleSnapshot());
+  });
+
+  it("renders <bs-chat-pane> safely against XSS, supports @bot autocomplete, send, and spin off task", async () => {
+    transport.onInvoke("chat_send_message", (args) => ({
+      session_id: "sess_chat_1",
+      message: {
+        msg_id: "m_user",
+        sender_kind: "user",
+        sender_id: "user",
+        body: String(args?.body ?? ""),
+        created_at_ms: 100,
+      },
+      reply: {
+        msg_id: "m_bot",
+        sender_kind: "bot",
+        sender_id: "bot_main",
+        sender_name: "Main",
+        body: 'Here is a fix:\n```ts\nconst x = 1;\n```\n<script>window.__xss=1</script> [bad](javascript:alert(1))',
+        created_at_ms: 101,
+      },
+    }));
+    transport.onInvoke("session_spawn_task", (args) => ({
+      id: "sess_spawned_1",
+      kind: "task",
+      node_id: "node_local",
+      project_id: "proj_acme",
+      bot_id: "bot_main",
+      title: String(args?.title ?? ""),
+      state: "queued",
+      activity: "idle",
+      dag_steps: [],
+      created_at_ms: 200,
+      updated_at_ms: 200,
+    }));
+
+    const chat = new BsChatPane();
+    chat.store = store;
+    chat.client = client;
+    chat.mode = "dm";
+    chat.botId = "bot_main";
+    chat.projectId = "proj_acme";
+    document.body.appendChild(chat);
+
+    const input = chat.shadowRoot?.querySelector<HTMLTextAreaElement>(
+      '[data-field="chat-input"]',
+    );
+    expect(input).toBeTruthy();
+    if (!input) return;
+
+    // Trigger @bot autocomplete
+    input.value = "Hey @rev";
+    input.dispatchEvent(new Event("input"));
+    const acBtn = chat.shadowRoot?.querySelector<HTMLButtonElement>(
+      '[data-mention-bot="bot_reviewer"]',
+    );
+    expect(acBtn).toBeTruthy();
+    acBtn?.click();
+
+    const updatedInput = chat.shadowRoot?.querySelector<HTMLTextAreaElement>(
+      '[data-field="chat-input"]',
+    );
+    expect(updatedInput?.value).toBe("Hey @reviewer ");
+
+    // Send message
+    const sendBtn = chat.shadowRoot?.querySelector<HTMLButtonElement>(
+      '[data-action="send-chat"]',
+    );
+    sendBtn?.click();
+
+    await vi.waitFor(() => {
+      expect(
+        chat.shadowRoot?.querySelectorAll(".bs-msg").length,
+      ).toBeGreaterThanOrEqual(2);
+    });
+
+    // XSS verification: no <script> tag or javascript: <a> injected
+    expect(chat.shadowRoot?.querySelector("script")).toBeNull();
+    expect(chat.shadowRoot?.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(chat.shadowRoot?.textContent).toContain("<script>window.__xss=1</script>");
+    expect(chat.shadowRoot?.querySelector("pre code")?.textContent).toContain(
+      "const x = 1;",
+    );
+
+    // Spin off task from bot reply
+    const spinBtn = chat.shadowRoot?.querySelector<HTMLButtonElement>(
+      '[data-action="spin-off-task"][data-msg-id="m_bot"]',
+    );
+    expect(spinBtn).toBeTruthy();
+    spinBtn?.click();
+
+    await vi.waitFor(() => {
+      expect(
+        transport.calls.some((c) => c.cmd === "session_spawn_task"),
+      ).toBe(true);
+    });
+
+    // Inline task_callback card
+    chat.appendTaskCallback({
+      task_session_id: "sess_spawned_1",
+      title: "Fix tax",
+      status: "completed",
+      summary: "All tests pass",
+      worktree_branch: "bs/main/fix-tax",
+    });
+    expect(
+      chat.shadowRoot?.querySelector('[data-task-callback="sess_spawned_1"]'),
+    ).toBeTruthy();
+  });
+
+  it("renders <bs-session-inspector> subagent tree, steer/cancel, and worktree diff/merge", async () => {
+    transport.onInvoke("worktree_get_diff", () => ({
+      session_id: "sess_task_1",
+      branch: "bs/main/billing-tax-fix",
+      diff_text: "--- a/tax.rs\n+++ b/tax.rs\n+round_half_up()",
+    }));
+    transport.onInvoke("worktree_merge", () => ({
+      session_id: "sess_task_1",
+      merged: true,
+      target_branch: "main",
+      commit_sha: "abc1234",
+    }));
+
+    const inspector = new BsSessionInspector();
+    inspector.store = store;
+    inspector.client = client;
+    inspector.sessionId = "sess_task_1";
+    document.body.appendChild(inspector);
+
+    // Subagent tree
+    expect(
+      inspector.shadowRoot?.querySelector('[data-subagent-id="sub_root"]'),
+    ).toBeTruthy();
+    expect(
+      inspector.shadowRoot?.querySelector('[data-subagent-id="sub_child"]'),
+    ).toBeTruthy();
+
+    // Embedded DAG
+    expect(
+      inspector.shadowRoot?.querySelector("bs-workflow-dag-view"),
+    ).toBeTruthy();
+
+    // Steer
+    const steerInput = inspector.shadowRoot?.querySelector<HTMLInputElement>(
+      '[data-field="steer-input"]',
+    );
+    if (steerInput) {
+      steerInput.value = "Focus on edge cases";
+      steerInput.dispatchEvent(new Event("input"));
+    }
+    inspector.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="steer-session"]')
+      ?.click();
+    await vi.waitFor(() => {
+      expect(transport.calls.find((c) => c.cmd === "session_steer")?.args).toEqual(
+        {
+          session_id: "sess_task_1",
+          instruction: "Focus on edge cases",
+        },
+      );
+    });
+
+    // Cancel
+    inspector.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="cancel-session"]')
+      ?.click();
+    await vi.waitFor(() => {
+      expect(
+        transport.calls.find((c) => c.cmd === "session_cancel")?.args,
+      ).toEqual({ session_id: "sess_task_1" });
+    });
+
+    // Diff & Merge
+    inspector.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="load-diff"]')
+      ?.click();
+    await vi.waitFor(() => {
+      expect(
+        inspector.shadowRoot?.querySelector('[data-testid="worktree-diff"]')
+          ?.textContent,
+      ).toContain("round_half_up()");
+    });
+
+    inspector.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="merge-worktree"]')
+      ?.click();
+    await vi.waitFor(() => {
+      expect(
+        inspector.shadowRoot?.querySelector('[data-testid="merge-status"]')
+          ?.textContent,
+      ).toContain("Merged into main");
+    });
+  });
+
+  it("renders <bs-catalog-launcher> for all LaunchParamField types and calls catalog_launch", async () => {
+    transport.onInvoke("catalog_list", () => [
+      {
+        catalog: {
+          catalog_id: "workflows",
+          plugin_id: "plugin-workflows",
+          title: "Workflows",
+          launch_schema: [
+            { name: "project", label: "Project", kind: "project", required: true },
+            { name: "bot", label: "Bot", kind: "bot", required: true },
+            {
+              name: "isolate_worktree",
+              label: "Isolate Worktree",
+              kind: "boolean",
+              required: false,
+              default: true,
+            },
+          ],
+        },
+        items: [
+          {
+            id: "post-merge-verify",
+            title: "Post Merge Verify",
+            description: "Runs verification DAG",
+            inputs: [
+              { name: "prompt", label: "Prompt", kind: "prompt", required: true },
+              { name: "files", label: "Files", kind: "file_list", required: false },
+              {
+                name: "context",
+                label: "Context Items",
+                kind: "context_items",
+                required: false,
+              },
+              {
+                name: "mode",
+                label: "Mode",
+                kind: "select",
+                options: ["fast", "thorough"],
+                required: true,
+              },
+              { name: "tag", label: "Tag", kind: "text", required: false },
+              { name: "retries", label: "Retries", kind: "number", required: false, default: 2 },
+            ],
+          },
+        ],
+      },
+    ]);
+    transport.onInvoke("catalog_launch", () => ({
+      session_id: "sess_wf_1",
+      workflow_run_id: "wfr_1",
+      status: "started",
+    }));
+
+    const launcher = new BsCatalogLauncher();
+    launcher.store = store;
+    launcher.client = client;
+    document.body.appendChild(launcher);
+
+    await vi.waitFor(() => {
+      expect(
+        launcher.shadowRoot?.querySelector('[data-field-name="prompt"]'),
+      ).toBeTruthy();
+    });
+
+    for (const kind of [
+      "project",
+      "bot",
+      "boolean",
+      "prompt",
+      "file_list",
+      "context_items",
+      "select",
+      "text",
+      "number",
+    ]) {
+      expect(
+        launcher.shadowRoot?.querySelector(`[data-field-kind="${kind}"]`),
+      ).toBeTruthy();
+    }
+
+    const promptEl = launcher.shadowRoot?.querySelector<HTMLTextAreaElement>(
+      '[data-input="prompt"]',
+    );
+    if (promptEl) {
+      promptEl.value = "Verify PR #42";
+      promptEl.dispatchEvent(new Event("input"));
+    }
+    const filesEl = launcher.shadowRoot?.querySelector<HTMLInputElement>(
+      '[data-input="files"]',
+    );
+    if (filesEl) {
+      filesEl.value = "src/main.rs, tests/tax.rs";
+      filesEl.dispatchEvent(new Event("input"));
+    }
+
+    launcher.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="launch-catalog-item"]')
+      ?.click();
+
+    await vi.waitFor(() => {
+      const launchCall = transport.calls.find(
+        (c) => c.cmd === "catalog_launch",
+      );
+      expect(launchCall?.args).toMatchObject({
+        catalog_id: "workflows",
+        item_id: "post-merge-verify",
+        params: {
+          project: "proj_acme",
+          bot: "bot_main",
+          isolate_worktree: true,
+          prompt: "Verify PR #42",
+          files: ["src/main.rs", "tests/tax.rs"],
+          mode: "fast",
+          retries: 2,
+        },
+      });
+    });
+  });
+
+  it("renders <bs-workflow-dag-view> SVG for branched & looping steps", () => {
+    const dag = new BsWorkflowDagView();
+    dag.store = store;
+    dag.steps = [
+      { step_id: "init", label: "Init", status: "completed", depends_on: [], iteration: 1 },
+      { step_id: "lint", label: "Lint", status: "completed", depends_on: ["init"], iteration: 1 },
+      { step_id: "test", label: "Test Loop", status: "running", depends_on: ["init"], iteration: 3 },
+      { step_id: "ship", label: "Ship", status: "pending", depends_on: ["lint", "test"], iteration: 0 },
+    ];
+    document.body.appendChild(dag);
+
+    const svg = dag.shadowRoot?.querySelector("svg");
+    expect(svg).toBeTruthy();
+    expect(dag.shadowRoot?.querySelectorAll(".bs-dag-node")).toHaveLength(4);
+    expect(dag.shadowRoot?.querySelector('[data-edge="init->lint"]')).toBeTruthy();
+    expect(dag.shadowRoot?.querySelector('[data-edge="test->ship"]')).toBeTruthy();
+    expect(dag.shadowRoot?.querySelector('[data-loop-step="test"]')).toBeTruthy();
+  });
+
+  it("loads and saves <bs-bot-workspace-editor> and supports adding [[triggers]]", async () => {
+    transport.onInvoke("bot_read_workspace", () => ({
+      bot_id: "bot_main",
+      soul_md: "# Soul",
+      agents_md: "# Agents",
+      bot_toml: 'name = "Main"\nharness = "claude"\nmax_concurrent_sessions = 4\n',
+      manifest: {
+        id: "bot_main",
+        name: "Main",
+        harness: "claude",
+        max_concurrent_sessions: 4,
+        triggers: [],
+        allowed_secrets: [],
+      },
+      memory_entries: [{ name: "notes.md", content: "Remember tax rules" }],
+    }));
+    transport.onInvoke("bot_save_workspace", () => ({
+      saved: true,
+      config_hash: "sha256:1234567890abcdef",
+    }));
+
+    const editor = new BsBotWorkspaceEditor();
+    editor.store = store;
+    editor.client = client;
+    editor.botId = "bot_main";
+    document.body.appendChild(editor);
+
+    await vi.waitFor(() => {
+      const ta = editor.shadowRoot?.querySelector<HTMLTextAreaElement>(
+        '[data-editor-tab="soul"]',
+      );
+      expect(ta?.value).toBe("# Soul");
+    });
+
+    const soulTa = editor.shadowRoot?.querySelector<HTMLTextAreaElement>(
+      '[data-editor-tab="soul"]',
+    );
+    if (soulTa) {
+      soulTa.value = "# Updated Soul";
+      soulTa.dispatchEvent(new Event("input"));
+    }
+
+    // Switch to triggers tab and add trigger
+    editor.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-tab="triggers"]')
+      ?.click();
+    editor.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="add-trigger"]')
+      ?.click();
+
+    editor.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="save-workspace"]')
+      ?.click();
+
+    await vi.waitFor(() => {
+      const saveCall = transport.calls.find(
+        (c) => c.cmd === "bot_save_workspace",
+      );
+      expect(saveCall?.args?.soul_md).toBe("# Updated Soul");
+      expect(String(saveCall?.args?.bot_toml)).toContain("[[triggers]]");
+    });
+  });
+
+  it("renders <bs-plugin-settings-form> and saves values", async () => {
+    transport.onInvoke("plugin_save_settings", () => ({ saved: true }));
+
+    const form = new BsPluginSettingsForm();
+    form.store = store;
+    form.client = client;
+    form.pluginId = "skin-classic";
+    form.schema = {
+      theme_mode: {
+        type: "select",
+        label: "Theme",
+        options: ["dark", "light"],
+        default: "dark",
+      },
+      poll_ms: {
+        type: "integer",
+        label: "Poll MS",
+        default: 500,
+      },
+      compact: {
+        type: "boolean",
+        label: "Compact",
+        default: false,
+      },
+    };
+    document.body.appendChild(form);
+
+    const chk = form.shadowRoot?.querySelector<HTMLInputElement>(
+      '[data-setting-input="compact"]',
+    );
+    if (chk) {
+      chk.checked = true;
+      chk.dispatchEvent(new Event("change"));
+    }
+
+    form.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="save-settings"]')
+      ?.click();
+
+    await vi.waitFor(() => {
+      const saveCall = transport.calls.find(
+        (c) => c.cmd === "plugin_save_settings",
+      );
+      expect(saveCall?.args).toEqual({
+        plugin_id: "skin-classic",
+        values: {
+          theme_mode: "dark",
+          poll_ms: 500,
+          compact: true,
+        },
+      });
+    });
+  });
+
+  it("controls <bs-drawer-host> via DrawerController and Escape key", () => {
+    const host = new BsDrawerHost();
+    host.store = store;
+    host.client = client;
+    document.body.appendChild(host);
+
+    const drawer = new DrawerController(host, store, client);
+    drawer.openBotChat("bot_main", { projectId: "proj_acme" });
+    expect(host.state).toMatchObject({ open: true, kind: "bot_chat" });
+    expect(host.shadowRoot?.querySelector("bs-chat-pane")).toBeTruthy();
+
+    drawer.openSessionInspector("sess_task_1");
+    expect(host.state.kind).toBe("session_inspector");
+
+    drawer.openWorkflowLauncher("proj_acme");
+    expect(host.state.kind).toBe("workflow_launcher");
+
+    drawer.openBotEditor("bot_main");
+    expect(host.state.kind).toBe("bot_editor");
+
+    drawer.openContextManager("proj_acme");
+    expect(host.state.kind).toBe("context_manager");
+
+    drawer.openPackageManager();
+    expect(host.state.kind).toBe("package_manager");
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(host.state.open).toBe(false);
+  });
+
+  it("supports switcher, context mounts, roster, and package manager graduation/PR", async () => {
+    transport.onInvoke("project_save_manifest", (args) => ({
+      saved: true,
+      project_id: (args?.manifest as { project_id: string }).project_id,
+    }));
+    transport.onInvoke("package_list_all", () => [
+      {
+        id: "skin-classic-dashboard",
+        name: "Classic Dashboard",
+        kind: "skin",
+        version: "0.1.0",
+        layer: "local",
+        upgrade_status: {
+          status: "graduation_ready",
+          package_id: "skin-classic-dashboard",
+          local_hash: "abc",
+          bundled_hash: "abc",
+        },
+        snapshots: [{ snapshot_id: "snap_1", created_at_ms: 100 }],
+      },
+    ]);
+    transport.onInvoke("package_graduate_override", () => ({
+      graduated: true,
+      package_id: "skin-classic-dashboard",
+    }));
+    transport.onInvoke("package_submit_upstream_pr", () => ({
+      fork_owner: "alice",
+      branch_name: "contrib/skin-classic-dashboard",
+      commit_sha: "deadbeef",
+      pr_number: 17,
+      pr_url: "https://github.com/bot-swarm/packages/pull/17",
+    }));
+
+    const switcher = new BsNodeProjectSwitcher();
+    switcher.store = store;
+    switcher.client = client;
+    document.body.appendChild(switcher);
+    expect(
+      switcher.shadowRoot?.querySelector('[data-node-id="node_local"]'),
+    ).toBeTruthy();
+
+    const roster = new BsBotRoster();
+    roster.store = store;
+    roster.client = client;
+    document.body.appendChild(roster);
+    expect(
+      roster.shadowRoot?.querySelector('[data-bot-id="bot_main"]'),
+    ).toBeTruthy();
+
+    const mounts = new BsContextMountsManager();
+    mounts.store = store;
+    mounts.client = client;
+    mounts.projectId = "proj_acme";
+    document.body.appendChild(mounts);
+    const pathInp = mounts.shadowRoot?.querySelector<HTMLInputElement>(
+      '[data-mount-field="path"]',
+    );
+    if (pathInp) {
+      pathInp.value = "/Users/dev/acme";
+      pathInp.dispatchEvent(new Event("input"));
+    }
+    mounts.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="add-mount"]')
+      ?.click();
+    mounts.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="save-mounts"]')
+      ?.click();
+
+    await vi.waitFor(() => {
+      expect(
+        transport.calls.some((c) => c.cmd === "project_save_manifest"),
+      ).toBe(true);
+    });
+
+    const pkgMgr = new BsPackageManager();
+    pkgMgr.store = store;
+    pkgMgr.client = client;
+    document.body.appendChild(pkgMgr);
+
+    await vi.waitFor(() => {
+      expect(
+        pkgMgr.shadowRoot?.querySelector('[data-testid="graduation-banner"]'),
+      ).toBeTruthy();
+    });
+
+    pkgMgr.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="graduate-override"]')
+      ?.click();
+    await vi.waitFor(() => {
+      expect(
+        transport.calls.some((c) => c.cmd === "package_graduate_override"),
+      ).toBe(true);
+    });
+
+    pkgMgr.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="open-pr-form"]')
+      ?.click();
+    pkgMgr.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="submit-upstream-pr"]')
+      ?.click();
+    await vi.waitFor(() => {
+      expect(
+        transport.calls.some((c) => c.cmd === "package_submit_upstream_pr"),
+      ).toBe(true);
+    });
+  });
+
+  it("supports <bs-active-sessions-rail>, group chat mode, and remaining SkinSdkClient IPC methods", async () => {
+    transport.onInvoke("group_chat_post", () => ({
+      msg_id: "gmsg_1",
+      woken_bots: ["bot_reviewer"],
+      paused_for_turn_limit: false,
+    }));
+    transport.onInvoke("skin_list_available", () => [
+      {
+        id: "skin-classic-dashboard",
+        name: "Classic Dashboard",
+        version: "0.1.0",
+        layer: "bundled",
+        active: true,
+      },
+    ]);
+
+    const rail = new BsActiveSessionsRail();
+    rail.store = store;
+    rail.client = client;
+    rail.projectId = "proj_acme";
+    document.body.appendChild(rail);
+
+    const selected = vi.fn();
+    rail.addEventListener("bs-session-select", selected);
+    const sessBtn = rail.shadowRoot?.querySelector<HTMLButtonElement>(
+      '[data-session-id="sess_task_1"]',
+    );
+    expect(sessBtn).toBeTruthy();
+    sessBtn?.click();
+    expect(selected).toHaveBeenCalledTimes(1);
+
+    const groupChat = new BsChatPane();
+    groupChat.store = store;
+    groupChat.client = client;
+    groupChat.mode = "group";
+    groupChat.projectId = "proj_acme";
+    groupChat.channelId = "engineering";
+    document.body.appendChild(groupChat);
+
+    const input = groupChat.shadowRoot?.querySelector<HTMLTextAreaElement>(
+      '[data-field="chat-input"]',
+    );
+    if (input) {
+      input.value = "Check @reviewer please";
+      input.dispatchEvent(new Event("input"));
+    }
+    groupChat.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="send-chat"]')
+      ?.click();
+
+    await vi.waitFor(() => {
+      expect(transport.calls.find((c) => c.cmd === "group_chat_post")?.args).toEqual({
+        channel_id: "engineering",
+        project_id: "proj_acme",
+        body: "Check @reviewer please",
+      });
+    });
+
+    await client.skin_set_hit_regions({ polygons: [[[0, 0], [100, 0], [100, 100]]] });
+    const skins = await client.skin_list_available();
+    expect(skins[0].id).toBe("skin-classic-dashboard");
+    await client.skin_activate({ skin_id: "skin-classic-dashboard" });
+    await client.package_import_zip({ filename: "custom.zip", bytes_base64: "UEs=" });
+    await client.package_rollback({ package_id: "skin-classic-dashboard" });
+    expect(transport.calls.map((c) => c.cmd)).toEqual(
+      expect.arrayContaining([
+        "skin_set_hit_regions",
+        "skin_list_available",
+        "skin_activate",
+        "package_import_zip",
+        "package_rollback",
+      ]),
+    );
+  });
+});

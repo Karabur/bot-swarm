@@ -1,0 +1,196 @@
+//! Bot Swarm desktop host library (`bs-desktop`).
+//!
+//! All subsystems (`state`, `skin_protocol`, `ipc_commands`, `hit_test`, `window_manager`,
+//! `tray`, and `trusted_ui`) are cleanly decoupled so they can be thoroughly tested without
+//! opening an OS GUI window.
+
+pub mod error;
+pub mod hit_test;
+pub mod ipc_commands;
+pub mod skin_protocol;
+pub mod state;
+pub mod tray;
+pub mod trusted_ui;
+pub mod window_manager;
+
+pub use error::{DesktopError, Result};
+pub use state::{DesktopHostState, DEFAULT_SKIN_ID};
+
+use crate::ipc_commands::ensure_trusted_approval_caller;
+use crate::skin_protocol::{error_to_http_response, resolve_skin_request_for_window};
+use crate::trusted_ui::approval_window::open_or_focus_approval_window;
+use crate::trusted_ui::{resolve_trusted_asset, TRUSTED_WINDOW_APPROVAL};
+use crate::window_manager::{
+    clamp_main_window_if_needed, open_or_recreate_main_skin_window, EVENT_WORLD_DELTA,
+};
+use bs_proto::WorldDelta;
+use bs_storage::AppPaths;
+use std::path::PathBuf;
+use tauri::{Emitter, Manager, WindowEvent};
+
+/// Resolves the default `packages/skin-sdk/dist` directory relative to the `.app/Contents/Resources`
+/// bundle, the crate manifest directory, or `./dist`.
+pub fn resolve_default_sdk_dist_dir() -> PathBuf {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(macos_dir) = exe_path.parent() {
+            let bundled_sdk = macos_dir.join("..").join("Resources").join("skin-sdk");
+            if bundled_sdk.is_dir() {
+                return bundled_sdk;
+            }
+        }
+    }
+    let manifest_sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("packages")
+        .join("skin-sdk")
+        .join("dist");
+    if manifest_sdk.is_dir() {
+        return manifest_sdk;
+    }
+    PathBuf::from("packages/skin-sdk/dist")
+}
+
+/// Builds and launches the Tauri v2 macOS desktop daemon (`FR-U1`, `T6.1`–`T6.4`).
+pub fn run_desktop_app() -> anyhow::Result<()> {
+    let paths = AppPaths::default_home()?;
+    let sdk_dist_dir = resolve_default_sdk_dist_dir();
+
+    tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("skin", |ctx, request, responder| {
+            let uri = request.uri().to_string();
+            let window_label = ctx.webview_label().to_owned();
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<DesktopHostState>();
+                let active_dir = state.active_skin_dir();
+                let sdk_dir = state.sdk_dist_dir.clone();
+                let resp = match resolve_skin_request_for_window(
+                    &uri,
+                    &window_label,
+                    &active_dir,
+                    &sdk_dir,
+                ) {
+                    Ok(asset) => asset.into_http_response(),
+                    Err(err) => error_to_http_response(&err),
+                };
+                responder.respond(resp);
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol("core-approval", |ctx, request, responder| {
+            let window_label = ctx.webview_label().to_owned();
+            let rel_path = request.uri().path().to_owned();
+            let resp = match ensure_trusted_approval_caller(&window_label).and_then(|()| {
+                resolve_trusted_asset(
+                    if rel_path.is_empty() || rel_path == "/" {
+                        "approval.html"
+                    } else {
+                        &rel_path
+                    },
+                    TRUSTED_WINDOW_APPROVAL,
+                )
+            }) {
+                Ok(asset) => asset.into_http_response(),
+                Err(err) => error_to_http_response(&err),
+            };
+            responder.respond(resp);
+        })
+        .invoke_handler(tauri::generate_handler![
+            ipc_commands::world_get_snapshot,
+            ipc_commands::chat_send_message,
+            ipc_commands::group_chat_post,
+            ipc_commands::session_spawn_task,
+            ipc_commands::session_steer,
+            ipc_commands::session_cancel,
+            ipc_commands::worktree_get_diff,
+            ipc_commands::worktree_merge,
+            ipc_commands::catalog_list,
+            ipc_commands::catalog_launch,
+            ipc_commands::bot_read_workspace,
+            ipc_commands::bot_save_workspace,
+            ipc_commands::project_save_manifest,
+            ipc_commands::plugin_get_settings,
+            ipc_commands::plugin_save_settings,
+            ipc_commands::skin_set_hit_regions,
+            ipc_commands::skin_list_available,
+            ipc_commands::skin_activate,
+            ipc_commands::package_list_all,
+            ipc_commands::package_import_zip,
+            ipc_commands::package_rollback,
+            ipc_commands::package_graduate_override,
+            ipc_commands::package_submit_upstream_pr,
+            ipc_commands::approval_list_pending,
+            ipc_commands::approval_resolve,
+        ])
+        .on_window_event(|window, event| {
+            if window.label() == "main-skin" {
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        // Keep Rust daemon & tray alive when closing the main skin window (`FR-U1`).
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    WindowEvent::ScaleFactorChanged { .. } => {
+                        if let Some(wv) = window.app_handle().get_webview_window("main-skin") {
+                            clamp_main_window_if_needed(&wv);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .setup(move |app| {
+            let host_state = tauri::async_runtime::block_on(DesktopHostState::init(
+                paths.clone(),
+                sdk_dist_dir.clone(),
+            ))?;
+
+            let mut delta_rx = host_state.world_hub.subscribe();
+            let hit_test_state = std::sync::Arc::clone(&host_state.hit_test_state);
+            let active_skin_id = host_state.active_skin_id();
+            let manifest = host_state
+                .resolve_skin_manifest(&active_skin_id)
+                .ok()
+                .flatten();
+
+            app.manage(host_state);
+
+            let app_handle = app.handle().clone();
+            {
+                let state = app_handle.state::<DesktopHostState>();
+                tray::setup_system_tray(&app_handle, state.inner())?;
+            }
+
+            let _poller = hit_test::spawn_cursor_hit_test_poller(
+                app_handle.clone(),
+                hit_test_state.clone(),
+            );
+
+            // Forward live WorldDelta events to the active skin & pop open core-approval:// on requests.
+            let delta_app = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(delta) = delta_rx.recv().await {
+                    if matches!(delta, WorldDelta::ApprovalRequested { .. }) {
+                        let _ = open_or_focus_approval_window(&delta_app);
+                    }
+                    if let Some(win) = delta_app.get_webview_window("main-skin") {
+                        let _ = win.emit(EVENT_WORLD_DELTA, &delta);
+                    }
+                }
+            });
+
+            if let Err(err) = open_or_recreate_main_skin_window(
+                &app_handle,
+                manifest.as_ref(),
+                &hit_test_state,
+                None,
+            ) {
+                tracing::warn!(error = %err, "initial main-skin window creation deferred");
+            }
+
+            Ok(())
+        })
+        .run(tauri::generate_context!())?;
+
+    Ok(())
+}

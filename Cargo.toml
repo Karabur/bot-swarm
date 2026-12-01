@@ -10,6 +10,7 @@ members = [
     "crates/bs-plugins",
     "crates/bs-core",
     "crates/bs-federation",
+    "apps/bs-desktop",
     "apps/bs-headless",
 ]
 
@@ -72,6 +73,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 rquickjs = { version = "0.8", features = ["futures", "loader"] }
 semver = { version = "1", features = ["serde"] }
 subtle = "2"
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+tauri-build = { version = "2", features = [] }
 tempfile = "3"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tower = { version = "0.5", features = ["util"] }

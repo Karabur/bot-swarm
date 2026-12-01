@@ -1,0 +1,77 @@
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bs-bg, #0f1117);
+  color: var(--bs-text, #eef1f7);
+  font-family: var(--bs-font-sans, sans-serif);
+}
+
+#app {
+  height: 100%;
+}
+
+.dash-shell {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  height: 100vh;
+  gap: 10px;
+  padding: 12px;
+  box-sizing: border-box;
+}
+
+.dash-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--bs-surface, #171a23);
+  border: 1px solid var(--bs-border, #2c3344);
+  border-radius: var(--bs-radius, 8px);
+}
+
+.dash-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.dash-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dash-btn {
+  appearance: none;
+  background: var(--bs-surface-elevated, #1f2430);
+  color: var(--bs-text, #eef1f7);
+  border: 1px solid var(--bs-border, #2c3344);
+  border-radius: calc(var(--bs-radius, 8px) - 2px);
+  padding: 6px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.dash-btn:hover {
+  border-color: var(--bs-accent, #5b8cff);
+}
+
+.dash-grid {
+  display: grid;
+  grid-template-columns: 300px 1fr 320px;
+  gap: 10px;
+  min-height: 0;
+}
+
+.dash-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow-y: auto;
+}

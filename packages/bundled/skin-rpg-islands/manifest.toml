@@ -1,0 +1,20 @@
+id = "bundled.skin-rpg-islands"
+name = "RPG Islands"
+description = "2D Canvas spatial RPG Islands showcase skin powered by @bot-swarm/skin-sdk drawers."
+kind = "skin"
+version = "0.1.0"
+api_version = 1
+entry = "index.html"
+form_factors = ["desktop"]
+
+[window]
+transparent = false
+decorations = true
+width = 1320
+height = 860
+default_size = [1320, 860]
+
+[permissions]
+exec = []
+net = []
+fs = []

@@ -1,0 +1,229 @@
+import {
+  BsDrawerHost,
+  createSkinSdk,
+  type ContextMountSpec,
+  type ProjectId,
+  type SkinSdkHandle,
+} from "@bot-swarm/skin-sdk";
+import {
+  RpgWorldCanvas,
+  computeWorldLayout,
+  type WorldRenderEntity,
+} from "./world-canvas.js";
+
+export interface RpgIslandsOptions {
+  sdk?: SkinSdkHandle;
+  autoConnect?: boolean;
+  mountsByProject?: Record<string, ContextMountSpec[]>;
+}
+
+export interface RpgIslandsController {
+  sdk: SkinSdkHandle;
+  worldCanvas: RpgWorldCanvas;
+  selectProject(projectId: ProjectId): void;
+  activateEntity(entity: WorldRenderEntity): void;
+  destroy(): void;
+}
+
+/** Mounts the spatial 2D Canvas RPG Islands showcase skin driven by `WorldStore` and `@bot-swarm/skin-sdk`. */
+export function mountRpgIslands(
+  container: HTMLElement,
+  opts?: RpgIslandsOptions,
+): RpgIslandsController {
+  const sdk = opts?.sdk ?? createSkinSdk();
+  const { store, client, drawer } = sdk;
+
+  let activeProjectId: ProjectId | undefined = store.getProjects()[0]?.id;
+  const mountsByProject = opts?.mountsByProject ?? {};
+
+  const shell = document.createElement("div");
+  shell.className = "rpg-shell";
+
+  const bar = document.createElement("header");
+  bar.className = "rpg-island-bar";
+
+  const islandsTabs = document.createElement("div");
+  islandsTabs.className = "rpg-islands-tabs";
+
+  const quickActions = document.createElement("div");
+  quickActions.className = "rpg-quick-actions";
+
+  const addQuickBtn = (label: string, action: string, fn: () => void): void => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "rpg-btn";
+    btn.textContent = label;
+    btn.dataset.action = action;
+    btn.addEventListener("click", fn);
+    quickActions.appendChild(btn);
+  };
+
+  addQuickBtn("Quest Board", "open-quest-board", () => {
+    drawer.openWorkflowLauncher(activeProjectId);
+  });
+  addQuickBtn("Portals", "open-portals", () => {
+    drawer.openContextManager(activeProjectId ?? "proj_default");
+  });
+  addQuickBtn("Hero Sheet", "open-hero-editor", () => {
+    const botId = store.getBots(activeProjectId)[0]?.id ?? "bot_main";
+    drawer.openBotEditor(botId);
+  });
+  addQuickBtn("Packages", "open-packages", () => {
+    drawer.openPackageManager();
+  });
+
+  bar.append(islandsTabs, quickActions);
+
+  const stage = document.createElement("main");
+  stage.className = "rpg-stage";
+  const canvas = document.createElement("canvas");
+  canvas.className = "rpg-canvas";
+  canvas.width = 1280;
+  canvas.height = 760;
+
+  const tooltip = document.createElement("div");
+  tooltip.className = "rpg-tooltip";
+  stage.append(canvas, tooltip);
+
+  const drawerHost =
+    drawer.host instanceof BsDrawerHost ? drawer.host : new BsDrawerHost();
+  drawerHost.store = store;
+  drawerHost.client = client;
+
+  shell.append(bar, stage, drawerHost);
+  container.replaceChildren(shell);
+
+  const initialLayout = computeWorldLayout(
+    store.getSnapshot(),
+    activeProjectId,
+    activeProjectId ? mountsByProject[activeProjectId] ?? [] : [],
+  );
+  const worldCanvas = new RpgWorldCanvas(canvas, initialLayout);
+
+  const activateEntity = (entity: WorldRenderEntity): void => {
+    switch (entity.kind) {
+      case "command_tent": {
+        const botId = store.getBots(activeProjectId)[0]?.id ?? "bot_main";
+        drawer.openBotChat(botId, { projectId: activeProjectId });
+        break;
+      }
+      case "hero": {
+        if (entity.botId) {
+          drawer.openBotChat(entity.botId, { projectId: activeProjectId });
+        }
+        break;
+      }
+      case "quest_board": {
+        drawer.openWorkflowLauncher(activeProjectId);
+        break;
+      }
+      case "portal": {
+        drawer.openContextManager(activeProjectId ?? "proj_default");
+        break;
+      }
+      case "monster":
+      case "watchtower":
+      case "minion": {
+        if (entity.sessionId) {
+          drawer.openSessionInspector(entity.sessionId);
+        }
+        break;
+      }
+    }
+  };
+
+  const renderIslandTabs = (): void => {
+    const projects = store.getProjects();
+    if (!activeProjectId && projects.length > 0) {
+      activeProjectId = projects[0].id;
+    }
+    const buttons: HTMLElement[] = [];
+    for (const proj of projects) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "rpg-btn";
+      btn.dataset.islandProjectId = proj.id;
+      btn.dataset.active = String(proj.id === activeProjectId);
+      btn.textContent = `🏝 ${proj.name}`;
+      btn.addEventListener("click", () => {
+        selectProject(proj.id);
+      });
+      buttons.push(btn);
+    }
+    islandsTabs.replaceChildren(...buttons);
+  };
+
+  const syncWorld = (): void => {
+    renderIslandTabs();
+    const mounts = activeProjectId ? mountsByProject[activeProjectId] ?? [] : [];
+    const layout = computeWorldLayout(
+      store.getSnapshot(),
+      activeProjectId,
+      mounts,
+      canvas.width,
+      canvas.height,
+    );
+    worldCanvas.setLayout(layout);
+    worldCanvas.setTargetFps(store.getPowerThrottle().target_fps);
+  };
+
+  const selectProject = (projectId: ProjectId): void => {
+    activeProjectId = projectId;
+    syncWorld();
+  };
+
+  canvas.addEventListener("click", (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
+    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+    const x = (ev.clientX - rect.left) * scaleX;
+    const y = (ev.clientY - rect.top) * scaleY;
+    const hit = worldCanvas.hitTest(x, y);
+    if (hit) {
+      activateEntity(hit);
+    }
+  });
+
+  canvas.addEventListener("mousemove", (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
+    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+    const x = (ev.clientX - rect.left) * scaleX;
+    const y = (ev.clientY - rect.top) * scaleY;
+    const hit = worldCanvas.hitTest(x, y);
+    if (hit?.intentTooltip) {
+      tooltip.style.display = "block";
+      tooltip.style.left = `${ev.clientX - rect.left + 12}px`;
+      tooltip.style.top = `${ev.clientY - rect.top + 12}px`;
+      tooltip.textContent = hit.intentTooltip;
+    } else {
+      tooltip.style.display = "none";
+    }
+  });
+
+  const unsub = store.subscribe(() => syncWorld());
+  syncWorld();
+  worldCanvas.start();
+
+  if (opts?.autoConnect !== false) {
+    void store.connect();
+  }
+
+  return {
+    sdk,
+    worldCanvas,
+    selectProject,
+    activateEntity,
+    destroy: () => {
+      unsub();
+      worldCanvas.stop();
+    },
+  };
+}
+
+if (typeof document !== "undefined") {
+  const app = document.getElementById("app");
+  if (app) {
+    mountRpgIslands(app);
+  }
+}

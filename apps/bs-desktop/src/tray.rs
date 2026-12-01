@@ -1,0 +1,303 @@
+//! Native OS System Tray safe-mode menu (`T6.3`, `FR-U14`).
+
+use crate::error::{DesktopError, Result};
+use crate::ipc_commands::skin_activate_impl;
+use crate::state::{DesktopHostState, DEFAULT_SKIN_ID};
+use crate::trusted_ui::palette_window::open_or_focus_palette_window;
+use crate::trusted_ui::TRUSTED_WINDOW_AUDIT;
+use crate::window_manager::open_or_recreate_main_skin_window;
+use bs_plugins::{ExtensionKind, OverlayResolver};
+use bs_proto::{BotState, WorldSnapshot};
+use std::fs;
+use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Manager, Wry, WebviewUrl, WebviewWindowBuilder};
+
+const MENU_ID_SHOW: &str = "tray_show";
+const MENU_ID_PALETTE: &str = "tray_palette";
+const MENU_ID_ROLLBACK: &str = "tray_emergency_rollback";
+const MENU_ID_PAUSE: &str = "tray_toggle_pause";
+const MENU_ID_AUDIT: &str = "tray_audit_log";
+const MENU_ID_QUIT: &str = "tray_quit";
+const SKIN_SWITCH_PREFIX: &str = "skin_switch:";
+
+/// Aggregate swarm status displayed in the native system tray tooltip/badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAggregateStatus {
+    Idle,
+    Working,
+    NeedsAttention,
+    Paused,
+}
+
+/// Discovered skin item shown in the native tray *Switch Skin ->* submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkinMenuEntry {
+    pub id: String,
+    pub label: String,
+}
+
+/// Computes the aggregate tray status from [`WorldSnapshot`] and the global pause flag.
+pub fn compute_tray_status(snapshot: &WorldSnapshot, paused: bool) -> TrayAggregateStatus {
+    if paused {
+        return TrayAggregateStatus::Paused;
+    }
+    if snapshot.bots.iter().any(|b| {
+        matches!(
+            b.state,
+            BotState::NeedsInput | BotState::Error | BotState::PendingConfigTrust
+        )
+    }) {
+        return TrayAggregateStatus::NeedsAttention;
+    }
+    if snapshot.bots.iter().any(|b| b.state == BotState::Working) {
+        return TrayAggregateStatus::Working;
+    }
+    TrayAggregateStatus::Idle
+}
+
+/// Returns a human-readable tray tooltip string for `status`.
+pub const fn tray_tooltip_for_status(status: TrayAggregateStatus) -> &'static str {
+    match status {
+        TrayAggregateStatus::Idle => "Bot Swarm — Idle",
+        TrayAggregateStatus::Working => "Bot Swarm — Working",
+        TrayAggregateStatus::NeedsAttention => "Bot Swarm — Needs Attention",
+        TrayAggregateStatus::Paused => "Bot Swarm — Paused",
+    }
+}
+
+/// Discovers skins for the native tray menu, always placing *Classic Dashboard (Safe Default)* first.
+pub fn discover_available_skins(overlay: &OverlayResolver) -> Vec<SkinMenuEntry> {
+    let mut entries = vec![SkinMenuEntry {
+        id: DEFAULT_SKIN_ID.to_owned(),
+        label: "Classic Dashboard (Safe Default)".to_owned(),
+    }];
+
+    if let Ok(all) = overlay.resolve_all() {
+        for pkg in all {
+            if pkg.manifest.kind == ExtensionKind::Skin && pkg.id != DEFAULT_SKIN_ID {
+                let label = pkg.manifest.name.unwrap_or_else(|| pkg.id.clone());
+                entries.push(SkinMenuEntry { id: pkg.id, label });
+            }
+        }
+    }
+
+    entries
+}
+
+/// Emergency recovery action callable directly from the native OS tray even if the active
+/// skin WebView is completely broken (`FR-U14`).
+///
+/// Finds the most recently snapshotted local package (or the active skin), rolls it back via
+/// `PackageSnapshotManager::rollback_latest`, and switches active skin back to
+/// [`DEFAULT_SKIN_ID`] (`bundled.skin-classic-dashboard`).
+pub async fn emergency_rollback_last_local_change(
+    state: &DesktopHostState,
+) -> Result<Option<String>> {
+    let mut candidate_ids = Vec::new();
+    let active = state.active_skin_id();
+    if active != DEFAULT_SKIN_ID {
+        candidate_ids.push(active);
+    }
+    if state.overlay.local_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&state.overlay.local_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        if !name.starts_with('.') && !candidate_ids.iter().any(|id| id == name) {
+                            candidate_ids.push(name.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut latest_pkg: Option<(i64, String)> = None;
+    for pkg_id in candidate_ids {
+        if let Ok(snaps) = state.db.packages().list_snapshots(&pkg_id).await {
+            if let Some(first) = snaps.first() {
+                if latest_pkg
+                    .as_ref()
+                    .is_none_or(|(ts, _)| first.created_at_ms > *ts)
+                {
+                    latest_pkg = Some((first.created_at_ms, pkg_id));
+                }
+            }
+        }
+    }
+
+    let rolled_back_id = if let Some((_, pkg_id)) = latest_pkg {
+        state.snapshots.rollback_latest(&pkg_id).await?;
+        Some(pkg_id)
+    } else {
+        None
+    };
+
+    // Always restore safe default skin if available, or set active_skin_id to DEFAULT_SKIN_ID.
+    if state.overlay.resolve(DEFAULT_SKIN_ID)?.is_some() {
+        let _ = skin_activate_impl(state, DEFAULT_SKIN_ID)?;
+    } else {
+        state.set_active_skin_id(DEFAULT_SKIN_ID.to_owned());
+    }
+
+    Ok(rolled_back_id)
+}
+
+/// Builds the native Tauri tray menu independently of any WebView JavaScript.
+pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu<Wry>> {
+    let show_item = MenuItemBuilder::with_id(MENU_ID_SHOW, "Show Bot Swarm").build(app)?;
+    let palette_item =
+        MenuItemBuilder::with_id(MENU_ID_PALETTE, "Command Palette (Cmd+Shift+Space)").build(app)?;
+
+    let mut skin_sub = SubmenuBuilder::with_id(app, "tray_switch_skin", "Switch Skin");
+    for entry in discover_available_skins(&state.overlay) {
+        let id = format!("{SKIN_SWITCH_PREFIX}{}", entry.id);
+        let item = MenuItemBuilder::with_id(id, entry.label).build(app)?;
+        skin_sub = skin_sub.item(&item);
+    }
+    let skin_submenu = skin_sub.build()?;
+
+    let rollback_item = MenuItemBuilder::with_id(
+        MENU_ID_ROLLBACK,
+        "Emergency: Rollback Last Local Change",
+    )
+    .build(app)?;
+
+    let pause_label = if state.is_paused() {
+        "Resume All Bots & Triggers"
+    } else {
+        "Pause All Bots & Triggers"
+    };
+    let pause_item = MenuItemBuilder::with_id(MENU_ID_PAUSE, pause_label).build(app)?;
+    let audit_item = MenuItemBuilder::with_id(MENU_ID_AUDIT, "View Audit Log").build(app)?;
+    let quit_item = MenuItemBuilder::with_id(MENU_ID_QUIT, "Quit Bot Swarm").build(app)?;
+
+    let menu = MenuBuilder::new(app)
+        .item(&show_item)
+        .item(&palette_item)
+        .separator()
+        .item(&skin_submenu)
+        .item(&rollback_item)
+        .separator()
+        .item(&pause_item)
+        .item(&audit_item)
+        .separator()
+        .item(&quit_item)
+        .build()?;
+
+    Ok(menu)
+}
+
+/// Installs the native system tray icon and wires menu event handlers (`T6.3`).
+pub fn setup_system_tray(app: &AppHandle, state: &DesktopHostState) -> Result<()> {
+    let menu = build_tray_menu(app, state)?;
+    let snapshot = state.world_hub.snapshot();
+    let status = compute_tray_status(&snapshot, state.is_paused());
+
+    let mut builder = TrayIconBuilder::with_id("bot-swarm-tray")
+        .menu(&menu)
+        .tooltip(tray_tooltip_for_status(status))
+        .on_menu_event(|app, event| {
+            let id = event.id().as_ref().to_owned();
+            handle_tray_menu_event(app, &id);
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
+fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
+    let state = app.state::<DesktopHostState>();
+    if menu_id == MENU_ID_SHOW {
+        let active_id = state.active_skin_id();
+        let manifest = state.resolve_skin_manifest(&active_id).ok().flatten();
+        let _ = open_or_recreate_main_skin_window(
+            app,
+            manifest.as_ref(),
+            &state.hit_test_state,
+            None,
+        );
+        return;
+    }
+
+    if menu_id == MENU_ID_PALETTE {
+        let _ = open_or_focus_palette_window(app);
+        return;
+    }
+
+    if let Some(skin_id) = menu_id.strip_prefix(SKIN_SWITCH_PREFIX) {
+        if skin_activate_impl(state.inner(), skin_id).is_ok() {
+            let manifest = state.resolve_skin_manifest(skin_id).ok().flatten();
+            let _ = open_or_recreate_main_skin_window(
+                app,
+                manifest.as_ref(),
+                &state.hit_test_state,
+                None,
+            );
+        }
+        return;
+    }
+
+    if menu_id == MENU_ID_ROLLBACK {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let host = app_handle.state::<DesktopHostState>();
+            let _ = emergency_rollback_last_local_change(host.inner()).await;
+            let active_id = host.active_skin_id();
+            let manifest = host.resolve_skin_manifest(&active_id).ok().flatten();
+            let _ = open_or_recreate_main_skin_window(
+                &app_handle,
+                manifest.as_ref(),
+                &host.hit_test_state,
+                None,
+            );
+        });
+        return;
+    }
+
+    if menu_id == MENU_ID_PAUSE {
+        let _paused = state.toggle_paused();
+        if let Ok(new_menu) = build_tray_menu(app, state.inner()) {
+            if let Some(tray) = app.tray_by_id("bot-swarm-tray") {
+                let _ = tray.set_menu(Some(new_menu));
+                let status = compute_tray_status(&state.world_hub.snapshot(), state.is_paused());
+                let _ = tray.set_tooltip(Some(tray_tooltip_for_status(status)));
+            }
+        }
+        return;
+    }
+
+    if menu_id == MENU_ID_AUDIT {
+        let _ = open_or_focus_audit_window(app);
+        return;
+    }
+
+    if menu_id == MENU_ID_QUIT {
+        app.exit(0);
+    }
+}
+
+fn open_or_focus_audit_window(app: &AppHandle) -> Result<()> {
+    if let Some(existing) = app.get_webview_window(TRUSTED_WINDOW_AUDIT) {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let url: tauri::Url = "skin://core-trusted/audit.html"
+        .parse()
+        .map_err(|e: url::ParseError| DesktopError::Tauri(e.to_string()))?;
+
+    WebviewWindowBuilder::new(app, TRUSTED_WINDOW_AUDIT, WebviewUrl::External(url))
+        .title("Bot Swarm — Audit Log")
+        .inner_size(800.0, 560.0)
+        .center()
+        .build()?;
+    Ok(())
+}

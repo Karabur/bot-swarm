@@ -1,0 +1,312 @@
+//! Window lifecycle, multi-monitor Retina coordinate clamping, and FPS power throttling (`T6.2`).
+
+use crate::error::Result;
+use crate::hit_test::{HitTestState, Rect};
+use bs_plugins::ExtensionManifest;
+use serde::Serialize;
+use std::sync::{Arc, RwLock};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+/// Minimum visible intersection width/height in logical pixels (`80x80` per `FR-U14`).
+pub const MIN_VISIBLE_WINDOW_PX: f64 = 80.0;
+
+/// Event name emitted to the active skin when power/occlusion target FPS changes.
+pub const EVENT_POWER_THROTTLE: &str = "bs://power-throttle";
+
+/// Event name emitted when World Graph deltas arrive.
+pub const EVENT_WORLD_DELTA: &str = "bs://world-delta";
+
+/// Logical work-area bounds of an active display monitor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorWorkArea {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale_factor: f64,
+    pub is_primary: bool,
+}
+
+impl MonitorWorkArea {
+    /// Converts physical pixel monitor coordinates/size into logical pixels using `scale_factor`.
+    pub fn from_physical(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        scale_factor: f64,
+        is_primary: bool,
+    ) -> Self {
+        let scale = if scale_factor > 0.0 { scale_factor } else { 1.0 };
+        Self {
+            x: f64::from(x) / scale,
+            y: f64::from(y) / scale,
+            width: f64::from(width) / scale,
+            height: f64::from(height) / scale,
+            scale_factor: scale,
+            is_primary,
+        }
+    }
+}
+
+/// Payload emitted on `"bs://power-throttle"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PowerThrottleEvent {
+    pub target_fps: u8,
+    pub on_battery: bool,
+    pub occluded: bool,
+    pub idle_secs: u64,
+}
+
+/// Ensures at least `min_visible_px` x `min_visible_px` logical pixels of `win_rect` intersect
+/// an active monitor's work area. If stranded off-screen (e.g., external monitor unplugged),
+/// re-centers smoothly onto the primary monitor (`FR-U14`).
+pub fn clamp_window_to_monitors(
+    win_rect: Rect,
+    monitors: &[MonitorWorkArea],
+    min_visible_px: f64,
+) -> [f64; 2] {
+    if monitors.is_empty() {
+        return [win_rect.x, win_rect.y];
+    }
+
+    let req_w = min_visible_px.min(win_rect.width.max(1.0));
+    let req_h = min_visible_px.min(win_rect.height.max(1.0));
+
+    let has_sufficient_overlap = monitors.iter().any(|m| {
+        let ix1 = win_rect.x.max(m.x);
+        let iy1 = win_rect.y.max(m.y);
+        let ix2 = (win_rect.x + win_rect.width).min(m.x + m.width);
+        let iy2 = (win_rect.y + win_rect.height).min(m.y + m.height);
+        (ix2 - ix1) >= req_w && (iy2 - iy1) >= req_h
+    });
+
+    if has_sufficient_overlap {
+        return [win_rect.x, win_rect.y];
+    }
+
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .unwrap_or(&monitors[0]);
+
+    let centered_x = primary.x + ((primary.width - win_rect.width) / 2.0).max(0.0);
+    let centered_y = primary.y + ((primary.height - win_rect.height) / 2.0).max(0.0);
+
+    let max_x = primary.x + (primary.width - req_w).max(0.0);
+    let max_y = primary.y + (primary.height - req_h).max(0.0);
+
+    [
+        centered_x.clamp(primary.x, max_x),
+        centered_y.clamp(primary.y, max_y),
+    ]
+}
+
+/// Computes adaptive target animation FPS (`0` if occluded, `15` if on battery or idle >= 30s, `60` otherwise).
+pub const fn compute_target_fps(on_battery: bool, occluded: bool, idle_secs: u64) -> u8 {
+    if occluded {
+        0
+    } else if on_battery || idle_secs >= 30 {
+        15
+    } else {
+        60
+    }
+}
+
+/// Emits `"bs://power-throttle"` to `"main-skin"` if open.
+pub fn emit_power_throttle(
+    app: &AppHandle,
+    on_battery: bool,
+    occluded: bool,
+    idle_secs: u64,
+) -> u8 {
+    let target_fps = compute_target_fps(on_battery, occluded, idle_secs);
+    let payload = PowerThrottleEvent {
+        target_fps,
+        on_battery,
+        occluded,
+        idle_secs,
+    };
+    if let Some(win) = app.get_webview_window("main-skin") {
+        let _ = win.emit(EVENT_POWER_THROTTLE, payload);
+    }
+    target_fps
+}
+
+/// Collects active monitors from `win` as logical [`MonitorWorkArea`] values.
+pub fn collect_monitor_work_areas(win: &WebviewWindow) -> Vec<MonitorWorkArea> {
+    let primary_name = win
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .and_then(|m| m.name().map(ToOwned::to_owned));
+
+    let Ok(monitors) = win.available_monitors() else {
+        return Vec::new();
+    };
+
+    monitors
+        .into_iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let area = m.work_area();
+            let is_primary = match (&primary_name, m.name()) {
+                (Some(p), Some(n)) => p == n,
+                _ => idx == 0,
+            };
+            MonitorWorkArea::from_physical(
+                area.position.x,
+                area.position.y,
+                area.size.width,
+                area.size.height,
+                m.scale_factor(),
+                is_primary,
+            )
+        })
+        .collect()
+}
+
+/// Clamps `"main-skin"` position against active monitors if stranded off-screen.
+pub fn clamp_main_window_if_needed(win: &WebviewWindow) {
+    let monitors = collect_monitor_work_areas(win);
+    if monitors.is_empty() {
+        return;
+    }
+    let (Ok(pos), Ok(size), Ok(scale)) =
+        (win.outer_position(), win.inner_size(), win.scale_factor())
+    else {
+        return;
+    };
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let rect = Rect::new(
+        f64::from(pos.x) / scale,
+        f64::from(pos.y) / scale,
+        f64::from(size.width) / scale,
+        f64::from(size.height) / scale,
+    );
+    let [clamped_x, clamped_y] = clamp_window_to_monitors(rect, &monitors, MIN_VISIBLE_WINDOW_PX);
+    if (clamped_x - rect.x).abs() > 1.0 || (clamped_y - rect.y).abs() > 1.0 {
+        let _ = win.set_position(LogicalPosition::new(clamped_x, clamped_y));
+    }
+}
+
+/// Opens, focuses, or recreates `"main-skin"` for `manifest` (applying `WindowConfig` and hit-test state).
+pub fn open_or_recreate_main_skin_window(
+    app: &AppHandle,
+    manifest: Option<&ExtensionManifest>,
+    hit_test_state: &Arc<RwLock<HitTestState>>,
+    saved_pos: Option<[f64; 2]>,
+) -> Result<()> {
+    let win_cfg = manifest.and_then(|m| m.window.as_ref()).cloned().unwrap_or_default();
+    let title = win_cfg
+        .title
+        .clone()
+        .or_else(|| manifest.and_then(|m| m.name.clone()))
+        .unwrap_or_else(|| "Bot Swarm".to_owned());
+    let width = f64::from(win_cfg.width.unwrap_or(1180));
+    let height = f64::from(win_cfg.height.unwrap_or(780));
+
+    {
+        let mut guard = hit_test_state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.click_through_enabled = win_cfg.polygon_hit_test;
+        guard.last_ignored = None;
+        if !win_cfg.polygon_hit_test {
+            guard.polygons.clear();
+        }
+    }
+
+    if let Some(existing) = app.get_webview_window("main-skin") {
+        let _ = existing.set_title(&title);
+        let _ = existing.set_decorations(win_cfg.decorations);
+        let _ = existing.set_always_on_top(win_cfg.always_on_top);
+        let _ = existing.set_size(LogicalSize::new(width, height));
+        if !win_cfg.polygon_hit_test {
+            let _ = existing.set_ignore_cursor_events(false);
+        }
+        let target_url: tauri::Url = "skin://active/index.html"
+            .parse()
+            .map_err(|e: url::ParseError| crate::error::DesktopError::Tauri(e.to_string()))?;
+        let _ = existing.navigate(target_url);
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        clamp_main_window_if_needed(&existing);
+        return Ok(());
+    }
+
+    let url: tauri::Url = "skin://active/index.html"
+        .parse()
+        .map_err(|e: url::ParseError| crate::error::DesktopError::Tauri(e.to_string()))?;
+
+    let mut builder = WebviewWindowBuilder::new(app, "main-skin", WebviewUrl::External(url))
+        .title(title)
+        .inner_size(width, height)
+        .decorations(win_cfg.decorations)
+        .transparent(win_cfg.transparent)
+        .always_on_top(win_cfg.always_on_top);
+
+    if let (Some(mw), Some(mh)) = (win_cfg.min_width, win_cfg.min_height) {
+        builder = builder.min_inner_size(f64::from(mw), f64::from(mh));
+    }
+    if let Some([x, y]) = saved_pos {
+        builder = builder.position(x, y);
+    }
+
+    let window = builder.build()?;
+    clamp_main_window_if_needed(&window);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retina_multi_monitor_clamping_recenters_stranded_window() {
+        // Primary Retina laptop (2880x1800 physical @ scale 2.0 => 1440x900 logical)
+        let primary = MonitorWorkArea::from_physical(0, 0, 2880, 1800, 2.0, true);
+        assert_eq!(primary.width, 1440.0);
+        assert_eq!(primary.height, 900.0);
+
+        // Window was previously on an unplugged external monitor at x=2200, y=100
+        let stranded = Rect::new(2200.0, 100.0, 500.0, 400.0);
+        let [cx, cy] = clamp_window_to_monitors(stranded, &[primary], MIN_VISIBLE_WINDOW_PX);
+
+        // Centered on 1440x900 primary logical area: (1440-500)/2 = 470, (900-400)/2 = 250
+        assert_eq!(cx, 470.0);
+        assert_eq!(cy, 250.0);
+
+        // Window partially overlapping primary (>= 80x80 visible) stays put
+        let visible_edge = Rect::new(1340.0, 200.0, 500.0, 400.0);
+        assert_eq!(
+            clamp_window_to_monitors(visible_edge, &[primary], MIN_VISIBLE_WINDOW_PX),
+            [1340.0, 200.0]
+        );
+
+        // Window with only 40px visible (< 80px threshold) gets clamped back onto primary
+        let barely_visible = Rect::new(1400.0, 200.0, 500.0, 400.0);
+        assert_eq!(
+            clamp_window_to_monitors(barely_visible, &[primary], MIN_VISIBLE_WINDOW_PX),
+            [470.0, 250.0]
+        );
+
+        // With external 4K monitor connected (3840x2160 @ scale 2.0 => 1920x1080 at x=1440)
+        let external = MonitorWorkArea::from_physical(2880, 0, 3840, 2160, 2.0, false);
+        assert_eq!(external.x, 1440.0);
+        assert_eq!(
+            clamp_window_to_monitors(stranded, &[primary, external], MIN_VISIBLE_WINDOW_PX),
+            [2200.0, 100.0]
+        );
+    }
+
+    #[test]
+    fn power_throttle_fps_states() {
+        assert_eq!(compute_target_fps(false, false, 0), 60);
+        assert_eq!(compute_target_fps(false, false, 29), 60);
+        assert_eq!(compute_target_fps(false, false, 30), 15);
+        assert_eq!(compute_target_fps(true, false, 0), 15);
+        assert_eq!(compute_target_fps(false, true, 0), 0);
+        assert_eq!(compute_target_fps(true, true, 120), 0);
+    }
+}

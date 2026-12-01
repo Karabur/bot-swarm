@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Bot Swarm",
+  "version": "0.1.0",
+  "identifier": "dev.botswarm.desktop",
+  "build": {
+    "frontendDist": "./dist"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "withGlobalTauri": true,
+    "windows": []
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg"],
+    "icon": [
+      "icons/icon.png"
+    ],
+    "resources": {
+      "../../packages/skin-sdk/dist": "skin-sdk",
+      "../../packages/bundled/plugin-workflows": "bundled/plugin-workflows",
+      "../../packages/bundled/skin-classic-dashboard": "bundled/skin-classic-dashboard",
+      "../../packages/bundled/skin-iron-hud": "bundled/skin-iron-hud",
+      "../../packages/bundled/skin-rpg-islands": "bundled/skin-rpg-islands"
+    },
+    "macOS": {
+      "entitlements": "./entitlements.plist",
+      "minimumSystemVersion": "13.0",
+      "hardenedRuntime": true
+    }
+  }
+}

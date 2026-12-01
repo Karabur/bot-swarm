@@ -1,6 +1,9 @@
 /target
 /node_modules
+**/node_modules
 /dist
+packages/*/dist
+apps/bs-desktop/gen
 .DS_Store
 *.db-wal
 *.db-shm

@@ -1,0 +1,401 @@
+//! Integration and security tests for `bs-desktop` host subsystems (`T6.1`–`T6.4`).
+//!
+//! All tests run headlessly in `TempDir` without opening OS GUI windows or touching `~/.bot-swarm`.
+
+use anyhow::Result;
+use bs_core::{ChangeSubmissionOutcome, ProposedFileChange};
+use bs_desktop::hit_test::{point_in_polygon, should_ignore_cursor};
+use bs_desktop::ipc_commands::{
+    approval_list_pending_impl, approval_resolve_impl, bot_read_workspace_impl,
+    bot_save_workspace_impl, chat_send_message_impl, ensure_trusted_approval_caller,
+    package_rollback_impl, package_submit_upstream_pr_impl, plugin_get_settings_impl,
+    plugin_save_settings_impl, project_save_manifest_impl, session_spawn_task_impl,
+    skin_activate_impl, skin_list_available_impl, skin_set_hit_regions_impl,
+    world_get_snapshot_impl, UpstreamPrSubmitInput,
+};
+use bs_desktop::skin_protocol::{
+    error_to_http_response, resolve_skin_request_for_window, resolve_skin_uri,
+};
+use bs_desktop::state::{DefaultDesktopExecutor, DesktopHostState, DEFAULT_SKIN_ID};
+use bs_desktop::tray::{
+    compute_tray_status, discover_available_skins, emergency_rollback_last_local_change,
+    TrayAggregateStatus,
+};
+use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
+use bs_desktop::window_manager::{
+    clamp_window_to_monitors, compute_target_fps, MonitorWorkArea, MIN_VISIBLE_WINDOW_PX,
+};
+use bs_desktop::hit_test::Rect;
+use bs_desktop::DesktopError;
+use bs_proto::{BotManifest, ProjectId, ProjectManifest};
+use bs_storage::{AppPaths, ConfigTrustVerifier, TrustStatus};
+use http::StatusCode;
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+fn write_minimal_skin(dir: &std::path::Path, id: &str, name: &str, html: &str) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    fs::write(
+        dir.join("manifest.toml"),
+        format!(
+            "id = \"{id}\"\nname = \"{name}\"\nkind = \"skin\"\nversion = \"1.0.0\"\napi_version = 1\nentry = \"index.html\"\n\n[settings.theme_color]\ntype = \"string\"\ndefault = \"#4f8cff\"\n"
+        ),
+    )?;
+    fs::write(dir.join("index.html"), html)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::new(tmp.path());
+    let sdk_dir = tmp.path().join("sdk-dist");
+    fs::create_dir_all(&sdk_dir)?;
+
+    write_minimal_skin(
+        &paths.packages_bundled_dir().join(DEFAULT_SKIN_ID),
+        DEFAULT_SKIN_ID,
+        "Classic Dashboard",
+        "<html><body>Classic</body></html>",
+    )?;
+    write_minimal_skin(
+        &paths.packages_bundled_dir().join("skin-iron-hud"),
+        "skin-iron-hud",
+        "Iron HUD",
+        "<html><body>Original HUD</body></html>",
+    )?;
+
+    let state = DesktopHostState::init_with_deps(
+        paths.clone(),
+        sdk_dir,
+        Arc::new(DefaultDesktopExecutor),
+        Arc::new(MockBiometricVerifier::allow()),
+    )
+    .await?;
+
+    // 1. Mandatory SEC-S3 security check: main-skin MUST be rejected
+    let caller_err = ensure_trusted_approval_caller("main-skin")
+        .expect_err("main-skin must fail ensure_trusted_approval_caller");
+    assert!(matches!(caller_err, DesktopError::UntrustedWindowCaller { .. }));
+    assert!(ensure_trusted_approval_caller("core-approval").is_ok());
+
+    // 2. Submit a staged self-update change request via ApprovalGate
+    let submission = state
+        .approval_gate
+        .submit_change_request(
+            None,
+            None,
+            "skin-iron-hud",
+            &[ProposedFileChange {
+                rel_path: "index.html".to_owned(),
+                new_content: Some("<html><body>Updated HUD v2</body></html>".to_owned()),
+            }],
+            "Improve Iron HUD status header",
+        )
+        .await?;
+
+    let req_id = match submission {
+        ChangeSubmissionOutcome::QueuedForApproval { req_id, .. } => req_id,
+        other => anyhow::bail!("expected QueuedForApproval, got {other:?}"),
+    };
+
+    // 3. Untrusted window caller ("main-skin") cannot list or resolve approvals
+    let list_err = approval_list_pending_impl(&state, "main-skin")
+        .await
+        .expect_err("main-skin cannot list pending approvals");
+    assert!(matches!(list_err, DesktopError::UntrustedWindowCaller { .. }));
+
+    let resolve_err =
+        approval_resolve_impl(&state, "main-skin", req_id.to_string(), true, None)
+            .await
+            .expect_err("main-skin cannot resolve approvals");
+    assert!(matches!(resolve_err, DesktopError::UntrustedWindowCaller { .. }));
+
+    // 4. Trusted "core-approval" window lists and approves the change
+    let pending = approval_list_pending_impl(&state, "core-approval").await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].req_id, req_id.to_string());
+
+    let resolution = approval_resolve_impl(
+        &state,
+        "core-approval",
+        req_id.to_string(),
+        true,
+        Some("LGTM".to_owned()),
+    )
+    .await?;
+    assert!(resolution.approved);
+    assert!(resolution.snapshot_id.is_some());
+
+    // Activate skin-iron-hud and verify skin://active/index.html serves updated local overlay
+    skin_activate_impl(&state, "skin-iron-hud")?;
+    let active_resp = resolve_skin_uri("skin://active/index.html", &state.active_skin_dir(), &state.sdk_dist_dir)?;
+    assert_eq!(active_resp.body, b"<html><body>Updated HUD v2</body></html>");
+
+    // 5. Simulate breaking local skin + emergency tray rollback -> restores working skin & default dashboard
+    fs::write(
+        paths.packages_local_dir().join("skin-iron-hud").join("index.html"),
+        "<<<SYNTAX GARBAGE>>>",
+    )?;
+    let rolled_back = emergency_rollback_last_local_change(&state).await?;
+    assert_eq!(rolled_back.as_deref(), Some("skin-iron-hud"));
+    assert_eq!(state.active_skin_id(), DEFAULT_SKIN_ID);
+
+    // Also verify the rolled-back local iron-hud file was restored to its pre-edit baseline
+    let restored_hud = fs::read_to_string(
+        paths.packages_local_dir().join("skin-iron-hud").join("index.html"),
+    )?;
+    assert_eq!(restored_hud, "<html><body>Original HUD</body></html>");
+
+    // 6. Test explicit package_rollback after another snapshot
+    state.snapshots.create_snapshot("skin-iron-hud").await?;
+    fs::write(
+        paths.packages_local_dir().join("skin-iron-hud").join("index.html"),
+        "BROKEN AGAIN",
+    )?;
+    let rb = package_rollback_impl(&state, "skin-iron-hud").await?;
+    assert_eq!(rb.package_id, "skin-iron-hud");
+    assert_eq!(
+        fs::read_to_string(
+            paths.packages_local_dir().join("skin-iron-hud").join("index.html"),
+        )?,
+        "<html><body>Original HUD</body></html>"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn biometric_denial_blocks_high_risk_exec_approval() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::new(tmp.path());
+    let sdk_dir = tmp.path().join("sdk-dist");
+    fs::create_dir_all(&sdk_dir)?;
+
+    let plugin_dir = paths.packages_bundled_dir().join("demo-plugin");
+    fs::create_dir_all(&plugin_dir)?;
+    fs::write(
+        plugin_dir.join("manifest.toml"),
+        "id = \"demo-plugin\"\nkind = \"plugin\"\nversion = \"1.0.0\"\napi_version = 1\nentry = \"plugin.js\"\n",
+    )?;
+    fs::write(plugin_dir.join("plugin.js"), "export function init() {}")?;
+
+    let state = DesktopHostState::init_with_deps(
+        paths,
+        sdk_dir,
+        Arc::new(DefaultDesktopExecutor),
+        Arc::new(MockBiometricVerifier::deny("TouchID cancelled")),
+    )
+    .await?;
+
+    let outcome = state
+        .approval_gate
+        .submit_change_request(
+            None,
+            None,
+            "demo-plugin",
+            &[ProposedFileChange {
+                rel_path: "manifest.toml".to_owned(),
+                new_content: Some(
+                    "id = \"demo-plugin\"\nkind = \"plugin\"\nversion = \"1.0.0\"\napi_version = 1\nentry = \"plugin.js\"\n\n[permissions]\nexec = [\"/usr/bin/make\"]\n"
+                        .to_owned(),
+                ),
+            }],
+            "Add make exec permission",
+        )
+        .await?;
+
+    let req_id = match outcome {
+        ChangeSubmissionOutcome::QueuedForApproval { req_id, .. } => req_id,
+        other => anyhow::bail!("expected QueuedForApproval, got {other:?}"),
+    };
+
+    let err = approval_resolve_impl(&state, "core-approval", req_id.to_string(), true, None)
+        .await
+        .expect_err("biometric rejection must abort approval");
+    assert!(matches!(err, DesktopError::BiometricRejected(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::new(tmp.path());
+    let sdk_dir = tmp.path().join("sdk-dist");
+    fs::create_dir_all(&sdk_dir)?;
+
+    let state = DesktopHostState::init_with_deps(
+        paths.clone(),
+        sdk_dir,
+        Arc::new(DefaultDesktopExecutor),
+        Arc::new(MockBiometricVerifier::allow()),
+    )
+    .await?;
+
+    // Project save auto-trusts project.toml
+    let proj_resp = project_save_manifest_impl(
+        &state,
+        None,
+        ProjectManifest {
+            project_id: ProjectId::new("proj_demo"),
+            name: "Demo Project".to_owned(),
+            context: Vec::new(),
+        },
+    )
+    .await?;
+    let proj_trust =
+        ConfigTrustVerifier::verify_file(&state.db, std::path::Path::new(&proj_resp.project_toml_path))
+            .await?;
+    assert!(matches!(proj_trust, TrustStatus::Trusted { .. }));
+
+    // Bot save auto-trusts bot.toml
+    let bot_resp = bot_save_workspace_impl(
+        &state,
+        "bot_main".to_owned(),
+        Some("proj_demo".to_owned()),
+        BotManifest {
+            id: None,
+            name: "Main Bot".to_owned(),
+            role: Some("Coordinator".to_owned()),
+            harness: "claude".to_owned(),
+            max_concurrent_sessions: 4,
+            triggers: Vec::new(),
+            allowed_secrets: Vec::new(),
+        },
+        "# Soul".to_owned(),
+        "# Agents".to_owned(),
+    )
+    .await?;
+    let bot_toml = std::path::PathBuf::from(&bot_resp.workspace_path).join("bot.toml");
+    assert!(matches!(
+        ConfigTrustVerifier::verify_file(&state.db, &bot_toml).await?,
+        TrustStatus::Trusted { .. }
+    ));
+
+    let ws_view =
+        bot_read_workspace_impl(&state, "bot_main".to_owned(), Some("proj_demo".to_owned())).await?;
+    assert_eq!(ws_view.soul_md, "# Soul");
+
+    // Chat + spawn task + WorldSnapshot check
+    let chat = chat_send_message_impl(
+        &state,
+        Some("bot_main".to_owned()),
+        Some("proj_demo".to_owned()),
+        None,
+        "Hello bot".to_owned(),
+    )
+    .await?;
+    let task_id = session_spawn_task_impl(
+        &state,
+        chat.session_id.to_string(),
+        "Run checks".to_owned(),
+        "Verify build".to_owned(),
+        Vec::new(),
+        false,
+        None,
+    )
+    .await?;
+    let snap = world_get_snapshot_impl(&state);
+    assert!(snap.projects.iter().any(|p| p.id.as_str() == "proj_demo"));
+    assert!(snap.bots.iter().any(|b| b.id.as_str() == "bot_main"));
+    assert!(snap.sessions.iter().any(|s| s.id == task_id));
+
+    // Plugin settings + upstream PR sanitization
+    let local_skin = paths.packages_local_dir().join("custom-skin");
+    write_minimal_skin(
+        &local_skin,
+        "custom-skin",
+        "Custom Skin",
+        "<html><body>Hello alice@example.com from /Users/alice/work sk-1234567890abcdef1234</body></html>",
+    )?;
+
+    let mut new_vals = BTreeMap::new();
+    new_vals.insert("theme_color".to_owned(), serde_json::json!("#ff00aa"));
+    plugin_save_settings_impl(&state, "custom-skin".to_owned(), new_vals).await?;
+    let settings = plugin_get_settings_impl(&state, "custom-skin".to_owned()).await?;
+    assert_eq!(
+        settings.values.get("theme_color"),
+        Some(&serde_json::json!("#ff00aa"))
+    );
+
+    skin_set_hit_regions_impl(&state, vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]])?;
+    let skins = skin_list_available_impl(&state)?;
+    assert!(skins.iter().any(|s| s.id == "custom-skin"));
+
+    let pr_out = package_submit_upstream_pr_impl(
+        &state,
+        UpstreamPrSubmitInput {
+            package_id: "custom-skin".to_owned(),
+            upstream_owner: "bot-swarm".to_owned(),
+            upstream_repo: "packages".to_owned(),
+            base_branch: "main".to_owned(),
+            branch_name: "fix/custom-skin".to_owned(),
+            title: "Update by alice@example.com".to_owned(),
+            body: "Local path /Users/alice/dev/".to_owned(),
+            github_access_token: None,
+            dry_run: true,
+        },
+    )
+    .await?;
+    assert!(!pr_out.redactions.is_empty());
+    let html_entry = pr_out
+        .sanitized_request
+        .files
+        .iter()
+        .find(|(p, _)| p == "index.html")
+        .ok_or_else(|| anyhow::anyhow!("missing index.html in sanitized PR files"))?;
+    assert!(!html_entry.1.contains("alice@example.com"));
+    assert!(!html_entry.1.contains("/Users/alice/"));
+    assert!(!html_entry.1.contains("sk-1234567890abcdef1234"));
+
+    // Tray discovery & status helpers
+    let tray_skins = discover_available_skins(&state.overlay);
+    assert_eq!(tray_skins[0].id, DEFAULT_SKIN_ID);
+    assert_ne!(compute_tray_status(&snap, true), TrayAggregateStatus::Idle);
+
+    // Core trusted protocol blocks "main-skin"
+    let trusted_err = resolve_skin_request_for_window(
+        "skin://core-trusted/approval.html",
+        "main-skin",
+        &local_skin,
+        &state.sdk_dist_dir,
+    )
+    .expect_err("main-skin must not load core-trusted");
+    assert_eq!(
+        error_to_http_response(&trusted_err).status(),
+        StatusCode::FORBIDDEN
+    );
+
+    Ok(())
+}
+
+#[test]
+fn t6_2_hit_test_clamping_and_fps_smoke() {
+    let helmet = vec![
+        [0.1, 0.9],
+        [0.1, 0.1],
+        [0.35, 0.1],
+        [0.35, 0.4],
+        [0.65, 0.4],
+        [0.65, 0.1],
+        [0.9, 0.1],
+        [0.9, 0.9],
+    ];
+    assert!(point_in_polygon([0.2, 0.25], &helmet));
+    assert!(!should_ignore_cursor(Some([0.2, 0.25]), std::slice::from_ref(&helmet)));
+    assert!(should_ignore_cursor(Some([0.5, 0.25]), &[helmet]));
+
+    let retina = MonitorWorkArea::from_physical(0, 0, 2880, 1800, 2.0, true);
+    let clamped = clamp_window_to_monitors(
+        Rect::new(3000.0, 500.0, 400.0, 300.0),
+        &[retina],
+        MIN_VISIBLE_WINDOW_PX,
+    );
+    assert_eq!(clamped, [520.0, 300.0]);
+
+    assert_eq!(compute_target_fps(false, false, 0), 60);
+    assert_eq!(compute_target_fps(true, false, 0), 15);
+    assert_eq!(compute_target_fps(false, true, 0), 0);
+}

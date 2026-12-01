@@ -1,0 +1,486 @@
+/** Canonical identifier aliases matching `crates/bs-proto/src/ids.rs`. */
+export type NodeId = string;
+export type ProjectId = string;
+export type BotId = string;
+export type SessionId = string;
+export type SubagentId = string;
+export type WorkflowRunId = string;
+export type ChangeReqId = string;
+export type HlcTimestamp = string;
+
+/** Typed execution lane for a session (`crates/bs-proto/src/world.rs`). */
+export type SessionKind = "chat" | "task" | "automation";
+
+/** Lifecycle state of a session or subagent (`crates/bs-proto/src/world.rs`). */
+export type SessionState =
+  | "queued"
+  | "thinking"
+  | "acting"
+  | "waiting_input"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+/** Aggregate operational state of a persistent Bot (`crates/bs-proto/src/world.rs`). */
+export type BotState =
+  | "idle"
+  | "working"
+  | "needs_input"
+  | "error"
+  | "paused"
+  | "pending_config_trust";
+
+/** Fine-grained current activity rendered by skins (`crates/bs-proto/src/world.rs`). */
+export type ActivityKind =
+  | "idle"
+  | "thinking"
+  | "reading"
+  | "editing"
+  | "running_cli"
+  | "testing"
+  | "committing"
+  | "chatting"
+  | "waiting_human";
+
+/** Execution status of a deterministic workflow step inside a session's DAG view. */
+export type DagStepStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "skipped";
+
+export interface DagStepView {
+  step_id: string;
+  label: string;
+  status: DagStepStatus;
+  depends_on: string[];
+  iteration: number;
+}
+
+export interface WorldNode {
+  id: NodeId;
+  name: string;
+  online: boolean;
+  os: string;
+  is_local: boolean;
+  last_seen_ms?: number | null;
+}
+
+export interface WorldProject {
+  id: ProjectId;
+  name: string;
+  node_id: NodeId;
+  anchor_path?: string | null;
+  pending_config_trust: boolean;
+}
+
+export interface WorldBot {
+  id: BotId;
+  node_id: NodeId;
+  project_id?: ProjectId | null;
+  name: string;
+  role?: string | null;
+  state: BotState;
+  activity: ActivityKind;
+  paused: boolean;
+}
+
+export interface WorldSession {
+  id: SessionId;
+  kind: SessionKind;
+  node_id: NodeId;
+  project_id?: ProjectId | null;
+  bot_id?: BotId | null;
+  origin_session_id?: SessionId | null;
+  title: string;
+  state: SessionState;
+  activity: ActivityKind;
+  worktree_branch?: string | null;
+  progress?: number | null;
+  complexity?: number | null;
+  dag_steps: DagStepView[];
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface WorldSubagent {
+  id: SubagentId;
+  session_id: SessionId;
+  parent_subagent_id?: SubagentId | null;
+  role: string;
+  state: SessionState;
+  activity: ActivityKind;
+}
+
+export type FlowKind =
+  | "group_message"
+  | "task_spawned"
+  | "task_callback"
+  | "subagent_spawned"
+  | "workflow_step"
+  | "approval_event"
+  | "context_access";
+
+export interface FlowEdge {
+  id: string;
+  timestamp_ms: number;
+  from_id: string;
+  to_id: string;
+  kind: FlowKind;
+  summary: string;
+}
+
+export interface WorldSnapshot {
+  generated_at_ms: number;
+  nodes: WorldNode[];
+  projects: WorldProject[];
+  bots: WorldBot[];
+  sessions: WorldSession[];
+  subagents: WorldSubagent[];
+  recent_flows: FlowEdge[];
+}
+
+export type WorldEntityKind =
+  | "node"
+  | "project"
+  | "bot"
+  | "session"
+  | "subagent";
+
+export type WorldEntity =
+  | ({ entity_kind: "node" } & WorldNode)
+  | ({ entity_kind: "project" } & WorldProject)
+  | ({ entity_kind: "bot" } & WorldBot)
+  | ({ entity_kind: "session" } & WorldSession)
+  | ({ entity_kind: "subagent" } & WorldSubagent);
+
+export type WorldDelta =
+  | { type: "entity_upserted"; entity: WorldEntity }
+  | { type: "entity_removed"; entity_kind: WorldEntityKind; id: string }
+  | { type: "flow_emitted"; flow: FlowEdge }
+  | {
+      type: "approval_requested";
+      change_req_id: ChangeReqId;
+      target_package_id: string;
+      rationale: string;
+      bot_id?: BotId | null;
+      session_id?: SessionId | null;
+    }
+  | {
+      type: "approval_resolved";
+      change_req_id: ChangeReqId;
+      approved: boolean;
+      reviewer_note?: string | null;
+    };
+
+export interface PowerThrottleEvent {
+  target_fps: number;
+  reason?: string;
+}
+
+export type ExtensionKind = "skin" | "plugin" | "bundle";
+
+export interface SkinReloadEvent {
+  package_id: string;
+  kind?: ExtensionKind;
+  version_snapshot_id?: string;
+  elapsed_ms?: number;
+}
+
+/** Context mounts declared in `project.toml` (`crates/bs-proto/src/config.rs`). */
+export type ContextMountSpec =
+  | {
+      kind: "local_dir";
+      path: string;
+      label?: string | null;
+    }
+  | {
+      kind: "ssh_dir";
+      host: string;
+      port?: number | null;
+      user?: string | null;
+      path: string;
+      credential: string;
+    }
+  | {
+      kind: "google_drive";
+      folder_id: string;
+      credential: string;
+      cache_mirror?: boolean;
+    }
+  | {
+      kind: "linear";
+      team: string;
+      project?: string | null;
+      credential: string;
+      cache_mirror?: boolean;
+    }
+  | {
+      kind: "plugin";
+      connector_id: string;
+      config?: Record<string, unknown>;
+      credential?: string | null;
+    };
+
+export interface ProjectManifest {
+  project_id: ProjectId;
+  name: string;
+  context: ContextMountSpec[];
+}
+
+export type CatchUpPolicy = "run_once_on_wake" | "skip_missed";
+
+export type EnvEventKind =
+  | "app_started"
+  | "screen_unlocked"
+  | "screen_locked"
+  | "node_online"
+  | "fs_changed"
+  | "power_on_battery"
+  | "power_ac_connected"
+  | "app.started"
+  | "screen.unlocked"
+  | "screen.locked"
+  | "node.online"
+  | "fs.changed"
+  | "power.on_battery"
+  | "power.ac_connected";
+
+export type TriggerAction =
+  | { session_prompt: string }
+  | { workflow: string; params?: Record<string, unknown> | null };
+
+export type TriggerSpec =
+  | {
+      kind: "timer";
+      id?: string | null;
+      cron?: string | null;
+      interval_sec?: number | null;
+      catch_up?: CatchUpPolicy;
+      action: TriggerAction;
+    }
+  | {
+      kind: "environment";
+      id?: string | null;
+      event: EnvEventKind;
+      cooldown_sec?: number | null;
+      action: TriggerAction;
+    }
+  | {
+      kind: "integration";
+      id?: string | null;
+      connector: string;
+      event: string;
+      filter?: Record<string, unknown> | null;
+      cooldown_sec?: number | null;
+      action: TriggerAction;
+    };
+
+export interface BotManifest {
+  id?: BotId | null;
+  name: string;
+  role?: string | null;
+  harness: string;
+  max_concurrent_sessions: number;
+  triggers: TriggerSpec[];
+  allowed_secrets: string[];
+}
+
+export interface MemoryEntrySummary {
+  name: string;
+  content: string;
+  updated_at_ms?: number;
+}
+
+export interface BotWorkspaceFiles {
+  bot_id: BotId;
+  soul_md: string;
+  agents_md: string;
+  bot_toml: string;
+  manifest?: BotManifest;
+  memory_entries: MemoryEntrySummary[];
+}
+
+/** Semantic UI primitive kind for typed catalog/workflow launcher inputs (`crates/bs-plugins/src/registry.rs`). */
+export type LaunchParamFieldType =
+  | { kind: "prompt" }
+  | { kind: "file_list" }
+  | { kind: "context_items" }
+  | { kind: "project" }
+  | { kind: "bot" }
+  | { kind: "select"; options: string[] }
+  | { kind: "boolean" }
+  | { kind: "text" }
+  | { kind: "number" };
+
+export type LaunchParamField = LaunchParamFieldType & {
+  name: string;
+  label: string;
+  description?: string | null;
+  required: boolean;
+  default?: unknown;
+};
+
+export interface CatalogItem {
+  id: string;
+  title: string;
+  description?: string | null;
+  metadata?: Record<string, unknown>;
+  inputs: LaunchParamField[];
+}
+
+export interface CatalogDescriptor {
+  catalog_id: string;
+  plugin_id: string;
+  title: string;
+  icon?: string | null;
+  launch_schema: LaunchParamField[];
+}
+
+export interface CatalogListEntry {
+  catalog: CatalogDescriptor;
+  items: CatalogItem[];
+}
+
+export type SettingFieldType =
+  | "string"
+  | "boolean"
+  | "number"
+  | "integer"
+  | "select";
+
+export interface SettingFieldSchema {
+  type: SettingFieldType;
+  label?: string | null;
+  description?: string | null;
+  default?: unknown;
+  options?: string[];
+  required?: boolean;
+}
+
+export type PackageLayer = "local" | "installed" | "bundled";
+
+export type UpgradeStatus =
+  | { status: "up_to_date" }
+  | {
+      status: "graduation_ready";
+      package_id: string;
+      local_hash: string;
+      bundled_hash: string;
+    }
+  | {
+      status: "merge_required";
+      package_id: string;
+      base_rev?: string | null;
+      local_hash: string;
+      bundled_hash: string;
+    }
+  | { status: "local_only"; package_id: string };
+
+export interface PackageSummary {
+  id: string;
+  name?: string | null;
+  description?: string | null;
+  kind: ExtensionKind;
+  version: string;
+  layer: PackageLayer;
+  upgrade_status: UpgradeStatus;
+  snapshots?: Array<{ snapshot_id: string; created_at_ms: number }>;
+  base_upstream_rev?: string | null;
+}
+
+export interface UpstreamPrRequest {
+  package_id: string;
+  upstream_owner: string;
+  upstream_repo: string;
+  base_branch: string;
+  branch_name: string;
+  title: string;
+  body: string;
+}
+
+export interface UpstreamPrResult {
+  fork_owner: string;
+  branch_name: string;
+  commit_sha: string;
+  pr_number: number;
+  pr_url: string;
+}
+
+export interface SkinInfo {
+  id: string;
+  name: string;
+  description?: string | null;
+  version: string;
+  layer: PackageLayer;
+  active: boolean;
+  form_factors?: string[];
+}
+
+export interface TaskCallbackEvent {
+  task_session_id: SessionId;
+  title: string;
+  status: SessionState;
+  summary: string;
+  worktree_branch?: string | null;
+}
+
+export interface ChatMessage {
+  msg_id: string;
+  sender_kind: "user" | "bot" | "system";
+  sender_id: string;
+  sender_name?: string;
+  body: string;
+  created_at_ms: number;
+  mentions?: string[];
+  task_callback?: TaskCallbackEvent;
+  streaming?: boolean;
+}
+
+export interface WorktreeDiffResponse {
+  session_id: SessionId;
+  branch: string;
+  diff_text: string;
+  files_changed?: number;
+  insertions?: number;
+  deletions?: number;
+}
+
+export interface WorktreeMergeResponse {
+  session_id: SessionId;
+  merged: boolean;
+  target_branch?: string;
+  commit_sha?: string;
+  conflict_files?: string[];
+  message?: string;
+}
+
+export interface SubagentTreeNode {
+  subagent: WorldSubagent;
+  children: SubagentTreeNode[];
+}
+
+export interface ApprovalRequestState {
+  change_req_id: ChangeReqId;
+  target_package_id: string;
+  rationale: string;
+  bot_id?: BotId | null;
+  session_id?: SessionId | null;
+  resolved?: boolean;
+  approved?: boolean;
+  reviewer_note?: string | null;
+}
+
+export interface BotAggregateState {
+  bot: WorldBot | undefined;
+  state: BotState;
+  activeSessionCount: number;
+  sessions: WorldSession[];
+}
+
+export interface PluginSettingsPayload {
+  plugin_id: string;
+  schema: Record<string, SettingFieldSchema>;
+  values: Record<string, unknown>;
+}
