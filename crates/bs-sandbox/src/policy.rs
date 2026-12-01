@@ -223,12 +223,18 @@ impl SandboxedChild {
 
     /// Waits for the child process to exit and returns its raw `ExitStatus`.
     pub async fn wait(&mut self) -> Result<ExitStatus, SandboxError> {
-        self.child.wait().await.map_err(SandboxError::ProcessControl)
+        self.child
+            .wait()
+            .await
+            .map_err(SandboxError::ProcessControl)
     }
 
     /// Terminates the child process forcefully.
     pub async fn kill(&mut self) -> Result<(), SandboxError> {
-        self.child.kill().await.map_err(SandboxError::ProcessControl)
+        self.child
+            .kill()
+            .await
+            .map_err(SandboxError::ProcessControl)
     }
 
     /// Drains scrubbed `stdout` and `stderr` concurrently and waits for the child to exit.
@@ -249,7 +255,11 @@ impl SandboxedChild {
         };
 
         let (stdout, stderr) = tokio::try_join!(stdout_fut, stderr_fut)?;
-        let status = self.child.wait().await.map_err(SandboxError::ProcessControl)?;
+        let status = self
+            .child
+            .wait()
+            .await
+            .map_err(SandboxError::ProcessControl)?;
         Ok(SandboxedOutput {
             exit_code: status.code(),
             stdout,

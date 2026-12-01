@@ -348,7 +348,9 @@ pub fn is_nested_seatbelt_eperm(output: &SandboxedOutput) -> bool {
     if output.exit_code == Some(0) {
         return false;
     }
-    output.stderr.contains("sandbox_apply: Operation not permitted")
+    output
+        .stderr
+        .contains("sandbox_apply: Operation not permitted")
         || (output.stderr.contains("sandbox_init")
             && output.stderr.contains("Operation not permitted"))
 }
@@ -383,7 +385,10 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxEr
         .collect();
 
     for w in &canonical_writable {
-        if let Some(d) = canonical_denied.iter().find(|d| w == *d || w.starts_with(d)) {
+        if let Some(d) = canonical_denied
+            .iter()
+            .find(|d| w == *d || w.starts_with(d))
+        {
             return Err(SandboxError::InvalidSpec(format!(
                 "writable path `{}` is inside denied path `{}`",
                 w.display(),
@@ -429,6 +434,11 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxEr
         lines.push(format!("(allow file-read* (subpath \"{escaped}\"))"));
     }
 
+    // dyld lists the root directory (`file-read-data` on `/` itself, not its children)
+    // while it locates the shared cache. Without this, every process aborts inside dyld
+    // (`ignition_halt` <- `dyld4::CacheFinder`) before `main` on macOS 27. `literal`
+    // grants only the directory listing of `/`; it does not reach any subpath.
+    lines.push("(allow file-read-data (literal \"/\"))".to_owned());
     lines.push("(allow file-read* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\") (regex #\"^/dev/fd/\"))".to_owned());
     lines.push(String::new());
 
@@ -473,7 +483,9 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxEr
     }
     lines.push(String::new());
 
-    lines.push(";; Explicit denials (placed last so they override broader readable/cwd grants)".to_owned());
+    lines.push(
+        ";; Explicit denials (placed last so they override broader readable/cwd grants)".to_owned(),
+    );
     let mut denied_set = BTreeSet::new();
     for p in canonical_denied {
         denied_set.insert(p);
@@ -568,7 +580,9 @@ pub fn build_nono_cli_args(
 ///   such as `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.bot-swarm/packages`, `~/.bot-swarm/vault`)
 ///   since Landlock rules are strictly additive.
 /// - Enables `enforce_net_tcp_connect` (`LANDLOCK_ACCESS_NET_CONNECT_TCP`) when `!spec.allow_network`.
-pub fn generate_landlock_ruleset_spec(spec: &SandboxSpec) -> Result<LandlockRulesetSpec, SandboxError> {
+pub fn generate_landlock_ruleset_spec(
+    spec: &SandboxSpec,
+) -> Result<LandlockRulesetSpec, SandboxError> {
     if spec.cwd.as_os_str().is_empty() {
         return Err(SandboxError::InvalidSpec(
             "SandboxSpec.cwd cannot be empty".to_owned(),
@@ -886,6 +900,9 @@ mod tests {
         assert!(sbpl.contains("(deny network*)"));
         assert!(!sbpl.contains("(allow network*)"));
         assert!(sbpl.contains("(allow file-write* (literal \"/dev/null\"))"));
+        // dyld needs to list `/` itself; the grant must stay a literal, never a subpath.
+        assert!(sbpl.contains("(allow file-read-data (literal \"/\"))"));
+        assert!(!sbpl.contains("(subpath \"/\")"));
         assert!(sbpl.contains("(allow file-read* file-write* (subpath \"/private/tmp\"))"));
         assert!(sbpl.contains(&format!(
             "(allow file-read* file-write* (subpath \"{}\"))",
@@ -902,7 +919,10 @@ mod tests {
 
         // Verify denial rules appear AFTER allow rules.
         let allow_pos = sbpl
-            .find(&format!("(allow file-read* file-write* (subpath \"{}\"))", canon_wt.display()))
+            .find(&format!(
+                "(allow file-read* file-write* (subpath \"{}\"))",
+                canon_wt.display()
+            ))
             .ok_or_else(|| anyhow::anyhow!("missing allow rule"))?;
         let deny_pos = sbpl
             .find(&format!(
@@ -953,11 +973,8 @@ mod tests {
         spec.allow_network = false;
 
         let runner = KernelSandboxRunner::nono_cli("/opt/homebrew/bin/nono");
-        let inv = runner.build_invocation(
-            &spec,
-            Path::new("/usr/bin/git"),
-            &["status".to_owned()],
-        )?;
+        let inv =
+            runner.build_invocation(&spec, Path::new("/usr/bin/git"), &["status".to_owned()])?;
 
         assert_eq!(inv.executable, PathBuf::from("/opt/homebrew/bin/nono"));
         assert!(inv.generated_sbpl.is_none());
@@ -980,10 +997,7 @@ mod tests {
             .args
             .windows(2)
             .any(|w| w == ["--allow", &canon_wt.to_string_lossy()]));
-        assert!(!inv
-            .args
-            .iter()
-            .any(|a| a == &canon_vault.to_string_lossy()));
+        assert!(!inv.args.iter().any(|a| a == &canon_vault.to_string_lossy()));
 
         let sep = inv
             .args
@@ -1000,11 +1014,7 @@ mod tests {
         let tmp = TempDir::new()?;
         let spec = SandboxSpec::new(tmp.path());
         let runner = KernelSandboxRunner::macos_seatbelt()?;
-        let inv = runner.build_invocation(
-            &spec,
-            Path::new("/bin/echo"),
-            &["hello".to_owned()],
-        )?;
+        let inv = runner.build_invocation(&spec, Path::new("/bin/echo"), &["hello".to_owned()])?;
 
         assert_eq!(inv.executable, PathBuf::from(MACOS_SANDBOX_EXEC_PATH));
         assert_eq!(inv.args[0], "-p");
@@ -1047,15 +1057,23 @@ mod tests {
             .await?;
 
         if is_nested_seatbelt_eperm(&allowed_out) {
-            // Running inside an outer macOS Seatbelt sandbox (e.g. Antigravity agent sandbox)
-            // forbids nested `sandbox_apply`. Verify we detected it cleanly and skip live assertions.
+            // Running inside an outer macOS Seatbelt sandbox (e.g. an agent's shell sandbox)
+            // makes `sandbox_apply` fail with EPERM before the child runs. Nothing was
+            // enforced or exercised, so skip the live assertions.
+            eprintln!(
+                "skipping live Seatbelt assertions: nested sandbox_apply EPERM ({})",
+                allowed_out.stderr.trim()
+            );
             return Ok(());
         }
 
+        // `exit_code == None` means the child died from a signal. A SIGABRT before `main`
+        // (empty stderr) means dyld could not start under the generated profile.
         assert_eq!(
             allowed_out.exit_code,
             Some(0),
-            "expected allowed write to succeed, stderr={}",
+            "expected allowed write to succeed (None = killed by signal, e.g. dyld abort \
+             under the profile), stderr={}",
             allowed_out.stderr
         );
         assert_eq!(
@@ -1063,7 +1081,9 @@ mod tests {
             "ok"
         );
 
-        // 2. Attempt to read ~/.ssh/id_rsa -> must fail.
+        // 2. Attempt to read ~/.ssh/id_rsa -> must fail with a sandbox denial. Checking the
+        //    exit code and the EPERM message (not just "non-zero") keeps the test from
+        //    passing when the shell crashes for an unrelated reason.
         let ssh_out = runner
             .run_captured(
                 &spec,
@@ -1075,7 +1095,13 @@ mod tests {
                 Arc::clone(&scrubber),
             )
             .await?;
-        assert_ne!(ssh_out.exit_code, Some(0));
+        assert_eq!(ssh_out.exit_code, Some(1), "stderr={}", ssh_out.stderr);
+        assert!(
+            ssh_out.stderr.contains("Operation not permitted"),
+            "expected EPERM from Seatbelt, stderr={}",
+            ssh_out.stderr
+        );
+        assert!(!ssh_out.stdout.contains("PRIVATE KEY"));
 
         // 3. Attempt to write into ~/.bot-swarm/packages/local/pwn -> must fail.
         let pkg_out = runner
@@ -1089,7 +1115,12 @@ mod tests {
                 scrubber,
             )
             .await?;
-        assert_ne!(pkg_out.exit_code, Some(0));
+        assert_eq!(pkg_out.exit_code, Some(1), "stderr={}", pkg_out.stderr);
+        assert!(
+            pkg_out.stderr.contains("Operation not permitted"),
+            "expected EPERM from Seatbelt, stderr={}",
+            pkg_out.stderr
+        );
         assert!(!fake_bs_home.join("packages/local/pwn").exists());
 
         Ok(())
