@@ -60,10 +60,7 @@ impl SessionsRepo {
     /// Inserts or updates a session record by `session_id`.
     pub async fn upsert_session(&self, record: &SessionRecord) -> Result<()> {
         let session_id = record.session_id.as_str().to_owned();
-        let project_id = record
-            .project_id
-            .as_ref()
-            .map(|id| id.as_str().to_owned());
+        let project_id = record.project_id.as_ref().map(|id| id.as_str().to_owned());
         let bot_id = record.bot_id.as_ref().map(|id| id.as_str().to_owned());
         let kind = record.kind.as_str().to_owned();
         let channel_key = record.channel_key.clone();
@@ -203,17 +200,18 @@ impl SessionsRepo {
         let id = session_id.as_str().to_owned();
         self.db
             .write(move |conn| {
-                let changed = conn.execute(
-                    "DELETE FROM sessions WHERE session_id = ?1",
-                    params![id],
-                )?;
+                let changed =
+                    conn.execute("DELETE FROM sessions WHERE session_id = ?1", params![id])?;
                 Ok(changed > 0)
             })
             .await
     }
 
     /// Appends an ordered event to `session_events`, computing the next `seq` atomically if omitted.
-    pub async fn append_session_event(&self, event: &NewSessionEvent) -> Result<SessionEventRecord> {
+    pub async fn append_session_event(
+        &self,
+        event: &NewSessionEvent,
+    ) -> Result<SessionEventRecord> {
         let session_id_str = event.session_id.as_str().to_owned();
         let explicit_seq = event.seq;
         let role = event.role.clone();
@@ -277,7 +275,10 @@ impl SessionsRepo {
                      ORDER BY seq ASC
                      LIMIT ?3",
                 )?;
-                let rows = stmt.query_map(params![id, min_seq, limit_val], RawSessionEventRow::from_row)?;
+                let rows = stmt.query_map(
+                    params![id, min_seq, limit_val],
+                    RawSessionEventRow::from_row,
+                )?;
                 let mut out = Vec::new();
                 for row in rows {
                     out.push(row?.into_record()?);
@@ -354,7 +355,11 @@ impl RawSessionRow {
     fn into_record(self) -> Result<SessionRecord> {
         Ok(SessionRecord {
             session_id: SessionId::from_str(&self.session_id)?,
-            project_id: self.project_id.as_deref().map(ProjectId::from_str).transpose()?,
+            project_id: self
+                .project_id
+                .as_deref()
+                .map(ProjectId::from_str)
+                .transpose()?,
             bot_id: self.bot_id.as_deref().map(BotId::from_str).transpose()?,
             kind: parse_session_kind(&self.kind)?,
             channel_key: self.channel_key,

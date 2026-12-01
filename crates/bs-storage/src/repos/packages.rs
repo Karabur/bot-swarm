@@ -477,7 +477,11 @@ impl RawChangeRequestRow {
     fn into_record(self) -> Result<ChangeRequestRecord> {
         Ok(ChangeRequestRecord {
             req_id: ChangeReqId::from_str(&self.req_id)?,
-            session_id: self.session_id.as_deref().map(SessionId::from_str).transpose()?,
+            session_id: self
+                .session_id
+                .as_deref()
+                .map(SessionId::from_str)
+                .transpose()?,
             bot_id: self.bot_id.as_deref().map(BotId::from_str).transpose()?,
             target_package_id: self.target_package_id,
             rationale: self.rationale,

@@ -8,11 +8,15 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("migrations/001_initial.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("migrations/001_initial.sql")),
+    (2, include_str!("migrations/002_federation.sql")),
+];
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
@@ -21,6 +25,8 @@ struct StorageDbInner {
     path: Option<PathBuf>,
     write_tx: mpsc::UnboundedSender<WriteJob>,
     read_pool: Mutex<Vec<Connection>>,
+    /// Set once [`StorageDb::run_migrations`] has succeeded on this handle.
+    migrated: AtomicBool,
 }
 
 /// Async-safe handle to the local Bot Swarm SQLite database (`state.db`).
@@ -60,6 +66,7 @@ impl StorageDb {
                 path: Some(path),
                 write_tx,
                 read_pool: Mutex::new(vec![conn]),
+                migrated: AtomicBool::new(false),
             }),
         })
     }
@@ -85,6 +92,7 @@ impl StorageDb {
                 path: None,
                 write_tx,
                 read_pool: Mutex::new(Vec::new()),
+                migrated: AtomicBool::new(false),
             }),
         })
     }
@@ -170,7 +178,21 @@ impl StorageDb {
             tx.commit()?;
             Ok(())
         })
-        .await
+        .await?;
+        self.inner.migrated.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Applies pending migrations unless they already ran on this handle.
+    ///
+    /// Use this from repositories that may receive a handle which was opened without
+    /// [`StorageDb::open_and_migrate`] (for example an in-memory test database). Every
+    /// table is still created only by the versioned migration runner.
+    pub async fn ensure_migrated(&self) -> Result<()> {
+        if self.inner.migrated.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.run_migrations().await
     }
 
     /// Returns a handle to the `projects` repository.

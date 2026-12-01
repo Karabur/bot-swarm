@@ -249,7 +249,11 @@ impl RawGroupMessageRow {
         Ok(GroupMessageRecord {
             msg_id: self.msg_id,
             channel_id: self.channel_id,
-            project_id: self.project_id.as_deref().map(ProjectId::from_str).transpose()?,
+            project_id: self
+                .project_id
+                .as_deref()
+                .map(ProjectId::from_str)
+                .transpose()?,
             hlc: HlcTimestamp::from_str(&self.hlc)?,
             origin_node_id: NodeId::from_str(&self.origin_node_id)?,
             sender_kind: self.sender_kind,

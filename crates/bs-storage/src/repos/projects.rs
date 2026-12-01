@@ -134,10 +134,8 @@ impl ProjectsRepo {
         let id = project_id.as_str().to_owned();
         self.db
             .write(move |conn| {
-                let changed = conn.execute(
-                    "DELETE FROM projects WHERE project_id = ?1",
-                    params![id],
-                )?;
+                let changed =
+                    conn.execute("DELETE FROM projects WHERE project_id = ?1", params![id])?;
                 Ok(changed > 0)
             })
             .await

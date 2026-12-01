@@ -25,6 +25,6 @@ pub use repos::{
     WorkflowRunRecord, WorkflowStepRecord, WorkflowsRepo,
 };
 pub use workspace_layout::{
-    init_bot_workspace, load_bot_context, AppPaths, BotContext, BotWorkspacePaths,
-    ProjectBacking, ProjectPaths,
+    init_bot_workspace, load_bot_context, AppPaths, BotContext, BotWorkspacePaths, ProjectBacking,
+    ProjectPaths,
 };

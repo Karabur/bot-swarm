@@ -5,11 +5,11 @@ use bs_proto::{
     TriggerSpec, WorkflowRunId,
 };
 use bs_storage::{
-    append_memory_entry, init_bot_workspace, load_bot_context, search_memory, AppPaths,
-    BotRecord, ChangeRequestRecord, ChangeRequestStatus, ConfigFileKind, ConfigTrustVerifier,
-    ConfigWatcher, GroupMessageRecord, NewAuditLog, NewSessionEvent, PackageSnapshotRecord,
-    PeerSyncCursorRecord, PluginKvRecord, ProjectPaths, ProjectRecord, SessionRecord, StorageDb,
-    StoredTrustStatus, TimerCursorRecord, TrustStatus, WorkflowRunRecord, WorkflowStepRecord,
+    append_memory_entry, init_bot_workspace, load_bot_context, search_memory, AppPaths, BotRecord,
+    ChangeRequestRecord, ChangeRequestStatus, ConfigFileKind, ConfigTrustVerifier, ConfigWatcher,
+    GroupMessageRecord, NewAuditLog, NewSessionEvent, PackageSnapshotRecord, PeerSyncCursorRecord,
+    PluginKvRecord, ProjectPaths, ProjectRecord, SessionRecord, StorageDb, StoredTrustStatus,
+    TimerCursorRecord, TrustStatus, WorkflowRunRecord, WorkflowStepRecord,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -62,7 +62,8 @@ async fn migrations_are_idempotent_and_configure_wal_and_foreign_keys() -> Resul
             let jm: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
             let fk: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
 
-            let mut stmt = conn.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
+            let mut stmt =
+                conn.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
             let versions: Vec<i64> = stmt
                 .query_map([], |r| r.get(0))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -82,7 +83,7 @@ async fn migrations_are_idempotent_and_configure_wal_and_foreign_keys() -> Resul
 
     assert_eq!(journal_mode.to_lowercase(), "wal");
     assert_eq!(foreign_keys, 1);
-    assert_eq!(migration_versions, vec![1]);
+    assert_eq!(migration_versions, vec![1, 2]);
 
     for expected in [
         "schema_migrations",
@@ -100,10 +101,113 @@ async fn migrations_are_idempotent_and_configure_wal_and_foreign_keys() -> Resul
         "package_snapshots",
         "change_requests",
         "audit_logs",
+        "paired_peers",
+        "consumed_signed_approvals",
     ] {
         assert!(tables.contains(expected), "missing table {expected}");
     }
 
+    Ok(())
+}
+
+/// A `state.db` written by an older build has migration 1 applied and the federation
+/// tables created ad hoc by `PairedPeersStore::ensure_table` /
+/// `SignedApprovalVerifier::ensure_table`. Migration 2 must apply on top of it without
+/// error and keep the existing rows.
+#[tokio::test]
+async fn legacy_ensure_table_database_migrates_to_version_2() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("legacy.db");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch(include_str!("../src/migrations/001_initial.sql"))?;
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 0)",
+            [],
+        )?;
+        // Exact DDL of the pre-migration `ensure_table` implementations.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS paired_peers (
+                peer_id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                ed25519_pubkey_hex TEXT NOT NULL,
+                cert_sha256_hex TEXT NOT NULL,
+                last_endpoint TEXT,
+                paired_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_paired_peers_cert_sha256
+                ON paired_peers (cert_sha256_hex);
+            CREATE TABLE IF NOT EXISTS consumed_signed_approvals (
+                target_node_id TEXT NOT NULL,
+                req_id TEXT NOT NULL,
+                signer_id TEXT NOT NULL,
+                verified_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (target_node_id, req_id)
+            );
+            INSERT INTO paired_peers VALUES ('node_peer', 'admin_client', 'ab', 'cd', NULL, 1);
+            INSERT INTO consumed_signed_approvals VALUES ('node_local', 'chg_1', 'node_peer', 2);",
+        )?;
+    }
+
+    let db = StorageDb::open(&db_path).await?;
+    db.run_migrations().await?;
+    db.ensure_migrated().await?;
+
+    let (versions, peers, approvals, index_count) = db
+        .read(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
+            let versions: Vec<i64> = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let peers: i64 =
+                conn.query_row("SELECT COUNT(*) FROM paired_peers", [], |r| r.get(0))?;
+            let approvals: i64 =
+                conn.query_row("SELECT COUNT(*) FROM consumed_signed_approvals", [], |r| {
+                    r.get(0)
+                })?;
+            let index_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_paired_peers_cert_sha256'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((versions, peers, approvals, index_count))
+        })
+        .await?;
+
+    assert_eq!(versions, vec![1, 2]);
+    assert_eq!(peers, 1, "existing paired peer must survive the upgrade");
+    assert_eq!(approvals, 1, "existing consumed approval must survive");
+    assert_eq!(index_count, 1);
+    Ok(())
+}
+
+/// `ensure_migrated` on a fresh handle creates the federation tables through the
+/// versioned runner, so callers that skip `open_and_migrate` still work.
+#[tokio::test]
+async fn ensure_migrated_creates_federation_tables_on_unmigrated_handle() -> Result<()> {
+    let db = StorageDb::open_in_memory().await?;
+    db.ensure_migrated().await?;
+    db.ensure_migrated().await?;
+    let versions = db
+        .read(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
+            let versions: Vec<i64> = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            conn.query_row("SELECT COUNT(*) FROM paired_peers", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            conn.query_row("SELECT COUNT(*) FROM consumed_signed_approvals", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            Ok(versions)
+        })
+        .await?;
+    assert_eq!(versions, vec![1, 2]);
     Ok(())
 }
 
@@ -124,7 +228,10 @@ async fn crud_round_trips_for_all_repositories() -> Result<()> {
         updated_at_ms: 1000,
     };
     db.projects().upsert_project(&proj).await?;
-    assert_eq!(db.projects().get_project(&proj_id).await?.as_ref(), Some(&proj));
+    assert_eq!(
+        db.projects().get_project(&proj_id).await?.as_ref(),
+        Some(&proj)
+    );
     assert!(
         db.projects()
             .update_trust_status(&proj_id, StoredTrustStatus::Trusted, 1100)
@@ -249,7 +356,11 @@ async fn crud_round_trips_for_all_repositories() -> Result<()> {
     );
 
     assert!(db.sessions().delete_session(&sess_id).await?);
-    assert!(db.sessions().list_session_events(&sess_id, None, None).await?.is_empty());
+    assert!(db
+        .sessions()
+        .list_session_events(&sess_id, None, None)
+        .await?
+        .is_empty());
 
     // 4. Group Chat & Peer Sync Cursors
     let node_a = NodeId::new("node_alpha");
@@ -285,10 +396,22 @@ async fn crud_round_trips_for_all_repositories() -> Result<()> {
         created_at_ms: 4100,
     };
 
-    assert!(db.group_chat().insert_group_message_idempotent(&msg1).await?);
+    assert!(
+        db.group_chat()
+            .insert_group_message_idempotent(&msg1)
+            .await?
+    );
     // Duplicate msg_id must be ignored idempotently.
-    assert!(!db.group_chat().insert_group_message_idempotent(&msg1).await?);
-    assert!(db.group_chat().insert_group_message_idempotent(&msg2).await?);
+    assert!(
+        !db.group_chat()
+            .insert_group_message_idempotent(&msg1)
+            .await?
+    );
+    assert!(
+        db.group_chat()
+            .insert_group_message_idempotent(&msg2)
+            .await?
+    );
 
     let all_msgs = db
         .group_chat()
@@ -356,7 +479,10 @@ async fn crud_round_trips_for_all_repositories() -> Result<()> {
         db.workflows().get_workflow_run(&run_id).await?.as_ref(),
         Some(&wf_run)
     );
-    assert_eq!(db.workflows().list_workflow_steps(&run_id).await?, vec![step]);
+    assert_eq!(
+        db.workflows().list_workflow_steps(&run_id).await?,
+        vec![step]
+    );
 
     // 6. Plugin KV, Package Snapshots, Change Requests
     let kv = PluginKvRecord {
@@ -446,12 +572,19 @@ async fn crud_round_trips_for_all_repositories() -> Result<()> {
         })
         .await?;
     assert!(log_id > 0);
-    let logs = db.audit().list_audit_logs(Some(10), Some("policy_check")).await?;
+    let logs = db
+        .audit()
+        .list_audit_logs(Some(10), Some("policy_check"))
+        .await?;
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].target, "bot_main");
 
     // Cleanup deletions
-    assert!(db.packages().delete_plugin_kv("plugin.linear", "cursor").await?);
+    assert!(
+        db.packages()
+            .delete_plugin_kv("plugin.linear", "cursor")
+            .await?
+    );
     assert!(db.bots().delete_bot(None, &bot_id).await?);
     assert!(db.projects().delete_project(&proj_id).await?);
 
@@ -556,7 +689,9 @@ async fn repo_backed_and_cloud_anchored_project_workspaces_initialize_cleanly() 
     let cloud_project = ProjectPaths::for_cloud(&app_paths, &cloud_id)?;
     assert!(!cloud_project.is_repo_backed());
     let cloud_manifest = sample_project_manifest("proj_cloud_ops", "Cloud Ops");
-    cloud_project.init_project_workspace(&cloud_manifest).await?;
+    cloud_project
+        .init_project_workspace(&cloud_manifest)
+        .await?;
 
     assert!(cloud_project.project_toml().exists());
     assert!(cloud_project.context_dir().exists());
@@ -630,7 +765,9 @@ async fn bot_workspace_init_load_and_ten_way_concurrent_memory_writes() -> Resul
     assert_eq!(ctx.manifest, manifest);
     assert_eq!(ctx.recent_memories.len(), 5);
     assert!(ctx.combined_system_context.contains("calm and thorough"));
-    assert!(ctx.combined_system_context.contains("Never expose raw secrets"));
+    assert!(ctx
+        .combined_system_context
+        .contains("Never expose raw secrets"));
     assert!(ctx.combined_system_context.contains("## Recent Memory"));
 
     // Search memory (case-insensitive substring & token match)
@@ -707,7 +844,10 @@ async fn config_trust_verifier_lifecycle_and_crlf_normalization() -> Result<()> 
     let status4 = ConfigTrustVerifier::verify_file(&db, &bot_toml).await?;
     assert_eq!(status4, TrustStatus::Trusted { sha256: new_sha });
 
-    let audits = db.audit().list_audit_logs(None, Some("config_trust")).await?;
+    let audits = db
+        .audit()
+        .list_audit_logs(None, Some("config_trust"))
+        .await?;
     assert_eq!(audits.len(), 2);
     assert_eq!(audits[0].actor, "user:approval_gate");
 

@@ -75,25 +75,13 @@ impl PairedPeersStore {
         Self { db }
     }
 
-    /// Creates the `paired_peers` table and fingerprint index idempotently.
+    /// Ensures the `paired_peers` table and fingerprint index exist.
+    ///
+    /// The schema is owned by the versioned `bs-storage` migration
+    /// `002_federation.sql`; this only applies pending migrations when the handle was
+    /// opened without them, so it is cheap and idempotent.
     pub async fn ensure_table(&self) -> Result<()> {
-        self.db
-            .write(|conn| {
-                conn.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS paired_peers (
-                        peer_id TEXT PRIMARY KEY,
-                        role TEXT NOT NULL,
-                        ed25519_pubkey_hex TEXT NOT NULL,
-                        cert_sha256_hex TEXT NOT NULL,
-                        last_endpoint TEXT,
-                        paired_at_ms INTEGER NOT NULL
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_paired_peers_cert_sha256
-                        ON paired_peers (cert_sha256_hex);",
-                )?;
-                Ok(())
-            })
-            .await?;
+        self.db.ensure_migrated().await?;
         Ok(())
     }
 

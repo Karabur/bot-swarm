@@ -213,7 +213,11 @@ impl WorkflowsRepo {
         let step_id = step.step_id.clone();
         let iteration = step.iteration;
         let status = step.status.clone();
-        let output_json = step.output.as_ref().map(serde_json::to_string).transpose()?;
+        let output_json = step
+            .output
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let started_at_ms = step.started_at_ms;
         let finished_at_ms = step.finished_at_ms;
 

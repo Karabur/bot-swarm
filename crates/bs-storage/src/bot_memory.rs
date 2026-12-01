@@ -145,7 +145,8 @@ pub async fn search_memory(bot_dir: &Path, query: &str) -> Result<Vec<MemoryHit>
         let mut hits = Vec::new();
         for path in files {
             let entry = read_memory_entry(&path)?;
-            if let Some((score, snippet)) = score_entry(&entry.content, &normalized_query, &tokens) {
+            if let Some((score, snippet)) = score_entry(&entry.content, &normalized_query, &tokens)
+            {
                 hits.push(MemoryHit {
                     path: entry.path,
                     file_name: entry.file_name,
@@ -188,7 +189,8 @@ fn score_entry(content: &str, normalized_query: &str, tokens: &[&str]) -> Option
     } else {
         0
     };
-    let score = exact_matches * 1000 + all_tokens_bonus + matched_distinct.len() * 10 + token_occurrences;
+    let score =
+        exact_matches * 1000 + all_tokens_bonus + matched_distinct.len() * 10 + token_occurrences;
     let snippet = extract_snippet(content, normalized_query, tokens);
     Some((score, snippet))
 }

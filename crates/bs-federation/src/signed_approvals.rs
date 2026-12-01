@@ -194,22 +194,13 @@ impl SignedApprovalVerifier {
         }
     }
 
-    /// Ensures the `consumed_signed_approvals` SQLite table exists idempotently.
+    /// Ensures the `consumed_signed_approvals` table exist.
+    ///
+    /// The schema is owned by the versioned `bs-storage` migration
+    /// `002_federation.sql`; this only applies pending migrations when the handle was
+    /// opened without them, so it is cheap and idempotent.
     pub async fn ensure_table(&self) -> Result<()> {
-        self.db
-            .write(|conn| {
-                conn.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS consumed_signed_approvals (
-                        target_node_id TEXT NOT NULL,
-                        req_id TEXT NOT NULL,
-                        signer_id TEXT NOT NULL,
-                        verified_at_ms INTEGER NOT NULL,
-                        PRIMARY KEY (target_node_id, req_id)
-                    );",
-                )?;
-                Ok(())
-            })
-            .await?;
+        self.db.ensure_migrated().await?;
         Ok(())
     }
 
