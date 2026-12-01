@@ -63,6 +63,18 @@ pub enum VaultError {
     #[error("vault is locked")]
     VaultLocked,
 
+    /// The encrypted disk vault has not been initialized yet.
+    #[error("vault is not initialized")]
+    VaultUninitialized,
+
+    /// Attempted to initialize an encrypted disk vault that already exists.
+    #[error("vault is already initialized")]
+    VaultAlreadyInitialized,
+
+    /// The supplied unseal passphrase or key failed AEAD verification.
+    #[error("invalid unseal key or passphrase")]
+    InvalidUnsealKey,
+
     /// The secret name was empty or contained reserved delimiter characters.
     #[error("invalid secret name: {0}")]
     InvalidSecretName(String),

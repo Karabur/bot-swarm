@@ -4,7 +4,34 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
+[[bin]]
+name = "bot-swarm-daemon"
+path = "src/main.rs"
 
 [lints]
 workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bs-core.workspace = true
+bs-federation.workspace = true
+bs-harnesses.workspace = true
+bs-mcp.workspace = true
+bs-plugins.workspace = true
+bs-proto.workspace = true
+bs-sandbox.workspace = true
+bs-storage.workspace = true
+bs-vault.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tracing-journald.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

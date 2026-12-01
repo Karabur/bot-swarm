@@ -1,8 +1,88 @@
-//! Polygon ray-casting hit-testing and native macOS cursor polling (`T6.2`, `FR-U14`).
+//! Polygon ray-casting hit-testing, native cursor polling, and Linux X11/Wayland fallback (`T6.2`, `T8.1`, `FR-U14`, `NFR-S5`).
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
+
+/// Linux desktop display server session detected from environment variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxDisplaySession {
+    X11,
+    Wayland,
+    Unknown,
+}
+
+impl LinuxDisplaySession {
+    /// Detects the Linux display session from `(WAYLAND_DISPLAY, DISPLAY)`.
+    ///
+    /// `WAYLAND_DISPLAY` takes precedence when set because XWayland also sets `DISPLAY`.
+    pub fn detect_from_env_vars(
+        wayland_display: Option<&str>,
+        x11_display: Option<&str>,
+    ) -> Self {
+        if wayland_display.is_some_and(|v| !v.trim().is_empty()) {
+            Self::Wayland
+        } else if x11_display.is_some_and(|v| !v.trim().is_empty()) {
+            Self::X11
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// Detects the Linux display session from the current process environment.
+    pub fn detect_current() -> Self {
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        let x11 = std::env::var("DISPLAY").ok();
+        Self::detect_from_env_vars(wayland.as_deref(), x11.as_deref())
+    }
+}
+
+/// Effective click-through behavior resolved for the current OS / display server (`NFR-S5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickThroughMode {
+    /// Click-through disabled (standard rectangular window).
+    Disabled,
+    /// Full polygon ray-casting click-through using global cursor coordinates.
+    PolygonHitTest,
+    /// Wayland compositor fallback: rectangular interactive bounds without cursor pass-through
+    /// so transparent skins never become unclickable (`NFR-S5`).
+    WaylandRectangularFallback,
+}
+
+/// Resolves the Linux click-through mode for `session` and `requested_click_through` (`NFR-S5`).
+pub const fn resolve_linux_click_through_mode(
+    session: LinuxDisplaySession,
+    requested_click_through: bool,
+) -> ClickThroughMode {
+    if !requested_click_through {
+        return ClickThroughMode::Disabled;
+    }
+    match session {
+        LinuxDisplaySession::X11 => ClickThroughMode::PolygonHitTest,
+        LinuxDisplaySession::Wayland | LinuxDisplaySession::Unknown => {
+            ClickThroughMode::WaylandRectangularFallback
+        }
+    }
+}
+
+/// Resolves the active host OS click-through mode for `requested_click_through`.
+pub fn resolve_host_click_through_mode(requested_click_through: bool) -> ClickThroughMode {
+    #[cfg(target_os = "linux")]
+    {
+        resolve_linux_click_through_mode(
+            LinuxDisplaySession::detect_current(),
+            requested_click_through,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if requested_click_through {
+            ClickThroughMode::PolygonHitTest
+        } else {
+            ClickThroughMode::Disabled
+        }
+    }
+}
 
 /// Logical-pixel rectangle describing window bounds or monitor work areas.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -174,16 +254,85 @@ mod macos_cursor {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod macos_cursor {
+#[cfg(target_os = "linux")]
+mod linux_cursor {
+    use super::LinuxDisplaySession;
+    use std::ffi::{c_int, c_uint, c_ulong, c_void};
+
+    #[link(name = "X11")]
+    extern "C" {
+        fn XOpenDisplay(display_name: *const i8) -> *mut c_void;
+        fn XDefaultRootWindow(display: *mut c_void) -> c_ulong;
+        fn XQueryPointer(
+            display: *mut c_void,
+            w: c_ulong,
+            root_return: *mut c_ulong,
+            child_return: *mut c_ulong,
+            root_x_return: *mut c_int,
+            root_y_return: *mut c_int,
+            win_x_return: *mut c_int,
+            win_y_return: *mut c_int,
+            mask_return: *mut c_uint,
+        ) -> c_int;
+        fn XCloseDisplay(display: *mut c_void) -> c_int;
+    }
+
+    /// Queries global root-window cursor coordinates on X11 via `XQueryPointer`.
+    /// Returns `None` on Wayland where compositors restrict global pointer queries.
     pub fn global_cursor_position() -> Option<[f64; 2]> {
-        None
+        if LinuxDisplaySession::detect_current() != LinuxDisplaySession::X11 {
+            return None;
+        }
+        // SAFETY: `XOpenDisplay(null)` opens the default X11 display; if non-null, we query
+        // root pointer coordinates into stack-allocated outputs and immediately close it.
+        unsafe {
+            let dpy = XOpenDisplay(std::ptr::null());
+            if dpy.is_null() {
+                return None;
+            }
+            let root = XDefaultRootWindow(dpy);
+            let mut root_ret: c_ulong = 0;
+            let mut child_ret: c_ulong = 0;
+            let mut root_x: c_int = 0;
+            let mut root_y: c_int = 0;
+            let mut win_x: c_int = 0;
+            let mut win_y: c_int = 0;
+            let mut mask: c_uint = 0;
+            let ok = XQueryPointer(
+                dpy,
+                root,
+                &mut root_ret,
+                &mut child_ret,
+                &mut root_x,
+                &mut root_y,
+                &mut win_x,
+                &mut win_y,
+                &mut mask,
+            );
+            XCloseDisplay(dpy);
+            if ok != 0 {
+                Some([f64::from(root_x), f64::from(root_y)])
+            } else {
+                None
+            }
+        }
     }
 }
 
 /// Reads the current global cursor coordinates when supported on the host OS.
 pub fn read_global_cursor_pos() -> Option<[f64; 2]> {
-    macos_cursor::global_cursor_position()
+    #[cfg(target_os = "macos")]
+    {
+        macos_cursor::global_cursor_position()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_cursor::global_cursor_position()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// Spawns the adaptive `60 Hz` / `5 Hz` cursor hit-test poller for `"main-skin"`.
@@ -204,7 +353,10 @@ pub fn spawn_cursor_hit_test_poller(
                 )
             };
 
-            if enabled {
+            let polygon_active =
+                resolve_host_click_through_mode(enabled) == ClickThroughMode::PolygonHitTest;
+
+            if polygon_active {
                 if let Some(win) = app.get_webview_window("main-skin") {
                     if let (Ok(pos), Ok(size), Ok(scale)) =
                         (win.outer_position(), win.inner_size(), win.scale_factor())
@@ -322,5 +474,52 @@ mod tests {
         assert_eq!(normalize_cursor_to_window([300.0, 300.0], win), Some([0.5, 0.5]));
         assert_eq!(normalize_cursor_to_window([50.0, 300.0], win), None);
         assert_eq!(normalize_cursor_to_window([300.0, 450.0], win), None);
+    }
+
+    #[test]
+    fn linux_display_session_detection_and_wayland_fallback() {
+        // WAYLAND_DISPLAY takes precedence even when DISPLAY (XWayland) is also set.
+        assert_eq!(
+            LinuxDisplaySession::detect_from_env_vars(Some("wayland-0"), Some(":0")),
+            LinuxDisplaySession::Wayland
+        );
+        assert_eq!(
+            LinuxDisplaySession::detect_from_env_vars(Some("wayland-1"), None),
+            LinuxDisplaySession::Wayland
+        );
+        assert_eq!(
+            LinuxDisplaySession::detect_from_env_vars(None, Some(":0")),
+            LinuxDisplaySession::X11
+        );
+        assert_eq!(
+            LinuxDisplaySession::detect_from_env_vars(Some(""), Some(":0")),
+            LinuxDisplaySession::X11
+        );
+        assert_eq!(
+            LinuxDisplaySession::detect_from_env_vars(None, None),
+            LinuxDisplaySession::Unknown
+        );
+
+        // NFR-S5: X11 supports PolygonHitTest; Wayland degrades gracefully to WaylandRectangularFallback.
+        let wayland_session =
+            LinuxDisplaySession::detect_from_env_vars(Some("wayland-0"), Some(":0"));
+        assert_eq!(
+            resolve_linux_click_through_mode(wayland_session, true),
+            ClickThroughMode::WaylandRectangularFallback
+        );
+        assert_eq!(
+            resolve_linux_click_through_mode(wayland_session, false),
+            ClickThroughMode::Disabled
+        );
+
+        let x11_session = LinuxDisplaySession::detect_from_env_vars(None, Some(":0"));
+        assert_eq!(
+            resolve_linux_click_through_mode(x11_session, true),
+            ClickThroughMode::PolygonHitTest
+        );
+        assert_eq!(
+            resolve_linux_click_through_mode(x11_session, false),
+            ClickThroughMode::Disabled
+        );
     }
 }

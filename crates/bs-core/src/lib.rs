@@ -38,8 +38,11 @@ pub use scheduler::{
     BackgroundSessionRequest, BoxFuture, CancellationToken, RegisteredProject, SessionExecutor,
     SessionScheduler, SessionTurnContext, SessionTurnResult, TaskCallbackEvent,
 };
+#[cfg(target_os = "linux")]
+pub use triggers::spawn_linux_dbus_monitor;
 pub use triggers::{
-    webhook_router, Clock, EnvEvent, EnvTriggerEngine, IntegrationDispatcher, IntegrationEvent,
+    map_logind_dbus_line, parse_logind_dbus_line, process_dbus_lines, webhook_router, Clock,
+    EnvEvent, EnvTriggerEngine, IntegrationDispatcher, IntegrationEvent, LinuxDbusSignal,
     ManualTestClock, SlackFrameOutcome, SlackSocketClient, SystemClock, TriggerScheduler,
     WebhookHookConfig, WebhookState, WorkflowTriggerEvent, DEFAULT_FS_DEBOUNCE_MS,
     SLEEP_JUMP_THRESHOLD_MS,

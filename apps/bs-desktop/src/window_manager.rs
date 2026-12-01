@@ -1,8 +1,11 @@
-//! Window lifecycle, multi-monitor Retina coordinate clamping, and FPS power throttling (`T6.2`).
+//! Window lifecycle, multi-monitor Retina coordinate clamping, Linux Wayland fallback,
+//! and FPS power throttling (`T6.2`, `T8.1`, `NFR-S5`).
 
 use crate::error::Result;
-use crate::hit_test::{HitTestState, Rect};
-use bs_plugins::ExtensionManifest;
+use crate::hit_test::{
+    resolve_linux_click_through_mode, ClickThroughMode, HitTestState, LinuxDisplaySession, Rect,
+};
+use bs_plugins::{ExtensionManifest, WindowConfig};
 use serde::Serialize;
 use std::sync::{Arc, RwLock};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -190,6 +193,72 @@ pub fn clamp_main_window_if_needed(win: &WebviewWindow) {
     }
 }
 
+/// Effective window decoration, transparency, and click-through behavior (`NFR-S5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveWindowBehavior {
+    pub click_through_mode: ClickThroughMode,
+    pub click_through_enabled: bool,
+    pub decorations: bool,
+    pub transparent: bool,
+}
+
+/// Resolves effective window behavior for `win_cfg` under a [`LinuxDisplaySession`] (`NFR-S5`).
+///
+/// On Wayland (`WAYLAND_DISPLAY` set) when a skin requests `polygon_hit_test`, cleanly applies
+/// a rectangular decorated fallback (`WaylandRectangularFallback`) so transparent skins do not
+/// create unclickable windows.
+pub fn resolve_linux_window_behavior(
+    win_cfg: &WindowConfig,
+    session: LinuxDisplaySession,
+) -> EffectiveWindowBehavior {
+    let mode = resolve_linux_click_through_mode(session, win_cfg.polygon_hit_test);
+    match mode {
+        ClickThroughMode::PolygonHitTest => EffectiveWindowBehavior {
+            click_through_mode: mode,
+            click_through_enabled: true,
+            decorations: win_cfg.decorations,
+            transparent: win_cfg.transparent,
+        },
+        ClickThroughMode::WaylandRectangularFallback => EffectiveWindowBehavior {
+            click_through_mode: mode,
+            click_through_enabled: false,
+            decorations: true,
+            transparent: false,
+        },
+        ClickThroughMode::Disabled => EffectiveWindowBehavior {
+            click_through_mode: mode,
+            click_through_enabled: false,
+            decorations: win_cfg.decorations,
+            transparent: win_cfg.transparent,
+        },
+    }
+}
+
+fn resolve_host_window_behavior(win_cfg: &WindowConfig) -> EffectiveWindowBehavior {
+    #[cfg(target_os = "linux")]
+    {
+        resolve_linux_window_behavior(win_cfg, LinuxDisplaySession::detect_current())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if win_cfg.polygon_hit_test {
+            EffectiveWindowBehavior {
+                click_through_mode: ClickThroughMode::PolygonHitTest,
+                click_through_enabled: true,
+                decorations: win_cfg.decorations,
+                transparent: win_cfg.transparent,
+            }
+        } else {
+            EffectiveWindowBehavior {
+                click_through_mode: ClickThroughMode::Disabled,
+                click_through_enabled: false,
+                decorations: win_cfg.decorations,
+                transparent: win_cfg.transparent,
+            }
+        }
+    }
+}
+
 /// Opens, focuses, or recreates `"main-skin"` for `manifest` (applying `WindowConfig` and hit-test state).
 pub fn open_or_recreate_main_skin_window(
     app: &AppHandle,
@@ -198,6 +267,7 @@ pub fn open_or_recreate_main_skin_window(
     saved_pos: Option<[f64; 2]>,
 ) -> Result<()> {
     let win_cfg = manifest.and_then(|m| m.window.as_ref()).cloned().unwrap_or_default();
+    let behavior = resolve_host_window_behavior(&win_cfg);
     let title = win_cfg
         .title
         .clone()
@@ -210,19 +280,19 @@ pub fn open_or_recreate_main_skin_window(
         let mut guard = hit_test_state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.click_through_enabled = win_cfg.polygon_hit_test;
+        guard.click_through_enabled = behavior.click_through_enabled;
         guard.last_ignored = None;
-        if !win_cfg.polygon_hit_test {
+        if !behavior.click_through_enabled {
             guard.polygons.clear();
         }
     }
 
     if let Some(existing) = app.get_webview_window("main-skin") {
         let _ = existing.set_title(&title);
-        let _ = existing.set_decorations(win_cfg.decorations);
+        let _ = existing.set_decorations(behavior.decorations);
         let _ = existing.set_always_on_top(win_cfg.always_on_top);
         let _ = existing.set_size(LogicalSize::new(width, height));
-        if !win_cfg.polygon_hit_test {
+        if !behavior.click_through_enabled {
             let _ = existing.set_ignore_cursor_events(false);
         }
         let target_url: tauri::Url = "skin://active/index.html"
@@ -242,8 +312,8 @@ pub fn open_or_recreate_main_skin_window(
     let mut builder = WebviewWindowBuilder::new(app, "main-skin", WebviewUrl::External(url))
         .title(title)
         .inner_size(width, height)
-        .decorations(win_cfg.decorations)
-        .transparent(win_cfg.transparent)
+        .decorations(behavior.decorations)
+        .transparent(behavior.transparent)
         .always_on_top(win_cfg.always_on_top);
 
     if let (Some(mw), Some(mh)) = (win_cfg.min_width, win_cfg.min_height) {
@@ -308,5 +378,35 @@ mod tests {
         assert_eq!(compute_target_fps(true, false, 0), 15);
         assert_eq!(compute_target_fps(false, true, 0), 0);
         assert_eq!(compute_target_fps(true, true, 120), 0);
+    }
+
+    #[test]
+    fn linux_window_behavior_applies_wayland_rectangular_fallback() {
+        let hud_cfg = WindowConfig {
+            transparent: true,
+            decorations: false,
+            polygon_hit_test: true,
+            always_on_top: true,
+            ..WindowConfig::default()
+        };
+
+        let x11_behavior = resolve_linux_window_behavior(&hud_cfg, LinuxDisplaySession::X11);
+        assert_eq!(
+            x11_behavior.click_through_mode,
+            ClickThroughMode::PolygonHitTest
+        );
+        assert!(x11_behavior.click_through_enabled);
+        assert!(!x11_behavior.decorations);
+        assert!(x11_behavior.transparent);
+
+        let wayland_behavior =
+            resolve_linux_window_behavior(&hud_cfg, LinuxDisplaySession::Wayland);
+        assert_eq!(
+            wayland_behavior.click_through_mode,
+            ClickThroughMode::WaylandRectangularFallback
+        );
+        assert!(!wayland_behavior.click_through_enabled);
+        assert!(wayland_behavior.decorations);
+        assert!(!wayland_behavior.transparent);
     }
 }

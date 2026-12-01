@@ -45,7 +45,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "proce
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
 # IDs, time, crypto & storage
 ulid = { version = "1", features = ["serde"] }
@@ -55,12 +55,16 @@ hex = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 notify = "7"
 
-# Vault, secrets, HTTP & utilities
+# Vault, secrets, crypto, HTTP & utilities
 aho-corasick = "1"
+argon2 = "0.5"
 axum = { version = "0.7", features = ["ws"] }
 base64 = "0.22"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive"] }
 croner = "2"
 diffy = "0.4"
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem"] }
 futures-util = "0.3"
 globset = "0.4"
 hmac = "0.12"
@@ -68,16 +72,21 @@ http = "1"
 http-body-util = "0.1"
 keyring = { version = "3", features = ["apple-native"] }
 rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rquickjs = { version = "0.8", features = ["futures", "loader"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 semver = { version = "1", features = ["serde"] }
 subtle = "2"
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-build = { version = "2", features = [] }
 tempfile = "3"
+tokio-rustls = "0.26"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tower = { version = "0.5", features = ["util"] }
+tracing-journald = "0.3"
 url = "2"
 urlencoding = "2"
 walkdir = "2"

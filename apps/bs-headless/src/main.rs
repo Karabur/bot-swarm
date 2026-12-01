@@ -1,3 +1,11 @@
-//! Headless Bot Swarm daemon binary.
+//! Entrypoint for the UI-less `bot-swarm-daemon` binary (`T8.2`).
 
-fn main() {}
+use anyhow::Result;
+use bs_headless::cli::{run_cli, HeadlessCli};
+use clap::Parser;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = HeadlessCli::parse();
+    run_cli(cli).await
+}

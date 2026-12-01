@@ -1,6 +1,7 @@
 //! Secret storage, Aho-Corasick output scrubbing, HTTP credential proxy, and SUDO_ASKPASS helpers.
 
 pub mod askpass;
+pub mod encrypted_file_vault;
 pub mod http_injector;
 pub mod keychain_macos;
 pub mod leases;
@@ -10,6 +11,9 @@ pub mod store;
 pub use askpass::{
     run_askpass_client_from_env, run_askpass_client_with_params, AskpassApprover,
     AskpassBoxFuture, AskpassBroker, ENV_ASKPASS_NONCE, ENV_ASKPASS_SOCK,
+};
+pub use encrypted_file_vault::{
+    EncryptedFileVault, VaultLockState, SYSTEMD_CRED_KEY_NAME, VAULT_FILE_NAME,
 };
 pub use http_injector::{
     credential_gateway_router, header_map_has_secret_placeholder, CredentialGatewayServer,

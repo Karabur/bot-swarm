@@ -2,11 +2,17 @@
 //! verified HMAC webhooks, and Slack Socket Mode stream (`T4.1`, `T4.2`, `T4.3`).
 
 pub mod env_hooks;
+pub mod linux_events;
 pub mod scheduler;
 pub mod slack_socket;
 pub mod webhooks;
 
 pub use env_hooks::{EnvEvent, EnvTriggerEngine, DEFAULT_FS_DEBOUNCE_MS};
+#[cfg(target_os = "linux")]
+pub use linux_events::spawn_linux_dbus_monitor;
+pub use linux_events::{
+    map_logind_dbus_line, parse_logind_dbus_line, process_dbus_lines, LinuxDbusSignal,
+};
 pub use scheduler::{Clock, ManualTestClock, SystemClock, TriggerScheduler, SLEEP_JUMP_THRESHOLD_MS};
 pub use slack_socket::{SlackFrameOutcome, SlackSocketClient};
 pub use webhooks::{webhook_router, WebhookHookConfig, WebhookState};

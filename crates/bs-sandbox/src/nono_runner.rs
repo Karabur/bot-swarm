@@ -1,4 +1,5 @@
-//! Kernel-enforced sandbox runner supporting external `nono` CLI and built-in macOS Seatbelt.
+//! Kernel-enforced sandbox runner supporting external `nono` CLI, built-in macOS Seatbelt,
+//! and Linux Landlock (`nono` / `bwrap`) isolation (`T2.5`, `T8.1`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -16,6 +17,57 @@ use crate::policy::{
 /// Default location of the built-in macOS Seatbelt profile executor.
 pub const MACOS_SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
 
+/// Target Linux Landlock ABI version (ABI v4 adds `LANDLOCK_ACCESS_NET_CONNECT_TCP`).
+pub const LINUX_LANDLOCK_ABI_VERSION: u32 = 4;
+
+/// Standard read-only system paths exposed inside Linux Landlock sandboxes.
+pub const LINUX_SYSTEM_RO_PATHS: &[&str] = &[
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/bin",
+    "/etc/ssl",
+    "/etc/resolv.conf",
+];
+
+/// Declarative per-session scratch pattern allowed read-write under Linux Landlock.
+pub const LINUX_SESSION_TMP_PATTERN: &str = "/tmp/bs-sess-*";
+
+/// Concrete wrapper executable used by [`KernelSandboxBackend::LinuxLandlock`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinuxLandlockDriver {
+    /// External `nono` CLI (`nono run ...`) applying Landlock LSM rules on Linux.
+    NonoCli {
+        /// Path to the `nono` executable.
+        binary_path: PathBuf,
+    },
+    /// `bubblewrap` (`bwrap`) isolating mount/network namespaces alongside Landlock rules.
+    Bubblewrap {
+        /// Path to the `bwrap` executable.
+        binary_path: PathBuf,
+    },
+}
+
+/// Declarative Linux Landlock ruleset specification derived from a [`SandboxSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandlockRulesetSpec {
+    /// Target Landlock ABI version (v4+ enforces `net_tcp_connect`).
+    pub abi_version: u32,
+    /// Canonicalized read-only paths (system paths + allowed readable paths).
+    pub read_only_paths: Vec<PathBuf>,
+    /// Canonicalized read-write paths (`spec.writable_paths` + `/tmp/bs-sess-*`).
+    pub read_write_paths: Vec<PathBuf>,
+    /// Canonicalized denied paths verified never to overlap `read_only_paths` or `read_write_paths`.
+    pub denied_paths: Vec<PathBuf>,
+    /// Whether network access is permitted.
+    pub allow_network: bool,
+    /// Whether outbound TCP connect (`net_tcp_connect`) is restricted (`!allow_network`).
+    pub enforce_net_tcp_connect: bool,
+}
+
+/// Alias for [`LandlockRulesetSpec`] representing a validated Linux Landlock sandbox profile.
+pub type LinuxLandlockProfile = LandlockRulesetSpec;
+
 /// Kernel sandbox execution backend used by [`KernelSandboxRunner`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KernelSandboxBackend {
@@ -30,12 +82,17 @@ pub enum KernelSandboxBackend {
         /// Path to `sandbox-exec` (normally `/usr/bin/sandbox-exec`).
         sandbox_exec_path: PathBuf,
     },
+    /// Enforce isolation on Linux via Landlock LSM (`nono` CLI or `bwrap` wrapper).
+    LinuxLandlock {
+        /// Concrete Linux wrapper driver (`nono` or `bwrap`).
+        driver: LinuxLandlockDriver,
+    },
 }
 
 /// Concrete command-line invocation constructed for a [`SandboxSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxInvocation {
-    /// Outer wrapper binary to execute (`nono` or `sandbox-exec`).
+    /// Outer wrapper binary to execute (`nono`, `sandbox-exec`, or `bwrap`).
     pub executable: PathBuf,
     /// Arguments passed directly to `executable` (never routed through `sh -c`).
     pub args: Vec<String>,
@@ -45,6 +102,8 @@ pub struct SandboxInvocation {
     pub env: HashMap<String, String>,
     /// Generated macOS Seatbelt SBPL profile when using [`KernelSandboxBackend::MacOsSeatbelt`].
     pub generated_sbpl: Option<String>,
+    /// Generated Linux Landlock ruleset spec when using [`KernelSandboxBackend::LinuxLandlock`].
+    pub generated_landlock: Option<LandlockRulesetSpec>,
 }
 
 /// OS-kernel sandbox runner implementing [`SandboxRunner`].
@@ -53,6 +112,7 @@ pub struct SandboxInvocation {
 /// 1. External `nono` CLI wrapper (`nono run ...`) when `nono` is installed on `PATH`.
 /// 2. Built-in macOS Seatbelt enforcement (`/usr/bin/sandbox-exec -p <sbpl>`) with zero
 ///    external binary dependencies (`NFR-U3`).
+/// 3. Linux Landlock LSM isolation via `nono` or `bwrap` (`T8.1`).
 #[derive(Debug, Clone)]
 pub struct KernelSandboxRunner {
     backend: KernelSandboxBackend,
@@ -71,6 +131,27 @@ impl KernelSandboxRunner {
                 binary_path: binary_path.into(),
             },
         }
+    }
+
+    /// Creates a Linux Landlock runner with an explicit [`LinuxLandlockDriver`].
+    pub fn linux_landlock(driver: LinuxLandlockDriver) -> Self {
+        Self {
+            backend: KernelSandboxBackend::LinuxLandlock { driver },
+        }
+    }
+
+    /// Creates a Linux Landlock runner backed by `nono` CLI.
+    pub fn linux_nono(binary_path: impl Into<PathBuf>) -> Self {
+        Self::linux_landlock(LinuxLandlockDriver::NonoCli {
+            binary_path: binary_path.into(),
+        })
+    }
+
+    /// Creates a Linux Landlock runner backed by `bubblewrap` (`bwrap`).
+    pub fn linux_bwrap(binary_path: impl Into<PathBuf>) -> Self {
+        Self::linux_landlock(LinuxLandlockDriver::Bubblewrap {
+            binary_path: binary_path.into(),
+        })
     }
 
     /// Creates a runner using built-in `/usr/bin/sandbox-exec` Seatbelt enforcement on macOS.
@@ -94,28 +175,45 @@ impl KernelSandboxRunner {
 
     /// Auto-detects the best available kernel sandbox backend on the host.
     ///
-    /// Prefers external `nono` on `PATH` when available, falling back to built-in macOS
-    /// Seatbelt (`/usr/bin/sandbox-exec`) on macOS.
+    /// - On Linux (`#[cfg(target_os = "linux")]`): prefers `nono` on `PATH`, then `bwrap` on `PATH`
+    ///   with [`KernelSandboxBackend::LinuxLandlock`].
+    /// - On macOS: prefers `nono` on `PATH`, falling back to built-in `/usr/bin/sandbox-exec`.
     pub fn auto_detect() -> Result<Self, SandboxError> {
-        if let Some(nono_path) = find_binary_in_path("nono") {
-            return Ok(Self::nono_cli(nono_path));
-        }
-
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "linux")]
         {
-            let seatbelt = PathBuf::from(MACOS_SANDBOX_EXEC_PATH);
-            if seatbelt.exists() {
-                return Ok(Self {
-                    backend: KernelSandboxBackend::MacOsSeatbelt {
-                        sandbox_exec_path: seatbelt,
-                    },
-                });
+            if let Some(nono_path) = find_binary_in_path("nono") {
+                return Ok(Self::linux_nono(nono_path));
             }
+            if let Some(bwrap_path) = find_binary_in_path("bwrap") {
+                return Ok(Self::linux_bwrap(bwrap_path));
+            }
+            return Err(SandboxError::UnsupportedPlatform(
+                "neither `nono` nor `bwrap` was found on PATH for LinuxLandlock".to_owned(),
+            ));
         }
 
-        Err(SandboxError::UnsupportedPlatform(
-            "neither `nono` on PATH nor `/usr/bin/sandbox-exec` was found".to_owned(),
-        ))
+        #[cfg(not(target_os = "linux"))]
+        {
+            if let Some(nono_path) = find_binary_in_path("nono") {
+                return Ok(Self::nono_cli(nono_path));
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                let seatbelt = PathBuf::from(MACOS_SANDBOX_EXEC_PATH);
+                if seatbelt.exists() {
+                    return Ok(Self {
+                        backend: KernelSandboxBackend::MacOsSeatbelt {
+                            sandbox_exec_path: seatbelt,
+                        },
+                    });
+                }
+            }
+
+            Err(SandboxError::UnsupportedPlatform(
+                "neither `nono` on PATH nor `/usr/bin/sandbox-exec` was found".to_owned(),
+            ))
+        }
     }
 
     /// Returns the configured backend.
@@ -142,6 +240,7 @@ impl KernelSandboxRunner {
                     cwd: canonical_cwd,
                     env: spec.env.clone(),
                     generated_sbpl: None,
+                    generated_landlock: None,
                 })
             }
             #[cfg(target_os = "macos")]
@@ -159,6 +258,29 @@ impl KernelSandboxRunner {
                     cwd: canonical_cwd,
                     env: spec.env.clone(),
                     generated_sbpl: Some(sbpl),
+                    generated_landlock: None,
+                })
+            }
+            KernelSandboxBackend::LinuxLandlock { driver } => {
+                let ruleset = generate_landlock_ruleset_spec(spec)?;
+                let (executable, exec_args) = match driver {
+                    LinuxLandlockDriver::NonoCli { binary_path } => (
+                        binary_path.clone(),
+                        build_nono_cli_args(spec, &canonical_cwd, program, args)?,
+                    ),
+                    LinuxLandlockDriver::Bubblewrap { binary_path } => (
+                        binary_path.clone(),
+                        build_bwrap_args(&ruleset, &canonical_cwd, program, args),
+                    ),
+                };
+
+                Ok(SandboxInvocation {
+                    executable,
+                    args: exec_args,
+                    cwd: canonical_cwd,
+                    env: spec.env.clone(),
+                    generated_sbpl: None,
+                    generated_landlock: Some(ruleset),
                 })
             }
         }
@@ -171,6 +293,7 @@ impl SandboxRunner for KernelSandboxRunner {
             KernelSandboxBackend::NonoCli { .. } => "nono",
             #[cfg(target_os = "macos")]
             KernelSandboxBackend::MacOsSeatbelt { .. } => "macos_seatbelt",
+            KernelSandboxBackend::LinuxLandlock { .. } => "linux_landlock",
         }
     }
 
@@ -190,6 +313,18 @@ impl SandboxRunner for KernelSandboxRunner {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+
+            #[cfg(target_os = "linux")]
+            if let Some(ref ruleset) = invocation.generated_landlock {
+                tracing::debug!(
+                    backend = self.name(),
+                    abi_version = ruleset.abi_version,
+                    enforce_net_tcp_connect = ruleset.enforce_net_tcp_connect,
+                    ro_count = ruleset.read_only_paths.len(),
+                    rw_count = ruleset.read_write_paths.len(),
+                    "applying LinuxLandlock invocation"
+                );
+            }
 
             tracing::debug!(
                 backend = self.name(),
@@ -421,6 +556,188 @@ pub fn build_nono_cli_args(
     nono_args.extend(args.iter().cloned());
 
     Ok(nono_args)
+}
+
+/// Generates and validates a Linux [`LandlockRulesetSpec`] from a [`SandboxSpec`] (`T8.1`).
+///
+/// - Canonicalizes all paths via [`canonicalize_best_effort`].
+/// - Separates read-only system paths (`/usr`, `/lib`, `/lib64`, `/bin`, `/etc/ssl`,
+///   `/etc/resolv.conf`) plus non-denied `cwd`/`readable_paths` from read-write
+///   `spec.writable_paths` + `/tmp/bs-sess-*`.
+/// - Rejects any writable path overlapping `spec.denied_paths` (including ancestors/descendants
+///   such as `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.bot-swarm/packages`, `~/.bot-swarm/vault`)
+///   since Landlock rules are strictly additive.
+/// - Enables `enforce_net_tcp_connect` (`LANDLOCK_ACCESS_NET_CONNECT_TCP`) when `!spec.allow_network`.
+pub fn generate_landlock_ruleset_spec(spec: &SandboxSpec) -> Result<LandlockRulesetSpec, SandboxError> {
+    if spec.cwd.as_os_str().is_empty() {
+        return Err(SandboxError::InvalidSpec(
+            "SandboxSpec.cwd cannot be empty".to_owned(),
+        ));
+    }
+    validate_path_no_nul(&spec.cwd)?;
+    for p in spec
+        .readable_paths
+        .iter()
+        .chain(spec.writable_paths.iter())
+        .chain(spec.denied_paths.iter())
+    {
+        validate_path_no_nul(p)?;
+    }
+
+    let canonical_cwd = canonicalize_best_effort(&spec.cwd);
+    let canonical_denied: Vec<PathBuf> = spec
+        .denied_paths
+        .iter()
+        .map(|p| resolve_against_cwd(&spec.cwd, p))
+        .collect();
+    let canonical_writable: Vec<PathBuf> = spec
+        .writable_paths
+        .iter()
+        .map(|p| resolve_against_cwd(&spec.cwd, p))
+        .collect();
+
+    for w in &canonical_writable {
+        if let Some(d) = canonical_denied.iter().find(|d| paths_overlap(w, d)) {
+            return Err(SandboxError::InvalidSpec(format!(
+                "writable path `{}` overlaps denied path `{}`",
+                w.display(),
+                d.display()
+            )));
+        }
+    }
+
+    let mut read_write_set = BTreeSet::new();
+    for w in canonical_writable {
+        read_write_set.insert(w);
+    }
+    for env_key in ["TMPDIR", "BS_SESSION_TMPDIR"] {
+        if let Some(val) = spec.env.get(env_key) {
+            if val.starts_with("/tmp/bs-sess-") {
+                let p = PathBuf::from(val);
+                validate_path_no_nul(&p)?;
+                let canon = canonicalize_best_effort(&p);
+                if let Some(d) = canonical_denied.iter().find(|d| paths_overlap(&canon, d)) {
+                    return Err(SandboxError::InvalidSpec(format!(
+                        "session temp path `{}` overlaps denied path `{}`",
+                        canon.display(),
+                        d.display()
+                    )));
+                }
+                read_write_set.insert(canon);
+            }
+        }
+    }
+    read_write_set.insert(PathBuf::from(LINUX_SESSION_TMP_PATTERN));
+
+    let mut read_only_set = BTreeSet::new();
+    for sys_path in LINUX_SYSTEM_RO_PATHS {
+        let p = PathBuf::from(sys_path);
+        if !canonical_denied.iter().any(|d| paths_overlap(&p, d))
+            && !is_covered_by_set(&p, &read_write_set)
+        {
+            read_only_set.insert(p);
+        }
+    }
+
+    if !canonical_denied
+        .iter()
+        .any(|d| paths_overlap(&canonical_cwd, d))
+        && !is_covered_by_set(&canonical_cwd, &read_write_set)
+    {
+        read_only_set.insert(canonical_cwd);
+    }
+
+    for p in &spec.readable_paths {
+        let resolved = resolve_against_cwd(&spec.cwd, p);
+        if !canonical_denied.iter().any(|d| paths_overlap(&resolved, d))
+            && !is_covered_by_set(&resolved, &read_write_set)
+        {
+            read_only_set.insert(resolved);
+        }
+    }
+
+    let denied_set: BTreeSet<PathBuf> = canonical_denied.into_iter().collect();
+
+    Ok(LandlockRulesetSpec {
+        abi_version: LINUX_LANDLOCK_ABI_VERSION,
+        read_only_paths: read_only_set.into_iter().collect(),
+        read_write_paths: read_write_set.into_iter().collect(),
+        denied_paths: denied_set.into_iter().collect(),
+        allow_network: spec.allow_network,
+        enforce_net_tcp_connect: !spec.allow_network,
+    })
+}
+
+/// Builds `bubblewrap` (`bwrap`) CLI arguments implementing a [`LandlockRulesetSpec`].
+pub fn build_bwrap_args(
+    ruleset: &LandlockRulesetSpec,
+    canonical_cwd: &Path,
+    program: &Path,
+    args: &[String],
+) -> Vec<String> {
+    let mut bwrap_args = vec![
+        "--die-with-parent".to_owned(),
+        "--dev".to_owned(),
+        "/dev".to_owned(),
+        "--proc".to_owned(),
+        "/proc".to_owned(),
+        "--tmpfs".to_owned(),
+        "/tmp".to_owned(),
+    ];
+
+    if ruleset.enforce_net_tcp_connect || !ruleset.allow_network {
+        bwrap_args.push("--unshare-net".to_owned());
+    }
+
+    for ro in &ruleset.read_only_paths {
+        let ro_str = ro.to_string_lossy().into_owned();
+        let flag = if LINUX_SYSTEM_RO_PATHS.contains(&ro_str.as_str()) {
+            "--ro-bind-try"
+        } else {
+            "--ro-bind"
+        };
+        bwrap_args.push(flag.to_owned());
+        bwrap_args.push(ro_str.clone());
+        bwrap_args.push(ro_str);
+    }
+
+    for rw in &ruleset.read_write_paths {
+        let rw_str = rw.to_string_lossy();
+        if rw_str == LINUX_SESSION_TMP_PATTERN {
+            continue;
+        }
+        let owned = rw_str.into_owned();
+        bwrap_args.push("--bind".to_owned());
+        bwrap_args.push(owned.clone());
+        bwrap_args.push(owned);
+    }
+
+    bwrap_args.push("--chdir".to_owned());
+    bwrap_args.push(canonical_cwd.to_string_lossy().into_owned());
+    bwrap_args.push("--".to_owned());
+    bwrap_args.push(program.to_string_lossy().into_owned());
+    bwrap_args.extend(args.iter().cloned());
+
+    bwrap_args
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+fn is_covered_by_set(candidate: &Path, set: &BTreeSet<PathBuf>) -> bool {
+    set.iter()
+        .any(|p| candidate == p || candidate.starts_with(p))
+}
+
+fn validate_path_no_nul(path: &Path) -> Result<(), SandboxError> {
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(SandboxError::InvalidSpec(format!(
+            "path contains NUL byte: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Canonicalizes `path` even if leaf components do not exist yet (resolving `/var` -> `/private/var`).
@@ -774,6 +1091,128 @@ mod tests {
             .await?;
         assert_ne!(pkg_out.exit_code, Some(0));
         assert!(!fake_bs_home.join("packages/local/pwn").exists());
+
+        Ok(())
+    }
+
+    #[test]
+    fn landlock_ruleset_separates_ro_rw_paths_and_configures_net_tcp_connect() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fake_home = tmp.path().join("home");
+        let fake_bs_home = fake_home.join(".bot-swarm");
+        let worktree = tmp.path().join("worktree");
+        let docs_ro = tmp.path().join("docs");
+        std::fs::create_dir_all(fake_home.join(".ssh"))?;
+        std::fs::create_dir_all(fake_home.join(".aws"))?;
+        std::fs::create_dir_all(fake_home.join(".gnupg"))?;
+        std::fs::create_dir_all(fake_bs_home.join("packages"))?;
+        std::fs::create_dir_all(fake_bs_home.join("vault"))?;
+        std::fs::create_dir_all(&worktree)?;
+        std::fs::create_dir_all(&docs_ro)?;
+
+        let mut spec = SandboxSpec::new(&worktree);
+        spec.readable_paths.push(docs_ro.clone());
+        spec.writable_paths.push(worktree.clone());
+        spec.denied_paths = SandboxSpec::default_denied_paths(&fake_home, &fake_bs_home);
+        spec.allow_network = false;
+
+        let ruleset = generate_landlock_ruleset_spec(&spec)?;
+        assert_eq!(ruleset.abi_version, LINUX_LANDLOCK_ABI_VERSION);
+        assert!(!ruleset.allow_network);
+        assert!(ruleset.enforce_net_tcp_connect);
+
+        // Standard Linux system RO paths are present.
+        for sys in LINUX_SYSTEM_RO_PATHS {
+            assert!(
+                ruleset.read_only_paths.contains(&PathBuf::from(sys)),
+                "missing system RO path {sys}"
+            );
+        }
+
+        let canon_ro = std::fs::canonicalize(&docs_ro)?;
+        let canon_wt = std::fs::canonicalize(&worktree)?;
+        assert!(ruleset.read_only_paths.contains(&canon_ro));
+        assert!(!ruleset.read_only_paths.contains(&canon_wt));
+        assert!(ruleset.read_write_paths.contains(&canon_wt));
+        assert!(ruleset
+            .read_write_paths
+            .contains(&PathBuf::from("/tmp/bs-sess-*")));
+
+        // Denied paths never appear in RO or RW.
+        for denied in &ruleset.denied_paths {
+            assert!(!ruleset.read_only_paths.contains(denied));
+            assert!(!ruleset.read_write_paths.contains(denied));
+        }
+
+        // Enabling network disables net_tcp_connect restriction.
+        spec.allow_network = true;
+        let net_ruleset = generate_landlock_ruleset_spec(&spec)?;
+        assert!(net_ruleset.allow_network);
+        assert!(!net_ruleset.enforce_net_tcp_connect);
+
+        // Verify LinuxLandlock backend invocation construction with bwrap & nono drivers.
+        spec.allow_network = false;
+        let bwrap_runner = KernelSandboxRunner::linux_bwrap("/usr/bin/bwrap");
+        assert_eq!(bwrap_runner.name(), "linux_landlock");
+        let bwrap_inv = bwrap_runner.build_invocation(
+            &spec,
+            Path::new("/usr/bin/git"),
+            &["status".to_owned()],
+        )?;
+        assert_eq!(bwrap_inv.executable, PathBuf::from("/usr/bin/bwrap"));
+        assert!(bwrap_inv.args.contains(&"--unshare-net".to_owned()));
+        assert!(bwrap_inv.args.contains(&"--tmpfs".to_owned()));
+        assert!(bwrap_inv.generated_landlock.is_some());
+        assert!(bwrap_inv.generated_sbpl.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn landlock_ruleset_rejects_writable_overlapping_denied_paths() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fake_home = tmp.path().join("home");
+        let fake_bs_home = fake_home.join(".bot-swarm");
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(fake_home.join(".ssh"))?;
+        std::fs::create_dir_all(fake_home.join(".aws"))?;
+        std::fs::create_dir_all(fake_home.join(".gnupg"))?;
+        std::fs::create_dir_all(fake_bs_home.join("packages/local"))?;
+        std::fs::create_dir_all(fake_bs_home.join("vault"))?;
+        std::fs::create_dir_all(&worktree)?;
+
+        let denied = SandboxSpec::default_denied_paths(&fake_home, &fake_bs_home);
+
+        // 1. Writable path inside ~/.ssh -> rejected.
+        let mut ssh_spec = SandboxSpec::new(&worktree);
+        ssh_spec.denied_paths = denied.clone();
+        ssh_spec
+            .writable_paths
+            .push(fake_home.join(".ssh").join("id_ed25519"));
+        assert!(matches!(
+            generate_landlock_ruleset_spec(&ssh_spec),
+            Err(SandboxError::InvalidSpec(_))
+        ));
+
+        // 2. Writable path inside ~/.bot-swarm/packages -> rejected.
+        let mut pkg_spec = SandboxSpec::new(&worktree);
+        pkg_spec.denied_paths = denied.clone();
+        pkg_spec
+            .writable_paths
+            .push(fake_bs_home.join("packages/local"));
+        assert!(matches!(
+            generate_landlock_ruleset_spec(&pkg_spec),
+            Err(SandboxError::InvalidSpec(_))
+        ));
+
+        // 3. Writable path is parent of denied path (~/.bot-swarm covering vault/packages) -> rejected.
+        let mut parent_spec = SandboxSpec::new(&worktree);
+        parent_spec.denied_paths = denied;
+        parent_spec.writable_paths.push(fake_bs_home);
+        assert!(matches!(
+            generate_landlock_ruleset_spec(&parent_spec),
+            Err(SandboxError::InvalidSpec(_))
+        ));
 
         Ok(())
     }

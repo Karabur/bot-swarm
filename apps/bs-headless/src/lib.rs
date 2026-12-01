@@ -1,0 +1,273 @@
+//! Library exports and integration tests for the UI-less `bot-swarm-daemon` (`T8.2`).
+
+pub mod admin;
+pub mod cli;
+pub mod daemon;
+pub mod logging;
+pub mod systemd;
+
+pub use admin::{
+    admin_socket_path, bind_admin_uds_listener, dispatch_admin_request, handle_admin_stream,
+    query_admin_uds, send_admin_request, AdminRequest, AdminResponse,
+};
+pub use cli::{
+    parse_endpoint_host_port, resolve_home_dir, run_cli, CliPeerRole, HeadlessCli,
+    HeadlessCommand,
+};
+pub use daemon::{read_offline_status, HeadlessNodeRuntime, NodeStatusReport};
+pub use logging::{init_headless_logging, LogBackend};
+pub use systemd::{default_systemd_unit_path, generate_systemd_unit, write_systemd_unit_file};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use bs_core::{ChangeSubmissionOutcome, ProposedFileChange};
+    use bs_federation::{
+        accept_mtls, compute_change_request_payload_sha256, connect_mtls, DeviceIdentity,
+        PairedPeerRecord, PeerRole, PeerRpcMessage, SignedApprovalEnvelope, FEDERATION_WIRE_VERSION,
+    };
+    use bs_proto::NodeId;
+    use bs_vault::VaultLockState;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    fn seed_bundled_plugin(home_dir: &Path, pkg_id: &str) -> Result<()> {
+        let bundled = home_dir.join("packages/bundled").join(pkg_id);
+        fs::create_dir_all(&bundled)?;
+        fs::write(
+            bundled.join("manifest.toml"),
+            format!(
+                r#"id = "{pkg_id}"
+kind = "plugin"
+version = "1.0.0"
+api_version = 1
+entry = "plugin.ts"
+
+[permissions]
+net = ["api.example.com"]
+"#
+            ),
+        )?;
+        fs::write(
+            bundled.join("plugin.ts"),
+            "export function greet(name: string): string { return `hi ${name}`; }\n",
+        )?;
+        fs::write(bundled.join("test.ts"), "if (1 + 1 !== 2) throw new Error('bad');\n")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn headless_runtime_unseal_signed_approval_admin_ipc_and_graceful_shutdown() -> Result<()>
+    {
+        let tmp = TempDir::new()?;
+        let passphrase = "headless-master-passphrase-42";
+
+        // 1. Boot runtime, initialize vault, then drop (simulating server reboot).
+        let first_node_id = {
+            let rt = HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?;
+            assert_eq!(rt.vault().lock_state()?, VaultLockState::Uninitialized);
+            rt.vault().initialize_with_passphrase(passphrase)?;
+            assert_eq!(rt.vault().lock_state()?, VaultLockState::Unlocked);
+            rt.identity().peer_id().clone()
+        };
+
+        // 2. Reboot runtime: vault MUST start Locked!
+        let runtime = Arc::new(
+            HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?,
+        );
+        assert_eq!(runtime.identity().peer_id(), &first_node_id);
+        assert_eq!(runtime.vault().lock_state()?, VaultLockState::Locked);
+
+        // 3. Pair a remote AdminClient (MacBook) into the headless node's paired_peers registry.
+        let admin_id =
+            DeviceIdentity::generate(NodeId::new("client_macbook"), PeerRole::AdminClient)?;
+        let now_ms = 1_764_470_000_000;
+        runtime
+            .peers_registry()
+            .upsert_and_cache(&PairedPeerRecord {
+                peer_id: admin_id.peer_id().clone(),
+                role: PeerRole::AdminClient,
+                ed25519_pubkey_hex: admin_id.ed25519_pubkey_hex(),
+                cert_sha256_hex: admin_id.cert_sha256_hex().to_owned(),
+                last_endpoint: None,
+                paired_at_ms: now_ms,
+            })
+            .await?;
+
+        // Build client-side registry trusting the headless node.
+        let client_db = bs_storage::StorageDb::open_in_memory().await?;
+        let client_store = bs_federation::PairedPeersStore::new(client_db);
+        client_store
+            .upsert_peer(&PairedPeerRecord {
+                peer_id: runtime.identity().peer_id().clone(),
+                role: PeerRole::PeerNode,
+                ed25519_pubkey_hex: runtime.identity().ed25519_pubkey_hex(),
+                cert_sha256_hex: runtime.identity().cert_sha256_hex().to_owned(),
+                last_endpoint: None,
+                paired_at_ms: now_ms,
+            })
+            .await?;
+        let client_reg =
+            Arc::new(bs_federation::PairedPeersRegistry::load_from_store(client_store).await?);
+
+        // 4. Seed a bundled plugin and queue a ChangeRequest on the headless node.
+        seed_bundled_plugin(tmp.path(), "sample-plugin")?;
+        let new_code =
+            "export function greet(name: string): string { return `headless ${name}`; }\n";
+        let sub = runtime
+            .approval_gate()
+            .submit_change_request(
+                None,
+                None,
+                "sample-plugin",
+                &[ProposedFileChange {
+                    rel_path: "plugin.ts".to_owned(),
+                    new_content: Some(new_code.to_owned()),
+                }],
+                "Remote signed upgrade",
+            )
+            .await?;
+        let req_id = match sub {
+            ChangeSubmissionOutcome::QueuedForApproval { req_id, .. } => req_id,
+            other => anyhow::bail!("expected QueuedForApproval, got {other:?}"),
+        };
+        let req_rec = runtime
+            .db()
+            .packages()
+            .get_change_request(&req_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing change request"))?;
+        let payload_sha = compute_change_request_payload_sha256(&req_rec)?;
+
+        // 5. Connect AdminClient over mTLS (tokio::io::duplex) -> send VaultUnsealReq + SignedApprovalSubmit!
+        let (srv_io, cli_io) = tokio::io::duplex(65536);
+        let rt_for_peer = Arc::clone(&runtime);
+        let peer_server_task = tokio::spawn(async move {
+            let mut srv_conn = accept_mtls(
+                srv_io,
+                rt_for_peer.identity(),
+                Arc::clone(rt_for_peer.peers_registry()),
+            )
+            .await?;
+            rt_for_peer.serve_peer_connection(&mut srv_conn).await
+        });
+
+        let mut cli_conn = connect_mtls(
+            cli_io,
+            &admin_id,
+            client_reg,
+            Some(runtime.identity().peer_id()),
+        )
+        .await?;
+        let hello = cli_conn
+            .negotiate_hello(admin_id.peer_id(), PeerRole::AdminClient)
+            .await?;
+        assert_eq!(hello.wire_version, FEDERATION_WIRE_VERSION);
+
+        // 5a. Remote VaultUnsealReq transitions headless vault from Locked -> Unlocked!
+        cli_conn
+            .send(&PeerRpcMessage::VaultUnsealReq {
+                passphrase: passphrase.to_owned(),
+            })
+            .await?;
+        let unseal_resp = cli_conn
+            .recv()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing VaultUnsealResp"))?;
+        assert_eq!(
+            unseal_resp,
+            PeerRpcMessage::VaultUnsealResp {
+                ok: true,
+                lock_state: VaultLockState::Unlocked,
+                error: None,
+            }
+        );
+        assert_eq!(runtime.vault().lock_state()?, VaultLockState::Unlocked);
+
+        // 5b. Remote SignedApprovalSubmit verifies Ed25519 signature and applies to packages/local/!
+        let now_real_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as i64;
+        let envelope = SignedApprovalEnvelope::sign_with_identity(
+            &admin_id,
+            runtime.identity().peer_id().clone(),
+            req_id.clone(),
+            payload_sha,
+            true,
+            Some("Approved remotely from desktop".to_owned()),
+            now_real_ms,
+        );
+        cli_conn
+            .send(&PeerRpcMessage::SignedApprovalSubmit(envelope))
+            .await?;
+        let approval_resp = cli_conn
+            .recv()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing SignedApprovalResp"))?;
+        assert_eq!(
+            approval_resp,
+            PeerRpcMessage::SignedApprovalResp {
+                req_id,
+                accepted: true,
+                error: None,
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("packages/local/sample-plugin/plugin.ts"))?,
+            new_code
+        );
+
+        drop(cli_conn);
+        peer_server_task.await??;
+
+        // 6. Test local admin IPC (Status, Pair banner, Pause/Resume) over tokio::io::duplex.
+        let (adm_srv, adm_cli) = tokio::io::duplex(16384);
+        let rt_adm = Arc::clone(&runtime);
+        let adm_task = tokio::spawn(async move { handle_admin_stream(adm_srv, &rt_adm).await });
+        let status_resp = send_admin_request(adm_cli, &AdminRequest::Status).await?;
+        adm_task.await??;
+        match status_resp {
+            AdminResponse::Status(report) => {
+                assert_eq!(report.node_id, first_node_id);
+                assert_eq!(report.vault_state, VaultLockState::Unlocked);
+                assert_eq!(report.paired_peer_count, 1);
+                assert!(report.daemon_running);
+            }
+            other => anyhow::bail!("expected Status, got {other:?}"),
+        }
+
+        let (adm_srv2, adm_cli2) = tokio::io::duplex(16384);
+        let rt_adm2 = Arc::clone(&runtime);
+        let adm_task2 = tokio::spawn(async move { handle_admin_stream(adm_srv2, &rt_adm2).await });
+        let pair_resp = send_admin_request(
+            adm_cli2,
+            &AdminRequest::Pair {
+                host: "100.64.0.42".to_owned(),
+                port: 9443,
+            },
+        )
+        .await?;
+        adm_task2.await??;
+        match pair_resp {
+            AdminResponse::Pair { uri, banner, .. } => {
+                assert!(uri.starts_with("bspair://100.64.0.42:9443?fp="));
+                assert!(banner.contains(&uri));
+                assert!(banner.contains("##"));
+            }
+            other => anyhow::bail!("expected Pair, got {other:?}"),
+        }
+
+        // 7. Test daemon run loop + graceful shutdown via CancellationToken.
+        let rt_run = Arc::clone(&runtime);
+        let run_handle = tokio::spawn(async move { rt_run.run_until_shutdown(None, None).await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        runtime.shutdown_token().cancel();
+        run_handle.await??;
+
+        Ok(())
+    }
+}
