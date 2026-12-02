@@ -17,6 +17,39 @@
 4. **[Complete v1 Implementation Plan](./docs/plan/README.md)**
    Dependency-ordered 9-phase implementation plan (`53` atomic tasks across [`docs/plan/`](./docs/plan/)) with locked Cargo/JS workspace conventions, SQLite schemas, IPC/MCP contracts, security invariants, and per-task verification commands engineered for execution by smaller coding models.
 
+## Build and run (macOS)
+
+Prerequisites: Rust (rustup; the toolchain is pinned in `rust-toolchain.toml`) and Node.js 20+. `./run.sh` runs `npm ci` if `node_modules` is missing.
+
+```sh
+./run.sh              # build, install as a new version, start the app if it is not running
+./run.sh --restart    # build, install, quit the running app, start the new version
+./run.sh --debug      # faster debug build, still packaged as an .app
+./run.sh --no-launch  # build and install only
+./run.sh --list       # installed versions; marks current and running ones
+./run.sh --rollback   # point `current` at the previous version (add --restart to switch now)
+./run.sh --relaunch   # no build: quit the running app and start the current version
+./run.sh --clean      # delete old versions now
+./run.sh headless     # build and run the UI-less daemon (bot-swarm-daemon run) in the foreground
+./run.sh headless status --home /tmp/bs-home   # any daemon arguments pass through
+```
+
+**Live update.** Each build goes into its own directory, and a `current` symlink points at the newest one:
+
+```text
+~/Applications/Bot Swarm/versions/<version>+<git sha>[-dirty][-debug]-<UTC timestamp>/Bot Swarm.app
+~/Applications/Bot Swarm/current -> versions/<newest build>
+```
+
+- `current` changes with one atomic rename, and an installed version is never modified. So you can install while the app runs: it keeps running from its own version directory.
+- The running app checks `current` every 5 seconds. When it points to another build, the tray menu shows **Restart to Update (<build>)**. Click it to quit and start the new version; the new version starts only after the old process has exited. Or run `./run.sh --restart`.
+- `./run.sh` keeps the newest 3 versions (`BOT_SWARM_KEEP_VERSIONS`). It never deletes the current version or a version that a running process uses.
+- Set `BOT_SWARM_INSTALL_ROOT` to install somewhere else (for example, to test).
+- Your data is not part of an install. `~/.bot-swarm` (state, bots, projects, and `packages/local/` overrides) is never changed by an update or a rollback. On start, the app copies its bundled packages into `~/.bot-swarm/packages/bundled`, and local overrides continue to take priority over them.
+- An app started outside the install root (`cargo run`, `target/release/bundle/macos`) does not check for updates.
+
+This is a local developer flow. Distribution to other machines needs a signed remote updater (`tauri-plugin-updater` with Ed25519 keys and an update server) and Apple notarization. That is follow-up work for `T7.5`.
+
 ## Rollout Roadmap (User-Specified)
 
 1. **Phase 1 — macOS Desktop + Core Foundation:** Native Rust GUI + background daemon, persistent Bots with user-editable workspaces (`SOUL.md`, `AGENTS.md`, `memory`), typed concurrent sessions (`chat` spawning parallel focused `task`s + event-driven `automation`s), recursive ad-hoc subagents, many-to-many group chat, composable Project Context connectors, Default Skin built 100% from the **Skin SDK**, built-in **Deterministic Workflows**, macOS Keychain + host secret placeholders, deterministic Core approval gate, and **`nono`** CLI sandbox spike (with separate-OS-user fallback).
