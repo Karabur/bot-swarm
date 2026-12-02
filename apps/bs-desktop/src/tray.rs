@@ -5,6 +5,7 @@ use crate::ipc_commands::skin_activate_impl;
 use crate::live_update::{self, LiveUpdateState, PendingUpdate};
 use crate::state::{DesktopHostState, DEFAULT_SKIN_ID};
 use crate::trusted_ui::palette_window::open_or_focus_palette_window;
+use crate::trusted_ui::settings_window::open_or_focus_settings_window;
 use crate::trusted_ui::TRUSTED_WINDOW_AUDIT;
 use crate::window_manager::open_or_recreate_main_skin_window;
 use bs_plugins::{ExtensionKind, OverlayResolver};
@@ -19,6 +20,7 @@ const MENU_ID_PALETTE: &str = "tray_palette";
 const MENU_ID_ROLLBACK: &str = "tray_emergency_rollback";
 const MENU_ID_PAUSE: &str = "tray_toggle_pause";
 const MENU_ID_AUDIT: &str = "tray_audit_log";
+const MENU_ID_SETTINGS: &str = "tray_settings";
 const MENU_ID_QUIT: &str = "tray_quit";
 const MENU_ID_VERSION: &str = "tray_version";
 const MENU_ID_RESTART_UPDATE: &str = "tray_restart_to_update";
@@ -210,6 +212,7 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
     };
     let pause_item = MenuItemBuilder::with_id(MENU_ID_PAUSE, pause_label).build(app)?;
     let audit_item = MenuItemBuilder::with_id(MENU_ID_AUDIT, "View Audit Log").build(app)?;
+    let settings_item = MenuItemBuilder::with_id(MENU_ID_SETTINGS, "Settings…").build(app)?;
     let quit_item = MenuItemBuilder::with_id(MENU_ID_QUIT, "Quit Bot Swarm").build(app)?;
 
     let mut menu = MenuBuilder::new(app).item(&version_item);
@@ -226,6 +229,7 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
         .separator()
         .item(&pause_item)
         .item(&audit_item)
+        .item(&settings_item)
         .separator()
         .item(&quit_item)
         .build()?;
@@ -331,6 +335,11 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
 
     if menu_id == MENU_ID_AUDIT {
         let _ = open_or_focus_audit_window(app);
+        return;
+    }
+
+    if menu_id == MENU_ID_SETTINGS {
+        let _ = open_or_focus_settings_window(app);
         return;
     }
 

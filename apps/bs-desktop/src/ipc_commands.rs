@@ -126,11 +126,12 @@ impl IpcCaller {
 /// Classifies the caller of an IPC command from its WebView label (`SEC-U1`).
 pub fn classify_ipc_caller(state: &DesktopHostState, window_label: &str) -> IpcCaller {
     match window_label {
-        TRUSTED_WINDOW_APPROVAL | TRUSTED_WINDOW_PALETTE | TRUSTED_WINDOW_AUDIT => {
-            IpcCaller::TrustedWindow {
-                label: window_label.to_owned(),
-            }
-        }
+        TRUSTED_WINDOW_APPROVAL
+        | TRUSTED_WINDOW_PALETTE
+        | TRUSTED_WINDOW_AUDIT
+        | crate::trusted_ui::TRUSTED_WINDOW_SETTINGS => IpcCaller::TrustedWindow {
+            label: window_label.to_owned(),
+        },
         MAIN_SKIN_WINDOW_LABEL => {
             let skin_id = state.active_skin_id();
             if !state.main_skin_tainted() && state.is_first_party_skin(&skin_id) {

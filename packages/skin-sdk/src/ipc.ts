@@ -350,6 +350,14 @@ export class SkinSdkClient {
     );
   }
 
+  /**
+   * Opens the Core-owned Settings window (sandbox deny list, CLI run mode). Skins can only
+   * open it: reading and changing its contents is restricted to that trusted window.
+   */
+  settings_open_window(): Promise<void> {
+    return this.transport.invoke<void>("settings_open_window");
+  }
+
   onWorldDelta(cb: (delta: WorldDelta) => void): Promise<() => void> {
     return this.transport.listen<WorldDelta>("bs://world-delta", cb);
   }

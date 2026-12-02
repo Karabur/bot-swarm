@@ -8,6 +8,7 @@ pub mod error;
 pub mod hit_test;
 pub mod ipc_commands;
 pub mod live_update;
+pub mod settings_commands;
 pub mod skin_protocol;
 pub mod state;
 pub mod tray;
@@ -305,6 +306,12 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::config_trust_list_pending,
             ipc_commands::config_trust_resolve,
             ipc_commands::audit_log_query,
+            settings_commands::settings_open_window,
+            settings_commands::sandbox_settings_get,
+            settings_commands::sandbox_deny_add,
+            settings_commands::sandbox_deny_remove,
+            settings_commands::sandbox_check_path,
+            settings_commands::sandbox_set_cli_mode,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main-skin" {

@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bot Swarm — Settings</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c0f16;
+      --panel: #141925;
+      --border: #273043;
+      --text: #edf2f8;
+      --muted: #93a1b8;
+      --accent: #4f8cff;
+      --danger: #ff5c6c;
+      --warn: #f5a623;
+      --ok: #38c976;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px 20px 28px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      font-size: 13px;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      margin-bottom: 14px;
+    }
+    h1 { margin: 0; font-size: 17px; }
+    h2 { margin: 0 0 4px; font-size: 14px; }
+    .sub { font-size: 12px; color: var(--muted); }
+    .trust-pill {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(79, 140, 255, 0.16);
+      color: #8bb4ff;
+      border: 1px solid rgba(79, 140, 255, 0.35);
+    }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 14px;
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+    input[type="text"] {
+      flex: 1 1 220px;
+      min-width: 0;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0c1018;
+      color: var(--text);
+      font: inherit;
+    }
+    button {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      color: var(--text);
+      background: #1d2536;
+    }
+    button.primary { background: #1f3c78; border-color: var(--accent); }
+    button.danger { color: #ff9ba5; border-color: var(--danger); }
+    button.armed { background: #5a1d26; color: #fff; border-color: var(--danger); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    label.mode { display: flex; gap: 8px; align-items: flex-start; margin-top: 6px; cursor: pointer; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    th, td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .badge.ok { color: #8ae7b0; border-color: var(--ok); }
+    .badge.deny { color: #ff9ba5; border-color: var(--danger); }
+    .badge.warn { color: #ffd084; border-color: var(--warn); }
+    .result { margin-top: 8px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: #0c1018; }
+    .result.deny { border-color: var(--danger); }
+    .result.allow { border-color: var(--ok); }
+    .status { color: var(--muted); }
+    .status.error { color: var(--danger); }
+    td.note input { width: 100%; }
+    td.actions { white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Settings</h1>
+      <div class="sub">Changes here decide what every Bot can read. They take effect on the next agent turn and are recorded in the audit log.</div>
+    </div>
+    <span class="trust-pill">core-settings isolated</span>
+  </header>
+
+  <section>
+    <h2>Sandbox</h2>
+    <div class="sub">
+      The OS kernel sandbox is the guard. Bots run their CLI (claude, codex, agy) inside it, by default with
+      full access, because agent turns cannot answer permission prompts. The deny list below keeps these paths
+      unreadable and unwritable for every Bot, even inside a granted folder such as a project or worktree.
+    </div>
+    <div class="row"><span>Kernel sandbox:</span> <span id="backend" class="badge">…</span></div>
+  </section>
+
+  <section>
+    <h2>CLI run mode</h2>
+    <div class="sub">Default for every Bot. A Bot can override it with <span class="mono">cli_mode</span> in its bot.toml.</div>
+    <label class="mode"><input type="radio" name="cli_mode" value="full_access" />
+      <span><strong>Full access inside the sandbox</strong> (recommended). The CLI skips its own permission prompts
+      and its own inner sandbox. Only used when a kernel sandbox is active.</span></label>
+    <label class="mode"><input type="radio" name="cli_mode" value="cli_default" />
+      <span><strong>CLI default.</strong> The CLI keeps its own permission behavior. Tool calls that need approval
+      will fail, because nobody can answer the prompt.</span></label>
+    <div class="row"><button id="mode-apply" class="primary" disabled>Apply mode</button><span id="mode-status" class="status"></span></div>
+  </section>
+
+  <section>
+    <h2>Test a path</h2>
+    <div class="sub">Is this path readable by Bots? Use an absolute path or one that starts with <span class="mono">~/</span>.</div>
+    <form id="check-form" class="row" autocomplete="off">
+      <input id="check-path" type="text" placeholder="~/.kube/config" />
+      <button type="submit">Check</button>
+    </form>
+    <div id="check-result" class="result" hidden></div>
+  </section>
+
+  <section>
+    <h2>Your deny list</h2>
+    <div class="sub">Starts with common personal-data locations. Add, remove, or annotate entries. An entry that contains a
+      Bot's own workspace or project does not apply to that Bot's sessions.</div>
+    <form id="add-form" class="row" autocomplete="off">
+      <input id="add-path" type="text" placeholder="~/clients/acme" />
+      <input id="add-note" type="text" placeholder="Note (optional)" />
+      <button type="submit" class="primary">Deny path</button>
+    </form>
+    <div id="add-status" class="status"></div>
+    <table>
+      <thead><tr><th>Path</th><th>Note</th><th>Origin</th><th></th></tr></thead>
+      <tbody id="user-rows"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Built-in protections</h2>
+    <div class="sub">Always enforced. They protect secrets and Bot Swarm's own state and cannot be removed.</div>
+    <table>
+      <thead><tr><th>Path</th><th>Why</th></tr></thead>
+      <tbody id="core-rows"></tbody>
+    </table>
+  </section>
+
+  <div id="status" class="status">Loading…</div>
+
+  <script>
+    const invoke = window.__TAURI__?.core?.invoke;
+    const statusEl = document.getElementById("status");
+    let currentMode = null;
+
+    function el(tag, value, className) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (value != null) node.textContent = String(value);
+      return node;
+    }
+
+    function setStatus(node, message, isError) {
+      node.textContent = message || "";
+      node.className = "status" + (isError ? " error" : "");
+    }
+
+    function renderBackend(view) {
+      const badge = document.getElementById("backend");
+      if (view.sandbox_backend) {
+        badge.textContent = view.sandbox_backend;
+        badge.className = "badge ok";
+      } else if (view.sandbox_unavailable) {
+        badge.textContent = "unavailable — CLI agent runs are blocked (" + view.sandbox_unavailable + ")";
+        badge.className = "badge deny";
+      } else {
+        badge.textContent = "not started";
+        badge.className = "badge warn";
+      }
+    }
+
+    function renderMode(mode) {
+      currentMode = mode;
+      for (const input of document.querySelectorAll('input[name="cli_mode"]')) {
+        input.checked = input.value === mode;
+      }
+      document.getElementById("mode-apply").disabled = true;
+    }
+
+    function renderCore(entries) {
+      const body = document.getElementById("core-rows");
+      body.replaceChildren();
+      for (const entry of entries) {
+        const tr = document.createElement("tr");
+        tr.appendChild(el("td", entry.path, "mono"));
+        tr.appendChild(el("td", entry.reason));
+        body.appendChild(tr);
+      }
+    }
+
+    function renderUser(entries) {
+      const body = document.getElementById("user-rows");
+      body.replaceChildren();
+      for (const entry of entries) {
+        const tr = document.createElement("tr");
+        const pathTd = el("td", null, "mono");
+        pathTd.appendChild(el("div", entry.path));
+        if (entry.expanded && entry.expanded !== entry.path) {
+          pathTd.appendChild(el("div", entry.expanded, "sub"));
+        }
+        if (!entry.exists) pathTd.appendChild(el("span", "not present", "badge"));
+        tr.appendChild(pathTd);
+
+        const noteTd = el("td", null, "note");
+        const noteInput = document.createElement("input");
+        noteInput.type = "text";
+        noteInput.value = entry.note || "";
+        noteTd.appendChild(noteInput);
+        tr.appendChild(noteTd);
+
+        tr.appendChild(el("td", null)).appendChild(el("span", entry.origin === "seed" ? "default" : "added", "badge"));
+
+        const actions = el("td", null, "actions");
+        const save = el("button", "Save note");
+        save.disabled = true;
+        noteInput.addEventListener("input", () => { save.disabled = noteInput.value === (entry.note || ""); });
+        save.addEventListener("click", async () => {
+          save.disabled = true;
+          try {
+            await invoke("sandbox_deny_add", { input: { path: entry.path, note: noteInput.value } });
+            await load();
+          } catch (err) {
+            setStatus(document.getElementById("add-status"), "Error: " + String(err), true);
+          }
+        });
+        const remove = el("button", "Remove", "danger");
+        let armed = false;
+        remove.addEventListener("click", async () => {
+          if (!armed) {
+            armed = true;
+            remove.textContent = "Confirm: Bots may read it";
+            remove.className = "armed";
+            setTimeout(() => { armed = false; remove.textContent = "Remove"; remove.className = "danger"; }, 4000);
+            return;
+          }
+          remove.disabled = true;
+          try {
+            await invoke("sandbox_deny_remove", { path: entry.path });
+            await load();
+          } catch (err) {
+            setStatus(document.getElementById("add-status"), "Error: " + String(err), true);
+          }
+        });
+        actions.appendChild(save);
+        actions.appendChild(document.createTextNode(" "));
+        actions.appendChild(remove);
+        tr.appendChild(actions);
+        body.appendChild(tr);
+      }
+    }
+
+    async function load() {
+      if (!invoke) {
+        setStatus(statusEl, "Tauri IPC bridge unavailable.", true);
+        return;
+      }
+      try {
+        const view = await invoke("sandbox_settings_get");
+        renderBackend(view);
+        renderMode(view.cli_mode_default);
+        renderCore(view.core || []);
+        renderUser(view.user || []);
+        statusEl.hidden = true;
+      } catch (err) {
+        statusEl.hidden = false;
+        setStatus(statusEl, "Error: " + String(err), true);
+      }
+    }
+
+    for (const input of document.querySelectorAll('input[name="cli_mode"]')) {
+      input.addEventListener("change", () => {
+        document.getElementById("mode-apply").disabled = input.value === currentMode;
+      });
+    }
+    document.getElementById("mode-apply").addEventListener("click", async () => {
+      const selected = document.querySelector('input[name="cli_mode"]:checked');
+      const modeStatus = document.getElementById("mode-status");
+      if (!selected) return;
+      try {
+        const mode = await invoke("sandbox_set_cli_mode", { mode: selected.value });
+        renderMode(mode);
+        setStatus(modeStatus, "Saved. Applies to the next agent turn.", false);
+      } catch (err) {
+        setStatus(modeStatus, "Error: " + String(err), true);
+      }
+    });
+
+    document.getElementById("add-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const pathInput = document.getElementById("add-path");
+      const noteInput = document.getElementById("add-note");
+      const addStatus = document.getElementById("add-status");
+      const path = pathInput.value.trim();
+      if (!path) return;
+      try {
+        await invoke("sandbox_deny_add", { input: { path, note: noteInput.value } });
+        pathInput.value = "";
+        noteInput.value = "";
+        setStatus(addStatus, "Added. Applies to the next agent turn.", false);
+        await load();
+      } catch (err) {
+        setStatus(addStatus, "Error: " + String(err), true);
+      }
+    });
+
+    document.getElementById("check-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const out = document.getElementById("check-result");
+      const path = document.getElementById("check-path").value.trim();
+      if (!path) return;
+      out.hidden = false;
+      out.replaceChildren();
+      try {
+        const check = await invoke("sandbox_check_path", { path });
+        out.className = "result " + (check.denied ? "deny" : "allow");
+        const head = el("div");
+        head.appendChild(el("span", check.denied ? "Denied" : "Not on the deny list", "badge " + (check.denied ? "deny" : "ok")));
+        head.appendChild(document.createTextNode(" "));
+        head.appendChild(el("span", check.resolved, "mono"));
+        out.appendChild(head);
+        out.appendChild(el("div", check.explanation));
+        if (check.matched_entry) {
+          const who = (check.source === "core" ? "Built-in: " : "Your entry: ") + check.matched_entry;
+          out.appendChild(el("div", who + (check.reason ? " — " + check.reason : ""), "sub mono"));
+        }
+      } catch (err) {
+        out.className = "result deny";
+        out.appendChild(el("div", "Error: " + String(err)));
+      }
+    });
+
+    load();
+  </script>
+</body>
+</html>

@@ -3,6 +3,7 @@
 use crate::error::{DesktopError, Result};
 use crate::trusted_ui::{
     resolve_trusted_asset, TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_AUDIT, TRUSTED_WINDOW_PALETTE,
+    TRUSTED_WINDOW_SETTINGS,
 };
 use http::{header, Response, StatusCode};
 use std::fs;
@@ -168,7 +169,10 @@ pub fn resolve_skin_request_for_window(
     if namespace == "core-trusted" {
         let is_trusted_label = matches!(
             window_label,
-            TRUSTED_WINDOW_APPROVAL | TRUSTED_WINDOW_PALETTE | TRUSTED_WINDOW_AUDIT
+            TRUSTED_WINDOW_APPROVAL
+                | TRUSTED_WINDOW_PALETTE
+                | TRUSTED_WINDOW_AUDIT
+                | TRUSTED_WINDOW_SETTINGS
         );
         if !is_trusted_label {
             return Err(DesktopError::UntrustedWindowCaller {
