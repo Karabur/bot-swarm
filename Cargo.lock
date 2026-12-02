@@ -676,6 +676,7 @@ dependencies = [
  "bs-storage",
  "bs-vault",
  "chrono",
+ "http",
  "libc",
  "regex",
  "serde",
