@@ -59,6 +59,8 @@
 
 ## Task `T7.4`: End-to-End Security, Concurrency, & Self-Update Acceptance Suite (`crates/bs-core/tests/`)
 
+> **Status (2026-12-02).** The acceptance suite's case 4 checks Seatbelt profile generation only. Real kernel enforcement is tested in `bs-sandbox` (`macos_seatbelt_enforces_rules_or_detects_nested_sandbox_eperm`, `seatbelt_enforces_denied_paths_inside_granted_worktree`), which start sandboxed children and run in every `cargo test --workspace`.
+
 - **Depends On:** `T1.1`–`T7.3`
 - **Files to Create:**
   - `crates/bs-core/tests/e2e_v1_acceptance.rs`

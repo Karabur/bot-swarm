@@ -78,83 +78,83 @@ impl BiometricVerifier for MacOsTouchIdVerifier {
 
 #[cfg(target_os = "macos")]
 mod macos_lacontext {
+    //! `LAContext` called in-process through `objc2` (no Swift toolchain needed at run time).
+
     use super::BiometricOutcome;
     use crate::error::Result;
-    use std::ffi::{c_char, c_void};
-    use std::process::Command;
+    use block2::RcBlock;
+    use objc2::runtime::Bool;
+    use objc2_foundation::{NSError, NSString};
+    use objc2_local_authentication::{LAContext, LAPolicy};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
-    // Link LocalAuthentication framework so macOS app bundles carry the framework linkage.
-    #[link(name = "LocalAuthentication", kind = "framework")]
-    extern "C" {}
+    /// How long the system prompt may stay open before the approval counts as failed.
+    const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
-    #[link(name = "objc")]
-    extern "C" {
-        fn objc_getClass(name: *const c_char) -> *mut c_void;
-        fn sel_registerName(name: *const c_char) -> *mut c_void;
-    }
-
-    fn has_lacontext_class() -> bool {
-        // SAFETY: Both C strings are static null-terminated ASCII identifiers.
-        unsafe {
-            let cls = objc_getClass(c"LAContext".as_ptr());
-            let sel = sel_registerName(c"canEvaluatePolicy:error:".as_ptr());
-            !cls.is_null() && !sel.is_null()
-        }
+    /// `None` when the device-owner policy can be evaluated, else the system's reason. Shows no
+    /// prompt.
+    pub fn unavailable_reason() -> Option<String> {
+        // SAFETY: plain `LAContext` construction and a policy check; no UI.
+        let context = unsafe { LAContext::new() };
+        unsafe { context.canEvaluatePolicy_error(LAPolicy::DeviceOwnerAuthentication) }
+            .err()
+            .map(|err| err.localizedDescription().to_string())
     }
 
     pub fn evaluate_device_owner(reason: &str) -> Result<BiometricOutcome> {
-        if !has_lacontext_class() {
-            return Ok(BiometricOutcome::Unavailable(
-                "LAContext unavailable".to_owned(),
-            ));
+        if let Some(reason) = unavailable_reason() {
+            return Ok(BiometricOutcome::Unavailable(reason));
         }
+        // Touch ID, or the account password when Touch ID is not available.
+        let policy = LAPolicy::DeviceOwnerAuthentication;
+        // SAFETY: plain `LAContext` construction; the object lives until this function returns.
+        let context = unsafe { LAContext::new() };
 
-        // Invoke Apple's LocalAuthentication via `/usr/bin/swift` to evaluate `LAContext`
-        // without requiring `objc2`/`block2` dependencies in `Cargo.toml`.
-        let sanitized_reason = reason.replace(['\\', '"', '\n', '\r'], " ");
-        let script = format!(
-            "import LocalAuthentication, Foundation\n\
-             let ctx = LAContext()\n\
-             var err: NSError?\n\
-             let policy: LAPolicy = .deviceOwnerAuthentication\n\
-             if !ctx.canEvaluatePolicy(policy, error: &err) {{\n\
-               fputs(\"UNAVAILABLE:\" + (err?.localizedDescription ?? \"no biometrics\"), stderr)\n\
-               exit(2)\n\
-             }}\n\
-             let sema = DispatchSemaphore(value: 0)\n\
-             var ok = false\n\
-             var authErr: Error?\n\
-             ctx.evaluatePolicy(policy, localizedReason: \"{sanitized_reason}\") {{ success, e in\n\
-               ok = success\n\
-               authErr = e\n\
-               sema.signal()\n\
-             }}\n\
-             sema.wait()\n\
-             if ok {{ exit(0) }} else {{\n\
-               fputs(authErr?.localizedDescription ?? \"cancelled\", stderr)\n\
-               exit(1)\n\
-             }}"
-        );
-
-        match Command::new("/usr/bin/swift")
-            .args(["-e", &script])
-            .output()
-        {
-            Ok(out) if out.status.success() => Ok(BiometricOutcome::Authenticated),
-            Ok(out) if out.status.code() == Some(2) => Ok(BiometricOutcome::Unavailable(
-                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-            )),
-            Ok(out) => Ok(BiometricOutcome::Failed(
-                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-            )),
-            Err(err) => Ok(BiometricOutcome::Unavailable(err.to_string())),
+        let (tx, rx) = mpsc::channel::<std::result::Result<(), String>>();
+        let reply = RcBlock::new(move |success: Bool, error: *mut NSError| {
+            let outcome = if success.as_bool() {
+                Ok(())
+            } else if error.is_null() {
+                Err("cancelled".to_owned())
+            } else {
+                // SAFETY: LocalAuthentication passes a valid NSError when it fails.
+                Err(unsafe { &*error }.localizedDescription().to_string())
+            };
+            let _ = tx.send(outcome);
+        });
+        let localized_reason = NSString::from_str(reason);
+        // SAFETY: the context, reason and reply block are valid for the call; the framework
+        // copies the block and calls it once on its own queue.
+        unsafe {
+            context.evaluatePolicy_localizedReason_reply(policy, &localized_reason, &reply);
         }
+        Ok(match rx.recv_timeout(PROMPT_TIMEOUT) {
+            Ok(Ok(())) => BiometricOutcome::Authenticated,
+            Ok(Err(message)) => BiometricOutcome::Failed(message),
+            Err(_) => {
+                // SAFETY: valid context; ends a prompt that is still open.
+                unsafe { context.invalidate() };
+                BiometricOutcome::Failed("the confirmation timed out".to_owned())
+            }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Loads LocalAuthentication through objc2 and asks whether the policy can be evaluated.
+    /// No prompt is shown. Either answer is fine; a crash or link error is not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_authentication_binding_answers_without_a_prompt() {
+        let reason = super::macos_lacontext::unavailable_reason();
+        if let Some(reason) = reason {
+            assert!(!reason.is_empty());
+        }
+    }
 
     #[test]
     fn biometric_requirement_triggers_on_exec_or_sudo() {

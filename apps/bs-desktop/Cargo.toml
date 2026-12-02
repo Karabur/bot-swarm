@@ -46,5 +46,11 @@ ulid.workspace = true
 url.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-local-authentication.workspace = true
+block2.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
