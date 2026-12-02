@@ -31,12 +31,12 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 #[cfg(feature = "server")]
 use tokio::net::TcpListener;
-use tokio_rustls::TlsConnector;
+use tokio::net::TcpStream;
 #[cfg(feature = "server")]
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::TlsConnector;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -424,11 +424,20 @@ impl PairingTicket {
         for row in 0..SIZE {
             let mut matrix_row = String::from("  ");
             for col in 0..SIZE {
-                let is_finder =
-                    (row < 3 && col < 3) || (row < 3 && col >= SIZE - 3) || (row >= SIZE - 3 && col < 3);
+                let is_finder = (row < 3 && col < 3)
+                    || (row < 3 && col >= SIZE - 3)
+                    || (row >= SIZE - 3 && col < 3);
                 let bit = if is_finder {
-                    let r = if row >= SIZE - 3 { row - (SIZE - 3) } else { row };
-                    let c = if col >= SIZE - 3 { col - (SIZE - 3) } else { col };
+                    let r = if row >= SIZE - 3 {
+                        row - (SIZE - 3)
+                    } else {
+                        row
+                    };
+                    let c = if col >= SIZE - 3 {
+                        col - (SIZE - 3)
+                    } else {
+                        col
+                    };
                     r == 0 || r == 2 || c == 0 || c == 2
                 } else {
                     let idx = row * SIZE + col;
@@ -613,23 +622,65 @@ pub async fn server_accept_pairing_at<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let server_config = pairing_server_config(identity, None)?;
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let mut tls_stream = acceptor.accept(stream).await?;
+    complete_server_pairing_over_tls(
+        &mut tls_stream,
+        identity,
+        ticket_store,
+        peers,
+        remote_endpoint,
+        now_ms,
+    )
+    .await
+}
+
+/// Builds the server-side TLS config used for the pairing ceremony (server cert only, no client
+/// auth: the joining device proves possession of the ticket secret inside the TLS session).
+///
+/// `alpn` optionally pins the negotiated ALPN protocol (used by the single-port federation listener).
+#[cfg(feature = "server")]
+pub(crate) fn pairing_server_config(
+    identity: &DeviceIdentity,
+    alpn: Option<&[u8]>,
+) -> Result<rustls::ServerConfig> {
     ensure_rustls_crypto_provider();
 
     let cert_chain = vec![CertificateDer::from(identity.cert_der().to_vec())];
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.private_key_pkcs8_der()?));
-    let server_config = rustls::ServerConfig::builder()
+    let mut server_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(cert_chain, key_der)?;
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
-    let mut tls_stream = acceptor.accept(stream).await?;
+    if let Some(proto) = alpn {
+        server_config.alpn_protocols = vec![proto.to_vec()];
+    }
+    Ok(server_config)
+}
 
-    let exporter = tls_stream.get_ref().1.export_keying_material(
-        [0u8; 32],
-        PAIRING_EXPORTER_LABEL,
-        None,
-    )?;
+/// Runs the server half of the pairing ceremony over an already-established TLS session.
+///
+/// The ticket is matched and consumed single-use from `ticket_store`; without a valid, unexpired,
+/// unconsumed ticket the ceremony fails and nothing is persisted.
+#[cfg(feature = "server")]
+pub(crate) async fn complete_server_pairing_over_tls<S>(
+    tls_stream: &mut tokio_rustls::server::TlsStream<S>,
+    identity: &DeviceIdentity,
+    ticket_store: &PairingTicketStore,
+    peers: &PairedPeersStore,
+    remote_endpoint: Option<String>,
+    now_ms: i64,
+) -> Result<PairedPeerRecord>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let exporter =
+        tls_stream
+            .get_ref()
+            .1
+            .export_keying_material([0u8; 32], PAIRING_EXPORTER_LABEL, None)?;
 
-    let hello: PairingClientHello = read_pairing_frame(&mut tls_stream).await?;
+    let hello: PairingClientHello = read_pairing_frame(tls_stream).await?;
 
     // Verify client's self-signed X.509 DER matches the claimed fingerprint.
     let client_cert_der = BASE64_STANDARD.decode(&hello.cert_der_b64)?;
@@ -656,7 +707,11 @@ where
 
     // Match against an unexpired, unconsumed ticket in constant time and consume single-use.
     let consumed_ticket = ticket_store.consume_matching(now_ms, |ticket| {
-        verify_hmac_sha256(ticket.secret.as_ref(), &client_mac_input, &client_hmac_bytes)
+        verify_hmac_sha256(
+            ticket.secret.as_ref(),
+            &client_mac_input,
+            &client_hmac_bytes,
+        )
     })?;
 
     let server_mac_input = build_pairing_mac_input(
@@ -679,7 +734,7 @@ where
         server_hmac_hex: hex::encode(server_mac),
         ed25519_sig_hex: hex::encode(server_sig.to_bytes()),
     };
-    write_pairing_frame(&mut tls_stream, &accept).await?;
+    write_pairing_frame(tls_stream, &accept).await?;
     tls_stream.shutdown().await?;
 
     let record = PairedPeerRecord {
@@ -737,20 +792,22 @@ where
     ensure_rustls_crypto_provider();
 
     let verifier = Arc::new(PairingServerCertVerifier::new(&ticket.cert_sha256)?);
-    let client_config = rustls::ClientConfig::builder()
+    let mut client_config = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
+    // Lets a single-port federation listener route this connection to the pairing ceremony.
+    client_config.alpn_protocols = vec![crate::transport::ALPN_PAIRING.to_vec()];
     let connector = TlsConnector::from(Arc::new(client_config));
     let server_name = ServerName::try_from("localhost".to_owned())
         .map_err(|_| FederationError::InvalidServerName("localhost".to_owned()))?;
     let mut tls_stream = connector.connect(server_name, stream).await?;
 
-    let exporter = tls_stream.get_ref().1.export_keying_material(
-        [0u8; 32],
-        PAIRING_EXPORTER_LABEL,
-        None,
-    )?;
+    let exporter =
+        tls_stream
+            .get_ref()
+            .1
+            .export_keying_material([0u8; 32], PAIRING_EXPORTER_LABEL, None)?;
 
     let client_mac_input = build_pairing_mac_input(
         &exporter,
@@ -791,18 +848,27 @@ where
         &accept.ed25519_pubkey_hex,
         &accept.cert_sha256_hex,
     );
-    if !verify_hmac_sha256(ticket.secret.as_ref(), &server_mac_input, &server_hmac_bytes) {
+    if !verify_hmac_sha256(
+        ticket.secret.as_ref(),
+        &server_mac_input,
+        &server_hmac_bytes,
+    ) {
         return Err(FederationError::PairingVerificationFailed(
             "server pairing HMAC proof invalid".to_owned(),
         ));
     }
 
     let server_sig_msg = build_ed25519_binding_bytes(&exporter, &accept.cert_sha256_hex);
-    verify_ed25519_signature_hex(&accept.ed25519_pubkey_hex, &server_sig_msg, &accept.ed25519_sig_hex)?;
+    verify_ed25519_signature_hex(
+        &accept.ed25519_pubkey_hex,
+        &server_sig_msg,
+        &accept.ed25519_sig_hex,
+    )?;
 
     let _ = tls_stream.shutdown().await;
 
-    let endpoint = server_endpoint_hint.or_else(|| Some(format!("{}:{}", ticket.host, ticket.port)));
+    let endpoint =
+        server_endpoint_hint.or_else(|| Some(format!("{}:{}", ticket.host, ticket.port)));
     Ok(PairedPeerRecord {
         peer_id: accept.peer_id,
         role: accept.role,
@@ -1092,8 +1158,7 @@ mod tests {
     #[tokio::test]
     async fn pairing_ceremony_rejects_expired_wrong_secret_and_replay() -> Result<()> {
         let server_id = DeviceIdentity::generate(NodeId::new("node_server"), PeerRole::PeerNode)?;
-        let client_id =
-            DeviceIdentity::generate(NodeId::new("client_mac"), PeerRole::AdminClient)?;
+        let client_id = DeviceIdentity::generate(NodeId::new("client_mac"), PeerRole::AdminClient)?;
 
         let server_db = StorageDb::open_in_memory().await?;
         let client_db = StorageDb::open_in_memory().await?;

@@ -47,6 +47,10 @@ pub enum MobileError {
     /// Unexpected RPC response or framing error.
     #[error("protocol error: {0}")]
     Protocol(String),
+
+    /// The remote node received the request but failed to handle it.
+    #[error("remote node error: {0}")]
+    Remote(String),
 }
 
 /// Convenience result alias for `bs-mobile`.

@@ -11,10 +11,9 @@ pub use admin::{
     query_admin_uds, send_admin_request, AdminRequest, AdminResponse,
 };
 pub use cli::{
-    parse_endpoint_host_port, resolve_home_dir, run_cli, CliPeerRole, HeadlessCli,
-    HeadlessCommand,
+    parse_endpoint_host_port, resolve_home_dir, run_cli, CliPeerRole, HeadlessCli, HeadlessCommand,
 };
-pub use daemon::{read_offline_status, HeadlessNodeRuntime, NodeStatusReport};
+pub use daemon::{read_offline_status, HeadlessBootOptions, HeadlessNodeRuntime, NodeStatusReport};
 pub use logging::{init_headless_logging, LogBackend};
 pub use systemd::{default_systemd_unit_path, generate_systemd_unit, write_systemd_unit_file};
 
@@ -25,7 +24,8 @@ mod tests {
     use bs_core::{ChangeSubmissionOutcome, ProposedFileChange};
     use bs_federation::{
         accept_mtls, compute_change_request_payload_sha256, connect_mtls, DeviceIdentity,
-        PairedPeerRecord, PeerRole, PeerRpcMessage, SignedApprovalEnvelope, FEDERATION_WIRE_VERSION,
+        PairedPeerRecord, PeerRole, PeerRpcMessage, SignedApprovalEnvelope,
+        FEDERATION_WIRE_VERSION,
     };
     use bs_proto::NodeId;
     use bs_vault::VaultLockState;
@@ -56,7 +56,10 @@ net = ["api.example.com"]
             bundled.join("plugin.ts"),
             "export function greet(name: string): string { return `hi ${name}`; }\n",
         )?;
-        fs::write(bundled.join("test.ts"), "if (1 + 1 !== 2) throw new Error('bad');\n")?;
+        fs::write(
+            bundled.join("test.ts"),
+            "if (1 + 1 !== 2) throw new Error('bad');\n",
+        )?;
         Ok(())
     }
 
@@ -76,9 +79,8 @@ net = ["api.example.com"]
         };
 
         // 2. Reboot runtime: vault MUST start Locked!
-        let runtime = Arc::new(
-            HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?,
-        );
+        let runtime =
+            Arc::new(HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?);
         assert_eq!(runtime.identity().peer_id(), &first_node_id);
         assert_eq!(runtime.vault().lock_state()?, VaultLockState::Locked);
 

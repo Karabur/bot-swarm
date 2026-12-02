@@ -31,7 +31,10 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 trait ErasedWsSender: Send {
-    fn send_rpc<'a>(&'a mut self, msg: &'a PeerRpcMessage) -> BoxFuture<'a, bs_federation::Result<()>>;
+    fn send_rpc<'a>(
+        &'a mut self,
+        msg: &'a PeerRpcMessage,
+    ) -> BoxFuture<'a, bs_federation::Result<()>>;
     fn close_ws(&mut self) -> BoxFuture<'_, bs_federation::Result<()>>;
 }
 
@@ -39,7 +42,10 @@ impl<S> ErasedWsSender for WsPeerSender<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    fn send_rpc<'a>(&'a mut self, msg: &'a PeerRpcMessage) -> BoxFuture<'a, bs_federation::Result<()>> {
+    fn send_rpc<'a>(
+        &'a mut self,
+        msg: &'a PeerRpcMessage,
+    ) -> BoxFuture<'a, bs_federation::Result<()>> {
         Box::pin(WsPeerSender::send(self, msg))
     }
 
@@ -271,7 +277,10 @@ impl MobilePeerClient {
         self.aggregator.mark_node_offline(node_id);
     }
 
-    async fn attach_ws_connection<S>(&self, mut conn: WsPeerConnection<S>) -> Result<PairedPeerRecord>
+    async fn attach_ws_connection<S>(
+        &self,
+        mut conn: WsPeerConnection<S>,
+    ) -> Result<PairedPeerRecord>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -337,14 +346,19 @@ impl MobilePeerClient {
             let guard = self.sessions.read().await;
             guard.get(node_id).cloned()
         };
-        let session =
-            session.ok_or_else(|| MobileError::NodeNotConnected(node_id.to_string()))?;
-        session.call(req).await
+        let session = session.ok_or_else(|| MobileError::NodeNotConnected(node_id.to_string()))?;
+        match session.call(req).await? {
+            PeerRpcMessage::RpcError { message } => Err(MobileError::Remote(message)),
+            resp => Ok(resp),
+        }
     }
 
     /// Queries real-time node & vault status from `node_id`.
     pub async fn node_status(&self, node_id: &NodeId) -> Result<RemoteNodeStatus> {
-        match self.rpc_call(node_id, &PeerRpcMessage::NodeStatusReq).await? {
+        match self
+            .rpc_call(node_id, &PeerRpcMessage::NodeStatusReq)
+            .await?
+        {
             PeerRpcMessage::NodeStatusResp(status) => Ok(status),
             other => Err(MobileError::Protocol(format!(
                 "expected NodeStatusResp, got {other:?}"
