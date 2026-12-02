@@ -129,6 +129,26 @@ curl -H "Authorization: Bearer $BS_SECRET_STRIPE" "$BS_SECRET_GATEWAY/api.stripe
 - Every stored secret is also removed from agent output, API error text, the audit view and upstream pull-request diffs.
 - `sudo` cannot run inside the kernel sandbox, so a Bot cannot use a secret as a `sudo` password.
 
+### Sandbox backend
+
+To choose the sandbox backend, set the environment variable `BOT_SWARM_SANDBOX_BACKEND` before you start Bot Swarm:
+
+- Not set, or `seatbelt`: the built-in macOS Seatbelt profile. This is the default on macOS.
+- `nono`: the `nono` CLI. It must be on `PATH`.
+- `separate_user`: agents run as a different OS user, through `sudo -n -u`. Bot Swarm never selects this backend automatically.
+
+On Linux, Bot Swarm uses `nono` or `bwrap` from `PATH`. Only `separate_user` changes this.
+
+To use `separate_user`:
+
+1. Create an unprivileged user for the agents. Do not use `root` or your own user.
+2. Let your user run commands as the agent user without a password (a `sudoers` rule).
+3. Set `BOT_SWARM_SANDBOX_USER` to the agent user name.
+
+Bot Swarm runs `sudo -n -u <user> id -u` at start. If the user name is missing, if `sudo` asks for a password, or if the user is `root` or your own user, every agent run fails with an error.
+
+A separate user cannot block the network, enforce the deny list, or filter Unix sockets. Bot Swarm refuses every run that needs one of these rules. It never runs an agent with a weaker policy. Every agent run needs at least one of these rules now, so this backend refuses all agent runs in this version.
+
 ## Rollout Roadmap (User-Specified)
 
 1. **Phase 1 — macOS Desktop + Core Foundation:** Native Rust GUI + background daemon, persistent Bots with user-editable workspaces (`SOUL.md`, `AGENTS.md`, `memory`), typed concurrent sessions (`chat` spawning parallel focused `task`s + event-driven `automation`s), recursive ad-hoc subagents, many-to-many group chat, composable Project Context connectors, Default Skin built 100% from the **Skin SDK**, built-in **Deterministic Workflows**, macOS Keychain + host secret placeholders, deterministic Core approval gate, and **`nono`** CLI sandbox spike (with separate-OS-user fallback).

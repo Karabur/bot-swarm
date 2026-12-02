@@ -14,8 +14,9 @@ use crate::policy::{
     SandboxedOutput, TextScrubber,
 };
 
-/// Environment variable that selects the kernel sandbox backend explicitly
-/// (`seatbelt`, `nono`, `bwrap`). Unset: the platform default ([`KernelSandboxRunner::auto_detect`]).
+/// Environment variable that selects the sandbox backend explicitly (`seatbelt`, `nono`, or
+/// `separate_user`, see [`crate::select_sandbox_runner`]). Unset: the platform default
+/// ([`KernelSandboxRunner::auto_detect`]).
 pub const SANDBOX_BACKEND_ENV: &str = "BOT_SWARM_SANDBOX_BACKEND";
 
 /// `AF_UNIX` socket of the macOS DNS resolver; needed for name lookups when the network is open.
@@ -253,8 +254,23 @@ impl KernelSandboxRunner {
     /// - On macOS: the built-in `/usr/bin/sandbox-exec` Seatbelt backend. `nono` is used only
     ///   when [`SANDBOX_BACKEND_ENV`] is set to `nono`.
     pub fn auto_detect() -> Result<Self, SandboxError> {
+        let choice = std::env::var(SANDBOX_BACKEND_ENV).ok();
+        Self::auto_detect_for(choice.as_deref())
+    }
+
+    /// [`Self::auto_detect`] with the value of [`SANDBOX_BACKEND_ENV`] passed in.
+    pub(crate) fn auto_detect_for(choice: Option<&str>) -> Result<Self, SandboxError> {
+        let choice = normalize_backend_choice(choice);
+        if choice.as_deref() == Some(crate::selection::SEPARATE_USER_BACKEND) {
+            return Err(SandboxError::UnsupportedPlatform(format!(
+                "`{}` is not a kernel sandbox backend; it is chosen by `select_sandbox_runner`",
+                crate::selection::SEPARATE_USER_BACKEND
+            )));
+        }
+
         #[cfg(target_os = "linux")]
         {
+            let _ = choice;
             if let Some(nono_path) = find_binary_in_path("nono") {
                 return Ok(Self::linux_nono(nono_path));
             }
@@ -270,10 +286,6 @@ impl KernelSandboxRunner {
         {
             // The backend is an explicit choice, never a side effect of `PATH`: the built-in
             // Seatbelt generator is the macOS default; `nono` runs only when asked for.
-            let choice = std::env::var(SANDBOX_BACKEND_ENV)
-                .ok()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .filter(|v| !v.is_empty());
             match choice.as_deref() {
                 Some("nono") => {
                     return find_binary_in_path("nono")
@@ -288,7 +300,7 @@ impl KernelSandboxRunner {
                 Some(other) => {
                     return Err(SandboxError::UnsupportedPlatform(format!(
                         "unknown sandbox backend `{other}` in {SANDBOX_BACKEND_ENV} \
-                         (expected `seatbelt` or `nono`)"
+                         (expected `seatbelt`, `nono` or `separate_user`)"
                     )));
                 }
             }
@@ -1145,6 +1157,12 @@ fn is_path_denied(candidate: &Path, denied_paths: &[PathBuf]) -> bool {
     denied_paths
         .iter()
         .any(|d| candidate == d || candidate.starts_with(d))
+}
+
+/// Trims and lowercases a backend name; an empty value means "not set".
+pub(crate) fn normalize_backend_choice(raw: Option<&str>) -> Option<String> {
+    raw.map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
 }
 
 fn validate_spec_and_program(spec: &SandboxSpec, program: &Path) -> Result<(), SandboxError> {

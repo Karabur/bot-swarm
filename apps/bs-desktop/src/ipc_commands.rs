@@ -26,14 +26,14 @@ use bs_plugins::{
     UpgradeStatus, UpstreamPrRequest, UpstreamPrResult,
 };
 use bs_proto::{
-    BotId, BotManifest, BotState, ChangeReqId, ProjectId, ProjectManifest, SessionId, SessionKind,
-    TriggerProvenance, WorldBot, WorldProject, WorldSnapshot,
+    BotId, BotManifest, BotState, ChangeReqId, ContextMountSpec, ProjectId, ProjectManifest,
+    SessionId, SessionKind, TriggerProvenance, WorldBot, WorldProject, WorldSnapshot,
 };
 use bs_runtime::{ProviderId, ProviderStatus, SignInMethod, StepSink};
 use bs_sandbox::{MergeOutcome, TaskWorktree, WorktreeSummary};
 use bs_storage::{
     init_bot_workspace, load_bot_context, AuditLogQuery, BotRecord, ChangeRequestStatus,
-    ConfigTrustVerifier, NewAuditLog, PluginKvRecord, ProjectPaths, ProjectRecord,
+    ConfigTrustVerifier, NewAuditLog, PluginKvRecord, ProjectPaths, ProjectRecord, SessionRecord,
     StoredTrustStatus, TrustStatus,
 };
 use serde::{Deserialize, Serialize};
@@ -544,63 +544,65 @@ pub async fn session_cancel_impl(state: &DesktopHostState, session_id: String) -
     Ok(())
 }
 
+/// Rebuilds the task worktree handle for `sid` from the persisted session row.
+///
+/// The base commit is the merge base of the project repository's `HEAD` and the task branch
+/// ([`bs_sandbox::WorktreeManager::reopen_task_worktree`]), the same as the headless daemon.
+/// Returns the repository root together with the handle.
 async fn resolve_session_worktree(
     state: &DesktopHostState,
     sid: &SessionId,
-) -> Result<(Option<PathBuf>, TaskWorktree)> {
-    let tracked_wt = {
-        state
-            .worktrees
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(sid)
-            .cloned()
-    };
-    if let Some(wt) = tracked_wt {
-        let repo_root = resolve_repo_root_for_session(state, sid).await?;
-        return Ok((repo_root, wt));
-    }
-
+) -> Result<(PathBuf, TaskWorktree)> {
     let rec = state
         .db
         .sessions()
         .get_session(sid)
         .await?
         .ok_or_else(|| DesktopError::NotFound(format!("session `{sid}`")))?;
-    let wt_path = rec.worktree_path.as_ref().ok_or_else(|| {
-        DesktopError::InvalidArgument(format!("session `{sid}` has no isolated worktree"))
-    })?;
-    let wt_branch = rec
-        .worktree_branch
-        .clone()
-        .unwrap_or_else(|| "HEAD".to_owned());
-    let bot_id = rec.bot_id.clone().unwrap_or_else(|| BotId::new("bot_main"));
-    let repo_root = resolve_repo_root_for_session(state, sid).await?;
-
-    let wt = TaskWorktree {
-        session_id: sid.clone(),
-        bot_id,
-        branch_name: wt_branch,
-        worktree_path: PathBuf::from(wt_path),
-        base_commit: "HEAD~1".to_owned(),
+    let (Some(wt_path), Some(wt_branch)) =
+        (rec.worktree_path.as_ref(), rec.worktree_branch.as_ref())
+    else {
+        return Err(DesktopError::InvalidArgument(format!(
+            "session `{sid}` has no isolated worktree"
+        )));
     };
+    let repo_root = resolve_repo_root_for_session(state, &rec)
+        .await?
+        .ok_or_else(|| {
+            DesktopError::InvalidArgument(format!(
+                "session `{sid}` project has no local repository"
+            ))
+        })?;
+    let bot_id = rec
+        .bot_id
+        .clone()
+        .unwrap_or_else(|| BotId::new("bot_contractor"));
+
+    let wt = state
+        .worktree_manager
+        .reopen_task_worktree(&repo_root, sid, &bot_id, wt_branch, Path::new(wt_path))
+        .await?;
     Ok((repo_root, wt))
 }
 
+/// Finds the repository that the scheduler created the session's worktree in: the project's
+/// `repo_path`, or else its first local directory context mount.
 async fn resolve_repo_root_for_session(
     state: &DesktopHostState,
-    sid: &SessionId,
+    rec: &SessionRecord,
 ) -> Result<Option<PathBuf>> {
-    let Some(rec) = state.db.sessions().get_session(sid).await? else {
+    let Some(proj_id) = rec.project_id.as_ref() else {
         return Ok(None);
     };
-    let Some(proj_id) = rec.project_id else {
+    let Some(proj) = state.db.projects().get_project(proj_id).await? else {
         return Ok(None);
     };
-    let Some(proj) = state.db.projects().get_project(&proj_id).await? else {
-        return Ok(None);
-    };
-    Ok(proj.repo_path.map(PathBuf::from))
+    Ok(proj.repo_path.map(PathBuf::from).or_else(|| {
+        proj.manifest.context.iter().find_map(|mount| match mount {
+            ContextMountSpec::LocalDir { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+    }))
 }
 
 pub async fn worktree_get_diff_impl(
@@ -618,10 +620,7 @@ pub async fn worktree_merge_impl(
     cleanup: Option<bool>,
 ) -> Result<MergeOutcome> {
     let sid = session_id.parse::<SessionId>()?;
-    let (repo_opt, wt) = resolve_session_worktree(state, &sid).await?;
-    let repo_root = repo_opt.ok_or_else(|| {
-        DesktopError::InvalidArgument(format!("session `{sid}` project has no local repo_path"))
-    })?;
+    let (repo_root, wt) = resolve_session_worktree(state, &sid).await?;
     let outcome = state
         .worktree_manager
         .merge_worktree_fast_forward_or_check(&repo_root, &wt)

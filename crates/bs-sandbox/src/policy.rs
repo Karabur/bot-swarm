@@ -158,6 +158,10 @@ pub struct BackendCapabilities {
     pub write_denies_inside_grants: bool,
     /// Can limit IP traffic to the loopback interface.
     pub limits_network_to_loopback: bool,
+    /// Can block the network when [`SandboxSpec::allow_network`] is false.
+    pub blocks_network: bool,
+    /// Enforces [`SandboxSpec::denied_paths`].
+    pub enforces_deny_list: bool,
 }
 
 impl BackendCapabilities {
@@ -167,6 +171,8 @@ impl BackendCapabilities {
         filters_host_services: true,
         write_denies_inside_grants: true,
         limits_network_to_loopback: true,
+        blocks_network: true,
+        enforces_deny_list: true,
     };
     /// Only path grants, the deny list and the network on/off switch are enforced.
     pub const BASIC: Self = Self {
@@ -174,11 +180,29 @@ impl BackendCapabilities {
         filters_host_services: false,
         write_denies_inside_grants: false,
         limits_network_to_loopback: false,
+        blocks_network: true,
+        enforces_deny_list: true,
+    };
+    /// No kernel rule is enforced. A separate POSIX user only changes the user ID: file access
+    /// follows that user's permissions, and the network is always open.
+    pub const NONE: Self = Self {
+        filters_unix_sockets: false,
+        filters_host_services: false,
+        write_denies_inside_grants: false,
+        limits_network_to_loopback: false,
+        blocks_network: false,
+        enforces_deny_list: false,
     };
 
     /// Rules of `spec` that this backend cannot enforce (empty when the spec is fully covered).
     pub fn gaps(&self, spec: &SandboxSpec) -> Vec<String> {
         let mut gaps = Vec::new();
+        if !spec.allow_network && !self.blocks_network {
+            gaps.push("cannot block the network".to_owned());
+        }
+        if !spec.denied_paths.is_empty() && !self.enforces_deny_list {
+            gaps.push("cannot enforce the deny list (`~/.ssh`, Bot Swarm state)".to_owned());
+        }
         if spec.allow_network && !self.filters_unix_sockets {
             gaps.push(
                 "cannot limit Unix sockets while the network is open (Docker socket, ssh-agent)"
