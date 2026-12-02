@@ -166,10 +166,10 @@ async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
     // Kernel plan with the built-in extensions.
     let host = Arc::new(KeyHost {
         system,
-        refs: vec![SecretRef {
-            name: scope.private_secret_name(),
-            label: format!("{} ({})", scope.label(), info.fingerprint),
-        }],
+        refs: vec![SecretRef::new(
+            scope.private_secret_name(),
+            format!("{} ({})", scope.label(), info.fingerprint),
+        )],
     });
     let kernel = SecurityKernel::with_builtin_extensions(host);
     let ctx = SessionSecurityContext {
@@ -182,6 +182,9 @@ async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
         session_dir: SecurityKernel::session_dir(&session_tmp),
         session_tmp: session_tmp.clone(),
         socket_dir: root.join("s"),
+        network: Default::default(),
+        gateway: None,
+        enabled_extensions: Default::default(),
     };
     let mut env = BTreeMap::new();
     env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
@@ -199,6 +202,7 @@ async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
             env,
             session_tmp: session_tmp.clone(),
             core_sockets: Vec::new(),
+            ..BaseGrants::default()
         },
         &|_| true,
     )?;
@@ -210,7 +214,9 @@ async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
     // Core starts the broker outside the sandbox; the key goes from the vault to the agent.
     let mut brokers = Vec::new();
     for broker in &plan.brokers {
-        let BrokerSpec::SshAgent { socket, keys: refs } = broker;
+        let BrokerSpec::SshAgent { socket, keys: refs } = broker else {
+            continue;
+        };
         let mut private = Vec::new();
         for key in refs {
             private.push(keys.private_key(&key.name)?);

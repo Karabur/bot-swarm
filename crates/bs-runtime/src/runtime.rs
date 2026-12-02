@@ -85,6 +85,18 @@ pub(crate) struct RuntimeShared {
     pub security: Arc<bs_security::SecurityKernel>,
     /// Bot Swarm-owned SSH keys (global, per project, per Bot). `None` without a secret store.
     pub ssh_keys: Option<Arc<bs_vault::SshKeyStore>>,
+    /// GitHub tokens stored for Bots (global, per project, per Bot). `None` without a secret
+    /// store.
+    pub github_tokens: Option<Arc<bs_vault::GithubTokenStore>>,
+    /// Running CLI turns that can be restarted with new sandbox grants, keyed by session.
+    pub turn_restarts: Mutex<HashMap<SessionId, tokio::sync::mpsc::UnboundedSender<String>>>,
+    /// Security notices already shown, so that each one is shown once per Bot and app run.
+    pub notices_shown: Mutex<std::collections::HashSet<String>>,
+    /// Folders that grants opened for the running turn of each session.
+    pub applied_path_grants: Mutex<HashMap<SessionId, crate::session_security::AppliedPathGrants>>,
+    /// Test hook: send gateway routes to this base URL (`{host}` is replaced) instead of
+    /// `https://<host>`.
+    pub gateway_upstream_override: Mutex<Option<String>>,
     pub api: Option<ApiHarnessDeps>,
     pub runner_override: Option<Arc<dyn AgentRunner>>,
     pub providers: Option<Arc<ProviderAuth>>,
@@ -179,10 +191,17 @@ impl AgentRuntime {
             .providers
             .as_ref()
             .map(|providers| Arc::new(bs_vault::SshKeyStore::new(Arc::clone(providers.store()))));
+        let github_tokens = deps.providers.as_ref().map(|providers| {
+            Arc::new(bs_vault::GithubTokenStore::new(Arc::clone(
+                providers.store(),
+            )))
+        });
         let security = Arc::new(bs_security::SecurityKernel::with_builtin_extensions(
             Arc::new(crate::security_host::RuntimeExtensionHost::new(
                 config.search_path.clone(),
                 ssh_keys.clone(),
+                github_tokens.clone(),
+                config.user_home.as_deref(),
             )),
         ));
 
@@ -190,6 +209,11 @@ impl AgentRuntime {
             config,
             security,
             ssh_keys,
+            github_tokens,
+            turn_restarts: Mutex::new(HashMap::new()),
+            notices_shown: Mutex::new(std::collections::HashSet::new()),
+            applied_path_grants: Mutex::new(HashMap::new()),
+            gateway_upstream_override: Mutex::new(None),
             node_id: deps.node_id,
             db: deps.db,
             world_hub: deps.world_hub,
@@ -234,6 +258,28 @@ impl AgentRuntime {
     /// and the headless commands. `None` when no secret store is configured.
     pub fn ssh_keys(&self) -> Option<Arc<bs_vault::SshKeyStore>> {
         self.shared.ssh_keys.clone()
+    }
+
+    /// GitHub tokens stored for Bots (global, per project, per Bot), for the trusted windows
+    /// and the headless commands. `None` when no secret store is configured.
+    pub fn github_tokens(&self) -> Option<Arc<bs_vault::GithubTokenStore>> {
+        self.shared.github_tokens.clone()
+    }
+
+    /// Test hook: sends every gateway route to `base` (`{host}` is replaced by the route's
+    /// host) instead of `https://<host>`.
+    #[doc(hidden)]
+    pub fn set_gateway_upstream_for_tests(&self, base: Option<String>) {
+        *self
+            .shared
+            .gateway_upstream_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = base;
+    }
+
+    /// The security kernel of this node (registered sandbox extensions).
+    pub fn security_kernel(&self) -> Arc<bs_security::SecurityKernel> {
+        Arc::clone(&self.shared.security)
     }
 
     /// Socket path of the running Core MCP server, if bound.

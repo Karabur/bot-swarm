@@ -184,6 +184,8 @@ pub struct TurnRequest {
     pub unix_socket_dirs: Vec<PathBuf>,
     /// Start the CLI with an empty environment: only `extra_env` (and the MCP variables) pass.
     pub clear_env: bool,
+    /// Limit the sandbox's network to the loopback interface (proxy mode).
+    pub local_network_only: bool,
     /// Whether sandboxed subprocesses may access the network.
     pub allow_network_in_sandbox: bool,
     /// Safety cap on sequential tool-calling iterations in a single turn.
@@ -220,6 +222,7 @@ impl TurnRequest {
             unix_socket_connect: Vec::new(),
             unix_socket_dirs: Vec::new(),
             clear_env: false,
+            local_network_only: false,
             allow_network_in_sandbox: false,
             max_tool_turns: 16,
         }
@@ -298,6 +301,9 @@ pub fn activity_kind_for_tool(
         | "notebook_edit" => ActivityKind::Editing,
 
         "group_chat.read" | "group_chat.post" | "group_chat.ack_no_reply" => ActivityKind::Chatting,
+
+        // The agent waits for the user's answer in the trusted Access window.
+        "access.request" | "access.status" => ActivityKind::WaitingHuman,
 
         "session.spawn_task" | "session.steer" | "session.cancel" | "subagent.spawn"
         | "subagent.cancel" | "workflow.run" | "Task" | "invoke_subagent" | "browser_subagent" => {

@@ -54,7 +54,7 @@ impl SshKeyScope {
         }
     }
 
-    fn suffix(&self) -> String {
+    pub(crate) fn suffix(&self) -> String {
         match self {
             Self::Global => "global".to_owned(),
             Self::Project { project_id } => format!("project.{}", clean(project_id.as_str())),

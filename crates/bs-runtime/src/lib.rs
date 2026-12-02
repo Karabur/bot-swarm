@@ -16,6 +16,7 @@
 //!   embedded Unix-socket MCP server.
 //! - Startup recovery of sessions interrupted by a restart ([`AgentRuntime::start`]).
 
+pub mod access;
 pub mod config;
 pub mod executor;
 pub mod mcp_backend;
@@ -23,6 +24,8 @@ pub mod providers;
 pub mod runtime;
 pub mod sandbox_policy;
 mod security_host;
+mod session_security;
+mod ssh_broker;
 
 pub use config::{default_search_path, find_executable, RuntimeConfig, DEFAULT_STANDALONE_HARNESS};
 pub use executor::{HarnessSessionExecutor, HARNESS_SESSION_EVENT_ROLE};

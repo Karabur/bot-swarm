@@ -1,27 +1,82 @@
-//! The runtime's [`ExtensionHost`]: host lookups plus references to the vault secrets a session
-//! may use. It hands out names and public labels only, never secret values.
+//! The runtime's [`ExtensionHost`]: host lookups plus references to the secrets a session may
+//! use. It hands out names and public labels only, never secret values.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bs_security::{
-    ExtensionHost, SecretRef, SessionSecurityContext, SystemExtensionHost, SECRET_KIND_SSH_KEY,
+    ExtensionHost, SecretOwner, SecretRef, SessionSecurityContext, SystemExtensionHost,
+    GH_EXTENSION_ID, SECRET_KIND_GITHUB_TOKEN, SECRET_KIND_GIT_HTTPS, SECRET_KIND_SSH_KEY,
 };
-use bs_vault::SshKeyStore;
+use bs_vault::{GithubTokenStore, SshKeyScope, SshKeyStore, USER_GH_LOGIN_SECRET};
+
+/// Git host that a GitHub token serves over HTTPS.
+const GITHUB_GIT_HOST: &str = "github.com";
 
 /// Production extension host of one node.
 pub struct RuntimeExtensionHost {
     system: SystemExtensionHost,
     ssh_keys: Option<Arc<SshKeyStore>>,
+    github_tokens: Option<Arc<GithubTokenStore>>,
+    /// The user's own `gh` config directory (for the account name of the user's login).
+    user_gh_config_dir: Option<PathBuf>,
 }
 
 impl RuntimeExtensionHost {
-    /// Creates the host. Without `ssh_keys` no session has an SSH key.
-    pub fn new(search_path: Vec<PathBuf>, ssh_keys: Option<Arc<SshKeyStore>>) -> Self {
+    /// Creates the host. Without `ssh_keys` no session has an SSH key. Without
+    /// `github_tokens` no session has a stored GitHub token.
+    pub fn new(
+        search_path: Vec<PathBuf>,
+        ssh_keys: Option<Arc<SshKeyStore>>,
+        github_tokens: Option<Arc<GithubTokenStore>>,
+        user_home: Option<&Path>,
+    ) -> Self {
         Self {
             system: SystemExtensionHost::new(search_path),
             ssh_keys,
+            github_tokens,
+            user_gh_config_dir: user_home.map(|home| home.join(".config").join("gh")),
         }
+    }
+
+    fn scope_owner(scope: &SshKeyScope) -> SecretOwner {
+        match scope {
+            SshKeyScope::Global => SecretOwner::Global,
+            SshKeyScope::Project { .. } => SecretOwner::Project,
+            SshKeyScope::Bot { .. } => SecretOwner::Bot,
+        }
+    }
+
+    /// The GitHub token of a session: a stored token of the Bot, its project or the node, else
+    /// the user's own `gh` login.
+    fn github_token(&self, ctx: &SessionSecurityContext) -> Option<SecretRef> {
+        if let Some(tokens) = &self.github_tokens {
+            match tokens.scope_for_session(ctx.project_id.as_ref(), ctx.bot_id.as_ref()) {
+                Ok(Some(scope)) => {
+                    return Some(
+                        SecretRef::new(
+                            GithubTokenStore::secret_name(&scope),
+                            format!("token stored for {}", scope.label()),
+                        )
+                        .owned_by(Self::scope_owner(&scope)),
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not look up the GitHub token of the session");
+                }
+            }
+        }
+        // The user's own login. Only the account name is read here, never the token.
+        let login = self
+            .user_gh_config_dir
+            .as_deref()
+            .and_then(bs_vault::user_gh_login)?;
+        self.system.find_host_binary("gh")?;
+        Some(
+            SecretRef::new(USER_GH_LOGIN_SECRET, format!("your gh login {login}"))
+                .owned_by(SecretOwner::User),
+        )
     }
 }
 
@@ -51,25 +106,39 @@ impl ExtensionHost for RuntimeExtensionHost {
     }
 
     fn secret_refs(&self, kind: &str, ctx: &SessionSecurityContext) -> Vec<SecretRef> {
-        if kind != SECRET_KIND_SSH_KEY {
-            return Vec::new();
-        }
-        let Some(keys) = &self.ssh_keys else {
-            return Vec::new();
-        };
-        // The Bot's own key, its project's key and the global key: nothing else.
-        match keys.keys_for_session(ctx.project_id.as_ref(), ctx.bot_id.as_ref()) {
-            Ok(infos) => infos
-                .into_iter()
-                .map(|info| SecretRef {
-                    name: info.scope.private_secret_name(),
-                    label: format!("{} ({})", info.scope.label(), info.fingerprint),
-                })
-                .collect(),
-            Err(err) => {
-                tracing::warn!(error = %err, "could not list SSH keys for the session");
-                Vec::new()
+        match kind {
+            SECRET_KIND_SSH_KEY => {
+                let Some(keys) = &self.ssh_keys else {
+                    return Vec::new();
+                };
+                // The Bot's own key, its project's key and the global key: nothing else.
+                match keys.keys_for_session(ctx.project_id.as_ref(), ctx.bot_id.as_ref()) {
+                    Ok(infos) => infos
+                        .into_iter()
+                        .map(|info| {
+                            SecretRef::new(
+                                info.scope.private_secret_name(),
+                                format!("{} ({})", info.scope.label(), info.fingerprint),
+                            )
+                            .owned_by(Self::scope_owner(&info.scope))
+                        })
+                        .collect(),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not list SSH keys for the session");
+                        Vec::new()
+                    }
+                }
             }
+            SECRET_KIND_GITHUB_TOKEN => self.github_token(ctx).into_iter().collect(),
+            // The GitHub token also serves git over HTTPS to github.com, but only while the
+            // `gh` extension is on for the session: that extension tells the user whose login
+            // the Bot uses.
+            SECRET_KIND_GIT_HTTPS if ctx.enabled_extensions.contains(GH_EXTENSION_ID) => self
+                .github_token(ctx)
+                .map(|token| token.for_host(GITHUB_GIT_HOST))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
         }
     }
 }

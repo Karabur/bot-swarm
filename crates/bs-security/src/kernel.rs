@@ -10,21 +10,32 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use bs_sandbox::{canonicalize_best_effort, HostServices, SandboxSpec};
 use thiserror::Error;
 
 use crate::contract::{
-    AccessRequest, Applicability, BrokerSpec, Ceiling, Contribution, Decision, ExtensionHost,
-    FsAccess, PathScope, SandboxExtension, SessionSecurityContext, UserNotice,
+    host_pattern_within, AccessRequest, Applicability, BrokerSpec, Ceiling, Contribution, Decision,
+    ExtensionHost, ExtensionManifest, FsAccess, HttpRoute, NetRule, NetworkMode, PathScope,
+    SandboxExtension, SessionSecurityContext, SocketFilterPolicy, UserNotice,
 };
+use crate::grants::GrantSet;
 
 /// Name of the kernel-owned directory inside the session's temp directory.
 pub const SESSION_DIR_NAME: &str = ".bs-security";
 
 /// Provenance label for rules that come from the runtime, not from an extension.
 pub const PROVENANCE_BASE: &str = "base";
+
+/// Provenance label for rules that come from a grant the user approved.
+pub const PROVENANCE_GRANT: &str = "grant";
+
+/// Proxy variables the kernel sets in [`NetworkMode::Proxy`].
+const PROXY_ENV: &[&str] = &["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"];
+/// "No proxy" variables: loopback addresses are reached directly, also the gateway itself.
+const NO_PROXY_ENV: &[&str] = &["NO_PROXY", "no_proxy"];
+const NO_PROXY_VALUE: &str = "127.0.0.1,localhost,::1";
 
 /// Host environment variables that pass into an otherwise empty agent environment.
 ///
@@ -69,6 +80,10 @@ pub struct BaseGrants {
     pub session_tmp: PathBuf,
     /// Core-owned `AF_UNIX` sockets the session must reach (the Core MCP socket).
     pub core_sockets: Vec<PathBuf>,
+    /// What the user allowed for this session beyond the base profile.
+    pub grants: GrantSet,
+    /// Hosts from Settings that a session in [`NetworkMode::Proxy`] may reach without asking.
+    pub egress_allowlist: Vec<String>,
 }
 
 /// Why a rule is in the final plan: which extension (or the base) asked for it.
@@ -108,6 +123,8 @@ pub struct SessionPlan {
     pub unix_socket_dirs: Vec<PathBuf>,
     /// Host services the agent may use.
     pub host_services: HostServices,
+    /// How the session reaches the network.
+    pub network: NetworkMode,
     /// Broker primitives that Core must start before the agent runs, and keep until it ends.
     pub brokers: Vec<BrokerSpec>,
     /// Text for the agent about what works in this sandbox.
@@ -136,6 +153,7 @@ impl SessionPlan {
         spec.unix_socket_dirs
             .extend(self.unix_socket_dirs.iter().cloned());
         spec.host_services = self.host_services;
+        spec.local_network_only = self.network == NetworkMode::Proxy;
         spec.clear_env = true;
         spec.env
             .extend(self.env.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -176,7 +194,7 @@ pub enum SecurityError {
 
 /// The security kernel of one node: the registered extensions and the host they may query.
 pub struct SecurityKernel {
-    extensions: Vec<Arc<dyn SandboxExtension>>,
+    extensions: RwLock<Vec<Arc<dyn SandboxExtension>>>,
     host: Arc<dyn ExtensionHost>,
 }
 
@@ -184,31 +202,71 @@ impl SecurityKernel {
     /// Creates a kernel with no extension: every session gets the closed base profile only.
     pub fn new(host: Arc<dyn ExtensionHost>) -> Self {
         Self {
-            extensions: Vec::new(),
+            extensions: RwLock::new(Vec::new()),
             host,
         }
     }
 
     /// Creates a kernel with the built-in extensions registered.
     pub fn with_builtin_extensions(host: Arc<dyn ExtensionHost>) -> Self {
-        let mut kernel = Self::new(host);
+        let kernel = Self::new(host);
         for extension in crate::extensions::builtin() {
             kernel.register(extension);
         }
         kernel
     }
 
-    /// Registers an extension. Extensions run in registration order.
-    pub fn register(&mut self, extension: Arc<dyn SandboxExtension>) {
-        self.extensions.push(extension);
+    fn extensions(&self) -> Vec<Arc<dyn SandboxExtension>> {
+        self.extensions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Registers an extension. Extensions run in registration order. An extension with the
+    /// same identifier is replaced in place.
+    pub fn register(&self, extension: Arc<dyn SandboxExtension>) {
+        let mut extensions = self
+            .extensions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = extension.manifest().id.clone();
+        match extensions.iter().position(|e| e.manifest().id == id) {
+            Some(index) => extensions[index] = extension,
+            None => extensions.push(extension),
+        }
+    }
+
+    /// Removes the extension `id`. Returns whether it was registered.
+    pub fn unregister(&self, id: &str) -> bool {
+        let mut extensions = self
+            .extensions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = extensions.len();
+        extensions.retain(|e| e.manifest().id != id);
+        extensions.len() != before
     }
 
     /// Identifiers of all registered extensions.
     pub fn extension_ids(&self) -> Vec<String> {
-        self.extensions
+        self.extensions()
             .iter()
             .map(|e| e.manifest().id.clone())
             .collect()
+    }
+
+    /// Manifests of all registered extensions, in the order they run.
+    pub fn manifests(&self) -> Vec<ExtensionManifest> {
+        self.extensions()
+            .iter()
+            .map(|e| e.manifest().clone())
+            .collect()
+    }
+
+    /// The host that extensions query.
+    pub fn host(&self) -> &Arc<dyn ExtensionHost> {
+        &self.host
     }
 
     /// Kernel-owned directory for the generated files of a session.
@@ -235,9 +293,12 @@ impl SecurityKernel {
             readable: base.readable.clone(),
             writable: base.writable.clone(),
             denied: base.denied.clone(),
+            network: ctx.network,
             ..SessionPlan::default()
         };
         let mut env_owner: BTreeMap<String, String> = BTreeMap::new();
+        let mut routes: Vec<(String, HttpRoute)> = Vec::new();
+        let mut net_rules: Vec<NetRule> = Vec::new();
 
         // --- Closed base profile ---------------------------------------------------------
         for name in INHERITED_ENV_ALLOWLIST {
@@ -264,10 +325,77 @@ impl SecurityKernel {
         plan.write_denied.push(ctx.session_dir.clone());
         plan.host_services = HostServices::default();
 
+        // --- Proxy mode: the gateway is the only way out ---------------------------------
+        if ctx.network == NetworkMode::Proxy {
+            let Some(gateway) = &ctx.gateway else {
+                return Err(SecurityError::ExtensionViolation {
+                    extension: PROVENANCE_BASE.to_owned(),
+                    reason: "the network mode is `proxy`, but the session has no gateway"
+                        .to_owned(),
+                });
+            };
+            for name in PROXY_ENV {
+                plan.env.insert((*name).to_owned(), gateway.proxy_url());
+                env_owner.insert((*name).to_owned(), PROVENANCE_BASE.to_owned());
+            }
+            for name in NO_PROXY_ENV {
+                plan.env
+                    .insert((*name).to_owned(), NO_PROXY_VALUE.to_owned());
+                env_owner.insert((*name).to_owned(), PROVENANCE_BASE.to_owned());
+            }
+            plan.env.remove("ALL_PROXY");
+            plan.env.remove("all_proxy");
+            note(
+                &mut plan,
+                PROVENANCE_BASE,
+                "network only through the session gateway".to_owned(),
+            );
+            for host in &base.egress_allowlist {
+                net_rules.push(NetRule::host(host.clone()));
+            }
+        }
+
+        // --- Grants the user approved ----------------------------------------------------
+        for (path, write) in base.grants.paths() {
+            let canonical = canonicalize_best_effort(&path);
+            if let Some(blocked) = denied
+                .iter()
+                .find(|d| canonical.starts_with(d) || d.starts_with(&canonical))
+            {
+                plan.notices.push(UserNotice {
+                    text: format!(
+                        "The grant for {} is not applied, because it overlaps the denied path {}.",
+                        path.display(),
+                        blocked.display()
+                    ),
+                });
+                continue;
+            }
+            if write {
+                plan.writable.push(path.clone());
+                plan.unix_socket_dirs.push(path.clone());
+            } else {
+                plan.readable.push(path.clone());
+            }
+            note(
+                &mut plan,
+                PROVENANCE_GRANT,
+                format!(
+                    "{} {}",
+                    if write { "write" } else { "read" },
+                    path.display()
+                ),
+            );
+        }
+        for (host, port) in base.grants.hosts() {
+            note(&mut plan, PROVENANCE_GRANT, format!("reach {host}"));
+            net_rules.push(NetRule { host, port });
+        }
+
         // --- Extensions ------------------------------------------------------------------
         let mut active: BTreeSet<String> = BTreeSet::new();
         let mut preambles: Vec<String> = Vec::new();
-        for extension in &self.extensions {
+        for extension in &self.extensions() {
             let manifest = extension.manifest();
             let id = manifest.id.clone();
             if !is_enabled(&id) {
@@ -298,19 +426,42 @@ impl SecurityKernel {
                 &mut plan,
                 &mut env_owner,
                 &mut preambles,
+                &mut routes,
+                &mut net_rules,
             )?;
             active.insert(id);
         }
         plan.active_extensions = active.into_iter().collect();
+
+        // --- The session gateway ---------------------------------------------------------
+        let proxy = ctx.network == NetworkMode::Proxy;
+        if let Some(endpoint) = ctx.gateway.as_ref().filter(|_| proxy || !routes.is_empty()) {
+            plan.unix_socket_connect.push(endpoint.socket.clone());
+            plan.brokers.push(BrokerSpec::HttpGateway {
+                endpoint: endpoint.clone(),
+                routes: routes.into_iter().map(|(_, route)| route).collect(),
+                egress_allow: proxy.then_some(net_rules),
+            });
+            note(&mut plan, PROVENANCE_BASE, "session gateway".to_owned());
+        }
+        if proxy {
+            preambles.insert(
+                0,
+                "Network: outside connections go through a proxy (HTTPS_PROXY is set). A host \
+                 that is not on the allowed list waits for the user's approval; a refused \
+                 host answers with HTTP 403."
+                    .to_owned(),
+            );
+        }
         plan.preamble = preambles.join("\n\n");
         Ok(plan)
     }
 
     /// Asks the active extensions to decide an access request. The first answer other than
     /// [`Decision::NotMine`] wins; a request nobody claims goes to the user.
-    pub fn decide(&self, request: &AccessRequest, ctx: &SessionSecurityContext) -> Decision {
-        for extension in &self.extensions {
-            let decision = extension.decide(request, ctx);
+    pub fn decide(&self, request: &AccessRequest) -> Decision {
+        for extension in &self.extensions() {
+            let decision = extension.decide(request);
             if decision != Decision::NotMine {
                 return decision;
             }
@@ -407,6 +558,24 @@ impl SecurityKernel {
                 )));
             }
         }
+        // A secret reference must be one that the host offers this session for a secret kind
+        // in the ceiling. So an extension cannot name an arbitrary vault secret.
+        let offered: BTreeSet<String> = ceiling
+            .secrets
+            .iter()
+            .flat_map(|kind| self.host.secret_refs(kind, ctx))
+            .map(|secret| secret.name)
+            .collect();
+        let check_secret = |name: &str| -> Result<(), SecurityError> {
+            if offered.contains(name) {
+                Ok(())
+            } else {
+                Err(violation(format!(
+                    "secret `{name}` is not offered to this session for a secret kind in its \
+                     ceiling"
+                )))
+            }
+        };
         for broker in &contribution.brokers {
             if !ceiling.brokers.iter().any(|kind| kind == broker.kind()) {
                 return Err(violation(format!(
@@ -418,6 +587,94 @@ impl SecurityKernel {
                 return Err(violation(format!(
                     "broker socket `{}` is outside the session's socket directory",
                     broker.socket().display()
+                )));
+            }
+            match broker {
+                BrokerSpec::SshAgent { keys, .. } => {
+                    for key in keys {
+                        check_secret(&key.name)?;
+                    }
+                }
+                BrokerSpec::HttpGateway { .. } => {
+                    return Err(violation(
+                        "only the kernel starts the session gateway; contribute `http_routes`"
+                            .to_owned(),
+                    ));
+                }
+                BrokerSpec::SocketFilter {
+                    upstream, policy, ..
+                } => {
+                    let upstream = canonicalize_best_effort(upstream);
+                    if !ceiling
+                        .external_unix_sockets
+                        .iter()
+                        .any(|s| canonicalize_best_effort(s) == upstream)
+                    {
+                        return Err(violation(format!(
+                            "host socket `{}` is not in its ceiling",
+                            upstream.display()
+                        )));
+                    }
+                    let SocketFilterPolicy::Docker {
+                        writable_mounts,
+                        readable_mounts,
+                        ..
+                    } = policy;
+                    // A container may mount only what the agent itself can already reach.
+                    let own = [
+                        canonicalize_best_effort(&ctx.workspace_root),
+                        canonicalize_best_effort(&ctx.session_tmp),
+                    ];
+                    for mount in writable_mounts.iter().chain(readable_mounts) {
+                        let canonical = canonicalize_best_effort(mount);
+                        if !own.iter().any(|root| canonical.starts_with(root)) {
+                            return Err(violation(format!(
+                                "mount path `{}` is outside the workspace and the session's \
+                                 temp directory",
+                                mount.display()
+                            )));
+                        }
+                        if let Some(d) = overlaps_denied(mount) {
+                            return Err(violation(format!(
+                                "mount path `{}` overlaps the denied path `{}`",
+                                mount.display(),
+                                d.display()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        for route in &contribution.http_routes {
+            if !ceiling
+                .http_hosts
+                .iter()
+                .any(|allowed| host_pattern_within(allowed, &route.host))
+            {
+                return Err(violation(format!(
+                    "gateway host `{}` is outside its ceiling",
+                    route.host
+                )));
+            }
+            if let Some(credential) = &route.credential {
+                if !ceiling.brokers.iter().any(|kind| kind == "http_injector") {
+                    return Err(violation(format!(
+                        "a credential for `{}` needs the broker `http_injector` in its ceiling",
+                        route.host
+                    )));
+                }
+                check_secret(&credential.secret.name)?;
+            }
+        }
+        for rule in &contribution.network {
+            if !ceiling
+                .net
+                .iter()
+                .any(|allowed| host_pattern_within(allowed, &rule.host))
+            {
+                return Err(violation(format!(
+                    "network host `{}` is outside its ceiling",
+                    rule.host
                 )));
             }
         }
@@ -438,6 +695,7 @@ impl SecurityKernel {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn merge(
         &self,
         ctx: &SessionSecurityContext,
@@ -446,6 +704,8 @@ impl SecurityKernel {
         plan: &mut SessionPlan,
         env_owner: &mut BTreeMap<String, String>,
         preambles: &mut Vec<String>,
+        routes: &mut Vec<(String, HttpRoute)>,
+        net_rules: &mut Vec<NetRule>,
     ) -> Result<(), SecurityError> {
         for rule in contribution.fs {
             let what = match rule.access {
@@ -509,6 +769,41 @@ impl SecurityKernel {
         for broker in contribution.brokers {
             note(plan, id, format!("broker {}", broker.kind()));
             plan.brokers.push(broker);
+        }
+        for route in contribution.http_routes {
+            if let Some((first, existing)) = routes
+                .iter()
+                .find(|(_, existing)| existing.host.eq_ignore_ascii_case(&route.host))
+            {
+                if *existing != route {
+                    return Err(SecurityError::Conflict {
+                        first: first.clone(),
+                        second: id.to_owned(),
+                        what: format!("gateway host {}", route.host),
+                    });
+                }
+                continue;
+            }
+            note(
+                plan,
+                id,
+                format!(
+                    "gateway host {}{}",
+                    route.host,
+                    if route.credential.is_some() {
+                        " (with a credential)"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            // A routed host is also reachable in proxy mode.
+            net_rules.push(NetRule::host(route.host.clone()));
+            routes.push((id.to_owned(), route));
+        }
+        for rule in contribution.network {
+            note(plan, id, format!("reach {}", rule.host));
+            net_rules.push(rule);
         }
         plan.notices.extend(contribution.notices);
         if let Some(text) = contribution.preamble.filter(|t| !t.trim().is_empty()) {

@@ -81,6 +81,9 @@ fn context(fx: &Fixture, bot_name: &str) -> SessionSecurityContext {
         session_dir: SecurityKernel::session_dir(&fx.session_tmp),
         session_tmp: fx.session_tmp.clone(),
         socket_dir: fx.session_tmp.with_file_name("sockets"),
+        network: Default::default(),
+        gateway: None,
+        enabled_extensions: Default::default(),
     }
 }
 
@@ -94,6 +97,7 @@ fn base(fx: &Fixture) -> BaseGrants {
         env,
         session_tmp: fx.session_tmp.clone(),
         core_sockets: vec![fx.home.join("mcp.sock")],
+        ..BaseGrants::default()
     }
 }
 
@@ -126,6 +130,7 @@ impl Scripted {
                 description: "test".to_owned(),
                 uses: Vec::new(),
                 ceiling,
+                default_enabled: true,
             },
             contribution,
         })
@@ -244,7 +249,7 @@ fn kernel_refuses_contributions_outside_the_ceiling_or_against_fixed_rules() -> 
     let fx = fixture()?;
     let ctx = context(&fx, "Main");
     let run = |ceiling: Ceiling, contribution: Contribution| {
-        let mut kernel = SecurityKernel::new(host(&fx));
+        let kernel = SecurityKernel::new(host(&fx));
         kernel.register(Scripted::new("test.ext", ceiling, contribution));
         kernel.plan_session(&ctx, base(&fx), &|_| true)
     };
@@ -326,7 +331,7 @@ fn two_extensions_cannot_set_the_same_variable_and_missing_dependencies_skip() -
         ..Contribution::default()
     };
 
-    let mut kernel = SecurityKernel::new(host(&fx));
+    let kernel = SecurityKernel::new(host(&fx));
     kernel.register(Scripted::new(
         "test.a",
         ceiling.clone(),
@@ -361,10 +366,11 @@ fn two_extensions_cannot_set_the_same_variable_and_missing_dependencies_skip() -
             description: "test".to_owned(),
             uses: vec!["test.missing".to_owned()],
             ceiling,
+            default_enabled: true,
         },
         contribution,
     });
-    let mut kernel = SecurityKernel::new(host(&fx));
+    let kernel = SecurityKernel::new(host(&fx));
     kernel.register(dependent);
     let plan = kernel.plan_session(&ctx, base(&fx), &|_| true)?;
     assert!(plan.active_extensions.is_empty());

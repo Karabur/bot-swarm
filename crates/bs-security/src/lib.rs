@@ -11,18 +11,26 @@
 
 pub mod contract;
 pub mod extensions;
+pub mod grants;
 pub mod host;
 pub mod kernel;
+pub mod settings;
 
 pub use contract::{
-    AccessRequest, Applicability, BrokerSpec, Ceiling, Contribution, Decision, ExtensionError,
-    ExtensionHost, ExtensionManifest, FsAccess, FsRule, GeneratedFile, PathScope, SandboxExtension,
-    SecretRef, SessionSecurityContext, UserNotice, SECRET_KIND_SSH_KEY,
+    host_matches, host_pattern_within, AccessRequest, Applicability, AuthScheme, BrokerSpec,
+    Ceiling, Contribution, Decision, ExtensionError, ExtensionHost, ExtensionManifest, FsAccess,
+    FsRule, GatewayEndpoint, GeneratedFile, HttpRoute, NetRule, NetworkMode, PathScope,
+    RouteCredential, SandboxExtension, SecretOwner, SecretRef, SessionSecurityContext,
+    SocketFilterPolicy, UserNotice, SECRET_KIND_GITHUB_TOKEN, SECRET_KIND_GIT_HTTPS,
+    SECRET_KIND_SSH_KEY,
 };
+pub use extensions::gh::{GhExtension, GH_EXTENSION_ID, GH_PLACEHOLDER_TOKEN};
 pub use extensions::git::{risky_git_config_keys, GitExtension, GIT_EXTENSION_ID};
 pub use extensions::ssh::{SshExtension, SSH_EXTENSION_ID};
+pub use grants::{covers, describe_request, grant_key, Grant, GrantScope, GrantSet};
 pub use host::SystemExtensionHost;
 pub use kernel::{
     BaseGrants, ProvenanceEntry, SecurityError, SecurityKernel, SessionPlan, SkippedExtension,
-    INHERITED_ENV_ALLOWLIST, PROVENANCE_BASE, SESSION_DIR_NAME,
+    INHERITED_ENV_ALLOWLIST, PROVENANCE_BASE, PROVENANCE_GRANT, SESSION_DIR_NAME,
 };
+pub use settings::{ScopeSettings, SecuritySettings, DEFAULT_EGRESS_ALLOWLIST, SETTINGS_KEY};

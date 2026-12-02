@@ -61,7 +61,10 @@ impl SshExtension {
                     path_prepend: vec![PathScope::ExtensionDir],
                     external_unix_sockets: Vec::new(),
                     brokers: vec!["ssh_agent".to_owned()],
+                    secrets: vec![SECRET_KIND_SSH_KEY.to_owned()],
+                    ..Ceiling::default()
                 },
+                default_enabled: true,
             },
         }
     }

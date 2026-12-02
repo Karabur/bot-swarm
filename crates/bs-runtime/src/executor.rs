@@ -23,6 +23,8 @@ use bs_vault::{SecretScrubber, SecretSinkPolicy};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+use crate::session_security::TurnGuard;
 use tokio::sync::mpsc;
 
 /// Maximum number of live steering restarts within one turn.
@@ -122,7 +124,72 @@ struct TurnPlan {
     runner: Arc<dyn AgentRunner>,
     request: TurnRequest,
     /// Brokers that must run until the turn ends.
-    _guards: Vec<TurnGuard>,
+    guards: Vec<TurnGuard>,
+    /// Notices for the user about what the Bot can do in this sandbox.
+    notices: Vec<String>,
+}
+
+/// Lets the access-request tool restart the running CLI turn of a session, so that a folder
+/// the user just granted becomes reachable. Removed when the turn ends.
+struct RestartGuard {
+    shared: Arc<RuntimeShared>,
+    session_id: SessionId,
+}
+
+impl RestartGuard {
+    fn register(
+        shared: &Arc<RuntimeShared>,
+        session_id: &SessionId,
+    ) -> (Self, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        shared
+            .turn_restarts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_id.clone(), tx);
+        (
+            Self {
+                shared: Arc::clone(shared),
+                session_id: session_id.clone(),
+            },
+            rx,
+        )
+    }
+}
+
+impl Drop for RestartGuard {
+    fn drop(&mut self) {
+        self.shared
+            .turn_restarts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.session_id);
+        self.shared
+            .applied_path_grants
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.session_id);
+    }
+}
+
+/// Shows each security notice once per Bot (or session) and app run.
+fn show_notices(shared: &RuntimeShared, ctx: &SessionTurnContext, notices: &[String]) {
+    let owner = ctx
+        .bot_id
+        .as_ref()
+        .map(|b| b.as_str().to_owned())
+        .unwrap_or_else(|| ctx.session_id.as_str().to_owned());
+    for notice in notices {
+        let first_time = shared
+            .notices_shown
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(format!("{owner}\n{notice}"));
+        if first_time {
+            ctx.events
+                .assistant_text(&format!("ℹ Security notice: {notice}"));
+        }
+    }
 }
 
 /// A user-visible reason the turn cannot run (becomes a `Failed` result, never an `Err`).
@@ -137,6 +204,14 @@ async fn run_turn(
         return Err(CoreError::Cancelled);
     }
 
+    // The steering channel leaves the context, so that the context can be borrowed again when
+    // the turn is planned a second time (after a folder grant).
+    let mut ctx = ctx;
+    let mut steer_rx = {
+        let (_closed_tx, closed_rx) = mpsc::unbounded_channel();
+        std::mem::replace(&mut ctx.steer_rx, closed_rx)
+    };
+
     let plan = match plan_turn(&shared, &ctx).await {
         Ok(plan) => plan,
         Err(Blocked(reason)) => {
@@ -144,22 +219,31 @@ async fn run_turn(
             return Ok(SessionTurnResult::failed(reason));
         }
     };
+    show_notices(&shared, &ctx, &plan.notices);
+    let TurnPlan {
+        harness,
+        mut runner,
+        mut request,
+        guards,
+        ..
+    } = plan;
+    // Brokers of the current sandbox. Replaced when the turn is planned again.
+    let mut _broker_guards = guards;
 
     // Warn the user when this turn adds a git config key that runs a program (see the guard).
-    let _git_config_guard = GitConfigGuard::watch(&plan.request.workspace_root, ctx.events.clone());
+    let _git_config_guard = GitConfigGuard::watch(&request.workspace_root, ctx.events.clone());
 
     // Per-turn Core MCP bearer token (revoked when the turn ends).
-    let _token_guard = McpTokenGuard::register(&shared, &plan.request);
-    let mut request = plan.request;
+    let _token_guard = McpTokenGuard::register(&shared, &request);
     if let Some(guard) = &_token_guard {
         request.mcp_sock_path = Some(guard.socket_path.clone());
         request.mcp_token = Some(guard.token.clone());
     }
+    let (_restart_guard, mut restart_rx) = RestartGuard::register(&shared, &ctx.session_id);
 
     ctx.events.activity(ActivityKind::Thinking);
 
     let original_prompt = request.prompt.clone();
-    let mut steer_rx = ctx.steer_rx;
     let mut steer_open = true;
     let mut steering: Vec<String> = Vec::new();
 
@@ -169,15 +253,15 @@ async fn run_turn(
         let forwarder = tokio::spawn(forward_events(
             Arc::clone(&shared),
             ctx.events.clone(),
-            plan.harness.clone(),
+            harness.clone(),
             events_rx,
         ));
 
-        let runner = Arc::clone(&plan.runner);
+        let turn_runner = Arc::clone(&runner);
         let run_req = request.clone();
         let run_cancel = harness_cancel.clone();
         let mut run_handle =
-            tokio::spawn(async move { runner.run_turn(run_req, events_tx, run_cancel).await });
+            tokio::spawn(async move { turn_runner.run_turn(run_req, events_tx, run_cancel).await });
 
         let step = loop {
             tokio::select! {
@@ -201,6 +285,11 @@ async fn run_turn(
                         None => steer_open = false,
                     }
                 }
+                Some(note) = restart_rx.recv() => {
+                    harness_cancel.cancel();
+                    let _ = (&mut run_handle).await;
+                    break Step::Regranted(note);
+                }
             }
         };
 
@@ -218,13 +307,40 @@ async fn run_turn(
                 return Err(CoreError::Cancelled);
             }
             Step::Finished(Ok(outcome)) => {
-                return Ok(map_outcome(&plan.harness, outcome));
+                return Ok(map_outcome(&harness, outcome));
             }
             Step::Finished(Err(err)) => {
                 return Ok(SessionTurnResult::failed(describe_harness_error(
-                    &plan.harness,
-                    &err,
+                    &harness, &err,
                 )));
+            }
+            Step::Regranted(note) => {
+                // A running sandbox cannot be widened. Stop the old brokers, plan the turn
+                // again with the new grants, and resume the same CLI conversation.
+                tracing::info!(session_id = %ctx.session_id, "restarting turn with new access");
+                _broker_guards = Vec::new();
+                let replanned = match plan_turn(&shared, &ctx).await {
+                    Ok(plan) => plan,
+                    Err(Blocked(reason)) => return Ok(SessionTurnResult::failed(reason)),
+                };
+                let resume = request.external_session_id.take();
+                runner = replanned.runner;
+                _broker_guards = replanned.guards;
+                request = replanned.request;
+                if resume.is_some() {
+                    request.external_session_id = resume;
+                }
+                if let Some(guard) = &_token_guard {
+                    request.mcp_sock_path = Some(guard.socket_path.clone());
+                    request.mcp_token = Some(guard.token.clone());
+                }
+                ctx.events
+                    .assistant_text(&format!("↪ Sandbox restarted: {note}"));
+                request.prompt = regranted_prompt(
+                    &original_prompt,
+                    &note,
+                    request.external_session_id.is_some(),
+                );
             }
             Step::Steered(instruction) => {
                 tracing::info!(session_id = %ctx.session_id, "restarting turn with live steering");
@@ -249,6 +365,20 @@ enum Step {
     Finished(bs_harnesses::Result<TurnOutcome>),
     Cancelled,
     Steered(String),
+    /// The user granted new access; the note says what.
+    Regranted(String),
+}
+
+fn regranted_prompt(original: &str, note: &str, resuming: bool) -> String {
+    if resuming {
+        // The CLI conversation already holds the original request.
+        format!(
+            "The user answered your access request: {note} Your sandbox was restarted with \
+             that access. Continue the original request."
+        )
+    } else {
+        format!("{original}\n\n## Access granted by the user\n{note}")
+    }
 }
 
 fn steered_prompt(original: &str, steering: &[String], resuming: bool) -> String {
@@ -392,17 +522,19 @@ async fn plan_turn(
         .map_err(Blocked)?;
         // Last step: the security layer sees the complete deny list and closes everything that
         // no extension opened.
-        let guards = apply_security_layer(
+        let secured = crate::session_security::apply_security_layer(
             shared,
             &mut request,
             bot.as_ref().map(|b| b.manifest.name.as_str()),
         )
-        .await?;
+        .await
+        .map_err(Blocked)?;
         return Ok(TurnPlan {
             harness,
             runner,
             request,
-            _guards: guards,
+            guards: secured.guards,
+            notices: secured.notices,
         });
     }
 
@@ -412,7 +544,8 @@ async fn plan_turn(
         harness,
         runner,
         request,
-        _guards: Vec::new(),
+        guards: Vec::new(),
+        notices: Vec::new(),
     })
 }
 
@@ -658,117 +791,6 @@ async fn plan_cli(
         request.extra_env.extend(cred.env);
     }
     Ok(runner)
-}
-
-/// Something that must stay alive for the whole turn (a running broker).
-type TurnGuard = Box<dyn std::any::Any + Send>;
-
-/// Runs the security kernel over a planned CLI turn and starts the brokers it asks for.
-///
-/// The kernel takes the grants the runtime computed, starts from a closed base profile (empty
-/// environment, no Unix socket except Core's own, no host service), lets the enabled sandbox
-/// extensions open what their tool needs, and writes the result back into the request. The
-/// returned guards hold the brokers; dropping them stops the brokers.
-async fn apply_security_layer(
-    shared: &Arc<RuntimeShared>,
-    request: &mut TurnRequest,
-    bot_name: Option<&str>,
-) -> std::result::Result<Vec<TurnGuard>, Blocked> {
-    let config = &shared.config;
-    let session_id = request.principal.session_id.clone();
-    let session_tmp = config.session_tmp_root.join(session_id.as_str());
-    let ctx = bs_security::SessionSecurityContext {
-        session_id: session_id.clone(),
-        session_kind: request.principal.session_kind,
-        bot_id: request.principal.bot_id.clone(),
-        bot_name: bot_name.map(ToOwned::to_owned),
-        project_id: request.principal.project_id.clone(),
-        workspace_root: request.workspace_root.clone(),
-        session_dir: bs_security::SecurityKernel::session_dir(&session_tmp),
-        session_tmp: session_tmp.clone(),
-        // Short on purpose: a Unix socket path is limited to about 100 bytes.
-        socket_dir: config
-            .bot_swarm_home
-            .join("run")
-            .join("s")
-            .join(session_id.as_str()),
-    };
-    let base = bs_security::BaseGrants {
-        readable: std::mem::take(&mut request.extra_readable_paths),
-        writable: std::mem::take(&mut request.extra_writable_paths),
-        denied: std::mem::take(&mut request.denied_paths),
-        env: std::mem::take(&mut request.extra_env).into_iter().collect(),
-        session_tmp,
-        core_sockets: config.mcp_socket_path.iter().cloned().collect(),
-    };
-
-    // Planning reads the vault and writes small files; brokers start processes. Keep all of it
-    // off the async workers.
-    let worker = Arc::clone(shared);
-    let (plan, guards) = tokio::task::spawn_blocking(move || {
-        // Every built-in extension is on. Per-Bot and per-project switches come with Settings.
-        let plan = worker
-            .security
-            .plan_session(&ctx, base, &|_| true)
-            .map_err(|e| format!("Agent run blocked by the security layer: {e}"))?;
-        let guards = start_brokers(&worker, &plan.brokers)?;
-        Ok::<_, String>((plan, guards))
-    })
-    .await
-    .map_err(|e| Blocked(format!("The security layer stopped unexpectedly: {e}")))?
-    .map_err(Blocked)?;
-    for skipped in &plan.skipped_extensions {
-        tracing::debug!(extension = %skipped.id, reason = %skipped.reason, "sandbox extension skipped");
-    }
-
-    request.extra_readable_paths = dedup_paths(plan.readable);
-    request.extra_writable_paths = dedup_paths(plan.writable);
-    request.denied_paths = dedup_paths(plan.denied);
-    request.write_denied_paths = dedup_paths(plan.write_denied);
-    request.unix_socket_connect = dedup_paths(plan.unix_socket_connect);
-    request.unix_socket_dirs = dedup_paths(plan.unix_socket_dirs);
-    request.extra_env = plan.env.into_iter().collect();
-    // The plan's environment is complete: nothing is inherited from the app's own environment.
-    request.clear_env = true;
-    request.env_remove.clear();
-    if !plan.preamble.is_empty() {
-        if !request.system_preamble.is_empty() {
-            request.system_preamble.push_str("\n\n");
-        }
-        request.system_preamble.push_str("## Sandbox\n");
-        request.system_preamble.push_str(&plan.preamble);
-    }
-    Ok(guards)
-}
-
-/// Starts the broker primitives of a session plan. This is the only place where secret values
-/// leave the vault for a CLI turn, and they go to a broker process, never to the agent.
-fn start_brokers(
-    shared: &RuntimeShared,
-    brokers: &[bs_security::BrokerSpec],
-) -> std::result::Result<Vec<TurnGuard>, String> {
-    let mut guards: Vec<TurnGuard> = Vec::new();
-    for broker in brokers {
-        match broker {
-            bs_security::BrokerSpec::SshAgent { socket, keys } => {
-                let Some(store) = &shared.ssh_keys else {
-                    return Err("SSH keys are not available on this node".to_owned());
-                };
-                let mut private_keys = Vec::with_capacity(keys.len());
-                for key in keys {
-                    private_keys.push(
-                        store
-                            .private_key(&key.name)
-                            .map_err(|e| format!("Could not read SSH key {}: {e}", key.label))?,
-                    );
-                }
-                let agent = bs_vault::SshAgentBroker::start(socket, &private_keys)
-                    .map_err(|e| format!("Could not start the SSH agent for this turn: {e}"))?;
-                guards.push(Box::new(agent));
-            }
-        }
-    }
-    Ok(guards)
 }
 
 /// The app-owned credential for a CLI turn, or the user-facing reason the turn cannot run.

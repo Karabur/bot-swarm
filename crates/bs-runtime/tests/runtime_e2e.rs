@@ -980,6 +980,19 @@ exit 1
 #[tokio::test]
 #[ignore = "runs the real `claude` CLI against the Anthropic API with an invalid token"]
 async fn real_claude_in_sandbox_with_invalid_token_fails_on_auth() -> Result<()> {
+    real_claude_reaches_the_api(bs_security::NetworkMode::Open).await
+}
+
+/// The same check in proxy mode: the sandbox allows only the loopback interface, so `claude`
+/// must reach its API through the session gateway (`HTTPS_PROXY`). An authentication error
+/// proves that the request went out through the proxy and came back.
+#[tokio::test]
+#[ignore = "runs the real `claude` CLI against the Anthropic API with an invalid token"]
+async fn real_claude_in_proxy_mode_reaches_the_api_through_the_gateway() -> Result<()> {
+    real_claude_reaches_the_api(bs_security::NetworkMode::Proxy).await
+}
+
+async fn real_claude_reaches_the_api(network_mode: bs_security::NetworkMode) -> Result<()> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| anyhow!("HOME is not set"))?;
@@ -988,7 +1001,8 @@ async fn real_claude_in_sandbox_with_invalid_token_fails_on_auth() -> Result<()>
         eprintln!("skipping: `claude` is not installed");
         return Ok(());
     }
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bs-runtime-real-claude");
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("bs-runtime-real-claude-{}", network_mode.as_str()));
     std::fs::create_dir_all(&root)?;
     let env = start_env(EnvOptions {
         sandbox: SandboxChoice::AutoDetect,
@@ -1007,6 +1021,15 @@ async fn real_claude_in_sandbox_with_invalid_token_fails_on_auth() -> Result<()>
             return Ok(());
         }
     }
+    bs_runtime::access::save_settings(
+        &env.db,
+        "test",
+        bs_security::SecuritySettings {
+            network_mode,
+            ..bs_security::SecuritySettings::default()
+        },
+    )
+    .await?;
     std::fs::write(env.bot_workspace.join("SOUL.md"), "# Soul")?;
     let chat = new_chat(&env).await?;
     let result = tokio::time::timeout(
@@ -1377,4 +1400,392 @@ async fn fake_claude_runs_under_builtin_macos_seatbelt() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// A runner that blocks its first call until it is cancelled, and answers on its second call.
+/// It reports each request it gets on `seen`.
+fn blocking_then_answering_runner(seen: mpsc::UnboundedSender<TurnRequest>) -> Arc<ScriptedRunner> {
+    let calls = Arc::new(Mutex::new(0usize));
+    ScriptedRunner::new(Box::new(move |req, _tx, mut cancel| {
+        let calls = Arc::clone(&calls);
+        let seen = seen.clone();
+        Box::pin(async move {
+            let n = {
+                let mut g = calls.lock().unwrap_or_else(|p| p.into_inner());
+                *g += 1;
+                *g
+            };
+            let _ = seen.send(req.clone());
+            if n == 1 {
+                cancel.cancelled().await;
+                return Err(HarnessError::Cancelled);
+            }
+            Ok(TurnOutcome {
+                final_message: format!("second run: {}", req.prompt),
+                external_session_id: None,
+                tool_calls_executed: 0,
+                cancelled: false,
+            })
+        })
+    }))
+}
+
+async fn wait_for_pending(db: &StorageDb) -> Result<bs_runtime::access::AccessRequestView> {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let view = bs_runtime::access::load_access_view(db).await?;
+        if let Some(request) = view.pending.into_iter().next() {
+            return Ok(request);
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(anyhow!("no access request appeared"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A Bot asks for a folder with `access.request`. The user allows it. The running turn is
+/// planned again, and the second run has the folder in its sandbox.
+#[tokio::test]
+async fn a_granted_folder_restarts_the_turn_with_the_new_access() -> Result<()> {
+    use bs_runtime::access::{resolve_request, AccessOutcome};
+    use bs_security::GrantScope;
+
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let runner = blocking_then_answering_runner(seen_tx);
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        with_mcp: true,
+        ..EnvOptions::default()
+    })
+    .await?;
+    let data = std::fs::canonicalize(env.tmp.path())?.join("shared-data");
+    std::fs::create_dir_all(&data)?;
+    let mut rx = env.world_hub.subscribe();
+    let task = env
+        .scheduler
+        .start_background_session(BackgroundSessionRequest {
+            project_id: None,
+            bot_id: Some(BotId::new(BOT)),
+            kind: SessionKind::Task,
+            title: "needs a folder".to_owned(),
+            prompt: "read the shared data".to_owned(),
+            distilled_brief: None,
+            context_refs: Vec::new(),
+            workflow_id: None,
+            isolate_worktree: false,
+            trigger_provenance: None,
+        })
+        .await?;
+    let first = tokio::time::timeout(WAIT, seen_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow!("the runner did not start"))?;
+    assert!(!first.extra_writable_paths.contains(&data));
+    assert!(
+        first.system_preamble.contains("access.request"),
+        "the agent is told how to ask: {}",
+        first.system_preamble
+    );
+
+    let backend = env.runtime.mcp_backend();
+    let policy = AllowAllV1PolicyGate::new(env.db.clone());
+    let principal = McpSessionPrincipal {
+        node_id: NodeId::new("node_test"),
+        project_id: None,
+        bot_id: Some(BotId::new(BOT)),
+        session_id: task.clone(),
+        session_kind: SessionKind::Task,
+        trigger_provenance: TriggerProvenance::UserInteractive,
+    };
+    let tools = bs_mcp::list_tools_for_principal(backend.as_ref(), &principal);
+    assert!(tools.iter().any(|t| t.name == "access.request"));
+    assert!(tools.iter().any(|t| t.name == "access.status"));
+
+    // The tool call waits for the user.
+    let call = {
+        let (backend, principal, data) = (Arc::clone(&backend), principal.clone(), data.clone());
+        let policy = AllowAllV1PolicyGate::new(env.db.clone());
+        tokio::spawn(async move {
+            dispatch_tool_call(
+                backend.as_ref(),
+                &policy,
+                &principal,
+                CallToolParams {
+                    name: "access.request".to_owned(),
+                    arguments: serde_json::json!({
+                        "kind": "folder",
+                        "path": data,
+                        "write": true,
+                        "reason": "the task needs the shared data set",
+                    }),
+                    meta: None,
+                },
+            )
+            .await
+        })
+    };
+    let pending = wait_for_pending(&env.db).await?;
+    assert_eq!(pending.kind, "path");
+    assert_eq!(pending.reason, "the task needs the shared data set");
+    assert_eq!(pending.session_id, task.as_str());
+    resolve_request(&env.db, &pending.id, true, GrantScope::Session, "user")
+        .await
+        .map_err(|e| anyhow!(e))?;
+    let result = tokio::time::timeout(WAIT, call).await???;
+    assert!(!result.is_error, "{result:?}");
+    let text = format!("{result:?}");
+    assert!(
+        text.contains("granted") && text.contains("restarts"),
+        "{text}"
+    );
+
+    // The turn is planned again: the second run has the folder, and the agent is told why.
+    let second = tokio::time::timeout(WAIT, seen_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow!("the turn did not restart"))?;
+    assert!(
+        second.extra_writable_paths.contains(&data),
+        "the granted folder is writable: {:?}",
+        second.extra_writable_paths
+    );
+    assert!(second.prompt.contains("shared-data"), "{}", second.prompt);
+    let (_, state, output) = collect_turn(&mut rx, &task).await?;
+    assert_eq!(state, SessionState::Completed);
+    assert!(output.contains("second run"), "{output}");
+
+    // Asking again for something the sandbox already has needs no restart and no prompt.
+    let again = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        CallToolParams {
+            name: "access.request".to_owned(),
+            arguments: serde_json::json!({ "kind": "folder", "path": data, "reason": "again" }),
+            meta: None,
+        },
+    )
+    .await?;
+    assert!(
+        format!("{again:?}").contains("already_granted"),
+        "{again:?}"
+    );
+    assert!(bs_runtime::access::load_access_view(&env.db)
+        .await?
+        .pending
+        .is_empty());
+
+    // The deny list cannot be asked past.
+    let denied = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        CallToolParams {
+            name: "access.request".to_owned(),
+            arguments: serde_json::json!({
+                "kind": "folder",
+                "path": env.tmp.path().join("home").join(".ssh"),
+                "reason": "keys",
+            }),
+            meta: None,
+        },
+    )
+    .await?;
+    assert!(format!("{denied:?}").contains("deny list"), "{denied:?}");
+
+    // Another session cannot read this session's request.
+    let other = McpSessionPrincipal {
+        session_id: SessionId::new_ulid(),
+        ..principal.clone()
+    };
+    let foreign = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &other,
+        CallToolParams {
+            name: "access.status".to_owned(),
+            arguments: serde_json::json!({ "request_id": pending.id }),
+            meta: None,
+        },
+    )
+    .await?;
+    assert!(foreign.is_error, "{foreign:?}");
+    let own = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        CallToolParams {
+            name: "access.status".to_owned(),
+            arguments: serde_json::json!({ "request_id": pending.id }),
+            meta: None,
+        },
+    )
+    .await?;
+    assert!(format!("{own:?}").contains("granted"), "{own:?}");
+    let _ = AccessOutcome::Pending {
+        request_id: String::new(),
+    };
+    Ok(())
+}
+
+/// Sends one proxy `CONNECT` and returns the status code of the answer.
+async fn proxy_connect_status(port: u16, token: &str, target: &str) -> Result<u16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let credentials = {
+        // base64 of `bot-swarm:<token>` without a new dependency.
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let raw = format!("bot-swarm:{token}").into_bytes();
+        let mut out = String::new();
+        for chunk in raw.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            out.push(TABLE[(b[0] >> 2) as usize] as char);
+            out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(b[2] & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    };
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    stream
+        .write_all(
+            format!(
+                "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\
+                 Proxy-Authorization: Basic {credentials}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let mut head = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut head)).await??;
+    String::from_utf8_lossy(&head[..n])
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| anyhow!("no status line from the proxy"))
+}
+
+/// Proxy mode: the turn gets the proxy variables, and a host that is not on the allowed list
+/// waits for the user. A refusal gives 403; an approval lets the same host pass from then on.
+#[tokio::test]
+async fn proxy_mode_asks_the_user_about_a_new_host() -> Result<()> {
+    use bs_runtime::access::{resolve_request, save_settings};
+    use bs_security::{GrantScope, NetworkMode, SecuritySettings};
+
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let runner = blocking_then_answering_runner(seen_tx);
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    save_settings(
+        &env.db,
+        "test",
+        SecuritySettings {
+            network_mode: NetworkMode::Proxy,
+            ..SecuritySettings::default()
+        },
+    )
+    .await?;
+    let task = env
+        .scheduler
+        .start_background_session(BackgroundSessionRequest {
+            project_id: None,
+            bot_id: Some(BotId::new(BOT)),
+            kind: SessionKind::Task,
+            title: "uses the network".to_owned(),
+            prompt: "fetch something".to_owned(),
+            distilled_brief: None,
+            context_refs: Vec::new(),
+            workflow_id: None,
+            isolate_worktree: false,
+            trigger_provenance: None,
+        })
+        .await?;
+    let request = tokio::time::timeout(WAIT, seen_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow!("the runner did not start"))?;
+    assert!(request.local_network_only);
+    assert!(request.clear_env);
+    let proxy = request
+        .extra_env
+        .get("HTTPS_PROXY")
+        .cloned()
+        .ok_or_else(|| anyhow!("HTTPS_PROXY is not set"))?;
+    // http://bot-swarm:<token>@127.0.0.1:<port>
+    let (token, port) = proxy
+        .trim_start_matches("http://bot-swarm:")
+        .split_once("@127.0.0.1:")
+        .ok_or_else(|| anyhow!("unexpected proxy URL {proxy}"))?;
+    let port: u16 = port.parse()?;
+    assert!(request.system_preamble.contains("through a proxy"));
+
+    // A wrong session token is turned away before any host check.
+    assert_eq!(
+        proxy_connect_status(port, "wrong-token", "blocked.example.test:443").await?,
+        407
+    );
+
+    // A new host: the gateway holds the connection and asks. The user refuses.
+    let blocked = tokio::spawn({
+        let token = token.to_owned();
+        async move { proxy_connect_status(port, &token, "blocked.example.test:443").await }
+    });
+    let pending = wait_for_pending(&env.db).await?;
+    assert_eq!(pending.kind, "network_host");
+    assert_eq!(pending.source, "egress_proxy");
+    assert_eq!(pending.summary, "Connect to blocked.example.test");
+    assert_eq!(pending.session_id, task.as_str());
+    resolve_request(&env.db, &pending.id, false, GrantScope::Once, "user")
+        .await
+        .map_err(|e| anyhow!(e))?;
+    assert_eq!(tokio::time::timeout(WAIT, blocked).await???, 403);
+    // The refusal is remembered: no second prompt for the same host.
+    assert_eq!(
+        proxy_connect_status(port, token, "blocked.example.test:443").await?,
+        403
+    );
+    assert!(bs_runtime::access::load_access_view(&env.db)
+        .await?
+        .pending
+        .is_empty());
+
+    // Another new host, reachable for real (a local listener). The user allows it.
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let target_port = target.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = target.accept().await {
+            drop(stream);
+        }
+    });
+    let allowed = tokio::spawn({
+        let token = token.to_owned();
+        async move { proxy_connect_status(port, &token, &format!("localhost:{target_port}")).await }
+    });
+    let pending = wait_for_pending(&env.db).await?;
+    assert_eq!(pending.summary, "Connect to localhost");
+    resolve_request(&env.db, &pending.id, true, GrantScope::Session, "user")
+        .await
+        .map_err(|e| anyhow!(e))?;
+    assert_eq!(tokio::time::timeout(WAIT, allowed).await???, 200);
+    // The grant holds: the next connection passes without a prompt.
+    assert_eq!(
+        proxy_connect_status(port, token, &format!("localhost:{target_port}")).await?,
+        200
+    );
+
+    env.scheduler.cancel_session(&task).await?;
+    Ok(())
 }

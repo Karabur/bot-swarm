@@ -10,10 +10,11 @@ use bs_core::{slug_from_bot_id, GroupChatPost, ProposedFileChange, SenderKind, S
 use bs_mcp::{
     AppRequestChangeParams, BoxFuture, CallToolResult, ContextListMountsParams, ContextReadParams,
     ContextSearchParams, CoreMcpBackend, GroupChatAckParams, GroupChatPostParams,
-    GroupChatReadParams, ListBotsParams, McpSessionPrincipal, MemoryAppendParams,
-    MemorySearchParams, Result, SessionCancelParams, SessionListParams, SessionSteerParams,
-    SpawnTaskParams, SubagentCancelParams, SubagentSpawnParams, SubagentStatusParams,
-    WorkflowDefineParams, WorkflowListParams, WorkflowRunParams, WriteProjectNoteParams,
+    GroupChatReadParams, ListBotsParams, McpError, McpSessionPrincipal, McpToolDefinition,
+    MemoryAppendParams, MemorySearchParams, Result, SessionCancelParams, SessionListParams,
+    SessionSteerParams, SpawnTaskParams, SubagentCancelParams, SubagentSpawnParams,
+    SubagentStatusParams, WorkflowDefineParams, WorkflowListParams, WorkflowRunParams,
+    WriteProjectNoteParams,
 };
 use bs_proto::{HlcTimestamp, ProjectId, SessionState};
 use bs_storage::{append_memory_entry, search_memory, BotRecord, SessionRecord};
@@ -24,6 +25,95 @@ use std::sync::{Arc, Weak};
 const DEFAULT_GROUP_READ_LIMIT: usize = 50;
 const MAX_GROUP_READ_LIMIT: usize = 200;
 const DEFAULT_MEMORY_SEARCH_LIMIT: usize = 10;
+
+/// Tool: ask the user for more access (a folder, a network host, an extension request).
+pub const TOOL_ACCESS_REQUEST: &str = "access.request";
+/// Tool: read the state of an earlier access request.
+pub const TOOL_ACCESS_STATUS: &str = "access.status";
+/// How long `access.request` waits for the user before it answers "pending".
+const ACCESS_REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(100);
+/// Pause between the tool's answer and the restart of the CLI, so that the agent's
+/// conversation still records the answer.
+const RESTART_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Arguments of `access.request`.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct AccessRequestArgs {
+    /// `folder`, `network_host` or `extension`.
+    kind: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    write: bool,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    extension_id: Option<String>,
+    #[serde(default)]
+    what: Option<String>,
+    #[serde(default)]
+    reason: String,
+}
+
+/// Arguments of `access.status`.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct AccessStatusArgs {
+    request_id: String,
+}
+
+fn access_tool_definitions() -> Vec<McpToolDefinition> {
+    vec![
+        McpToolDefinition {
+            name: TOOL_ACCESS_REQUEST.to_owned(),
+            description: "Ask the user for more access than your sandbox gives: a folder \
+                          outside your workspace (kind `folder`), a network host that was \
+                          refused (kind `network_host`), or a request that a sandbox extension \
+                          handles (kind `extension`). The user decides in a window you cannot \
+                          reach. The call waits up to 100 seconds. After a folder is granted \
+                          you are restarted with the same conversation. Paths on the deny list \
+                          are never granted."
+                .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["folder", "network_host", "extension"] },
+                    "path": { "type": "string", "description": "Absolute folder path (kind `folder`)." },
+                    "write": { "type": "boolean", "default": false, "description": "Also ask for write access (kind `folder`)." },
+                    "host": { "type": "string", "description": "Host name (kind `network_host`)." },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "extension_id": { "type": "string", "description": "Sandbox extension that handles the request (kind `extension`)." },
+                    "what": { "type": "string", "description": "What you need, in the extension's terms (kind `extension`)." },
+                    "reason": { "type": "string", "description": "Why you need it. The user reads this." }
+                },
+                "required": ["kind", "reason"]
+            }),
+        },
+        McpToolDefinition {
+            name: TOOL_ACCESS_STATUS.to_owned(),
+            description: "Read the state of an access request that was still pending when \
+                          `access.request` returned."
+                .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "request_id": { "type": "string" } },
+                "required": ["request_id"]
+            }),
+        },
+    ]
+}
+
+fn parse_args<T: serde::de::DeserializeOwned>(
+    arguments: Value,
+) -> std::result::Result<T, CallToolResult> {
+    let arguments = if arguments.is_null() {
+        json!({})
+    } else {
+        arguments
+    };
+    serde_json::from_value(arguments).map_err(|e| fail(format!("invalid tool arguments: {e}")))
+}
 
 /// Core MCP backend bound (weakly) to the running [`crate::AgentRuntime`].
 pub struct CoreRuntimeMcpBackend {
@@ -624,6 +714,167 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                 .await,
             )
         })
+    }
+
+    fn extra_tools(&self) -> Vec<McpToolDefinition> {
+        access_tool_definitions()
+    }
+
+    fn call_extra_tool<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        name: &'a str,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            match name {
+                TOOL_ACCESS_REQUEST => done(self.access_request(principal, arguments).await),
+                TOOL_ACCESS_STATUS => done(self.access_status(principal, arguments).await),
+                other => Err(McpError::MethodNotFound(format!("unknown tool `{other}`"))),
+            }
+        })
+    }
+}
+
+impl CoreRuntimeMcpBackend {
+    async fn access_request(
+        &self,
+        principal: &McpSessionPrincipal,
+        arguments: Value,
+    ) -> std::result::Result<CallToolResult, CallToolResult> {
+        use crate::access::{request_access, AccessOutcome, AccessSubject, SOURCE_BOT};
+        use bs_security::AccessRequest;
+
+        let shared = self.shared()?;
+        let args: AccessRequestArgs = parse_args(arguments)?;
+        let request = match args.kind.as_str() {
+            "folder" | "path" => AccessRequest::Path {
+                path: PathBuf::from(
+                    args.path
+                        .ok_or_else(|| fail("kind `folder` needs `path`"))?,
+                ),
+                write: args.write,
+            },
+            "network_host" => AccessRequest::NetworkHost {
+                host: args
+                    .host
+                    .ok_or_else(|| fail("kind `network_host` needs `host`"))?,
+                port: args.port,
+            },
+            "extension" => AccessRequest::Extension {
+                extension_id: args
+                    .extension_id
+                    .ok_or_else(|| fail("kind `extension` needs `extension_id`"))?,
+                what: args
+                    .what
+                    .ok_or_else(|| fail("kind `extension` needs `what`"))?,
+            },
+            other => {
+                return Err(fail(format!(
+                    "unknown kind `{other}` (use folder, network_host or extension)"
+                )))
+            }
+        };
+        let subject = AccessSubject::new(
+            principal.session_id.clone(),
+            principal.bot_id.clone(),
+            principal.project_id.clone(),
+            &principal.trigger_provenance,
+        );
+        let policy_paths = crate::sandbox_policy::SandboxPolicyPaths::from_config(&shared.config);
+        let outcome = request_access(
+            &shared.db,
+            Some(&shared.security),
+            &policy_paths,
+            &subject,
+            request.clone(),
+            &args.reason,
+            SOURCE_BOT,
+            ACCESS_REQUEST_WAIT,
+        )
+        .await;
+
+        let message = match (&outcome, &request) {
+            (AccessOutcome::Granted { .. }, AccessRequest::Path { path, write }) => {
+                // A granted folder is reachable only after the sandbox restarts. A grant that
+                // the running sandbox already has needs no restart.
+                let applied = shared
+                    .applied_path_grants
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&principal.session_id)
+                    .is_some_and(|grants| {
+                        grants.iter().any(|(granted, granted_write)| {
+                            path.starts_with(granted) && (*granted_write || !*write)
+                        })
+                    });
+                if applied {
+                    "This folder is already available in your sandbox.".to_owned()
+                } else {
+                    let note = format!(
+                        "The user granted {} access to {}.",
+                        if *write { "read and write" } else { "read" },
+                        path.display()
+                    );
+                    let restarts = Arc::clone(&shared);
+                    let session_id = principal.session_id.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(RESTART_DELAY).await;
+                        let sender = restarts
+                            .turn_restarts
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&session_id)
+                            .cloned();
+                        if let Some(sender) = sender {
+                            let _ = sender.send(note);
+                        }
+                    });
+                    "Granted. Your sandbox restarts in a moment with the new access, and your \
+                     conversation continues. Stop here and wait for the restart."
+                        .to_owned()
+                }
+            }
+            (AccessOutcome::Granted { .. }, AccessRequest::NetworkHost { host, .. }) => {
+                format!("Granted. You can reach {host} now; try the connection again.")
+            }
+            (AccessOutcome::Granted { .. }, _) => "Granted.".to_owned(),
+            (AccessOutcome::Denied { reason }, _) => reason.clone(),
+            (AccessOutcome::Pending { request_id }, _) => format!(
+                "The user has not answered yet. Continue with other work, or tell the user \
+                 that you wait for an answer in the Access window. Ask again later with \
+                 `access.status` and the request id {request_id}."
+            ),
+        };
+        let mut value = serde_json::to_value(&outcome).map_err(fail)?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("message".to_owned(), Value::String(message));
+        }
+        json_result(&value)
+    }
+
+    async fn access_status(
+        &self,
+        principal: &McpSessionPrincipal,
+        arguments: Value,
+    ) -> std::result::Result<CallToolResult, CallToolResult> {
+        let shared = self.shared()?;
+        let args: AccessStatusArgs = parse_args(arguments)?;
+        // A session may read only its own requests.
+        let owned = shared
+            .db
+            .access()
+            .get_request(&args.request_id)
+            .await
+            .map_err(fail)?
+            .is_some_and(|record| record.session_id == principal.session_id.as_str());
+        if !owned {
+            return Err(fail("no request of this session has that id"));
+        }
+        let outcome = crate::access::request_status(&shared.db, &args.request_id)
+            .await
+            .map_err(fail)?;
+        json_result(&serde_json::to_value(&outcome).map_err(fail)?)
     }
 }
 
