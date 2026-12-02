@@ -1,0 +1,342 @@
+# Design Note: The Security Layer and Sandbox Extensions
+
+- **Date:** 2026-12-01
+- **Status:** proposed design. Nothing here is implemented.
+- **Basis:** [`res-4-sandbox-and-secret-access-report.md`](./res-4-sandbox-and-secret-access-report.md). This note replaces its section 2.1 and its task table.
+
+---
+
+## 1. Decisions Recorded
+
+1. The macOS backend is the built-in Seatbelt generator. `nono` stays a possible backend.
+2. Security features live in a separate **security layer**. Features plug into it as **sandbox extensions**.
+3. v1 ships built-in extensions only: `git`, `ssh`, `docker` and `gh`.
+4. Later, third parties and the user can add or change extensions, the same way they change skins and plugins.
+5. For `gh`, the goal now is: the token does not leak. A Bot acts under the user's own `gh` login, and the user is told so. For narrower access, the user creates a Bot token on GitHub.
+
+---
+
+## 2. Shape
+
+```mermaid
+flowchart TD
+    RT["Runtime (executor)"] -->|"session context"| K
+    subgraph SL["Security layer (new crate bs-security)"]
+        K["Kernel: base profile, merge, fixed rules, grants, requests"]
+        E1["ext: git"] --> K
+        E2["ext: ssh"] --> K
+        E3["ext: gh"] --> K
+        E4["ext: docker"] --> K
+        E5["ext: third-party (later)"] -.-> K
+    end
+    K -->|"SandboxSpec (neutral)"| BE["Backend: Seatbelt | nono | Landlock (bs-sandbox)"]
+    K -->|"broker plan"| BR["Broker primitives (bs-vault): ssh agent, HTTP injector, socket filter, askpass"]
+    BR -. "sockets only" .-> BE
+```
+
+Four parts, each replaceable alone:
+
+| Part | Job | Knows about |
+| :--- | :--- | :--- |
+| **Kernel** | Builds the base profile, merges what extensions contribute, enforces fixed rules, stores grants, routes access requests | Extensions as a list. No tool names. |
+| **Extension** | Knows one tool family. Says what that tool needs and how to give it safely | Its own tool only |
+| **Broker primitive** | Holds a secret outside the sandbox and performs one kind of action with it | Secrets. No tool names. |
+| **Backend** | Turns the neutral spec into kernel rules | The operating system only |
+
+The short rule: **extensions wire, brokers hold, the kernel decides, the backend enforces.**
+
+---
+
+## 3. The Kernel
+
+The kernel is not extensible. It is the part a reviewer must trust.
+
+**Base profile.** A session with no extension gets only this:
+
+- Read: system paths. Read and write: the workspace and a private session directory.
+- Network: the mode of the session (`Blocked`, `ProxyOnly` or `Open`). IP only.
+- No Unix socket. No host service (clipboard, Keychain). An empty environment plus a fixed allowlist (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TERM`).
+
+So without the `ssh` extension, no ssh-agent is reachable. Without the `docker` extension, no Docker socket is reachable. A tool is closed until an extension opens it.
+
+**Fixed rules.** The kernel applies these after every merge. No extension can override them:
+
+1. The core deny list (vault, `state.db`, packages, sibling Bot workspaces) and the deny list from Settings always win.
+2. An extension gets only what its approved manifest allows (its ceiling).
+3. A Unix socket must be inside the session's own run directory. A socket elsewhere needs a named entry in the manifest ceiling and user approval.
+4. An extension never receives secret bytes. It passes a `SecretRef` to a broker primitive.
+5. If two extensions set the same environment variable or the same generated file, the session does not start.
+6. If the backend cannot enforce a field of the final spec, the session does not start.
+
+**Provenance.** The kernel tags every rule in the final spec with the extension that asked for it. Settings can then answer "why can this Bot reach X?", and the audit log can name the extension.
+
+---
+
+## 4. The Extension Contract
+
+Built-in extensions are Rust. Later extensions are packages. Both use the same contract, so built-ins get no private door.
+
+```rust
+pub trait SandboxExtension: Send + Sync {
+    fn manifest(&self) -> &ExtensionManifest;
+    /// Is this extension useful here? (for example: is `docker` installed, is this a git repo)
+    fn detect(&self, ctx: &SessionSecurityContext) -> Applicability;
+    /// What the session needs. Pure: no side effects, no secrets.
+    fn prepare(&self, ctx: &SessionSecurityContext, host: &dyn ExtensionHost)
+        -> Result<Contribution, ExtensionError>;
+    /// Decide an access request that belongs to this extension.
+    fn decide(&self, req: &AccessRequest, ctx: &SessionSecurityContext) -> Decision;
+    /// Checks that prove the extension's promise (run by the conformance suite).
+    fn self_test(&self) -> Vec<ProbeSpec>;
+}
+
+pub struct Contribution {
+    pub fs: Vec<FsRule>,                 // read / write / deny, by path
+    pub env: BTreeMap<String, String>,   // values are public; never a secret
+    pub path_prepend: Vec<PathBuf>,
+    pub network: Vec<NetRule>,           // host[:port] the session may reach
+    pub files: Vec<GeneratedFile>,       // config files, written by the kernel into the session dir
+    pub brokers: Vec<BrokerSpec>,        // which primitive to start, with which SecretRef and rules
+    pub notices: Vec<UserNotice>,        // shown to the user in the trusted window
+    pub preamble: Option<String>,        // told to the Bot: what works, how to ask for more
+}
+```
+
+`ExtensionHost` is the only way an extension talks to Core. It gives: settings of this extension, the session directory, lookups for host binaries, and `SecretRef` handles by name. It does not give secret values, file access, or process spawn.
+
+`Decision` is `Allow`, `Deny`, `AskUser { prompt }` or `NotMine`.
+
+**Manifest.** An extension uses the existing `manifest.toml` contract with a new kind:
+
+```toml
+id = "bundled.sandbox.ssh"
+kind = "sandbox-extension"
+version = "1.0.0"
+api_version = 1
+
+[settings.allowed_hosts]             # rendered by the Skin SDK, like any plugin setting
+type = "string_list"
+default = []
+label = "Hosts this Bot may reach over SSH"
+
+[ceiling]                            # the most this extension may ever contribute
+brokers = ["ssh_agent"]
+secrets = ["ssh-key"]                # kinds, not names
+env = ["SSH_AUTH_SOCK", "GIT_SSH_COMMAND"]
+net = ["*:22"]
+fs_read = ["$SESSION_DIR"]
+```
+
+---
+
+## 5. Broker Primitives
+
+Core owns a small fixed set. Extensions choose and configure them. They cannot add one.
+
+| Primitive | What it does | Exists today |
+| :--- | :--- | :--- |
+| `ssh_agent` | One agent socket per session. Keys from the vault, limited to listed hosts. | No. Tested with stock `ssh-agent` in the spike. |
+| `http_injector` | Listens on localhost TCP or a Unix socket. Adds a secret to requests for listed hosts, with method and path rules. Rejects other hosts. | Yes, TCP only (`http_injector.rs`). Not connected to CLI sessions. |
+| `socket_filter` | Sits between the session and a host Unix socket that speaks HTTP. Allows, rewrites or rejects each request by rule. | No |
+| `askpass` | Answers a password prompt after user approval. | Yes (`askpass.rs`) |
+
+A new kind of secret use means a new primitive in Core, with a review. This is deliberate: primitives are the only code that touches secret bytes.
+
+---
+
+## 6. Built-in Extensions
+
+Each extension is one module with its own settings, tests and probes. It depends on the contract only, not on another extension's code. Where one needs another, the manifest says so (`uses = ["ssh"]`).
+
+### 6.1 `git`
+
+| | |
+| :--- | :--- |
+| **Purpose** | Git works in the sandbox, for any git host, and cannot be turned into an escape. |
+| **Contributes** | The real `git` binary on `PATH` and read access to the developer directory. A Bot-owned git config through `GIT_CONFIG_GLOBAL` (author name of the Bot). Deny-write rules for `.git/hooks` and `.git/config` in the workspace. |
+| **HTTPS remotes** | For each configured host: an `insteadOf` rule that sends git to an `http_injector`, which adds the token. |
+| **SSH remotes** | `uses = ["ssh"]`. It sets `core.sshCommand` to the config that the `ssh` extension generates. |
+| **Host side** | It also owns a helper that builds hardened git commands (`core.fsmonitor=false`, no hooks). All Core code that runs git on a Bot-writable repository must use it. |
+| **Limit** | With `.git/config` write-denied, the Bot cannot add a remote or change local config. It must ask (`decide` returns `AskUser`). |
+
+### 6.2 `ssh`
+
+| | |
+| :--- | :--- |
+| **Purpose** | `ssh`, `scp`, `rsync` and git over SSH work. The key never enters the sandbox. |
+| **Contributes** | An `ssh_agent` broker. `SSH_AUTH_SOCK`. A generated `ssh_config` and `known_hosts`. Port 22 for the allowed hosts. |
+| **Key source** | A Bot-owned or project-owned key from the vault. Linking a key from the user's own agent comes later, with the custom agent. |
+| **Requests** | A new host returns `AskUser`. With the custom agent, the approval is live. |
+| **User notice** | "This Bot can open SSH sessions to: `<hosts>` with key `<fingerprint>`." |
+| **Limit** | The limit is per host, not per repository. |
+
+### 6.3 `gh`
+
+`gh` is not git: it calls the GitHub API with its own login. A separate extension lets the `git` extension stay neutral about hosts.
+
+| | |
+| :--- | :--- |
+| **Purpose** | `gh` works. The token does not leak. |
+| **Contributes** | A Bot-owned `GH_CONFIG_DIR` whose `config.yml` sets `http_unix_socket` to an `http_injector` socket. A placeholder `GH_TOKEN`. |
+| **Token source, default** | The user's own `gh` login. Core reads it outside the sandbox when the broker starts (`gh auth token`) and keeps it in memory only. |
+| **Token source, narrow** | A Bot token that the user created on GitHub and stored in the vault for this Bot or project. |
+| **User notice** | "This Bot uses GitHub as **you** (`<login>`), with every right of your `gh` login. To limit it, add a Bot token." Shown when the extension is enabled for a Bot, and in Settings while the default source is in use. |
+| **Shares with `git`** | If enabled, the same token serves `https://github.com` remotes through the `git` extension's injector. |
+| **Limit** | The Bot cannot read the token, but it can do everything the token allows. |
+
+### 6.4 `docker`
+
+Access to the Docker socket equals access to the host. So this extension is **off by default**, and its design is the least proven. Nothing here was tested in the spike.
+
+| Mode | What the Bot gets |
+| :--- | :--- |
+| `off` (default) | No socket. `docker` commands fail with a clear message from the preamble. |
+| `filtered` | `DOCKER_HOST` points to a `socket_filter` broker in front of the real socket. |
+
+Rules of the filter in `filtered` mode:
+
+- Bind mounts only from paths that the session may already read or write. Never the Docker socket itself.
+- No `privileged`, no added capabilities, no host network, host PID or devices.
+- Every container, network and volume gets a session label. The Bot sees and controls only objects with its own label.
+- No swarm, plugin or system-wide prune calls.
+- Private image pulls: the filter adds the registry credential. `DOCKER_CONFIG` points to an empty Bot-owned directory.
+
+Known weak points:
+
+- A container has its own network path. It does not pass through the session's egress rules.
+- Filters that inspect request bodies have been bypassed before (Docker authorization plugins, CVE-2024-41110). The filter must parse strictly and reject what it does not understand.
+- `docker build` runs arbitrary steps in the daemon.
+
+A stronger later option is a separate Docker engine per Bot in its own virtual machine, with only the workspace shared. It costs memory and setup.
+
+---
+
+## 7. A Session, Step by Step
+
+1. The runtime gives the kernel the session context: Bot, project, session kind, trigger origin, workspace, stored grants.
+2. The kernel picks the enabled extensions. An extension must be enabled at node level, and by the project or the Bot. `project.toml` and `bot.toml` are hash-pinned, so an edit in the repository cannot enable one silently.
+3. The kernel calls `detect`, then `prepare`, on each one.
+4. The kernel checks each contribution against the ceiling and the fixed rules, then merges.
+5. The kernel writes the generated files and starts the brokers. Brokers live as long as the session.
+6. The kernel hands the `SandboxSpec` to the backend. The backend checks that it can enforce every field, then starts the CLI.
+7. At session end, the kernel stops the brokers, revokes the leases and deletes the session directory.
+
+**Access requests.** The Bot calls the Core MCP tool `access.request`. The kernel asks each extension's `decide` until one claims it. Paths belong to the kernel itself.
+
+| Request | Owner | Takes effect |
+| :--- | :--- | :--- |
+| Folder | Kernel | After a restart of the CLI with `--resume` |
+| Network host | Kernel (egress proxy) | Live |
+| SSH host | `ssh` | Live with the custom agent; restart before that |
+| Git remote or local config change | `git` | Core applies the change outside the sandbox |
+| Docker action that the filter rejects | `docker` | Live |
+
+Every `AskUser` goes to the trusted approval window. A request can never unlock an entry of the deny list. Sessions that an external trigger started get no prompt.
+
+---
+
+## 8. Third-Party and Ad Hoc Extensions (Later)
+
+The contract in section 4 is the public surface. A package extension has two parts:
+
+- **`manifest.toml`** with `kind = "sandbox-extension"`, settings and the ceiling.
+- **`extension.js`**, run in the existing QuickJS runtime. It exports `detect`, `prepare` and `decide` as pure functions: context in, JSON out. It has no file, network or process access.
+
+The kernel validates the JSON against the contribution schema and cuts it to the ceiling. So the worst a hostile extension can do is ask for everything in its ceiling, and the user approved that ceiling.
+
+Rules for this tier:
+
+- It uses the same three overlays as other packages (bundled, imported, `packages/local/`) and the same approval gate (`SEC-U1`).
+- The approval window shows the **ceiling delta** in plain words: new brokers, secret kinds, sockets, hosts and paths.
+- A Bot may propose a new or changed extension through a `ChangeRequest`. It can never apply one. The packages directory stays denied to every Bot.
+- A sandbox extension is the most powerful package kind. It is never enabled by import alone, and Settings marks it apart from skins and plugins.
+- An extension cannot add a broker primitive, change a fixed rule, or touch another extension's files.
+
+A purely declarative form (manifest only, with a static `[contribute]` table) covers simple cases such as "let this Bot reach `api.linear.app` with secret X". It needs no script.
+
+---
+
+## 9. Crate Layout
+
+| Crate | Holds |
+| :--- | :--- |
+| `bs-sandbox` | Backends only: `SandboxSpec` (neutral), `SandboxRunner`, capability report, Seatbelt, nono, Landlock. |
+| `bs-vault` | Secret store, leases, scrubber, and the broker primitives. |
+| `bs-security` (new) | Kernel, extension contract, grant store, request routing, and `extensions/{git,ssh,gh,docker}`. |
+| `bs-plugins` | Loader for `kind = "sandbox-extension"` packages (later). |
+| `bs-runtime` | Calls `bs-security` in place of today's hand-built path lists in `executor.rs` and `config.rs`. |
+
+---
+
+## 10. Tasks
+
+| Task | Content | Depends on |
+| :--- | :--- | :--- |
+| `T10.0` | **Neutral spec and backend check.** New spec fields (network mode, Unix sockets, environment allowlist, host services). Capability report with a fail-closed check. Explicit backend setting, Seatbelt default on macOS. | — |
+| `T10.1` | **Kernel.** `bs-security` crate: base profile, contract types, merge, fixed rules, provenance, session directory. Move the path logic out of `executor.rs`. With no extension enabled, the holes from the spike are closed. Conformance suite from the probes. | `T10.0` |
+| `T10.2` | **`git` extension**, HTTPS part without a token, plus the hardened host-side git helper. | `T10.1` |
+| `T10.3` | **`ssh_agent` primitive and `ssh` extension.** Bot-owned keys, key screen in the UI, owner field on vault records. | `T10.1` |
+| `T10.4` | **`http_injector` for sessions.** Unix-socket listener, method and path rules, streaming. Then the **`gh` extension** with the user notice, and token injection for git over HTTPS. | `T10.2` |
+| `T10.5` | **Access requests.** MCP tool, `decide` routing, trusted window, grant store with scopes, restart with resume. | `T10.1` |
+| `T10.6` | **Egress proxy** with a domain allowlist and live host approval. | `T10.4` |
+| `T10.7` | **`socket_filter` primitive and `docker` extension** (`filtered` mode). | `T10.1` |
+| `T10.8` | **Custom SSH agent**: link a user key, per-host approval, audit. | `T10.3`, `T10.5` |
+| `T10.9` | **Package extensions**: manifest kind, QuickJS loader, ceiling delta in the approval window, declarative form. | `T10.1`, `T10.5` |
+
+`T10.0` and `T10.1` fix the current product and are useful with no extension at all.
+
+---
+
+## 11. Open Points
+
+1. **Write-deny on `.git/config`.** It blocks a known escape class, and it also blocks normal commands such as `git remote add`. Claude Code and Cursor made the same trade.
+2. **Reading the user's `gh` token.** `gh auth token` run by Core is simple. It means Core touches the user's Keychain entry at each session start.
+3. **Docker `filtered` mode** is a design only. It needs its own spike before `T10.7`.
+4. **Linux.** Landlock cannot deny a path inside a grant, and it filters Unix sockets only with extra work. The capability check will reject some specs there until the Linux backend grows.
+
+---
+
+## 11a. Implementation Status (2026-12-01)
+
+| Task | State | Notes |
+| :--- | :--- | :--- |
+| `T10.0` | Done, with one part left | New spec fields, capability report, fail-closed check, Seatbelt default. `allow_network` is still a boolean; the `ProxyOnly` mode comes with `T10.6`. |
+| `T10.1` | Done, with parts left | `bs-security` crate: kernel, contract, fixed rules, provenance, generated files. Wired into every CLI turn. |
+| `T10.2` | Partly done | `git` extension without the HTTPS token part. The hardened host-side git helper is not written. |
+| `T10.3`–`T10.9` | Not started | |
+
+Choices made during implementation:
+
+- **Linux:** the backends there cannot filter Unix sockets or host services yet. On Linux the gap is logged on every run and does not block the run. On macOS a gap blocks the run.
+- **Backend setting:** the environment variable `BOT_SWARM_SANDBOX_BACKEND` (`seatbelt` or `nono`). A Settings entry can replace it later.
+- **`/private/tmp` stays writable.** `claude` writes to `/tmp/claude-<uid>` and fails without it. Finding 8 of the report stays open.
+- **`.git/config` and `.git/hooks` are read-only** for the Bot (open point 1 decided as designed). `git push -u` and `git remote add` fail for the Bot.
+- **All built-in extensions are on** for every CLI session. Switches per Bot and per project are not built yet.
+- **Left in the runtime:** the workspace, CLI binary and provider paths are still computed in `executor.rs` and passed to the kernel as base grants.
+- **Brokers are not in the contract yet.** `Contribution` gets a `brokers` field with the first primitive (`T10.3`).
+
+Verified by tests on macOS: a real `git commit` under Seatbelt with the kernel plan, the real `claude` CLI reaching its API under the new profile, blocked unlisted sockets, read-only `.git/config`, and an empty inherited environment.
+
+---
+
+## 12. Future Idea: Self-Audit with the Installed AI Providers (recorded 2026-12-01)
+
+Not planned yet. Recorded so that the layer leaves room for it.
+
+Bot Swarm already has signed-in AI providers. It can use them to review its own security surface:
+
+| When | What the audit reads | Question it answers |
+| :--- | :--- | :--- |
+| A new or changed extension is installed | Manifest, ceiling, script, and the diff to the last approved version | Does the code do only what the manifest says? |
+| An update arrives from upstream | The diff of the update | Does it look compromised (supply-chain attack)? |
+| A marketplace extension is offered | The whole package | Is it safe to offer to the user? |
+| On a schedule | The live security layer: enabled extensions, grants, ceilings, deny lists, recent audit log | Did the setup drift into an unsafe state? |
+
+Constraints to keep when this is designed:
+
+- The audit **advises**. The deterministic approval gate (`SEC-U1`) still decides. A clean audit never approves by itself.
+- The audited code is hostile input. It can try to talk the auditor into a clean result. So the auditor runs in the closed base profile, with no extension and no network beyond its provider, and its answer is a fixed schema, not free text.
+- Two different providers should agree before a result counts as clean. One compromised or fooled model must not be enough.
+- The result appears in the trusted approval window, next to the ceiling delta.
+
+Hooks that this design already offers: provenance on every rule (section 3), the ceiling delta (section 8), and `self_test` probes (section 4).
