@@ -11,6 +11,9 @@ use bs_plugins::{
     ExtensionManifest, ExtensionRegistry, OverlayResolver, PackageSnapshotManager,
 };
 use bs_proto::{NodeId, PolicyGate, SessionId, WorldNode};
+use bs_runtime::{
+    AgentRuntime, ApiHarnessDeps, RuntimeConfig, RuntimeDeps, SandboxChoice, ScrubberProvider,
+};
 use bs_sandbox::{TaskWorktree, WorktreeManager};
 use bs_storage::{AppPaths, ConfigTrustVerifier, StorageDb};
 use bs_vault::SecretScrubber;
@@ -37,12 +40,13 @@ struct PersistedNodeIdentity {
     node_id: NodeId,
 }
 
-/// Default lightweight [`SessionExecutor`] used by the desktop host when no external harness
-/// overrides it.
+/// Deterministic acknowledgement executor for host tests that must not spawn real agents.
+///
+/// Production builds use [`bs_runtime::AgentRuntime`] (see [`DesktopHostState::init`]).
 #[derive(Debug, Default)]
-pub struct DefaultDesktopExecutor;
+pub struct AckTestExecutor;
 
-impl SessionExecutor for DefaultDesktopExecutor {
+impl SessionExecutor for AckTestExecutor {
     fn execute_turn(
         &self,
         ctx: SessionTurnContext,
@@ -50,16 +54,25 @@ impl SessionExecutor for DefaultDesktopExecutor {
     ) -> BoxFuture<'_, bs_core::Result<SessionTurnResult>> {
         Box::pin(async move {
             if cancel.is_cancelled() {
-                return Ok(SessionTurnResult::failed("session cancelled"));
+                return Err(bs_core::CoreError::Cancelled);
             }
             let summary = format!(
-                "[desktop-host] processed `{}` ({})",
+                "[desktop-test] processed `{}` ({})",
                 ctx.title,
                 ctx.kind.as_str()
             );
+            ctx.events.assistant_text(&summary);
             Ok(SessionTurnResult::completed(summary))
         })
     }
+}
+
+/// How [`DesktopHostState`] obtains its [`SessionExecutor`].
+enum ExecutorSource {
+    /// Production: the shared `bs-runtime` agent runtime (real harnesses + Core MCP server).
+    AgentRuntime,
+    /// Tests: an injected executor (no MCP server).
+    Injected(Arc<dyn SessionExecutor>),
 }
 
 /// Shared state managed by Tauri and passed to all IPC commands, protocol handlers, and tray actions.
@@ -83,6 +96,8 @@ pub struct DesktopHostState {
     pub worktrees: Arc<RwLock<HashMap<SessionId, TaskWorktree>>>,
     pub biometric_verifier: Arc<dyn BiometricVerifier>,
     pub scrubber: Arc<RwLock<SecretScrubber>>,
+    /// Production agent runtime (`None` when an executor was injected for tests).
+    pub agent_runtime: Option<Arc<AgentRuntime>>,
 }
 
 impl std::fmt::Debug for DesktopHostState {
@@ -96,12 +111,14 @@ impl std::fmt::Debug for DesktopHostState {
 }
 
 impl DesktopHostState {
-    /// Initializes all Core, Storage, Plugin, and Desktop Host subsystems using production defaults.
+    /// Initializes all Core, Storage, Plugin, and Desktop Host subsystems using production
+    /// defaults: real agent harnesses via [`AgentRuntime`], the Core MCP server, and restart
+    /// recovery of interrupted sessions.
     pub async fn init(paths: AppPaths, sdk_dist_dir: PathBuf) -> Result<Self> {
-        Self::init_with_deps(
+        Self::init_inner(
             paths,
             sdk_dist_dir,
-            Arc::new(DefaultDesktopExecutor),
+            ExecutorSource::AgentRuntime,
             Arc::new(MacOsTouchIdVerifier),
         )
         .await
@@ -113,6 +130,21 @@ impl DesktopHostState {
         paths: AppPaths,
         sdk_dist_dir: PathBuf,
         executor: Arc<dyn SessionExecutor>,
+        biometric_verifier: Arc<dyn BiometricVerifier>,
+    ) -> Result<Self> {
+        Self::init_inner(
+            paths,
+            sdk_dist_dir,
+            ExecutorSource::Injected(executor),
+            biometric_verifier,
+        )
+        .await
+    }
+
+    async fn init_inner(
+        paths: AppPaths,
+        sdk_dist_dir: PathBuf,
+        executor_source: ExecutorSource,
         biometric_verifier: Arc<dyn BiometricVerifier>,
     ) -> Result<Self> {
         paths.ensure_base_dirs().await?;
@@ -133,6 +165,22 @@ impl DesktopHostState {
 
         let policy_gate: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
         let worktree_manager = Arc::new(WorktreeManager::new());
+        let scrubber = Arc::new(RwLock::new(SecretScrubber::empty()));
+
+        let (executor, agent_runtime) = match executor_source {
+            ExecutorSource::Injected(executor) => (executor, None),
+            ExecutorSource::AgentRuntime => {
+                let runtime = Arc::new(build_agent_runtime(
+                    &paths,
+                    &node_id,
+                    &db,
+                    &world_hub,
+                    &policy_gate,
+                    &scrubber,
+                ));
+                (runtime.executor(), Some(runtime))
+            }
+        };
 
         let scheduler = Arc::new(SessionScheduler::new(
             node_id.clone(),
@@ -181,7 +229,22 @@ impl DesktopHostState {
             overlay.clone(),
         ));
         let registry = Arc::new(ExtensionRegistry::new());
-        let scrubber = SecretScrubber::empty();
+
+        // Restart recovery: requeue / fail sessions interrupted by the previous shutdown.
+        match &agent_runtime {
+            Some(runtime) => {
+                runtime
+                    .start(
+                        &scheduler,
+                        Some(Arc::clone(&group_chat)),
+                        Some(Arc::clone(&approval_gate)),
+                    )
+                    .await?;
+            }
+            None => {
+                scheduler.recover_interrupted_sessions().await?;
+            }
+        }
 
         Ok(Self {
             paths,
@@ -202,7 +265,8 @@ impl DesktopHostState {
             worktree_manager,
             worktrees: Arc::new(RwLock::new(HashMap::new())),
             biometric_verifier,
-            scrubber: Arc::new(RwLock::new(scrubber)),
+            scrubber,
+            agent_runtime,
         })
     }
 
@@ -250,6 +314,67 @@ impl DesktopHostState {
         let prev = self.paused_flag.fetch_xor(true, Ordering::SeqCst);
         !prev
     }
+}
+
+/// Builds the production agent runtime (CLI harnesses in the kernel sandbox, API harnesses
+/// with Keychain-backed key leases, Core MCP server at `~/.bot-swarm/run/mcp.sock`).
+fn build_agent_runtime(
+    paths: &AppPaths,
+    node_id: &NodeId,
+    db: &StorageDb,
+    world_hub: &Arc<WorldHub>,
+    policy_gate: &Arc<dyn PolicyGate>,
+    scrubber: &Arc<RwLock<SecretScrubber>>,
+) -> AgentRuntime {
+    let scrub_source = Arc::clone(scrubber);
+    let scrubber_provider: ScrubberProvider = Arc::new(move || {
+        Arc::new(
+            scrub_source
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        )
+    });
+    AgentRuntime::new(
+        RuntimeConfig::for_app_paths(paths),
+        RuntimeDeps {
+            node_id: node_id.clone(),
+            db: db.clone(),
+            world_hub: Arc::clone(world_hub),
+            policy_gate: Arc::clone(policy_gate),
+            scrubber: Arc::clone(&scrubber_provider),
+            sandbox: SandboxChoice::AutoDetect,
+            api: desktop_api_deps(&scrubber_provider),
+            runner_override: None,
+        },
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn desktop_api_deps(scrubber: &ScrubberProvider) -> Option<ApiHarnessDeps> {
+    let store: Arc<dyn bs_vault::SecretStore> = Arc::new(bs_vault::MacOsKeychainStore::new());
+    let leases = Arc::new(bs_vault::SecretLeaseManager::new(store));
+    let transport = match bs_vault::ReqwestTransport::new() {
+        Ok(t) => t,
+        Err(err) => {
+            tracing::warn!(error = %err, "API harnesses disabled: HTTP transport init failed");
+            return None;
+        }
+    };
+    let http_client = Arc::new(bs_vault::VaultHttpClient::new(
+        Arc::clone(&leases),
+        scrubber(),
+        Arc::new(transport),
+    ));
+    Some(ApiHarnessDeps {
+        http_client,
+        leases,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn desktop_api_deps(_scrubber: &ScrubberProvider) -> Option<ApiHarnessDeps> {
+    None
 }
 
 fn load_or_create_node_id(node_json_path: &Path) -> Result<NodeId> {

@@ -25,6 +25,7 @@ bs-harnesses.workspace = true
 bs-mcp.workspace = true
 bs-plugins.workspace = true
 bs-proto.workspace = true
+bs-runtime.workspace = true
 bs-sandbox.workspace = true
 bs-storage.workspace = true
 bs-vault.workspace = true

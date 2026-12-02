@@ -4,8 +4,7 @@ use crate::admin::{bind_admin_uds_listener, handle_admin_stream};
 use anyhow::{Context, Result};
 use bs_core::{
     parse_mentions, AllowAllV1PolicyGate, ApprovalGate, BoxFuture, CancellationToken,
-    SessionExecutor, SessionScheduler, SessionTurnContext, SessionTurnResult, SystemClock,
-    TriggerScheduler, WorldHub,
+    SessionScheduler, SystemClock, TriggerScheduler, WorldHub,
 };
 use bs_federation::{
     accept_mtls_tcp, compute_change_request_payload_sha256, CausalSyncEngine, DeviceIdentity,
@@ -19,11 +18,17 @@ use bs_proto::{
     RemotePendingApprovalsBundle, RemotePendingChangeRequest, RemoteSessionControlAction,
     SessionId, SessionKind, SessionState, VaultLockState, WorkflowRunId, WorldSession,
 };
+use bs_runtime::{
+    AgentRuntime, ApiHarnessDeps, RuntimeConfig, RuntimeDeps, SandboxChoice, ScrubberProvider,
+};
 use bs_sandbox::WorktreeManager;
 use bs_storage::{
     AppPaths, ChangeRequestStatus, GroupMessageRecord, NewSessionEvent, SessionRecord, StorageDb,
 };
-use bs_vault::{EncryptedFileVault, SecretStore};
+use bs_vault::{
+    EncryptedFileVault, ReqwestTransport, SecretLeaseManager, SecretScrubber, SecretStore,
+    VaultHttpClient,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,21 +51,50 @@ pub struct NodeStatusReport {
     pub daemon_running: bool,
 }
 
-struct HeadlessNoopExecutor;
-
-impl SessionExecutor for HeadlessNoopExecutor {
-    fn execute_turn(
-        &self,
-        ctx: SessionTurnContext,
-        _cancel: CancellationToken,
-    ) -> BoxFuture<'_, bs_core::Result<SessionTurnResult>> {
-        Box::pin(async move {
-            Ok(SessionTurnResult::completed(format!(
-                "headless turn acknowledged for session {}",
-                ctx.session_id
-            )))
-        })
-    }
+/// Builds the production agent runtime for a headless node: CLI harnesses in the kernel
+/// sandbox (Landlock / nono, fail closed if absent), API harnesses with vault-backed key leases,
+/// and the Core MCP server at `~/.bot-swarm/run/mcp.sock`.
+fn build_headless_agent_runtime(
+    paths: &AppPaths,
+    node_id: &NodeId,
+    db: &StorageDb,
+    world_hub: &Arc<WorldHub>,
+    policy_gate: &Arc<dyn PolicyGate>,
+    vault: &Arc<EncryptedFileVault>,
+) -> AgentRuntime {
+    let scrub_vault = Arc::clone(vault);
+    let scrubber: ScrubberProvider = Arc::new(move || {
+        // Rebuilt per turn so newly unlocked/added secrets are scrubbed; empty while locked.
+        Arc::new(
+            SecretScrubber::from_store(scrub_vault.as_ref())
+                .unwrap_or_else(|_| SecretScrubber::empty()),
+        )
+    });
+    let api = ReqwestTransport::new().ok().map(|transport| {
+        let store: Arc<dyn SecretStore> = Arc::clone(vault) as Arc<dyn SecretStore>;
+        let leases = Arc::new(SecretLeaseManager::new(store));
+        ApiHarnessDeps {
+            http_client: Arc::new(VaultHttpClient::new(
+                Arc::clone(&leases),
+                scrubber(),
+                Arc::new(transport),
+            )),
+            leases,
+        }
+    });
+    AgentRuntime::new(
+        RuntimeConfig::for_app_paths(paths),
+        RuntimeDeps {
+            node_id: node_id.clone(),
+            db: db.clone(),
+            world_hub: Arc::clone(world_hub),
+            policy_gate: Arc::clone(policy_gate),
+            scrubber,
+            sandbox: SandboxChoice::AutoDetect,
+            api,
+            runner_override: None,
+        },
+    )
 }
 
 /// Complete in-process runtime for a headless Bot Swarm node.
@@ -141,14 +175,21 @@ impl HeadlessNodeRuntime {
             .context("failed to hydrate WorldHub from storage")?;
 
         let policy_gate: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let agent_runtime =
+            build_headless_agent_runtime(&paths, &node_id, &db, &world_hub, &policy_gate, &vault);
         let session_scheduler = Arc::new(SessionScheduler::new(
             node_id.clone(),
             db.clone(),
             Arc::clone(&world_hub),
             Arc::clone(&policy_gate),
-            Arc::new(HeadlessNoopExecutor),
+            agent_runtime.executor(),
             Arc::new(WorktreeManager::new()),
         ));
+        // Binds the Core MCP socket and requeues/fails sessions interrupted by the last stop.
+        agent_runtime
+            .start(&session_scheduler, None, None)
+            .await
+            .context("failed to start agent runtime")?;
 
         let paused = Arc::new(AtomicBool::new(false));
         let trigger_scheduler = Arc::new(TriggerScheduler::new(
@@ -166,6 +207,7 @@ impl HeadlessNodeRuntime {
             Arc::clone(&world_hub),
             overlay,
         ));
+        agent_runtime.attach_approval_gate(Arc::clone(&approval_gate));
         let approval_verifier = Arc::new(SignedApprovalVerifier::new(node_id.clone(), db.clone()));
         approval_verifier
             .ensure_table()

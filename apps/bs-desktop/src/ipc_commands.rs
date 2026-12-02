@@ -210,12 +210,15 @@ pub async fn chat_send_message_impl(
         }
     };
 
-    let turn_res = state.scheduler.run_chat_turn(&sess_id, message).await?;
+    // Enqueue only (FR-S3): the reply streams to skins as `session_output_delta` /
+    // `session_turn_finished` World deltas, so this IPC call never waits on the agent.
+    // Dropping the completion receiver is fine; the turn still runs and persists its result.
+    let _completion = state.scheduler.submit_chat_turn(&sess_id, message).await?;
     Ok(ChatSendResponse {
         session_id: sess_id,
-        output_text: turn_res.output_text,
-        summary: turn_res.summary,
-        final_state: turn_res.final_state.as_str().to_owned(),
+        output_text: String::new(),
+        summary: String::new(),
+        final_state: bs_proto::SessionState::Queued.as_str().to_owned(),
     })
 }
 
@@ -942,15 +945,19 @@ pub async fn world_get_snapshot(state: State<'_, DesktopHostState>) -> Result<Wo
     Ok(world_get_snapshot_impl(state.inner()))
 }
 
-#[tauri::command]
+/// Accepts the message as `message` or `body` (the Skin SDK sends `body`) with snake_case
+/// argument names, and returns as soon as the turn is enqueued.
+#[tauri::command(rename_all = "snake_case")]
 pub async fn chat_send_message(
     state: State<'_, DesktopHostState>,
     bot_id: Option<String>,
     project_id: Option<String>,
     session_id: Option<String>,
-    message: String,
+    message: Option<String>,
+    body: Option<String>,
 ) -> Result<ChatSendResponse> {
-    chat_send_message_impl(state.inner(), bot_id, project_id, session_id, message).await
+    let text = message.or(body).unwrap_or_default();
+    chat_send_message_impl(state.inner(), bot_id, project_id, session_id, text).await
 }
 
 #[tauri::command]

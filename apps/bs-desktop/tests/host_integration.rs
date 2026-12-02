@@ -16,7 +16,7 @@ use bs_desktop::ipc_commands::{
 use bs_desktop::skin_protocol::{
     error_to_http_response, resolve_skin_request_for_window, resolve_skin_uri,
 };
-use bs_desktop::state::{DefaultDesktopExecutor, DesktopHostState, DEFAULT_SKIN_ID};
+use bs_desktop::state::{AckTestExecutor, DesktopHostState, DEFAULT_SKIN_ID};
 use bs_desktop::tray::{
     compute_tray_status, discover_available_skins, emergency_rollback_last_local_change,
     TrayAggregateStatus,
@@ -70,7 +70,7 @@ async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Resul
     let state = DesktopHostState::init_with_deps(
         paths.clone(),
         sdk_dir,
-        Arc::new(DefaultDesktopExecutor),
+        Arc::new(AckTestExecutor),
         Arc::new(MockBiometricVerifier::allow()),
     )
     .await?;
@@ -185,7 +185,7 @@ async fn biometric_denial_blocks_high_risk_exec_approval() -> Result<()> {
     let state = DesktopHostState::init_with_deps(
         paths,
         sdk_dir,
-        Arc::new(DefaultDesktopExecutor),
+        Arc::new(AckTestExecutor),
         Arc::new(MockBiometricVerifier::deny("TouchID cancelled")),
     )
     .await?;
@@ -229,7 +229,7 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
     let state = DesktopHostState::init_with_deps(
         paths.clone(),
         sdk_dir,
-        Arc::new(DefaultDesktopExecutor),
+        Arc::new(AckTestExecutor),
         Arc::new(MockBiometricVerifier::allow()),
     )
     .await?;
@@ -278,7 +278,9 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
         bot_read_workspace_impl(&state, "bot_main".to_owned(), Some("proj_demo".to_owned())).await?;
     assert_eq!(ws_view.soul_md, "# Soul");
 
-    // Chat + spawn task + WorldSnapshot check
+    // Chat + spawn task + WorldSnapshot check.
+    // chat_send_message returns right after enqueue; the reply arrives as World deltas.
+    let mut deltas = state.world_hub.subscribe();
     let chat = chat_send_message_impl(
         &state,
         Some("bot_main".to_owned()),
@@ -287,6 +289,32 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
         "Hello bot".to_owned(),
     )
     .await?;
+    assert_eq!(chat.final_state, "queued");
+    assert!(chat.output_text.is_empty());
+    let mut streamed = String::new();
+    let finished_text = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match deltas.recv().await {
+                Ok(bs_proto::WorldDelta::SessionOutputDelta {
+                    session_id, text, ..
+                }) if session_id == chat.session_id => streamed.push_str(&text),
+                Ok(bs_proto::WorldDelta::SessionTurnFinished {
+                    session_id,
+                    output_text,
+                    final_state,
+                    ..
+                }) if session_id == chat.session_id => {
+                    assert_eq!(final_state, bs_proto::SessionState::Completed);
+                    return output_text;
+                }
+                Ok(_) => {}
+                Err(err) => panic!("world delta stream closed: {err}"),
+            }
+        }
+    })
+    .await?;
+    assert!(finished_text.contains("processed"));
+    assert_eq!(streamed, finished_text);
     let task_id = session_spawn_task_impl(
         &state,
         chat.session_id.to_string(),
