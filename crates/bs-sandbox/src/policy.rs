@@ -116,6 +116,10 @@ pub struct SandboxSpec {
     /// Host services the child may use. All are off by default.
     #[serde(default)]
     pub host_services: HostServices,
+    /// With `allow_network`: limit IP traffic to the loopback interface. The child reaches
+    /// other hosts only through a proxy that listens there. Name lookups are closed too.
+    #[serde(default)]
+    pub local_network_only: bool,
 }
 
 /// Host services outside the filesystem and the network that a sandboxed child may use.
@@ -152,6 +156,8 @@ pub struct BackendCapabilities {
     pub filters_host_services: bool,
     /// Enforces [`SandboxSpec::write_denied_paths`] inside writable paths.
     pub write_denies_inside_grants: bool,
+    /// Can limit IP traffic to the loopback interface.
+    pub limits_network_to_loopback: bool,
 }
 
 impl BackendCapabilities {
@@ -160,12 +166,14 @@ impl BackendCapabilities {
         filters_unix_sockets: true,
         filters_host_services: true,
         write_denies_inside_grants: true,
+        limits_network_to_loopback: true,
     };
     /// Only path grants, the deny list and the network on/off switch are enforced.
     pub const BASIC: Self = Self {
         filters_unix_sockets: false,
         filters_host_services: false,
         write_denies_inside_grants: false,
+        limits_network_to_loopback: false,
     };
 
     /// Rules of `spec` that this backend cannot enforce (empty when the spec is fully covered).
@@ -182,6 +190,9 @@ impl BackendCapabilities {
         }
         if !spec.write_denied_paths.is_empty() && !self.write_denies_inside_grants {
             gaps.push("cannot make a path read-only inside a writable path".to_owned());
+        }
+        if spec.allow_network && spec.local_network_only && !self.limits_network_to_loopback {
+            gaps.push("cannot limit the network to the loopback interface (proxy mode)".to_owned());
         }
         gaps
     }
@@ -203,6 +214,7 @@ impl SandboxSpec {
             unix_socket_dirs: Vec::new(),
             write_denied_paths: Vec::new(),
             host_services: HostServices::default(),
+            local_network_only: false,
         }
     }
 

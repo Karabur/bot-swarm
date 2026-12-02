@@ -671,7 +671,15 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxEr
     // every `AF_UNIX` socket on the machine (Docker, the user's ssh-agent), which file rules
     // cannot close because `connect()` is not a file operation.
     lines.push(";; Network policy".to_owned());
-    if spec.allow_network {
+    if spec.allow_network && spec.local_network_only {
+        // Proxy mode: the loopback interface only. The child reaches other hosts through a
+        // proxy that listens there. No name lookups: the proxy resolves names, so a name
+        // cannot carry data out.
+        lines.push("(deny network*)".to_owned());
+        lines.push("(allow network-outbound (remote ip \"localhost:*\"))".to_owned());
+        lines.push("(allow network-inbound (local ip \"localhost:*\"))".to_owned());
+        lines.push("(allow network-bind (local ip \"localhost:*\"))".to_owned());
+    } else if spec.allow_network {
         lines.push("(allow network-outbound (remote ip \"*:*\"))".to_owned());
         lines.push("(allow network-inbound (local ip \"*:*\"))".to_owned());
         lines.push("(allow network-bind (local ip \"*:*\"))".to_owned());
