@@ -133,7 +133,10 @@ mod macos_lacontext {
              }}"
         );
 
-        match Command::new("/usr/bin/swift").args(["-e", &script]).output() {
+        match Command::new("/usr/bin/swift")
+            .args(["-e", &script])
+            .output()
+        {
             Ok(out) if out.status.success() => Ok(BiometricOutcome::Authenticated),
             Ok(out) if out.status.code() == Some(2) => Ok(BiometricOutcome::Unavailable(
                 String::from_utf8_lossy(&out.stderr).trim().to_owned(),
@@ -154,12 +157,18 @@ mod tests {
     fn biometric_requirement_triggers_on_exec_or_sudo() {
         let clean = PermissionDelta::default();
         assert!(!requires_biometric_confirmation(&clean, "Adjust CSS color"));
-        assert!(requires_biometric_confirmation(&clean, "Run sudo installer"));
+        assert!(requires_biometric_confirmation(
+            &clean,
+            "Run sudo installer"
+        ));
 
         let exec_delta = PermissionDelta {
             added_exec: vec!["/usr/bin/make".to_owned()],
             ..Default::default()
         };
-        assert!(requires_biometric_confirmation(&exec_delta, "Add build tool"));
+        assert!(requires_biometric_confirmation(
+            &exec_delta,
+            "Add build tool"
+        ));
     }
 }

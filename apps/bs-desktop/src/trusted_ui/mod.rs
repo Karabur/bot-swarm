@@ -48,11 +48,9 @@ pub fn resolve_trusted_asset(rel_path: &str, window_label: &str) -> Result<SkinA
             csp: TRUSTED_CORE_CSP,
             body: AUDIT_HTML.as_bytes().to_vec(),
         }),
-        (TRUSTED_WINDOW_APPROVAL | TRUSTED_WINDOW_PALETTE | TRUSTED_WINDOW_AUDIT, other) => {
-            Err(DesktopError::NotFound(format!(
-                "trusted core asset `{other}` not found"
-            )))
-        }
+        (TRUSTED_WINDOW_APPROVAL | TRUSTED_WINDOW_PALETTE | TRUSTED_WINDOW_AUDIT, other) => Err(
+            DesktopError::NotFound(format!("trusted core asset `{other}` not found")),
+        ),
         _ => Err(DesktopError::UntrustedWindowCaller {
             label: window_label.to_owned(),
         }),

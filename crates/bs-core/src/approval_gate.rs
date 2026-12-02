@@ -205,10 +205,9 @@ impl ApprovalGate {
             validate_rel_package_path(&ch.rel_path)?;
         }
 
-        let base = self
-            .overlay
-            .resolve(target_package_id)?
-            .ok_or_else(|| bs_plugins::PluginError::PackageNotFound(target_package_id.to_owned()))?;
+        let base = self.overlay.resolve(target_package_id)?.ok_or_else(|| {
+            bs_plugins::PluginError::PackageNotFound(target_package_id.to_owned())
+        })?;
 
         let staging_dir = StagingDir::new("bs-verify")?;
         copy_dir_recursive(&base.path, staging_dir.path())?;
@@ -261,8 +260,10 @@ impl ApprovalGate {
         }
 
         let diff_text = compute_unified_dir_diff(&base.path, staging_dir.path())?;
-        let permission_delta =
-            PermissionDelta::diff(&base.manifest.permissions, &verification.manifest.permissions);
+        let permission_delta = PermissionDelta::diff(
+            &base.manifest.permissions,
+            &verification.manifest.permissions,
+        );
 
         let req_id = ChangeReqId::new_ulid();
         let record = ChangeRequestRecord {
@@ -507,8 +508,10 @@ fn validate_rel_package_path(rel: &str) -> Result<PathBuf> {
 }
 
 fn compute_unified_dir_diff(old_dir: &Path, new_dir: &Path) -> Result<String> {
-    let old_files: HashMap<String, PathBuf> = collect_relative_files(old_dir)?.into_iter().collect();
-    let new_files: HashMap<String, PathBuf> = collect_relative_files(new_dir)?.into_iter().collect();
+    let old_files: HashMap<String, PathBuf> =
+        collect_relative_files(old_dir)?.into_iter().collect();
+    let new_files: HashMap<String, PathBuf> =
+        collect_relative_files(new_dir)?.into_iter().collect();
 
     let mut all_paths = BTreeSet::new();
     all_paths.extend(old_files.keys().cloned());
@@ -775,8 +778,12 @@ net = ["api.example.com", "docs.rs"]
         assert!(restored.contains("return `hi ${name}`"));
 
         let audit_logs = db.audit().list_audit_logs(None, None).await?;
-        assert!(audit_logs.iter().any(|a| a.action_kind == "approval_gate.approve"));
-        assert!(audit_logs.iter().any(|a| a.action_kind == "approval_gate.reject"));
+        assert!(audit_logs
+            .iter()
+            .any(|a| a.action_kind == "approval_gate.approve"));
+        assert!(audit_logs
+            .iter()
+            .any(|a| a.action_kind == "approval_gate.reject"));
         Ok(())
     }
 }

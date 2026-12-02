@@ -13,9 +13,8 @@ use bs_core::{
 use bs_plugins::overlay::{collect_relative_files, compute_dir_tree_hash};
 use bs_plugins::{
     check_upgrade_status, import_zip, retire_local_override, CatalogDescriptor, CatalogItem,
-    DiffSanitizer, ExtensionKind, ExtensionManifest, GitHubPrClient, PackageLayer,
-    PermissionDelta, RedactionFinding, SettingFieldSchema, UpgradeStatus, UpstreamPrRequest,
-    UpstreamPrResult,
+    DiffSanitizer, ExtensionKind, ExtensionManifest, GitHubPrClient, PackageLayer, PermissionDelta,
+    RedactionFinding, SettingFieldSchema, UpgradeStatus, UpstreamPrRequest, UpstreamPrResult,
 };
 use bs_proto::{
     BotId, BotManifest, ChangeReqId, ProjectId, ProjectManifest, SessionId, SessionKind,
@@ -318,7 +317,10 @@ async fn resolve_session_worktree(
     let wt_path = rec.worktree_path.as_ref().ok_or_else(|| {
         DesktopError::InvalidArgument(format!("session `{sid}` has no isolated worktree"))
     })?;
-    let wt_branch = rec.worktree_branch.clone().unwrap_or_else(|| "HEAD".to_owned());
+    let wt_branch = rec
+        .worktree_branch
+        .clone()
+        .unwrap_or_else(|| "HEAD".to_owned());
     let bot_id = rec.bot_id.clone().unwrap_or_else(|| BotId::new("bot_main"));
     let repo_root = resolve_repo_root_for_session(state, sid).await?;
 
@@ -520,7 +522,8 @@ pub async fn bot_save_workspace_impl(
 
     let ws_paths = init_bot_workspace(&bot_dir, &normalized_manifest, &soul_md, &agents_md).await?;
     // Auto-trust `bot.toml` SHA-256 hash when saved via desktop UI (`SEC-S2`).
-    let sha256 = ConfigTrustVerifier::trust_file(&state.db, &ws_paths.bot_toml(), "desktop_ui").await?;
+    let sha256 =
+        ConfigTrustVerifier::trust_file(&state.db, &ws_paths.bot_toml(), "desktop_ui").await?;
 
     let now_ms = now_ms_i64();
     state
@@ -746,7 +749,12 @@ pub async fn package_list_all_impl(state: &DesktopHostState) -> Result<Vec<Packa
     let mut out = Vec::with_capacity(pkgs.len());
     for pkg in pkgs {
         let upgrade_status = check_upgrade_status(&state.overlay, &pkg.id, &[])?;
-        let has_snapshots = !state.db.packages().list_snapshots(&pkg.id).await?.is_empty();
+        let has_snapshots = !state
+            .db
+            .packages()
+            .list_snapshots(&pkg.id)
+            .await?
+            .is_empty();
         out.push(PackageInfoView {
             id: pkg.id,
             name: pkg.manifest.name,
@@ -839,7 +847,11 @@ pub async fn package_submit_upstream_pr_impl(
     let pr_result = if !input.dry_run {
         if let Some(token) = input.github_access_token.filter(|t| !t.trim().is_empty()) {
             let client = GitHubPrClient::new()?;
-            Some(client.submit_pr_over_https(&token, &sanitized_request).await?)
+            Some(
+                client
+                    .submit_pr_over_https(&token, &sanitized_request)
+                    .await?,
+            )
         } else {
             None
         }
@@ -1005,10 +1017,7 @@ pub async fn session_steer(
 }
 
 #[tauri::command]
-pub async fn session_cancel(
-    state: State<'_, DesktopHostState>,
-    session_id: String,
-) -> Result<()> {
+pub async fn session_cancel(state: State<'_, DesktopHostState>, session_id: String) -> Result<()> {
     session_cancel_impl(state.inner(), session_id).await
 }
 
@@ -1043,7 +1052,15 @@ pub async fn catalog_launch(
     bot_id: Option<String>,
     params: Option<serde_json::Value>,
 ) -> Result<SessionId> {
-    catalog_launch_impl(state.inner(), catalog_id, item_id, project_id, bot_id, params).await
+    catalog_launch_impl(
+        state.inner(),
+        catalog_id,
+        item_id,
+        project_id,
+        bot_id,
+        params,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1110,7 +1127,9 @@ pub async fn skin_set_hit_regions(
 }
 
 #[tauri::command]
-pub async fn skin_list_available(state: State<'_, DesktopHostState>) -> Result<Vec<SkinDescriptor>> {
+pub async fn skin_list_available(
+    state: State<'_, DesktopHostState>,
+) -> Result<Vec<SkinDescriptor>> {
     skin_list_available_impl(state.inner())
 }
 
@@ -1154,12 +1173,8 @@ pub async fn package_rollback(
     let res = package_rollback_impl(state.inner(), &package_id).await?;
     if state.active_skin_id() == package_id {
         let manifest = state.resolve_skin_manifest(&package_id)?;
-        let _ = open_or_recreate_main_skin_window(
-            &app,
-            manifest.as_ref(),
-            &state.hit_test_state,
-            None,
-        );
+        let _ =
+            open_or_recreate_main_skin_window(&app, manifest.as_ref(), &state.hit_test_state, None);
     }
     Ok(res)
 }
