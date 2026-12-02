@@ -50,6 +50,46 @@ Prerequisites: Rust (rustup; the toolchain is pinned in `rust-toolchain.toml`) a
 
 This is a local developer flow. Distribution to other machines needs a signed remote updater (`tauri-plugin-updater` with Ed25519 keys and an update server) and Apple notarization. That is follow-up work for `T7.5`.
 
+## Signing in to providers
+
+Bots run agent CLIs (`claude`, `codex`, `agy`) inside the OS kernel sandbox. The sandbox blocks your personal CLI logins (`~/.claude`, `~/.codex`, `~/.gemini`, …) and the macOS Keychain. So Bot Swarm keeps its own credential for each provider and gives only that credential to the sandboxed CLI:
+
+| Provider | Sign-in methods | Where the credential lives | What the CLI gets |
+| :--- | :--- | :--- | :--- |
+| `claude` | Sign in with Claude (runs `claude setup-token` for you), paste a `claude setup-token` token, or paste an Anthropic API key | Bot Swarm's Keychain items (desktop) or the encrypted vault (headless) | `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` (environment, never argv), `CLAUDE_CONFIG_DIR=~/.bot-swarm/providers/claude/config` |
+| `codex` | ChatGPT in the browser, ChatGPT device code, or an OpenAI API key | `~/.bot-swarm/providers/codex/home/auth.json` (file storage) | `CODEX_HOME` pointing at that directory |
+| `agy` | Google (paste-code sign-in) or a Gemini API key | `~/.bot-swarm/providers/agy/home` (file storage), or the key in the Keychain/vault | `HOME` pointing at that directory, `GEMINI_API_KEY` for a key |
+| `anthropic`, `openai`, `gemini` | API key | Keychain/vault under the names `anthropic`, `openai`, `gemini` | Leased to `api:*` harnesses; a Bot must list the name in `allowed_secrets` |
+
+- Sign-in commands run outside the sandbox (they open a browser and receive the OAuth callback), with an app-owned `HOME`/config directory, a 15-minute limit, and redacted output.
+- A turn whose provider is not signed in fails with "Sign in to … in Bot Swarm → Providers & Sign-in".
+- Credentials of the host environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, …) are removed from the CLI's environment. The injected credential is redacted from the CLI's output.
+- CLI harness credentials do not need `allowed_secrets`: the harness in the user-approved, hash-pinned `bot.toml` is the grant. `allowed_secrets` still controls `api:*` keys and other secrets (`SEC-S1`).
+- Because turns are headless, `claude` runs with `--permission-mode bypassPermissions` and `agy` with `--dangerously-skip-permissions`. Bot Swarm adds these flags only when the CLI runs inside the kernel sandbox. Without a sandbox, the turn does not run.
+- Sign-in and sign-out events go to the audit log (no secrets).
+
+**Desktop.** Open the tray menu and click **Providers & Sign-in…**. Skins can open the same window (`providers_open_window`), but only this Core window can see status or start a sign-in.
+
+**Headless.** Unseal the vault first. The sign-in runs in your terminal, then the daemon stores the credential in the vault:
+
+```sh
+bot-swarm-daemon provider status
+bot-swarm-daemon provider login claude                      # claude setup-token flow
+bot-swarm-daemon provider login claude --method paste-token
+bot-swarm-daemon provider login codex --method device-code
+bot-swarm-daemon provider logout claude
+```
+
+**Verify Claude end to end (desktop).**
+
+1. Run `./run.sh` (or `./run.sh --restart` if Bot Swarm is running).
+2. In the tray menu, click **Providers & Sign-in…**.
+3. In the **Claude Code (claude)** row, select **Sign in with Claude (subscription)** and click **Sign in**.
+4. Sign in in the browser. If the browser shows a code, paste it into the field and click **Submit**.
+5. Make sure that the row shows **signed in**.
+6. Send a chat message to a Bot whose `bot.toml` has `harness = "claude"` (for example, the sample **Code Reviewer** Bot).
+7. Make sure that the Bot replies. If the turn fails with an authentication error, sign in again.
+
 ## Rollout Roadmap (User-Specified)
 
 1. **Phase 1 — macOS Desktop + Core Foundation:** Native Rust GUI + background daemon, persistent Bots with user-editable workspaces (`SOUL.md`, `AGENTS.md`, `memory`), typed concurrent sessions (`chat` spawning parallel focused `task`s + event-driven `automation`s), recursive ad-hoc subagents, many-to-many group chat, composable Project Context connectors, Default Skin built 100% from the **Skin SDK**, built-in **Deterministic Workflows**, macOS Keychain + host secret placeholders, deterministic Core approval gate, and **`nono`** CLI sandbox spike (with separate-OS-user fallback).
