@@ -130,6 +130,7 @@ async fn setup_db(tmp: &Path, harness: &str) -> Result<(AppPaths, StorageDb, Pat
                 max_concurrent_sessions: 2,
                 triggers: Vec::new(),
                 allowed_secrets: Vec::new(),
+                cli_mode: None,
             },
             trust_status: StoredTrustStatus::Trusted,
             paused: false,

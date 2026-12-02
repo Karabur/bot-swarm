@@ -732,6 +732,7 @@ mod tests {
                     max_concurrent_sessions: 4,
                     triggers: Vec::new(),
                     allowed_secrets: Vec::new(),
+                    cli_mode: None,
                 },
                 trust_status: StoredTrustStatus::Trusted,
                 paused: false,

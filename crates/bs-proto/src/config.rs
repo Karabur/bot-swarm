@@ -95,6 +95,44 @@ pub struct BotManifest {
     /// Names of Vault secrets this Bot is permitted to lease via placeholders.
     #[serde(default)]
     pub allowed_secrets: Vec<String>,
+    /// How this Bot's CLI harness handles its own permission prompts inside the kernel sandbox.
+    /// `None` uses the node default from Settings (full access unless changed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_mode: Option<CliMode>,
+}
+
+/// How a CLI harness (`claude`, `codex`, `agy`) treats its own permission prompts.
+///
+/// The OS kernel sandbox (`nono` / Seatbelt / Landlock) is the security boundary for every CLI
+/// turn. Inside it, the CLI runs with full access by default, because turns are headless and
+/// cannot answer interactive permission prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliMode {
+    /// Skip the CLI's own permission prompts and inner sandbox (only inside the kernel sandbox).
+    #[default]
+    FullAccess,
+    /// Keep the CLI's default permission behavior (prompts may block or deny tool calls).
+    CliDefault,
+}
+
+impl CliMode {
+    /// The `snake_case` name used in `bot.toml`, `state.db`, and the Settings UI.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullAccess => "full_access",
+            Self::CliDefault => "cli_default",
+        }
+    }
+
+    /// Parses `full_access` / `cli_default` (also accepts `-` instead of `_`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().replace('-', "_").as_str() {
+            "full_access" => Some(Self::FullAccess),
+            "cli_default" => Some(Self::CliDefault),
+            _ => None,
+        }
+    }
 }
 
 /// Sleep/wake catch-up behavior for missed timer triggers.

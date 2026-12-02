@@ -5,6 +5,7 @@ pub mod bots;
 pub mod group_chat;
 pub mod packages;
 pub mod projects;
+pub mod sandbox_policy;
 pub mod sessions;
 pub mod workflows;
 
@@ -15,6 +16,10 @@ pub use packages::{
     ChangeRequestRecord, ChangeRequestStatus, PackageSnapshotRecord, PackagesRepo, PluginKvRecord,
 };
 pub use projects::{ProjectRecord, ProjectsRepo};
+pub use sandbox_policy::{
+    default_user_deny_seed, normalize_deny_path, DefaultDenyEntry, DenyUpsert, SandboxDenyRecord,
+    SandboxPolicyRepo, DENY_ORIGIN_SEED, DENY_ORIGIN_USER,
+};
 pub use sessions::{NewSessionEvent, SessionEventRecord, SessionRecord, SessionsRepo};
 pub use workflows::{TimerCursorRecord, WorkflowRunRecord, WorkflowStepRecord, WorkflowsRepo};
 

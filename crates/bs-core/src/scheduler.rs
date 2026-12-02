@@ -1882,6 +1882,7 @@ mod tests {
                 max_concurrent_sessions: 2,
                 triggers: Vec::new(),
                 allowed_secrets: Vec::new(),
+                cli_mode: None,
             },
             None,
         );
@@ -2035,6 +2036,7 @@ mod tests {
             max_concurrent_sessions: 2,
             triggers: Vec::new(),
             allowed_secrets: Vec::new(),
+            cli_mode: None,
         };
         init_bot_workspace(
             &bot_dir,

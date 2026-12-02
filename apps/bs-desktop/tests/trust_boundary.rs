@@ -81,6 +81,7 @@ fn bot_manifest_with_timer(name: &str) -> BotManifest {
             },
         }],
         allowed_secrets: Vec::new(),
+        cli_mode: None,
     }
 }
 
