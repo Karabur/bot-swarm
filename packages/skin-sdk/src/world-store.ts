@@ -11,6 +11,7 @@ import type {
   ProjectId,
   SessionId,
   SessionKind,
+  SessionTurnView,
   SubagentTreeNode,
   WorldBot,
   WorldDelta,
@@ -22,6 +23,8 @@ import type {
 } from "./types.js";
 
 const MAX_RECENT_FLOWS = 250;
+/** Live turns retained per session for streaming chat rendering. */
+const MAX_TURNS_PER_SESSION = 50;
 
 export interface SessionFilter {
   projectId?: ProjectId;
@@ -45,6 +48,7 @@ export class WorldStore {
   private subagents = new Map<string, WorldSubagent>();
   private recentFlows: FlowEdge[] = [];
   private approvals = new Map<string, ApprovalRequestState>();
+  private turns = new Map<SessionId, SessionTurnView[]>();
   private powerThrottle: PowerThrottleEvent = { target_fps: 60 };
   private generatedAtMs = 0;
   private listeners = new Set<() => void>();
@@ -199,6 +203,27 @@ export class WorldStore {
         });
         break;
       }
+      case "session_output_delta": {
+        const turn = this.ensureTurn(delta.session_id, delta.turn_id);
+        if (delta.channel === "assistant") {
+          // Each chunk is a whole harness message; separate consecutive messages.
+          turn.assistant_text = turn.assistant_text
+            ? `${turn.assistant_text}\n\n${delta.text}`
+            : delta.text;
+        } else {
+          turn.thinking_text = turn.thinking_text
+            ? `${turn.thinking_text}\n${delta.text}`
+            : delta.text;
+        }
+        break;
+      }
+      case "session_turn_finished": {
+        const turn = this.ensureTurn(delta.session_id, delta.turn_id);
+        turn.finished = true;
+        turn.final_state = delta.final_state;
+        turn.assistant_text = delta.output_text;
+        break;
+      }
       case "approval_resolved": {
         const existing = this.approvals.get(delta.change_req_id);
         if (existing) {
@@ -222,6 +247,39 @@ export class WorldStore {
       }
     }
     this.emit();
+  }
+
+  private ensureTurn(sessionId: SessionId, turnId: string): SessionTurnView {
+    const list = this.turns.get(sessionId) ?? [];
+    let turn = list.find((t) => t.turn_id === turnId);
+    if (!turn) {
+      turn = {
+        session_id: sessionId,
+        turn_id: turnId,
+        assistant_text: "",
+        thinking_text: "",
+        finished: false,
+        started_at_ms: Date.now(),
+      };
+      list.push(turn);
+      if (list.length > MAX_TURNS_PER_SESSION) {
+        list.splice(0, list.length - MAX_TURNS_PER_SESSION);
+      }
+      this.turns.set(sessionId, list);
+    }
+    return turn;
+  }
+
+  /** Live and finished agent turns of `sessionId`, oldest first (streamed via deltas). */
+  getSessionTurns(sessionId: SessionId): SessionTurnView[] {
+    return (this.turns.get(sessionId) ?? []).map((t) => ({ ...t }));
+  }
+
+  /** The most recent turn of `sessionId`, if any delta has been received for it. */
+  getLatestTurn(sessionId: SessionId): SessionTurnView | undefined {
+    const list = this.turns.get(sessionId);
+    const last = list?.[list.length - 1];
+    return last ? { ...last } : undefined;
   }
 
   getSnapshot(): WorldSnapshot {

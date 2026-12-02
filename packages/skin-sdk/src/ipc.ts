@@ -104,9 +104,18 @@ export interface ChatSendMessageArgs {
   body: string;
 }
 
+/**
+ * Returned as soon as the chat turn is enqueued. The reply streams afterwards as
+ * `session_output_delta` / `session_turn_finished` World deltas (see `WorldStore.getSessionTurns`).
+ */
 export interface ChatSendResult {
   session_id: SessionId;
-  message: ChatMessage;
+  /** Session state at enqueue time (`"queued"`). */
+  final_state?: string;
+  output_text?: string;
+  summary?: string;
+  message?: ChatMessage;
+  /** Legacy synchronous reply (older hosts only). */
   reply?: ChatMessage | null;
 }
 

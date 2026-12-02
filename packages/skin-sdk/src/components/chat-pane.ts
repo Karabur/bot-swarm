@@ -404,6 +404,52 @@ export class BsChatPane extends BsElement {
     this.render();
   }
 
+  /** Mirrors streamed agent turns of the active DM session into the message list. */
+  protected onStoreUpdate(): void {
+    this.syncStreamingTurns();
+    this.render();
+  }
+
+  private syncStreamingTurns(): void {
+    if (this._mode !== "dm" || !this._sessionId) return;
+    const turns = this.store.getSessionTurns(this._sessionId);
+    if (turns.length === 0) return;
+    const botName = this.resolveActiveBot()?.name ?? this._botId ?? "Bot";
+    let changed = false;
+    const next = [...this._messages];
+    for (const turn of turns) {
+      const msgId = `turn_${turn.turn_id}`;
+      const failed = turn.final_state === "failed" || turn.final_state === "cancelled";
+      const body =
+        turn.assistant_text ||
+        (turn.finished ? "" : turn.thinking_text ? "_Thinking…_" : "");
+      const msg: ChatMessage = {
+        msg_id: msgId,
+        sender_kind: failed ? "system" : "bot",
+        sender_id: this._botId ?? "bot",
+        sender_name: failed ? `${botName} (${turn.final_state})` : botName,
+        body,
+        created_at_ms: turn.started_at_ms,
+        streaming: !turn.finished,
+      };
+      const idx = next.findIndex((m) => m.msg_id === msgId);
+      if (idx === -1) {
+        next.push(msg);
+        changed = true;
+      } else if (
+        next[idx].body !== msg.body ||
+        next[idx].streaming !== msg.streaming ||
+        next[idx].sender_name !== msg.sender_name
+      ) {
+        next[idx] = msg;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this._messages = next;
+    }
+  }
+
   appendTaskCallback(cb: TaskCallbackEvent): void {
     this.addMessage({
       msg_id: `cb_${cb.task_session_id}_${Date.now()}`,
@@ -498,9 +544,12 @@ export class BsChatPane extends BsElement {
           body,
         });
         this._sessionId = res.session_id;
+        // Replies normally stream in as `session_output_delta` / `session_turn_finished`
+        // World deltas (rendered via `onStoreUpdate`); older hosts may still return `reply`.
         if (res.reply) {
           this._messages = [...this._messages, res.reply];
         }
+        this.syncStreamingTurns();
       }
       this.emitEvent("bs-message-sent", { body, mode: this._mode });
     } catch (err) {
@@ -557,6 +606,11 @@ export class BsChatPane extends BsElement {
   }
 
   protected render(): void {
+    const prevInput = this.root.querySelector<HTMLTextAreaElement>(
+      '[data-field="chat-input"]',
+    );
+    const hadFocus = !!prevInput && this.root.activeElement === prevInput;
+    const caret = prevInput?.selectionStart ?? this.draft.length;
     clearElement(this.bodyEl);
     const panel = el("div", { className: "bs-panel bs-chat-shell" });
     const activeBot = this.resolveActiveBot();
@@ -854,5 +908,9 @@ export class BsChatPane extends BsElement {
 
     // Keep latest message scrolled into view
     scrollArea.scrollTop = scrollArea.scrollHeight;
+    if (hadFocus) {
+      input.focus();
+      input.setSelectionRange(caret, caret);
+    }
   }
 }

@@ -692,4 +692,64 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
       ]),
     );
   });
+  it("streams the bot reply into <bs-chat-pane> from World deltas after an enqueue-only send", async () => {
+    transport.onInvoke("chat_send_message", () => ({
+      session_id: "sess_stream_1",
+      output_text: "",
+      summary: "",
+      final_state: "queued",
+    }));
+    transport.onInvoke("world_get_snapshot", () => createSampleSnapshot());
+    await store.connect();
+
+    const chat = new BsChatPane();
+    chat.store = store;
+    chat.client = client;
+    chat.mode = "dm";
+    chat.botId = "bot_main";
+    chat.projectId = "proj_acme";
+    document.body.appendChild(chat);
+
+    const input = chat.shadowRoot?.querySelector<HTMLTextAreaElement>(
+      '[data-field="chat-input"]',
+    );
+    if (!input) throw new Error("missing input");
+    input.value = "Summarize status";
+    input.dispatchEvent(new Event("input"));
+    chat.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-action="send-chat"]')
+      ?.click();
+    await vi.waitFor(() => {
+      expect(chat.sessionId).toBe("sess_stream_1");
+    });
+
+    transport.emitEvent("bs://world-delta", {
+      type: "session_output_delta",
+      session_id: "sess_stream_1",
+      turn_id: "turn_1",
+      channel: "assistant",
+      text: "Partial **answer**",
+    });
+    await vi.waitFor(() => {
+      const bot = chat.shadowRoot?.querySelector('[data-msg-id="turn_turn_1"]');
+      expect(bot?.textContent).toContain("Partial");
+      expect(bot?.textContent).toContain("generating");
+    });
+
+    transport.emitEvent("bs://world-delta", {
+      type: "session_turn_finished",
+      session_id: "sess_stream_1",
+      turn_id: "turn_1",
+      final_state: "completed",
+      output_text: "Final answer",
+    });
+    await vi.waitFor(() => {
+      const bot = chat.shadowRoot?.querySelector('[data-msg-id="turn_turn_1"]');
+      expect(bot?.textContent).toContain("Final answer");
+      expect(bot?.textContent).not.toContain("generating");
+    });
+    // Exactly one user message and one bot turn.
+    expect(chat.shadowRoot?.querySelectorAll(".bs-msg").length).toBe(2);
+    store.disconnect();
+  });
 });
