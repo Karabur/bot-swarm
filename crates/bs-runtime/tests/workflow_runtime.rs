@@ -499,6 +499,7 @@ async fn mcp_workflow_list_and_run() -> Result<()> {
         session_id: chat.clone(),
         session_kind: SessionKind::Chat,
         trigger_provenance: TriggerProvenance::UserInteractive,
+        subagent_id: None,
     };
     let call = |name: &str, args: serde_json::Value| CallToolParams {
         name: name.to_owned(),

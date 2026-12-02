@@ -2,7 +2,7 @@
 
 use crate::error::Result;
 use bs_mcp::McpSessionPrincipal;
-use bs_proto::{ActivityKind, SessionState, SubagentId, WorldSubagent};
+use bs_proto::{ActivityKind, SessionState, SubagentId, TokenUsage, WorldSubagent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -94,10 +94,31 @@ impl HarnessCancelToken {
 }
 
 /// Normalized live telemetry events emitted by both Native API and CLI harnesses into the World Graph.
+///
+/// Text arrives in two forms:
+/// - Whole messages: [`HarnessEvent::ThinkingDelta`] (one complete thinking block) and
+///   [`HarnessEvent::AssistantMessage`] (one complete assistant message).
+/// - Token deltas: [`HarnessEvent::ThinkingTextDelta`] and [`HarnessEvent::AssistantTextDelta`].
+///   Consecutive deltas of one channel join with no separator. Any other event (a tool call, a
+///   whole message) ends the current streamed message.
+///
+/// A harness that streamed a message as deltas still ends it with an `AssistantMessage` that
+/// holds the same text, so consumers that ignore deltas lose nothing. Consumers that render
+/// deltas skip that repeat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HarnessEvent {
     ThinkingDelta(String),
+    /// Streamed chunk of thinking text (continues the previous chunk).
+    ThinkingTextDelta(String),
+    /// Streamed chunk of assistant text (continues the previous chunk).
+    AssistantTextDelta(String),
+    /// Tokens used by one provider request (API harnesses) or one CLI run (CLI harnesses).
+    TokenUsage {
+        /// Model that used the tokens, when known.
+        model: Option<String>,
+        usage: TokenUsage,
+    },
     ToolStarted {
         call_id: String,
         tool_name: String,

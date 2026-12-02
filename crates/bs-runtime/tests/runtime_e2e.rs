@@ -356,6 +356,129 @@ fn streaming_runner() -> Arc<ScriptedRunner> {
     }))
 }
 
+fn delta_runner() -> Arc<ScriptedRunner> {
+    ScriptedRunner::new(Box::new(|_req, tx, _cancel| {
+        Box::pin(async move {
+            let usage = |input, output| bs_proto::TokenUsage {
+                input_tokens: input,
+                output_tokens: output,
+                ..bs_proto::TokenUsage::default()
+            };
+            let events = [
+                HarnessEvent::ThinkingTextDelta("plan".to_owned()),
+                HarnessEvent::ThinkingTextDelta("ning".to_owned()),
+                HarnessEvent::AssistantTextDelta("Hel".to_owned()),
+                HarnessEvent::TokenUsage {
+                    model: Some("model-a".to_owned()),
+                    usage: usage(10, 2),
+                },
+                HarnessEvent::AssistantTextDelta("lo there".to_owned()),
+                HarnessEvent::TokenUsage {
+                    model: Some("model-a".to_owned()),
+                    usage: usage(5, 1),
+                },
+                HarnessEvent::TokenUsage {
+                    model: None,
+                    usage: usage(1, 1),
+                },
+                // Repeats the streamed text: must not be shown twice.
+                HarnessEvent::AssistantMessage("Hello there".to_owned()),
+            ];
+            for ev in events {
+                let _ = tx.send(ev).await;
+            }
+            Ok(TurnOutcome {
+                final_message: "Hello there".to_owned(),
+                external_session_id: None,
+                tool_calls_executed: 0,
+                cancelled: false,
+            })
+        })
+    }))
+}
+
+#[tokio::test]
+async fn streamed_deltas_are_not_duplicated_and_token_usage_is_recorded() -> Result<()> {
+    let env = start_env(EnvOptions {
+        runner: Some(delta_runner() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let mut rx = env.world_hub.subscribe();
+
+    let done = env
+        .scheduler
+        .submit_chat_turn(&chat, "hi".to_owned())
+        .await?;
+    let (deltas, final_state, output) = collect_turn(&mut rx, &chat).await?;
+    assert_eq!(final_state, SessionState::Completed);
+    assert_eq!(output, "Hello there");
+    done.await??;
+
+    let chunks: Vec<(SessionOutputChannel, String, bool)> = deltas
+        .iter()
+        .filter_map(|d| match d {
+            WorldDelta::SessionOutputDelta {
+                session_id,
+                channel,
+                text,
+                continuation,
+                ..
+            } if *session_id == chat => Some((*channel, text.clone(), *continuation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        chunks,
+        vec![
+            (SessionOutputChannel::Thinking, "plan".to_owned(), false),
+            (SessionOutputChannel::Thinking, "ning".to_owned(), true),
+            (SessionOutputChannel::Assistant, "Hel".to_owned(), false),
+            (SessionOutputChannel::Assistant, "lo there".to_owned(), true),
+        ]
+    );
+
+    // Live total in the World Graph, kept after the scheduler's final session update.
+    let expected_total = bs_proto::TokenUsage {
+        input_tokens: 16,
+        output_tokens: 4,
+        ..bs_proto::TokenUsage::default()
+    };
+    let snapshot = env.world_hub.snapshot();
+    let session = snapshot
+        .sessions
+        .iter()
+        .find(|s| s.id == chat)
+        .ok_or_else(|| anyhow!("session missing from snapshot"))?;
+    assert_eq!(session.token_usage, Some(expected_total));
+
+    // Stored per turn and model.
+    let rows = env.db.token_usage().list_for_session(&chat).await?;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.bot_id == Some(BotId::new(BOT))));
+    assert!(rows.iter().all(|r| r.harness == "cli:claude"));
+    let model_a = rows
+        .iter()
+        .find(|r| r.model.as_deref() == Some("model-a"))
+        .ok_or_else(|| anyhow!("model-a row missing"))?;
+    assert_eq!(model_a.usage.input_tokens, 15);
+    assert_eq!(model_a.usage.output_tokens, 3);
+    assert_eq!(rows[0].turn_id, rows[1].turn_id);
+
+    // A fresh hub hydrated from storage shows the same total.
+    let hydrated = WorldHub::with_local_node_id(NodeId::new("node_hydrate"));
+    hydrated.hydrate_from_storage(&env.db).await?;
+    let restored = hydrated
+        .snapshot()
+        .sessions
+        .into_iter()
+        .find(|s| s.id == chat)
+        .and_then(|s| s.token_usage);
+    assert_eq!(restored, Some(expected_total));
+    Ok(())
+}
+
 #[tokio::test]
 async fn harness_events_stream_as_world_deltas_and_resume_next_turn() -> Result<()> {
     let runner = streaming_runner();
@@ -1242,6 +1365,7 @@ async fn core_mcp_backend_maps_tools_onto_core_services() -> Result<()> {
         session_id: chat.clone(),
         session_kind: SessionKind::Chat,
         trigger_provenance: TriggerProvenance::UserInteractive,
+        subagent_id: None,
     };
     let call = |name: &str, args: serde_json::Value| CallToolParams {
         name: name.to_owned(),
@@ -1347,17 +1471,6 @@ async fn core_mcp_backend_maps_tools_onto_core_services() -> Result<()> {
     )
     .await?;
     assert!(res.is_error);
-
-    // Unmapped tools return a clear error.
-    let res = dispatch_tool_call(
-        backend.as_ref(),
-        &policy,
-        &principal,
-        call("subagent.status", serde_json::json!({})),
-    )
-    .await?;
-    assert!(res.is_error);
-    assert!(format!("{res:?}").contains("not available on this node"));
 
     // `workflow.run` is mapped: an unknown workflow is refused with the reason.
     let res = dispatch_tool_call(
@@ -1542,6 +1655,7 @@ async fn a_granted_folder_restarts_the_turn_with_the_new_access() -> Result<()> 
         session_id: task.clone(),
         session_kind: SessionKind::Task,
         trigger_provenance: TriggerProvenance::UserInteractive,
+        subagent_id: None,
     };
     let tools = bs_mcp::list_tools_for_principal(backend.as_ref(), &principal);
     assert!(tools.iter().any(|t| t.name == "access.request"));

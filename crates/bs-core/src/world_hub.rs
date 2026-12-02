@@ -3,8 +3,8 @@
 use crate::error::Result;
 use bs_proto::{
     ActivityKind, BotId, BotState, ChangeReqId, DagStepView, FlowEdge, NodeId, ProjectId,
-    SessionId, SessionKind, SessionOutputChannel, SessionState, SubagentId, WorldBot, WorldDelta,
-    WorldEntity, WorldEntityKind, WorldNode, WorldProject, WorldSession, WorldSnapshot,
+    SessionId, SessionKind, SessionOutputChannel, SessionState, SubagentId, TokenUsage, WorldBot,
+    WorldDelta, WorldEntity, WorldEntityKind, WorldNode, WorldProject, WorldSession, WorldSnapshot,
     WorldSubagent,
 };
 use bs_storage::{StorageDb, StoredTrustStatus};
@@ -75,6 +75,7 @@ impl WorldHub {
         let projects = db.projects().list_projects().await?;
         let bots = db.bots().list_all_bots().await?;
         let sessions = db.sessions().list_sessions(None, None).await?;
+        let mut usage_totals = db.token_usage().session_totals().await?;
 
         let mut guard = self
             .state
@@ -132,6 +133,7 @@ impl WorldHub {
                 progress: None,
                 complexity: None,
                 dag_steps: Vec::new(),
+                token_usage: usage_totals.remove(&rec.session_id),
                 created_at_ms: rec.created_at_ms.max(0) as u64,
                 updated_at_ms: rec.updated_at_ms.max(0) as u64,
             };
@@ -222,9 +224,9 @@ impl WorldHub {
     /// Inserts or updates a [`WorldSession`], updates the owning Bot's aggregate state if present,
     /// and broadcasts the corresponding [`WorldDelta`]s in linearizable order.
     ///
-    /// An update without workflow progress (`dag_steps` empty, `progress` unset) keeps the
-    /// progress already known for the session, so state changes made by the scheduler do not
-    /// erase a workflow's DAG.
+    /// An incoming session keeps what is already known for it when it does not carry it: the
+    /// workflow DAG (`dag_steps` empty, `progress` unset) and `token_usage`. So state updates
+    /// built from storage records do not erase a workflow's DAG or reset the usage counter.
     pub fn upsert_session(&self, mut session: WorldSession) {
         let mut guard = self
             .state
@@ -236,6 +238,9 @@ impl WorldHub {
             }
             if session.progress.is_none() {
                 session.progress = existing.progress;
+            }
+            if session.token_usage.is_none() {
+                session.token_usage = existing.token_usage;
             }
         }
         let bot_id = session.bot_id.clone();
@@ -401,13 +406,39 @@ impl WorldHub {
         turn_id: &str,
         channel: SessionOutputChannel,
         text: String,
+        continuation: bool,
     ) {
         let _ = self.deltas_tx.send(WorldDelta::SessionOutputDelta {
             session_id: session_id.clone(),
             turn_id: turn_id.to_owned(),
             channel,
             text,
+            continuation,
         });
+    }
+
+    /// Adds `usage` to the running token total of a session and broadcasts the upsert.
+    /// Returns `false` when the session is unknown.
+    pub fn add_session_token_usage(&self, session_id: &SessionId, usage: TokenUsage) -> bool {
+        if usage.is_empty() {
+            return true;
+        }
+        let current = {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.sessions.get(session_id).cloned()
+        };
+        let Some(mut session) = current else {
+            return false;
+        };
+        let mut total = session.token_usage.unwrap_or_default();
+        total += usage;
+        session.token_usage = Some(total);
+        session.updated_at_ms = now_ms_u64();
+        self.upsert_session(session);
+        true
     }
 
     /// Broadcasts a transient [`WorldDelta::SessionTurnFinished`] event.
@@ -829,6 +860,7 @@ mod tests {
                     progress: Some(0.5),
                     complexity: Some(2),
                     dag_steps: Vec::new(),
+                    token_usage: None,
                     created_at_ms: now,
                     updated_at_ms: now,
                 });
@@ -891,6 +923,7 @@ mod tests {
             progress: None,
             complexity: None,
             dag_steps: Vec::new(),
+            token_usage: None,
             created_at_ms: 100,
             updated_at_ms: 100,
         });
@@ -933,6 +966,7 @@ mod tests {
                 progress: None,
                 complexity: None,
                 dag_steps: Vec::new(),
+                token_usage: None,
                 created_at_ms: 10,
                 updated_at_ms: 10,
             });

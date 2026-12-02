@@ -6,7 +6,9 @@
 //! is restricted to sessions of the caller's own Bot.
 
 use crate::runtime::RuntimeShared;
-use bs_core::{slug_from_bot_id, GroupChatPost, ProposedFileChange, SenderKind, SessionScheduler};
+use bs_core::{
+    slug_from_bot_id, GroupChatPost, PostOptions, ProposedFileChange, SenderKind, SessionScheduler,
+};
 use bs_mcp::{
     AppRequestChangeParams, BoxFuture, CallToolResult, ContextListMountsParams, ContextReadParams,
     ContextSearchParams, CoreMcpBackend, GroupChatAckParams, GroupChatPostParams,
@@ -150,12 +152,6 @@ pub(crate) fn fail(msg: impl std::fmt::Display) -> CallToolResult {
 
 pub(crate) fn json_result(value: &Value) -> std::result::Result<CallToolResult, CallToolResult> {
     CallToolResult::json(value).map_err(fail)
-}
-
-fn not_available(tool: &str) -> Result<CallToolResult> {
-    Ok(CallToolResult::error(format!(
-        "`{tool}` is not available on this node yet"
-    )))
 }
 
 /// Rejects channels that belong to another Project (`proj:<other>:<topic>`).
@@ -366,21 +362,29 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                         .shared()?
                         .group_chat()
                         .ok_or_else(|| fail("group chat is not running on this node"))?;
+                    // The shared router path wakes mentioned Bots (`T3.3`).
                     let outcome = router
-                        .post_message(GroupChatPost {
-                            channel_id: params.channel_id.clone(),
-                            project_id,
-                            sender_kind: SenderKind::Bot,
-                            sender_id: bot_id.to_string(),
-                            body: params.body,
-                            reply_to_msg_id: None,
-                        })
+                        .post_message_with(
+                            GroupChatPost {
+                                channel_id: params.channel_id.clone(),
+                                project_id,
+                                sender_kind: SenderKind::Bot,
+                                sender_id: bot_id.to_string(),
+                                body: params.body,
+                                reply_to_msg_id: None,
+                            },
+                            PostOptions {
+                                from_session: Some(principal.session_id.clone()),
+                                ..PostOptions::default()
+                            },
+                        )
                         .await
                         .map_err(fail)?;
                     json_result(&json!({
                         "message_id": outcome.message.msg_id,
                         "hlc": outcome.message.hlc.to_string(),
                         "woken_bots": outcome.woken_bots,
+                        "woken_sessions": outcome.woken_sessions,
                         "paused_for_turn_limit": outcome.paused_for_turn_limit,
                         "pause_banner": outcome.pause_banner,
                     }))
@@ -411,6 +415,7 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                         .ack_no_reply(&params.channel_id, &params.message_id, bot_id, &emoji)
                         .await
                         .map_err(fail)?;
+                    router.note_session_replied(&principal.session_id);
                     json_result(&json!({ "acknowledged": true }))
                 }
                 .await,
@@ -532,26 +537,41 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
 
     fn subagent_spawn<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: SubagentSpawnParams,
+        principal: &'a McpSessionPrincipal,
+        params: SubagentSpawnParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("subagent.spawn") })
+        Box::pin(async move {
+            done(
+                async { crate::subagents::mcp_spawn(&self.shared()?, principal, params).await }
+                    .await,
+            )
+        })
     }
 
     fn subagent_status<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: SubagentStatusParams,
+        principal: &'a McpSessionPrincipal,
+        params: SubagentStatusParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("subagent.status") })
+        Box::pin(async move {
+            done(
+                self.shared()
+                    .and_then(|shared| crate::subagents::mcp_status(&shared, principal, params)),
+            )
+        })
     }
 
     fn subagent_cancel<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: SubagentCancelParams,
+        principal: &'a McpSessionPrincipal,
+        params: SubagentCancelParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("subagent.cancel") })
+        Box::pin(async move {
+            done(
+                self.shared()
+                    .and_then(|shared| crate::subagents::mcp_cancel(&shared, principal, params)),
+            )
+        })
     }
 
     fn memory_append<'a>(

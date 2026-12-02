@@ -4,6 +4,7 @@ pub mod anthropic;
 pub mod builtin_tools;
 pub mod gemini;
 pub mod openai_compat;
+pub mod streaming;
 
 use crate::api_runner::builtin_tools::{
     builtin_tool_definitions, execute_builtin_tool, is_builtin_tool, BuiltinToolContext,
@@ -19,7 +20,7 @@ use bs_mcp::{
     McpContent, McpSessionPrincipal, McpToolDefinition, TOOL_SUBAGENT_CANCEL, TOOL_SUBAGENT_SPAWN,
     TOOL_SUBAGENT_STATUS,
 };
-use bs_proto::{PolicyAction, PolicyDecision, PolicyGate, SubagentId};
+use bs_proto::{PolicyAction, PolicyDecision, PolicyGate, SubagentId, TokenUsage};
 use bs_sandbox::SandboxRunner;
 use bs_vault::{SecretScrubber, VaultHttpClient};
 use serde::Deserialize;
@@ -102,6 +103,20 @@ pub struct ApiProviderResponse {
     pub thinking: Vec<String>,
     pub text: String,
     pub tool_calls: Vec<ApiToolCall>,
+    /// Tokens the request used, when the provider reported them.
+    pub usage: Option<TokenUsage>,
+}
+
+impl ApiProviderKind {
+    /// Model name from the harness spec.
+    pub fn model(&self) -> &str {
+        match self {
+            Self::Anthropic { model }
+            | Self::OpenAi { model }
+            | Self::Gemini { model }
+            | Self::Ollama { model } => model,
+        }
+    }
 }
 
 /// Native HTTP/SSE tool-calling [`AgentRunner`] backed by [`VaultHttpClient`],
@@ -250,12 +265,12 @@ impl ApiAgentRunner {
                 } else {
                     serde_json::from_value(call.arguments.clone())?
                 };
-                let items = mgr.status(args.subagent_id.as_ref());
+                let items = mgr.status_in_session(&principal.session_id, args.subagent_id.as_ref());
                 Ok(CallToolResult::json(&json!({ "subagents": items }))?)
             }
             TOOL_SUBAGENT_CANCEL => {
                 let args: CancelArgs = serde_json::from_value(call.arguments.clone())?;
-                let cancelled = mgr.cancel_subagent(&args.subagent_id);
+                let cancelled = mgr.cancel_in_session(&principal.session_id, &args.subagent_id);
                 Ok(CallToolResult::json(&json!({ "cancelled": cancelled }))?)
             }
             other => Err(HarnessError::ToolExecution(format!(
@@ -341,30 +356,38 @@ impl AgentRunner for ApiAgentRunner {
                 let resp = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(HarnessError::Cancelled),
-                    sent = self.http_client.send(&req.principal.session_id, http_req) => sent?,
+                    sent = self.http_client.send_streaming(&req.principal.session_id, http_req) => sent?,
                 };
 
                 if !resp.status.is_success() {
-                    let body_err = self
-                        .scrubber
-                        .scrub_str(&String::from_utf8_lossy(&resp.body));
+                    let status = resp.status;
+                    let body = resp.collect_body().await.unwrap_or_default();
+                    let body_err = self.scrubber.scrub_str(&String::from_utf8_lossy(&body));
                     return Err(HarnessError::Http(format!(
-                        "provider returned HTTP {}: {body_err}",
-                        resp.status
+                        "provider returned HTTP {status}: {body_err}"
                     )));
                 }
 
-                let parsed = match &provider {
-                    ApiProviderKind::Anthropic { .. } => anthropic::parse_response(&resp.body)?,
-                    ApiProviderKind::OpenAi { .. } | ApiProviderKind::Ollama { .. } => {
-                        openai_compat::parse_response(&resp.body)?
-                    }
-                    ApiProviderKind::Gemini { .. } => gemini::parse_response(&resp.body)?,
-                };
+                // Streams text and thinking deltas to `events_tx` while the reply arrives.
+                let parsed = streaming::read_provider_response(
+                    &provider,
+                    resp,
+                    &self.scrubber,
+                    &events_tx,
+                    &mut cancel,
+                )
+                .await
+                .map_err(|err| match err {
+                    HarnessError::Http(msg) => HarnessError::Http(self.scrubber.scrub_str(&msg)),
+                    other => other,
+                })?;
 
-                for thought in &parsed.thinking {
+                if let Some(usage) = parsed.usage {
                     let _ = events_tx
-                        .send(HarnessEvent::ThinkingDelta(thought.clone()))
+                        .send(HarnessEvent::TokenUsage {
+                            model: Some(provider.model().to_owned()),
+                            usage,
+                        })
                         .await;
                 }
 

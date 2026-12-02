@@ -50,6 +50,21 @@
 
 ## Task `T3.3`: Many-to-Many Group Chat Router, Anti-Loop Guard, & Context Preamble (`crates/bs-core`)
 
+> **Status (built):**
+> - `GroupChatRouter::attach_scheduler` connects the router to the `SessionScheduler`. `AgentRuntime::start` and the desktop app call it. The headless daemon now owns one router and passes it to the runtime.
+> - Channel membership comes from the scheduler. Bots registered with a Project scope are participants of `proj:<project_id>:*`. Global Bots are participants of `global:*`. `register_bot` and `unregister_bot` change membership at once. The Main Bot is `bot_main`.
+> - Every post goes through one path, `post_message` / `post_message_with`. Desktop IPC, the MCP tool `group_chat.post`, and headless `SendChatReq` all use it. Headless no longer writes to `group_messages` directly.
+> - For each woken Bot, the router starts or continues the `chat` session `group:<channel_id>:<bot_id>` and queues a turn. The prompt is the last 20 channel messages up to the trigger. `PolicyGate` `SessionStart` runs when the session starts.
+> - The final answer of a completed turn is posted back to the channel as the Bot's message (`reply_to` = the trigger). This post goes through the anti-loop guard and the `GroupChatRoute` check like any Bot post.
+> - No post-back if the Bot called `group_chat.post` or `group_chat.ack_no_reply` during the turn, if it answered `NO_REPLY`, or if the turn did not complete.
+> - Chat and task turns get the `PromptBuilder` preamble: environment, `SOUL.md`, `AGENTS.md`, full recent memory entries, sibling Bots in the same scope, and the hygiene rule. Chat turns also get the Project manifest summary.
+>
+> **Differences from the plan:**
+> - The plan names a memory "index". The preamble keeps the full memory entries, as the earlier context did.
+> - A post without `project_id` on a `proj:*` channel takes the Project from the channel ID.
+> - User posts are not checked with `GroupChatRoute`. Only Bot posts are, as the plan says.
+> - The router and the federation `CausalSyncEngine` keep separate HLC clocks. Local posts do not observe remote HLCs yet.
+
 - **Depends On:** `T1.3`, `T1.6`, `T3.2`
 - **Files to Create:**
   - `crates/bs-core/src/group_chat.rs`
@@ -119,6 +134,7 @@
 - **Verification:**
   - Unit test spawning nested subagents at depth 1 -> 2 -> 3 -> 4 (succeeds) and depth 5 (returns `MaxSubagentDepthExceeded`), and verifying cancelling the root `SessionId` aborts all nested subagents within 50ms.
   - `cargo test -p bs-harnesses`
+- **Status (2026-12-02):** Wired into the apps. `bs-runtime` owns one `SubagentManager` per node (`RuntimeShared::subagents`) with a production executor (`crates/bs-runtime/src/subagents.rs`): a subagent runs with the running turn's own runner and request (same harness, sandbox, workspace; fresh prompt, no history, no `--resume`). API harnesses reach it through `ApiAgentRunner::with_subagent_manager` (`plan_api`); CLI harnesses through the Core MCP tools `subagent.spawn` (waits by default, `wait: false` returns at once), `subagent.status`, `subagent.cancel`, all limited to the caller's session. `McpSessionPrincipal::subagent_id` names a subagent caller (a CLI subagent gets its own MCP token), so its spawns nest under it and it cannot reset the depth by naming a shallower or foreign parent. Depth limit 4 and `PolicyGate` `SubagentSpawn` checks run in `SubagentManager::spawn_async`. Subagents are cancelled with the turn attempt (cancel, steer, restart) and forgotten when it ends; only `SubagentSpawned` / `SubagentFinished` of a child run reach the session's World Graph (never its text or CLI session id). Tests: `crates/bs-runtime/tests/subagents_e2e.rs` (MCP depth chain 1→4 + refusal at 5, API depth chain with a scripted provider, cancel with the session turn) and `subagents::tests` in `bs-harnesses`. Not done: a subagent's tool activity is not shown on its World Graph entity (it stays `Thinking` until it finishes); no read-only sandbox scope option (subagents always inherit the session's scope).
 
 ---
 
@@ -134,6 +150,11 @@
 - **Verification:**
   - Integration test against a local mock SSE LLM server executing a 3-turn tool loop (`fs_read` -> `fs_edit` -> `exec` -> final answer) inside a `TempDir` sandbox and verifying emitted `HarnessEvent`s + scrubbed output.
   - `cargo test -p bs-harnesses`
+- **Status (2026-12-02): streaming and token usage done.**
+  - All four providers stream (`stream: true`; Gemini uses `streamGenerateContent?alt=sse`; OpenAI/Ollama ask for `stream_options.include_usage`). HTTP goes through `VaultHttpClient::send_streaming`, which resolves `{{BS_SECRET:...}}` like `send` and scrubs error bodies, headers and stream errors. `api_runner/streaming.rs` decodes SSE split at any byte, assembles tool calls from fragments, and sends scrubbed `AssistantTextDelta` / `ThinkingTextDelta` events while the reply arrives (a hold-back window catches secrets split across deltas). A reply that is not `text/event-stream` falls back to the buffered parsers.
+  - The run still ends with `AssistantMessage(final)`. The executor forwards deltas as `SessionOutputDelta { continuation: true }` chunks and skips the final message when it repeats the streamed text. Skins join continuation chunks with no separator.
+  - Token usage: `bs_proto::TokenUsage` (input excludes cache reads/writes; output includes reasoning). `HarnessEvent::TokenUsage { model, usage }` comes from every API response and from claude `result` (`modelUsage` per model) and codex `turn.completed`. The executor stores one row per turn and model in `token_usage` (migration `006_token_usage.sql`; read API `StorageDb::token_usage()`: `list_for_session`, `totals`, `session_totals`) and keeps a live total in `WorldSession.token_usage` (hydrated from storage on start).
+  - Not done: `agy` reports no usage and still sends its text deltas as whole `AssistantMessage`s; no cost (USD) tracking; no UI for usage beyond the World Graph field.
 
 ---
 
@@ -151,3 +172,8 @@
 - **Verification:**
   - Create fake mock CLI scripts (`fake-claude`, `fake-codex`) emitting realistic NDJSON tool/subagent streams and invoking `bot-swarm internal-mcp-stdio`; run them through `CliHarnessRunner` + `NonoSandboxRunner` and assert `WorldGraph` updates, `--resume` session continuity, and clean process kill on `CancellationToken::cancel()`.
   - `cargo test -p bs-harnesses`
+- **Status (2026-12-02):** All three CLIs get the Core MCP server (`bot-swarm internal-mcp-stdio`; the MCP socket is allowed in the sandbox for every CLI through the security layer's `core_sockets`).
+  - `claude`: ephemeral `--mcp-config` file (unchanged).
+  - `codex` (verified with codex-cli 0.170.0): `codex exec` takes `-c mcp_servers.bot-swarm.{command,args,env_vars,tool_timeout_sec}` before `resume`. `env_vars = ["BS_MCP_SOCK","BS_MCP_TOKEN"]` forwards only those variables from codex's environment to the server (checked with a logging server: other variables were not forwarded), so the token is never in argv or a file. `tool_timeout_sec = 3600` because codex's 60 s default is shorter than `subagent.spawn` and `access.request` waits.
+  - `agy` (verified with agy 1.5.21): no per-run flag; `--settings` rejects `mcpServers`. `agy mcp add` writes `$HOME/.gemini/config/mcp_config.json` (`{"mcpServers":{name:{command,args,env}}}`), which `agy mcp list` reads. The runner merges a `bot-swarm` entry into that file in agy's app-owned `HOME` (`CliHarnessConfig::agy_home`) before each turn. That `HOME` is shared by all agy turns, so the entry holds no token; the token is only in the agy process environment. **Not verified:** that agy's language server passes its environment on to the MCP server process (agy needs a real sign-in before it starts MCP servers). If it does not, agy turns run without Core MCP tools.
+  - Fake `codex` end-to-end through the production executor: `fake_codex_gets_the_core_mcp_server_and_spawns_a_subagent_through_it` in `crates/bs-runtime/tests/subagents_e2e.rs` (argv overrides, socket/token env, a real `subagent.spawn` over the socket that runs a nested codex subagent, `resume` continuity with the session's own thread).

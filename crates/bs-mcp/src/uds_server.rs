@@ -90,6 +90,24 @@ impl McpServer {
         removed
     }
 
+    /// Revokes one bearer token (for example the token of a finished subagent run).
+    pub fn revoke_token(&self, token: &str) -> bool {
+        let mut guard = match self.tokens.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(principal) = guard.token_to_principal.remove(token) else {
+            return false;
+        };
+        if let Some(tokens) = guard.session_to_tokens.get_mut(&principal.session_id) {
+            tokens.retain(|t| t != token);
+            if tokens.is_empty() {
+                guard.session_to_tokens.remove(&principal.session_id);
+            }
+        }
+        true
+    }
+
     /// Looks up the active [`McpSessionPrincipal`] for `token`, if not revoked.
     pub fn resolve_token(&self, token: &str) -> Option<McpSessionPrincipal> {
         let guard = match self.tokens.read() {

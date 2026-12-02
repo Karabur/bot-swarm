@@ -3,18 +3,57 @@
 use crate::cli_runner::CliParseState;
 use crate::error::Result;
 use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
-use bs_proto::ActivityKind;
+use bs_mcp::{ENV_MCP_SOCK, ENV_MCP_TOKEN};
+use bs_proto::{ActivityKind, TokenUsage};
 use serde_json::Value;
 use std::path::Path;
 
+/// Name of the Core MCP server in codex's `mcp_servers` table.
+const MCP_SERVER_NAME: &str = "bot-swarm";
+/// Codex stops waiting for an MCP tool after 60 s by default. `subagent.spawn` waits for the
+/// subagent's answer and `access.request` waits for the user, so allow much longer.
+const MCP_TOOL_TIMEOUT_SECS: u32 = 3600;
+
+/// `-c` overrides that register the Core MCP server (`bot-swarm internal-mcp-stdio`) for one
+/// `codex exec` run.
+///
+/// Verified with codex-cli 0.170.0: `-c mcp_servers.<name>.<key>=<toml>` adds a stdio server
+/// for the run without touching `$CODEX_HOME/config.toml`, and `env_vars` forwards the named
+/// variables from codex's own environment to the server (other variables are not forwarded).
+/// The per-session `BS_MCP_TOKEN` therefore stays in the environment and never appears in
+/// argv or in a shared file.
+pub fn codex_mcp_overrides(bot_swarm_bin: &Path) -> Vec<String> {
+    // A JSON string literal is also a valid TOML basic string.
+    let command = serde_json::to_string(&bot_swarm_bin.to_string_lossy())
+        .unwrap_or_else(|_| "\"bot-swarm\"".to_owned());
+    let env_vars = format!(r#"["{ENV_MCP_SOCK}","{ENV_MCP_TOKEN}"]"#);
+    [
+        format!("mcp_servers.{MCP_SERVER_NAME}.command={command}"),
+        format!(r#"mcp_servers.{MCP_SERVER_NAME}.args=["internal-mcp-stdio"]"#),
+        format!("mcp_servers.{MCP_SERVER_NAME}.env_vars={env_vars}"),
+        format!("mcp_servers.{MCP_SERVER_NAME}.tool_timeout_sec={MCP_TOOL_TIMEOUT_SECS}"),
+    ]
+    .into_iter()
+    .flat_map(|value| ["-c".to_owned(), value])
+    .collect()
+}
+
 /// Builds the CLI arguments for non-interactive `codex exec --json` invocation.
-pub fn build_codex_args(req: &TurnRequest, _mcp_config_path: &Path) -> Vec<String> {
+///
+/// When the turn has a Core MCP socket, the server is registered with
+/// [`codex_mcp_overrides`]; `bot_swarm_bin` is the bridge binary.
+pub fn build_codex_args(req: &TurnRequest, bot_swarm_bin: &Path) -> Vec<String> {
     let mut args = vec![
         "exec".to_owned(),
         "--json".to_owned(),
         "-C".to_owned(),
         req.workspace_root.to_string_lossy().into_owned(),
     ];
+
+    // Exec-level options must come before the `resume` subcommand.
+    if req.mcp_sock_path.is_some() && req.mcp_token.is_some() {
+        args.extend(codex_mcp_overrides(bot_swarm_bin));
+    }
 
     // Full access inside the kernel sandbox. `codex exec` never asks for approval, but its own
     // sandbox (`sandbox-exec` on macOS, Landlock on Linux) cannot nest inside nono/Seatbelt, so
@@ -55,6 +94,27 @@ pub fn parse_ndjson_line(line: &str, state: &mut CliParseState) -> Result<Vec<Ha
 
     let mut events = Vec::new();
     match val.get("type").and_then(|v| v.as_str()) {
+        Some("turn.completed") => {
+            // `input_tokens` includes `cached_input_tokens`; see `TokenUsage` for the
+            // normalized form.
+            if let Some(u) = val.get("usage").filter(|u| u.is_object()) {
+                let field = |key: &str| u.get(key).and_then(Value::as_u64).unwrap_or(0);
+                let cached = field("cached_input_tokens");
+                let usage = TokenUsage {
+                    input_tokens: field("input_tokens").saturating_sub(cached),
+                    output_tokens: field("output_tokens"),
+                    cache_read_tokens: cached,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: field("reasoning_output_tokens"),
+                };
+                if !usage.is_empty() {
+                    events.push(HarnessEvent::TokenUsage {
+                        model: state.model.clone(),
+                        usage,
+                    });
+                }
+            }
+        }
         Some("thread.started") => {
             if let Some(thread_id) = val.get("thread_id").and_then(|v| v.as_str()) {
                 state.external_session_id = Some(thread_id.to_owned());
@@ -185,6 +245,7 @@ mod tests {
             session_id: SessionId::new_ulid(),
             session_kind: SessionKind::Chat,
             trigger_provenance: TriggerProvenance::UserInteractive,
+            subagent_id: None,
         };
         let mut req = TurnRequest::new(principal, "cli:codex", "/tmp/ws", "hello");
         req.skip_permission_prompts = skip_permission_prompts;
@@ -212,5 +273,32 @@ mod tests {
 
         let default_mode = build_codex_args(&request(false, None), mcp);
         assert!(!default_mode.iter().any(|a| a == FLAG));
+    }
+
+    #[test]
+    fn core_mcp_server_is_registered_with_config_overrides_and_no_token_in_argv() {
+        let bin = Path::new("/opt/Bot Swarm/bot-swarm");
+        let mut req = request(true, Some("thread_1"));
+        // No socket: no MCP server.
+        assert!(!build_codex_args(&req, bin).iter().any(|a| a == "-c"));
+
+        req.mcp_sock_path = Some("/run/bs/mcp.sock".into());
+        req.mcp_token = Some("secret-token-123".to_owned());
+        let args = build_codex_args(&req, bin);
+        let overrides: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "-c")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert!(overrides.contains(&r#"mcp_servers.bot-swarm.command="/opt/Bot Swarm/bot-swarm""#));
+        assert!(overrides.contains(&r#"mcp_servers.bot-swarm.args=["internal-mcp-stdio"]"#));
+        assert!(
+            overrides.contains(&r#"mcp_servers.bot-swarm.env_vars=["BS_MCP_SOCK","BS_MCP_TOKEN"]"#)
+        );
+        assert!(!args.iter().any(|a| a.contains("secret-token-123")));
+        // Overrides are exec-level options: before `resume`.
+        let last_c = args.iter().rposition(|a| a == "-c");
+        let resume = args.iter().position(|a| a == "resume");
+        assert!(last_c.is_some() && last_c < resume);
     }
 }

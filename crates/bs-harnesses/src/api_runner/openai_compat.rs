@@ -1,8 +1,13 @@
 //! OpenAI-compatible Chat Completions adapter (`api:openai/<model>` & `api:ollama/<model>`) (`T3.6`).
+//!
+//! Requests set `stream: true` with `stream_options.include_usage`; [`OpenAiStream`] decodes
+//! the event stream and assembles tool calls from their argument fragments.
 
+use crate::api_runner::streaming::{parse_sse_text, u64_field, ProviderStream, StreamDelta};
 use crate::api_runner::{ApiProviderResponse, ApiToolCall, ApiTurnMessage};
 use crate::error::{HarnessError, Result};
 use bs_mcp::McpToolDefinition;
+use bs_proto::TokenUsage;
 use bs_vault::OutgoingHttpRequest;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -107,11 +112,17 @@ pub fn build_request(
     if !api_tools.is_empty() {
         body_obj.insert("tools".to_owned(), Value::Array(api_tools));
     }
+    body_obj.insert("stream".to_owned(), json!(true));
+    body_obj.insert(
+        "stream_options".to_owned(),
+        json!({ "include_usage": true }),
+    );
 
     let body_bytes = serde_json::to_vec(&Value::Object(body_obj))?;
 
     let mut req = OutgoingHttpRequest::new(Method::POST, url)
         .with_header("content-type", "application/json")
+        .with_header("accept", "text/event-stream")
         .with_body(body_bytes);
 
     if let Some(lease) = secret_lease {
@@ -134,7 +145,10 @@ pub fn parse_response(body: &[u8]) -> Result<ApiProviderResponse> {
     let value: Value = serde_json::from_str(trimmed)
         .map_err(|err| HarnessError::Http(format!("invalid OpenAI JSON response: {err}")))?;
 
-    let mut response = ApiProviderResponse::default();
+    let mut response = ApiProviderResponse {
+        usage: parse_usage(value.get("usage")),
+        ..ApiProviderResponse::default()
+    };
     let Some(message) = value
         .get("choices")
         .and_then(|c| c.get(0))
@@ -143,7 +157,11 @@ pub fn parse_response(body: &[u8]) -> Result<ApiProviderResponse> {
         return Ok(response);
     };
 
-    if let Some(reasoning) = message.get("reasoning_content").and_then(|v| v.as_str()) {
+    if let Some(reasoning) = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+        .and_then(|v| v.as_str())
+    {
         if !reasoning.is_empty() {
             response.thinking.push(reasoning.to_owned());
         }
@@ -192,52 +210,100 @@ fn parse_arguments_value(val: Option<&Value>) -> Result<Value> {
 }
 
 fn parse_sse_response(sse: &str) -> Result<ApiProviderResponse> {
-    #[derive(Default)]
-    struct PartialCall {
-        id: String,
-        name: String,
-        args_buf: String,
-    }
+    parse_sse_text(sse, ProviderStream::OpenAi(OpenAiStream::default()))
+}
 
-    let mut response = ApiProviderResponse::default();
-    let mut thinking_buf = String::new();
-    let mut partial_calls: Vec<PartialCall> = Vec::new();
+/// Reads an OpenAI `usage` object. `prompt_tokens` includes cached tokens and
+/// `completion_tokens` includes reasoning tokens; see [`TokenUsage`] for the normalized form.
+fn parse_usage(value: Option<&Value>) -> Option<TokenUsage> {
+    let value = value.filter(|v| v.is_object())?;
+    let prompt = u64_field(value, "prompt_tokens").unwrap_or(0);
+    let cached = value
+        .get("prompt_tokens_details")
+        .and_then(|d| u64_field(d, "cached_tokens"))
+        .unwrap_or(0);
+    let reasoning = value
+        .get("completion_tokens_details")
+        .and_then(|d| u64_field(d, "reasoning_tokens"))
+        .unwrap_or(0);
+    Some(TokenUsage {
+        input_tokens: prompt.saturating_sub(cached),
+        output_tokens: u64_field(value, "completion_tokens").unwrap_or(0),
+        cache_read_tokens: cached,
+        cache_write_tokens: 0,
+        reasoning_tokens: reasoning,
+    })
+}
 
-    for line in sse.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let payload = data.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
+#[derive(Default)]
+struct PartialCall {
+    id: String,
+    name: String,
+    args_buf: String,
+}
+
+/// Incremental state for an OpenAI-compatible `stream: true` Chat Completions reply.
+#[derive(Default)]
+pub struct OpenAiStream {
+    text: String,
+    thinking: String,
+    partial_calls: Vec<PartialCall>,
+    usage: Option<TokenUsage>,
+}
+
+impl OpenAiStream {
+    pub(crate) fn on_event(&mut self, payload: &str, out: &mut Vec<StreamDelta>) -> Result<()> {
         let chunk: Value = serde_json::from_str(payload)
             .map_err(|err| HarnessError::Http(format!("invalid OpenAI SSE JSON chunk: {err}")))?;
+
+        if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
+            let message = err
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| err.to_string());
+            return Err(HarnessError::Http(format!(
+                "OpenAI stream error: {message}"
+            )));
+        }
+        if let Some(usage) = parse_usage(chunk.get("usage")) {
+            self.usage = Some(usage);
+        }
 
         let Some(delta) = chunk
             .get("choices")
             .and_then(|c| c.get(0))
             .and_then(|c| c.get("delta"))
         else {
-            continue;
+            return Ok(());
         };
 
-        if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
-            thinking_buf.push_str(r);
+        if let Some(r) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(|v| v.as_str())
+        {
+            if !r.is_empty() {
+                self.thinking.push_str(r);
+                out.push(StreamDelta::Thinking(r.to_owned()));
+            }
         }
         if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
-            response.text.push_str(c);
+            if !c.is_empty() {
+                self.text.push_str(c);
+                out.push(StreamDelta::Text(c.to_owned()));
+            }
         }
         if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
             for tc in calls {
                 let idx = tc
                     .get("index")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(partial_calls.len() as u64) as usize;
-                while partial_calls.len() <= idx {
-                    partial_calls.push(PartialCall::default());
+                    .unwrap_or(self.partial_calls.len() as u64) as usize;
+                while self.partial_calls.len() <= idx {
+                    self.partial_calls.push(PartialCall::default());
                 }
-                let entry = &mut partial_calls[idx];
+                let entry = &mut self.partial_calls[idx];
                 if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                     entry.id = id.to_owned();
                 }
@@ -251,28 +317,39 @@ fn parse_sse_response(sse: &str) -> Result<ApiProviderResponse> {
                 }
             }
         }
+        Ok(())
     }
 
-    if !thinking_buf.is_empty() {
-        response.thinking.push(thinking_buf);
-    }
-
-    for (idx, tc) in partial_calls.into_iter().enumerate() {
-        let arguments = if tc.args_buf.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(&tc.args_buf)?
+    pub(crate) fn finish(self) -> Result<ApiProviderResponse> {
+        let mut response = ApiProviderResponse {
+            text: self.text,
+            usage: self.usage,
+            ..ApiProviderResponse::default()
         };
-        response.tool_calls.push(ApiToolCall {
-            id: if tc.id.is_empty() {
-                format!("call_{idx}")
+        if !self.thinking.is_empty() {
+            response.thinking.push(self.thinking);
+        }
+        for (idx, tc) in self.partial_calls.into_iter().enumerate() {
+            let arguments = if tc.args_buf.trim().is_empty() {
+                json!({})
             } else {
-                tc.id
-            },
-            name: tc.name,
-            arguments,
-        });
+                serde_json::from_str(&tc.args_buf).map_err(|err| {
+                    HarnessError::Http(format!(
+                        "invalid OpenAI tool arguments JSON for `{}`: {err}",
+                        tc.name
+                    ))
+                })?
+            };
+            response.tool_calls.push(ApiToolCall {
+                id: if tc.id.is_empty() {
+                    format!("call_{idx}")
+                } else {
+                    tc.id
+                },
+                name: tc.name,
+                arguments,
+            });
+        }
+        Ok(response)
     }
-
-    Ok(response)
 }

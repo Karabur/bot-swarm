@@ -1,6 +1,7 @@
 //! Semantic World Graph types, live state enums, snapshots, and deltas.
 
 use crate::ids::{BotId, ChangeReqId, NodeId, ProjectId, SessionId, SubagentId};
+use crate::usage::TokenUsage;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -203,6 +204,9 @@ pub struct WorldSession {
     pub complexity: Option<u8>,
     #[serde(default)]
     pub dag_steps: Vec<DagStepView>,
+    /// Tokens used by all turns of this session so far (`None` until the first report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<TokenUsage>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -300,15 +304,19 @@ pub enum SessionOutputChannel {
 pub enum WorldDelta {
     /// A chunk of live output produced by an agent turn.
     ///
-    /// Clients append `text` to the buffer for `(session_id, turn_id, channel)`. Each chunk is
-    /// a complete harness message (CLI adapters emit whole text blocks), so clients should
-    /// separate consecutive assistant chunks with a blank line when rendering.
+    /// Clients append `text` to the buffer for `(session_id, turn_id, channel)`. A chunk with
+    /// `continuation == false` starts a new harness message (CLI adapters emit whole text
+    /// blocks), so clients separate it from earlier text with a blank line. A chunk with
+    /// `continuation == true` is a streamed token delta that continues the previous chunk of
+    /// the same message; clients append it with no separator.
     SessionOutputDelta {
         session_id: SessionId,
         /// Unique ID of the turn within the session (one per executor call).
         turn_id: String,
         channel: SessionOutputChannel,
         text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        continuation: bool,
     },
     /// The agent turn identified by `turn_id` ended.
     ///
@@ -408,6 +416,11 @@ mod tests {
                     depends_on: vec!["edit_code".to_owned()],
                     iteration: 1,
                 }],
+                token_usage: Some(TokenUsage {
+                    input_tokens: 1200,
+                    output_tokens: 340,
+                    ..TokenUsage::default()
+                }),
                 created_at_ms: 1_764_470_000_100,
                 updated_at_ms: 1_764_470_000_500,
             }],
@@ -475,6 +488,14 @@ mod tests {
                 turn_id: "turn_1".to_owned(),
                 channel: SessionOutputChannel::Assistant,
                 text: "Working on it".to_owned(),
+                continuation: false,
+            },
+            WorldDelta::SessionOutputDelta {
+                session_id: chat_id.clone(),
+                turn_id: "turn_1".to_owned(),
+                channel: SessionOutputChannel::Assistant,
+                text: " now".to_owned(),
+                continuation: true,
             },
             WorldDelta::SessionTurnFinished {
                 session_id: chat_id,

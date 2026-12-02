@@ -79,6 +79,10 @@ pub enum HeadlessCommand {
     /// Manage Bot secrets (API tokens a Bot may use without seeing them): `secret list | set
     /// <name> --host <host> | delete <name>`. Needs the running daemon with an unsealed vault.
     Secret(crate::secret_cmd::SecretArgs),
+    /// Signed webhooks and Slack Socket Mode that start Bot automations: `integration show |
+    /// webhooks <on|off> [--port N] | hook add <connector> <id> | hook remove <connector> <id> |
+    /// slack <on|off> | slack-token`. Needs the running daemon with an unsealed vault.
+    Integration(crate::integration_cmd::IntegrationArgs),
     /// Internal stdio-to-UDS MCP bridge spawned by CLI agent harnesses.
     InternalMcpStdio,
     /// Internal SUDO_ASKPASS client helper querying the ephemeral Core askpass socket.
@@ -414,6 +418,10 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
         HeadlessCommand::Sandbox(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
             crate::sandbox_cmd::run_sandbox_command(&home, args.command).await
+        }
+        HeadlessCommand::Integration(args) => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            crate::integration_cmd::run_integration_command(&home, args.command).await
         }
         HeadlessCommand::Secret(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;

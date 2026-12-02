@@ -503,6 +503,7 @@ impl WorkflowSessionExecutor {
             session_id: ctx.session_id.clone(),
             session_kind: ctx.kind,
             trigger_provenance: provenance,
+            subagent_id: None,
         };
 
         let sandbox = step_sandbox(

@@ -205,15 +205,20 @@ export class WorldStore {
       }
       case "session_output_delta": {
         const turn = this.ensureTurn(delta.session_id, delta.turn_id);
+        // A continuation chunk is a streamed token delta of the current message; any other
+        // chunk is a new whole harness message, separated from earlier ones.
         if (delta.channel === "assistant") {
-          // Each chunk is a whole harness message; separate consecutive messages.
-          turn.assistant_text = turn.assistant_text
-            ? `${turn.assistant_text}\n\n${delta.text}`
-            : delta.text;
+          turn.assistant_text = !turn.assistant_text
+            ? delta.text
+            : delta.continuation
+              ? `${turn.assistant_text}${delta.text}`
+              : `${turn.assistant_text}\n\n${delta.text}`;
         } else {
-          turn.thinking_text = turn.thinking_text
-            ? `${turn.thinking_text}\n${delta.text}`
-            : delta.text;
+          turn.thinking_text = !turn.thinking_text
+            ? delta.text
+            : delta.continuation
+              ? `${turn.thinking_text}${delta.text}`
+              : `${turn.thinking_text}\n${delta.text}`;
         }
         break;
       }

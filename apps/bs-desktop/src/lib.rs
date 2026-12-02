@@ -7,6 +7,7 @@
 pub mod access_commands;
 pub mod error;
 pub mod hit_test;
+pub mod integration_commands;
 pub mod ipc_commands;
 pub mod live_update;
 pub mod settings_commands;
@@ -340,6 +341,12 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             access_commands::bot_secrets_list,
             access_commands::bot_secret_set,
             access_commands::bot_secret_delete,
+            integration_commands::integrations_view,
+            integration_commands::integrations_set_webhooks,
+            integration_commands::integrations_hook_add,
+            integration_commands::integrations_hook_remove,
+            integration_commands::integrations_set_slack,
+            integration_commands::integrations_slack_token,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main-skin" {
@@ -424,6 +431,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             // Forward live WorldDelta events to the active skin & pop open core-approval:// on requests.
             let delta_app = app_handle.clone();
             tauri::async_runtime::spawn(async move {
+                let mut tray_status = None;
                 loop {
                     let delta = match delta_rx.recv().await {
                         Ok(delta) => delta,
@@ -434,6 +442,13 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
+                    // The tray follows the aggregate status without the WebView.
+                    if matches!(
+                        delta,
+                        WorldDelta::EntityUpserted { .. } | WorldDelta::EntityRemoved { .. }
+                    ) {
+                        tray::refresh_tray_status(&delta_app, &mut tray_status);
+                    }
                     if matches!(delta, WorldDelta::ApprovalRequested { .. }) {
                         let _ = open_or_focus_approval_window(&delta_app);
                     }

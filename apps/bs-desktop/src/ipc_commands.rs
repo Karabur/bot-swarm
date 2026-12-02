@@ -177,6 +177,9 @@ pub struct ChatSendResponse {
 pub struct GroupChatPostResponse {
     pub msg_id: String,
     pub woken_bots: Vec<BotId>,
+    /// `chat` sessions that received a turn for the woken Bots (`T3.3`).
+    #[serde(default)]
+    pub woken_sessions: Vec<SessionId>,
     pub paused_for_turn_limit: bool,
     pub pause_banner: Option<String>,
     pub consecutive_bot_turns: u32,
@@ -498,6 +501,7 @@ pub async fn group_chat_post_impl(
     Ok(GroupChatPostResponse {
         msg_id: outcome.message.msg_id,
         woken_bots: outcome.woken_bots,
+        woken_sessions: outcome.woken_sessions,
         paused_for_turn_limit: outcome.paused_for_turn_limit,
         pause_banner: outcome.pause_banner,
         consecutive_bot_turns: outcome.consecutive_bot_turns,

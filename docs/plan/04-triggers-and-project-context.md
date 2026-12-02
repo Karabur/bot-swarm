@@ -50,6 +50,8 @@
 
 ## Task `T4.3`: Zero-Hub Integration Trigger Bus (HMAC Webhooks, Socket Streams, & Polling) (`crates/bs-core`)
 
+> **Status (2026-12-02).** Wired in both apps by `IntegrationService` (`crates/bs-runtime/src/integrations.rs`). Settings are in `state.db` (key `integrations`); signing secrets and the Slack app-level token are in the secret store under `integration.*`, which Bot secrets cannot name. The webhook listener is off by default and binds `127.0.0.1:8787`; it serves only registered hooks and stops with graceful shutdown (kept-alive connections close too). Slack Socket Mode leases the token for `slack.com` only, sends it through `VaultHttpClient`, and reconnects with backoff (5 s to 5 min). Managed in the Access & Security window and with `bot-swarm-daemon integration`. Not done: polling (the Linear poller), and Slack replies from a Bot back into Slack.
+
 - **Depends On:** `T1.6`, `T2.3`, `T4.1`
 - **Files to Create:**
   - `crates/bs-core/src/triggers/integrations.rs`

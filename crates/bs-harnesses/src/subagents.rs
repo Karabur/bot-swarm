@@ -4,15 +4,22 @@ use crate::error::{HarnessError, Result};
 use crate::runner::{BoxFuture, HarnessCancelToken, HarnessEvent};
 use bs_mcp::McpSessionPrincipal;
 use bs_proto::{
-    ActivityKind, PolicyAction, PolicyDecision, PolicyGate, SessionState, SubagentId, WorldSubagent,
+    ActivityKind, PolicyAction, PolicyDecision, PolicyGate, SessionId, SessionState, SubagentId,
+    WorldSubagent,
 };
+use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// Default maximum recursive nesting depth for ephemeral ad-hoc subagents (`T3.5`).
 pub const DEFAULT_MAX_SUBAGENT_DEPTH: u8 = 4;
+
+/// How long a cancelled subagent's executor may take to clean up (for example to kill its CLI
+/// process) before the manager stops waiting for it.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// Object-safe async execution callback for a spawned ephemeral subagent.
 pub trait SubagentExecutor: Send + Sync {
@@ -31,6 +38,22 @@ struct SubagentEntry {
     world: WorldSubagent,
     depth: u8,
     cancel: HarnessCancelToken,
+    output: Option<String>,
+    error: Option<String>,
+}
+
+/// Status of one subagent as reported by `subagent.status`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SubagentSnapshot {
+    #[serde(flatten)]
+    pub world: WorldSubagent,
+    pub depth: u8,
+    /// Final answer, once the subagent completed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Failure reason, once the subagent failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Handle to a running background subagent returned by [`SubagentManager::spawn_async`].
@@ -88,11 +111,13 @@ impl SubagentManager {
         let role = role.into();
         let prompt = prompt.into();
 
+        let parent_subagent_id = self.effective_parent(principal, parent_subagent_id)?;
         let (depth, parent_cancel) = match &parent_subagent_id {
             Some(pid) => {
                 let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
                 let parent = guard
                     .get(pid)
+                    .filter(|p| p.world.session_id == principal.session_id)
                     .ok_or_else(|| HarnessError::SubagentNotFound(pid.to_string()))?;
                 (parent.depth.saturating_add(1), parent.cancel.clone())
             }
@@ -141,6 +166,8 @@ impl SubagentManager {
                     world: world.clone(),
                     depth,
                     cancel: child_cancel.clone(),
+                    output: None,
+                    error: None,
                 },
             );
         }
@@ -160,7 +187,7 @@ impl SubagentManager {
             let outcome = if task_cancel.is_cancelled() {
                 Err(HarnessError::Cancelled)
             } else {
-                let exec_fut = executor.execute(
+                let mut exec_fut = executor.execute(
                     &task_world,
                     &prompt,
                     task_events.clone(),
@@ -168,8 +195,13 @@ impl SubagentManager {
                 );
                 tokio::select! {
                     biased;
-                    _ = task_cancel.cancelled() => Err(HarnessError::Cancelled),
-                    res = exec_fut => res,
+                    _ = task_cancel.cancelled() => {
+                        // The executor got the same token: let it stop its work (a CLI child
+                        // process is killed, not orphaned) before the future is dropped.
+                        let _ = tokio::time::timeout(CANCEL_GRACE, &mut exec_fut).await;
+                        Err(HarnessError::Cancelled)
+                    }
+                    res = &mut exec_fut => res,
                 }
             };
 
@@ -184,6 +216,11 @@ impl SubagentManager {
                 if let Some(entry) = guard.get_mut(&task_id) {
                     entry.world.state = final_state;
                     entry.world.activity = ActivityKind::Idle;
+                    match &outcome {
+                        Ok(text) => entry.output = Some(text.clone()),
+                        Err(HarnessError::Cancelled) => {}
+                        Err(err) => entry.error = Some(err.to_string()),
+                    }
                 }
             }
 
@@ -233,6 +270,93 @@ impl SubagentManager {
         Ok((id, output))
     }
 
+    /// Resolves the parent of a new subagent for `principal`.
+    ///
+    /// A caller that is itself a subagent always spawns under itself or one of its own
+    /// descendants, so it cannot reset the nesting depth by naming a shallower parent (or none).
+    fn effective_parent(
+        &self,
+        principal: &McpSessionPrincipal,
+        requested: Option<SubagentId>,
+    ) -> Result<Option<SubagentId>> {
+        let Some(caller) = principal.subagent_id.clone() else {
+            return Ok(requested);
+        };
+        match requested {
+            None => Ok(Some(caller)),
+            Some(pid) if self.is_descendant_or_self(&pid, &caller) => Ok(Some(pid)),
+            Some(pid) => Err(HarnessError::SubagentNotFound(format!(
+                "{pid} (a subagent can only spawn under itself or its own subagents)"
+            ))),
+        }
+    }
+
+    fn is_descendant_or_self(&self, candidate: &SubagentId, ancestor: &SubagentId) -> bool {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = Some(candidate.clone());
+        // Depth is bounded, but guard against a malformed chain anyway.
+        for _ in 0..=usize::from(u8::MAX) {
+            let Some(id) = current else {
+                return false;
+            };
+            if &id == ancestor {
+                return true;
+            }
+            current = guard
+                .get(&id)
+                .and_then(|e| e.world.parent_subagent_id.clone());
+        }
+        false
+    }
+
+    /// Status of one or all subagents of `session_id` (never another session's).
+    pub fn status_in_session(
+        &self,
+        session_id: &SessionId,
+        subagent_id: Option<&SubagentId>,
+    ) -> Vec<SubagentSnapshot> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<SubagentSnapshot> = guard
+            .iter()
+            .filter(|(id, e)| {
+                &e.world.session_id == session_id && subagent_id.is_none_or(|want| want == *id)
+            })
+            .map(|(_, e)| SubagentSnapshot {
+                world: e.world.clone(),
+                depth: e.depth,
+                output: e.output.clone(),
+                error: e.error.clone(),
+            })
+            .collect();
+        items.sort_by(|a, b| a.world.id.as_str().cmp(b.world.id.as_str()));
+        items
+    }
+
+    /// Cancels `subagent_id` (and its descendants) only if it belongs to `session_id`.
+    pub fn cancel_in_session(&self, session_id: &SessionId, subagent_id: &SubagentId) -> bool {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(subagent_id) {
+            Some(entry) if &entry.world.session_id == session_id => {
+                entry.cancel.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Cancels every subagent of `session_id` and forgets them (called when the turn ends).
+    pub fn end_session(&self, session_id: &SessionId) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| {
+            if &entry.world.session_id == session_id {
+                entry.cancel.cancel();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     /// Returns the current [`WorldSubagent`] snapshot for one or all tracked subagents.
     pub fn status(&self, subagent_id: Option<&SubagentId>) -> Vec<WorldSubagent> {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -253,5 +377,115 @@ impl SubagentManager {
         };
         entry.cancel.cancel();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bs_proto::{NodeId, PolicyCheckContext, SessionId, SessionKind, TriggerProvenance};
+
+    struct AllowAll;
+    impl PolicyGate for AllowAll {
+        fn check(&self, _ctx: &PolicyCheckContext, _action: &PolicyAction) -> PolicyDecision {
+            PolicyDecision::Allow
+        }
+    }
+
+    struct Echo;
+    impl SubagentExecutor for Echo {
+        fn execute<'a>(
+            &'a self,
+            subagent: &'a WorldSubagent,
+            _prompt: &'a str,
+            _events_tx: mpsc::Sender<HarnessEvent>,
+            _cancel: HarnessCancelToken,
+        ) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async move { Ok(subagent.role.clone()) })
+        }
+    }
+
+    fn principal(session_id: &SessionId) -> McpSessionPrincipal {
+        McpSessionPrincipal {
+            node_id: NodeId::new("node_test"),
+            project_id: None,
+            bot_id: None,
+            session_id: session_id.clone(),
+            session_kind: SessionKind::Chat,
+            trigger_provenance: TriggerProvenance::UserInteractive,
+            subagent_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subagent_cannot_reset_its_depth_or_reach_another_session() -> Result<()> {
+        let mgr = SubagentManager::new(Arc::new(AllowAll), Arc::new(Echo));
+        let session = SessionId::new_ulid();
+        let root = principal(&session);
+        let cancel = HarnessCancelToken::new();
+        let (tx, _rx) = mpsc::channel(64);
+
+        let first = mgr
+            .spawn_async(&root, None, "a", "p", &cancel, tx.clone())
+            .await?;
+        let second = mgr
+            .spawn_async(&root, None, "b", "p", &cancel, tx.clone())
+            .await?;
+
+        // A call from subagent `first` without a parent nests under `first`.
+        let mut as_first = root.clone();
+        as_first.subagent_id = Some(first.subagent_id.clone());
+        let nested = mgr
+            .spawn_async(&as_first, None, "c", "p", &cancel, tx.clone())
+            .await?;
+        assert_eq!(nested.depth, 2);
+        assert_eq!(
+            nested.world.parent_subagent_id.as_ref(),
+            Some(&first.subagent_id)
+        );
+
+        // It cannot name a sibling (shallower or unrelated) as parent.
+        let err = mgr
+            .spawn_async(
+                &as_first,
+                Some(second.subagent_id.clone()),
+                "d",
+                "p",
+                &cancel,
+                tx.clone(),
+            )
+            .await
+            .err();
+        assert!(matches!(err, Some(HarnessError::SubagentNotFound(_))));
+
+        // Another session cannot spawn under, see, or cancel this session's subagents.
+        let other_session = SessionId::new_ulid();
+        let other = principal(&other_session);
+        let err = mgr
+            .spawn_async(
+                &other,
+                Some(first.subagent_id.clone()),
+                "e",
+                "p",
+                &cancel,
+                tx.clone(),
+            )
+            .await
+            .err();
+        assert!(matches!(err, Some(HarnessError::SubagentNotFound(_))));
+        assert!(mgr.status_in_session(&other_session, None).is_empty());
+        assert!(!mgr.cancel_in_session(&other_session, &first.subagent_id));
+
+        assert_eq!(
+            first
+                .handle
+                .await
+                .map_err(|e| HarnessError::ToolExecution(e.to_string()))??,
+            "a"
+        );
+        assert_eq!(mgr.status_in_session(&session, None).len(), 3);
+        mgr.end_session(&session);
+        assert!(mgr.status_in_session(&session, None).is_empty());
+        Ok(())
     }
 }
