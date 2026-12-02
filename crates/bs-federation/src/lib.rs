@@ -11,9 +11,9 @@ pub mod remote_world;
 pub mod signed_approvals;
 pub mod transport;
 
-pub use causal_sync::{ContextSnippetHandoff, WireGroupMessage};
 #[cfg(feature = "server")]
 pub use causal_sync::{BotMentionWakeup, CausalSyncEngine, SyncIngestResult};
+pub use causal_sync::{ContextSnippetHandoff, WireGroupMessage};
 pub use discovery::{
     parse_tailscale_status_json, DiscoveryBoxFuture, InMemoryLanDiscoveryBackend,
     LanDiscoveryBackend, MdnsServiceAnnouncement, MockTailscaleTransport,
@@ -26,15 +26,15 @@ pub use identity::{
     cert_fingerprint_sha256, ensure_rustls_crypto_provider, parse_ed25519_pubkey_hex,
     verify_ed25519_signature_hex, DeviceIdentity, PeerRole,
 };
-pub use pairing::{
-    client_complete_pairing_raw, client_complete_pairing_raw_at, client_connect_pairing_raw_tcp,
-    PairedPeerRecord, PairingTicket, PAIRING_EXPORTER_LABEL, PAIRING_TTL_MS,
-};
 #[cfg(feature = "server")]
 pub use pairing::{
     client_complete_pairing, client_complete_pairing_at, client_connect_pairing_tcp,
     server_accept_pairing, server_accept_pairing_at, server_accept_pairing_tcp, PairedPeersStore,
     PairingTicketStore,
+};
+pub use pairing::{
+    client_complete_pairing_raw, client_complete_pairing_raw_at, client_connect_pairing_raw_tcp,
+    PairedPeerRecord, PairingTicket, PAIRING_EXPORTER_LABEL, PAIRING_TTL_MS,
 };
 pub use remote_world::FederatedWorldAggregator;
 pub use signed_approvals::{
@@ -43,8 +43,11 @@ pub use signed_approvals::{
 };
 #[cfg(feature = "server")]
 pub use signed_approvals::{compute_change_request_payload_sha256, SignedApprovalVerifier};
+#[cfg(feature = "server")]
+pub use transport::{accept_federation_stream, FederationIncoming};
 pub use transport::{
     accept_mtls, accept_mtls_tcp, accept_mtls_ws, accept_mtls_ws_tcp, connect_mtls,
     connect_mtls_tcp, connect_mtls_ws, connect_mtls_ws_tcp, PairedPeersRegistry, PeerConnection,
-    PeerHello, PeerRpcMessage, WsPeerConnection, WsPeerReceiver, WsPeerSender, MAX_RPC_FRAME_BYTES,
+    PeerHello, PeerRpcMessage, WsPeerConnection, WsPeerReceiver, WsPeerSender, ALPN_PAIRING,
+    ALPN_PEER_FRAMED, ALPN_PEER_WS, MAX_RPC_FRAME_BYTES,
 };

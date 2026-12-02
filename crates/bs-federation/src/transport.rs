@@ -35,6 +35,13 @@ use tokio_tungstenite::{accept_async, client_async, WebSocketStream};
 /// Maximum framed RPC payload size (16 MiB).
 pub const MAX_RPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// TLS ALPN protocol id for the 1-time `bspair://` pairing ceremony (server cert only).
+pub const ALPN_PAIRING: &[u8] = b"bs-pair/1";
+/// TLS ALPN protocol id for length-prefixed JSON-RPC over mTLS (node-to-node peers).
+pub const ALPN_PEER_FRAMED: &[u8] = b"bs-peer/1";
+/// TLS ALPN protocol id for JSON-RPC over an mTLS WebSocket (mobile and other admin clients).
+pub const ALPN_PEER_WS: &[u8] = b"bs-ws/1";
+
 /// In-memory synchronized lookup cache of `paired_peers` keyed by lowercase certificate SHA-256 hex,
 /// enabling lock-free synchronous certificate verification inside `rustls` handshake callbacks.
 #[derive(Debug, Default)]
@@ -307,6 +314,11 @@ pub enum PeerRpcMessage {
     },
     ContextSearchResp {
         items: Vec<String>,
+    },
+    /// Sent in place of the normal response when the node failed to handle a request, so the
+    /// caller gets an explicit error instead of a dropped connection.
+    RpcError {
+        message: String,
     },
 }
 
@@ -610,18 +622,40 @@ async fn accept_mtls_tls<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let server_config = mtls_server_config(identity, &registry, None)?;
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let tls_stream = acceptor.accept(stream).await?;
+    let peer = pinned_client_peer(&tls_stream, &registry)?;
+    Ok((tls_stream, peer))
+}
+
+/// Builds the server-side mTLS config that rejects any client certificate not pinned in `registry`
+/// during the handshake. `alpn` optionally pins the negotiated ALPN protocol.
+fn mtls_server_config(
+    identity: &DeviceIdentity,
+    registry: &Arc<PairedPeersRegistry>,
+    alpn: Option<&[u8]>,
+) -> Result<rustls::ServerConfig> {
     ensure_rustls_crypto_provider();
 
-    let verifier = Arc::new(PinnedClientCertVerifier::new(Arc::clone(&registry)));
+    let verifier = Arc::new(PinnedClientCertVerifier::new(Arc::clone(registry)));
     let cert_chain = vec![CertificateDer::from(identity.cert_der().to_vec())];
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.private_key_pkcs8_der()?));
 
-    let server_config = rustls::ServerConfig::builder()
+    let mut server_config = rustls::ServerConfig::builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(cert_chain, key_der)?;
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
-    let tls_stream = acceptor.accept(stream).await?;
+    if let Some(proto) = alpn {
+        server_config.alpn_protocols = vec![proto.to_vec()];
+    }
+    Ok(server_config)
+}
 
+/// Resolves the pinned [`PairedPeerRecord`] for the client certificate of a completed mTLS session.
+fn pinned_client_peer<S>(
+    tls_stream: &tokio_rustls::server::TlsStream<S>,
+    registry: &PairedPeersRegistry,
+) -> Result<PairedPeerRecord> {
     let peer_certs = tls_stream
         .get_ref()
         .1
@@ -631,11 +665,9 @@ where
         .first()
         .ok_or_else(|| FederationError::UnknownPeer("empty client certificate chain".to_owned()))?;
     let fp = cert_fingerprint_sha256(leaf.as_ref());
-    let peer = registry
+    registry
         .lookup_by_cert_sha256(&fp)
-        .ok_or_else(|| FederationError::UnknownPeer(fp))?;
-
-    Ok((tls_stream, peer))
+        .ok_or(FederationError::UnknownPeer(fp))
 }
 
 async fn connect_mtls_tls<S>(
@@ -643,6 +675,7 @@ async fn connect_mtls_tls<S>(
     identity: &DeviceIdentity,
     registry: Arc<PairedPeersRegistry>,
     expected_peer: Option<&NodeId>,
+    alpn: &[u8],
 ) -> Result<(tokio_rustls::client::TlsStream<S>, PairedPeerRecord)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -656,10 +689,11 @@ where
     let cert_chain = vec![CertificateDer::from(identity.cert_der().to_vec())];
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.private_key_pkcs8_der()?));
 
-    let client_config = rustls::ClientConfig::builder()
+    let mut client_config = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(cert_chain, key_der)?;
+    client_config.alpn_protocols = vec![alpn.to_vec()];
     let connector = TlsConnector::from(Arc::new(client_config));
     let server_name = ServerName::try_from("localhost".to_owned())
         .map_err(|_| FederationError::InvalidServerName("localhost".to_owned()))?;
@@ -709,7 +743,8 @@ pub async fn connect_mtls<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (tls_stream, peer) = connect_mtls_tls(stream, identity, registry, expected_peer).await?;
+    let (tls_stream, peer) =
+        connect_mtls_tls(stream, identity, registry, expected_peer, ALPN_PEER_FRAMED).await?;
     Ok(PeerConnection {
         stream: tls_stream,
         peer,
@@ -765,7 +800,8 @@ pub async fn connect_mtls_ws<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (tls_stream, peer) = connect_mtls_tls(stream, identity, registry, expected_peer).await?;
+    let (tls_stream, peer) =
+        connect_mtls_tls(stream, identity, registry, expected_peer, ALPN_PEER_WS).await?;
     let (ws, _resp) = client_async("wss://localhost/ws", tls_stream).await?;
     Ok(WsPeerConnection { ws, peer })
 }
@@ -793,6 +829,134 @@ pub async fn connect_mtls_ws_tcp(
 ) -> Result<WsPeerConnection<tokio_rustls::client::TlsStream<TcpStream>>> {
     let stream = TcpStream::connect(endpoint).await?;
     connect_mtls_ws(stream, identity, registry, expected_peer).await
+}
+
+/// Which protocol a client asked for on the single-port federation listener.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FederationProtocol {
+    Pairing,
+    PeerFramed,
+    PeerWs,
+}
+
+#[cfg(feature = "server")]
+impl FederationProtocol {
+    /// Selects the protocol from the client's offered ALPN list. A client that offers no known
+    /// ALPN id gets the framed mTLS peer protocol (the pre-ALPN behavior of the peer listener).
+    fn from_client_alpn<'a>(offered: Option<impl Iterator<Item = &'a [u8]>>) -> Self {
+        let Some(offered) = offered else {
+            return Self::PeerFramed;
+        };
+        let mut fallback = Self::PeerFramed;
+        for proto in offered {
+            if proto == ALPN_PAIRING {
+                return Self::Pairing;
+            }
+            if proto == ALPN_PEER_WS {
+                return Self::PeerWs;
+            }
+            if proto == ALPN_PEER_FRAMED {
+                fallback = Self::PeerFramed;
+            }
+        }
+        fallback
+    }
+}
+
+/// A connection accepted by [`accept_federation_stream`], already authenticated for its protocol.
+#[cfg(feature = "server")]
+pub enum FederationIncoming<S> {
+    /// A device completed the 1-time pairing ceremony; it is now persisted in `paired_peers` and
+    /// cached in the registry, and the connection is closed.
+    Paired(PairedPeerRecord),
+    /// A pinned peer opened a framed JSON-RPC mTLS connection.
+    Peer(Box<PeerConnection<tokio_rustls::server::TlsStream<S>>>),
+    /// A pinned peer or admin client (e.g. mobile) opened an mTLS WebSocket JSON-RPC connection.
+    WebSocket(Box<WsPeerConnection<tokio_rustls::server::TlsStream<S>>>),
+}
+
+#[cfg(feature = "server")]
+impl<S> std::fmt::Debug for FederationIncoming<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Paired(rec) => f.debug_tuple("Paired").field(&rec.peer_id).finish(),
+            Self::Peer(conn) => f.debug_tuple("Peer").field(&conn.peer.peer_id).finish(),
+            Self::WebSocket(conn) => f
+                .debug_tuple("WebSocket")
+                .field(&conn.peer.peer_id)
+                .finish(),
+        }
+    }
+}
+
+/// Accepts one connection on the single-port federation listener and routes it by TLS ALPN:
+///
+/// - `bs-pair/1` ([`ALPN_PAIRING`]): server-cert-only TLS running the 1-time pairing ceremony. It
+///   succeeds only with a valid, unexpired, unconsumed ticket from `ticket_store`.
+/// - `bs-ws/1` ([`ALPN_PEER_WS`]): mTLS WebSocket JSON-RPC (mobile client).
+/// - `bs-peer/1` ([`ALPN_PEER_FRAMED`]) or no ALPN: framed JSON-RPC over mTLS (peer nodes).
+///
+/// Both RPC protocols require a client certificate pinned in `registry`; unpaired clients fail at
+/// the TLS handshake. A successful pairing is persisted to `peers` and added to `registry`, so the
+/// device can reconnect over mTLS straight away.
+#[cfg(feature = "server")]
+pub async fn accept_federation_stream<S>(
+    stream: S,
+    identity: &DeviceIdentity,
+    registry: &Arc<PairedPeersRegistry>,
+    ticket_store: &crate::pairing::PairingTicketStore,
+    peers: &PairedPeersStore,
+    remote_endpoint: Option<String>,
+) -> Result<FederationIncoming<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    ensure_rustls_crypto_provider();
+
+    let start =
+        tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream).await?;
+    let protocol = FederationProtocol::from_client_alpn(start.client_hello().alpn());
+
+    match protocol {
+        FederationProtocol::Pairing => {
+            let config = crate::pairing::pairing_server_config(identity, Some(ALPN_PAIRING))?;
+            let mut tls_stream = start.into_stream(Arc::new(config)).await?;
+            let record = crate::pairing::complete_server_pairing_over_tls(
+                &mut tls_stream,
+                identity,
+                ticket_store,
+                peers,
+                remote_endpoint,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await?;
+            registry.insert_in_memory(record.clone());
+            Ok(FederationIncoming::Paired(record))
+        }
+        FederationProtocol::PeerFramed | FederationProtocol::PeerWs => {
+            let alpn = if protocol == FederationProtocol::PeerWs {
+                ALPN_PEER_WS
+            } else {
+                ALPN_PEER_FRAMED
+            };
+            let config = mtls_server_config(identity, registry, Some(alpn))?;
+            let tls_stream = start.into_stream(Arc::new(config)).await?;
+            let peer = pinned_client_peer(&tls_stream, registry)?;
+            if protocol == FederationProtocol::PeerWs {
+                let ws = accept_async(tls_stream).await?;
+                Ok(FederationIncoming::WebSocket(Box::new(WsPeerConnection {
+                    ws,
+                    peer,
+                })))
+            } else {
+                Ok(FederationIncoming::Peer(Box::new(PeerConnection {
+                    stream: tls_stream,
+                    peer,
+                })))
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1001,6 +1165,103 @@ mod tests {
 
         cli_tx.close().await?;
         let _ = srv_ws.recv().await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn single_port_listener_routes_pairing_framed_and_ws_by_alpn() -> Result<()> {
+        use crate::pairing::{client_complete_pairing_at, PairedPeersStore, PairingTicketStore};
+        use bs_storage::StorageDb;
+        use tempfile::TempDir;
+
+        let dir_a = TempDir::new()?;
+        let dir_b = TempDir::new()?;
+        let store_a =
+            PairedPeersStore::new(StorageDb::open_and_migrate(dir_a.path().join("a.db")).await?);
+        let store_b =
+            PairedPeersStore::new(StorageDb::open_and_migrate(dir_b.path().join("b.db")).await?);
+        let node_a = NodeId::new("node_a");
+        let node_b = NodeId::new("node_b");
+        let id_a = DeviceIdentity::generate(node_a.clone(), PeerRole::PeerNode)?;
+        let id_b = DeviceIdentity::generate(node_b.clone(), PeerRole::PeerNode)?;
+        let reg_a = Arc::new(PairedPeersRegistry::load_from_store(store_a.clone()).await?);
+        let reg_b = Arc::new(PairedPeersRegistry::load_from_store(store_b.clone()).await?);
+        let tickets = PairingTicketStore::new();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ticket = tickets.issue("127.0.0.1", 9443, &id_b, now_ms);
+
+        // Unpaired framed client is rejected on the shared port.
+        let (s0, c0) = tokio::io::duplex(65536);
+        let (srv0, cli0) = tokio::join!(
+            accept_federation_stream(s0, &id_b, &reg_b, &tickets, &store_b, None),
+            connect_mtls(c0, &id_a, Arc::clone(&reg_a), Some(&node_b))
+        );
+        assert!(srv0.is_err());
+        assert!(cli0.is_err());
+
+        // `bs-pair/1` runs the pairing ceremony and caches the new peer without a refresh.
+        let (s1, c1) = tokio::io::duplex(65536);
+        let (srv1, cli1) = tokio::join!(
+            accept_federation_stream(
+                s1,
+                &id_b,
+                &reg_b,
+                &tickets,
+                &store_b,
+                Some("127.0.0.1:40001".to_owned())
+            ),
+            client_complete_pairing_at(c1, &id_a, &ticket, &store_a, None, now_ms)
+        );
+        cli1?;
+        match srv1? {
+            FederationIncoming::Paired(rec) => assert_eq!(rec.peer_id, node_a),
+            other => anyhow::bail!("expected Paired, got {other:?}"),
+        }
+        assert!(reg_b.lookup_by_peer_id(&node_a).is_some());
+        reg_a.refresh().await?;
+
+        // The consumed ticket cannot be replayed.
+        let (s2, c2) = tokio::io::duplex(65536);
+        let (srv2, _cli2) = tokio::join!(
+            accept_federation_stream(s2, &id_b, &reg_b, &tickets, &store_b, None),
+            client_complete_pairing_at(c2, &id_a, &ticket, &store_a, None, now_ms)
+        );
+        assert!(srv2.is_err());
+
+        // `bs-peer/1` gets framed JSON-RPC.
+        let (s3, c3) = tokio::io::duplex(65536);
+        let (srv3, cli3) = tokio::join!(
+            accept_federation_stream(s3, &id_b, &reg_b, &tickets, &store_b, None),
+            connect_mtls(c3, &id_a, Arc::clone(&reg_a), Some(&node_b))
+        );
+        let FederationIncoming::Peer(mut srv_conn) = srv3? else {
+            anyhow::bail!("expected framed Peer connection");
+        };
+        let mut cli_conn = cli3?;
+        let (h1, h2) = tokio::join!(
+            cli_conn.negotiate_hello(&node_a, PeerRole::PeerNode),
+            srv_conn.negotiate_hello(&node_b, PeerRole::PeerNode)
+        );
+        assert_eq!(h1?.wire_version, FEDERATION_WIRE_VERSION);
+        assert_eq!(h2?.node_id, node_a);
+
+        // `bs-ws/1` gets the mTLS WebSocket.
+        let (s4, c4) = tokio::io::duplex(65536);
+        let (srv4, cli4) = tokio::join!(
+            accept_federation_stream(s4, &id_b, &reg_b, &tickets, &store_b, None),
+            connect_mtls_ws(c4, &id_a, Arc::clone(&reg_a), Some(&node_b))
+        );
+        let FederationIncoming::WebSocket(mut srv_ws) = srv4? else {
+            anyhow::bail!("expected WebSocket connection");
+        };
+        let mut cli_ws = cli4?;
+        let (h3, h4) = tokio::join!(
+            cli_ws.negotiate_hello(&node_a, PeerRole::PeerNode),
+            srv_ws.negotiate_hello(&node_b, PeerRole::PeerNode)
+        );
+        assert_eq!(h3?.node_id, node_b);
+        assert_eq!(h4?.node_id, node_a);
         Ok(())
     }
 
