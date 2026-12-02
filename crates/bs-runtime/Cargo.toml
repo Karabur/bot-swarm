@@ -9,6 +9,7 @@ description = "Shared agent runtime composition root: production SessionExecutor
 workspace = true
 
 [dependencies]
+base64.workspace = true
 bs-core.workspace = true
 bs-harnesses.workspace = true
 bs-mcp.workspace = true

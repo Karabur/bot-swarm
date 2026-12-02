@@ -92,6 +92,9 @@ pub(crate) struct RuntimeShared {
     pub turn_restarts: Mutex<HashMap<SessionId, tokio::sync::mpsc::UnboundedSender<String>>>,
     /// Security notices already shown, so that each one is shown once per Bot and app run.
     pub notices_shown: Mutex<std::collections::HashSet<String>>,
+    /// The user's own SSH keys that Bots may use (from the settings of the security layer).
+    /// The extension host reads this; the executor refreshes it before each turn.
+    pub linked_ssh_keys: Arc<RwLock<Vec<bs_security::LinkedSshKey>>>,
     /// Folders that grants opened for the running turn of each session.
     pub applied_path_grants: Mutex<HashMap<SessionId, crate::session_security::AppliedPathGrants>>,
     /// Test hook: send gateway routes to this base URL (`{host}` is replaced) instead of
@@ -196,12 +199,14 @@ impl AgentRuntime {
                 providers.store(),
             )))
         });
+        let linked_ssh_keys: Arc<RwLock<Vec<bs_security::LinkedSshKey>>> = Arc::default();
         let security = Arc::new(bs_security::SecurityKernel::with_builtin_extensions(
             Arc::new(crate::security_host::RuntimeExtensionHost::new(
                 config.search_path.clone(),
                 ssh_keys.clone(),
                 github_tokens.clone(),
                 config.user_home.as_deref(),
+                Arc::clone(&linked_ssh_keys),
             )),
         ));
 
@@ -212,6 +217,7 @@ impl AgentRuntime {
             github_tokens,
             turn_restarts: Mutex::new(HashMap::new()),
             notices_shown: Mutex::new(std::collections::HashSet::new()),
+            linked_ssh_keys,
             applied_path_grants: Mutex::new(HashMap::new()),
             gateway_upstream_override: Mutex::new(None),
             node_id: deps.node_id,

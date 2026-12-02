@@ -9,6 +9,7 @@ pub mod leases;
 pub mod scrubber;
 pub mod session_gateway;
 pub mod ssh_agent;
+pub mod ssh_agent_proxy;
 pub mod ssh_keys;
 pub mod store;
 
@@ -36,6 +37,10 @@ pub use session_gateway::{
     GatewayRoute, SessionGateway, SessionGatewayConfig,
 };
 pub use ssh_agent::SshAgentBroker;
+pub use ssh_agent_proxy::{
+    ssh_fingerprint, SshAgentProxy, SshAgentProxyConfig, SshSignAttempt, SshSignAuthorizer,
+    SshSignFuture,
+};
 pub use ssh_keys::{SshKeyInfo, SshKeyScope, SshKeyStore};
 pub use store::{
     InMemorySecretStore, SecretMetadata, SecretSinkPolicy, SecretStore, SinkTarget, VaultError,

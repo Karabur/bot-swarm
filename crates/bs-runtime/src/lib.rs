@@ -25,7 +25,7 @@ pub mod runtime;
 pub mod sandbox_policy;
 mod security_host;
 mod session_security;
-mod ssh_broker;
+pub mod ssh_broker;
 
 pub use config::{default_search_path, find_executable, RuntimeConfig, DEFAULT_STANDALONE_HARNESS};
 pub use executor::{HarnessSessionExecutor, HARNESS_SESSION_EVENT_ROLE};

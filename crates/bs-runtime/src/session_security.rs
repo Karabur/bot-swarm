@@ -127,6 +127,12 @@ pub(crate) async fn apply_security_layer(
         .map(|manifest| manifest.id)
         .collect();
     let network = settings.network_mode_for(bot_key.as_deref(), project_key.as_deref());
+    let ask_before_new_ssh_host = settings.ssh_host_approval;
+    // The extension host reads the linked keys when the `ssh` extension asks for key references.
+    *shared
+        .linked_ssh_keys
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = settings.linked_ssh_keys.clone();
 
     let socket_dir = session_socket_dir(&config.bot_swarm_home, session_id.as_str());
     // The gateway's TCP door. Core binds it now, so the port is known before the plan is made
@@ -184,7 +190,14 @@ pub(crate) async fn apply_security_layer(
             .security
             .plan_session(&ctx, base, &|id| enabled.contains(id))
             .map_err(|e| format!("Agent run blocked by the security layer: {e}"))?;
-        let guards = start_brokers(&worker, &runtime, &plan, tcp_listener, &subject)?;
+        let guards = start_brokers(
+            &worker,
+            &runtime,
+            &plan,
+            tcp_listener,
+            &subject,
+            ask_before_new_ssh_host,
+        )?;
         Ok::<_, String>((plan, guards))
     })
     .await
@@ -324,6 +337,7 @@ fn start_brokers(
     plan: &SessionPlan,
     tcp_listener: std::net::TcpListener,
     subject: &AccessSubject,
+    ask_before_new_ssh_host: bool,
 ) -> Result<Vec<TurnGuard>, String> {
     let mut guards: Vec<TurnGuard> = Vec::new();
     let mut tcp_listener = Some(tcp_listener);
@@ -332,7 +346,12 @@ fn start_brokers(
         match broker {
             BrokerSpec::SshAgent { socket, keys } => {
                 guards.push(crate::ssh_broker::start(
-                    shared, runtime, socket, keys, subject,
+                    shared,
+                    runtime,
+                    socket,
+                    keys,
+                    subject,
+                    ask_before_new_ssh_host,
                 )?);
             }
             BrokerSpec::HttpGateway {

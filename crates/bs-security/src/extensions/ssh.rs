@@ -10,15 +10,16 @@
 //!   unreadable, so the wrappers pass a generated config: keys only from the agent, and a
 //!   known-hosts file in the session's temp directory.
 //!
-//! What it does not do yet: limit a key to named hosts. A key reaches every host where the user
-//! registered its public key.
+//! Hosts: the agent that Core starts for the session knows which host each SSH connection goes
+//! to, and Core asks the user before a key is used on a new host (see the runtime's SSH
+//! broker). The extension only wires the socket.
 
 use std::path::Path;
 
 use crate::contract::{
     Applicability, BrokerSpec, Ceiling, Contribution, ExtensionError, ExtensionHost,
-    ExtensionManifest, GeneratedFile, PathScope, SandboxExtension, SessionSecurityContext,
-    UserNotice, SECRET_KIND_SSH_KEY,
+    ExtensionManifest, GeneratedFile, PathScope, SandboxExtension, SecretOwner,
+    SessionSecurityContext, UserNotice, SECRET_KIND_SSH_KEY,
 };
 
 /// Identifier of the built-in ssh extension.
@@ -163,15 +164,24 @@ impl SandboxExtension for SshExtension {
             .join("; ");
         contribution.notices.push(UserNotice {
             text: format!(
-                "This Bot can open SSH connections with these keys: {labels}. A key works on \
-                 every host where you registered its public key."
+                "This Bot can open SSH connections with these keys: {labels}. Bot Swarm asks \
+                 you before a key is used on a new host."
             ),
         });
+        if keys.iter().any(|key| key.owner == SecretOwner::User) {
+            contribution.notices.push(UserNotice {
+                text: "One of these keys is your own key. On the hosts you approve, this Bot \
+                       acts as you."
+                    .to_owned(),
+            });
+        }
         contribution.preamble = Some(format!(
             "SSH: `ssh`, `scp`, `sftp` and git over SSH work. Keys come from an agent \
-             (`ssh-add -l` lists them): {labels}. You cannot read the private keys. If a host \
+             (`ssh-add -l` lists them): {labels}. You cannot read the private keys. The first \
+             connection to a new host waits until the user allows that host. If a host \
              refuses the key, ask the user to register the public key there \
-             (Settings → SSH Keys)."
+             (Settings → SSH Keys). The agent signs SSH logins only: it cannot sign commits, \
+             and agent forwarding does not work."
         ));
         contribution
             .brokers

@@ -2,7 +2,7 @@
 //! use. It hands out names and public labels only, never secret values.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use bs_security::{
     ExtensionHost, SecretOwner, SecretRef, SessionSecurityContext, SystemExtensionHost,
@@ -20,6 +20,8 @@ pub struct RuntimeExtensionHost {
     github_tokens: Option<Arc<GithubTokenStore>>,
     /// The user's own `gh` config directory (for the account name of the user's login).
     user_gh_config_dir: Option<PathBuf>,
+    /// The user's own SSH keys that Bots may use. The executor refreshes it before each turn.
+    linked_ssh_keys: Arc<RwLock<Vec<bs_security::LinkedSshKey>>>,
 }
 
 impl RuntimeExtensionHost {
@@ -30,8 +32,10 @@ impl RuntimeExtensionHost {
         ssh_keys: Option<Arc<SshKeyStore>>,
         github_tokens: Option<Arc<GithubTokenStore>>,
         user_home: Option<&Path>,
+        linked_ssh_keys: Arc<RwLock<Vec<bs_security::LinkedSshKey>>>,
     ) -> Self {
         Self {
+            linked_ssh_keys,
             system: SystemExtensionHost::new(search_path),
             ssh_keys,
             github_tokens,
@@ -108,26 +112,52 @@ impl ExtensionHost for RuntimeExtensionHost {
     fn secret_refs(&self, kind: &str, ctx: &SessionSecurityContext) -> Vec<SecretRef> {
         match kind {
             SECRET_KIND_SSH_KEY => {
-                let Some(keys) = &self.ssh_keys else {
-                    return Vec::new();
-                };
+                let mut refs = Vec::new();
                 // The Bot's own key, its project's key and the global key: nothing else.
-                match keys.keys_for_session(ctx.project_id.as_ref(), ctx.bot_id.as_ref()) {
-                    Ok(infos) => infos
-                        .into_iter()
-                        .map(|info| {
+                if let Some(keys) = &self.ssh_keys {
+                    match keys.keys_for_session(ctx.project_id.as_ref(), ctx.bot_id.as_ref()) {
+                        Ok(infos) => refs.extend(infos.into_iter().map(|info| {
                             SecretRef::new(
                                 info.scope.private_secret_name(),
                                 format!("{} ({})", info.scope.label(), info.fingerprint),
                             )
                             .owned_by(Self::scope_owner(&info.scope))
-                        })
-                        .collect(),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "could not list SSH keys for the session");
-                        Vec::new()
+                        })),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "could not list SSH keys for the session");
+                        }
                     }
                 }
+                // Keys of the user's own agent that the user linked to this Bot, its project
+                // or every Bot. The key stays in the user's agent.
+                let bot = ctx.bot_id.as_ref().map(|b| b.as_str());
+                let project = ctx.project_id.as_ref().map(|p| p.as_str());
+                let linked = self
+                    .linked_ssh_keys
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                refs.extend(
+                    linked
+                        .iter()
+                        .filter(|key| match key.scope.as_str() {
+                            "global" => true,
+                            "bot" => bot == Some(key.scope_id.as_str()),
+                            "project" => project == Some(key.scope_id.as_str()),
+                            _ => false,
+                        })
+                        .map(|key| {
+                            SecretRef::new(
+                                format!(
+                                    "{}{}",
+                                    crate::ssh_broker::USER_SSH_KEY_PREFIX,
+                                    key.fingerprint
+                                ),
+                                format!("your own key {} ({})", key.label, key.fingerprint),
+                            )
+                            .owned_by(SecretOwner::User)
+                        }),
+                );
+                refs
             }
             SECRET_KIND_GITHUB_TOKEN => self.github_token(ctx).into_iter().collect(),
             // The GitHub token also serves git over HTTPS to github.com, but only while the

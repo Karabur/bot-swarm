@@ -33,4 +33,6 @@ pub use kernel::{
     BaseGrants, ProvenanceEntry, SecurityError, SecurityKernel, SessionPlan, SkippedExtension,
     INHERITED_ENV_ALLOWLIST, PROVENANCE_BASE, PROVENANCE_GRANT, SESSION_DIR_NAME,
 };
-pub use settings::{ScopeSettings, SecuritySettings, DEFAULT_EGRESS_ALLOWLIST, SETTINGS_KEY};
+pub use settings::{
+    LinkedSshKey, ScopeSettings, SecuritySettings, DEFAULT_EGRESS_ALLOWLIST, SETTINGS_KEY,
+};

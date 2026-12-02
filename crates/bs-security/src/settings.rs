@@ -68,6 +68,24 @@ impl ScopeSettings {
     }
 }
 
+/// One of the user's own SSH keys that Bots may use through the user's agent.
+///
+/// The key stays in the user's agent. A Bot that uses it acts as the user on every host the
+/// user then approves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedSshKey {
+    /// Fingerprint of the key (`SHA256:…`).
+    pub fingerprint: String,
+    /// The key's comment, for the user.
+    #[serde(default)]
+    pub label: String,
+    /// `bot`, `project` or `global`.
+    pub scope: String,
+    /// Bot or project id. Empty for `global`.
+    #[serde(default)]
+    pub scope_id: String,
+}
+
 /// Settings of the security layer on one node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecuritySettings {
@@ -89,6 +107,9 @@ pub struct SecuritySettings {
     /// Overrides per Bot id.
     #[serde(default)]
     pub bots: BTreeMap<String, ScopeSettings>,
+    /// Keys of the user's own agent that Bots may use.
+    #[serde(default)]
+    pub linked_ssh_keys: Vec<LinkedSshKey>,
 }
 
 fn yes() -> bool {
@@ -111,6 +132,7 @@ impl Default for SecuritySettings {
             ssh_host_approval: true,
             projects: BTreeMap::new(),
             bots: BTreeMap::new(),
+            linked_ssh_keys: Vec::new(),
         }
     }
 }
@@ -158,8 +180,35 @@ impl SecuritySettings {
         bot.or(project).unwrap_or(self.network_mode)
     }
 
+    /// The user's keys that a session of `bot_id` in `project_id` may use.
+    pub fn linked_ssh_keys_for(
+        &self,
+        bot_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Vec<&LinkedSshKey> {
+        self.linked_ssh_keys
+            .iter()
+            .filter(|key| match key.scope.as_str() {
+                "global" => true,
+                "bot" => bot_id == Some(key.scope_id.as_str()),
+                "project" => project_id == Some(key.scope_id.as_str()),
+                _ => false,
+            })
+            .collect()
+    }
+
     /// Removes empty overrides and duplicate or blank allowlist entries.
     pub fn normalize(&mut self) {
+        let mut links = std::collections::BTreeSet::new();
+        self.linked_ssh_keys.retain(|key| {
+            matches!(key.scope.as_str(), "bot" | "project" | "global")
+                && key.fingerprint.starts_with("SHA256:")
+                && links.insert((
+                    key.fingerprint.clone(),
+                    key.scope.clone(),
+                    key.scope_id.clone(),
+                ))
+        });
         self.projects.retain(|_, scope| !scope.is_empty());
         self.bots.retain(|_, scope| !scope.is_empty());
         let mut seen = std::collections::BTreeSet::new();

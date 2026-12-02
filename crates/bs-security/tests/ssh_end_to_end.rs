@@ -18,7 +18,27 @@ use bs_security::{
     BaseGrants, BrokerSpec, ExtensionHost, SecretRef, SecurityKernel, SessionSecurityContext,
     SystemExtensionHost, SECRET_KIND_SSH_KEY, SSH_EXTENSION_ID,
 };
-use bs_vault::{InMemorySecretStore, SecretStore, SshAgentBroker, SshKeyScope, SshKeyStore};
+use bs_vault::{
+    InMemorySecretStore, SecretStore, SshAgentBroker, SshAgentProxy, SshAgentProxyConfig,
+    SshKeyScope, SshKeyStore, SshSignAttempt, SshSignAuthorizer, SshSignFuture,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+/// Records every use of a key and answers with the current value of `allow`.
+struct RecordingAuthorizer {
+    allow: AtomicBool,
+    attempts: Mutex<Vec<SshSignAttempt>>,
+}
+
+impl SshSignAuthorizer for RecordingAuthorizer {
+    fn authorize<'a>(&'a self, attempt: &'a SshSignAttempt) -> SshSignFuture<'a> {
+        Box::pin(async move {
+            self.attempts.lock().expect("lock").push(attempt.clone());
+            self.allow.load(Ordering::SeqCst)
+        })
+    }
+}
 
 /// The system host plus a fixed list of key references.
 struct KeyHost {
@@ -79,7 +99,7 @@ fn run(program: &str, args: &[&str], cwd: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
     let system = SystemExtensionHost::new(vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
     if system.developer_dir().is_none() || !Path::new("/usr/sbin/sshd").is_file() {
@@ -211,7 +231,12 @@ async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
         .contains(&SSH_EXTENSION_ID.to_owned()));
     assert_eq!(plan.notices.len(), 1);
 
-    // Core starts the broker outside the sandbox; the key goes from the vault to the agent.
+    // Core starts the brokers outside the sandbox, the way the runtime does: a private stock
+    // agent that holds the key, and in front of it the proxy that the session talks to.
+    let authorizer = Arc::new(RecordingAuthorizer {
+        allow: AtomicBool::new(true),
+        attempts: Mutex::new(Vec::new()),
+    });
     let mut brokers = Vec::new();
     for broker in &plan.brokers {
         let BrokerSpec::SshAgent { socket, keys: refs } = broker else {
@@ -221,9 +246,30 @@ async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
         for key in refs {
             private.push(keys.private_key(&key.name)?);
         }
-        brokers.push(SshAgentBroker::start(socket, &private)?);
+        let vault_socket = socket.with_file_name("ssh-up.sock");
+        let vault_agent = SshAgentBroker::start(&vault_socket, &private)?;
+        let proxy = SshAgentProxy::start(
+            &tokio::runtime::Handle::current(),
+            SshAgentProxyConfig {
+                socket: socket.clone(),
+                vault_agent: vault_socket,
+                user_agent: None,
+                authorizer: Arc::clone(&authorizer) as Arc<dyn SshSignAuthorizer>,
+            },
+        )?;
+        brokers.push((proxy, vault_agent));
     }
     assert_eq!(brokers.len(), 1);
+    // The fingerprint of the server's host key, as OpenSSH prints it.
+    let host_fingerprint = run(
+        "ssh-keygen",
+        &["-lf", &format!("{}.pub", host_key.display())],
+        &server_dir,
+    )?
+    .split_whitespace()
+    .nth(1)
+    .unwrap_or_default()
+    .to_owned();
 
     let mut spec = SandboxSpec::new(&workspace);
     spec.writable_paths.push(workspace.clone());
@@ -297,6 +343,46 @@ async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
         Some(0),
         "denied paths stay unreadable"
     );
+
+    // The agent knew the host of every signature: the host key that sshd proved, not a name
+    // that the Bot supplied.
+    {
+        let attempts = authorizer.attempts.lock().expect("lock").clone();
+        assert!(attempts.len() >= 2, "one use per connection: {attempts:?}");
+        for attempt in &attempts {
+            assert_eq!(attempt.host_key_fingerprint, host_fingerprint);
+            assert_eq!(attempt.key_fingerprint, info.fingerprint);
+            assert!(!attempt.user_key);
+            assert!(!attempt.user.is_empty());
+        }
+    }
+
+    // The agent signs SSH logins only. It refuses to sign other data with the key.
+    let pubkey = session_tmp.join("bot.pub");
+    std::fs::write(&pubkey, format!("{}\n", info.public_key))?;
+    let signed = sh(format!(
+        "echo data > \"$TMPDIR/file\" && ssh-keygen -Y sign -f '{}' -n file \"$TMPDIR/file\" 2>&1",
+        pubkey.display()
+    ))
+    .await?;
+    assert_ne!(
+        signed.exit_code,
+        Some(0),
+        "signing a file through the agent must fail: {}",
+        signed.stdout
+    );
+
+    // When the user refuses the host, the login fails, and the refusal was asked for this host.
+    authorizer.allow.store(false, Ordering::SeqCst);
+    let before = authorizer.attempts.lock().expect("lock").len();
+    let refused = sh(format!("ssh -p {port} 127.0.0.1 'echo ssh-ok' 2>&1")).await?;
+    assert!(
+        !refused.stdout.contains("ssh-ok"),
+        "a refused host must not be reachable: {}",
+        refused.stdout
+    );
+    assert!(authorizer.attempts.lock().expect("lock").len() > before);
+    authorizer.allow.store(true, Ordering::SeqCst);
 
     // Without the broker the same command fails: the key is nowhere in the sandbox.
     drop(brokers);
