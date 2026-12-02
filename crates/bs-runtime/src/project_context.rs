@@ -230,7 +230,8 @@ impl ProjectContextService {
         {
             return Ok(());
         }
-        let (connectors, notices) = build_connectors(shared, &record);
+        let denies = mount_deny_rules(shared).await;
+        let (connectors, notices) = build_connectors(shared, &record, &denies);
         self.manager
             .register_trusted_project(
                 project_id.clone(),
@@ -715,9 +716,70 @@ fn local_mount_base(record: &ProjectRecord) -> PathBuf {
         .unwrap_or(anchor)
 }
 
+/// A path from the sandbox deny lists, checked against `local_dir` mounts.
+struct MountDenyRule {
+    path: PathBuf,
+    /// From the user's list (a project inside it still reaches its own folder), not core.
+    user: bool,
+}
+
+/// The core and user deny lists, canonicalized. A `local_dir` mount serves files outside the
+/// sandbox, so it must not open what no Bot may read.
+async fn mount_deny_rules(shared: &RuntimeShared) -> Vec<MountDenyRule> {
+    let paths = crate::sandbox_policy::SandboxPolicyPaths::from_config(&shared.config);
+    let mut rules: Vec<MountDenyRule> = crate::sandbox_policy::core_deny_entries(&paths)
+        .into_iter()
+        .map(|entry| MountDenyRule {
+            path: bs_sandbox::canonicalize_best_effort(Path::new(&entry.path)),
+            user: false,
+        })
+        .collect();
+    match shared.db.sandbox_policy().list_denies().await {
+        Ok(entries) => rules.extend(entries.into_iter().filter_map(|entry| {
+            crate::sandbox_policy::expand_deny_path(&entry.path, paths.user_home.as_deref()).map(
+                |path| MountDenyRule {
+                    path: bs_sandbox::canonicalize_best_effort(&path),
+                    user: true,
+                },
+            )
+        })),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read the user deny list for context mounts");
+        }
+    }
+    rules
+}
+
+/// Why a `local_dir` mount at `root` must stay off, if it must.
+///
+/// - A mount inside a core deny entry is refused.
+/// - A mount inside a user deny entry is refused, unless it is inside the project's own folder
+///   `base` (the same exception the sandbox makes for a project's own workspace).
+/// - A mount that contains any denied path is refused: the connector cannot hide a subfolder.
+fn mount_denied(root: &Path, base: &Path, rules: &[MountDenyRule]) -> Option<String> {
+    let root = bs_sandbox::canonicalize_best_effort(root);
+    let base = bs_sandbox::canonicalize_best_effort(base);
+    for rule in rules {
+        if root.starts_with(&rule.path) && !(rule.user && root.starts_with(&base)) {
+            return Some(format!(
+                "it is inside the denied path {}",
+                rule.path.display()
+            ));
+        }
+        if rule.path.starts_with(&root) && rule.path != root {
+            return Some(format!(
+                "it contains the denied path {}",
+                rule.path.display()
+            ));
+        }
+    }
+    None
+}
+
 fn build_connectors(
     shared: &Arc<RuntimeShared>,
     record: &ProjectRecord,
+    denies: &[MountDenyRule],
 ) -> (Vec<Arc<dyn ContextConnector>>, Vec<String>) {
     let mut connectors: Vec<Arc<dyn ContextConnector>> = Vec::new();
     let mut notices = Vec::new();
@@ -735,6 +797,15 @@ fn build_connectors(
                 } else {
                     base.join(path)
                 };
+                if let Some(reason) = mount_denied(&root, &base, denies) {
+                    tracing::warn!(mount = %mount_id, root = %root.display(), %reason, "context mount refused by the deny list");
+                    notices.push(format!(
+                        "mount `{mount_id}` ({}) is not available: {reason}, which the sandbox \
+                         deny list keeps from every Bot",
+                        root.display()
+                    ));
+                    continue;
+                }
                 match LocalDirConnector::new(mount_id.clone(), &root, label.clone(), false) {
                     Ok(conn) => connectors.push(Arc::new(conn)),
                     Err(err) => notices.push(format!(
@@ -1347,5 +1418,25 @@ mod tests {
         );
         assert_eq!(infer_mount("local://other/x", &mounts), None);
         assert_eq!(infer_mount("src/a.rs", &mounts), None);
+    }
+
+    #[test]
+    fn local_mounts_respect_the_deny_lists() {
+        // Rules are stored canonicalized, as `mount_deny_rules` does.
+        let rule = |p: &str, user: bool| MountDenyRule {
+            path: bs_sandbox::canonicalize_best_effort(Path::new(p)),
+            user,
+        };
+        let rules = [rule("/home/u/.ssh", false), rule("/home/u/Documents", true)];
+        let base = Path::new("/home/u/Documents/proj");
+        // Inside a core entry, or containing one: refused.
+        assert!(mount_denied(Path::new("/home/u/.ssh"), base, &rules).is_some());
+        assert!(mount_denied(Path::new("/home/u"), base, &rules).is_some());
+        // Inside a user entry but inside the project's own folder: allowed.
+        assert!(mount_denied(Path::new("/home/u/Documents/proj/src"), base, &rules).is_none());
+        // Inside a user entry, outside the project: refused.
+        assert!(mount_denied(Path::new("/home/u/Documents/taxes"), base, &rules).is_some());
+        // Unrelated folder: allowed.
+        assert!(mount_denied(Path::new("/srv/data"), base, &rules).is_none());
     }
 }
