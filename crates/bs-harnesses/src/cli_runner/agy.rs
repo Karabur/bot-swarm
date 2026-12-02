@@ -10,14 +10,77 @@
 use crate::cli_runner::CliParseState;
 use crate::error::Result;
 use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
-use serde_json::Value;
-use std::path::Path;
+use bs_mcp::ENV_MCP_SOCK;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+/// Name of the Core MCP server in agy's `mcp_config.json`.
+const MCP_SERVER_NAME: &str = "bot-swarm";
+
+/// Path of agy's global MCP server list under its `HOME`.
+pub fn agy_mcp_config_path(agy_home: &Path) -> PathBuf {
+    agy_home
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json")
+}
+
+/// Registers (or with `mcp_sock_path = None`, removes) the Core MCP server in agy's global
+/// `mcp_config.json` under its app-owned `HOME`. Other servers in the file are kept.
+///
+/// Verified with agy 1.5.21: `agy mcp add` writes `$HOME/.gemini/config/mcp_config.json`
+/// (`{"mcpServers":{"<name>":{"command","args","env"}}}`), `agy mcp list` reads it, and
+/// `--settings` rejects `mcpServers`, so there is no per-run flag. The `HOME` is shared by every
+/// agy turn on the node, so the entry is the same for every session and holds no token: the
+/// per-session `BS_MCP_TOKEN` is only in the agy process environment, which the server process
+/// inherits (agy documents the entry's `env` as variables injected into that process).
+pub fn write_agy_mcp_config(
+    agy_home: &Path,
+    bot_swarm_bin: &Path,
+    mcp_sock_path: Option<&Path>,
+) -> std::io::Result<()> {
+    let path = agy_mcp_config_path(agy_home);
+    let mut root = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({})),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(err) => return Err(err),
+    };
+    if !root.is_object() {
+        root = json!({});
+    }
+    let servers = root
+        .as_object_mut()
+        .map(|obj| obj.entry("mcpServers").or_insert_with(|| json!({})))
+        .filter(|v| v.is_object());
+    let Some(servers) = servers.and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    let entry = mcp_sock_path.map(|sock| {
+        json!({
+            "command": bot_swarm_bin.to_string_lossy(),
+            "args": ["internal-mcp-stdio"],
+            "env": { ENV_MCP_SOCK: sock.to_string_lossy() },
+        })
+    });
+    let changed = match entry {
+        Some(entry) => servers.insert(MCP_SERVER_NAME.to_owned(), entry.clone()) != Some(entry),
+        None => servers.remove(MCP_SERVER_NAME).is_some(),
+    };
+    if !changed {
+        return Ok(());
+    }
+    let dir = path.parent().unwrap_or(agy_home);
+    std::fs::create_dir_all(dir)?;
+    // Concurrent turns write the same content; a rename keeps every reader on a whole file.
+    let tmp = dir.join(format!(".mcp_config.json.{}", ulid::Ulid::new()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&root)?)?;
+    std::fs::rename(&tmp, &path)
+}
 
 /// Builds the CLI arguments for non-interactive `agy` execution.
 ///
-/// `agy` has no system-prompt flag, so the Bot's preamble is prepended to the prompt. It also has
-/// no per-invocation MCP config flag (servers live in its global config), so the Core MCP server is
-/// not injected for this harness yet.
+/// `agy` has no system-prompt flag, so the Bot's preamble is prepended to the prompt. It has no
+/// per-invocation MCP config flag either: see [`write_agy_mcp_config`].
 pub fn build_agy_args(req: &TurnRequest, _mcp_config_path: &Path) -> Vec<String> {
     let combined_prompt = if req.system_preamble.trim().is_empty() {
         req.prompt.clone()
@@ -198,6 +261,7 @@ mod tests {
             session_id: SessionId::new_ulid(),
             session_kind: SessionKind::Chat,
             trigger_provenance: TriggerProvenance::UserInteractive,
+            subagent_id: None,
         };
         let mut req = TurnRequest::new(principal, "cli:agy", "/tmp/ws", "hello");
         req.skip_permission_prompts = skip_permission_prompts;
@@ -218,5 +282,35 @@ mod tests {
         assert!(!default_mode
             .iter()
             .any(|a| a == "--dangerously-skip-permissions" || a == "--sandbox"));
+    }
+
+    #[test]
+    fn core_mcp_server_is_merged_into_agy_global_config_without_a_token() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = agy_mcp_config_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap_or(home.path()))?;
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"other":{"command":"/bin/other"}},"keep":1}"#,
+        )?;
+        let bin = Path::new("/opt/bs/bot-swarm");
+        let sock = Path::new("/run/bs/mcp.sock");
+        write_agy_mcp_config(home.path(), bin, Some(sock))?;
+
+        let written: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(written["keep"], 1);
+        assert_eq!(written["mcpServers"]["other"]["command"], "/bin/other");
+        let entry = &written["mcpServers"]["bot-swarm"];
+        assert_eq!(entry["command"], "/opt/bs/bot-swarm");
+        assert_eq!(entry["args"], json!(["internal-mcp-stdio"]));
+        assert_eq!(entry["env"]["BS_MCP_SOCK"], "/run/bs/mcp.sock");
+        assert!(entry["env"].get("BS_MCP_TOKEN").is_none());
+
+        // Without a Core MCP socket the entry is removed again.
+        write_agy_mcp_config(home.path(), bin, None)?;
+        let written: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert!(written["mcpServers"].get("bot-swarm").is_none());
+        assert_eq!(written["mcpServers"]["other"]["command"], "/bin/other");
+        Ok(())
     }
 }

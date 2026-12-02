@@ -130,6 +130,7 @@ fn principal(project: &str) -> McpSessionPrincipal {
         session_id: SessionId::new_ulid(),
         session_kind: SessionKind::Chat,
         trigger_provenance: TriggerProvenance::UserInteractive,
+        subagent_id: None,
     }
 }
 

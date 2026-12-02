@@ -543,26 +543,41 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
 
     fn subagent_spawn<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: SubagentSpawnParams,
+        principal: &'a McpSessionPrincipal,
+        params: SubagentSpawnParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("subagent.spawn") })
+        Box::pin(async move {
+            done(
+                async { crate::subagents::mcp_spawn(&self.shared()?, principal, params).await }
+                    .await,
+            )
+        })
     }
 
     fn subagent_status<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: SubagentStatusParams,
+        principal: &'a McpSessionPrincipal,
+        params: SubagentStatusParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("subagent.status") })
+        Box::pin(async move {
+            done(
+                self.shared()
+                    .and_then(|shared| crate::subagents::mcp_status(&shared, principal, params)),
+            )
+        })
     }
 
     fn subagent_cancel<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: SubagentCancelParams,
+        principal: &'a McpSessionPrincipal,
+        params: SubagentCancelParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("subagent.cancel") })
+        Box::pin(async move {
+            done(
+                self.shared()
+                    .and_then(|shared| crate::subagents::mcp_cancel(&shared, principal, params)),
+            )
+        })
     }
 
     fn memory_append<'a>(

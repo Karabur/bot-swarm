@@ -605,6 +605,7 @@ steps:
             connector: "github".to_owned(),
             verified_signature: true,
         },
+        subagent_id: None,
     };
 
     let paused_run_id = {
@@ -1117,6 +1118,7 @@ action = { session_prompt = "check" }
         session_id: SessionId::new_ulid(),
         session_kind: SessionKind::Chat,
         trigger_provenance: TriggerProvenance::UserInteractive,
+        subagent_id: None,
     });
 
     let (client_to_bridge, bridge_stdin) = tokio::io::duplex(32 * 1024);

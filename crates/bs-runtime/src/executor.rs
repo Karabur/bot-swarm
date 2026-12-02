@@ -266,6 +266,19 @@ async fn run_turn(
             events_rx,
         ));
 
+        // Subagents spawned during this attempt run with its runner and request, and end
+        // with it (the guard cancels and forgets them).
+        let active_turn = crate::subagents::ActiveTurnGuard::register(
+            &shared,
+            &ctx.session_id,
+            crate::subagents::ActiveTurn {
+                runner: Arc::clone(&runner),
+                request: request.clone(),
+                cancel: harness_cancel.clone(),
+                events_tx: events_tx.clone(),
+            },
+        );
+
         let turn_runner = Arc::clone(&runner);
         let run_req = request.clone();
         let run_cancel = harness_cancel.clone();
@@ -302,6 +315,7 @@ async fn run_turn(
             }
         };
 
+        drop(active_turn);
         let captured_external_id = forwarder.await.unwrap_or(None);
         if let Some(ext) = captured_external_id {
             request.external_session_id = Some(ext);
@@ -497,6 +511,7 @@ async fn plan_turn(
         session_id: ctx.session_id.clone(),
         session_kind: ctx.kind,
         trigger_provenance: provenance,
+        subagent_id: None,
     };
 
     let mut request = TurnRequest::new(
@@ -780,6 +795,11 @@ async fn plan_cli(
         let mut cli_config = CliHarnessConfig {
             bot_swarm_bin: config.bot_swarm_bin.clone(),
             mcp_config_dir: config.mcp_config_dir.clone(),
+            // agy reads MCP servers only from its global config in its app-owned HOME.
+            agy_home: shared
+                .providers
+                .as_ref()
+                .map(|providers| providers.config().agy_home()),
             ..CliHarnessConfig::default()
         };
         match kind {
@@ -944,7 +964,9 @@ async fn plan_api(
         sandbox,
         (shared.scrubber)(),
         shared.mcp_backend(),
-    );
+    )
+    // `subagent.*` tool calls go straight to the node's subagent manager (`T3.5`).
+    .with_subagent_manager(Arc::clone(&shared.subagents));
     Ok(Arc::new(runner))
 }
 

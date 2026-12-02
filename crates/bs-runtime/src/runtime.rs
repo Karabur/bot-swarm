@@ -7,7 +7,7 @@ use crate::providers::ProviderAuth;
 use bs_core::{
     ApprovalGate, GroupChatRouter, RecoveryReport, SessionExecutor, SessionScheduler, WorldHub,
 };
-use bs_harnesses::AgentRunner;
+use bs_harnesses::{AgentRunner, SubagentManager};
 use bs_mcp::{CoreMcpBackend, McpServer, UdsMcpServer};
 use bs_proto::{NodeId, PolicyGate, SessionId};
 use bs_sandbox::{SandboxRunner, SelectedSandbox};
@@ -116,6 +116,11 @@ pub(crate) struct RuntimeShared {
     pub mcp: Mutex<Option<McpRuntime>>,
     /// External CLI session IDs (`claude --resume`) keyed by Bot Swarm session.
     pub external_sessions: Mutex<HashMap<SessionId, (String, String)>>,
+    /// Recursive ad-hoc subagents of every session (`T3.5`): depth limit, `PolicyGate`
+    /// `SubagentSpawn` checks, cancellation with the parent turn.
+    pub subagents: Arc<SubagentManager>,
+    /// The running turn attempt of each session, which its subagents run with.
+    pub active_turns: Mutex<HashMap<SessionId, crate::subagents::ActiveTurn>>,
     /// Project context mounts of trusted Projects (`context.*` tools).
     pub context: crate::project_context::ProjectContextService,
 }
@@ -241,7 +246,12 @@ impl AgentRuntime {
             deps.db.clone(),
             Arc::clone(&deps.policy_gate),
         );
-        let shared = Arc::new(RuntimeShared {
+        let shared = Arc::new_cyclic(|weak: &Weak<RuntimeShared>| RuntimeShared {
+            subagents: Arc::new(SubagentManager::new(
+                Arc::clone(&deps.policy_gate),
+                Arc::new(crate::subagents::RuntimeSubagentExecutor::new(weak.clone())),
+            )),
+            active_turns: Mutex::new(HashMap::new()),
             config,
             context,
             security,

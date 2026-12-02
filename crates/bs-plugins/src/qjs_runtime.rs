@@ -1068,6 +1068,7 @@ bs_register_tool(
             session_id: bs_proto::SessionId::new("sess_01j9x9a1b2c3d4e5f6g7h8j9k0"),
             session_kind: bs_proto::SessionKind::Chat,
             trigger_provenance: bs_proto::TriggerProvenance::UserInteractive,
+            subagent_id: None,
         };
         let call_res = reg
             .call_extra_tool(
