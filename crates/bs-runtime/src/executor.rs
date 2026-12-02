@@ -1064,7 +1064,9 @@ async fn forward_events(
         match event {
             HarnessEvent::AssistantTextDelta(text) => {
                 sink.assistant_delta(&text, streamed_text.is_some());
-                streamed_text.get_or_insert_with(String::new).push_str(&text);
+                streamed_text
+                    .get_or_insert_with(String::new)
+                    .push_str(&text);
                 continue;
             }
             HarnessEvent::ThinkingTextDelta(text) => {
@@ -1082,8 +1084,7 @@ async fn forward_events(
             }
             HarnessEvent::ExternalSessionId(id) => {
                 if external_id.as_deref() != Some(id.as_str()) {
-                    record_external_session(&shared, sink.session_id(), &scope.harness, &id)
-                        .await;
+                    record_external_session(&shared, sink.session_id(), &scope.harness, &id).await;
                     external_id = Some(id);
                 }
                 continue;

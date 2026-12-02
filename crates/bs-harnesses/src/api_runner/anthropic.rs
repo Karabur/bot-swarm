@@ -4,9 +4,9 @@
 
 use crate::api_runner::streaming::{parse_sse_text, u64_field, ProviderStream, StreamDelta};
 use crate::api_runner::{ApiProviderResponse, ApiToolCall, ApiTurnMessage};
-use bs_proto::TokenUsage;
 use crate::error::{HarnessError, Result};
 use bs_mcp::McpToolDefinition;
+use bs_proto::TokenUsage;
 use bs_vault::OutgoingHttpRequest;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -299,8 +299,7 @@ impl AnthropicStream {
             }
             Some("content_block_delta") => {
                 let idx = event.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                if let (Some(block), Some(delta)) = (self.blocks.get_mut(idx), event.get("delta"))
-                {
+                if let (Some(block), Some(delta)) = (self.blocks.get_mut(idx), event.get("delta")) {
                     match delta.get("type").and_then(|t| t.as_str()) {
                         Some("text_delta") => {
                             if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {

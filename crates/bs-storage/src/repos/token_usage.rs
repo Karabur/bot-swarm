@@ -245,12 +245,30 @@ mod tests {
                 created_at_ms: at,
             }
         };
-        repo.record(&entry(&sess_a, "turn_1", Some("claude-x"), usage(10, 5), 100))
-            .await?;
-        repo.record(&entry(&sess_a, "turn_1", Some("claude-x"), usage(20, 7), 110))
-            .await?;
-        repo.record(&entry(&sess_a, "turn_2", Some("claude-x"), usage(1, 1), 200))
-            .await?;
+        repo.record(&entry(
+            &sess_a,
+            "turn_1",
+            Some("claude-x"),
+            usage(10, 5),
+            100,
+        ))
+        .await?;
+        repo.record(&entry(
+            &sess_a,
+            "turn_1",
+            Some("claude-x"),
+            usage(20, 7),
+            110,
+        ))
+        .await?;
+        repo.record(&entry(
+            &sess_a,
+            "turn_2",
+            Some("claude-x"),
+            usage(1, 1),
+            200,
+        ))
+        .await?;
         repo.record(&entry(&sess_b, "turn_9", None, usage(u64::MAX, 2), 300))
             .await?;
 

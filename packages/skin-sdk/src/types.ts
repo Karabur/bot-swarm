@@ -100,8 +100,19 @@ export interface WorldSession {
   progress?: number | null;
   complexity?: number | null;
   dag_steps: DagStepView[];
+  /** Tokens used by all turns of this session so far (absent until the first report). */
+  token_usage?: TokenUsage | null;
   created_at_ms: number;
   updated_at_ms: number;
+}
+
+/** Normalized LLM token counts (`input_tokens` excludes cache reads and writes). */
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
 }
 
 export interface WorldSubagent {
@@ -180,6 +191,11 @@ export type WorldDelta =
       turn_id: string;
       channel: SessionOutputChannel;
       text: string;
+      /**
+       * `true` for a streamed token delta that continues the previous chunk (append with no
+       * separator). Absent or `false` starts a new message.
+       */
+      continuation?: boolean;
     }
   | {
       /** Turn ended; `output_text` is authoritative (error text when `failed`). */

@@ -522,6 +522,7 @@ dependencies = [
  "bs-proto",
  "bs-sandbox",
  "bs-vault",
+ "bytes",
  "futures-util",
  "globset",
  "http",

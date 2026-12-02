@@ -5,9 +5,9 @@
 
 use crate::api_runner::streaming::{parse_sse_text, u64_field, ProviderStream, StreamDelta};
 use crate::api_runner::{ApiProviderResponse, ApiToolCall, ApiTurnMessage};
-use bs_proto::TokenUsage;
 use crate::error::{HarnessError, Result};
 use bs_mcp::McpToolDefinition;
+use bs_proto::TokenUsage;
 use bs_vault::OutgoingHttpRequest;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -262,7 +262,9 @@ impl OpenAiStream {
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| err.to_string());
-            return Err(HarnessError::Http(format!("OpenAI stream error: {message}")));
+            return Err(HarnessError::Http(format!(
+                "OpenAI stream error: {message}"
+            )));
         }
         if let Some(usage) = parse_usage(chunk.get("usage")) {
             self.usage = Some(usage);

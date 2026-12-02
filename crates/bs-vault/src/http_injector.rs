@@ -1159,7 +1159,14 @@ mod tests {
         }
     }
 
-    fn streaming_client(status: StatusCode) -> Result<(SessionId, String, Arc<ChunkedEchoTransport>, VaultHttpClient)> {
+    fn streaming_client(
+        status: StatusCode,
+    ) -> Result<(
+        SessionId,
+        String,
+        Arc<ChunkedEchoTransport>,
+        VaultHttpClient,
+    )> {
         let store = Arc::new(InMemorySecretStore::new());
         store.put_secret("stripe", Zeroizing::new("sk_live_test123456".to_owned()))?;
         let leases = Arc::new(SecretLeaseManager::new(store.clone()));
@@ -1200,14 +1207,21 @@ mod tests {
                 Err(err) => stream_err = Some(err.to_string()),
             }
         }
-        assert!(chunks > 3, "body must arrive in several chunks, got {chunks}");
+        assert!(
+            chunks > 3,
+            "body must arrive in several chunks, got {chunks}"
+        );
         // A 2xx body passes through unchanged (the caller scrubs what it shows).
         assert_eq!(body, b"data: Bearer sk_live_test123456\n\n");
         let err = stream_err.unwrap_or_default();
         assert!(err.contains("<REDACTED:stripe>"), "{err}");
         assert!(!err.contains("sk_live_test123456"), "{err}");
         assert_eq!(
-            transport.seen_auth.lock().map(|g| g.clone()).unwrap_or_default(),
+            transport
+                .seen_auth
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
             vec!["Bearer sk_live_test123456".to_owned()]
         );
 
