@@ -273,6 +273,12 @@ pub fn open_or_recreate_main_skin_window(
     hit_test_state: &Arc<RwLock<HitTestState>>,
     saved_pos: Option<[f64; 2]>,
 ) -> Result<()> {
+    // Without an explicit position, use the one saved for this skin (if any).
+    let saved_pos = saved_pos.or_else(|| {
+        let state = app.try_state::<crate::state::DesktopHostState>()?;
+        let skin_id = manifest.map(|m| m.id.clone())?;
+        state.window_position(&skin_id)
+    });
     let win_cfg = manifest
         .and_then(|m| m.window.as_ref())
         .cloned()

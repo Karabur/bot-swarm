@@ -28,6 +28,8 @@
 
 ## Task `T6.2`: Polygon Click-Through Hit-Testing, Multi-Monitor Clamping, & FPS Throttling (`apps/bs-desktop`)
 
+> **Status (2026-12-02).** Polygon hit-testing and the cursor poller run. The window position of each skin is saved when the window moves (debounced, `~/.bot-swarm/window-positions.json`) and used when the skin window opens again. `bs://power-throttle` is sent on start and on each AC/battery change (from the trigger host's OS events); occlusion and idle time are not measured yet. There is no `MonitorChanged` handling beyond the scale-factor clamp.
+
 - **Depends On:** `T6.1`
 - **Files to Create:**
   - `apps/bs-desktop/src/window_manager.rs`

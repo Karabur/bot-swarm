@@ -356,6 +356,15 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                         api.prevent_close();
                         let _ = window.hide();
                     }
+                    WindowEvent::Moved(position) => {
+                        let scale = window.scale_factor().unwrap_or(1.0);
+                        let logical = position.to_logical::<f64>(scale);
+                        let app = window.app_handle();
+                        if let Some(state) = app.try_state::<DesktopHostState>() {
+                            let skin_id = state.active_skin_id();
+                            state.remember_window_position(&skin_id, [logical.x, logical.y]);
+                        }
+                    }
                     WindowEvent::ScaleFactorChanged { .. } => {
                         if let Some(wv) = window.app_handle().get_webview_window("main-skin") {
                             clamp_main_window_if_needed(&wv);

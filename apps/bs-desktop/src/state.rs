@@ -121,7 +121,9 @@ pub struct DesktopHostState {
     pub main_skin_tainted: Arc<AtomicBool>,
     pub sdk_dist_dir: PathBuf,
     pub hit_test_state: Arc<RwLock<HitTestState>>,
+    /// Logical position of the main window per skin, saved in `window-positions.json`.
     pub window_positions: Arc<RwLock<HashMap<String, [f64; 2]>>>,
+    window_positions_dirty: Arc<AtomicBool>,
     pub worktree_manager: Arc<WorktreeManager>,
     pub biometric_verifier: Arc<dyn BiometricVerifier>,
     /// Scrubs every secret in the app's secret store, including ones added while the app runs.
@@ -372,6 +374,7 @@ impl DesktopHostState {
             .await;
         integrations.apply().await;
 
+        let saved_positions = load_window_positions(&paths.home_dir().join(WINDOW_POSITIONS_FILE));
         Ok(Self {
             paths,
             db,
@@ -391,7 +394,8 @@ impl DesktopHostState {
             main_skin_tainted: Arc::new(AtomicBool::new(false)),
             sdk_dist_dir,
             hit_test_state: Arc::new(RwLock::new(HitTestState::default())),
-            window_positions: Arc::new(RwLock::new(HashMap::new())),
+            window_positions: Arc::new(RwLock::new(saved_positions)),
+            window_positions_dirty: Arc::new(AtomicBool::new(false)),
             worktree_manager,
             biometric_verifier,
             scrubber,
@@ -467,6 +471,41 @@ impl DesktopHostState {
     /// Looks up a skin package manifest via [`OverlayResolver`].
     pub fn resolve_skin_manifest(&self, skin_id: &str) -> Result<Option<ExtensionManifest>> {
         Ok(self.overlay.resolve(skin_id)?.map(|pkg| pkg.manifest))
+    }
+
+    /// The saved logical position of `skin_id`'s main window, if any.
+    pub fn window_position(&self, skin_id: &str) -> Option<[f64; 2]> {
+        self.window_positions
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(skin_id)
+            .copied()
+    }
+
+    /// Remembers where the user moved the active skin's window and saves it (debounced, so a
+    /// drag writes the file once).
+    pub fn remember_window_position(&self, skin_id: &str, position: [f64; 2]) {
+        if !position.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        self.window_positions
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(skin_id.to_owned(), position);
+        if self.window_positions_dirty.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let positions = Arc::clone(&self.window_positions);
+        let dirty = Arc::clone(&self.window_positions_dirty);
+        let path = self.paths.home_dir().join(WINDOW_POSITIONS_FILE);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            dirty.store(false, Ordering::SeqCst);
+            let snapshot = positions.read().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Err(err) = save_window_positions(&path, &snapshot) {
+                tracing::warn!(error = %err, "could not save window positions");
+            }
+        });
     }
 
     /// Returns `true` if all bots and triggers are globally paused.
@@ -550,6 +589,29 @@ fn desktop_api_deps(store: &Arc<TrackedSecretStore>) -> Option<ApiHarnessDeps> {
         http_client,
         leases,
     })
+}
+
+/// File in the Bot Swarm home that keeps the main window position of each skin.
+pub const WINDOW_POSITIONS_FILE: &str = "window-positions.json";
+
+/// Reads saved window positions; an absent or unreadable file gives none.
+pub fn load_window_positions(path: &Path) -> HashMap<String, [f64; 2]> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, [f64; 2]>>(&raw).ok())
+        .map(|mut map| {
+            map.retain(|_, pos| pos.iter().all(|v| v.is_finite()));
+            map
+        })
+        .unwrap_or_default()
+}
+
+/// Writes window positions atomically.
+pub fn save_window_positions(path: &Path, positions: &HashMap<String, [f64; 2]>) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(positions)?)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn load_or_create_node_id(node_json_path: &Path) -> Result<NodeId> {
