@@ -116,6 +116,8 @@ pub(crate) struct RuntimeShared {
     pub mcp: Mutex<Option<McpRuntime>>,
     /// External CLI session IDs (`claude --resume`) keyed by Bot Swarm session.
     pub external_sessions: Mutex<HashMap<SessionId, (String, String)>>,
+    /// Project context mounts of trusted Projects (`context.*` tools).
+    pub context: crate::project_context::ProjectContextService,
 }
 
 impl RuntimeShared {
@@ -235,8 +237,13 @@ impl AgentRuntime {
             )),
         ));
 
+        let context = crate::project_context::ProjectContextService::new(
+            deps.db.clone(),
+            Arc::clone(&deps.policy_gate),
+        );
         let shared = Arc::new(RuntimeShared {
             config,
+            context,
             security,
             ssh_keys,
             github_tokens,
@@ -309,6 +316,23 @@ impl AgentRuntime {
             .gateway_upstream_override
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = base;
+    }
+
+    /// Project context of trusted Projects, for callers outside the Core MCP server (the
+    /// paired-device context search).
+    pub fn project_context(&self) -> crate::project_context::ProjectContext {
+        crate::project_context::ProjectContext::new(Arc::clone(&self.shared))
+    }
+
+    /// Test hook: remote context mounts use these transports instead of HTTPS and the
+    /// system `ssh` (credentials are still resolved and checked as in production).
+    #[doc(hidden)]
+    pub fn set_context_transports_for_tests(
+        &self,
+        http: Option<Arc<dyn bs_vault::HttpExchangeTransport>>,
+        ssh: Option<Arc<dyn bs_core::SshTransport>>,
+    ) {
+        self.shared.context.set_test_transports(http, ssh);
     }
 
     /// The security kernel of this node (registered sandbox extensions).

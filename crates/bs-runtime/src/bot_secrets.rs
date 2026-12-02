@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bs_mcp::McpSessionPrincipal;
-use bs_proto::{PolicyAction, PolicyDecision, SessionId};
+use bs_proto::{PolicyAction, PolicyCheckContext, PolicyDecision, SessionId};
 use bs_storage::bot_secret_vault_name;
 use bs_vault::{GatewaySecretLeases, SecretLeaseManager, SecretSinkPolicy};
 
@@ -31,8 +31,24 @@ pub(crate) fn check_secret_lease(
     secret_name: &str,
     sink_kind: &str,
 ) -> Result<(), String> {
-    let decision = shared.policy_gate.check(
+    check_secret_lease_for(
+        shared,
         &principal.to_policy_context(),
+        secret_name,
+        sink_kind,
+    )
+}
+
+/// [`check_secret_lease`] for a caller given as a policy context (a context mount used for
+/// an MCP session or a paired device).
+pub(crate) fn check_secret_lease_for(
+    shared: &RuntimeShared,
+    ctx: &PolicyCheckContext,
+    secret_name: &str,
+    sink_kind: &str,
+) -> Result<(), String> {
+    let decision = shared.policy_gate.check(
+        ctx,
         &PolicyAction::SecretLeaseRequest {
             secret_name: secret_name.to_owned(),
             sink_kind: sink_kind.to_owned(),

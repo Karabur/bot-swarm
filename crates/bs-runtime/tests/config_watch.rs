@@ -245,8 +245,14 @@ async fn watcher_marks_an_externally_edited_bot_pending_and_restores_it() -> Res
 
     let bot_toml = env.bot_dir.join("bot.toml");
     let original = append(&bot_toml, "\n[[triggers]]\nkind = \"timer\"\n")?;
+    // The status is stored first, then the Bot is unregistered and the World Graph told.
     wait_until("bot pending", || async {
-        Ok(bot_status(&env, &env.bot_id).await? == StoredTrustStatus::PendingConfigTrust)
+        Ok(
+            bot_status(&env, &env.bot_id).await? == StoredTrustStatus::PendingConfigTrust
+                && !env.scheduler.is_bot_registered(None, &env.bot_id)
+                && world_bot(&env, &env.bot_id).map(|b| b.state)
+                    == Some(BotState::PendingConfigTrust),
+        )
     })
     .await?;
     assert!(!env.scheduler.is_bot_registered(None, &env.bot_id));
@@ -270,7 +276,11 @@ async fn watcher_marks_an_externally_edited_bot_pending_and_restores_it() -> Res
     // Back to the approved bytes: the Bot is trusted and registered again.
     std::fs::write(&bot_toml, original)?;
     wait_until("bot restored", || async {
-        Ok(bot_status(&env, &env.bot_id).await? == StoredTrustStatus::Trusted)
+        Ok(
+            bot_status(&env, &env.bot_id).await? == StoredTrustStatus::Trusted
+                && env.scheduler.is_bot_registered(None, &env.bot_id)
+                && world_bot(&env, &env.bot_id).map(|b| b.state) == Some(BotState::Idle),
+        )
     })
     .await?;
     assert!(env.scheduler.is_bot_registered(None, &env.bot_id));
@@ -296,7 +306,11 @@ async fn watcher_marks_an_externally_edited_project_pending_and_restores_it() ->
     let project_toml = env.project_dir.join("project.toml");
     let original = append(&project_toml, "\n# edited by git pull\n")?;
     wait_until("project pending", || async {
-        Ok(project_status(&env).await? == StoredTrustStatus::PendingConfigTrust)
+        Ok(
+            project_status(&env).await? == StoredTrustStatus::PendingConfigTrust
+                && !env.scheduler.is_project_registered(&env.project_id)
+                && world_project_pending(&env) == Some(true),
+        )
     })
     .await?;
     assert!(!env.scheduler.is_project_registered(&env.project_id));
@@ -304,7 +318,9 @@ async fn watcher_marks_an_externally_edited_project_pending_and_restores_it() ->
 
     std::fs::write(&project_toml, original)?;
     wait_until("project restored", || async {
-        Ok(project_status(&env).await? == StoredTrustStatus::Trusted)
+        Ok(project_status(&env).await? == StoredTrustStatus::Trusted
+            && env.scheduler.is_project_registered(&env.project_id)
+            && world_project_pending(&env) == Some(false))
     })
     .await?;
     assert!(env.scheduler.is_project_registered(&env.project_id));

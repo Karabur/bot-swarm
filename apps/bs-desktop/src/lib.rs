@@ -390,6 +390,37 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             let _poller =
                 hit_test::spawn_cursor_hit_test_poller(app_handle.clone(), hit_test_state.clone());
 
+            // Skins slow their animations on battery (`NFR-S3`). The power source comes from the
+            // OS event monitor of the trigger host.
+            {
+                let mut os_rx = app_handle
+                    .state::<DesktopHostState>()
+                    .triggers
+                    .subscribe_os_events();
+                let throttle_app = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    #[cfg(target_os = "macos")]
+                    let mut on_battery = bs_core::triggers::macos_events::current_power_event()
+                        == Some(bs_core::EnvEvent::PowerOnBattery);
+                    #[cfg(not(target_os = "macos"))]
+                    let mut on_battery = false;
+                    // The skin registers its listener after it loads; tell it the state then.
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    window_manager::emit_power_throttle(&throttle_app, on_battery, false, 0);
+                    loop {
+                        match os_rx.recv().await {
+                            Ok(bs_core::EnvEvent::PowerOnBattery) => on_battery = true,
+                            Ok(bs_core::EnvEvent::PowerAcConnected) => on_battery = false,
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                continue
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                        window_manager::emit_power_throttle(&throttle_app, on_battery, false, 0);
+                    }
+                });
+            }
+
             // Forward live WorldDelta events to the active skin & pop open core-approval:// on requests.
             let delta_app = app_handle.clone();
             tauri::async_runtime::spawn(async move {

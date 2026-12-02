@@ -17,15 +17,15 @@ use bs_plugins::{
     find_workflow_in_dirs, register_workflows_catalog, ExtensionRegistry, OverlayResolver,
 };
 use bs_proto::{
-    ActivityKind, BotId, FlowEdge, FlowKind, NodeId, PolicyGate, ProjectId,
+    ActivityKind, BotId, FlowEdge, FlowKind, NodeId, PolicyCheckContext, PolicyGate, ProjectId,
     RemoteCatalogDescriptor, RemoteCatalogItem, RemoteCatalogWithItems, RemoteNodeStatus,
     RemotePendingApprovalsBundle, RemotePendingChangeRequest, RemoteSessionControlAction,
     SessionId, SessionKind, SessionState, TriggerProvenance, VaultLockState, WorkflowRunId,
     WorldSession,
 };
 use bs_runtime::{
-    AgentRuntime, ApiHarnessDeps, ConfigTrustMonitor, ProjectRegistrar, ProviderAuth,
-    ProviderAuthConfig, RuntimeConfig, RuntimeDeps, SandboxChoice, ScrubberProvider,
+    AgentRuntime, ApiHarnessDeps, ConfigTrustMonitor, ProjectContext, ProjectRegistrar,
+    ProviderAuth, ProviderAuthConfig, RuntimeConfig, RuntimeDeps, SandboxChoice, ScrubberProvider,
 };
 use bs_sandbox::{MergeOutcome, WorktreeManager};
 use bs_storage::{
@@ -166,6 +166,10 @@ pub struct HeadlessNodeRuntime {
     /// Watches pinned `bot.toml` / `project.toml` files (`SEC-S2`). `None` if the file watcher
     /// could not start (the executor still checks `bot.toml` before every turn).
     config_monitor: Option<Arc<ConfigTrustMonitor>>,
+    /// Trigger engines of every trusted Bot (`T4.1`–`T4.3`).
+    triggers: Arc<bs_runtime::trigger_host::TriggerHost>,
+    /// `[[context]]` mounts of trusted Projects, for the paired-device context search.
+    project_context: ProjectContext,
 }
 
 impl std::fmt::Debug for HeadlessNodeRuntime {
@@ -312,6 +316,24 @@ impl HeadlessNodeRuntime {
             Arc::new(SystemClock::new()),
             Arc::clone(&paused),
         ));
+        // The daemon loop ticks the timers itself; the host loads every trusted Bot's triggers,
+        // follows Bot changes, and runs the OS-event engine.
+        let triggers = bs_runtime::trigger_host::TriggerHost::with_timer_scheduler(
+            node_id.clone(),
+            db.clone(),
+            Arc::clone(&world_hub),
+            Arc::clone(&session_scheduler),
+            Arc::clone(&policy_gate),
+            Arc::clone(&paused),
+            Arc::new(SystemClock::new()),
+            Arc::clone(&trigger_scheduler),
+        );
+        triggers
+            .start(bs_runtime::trigger_host::TriggerHostOptions {
+                run_timer_loop: false,
+                watch_os_events: true,
+            })
+            .await;
 
         let overlay = OverlayResolver::from_app_paths(&paths);
         let approval_gate = Arc::new(ApprovalGate::new(
@@ -320,6 +342,7 @@ impl HeadlessNodeRuntime {
             overlay,
         ));
         agent_runtime.attach_approval_gate(Arc::clone(&approval_gate));
+        let project_context = agent_runtime.project_context();
         let approval_verifier = Arc::new(SignedApprovalVerifier::new(node_id.clone(), db.clone()));
         approval_verifier
             .ensure_table()
@@ -368,6 +391,8 @@ impl HeadlessNodeRuntime {
             federation_addr: watch::channel(None).0,
             providers,
             config_monitor,
+            triggers,
+            project_context,
         })
     }
 
@@ -405,6 +430,11 @@ impl HeadlessNodeRuntime {
     /// Provider sign-in manager (credentials in the encrypted vault).
     pub fn providers(&self) -> &Arc<ProviderAuth> {
         &self.providers
+    }
+
+    /// The trigger engines of this node.
+    pub fn triggers(&self) -> &Arc<bs_runtime::trigger_host::TriggerHost> {
+        &self.triggers
     }
 
     /// Returns the pinned config file monitor, if its file watcher started.
@@ -908,25 +938,27 @@ impl HeadlessNodeRuntime {
                 query,
                 limit,
             } => {
-                let base_dir = self
-                    .world_hub
-                    .snapshot()
-                    .projects
-                    .into_iter()
-                    .find(|p| p.id == project_id)
-                    .and_then(|p| p.anchor_path)
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        self.paths
-                            .home_dir()
-                            .join("projects")
-                            .join(project_id.as_str())
-                    });
-                let cap = limit.unwrap_or(20).min(200);
-                let items = tokio::task::spawn_blocking(move || {
-                    search_project_files(&base_dir, &query, cap)
-                })
-                .await?;
+                // The paired device of the user searches the Project's context mounts like a
+                // user of this node: same trust check, policy check and scrubbing as the
+                // `context.search` tool.
+                let caller = PolicyCheckContext {
+                    node_id: self.identity.peer_id().clone(),
+                    project_id: Some(project_id),
+                    bot_id: None,
+                    session_id: None,
+                    session_kind: None,
+                    trigger_provenance: Some(TriggerProvenance::UserInteractive),
+                };
+                let cap = limit.unwrap_or(20).clamp(1, 100);
+                let outcome = self
+                    .project_context
+                    .search(&caller, &query, None, Some(cap))
+                    .await
+                    .map_err(|err| anyhow::anyhow!(err))?;
+                for err in &outcome.errors {
+                    debug!(error = %err, "a context mount could not be searched");
+                }
+                let items = outcome.hits.into_iter().map(|hit| hit.uri).collect();
                 Ok(Some(PeerRpcMessage::ContextSearchResp { items }))
             }
             PeerRpcMessage::Hello { .. } => Ok(None),
@@ -1600,56 +1632,6 @@ where
     fn send<'a>(&'a mut self, msg: &'a PeerRpcMessage) -> BoxFuture<'a, bs_federation::Result<()>> {
         Box::pin(WsPeerConnection::send(self, msg))
     }
-}
-
-fn search_project_files(base_dir: &Path, query: &str, limit: usize) -> Vec<String> {
-    if !base_dir.is_dir() || limit == 0 {
-        return Vec::new();
-    }
-    let q = query.trim().to_ascii_lowercase();
-    let mut results = Vec::new();
-    let mut stack = vec![base_dir.to_path_buf()];
-    let mut visited = 0usize;
-    const MAX_WALK_ENTRIES: usize = 4_000;
-
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            visited += 1;
-            if visited > MAX_WALK_ENTRIES {
-                results.sort();
-                results.truncate(limit);
-                return results;
-            }
-            let path = entry.path();
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str == ".git" || name_str == "node_modules" || name_str == "target" {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                let rel = path
-                    .strip_prefix(base_dir)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if q.is_empty() || rel.to_ascii_lowercase().contains(&q) {
-                    results.push(rel);
-                    if results.len() >= limit * 4 {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    results.sort();
-    results.truncate(limit);
-    results
 }
 
 fn current_unix_ms() -> i64 {

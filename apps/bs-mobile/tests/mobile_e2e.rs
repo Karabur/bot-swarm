@@ -244,10 +244,38 @@ async fn t9_1_pairing_pin_persistence_mtls_ws_reconnect_and_rogue_rejection() ->
         .expect_err("worktree spin-off without a registered git project must fail");
     assert!(matches!(worktree_err, MobileError::Remote(ref msg) if msg.contains("not registered")));
 
+    // Context search uses the `[[context]]` mounts of a trusted, registered project.
+    let project_toml = proj_root.join("project.toml");
+    fs::write(
+        &project_toml,
+        "project_id = \"proj_acme\"\nname = \"Acme\"\n\n[[context]]\nkind = \"local_dir\"\npath = \".\"\n",
+    )?;
+    bs_storage::ConfigTrustVerifier::trust_file(runtime.db(), &project_toml, "user").await?;
+    runtime
+        .db()
+        .projects()
+        .upsert_project(&bs_storage::ProjectRecord {
+            project_id: proj_id.clone(),
+            name: "Acme".to_owned(),
+            anchor_path: proj_root.display().to_string(),
+            repo_path: None,
+            manifest: bs_proto::ProjectManifest {
+                project_id: proj_id.clone(),
+                name: "Acme".to_owned(),
+                context: vec![bs_proto::ContextMountSpec::LocalDir {
+                    path: ".".into(),
+                    label: None,
+                }],
+            },
+            trust_status: bs_storage::StoredTrustStatus::Trusted,
+            updated_at_ms: now_ms,
+        })
+        .await?;
+
     let ctx_hits = client
         .search_project_context(&node_id, proj_id, "auth".to_owned(), Some(10))
         .await?;
-    assert_eq!(ctx_hits, vec!["src/auth.rs".to_owned()]);
+    assert_eq!(ctx_hits, vec!["local://local_dir/src/auth.rs".to_owned()]);
 
     // 5. A rogue unpinned server identity MUST be rejected at mTLS handshake!
     let rogue_id = DeviceIdentity::generate(NodeId::new("node_rogue"), PeerRole::PeerNode)?;
