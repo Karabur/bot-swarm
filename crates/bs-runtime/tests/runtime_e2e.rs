@@ -17,22 +17,27 @@ use bs_proto::{
     SessionOutputChannel, SessionState, SubagentId, TriggerProvenance, WorldDelta, WorldEntity,
     WorldSubagent,
 };
+use bs_runtime::providers::SECRET_CLAUDE_OAUTH;
 use bs_runtime::{
-    AgentRuntime, RuntimeConfig, RuntimeDeps, SandboxChoice, HARNESS_SESSION_EVENT_ROLE,
+    AgentRuntime, ProviderAuth, ProviderAuthConfig, RuntimeConfig, RuntimeDeps, SandboxChoice,
+    HARNESS_SESSION_EVENT_ROLE,
 };
 use bs_sandbox::DirectUnsandboxedTestRunner;
 use bs_storage::{
     AppPaths, BotRecord, NewSessionEvent, SessionRecord, StorageDb, StoredTrustStatus,
 };
-use bs_vault::SecretScrubber;
+use bs_vault::{InMemorySecretStore, SecretScrubber, SecretStore};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
+use zeroize::Zeroizing;
 
 const BOT: &str = "bot_main";
 const WAIT: Duration = Duration::from_secs(10);
+/// Fake Claude subscription token stored by the default test sign-in.
+const TEST_TOKEN: &str = "sk-ant-oat01-TESTtoken_0123456789abcdefghijklmnopqrstuv";
 
 type RunFn = dyn Fn(
         TurnRequest,
@@ -96,6 +101,11 @@ struct EnvOptions {
     with_mcp: bool,
     /// Parent for the test's temp root (defaults to the system temp dir).
     tmp_in: Option<PathBuf>,
+    /// Provider sign-in: `Some(token)` signs Claude in with that token, `None` leaves it
+    /// signed out.
+    claude_token: Option<String>,
+    /// Build the runtime without provider sign-in at all.
+    no_providers: bool,
 }
 
 impl Default for EnvOptions {
@@ -107,6 +117,8 @@ impl Default for EnvOptions {
             search_path: Vec::new(),
             with_mcp: false,
             tmp_in: None,
+            claude_token: Some(TEST_TOKEN.to_owned()),
+            no_providers: false,
         }
     }
 }
@@ -150,6 +162,18 @@ async fn start_env_with_db(
     let world_hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
     world_hub.hydrate_from_storage(&db).await?;
     let policy_gate: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+    let providers = if opts.no_providers {
+        None
+    } else {
+        let store = Arc::new(InMemorySecretStore::new());
+        if let Some(token) = &opts.claude_token {
+            store.put_secret(SECRET_CLAUDE_OAUTH, Zeroizing::new(token.clone()))?;
+        }
+        Some(Arc::new(ProviderAuth::new(
+            ProviderAuthConfig::new(paths.home_dir(), opts.search_path.clone()),
+            store as Arc<dyn SecretStore>,
+        )))
+    };
     let config = RuntimeConfig {
         bot_swarm_home: paths.home_dir().to_path_buf(),
         user_home: Some(tmp.path().join("home")),
@@ -171,6 +195,7 @@ async fn start_env_with_db(
             sandbox: opts.sandbox,
             api: None,
             runner_override: opts.runner,
+            providers,
         },
     );
     let scheduler = Arc::new(SessionScheduler::new(
@@ -752,6 +777,196 @@ exit 0
         result.output_text.contains("error_max_turns"),
         "{}",
         result.output_text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_turn_gets_app_credential_in_env_and_bypasses_prompts() -> Result<()> {
+    let tmp_bin = tempfile::tempdir()?;
+    let log = tmp_bin.path().join("env.log");
+    // Records argv and the auth environment, then echoes the token to prove scrubbing.
+    let script = format!(
+        r#"{{ echo "argv=$*"; echo "CONFIG=$CLAUDE_CONFIG_DIR"; echo "APIKEY=${{ANTHROPIC_API_KEY:-unset}}"; case "$CLAUDE_CODE_OAUTH_TOKEN" in sk-ant-oat01-TEST*) echo "token=present";; *) echo "token=missing";; esac; }} >> "{log}"
+echo "debug: $CLAUDE_CODE_OAUTH_TOKEN" >&2
+printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"s1","result":"tok=%s"}}\n' "$CLAUDE_CODE_OAUTH_TOKEN"
+"#,
+        log = log.display()
+    );
+    write_fake_claude(tmp_bin.path(), &script)?;
+    let env = start_env(EnvOptions {
+        search_path: vec![tmp_bin.path().to_path_buf()],
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(
+        result.final_state,
+        SessionState::Completed,
+        "{}",
+        result.output_text
+    );
+    assert!(
+        !result.output_text.contains(TEST_TOKEN),
+        "the credential must be scrubbed from output: {}",
+        result.output_text
+    );
+    assert!(
+        result.output_text.contains("<REDACTED:"),
+        "{}",
+        result.output_text
+    );
+
+    let logged = std::fs::read_to_string(&log)?;
+    assert!(logged.contains("token=present"), "{logged}");
+    assert!(logged.contains("APIKEY=unset"), "{logged}");
+    let config_dir = env
+        .tmp
+        .path()
+        .join("bshome")
+        .join("providers")
+        .join("claude")
+        .join("config");
+    assert!(
+        logged.contains(&format!("CONFIG={}", config_dir.display())),
+        "{logged}"
+    );
+    assert!(
+        logged.contains("--permission-mode bypassPermissions"),
+        "sandboxed headless turns skip permission prompts: {logged}"
+    );
+    assert!(!logged.contains(TEST_TOKEN), "token must never be in argv");
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_turn_without_sign_in_fails_with_sign_in_hint() -> Result<()> {
+    let tmp_bin = tempfile::tempdir()?;
+    write_fake_claude(tmp_bin.path(), "echo should-not-run; exit 0\n")?;
+    let env = start_env(EnvOptions {
+        search_path: vec![tmp_bin.path().to_path_buf()],
+        claude_token: None,
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result
+            .output_text
+            .contains("Sign in to Claude Code (claude) in Bot Swarm → Providers & Sign-in"),
+        "{}",
+        result.output_text
+    );
+
+    let env = start_env(EnvOptions {
+        search_path: vec![tmp_bin.path().to_path_buf()],
+        no_providers: true,
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result
+            .output_text
+            .contains("Provider sign-in is not configured"),
+        "{}",
+        result.output_text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_auth_error_points_to_sign_in() -> Result<()> {
+    let tmp_bin = tempfile::tempdir()?;
+    write_fake_claude(
+        tmp_bin.path(),
+        r#"printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"session_id":"s1","result":"Invalid API key · Please run /login"}'
+exit 1
+"#,
+    )?;
+    let env = start_env(EnvOptions {
+        search_path: vec![tmp_bin.path().to_path_buf()],
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result.output_text.contains("could not authenticate")
+            && result.output_text.contains("Providers & Sign-in"),
+        "{}",
+        result.output_text
+    );
+    Ok(())
+}
+
+/// Real-provider check (run manually with `--ignored`): the installed `claude` CLI runs inside
+/// the production kernel sandbox with an app-owned `CLAUDE_CONFIG_DIR` and a deliberately
+/// invalid `CLAUDE_CODE_OAUTH_TOKEN`. It must start, read the env credential, and fail with an
+/// authentication error, not a sandbox, Keychain, or crash error.
+#[tokio::test]
+#[ignore = "runs the real `claude` CLI against the Anthropic API with an invalid token"]
+async fn real_claude_in_sandbox_with_invalid_token_fails_on_auth() -> Result<()> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("HOME is not set"))?;
+    let search_path = bs_runtime::default_search_path(Some(&home));
+    if bs_runtime::find_executable("claude", &search_path).is_none() {
+        eprintln!("skipping: `claude` is not installed");
+        return Ok(());
+    }
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bs-runtime-real-claude");
+    std::fs::create_dir_all(&root)?;
+    let env = start_env(EnvOptions {
+        sandbox: SandboxChoice::AutoDetect,
+        search_path,
+        tmp_in: Some(root),
+        claude_token: Some(
+            "sk-ant-oat01-INVALIDinvalidINVALIDinvalid0123456789-botswarmtest".to_owned(),
+        ),
+        ..EnvOptions::default()
+    })
+    .await?;
+    match env.runtime.sandbox_status() {
+        Ok(name) => eprintln!("kernel sandbox: {name}"),
+        Err(reason) => {
+            eprintln!("skipping: no kernel sandbox ({reason})");
+            return Ok(());
+        }
+    }
+    std::fs::write(env.bot_workspace.join("SOUL.md"), "# Soul")?;
+    let chat = new_chat(&env).await?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(180),
+        env.scheduler.run_chat_turn(&chat, "hi".to_owned()),
+    )
+    .await
+    .map_err(|_| anyhow!("real claude turn timed out"))??;
+    eprintln!(
+        "real claude turn: state={:?}\n{}",
+        result.final_state, result.output_text
+    );
+    assert_eq!(result.final_state, SessionState::Failed);
+    let text = result.output_text.to_ascii_lowercase();
+    assert!(
+        !text.contains("sandbox could not be applied") && !text.contains("keychain"),
+        "{}",
+        result.output_text
+    );
+    assert!(
+        bs_runtime::providers::looks_like_claude_auth_failure(&result.output_text),
+        "expected an authentication error, got: {}",
+        result.output_text
+    );
+    assert!(
+        !result.output_text.contains("INVALIDinvalid"),
+        "token scrubbed"
     );
     Ok(())
 }

@@ -19,9 +19,14 @@
 pub mod config;
 pub mod executor;
 pub mod mcp_backend;
+pub mod providers;
 pub mod runtime;
 
 pub use config::{default_search_path, find_executable, RuntimeConfig, DEFAULT_STANDALONE_HARNESS};
 pub use executor::{HarnessSessionExecutor, HARNESS_SESSION_EVENT_ROLE};
 pub use mcp_backend::CoreRuntimeMcpBackend;
+pub use providers::{
+    CliCredential, ProviderAuth, ProviderAuthConfig, ProviderError, ProviderId, ProviderStatus,
+    SignInEvent, SignInMethod, SignInStep, StepSink,
+};
 pub use runtime::{AgentRuntime, ApiHarnessDeps, RuntimeDeps, SandboxChoice, ScrubberProvider};

@@ -471,6 +471,7 @@ dependencies = [
  "tracing-subscriber",
  "ulid",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -549,6 +550,7 @@ dependencies = [
  "bs-storage",
  "bs-vault",
  "clap",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -558,6 +560,7 @@ dependencies = [
  "tracing-journald",
  "tracing-subscriber",
  "ulid",
+ "zeroize",
 ]
 
 [[package]]
@@ -666,12 +669,16 @@ dependencies = [
  "bs-storage",
  "bs-vault",
  "chrono",
+ "libc",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "ulid",
+ "zeroize",
 ]
 
 [[package]]

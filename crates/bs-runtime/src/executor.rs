@@ -2,9 +2,8 @@
 //! sandbox, or `api:*` through the vault HTTP client) and streams its activity into the
 //! World Graph.
 
-use crate::config::{
-    binary_readable_paths, dedup_paths, denied_paths_for_bot, find_executable, harness_state_paths,
-};
+use crate::config::{binary_readable_paths, dedup_paths, denied_paths_for_bot, find_executable};
+use crate::providers::{looks_like_claude_auth_failure, CliCredential, SIGN_IN_HINT};
 use crate::runtime::RuntimeShared;
 use bs_core::{
     BoxFuture, CancellationToken, CoreError, SessionEventSink, SessionExecutor, SessionTurnContext,
@@ -20,7 +19,7 @@ use bs_proto::{
     ActivityKind, BotId, ContextMountSpec, ProjectId, SessionId, SessionKind, TriggerProvenance,
 };
 use bs_storage::{BotRecord, NewSessionEvent, StoredTrustStatus};
-use bs_vault::SecretSinkPolicy;
+use bs_vault::{SecretScrubber, SecretSinkPolicy};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -230,6 +229,12 @@ fn describe_harness_error(harness: &str, err: &HarnessError) -> String {
     }
     if let HarnessError::Sandbox(bs_sandbox::SandboxError::SpawnFailed { program, source }) = err {
         return format!("Could not start `{harness}` (`{program}`): {source}");
+    }
+    if harness == "cli:claude" && looks_like_claude_auth_failure(&text) {
+        return format!(
+            "`{harness}` could not authenticate: {}. Sign in to Claude again in {SIGN_IN_HINT}.",
+            text.trim().trim_end_matches('.')
+        );
     }
     if text.contains("exited with status signal") {
         return format!(
@@ -465,7 +470,9 @@ async fn plan_cli(
         readable.push(dir.to_path_buf());
     }
 
+    let credential: Option<CliCredential>;
     let runner: Arc<dyn AgentRunner> = if let Some(runner) = &shared.runner_override {
+        credential = resolve_cli_credential(shared, kind).await?;
         Arc::clone(runner)
     } else {
         let sandbox = match &shared.sandbox {
@@ -489,6 +496,7 @@ async fn plan_cli(
                     .join(":")
             )));
         };
+        credential = resolve_cli_credential(shared, kind).await?;
         readable.extend(binary_readable_paths(&binary, user_home));
         if let Some(dir) = binary.parent() {
             search_path.insert(0, dir.to_path_buf());
@@ -503,18 +511,35 @@ async fn plan_cli(
             CliHarnessKind::Codex => cli_config.codex_bin = binary,
             CliHarnessKind::Agy => cli_config.agy_bin = binary,
         }
-        Arc::new(CliHarnessRunner::new(
+        let mut runner = CliHarnessRunner::new(
             cli_config,
             Arc::clone(&shared.policy_gate),
             sandbox,
             (shared.scrubber)(),
-        ))
+        );
+        if let Some(cred) = credential.as_ref().filter(|c| !c.scrub.is_empty()) {
+            let extra = SecretScrubber::from_secrets(cred.scrub.iter().map(|(n, v)| (n, v)))
+                .map_err(|e| Blocked(format!("Could not prepare output scrubbing: {e}")))?;
+            runner = runner.with_extra_scrubber(Arc::new(extra));
+        }
+        // The CLI runs inside the kernel sandbox (fail closed above), which is the security
+        // boundary for headless turns that cannot answer permission prompts.
+        request.skip_permission_prompts = true;
+        Arc::new(runner)
     };
 
     request.extra_readable_paths = dedup_paths(readable);
-    let mut writable = harness_state_paths(name, user_home);
+    // Only app-owned provider state is writable: never the user's ~/.claude, ~/.codex, …
+    let mut writable = credential
+        .as_ref()
+        .map(|c| c.writable.clone())
+        .unwrap_or_default();
     writable.push(session_tmp.clone());
     request.extra_writable_paths = dedup_paths(writable);
+    if let Some(cred) = &credential {
+        request.denied_paths.extend(cred.denied.iter().cloned());
+        request.denied_paths = dedup_paths(std::mem::take(&mut request.denied_paths));
+    }
 
     // Shell utilities must always resolve inside the CLI, whatever the configured search path.
     search_path.extend(
@@ -537,7 +562,37 @@ async fn plan_cli(
             .extra_env
             .insert("HOME".to_owned(), home.to_string_lossy().into_owned());
     }
+    // Provider config dirs and the credential (env only, never argv). May override `HOME`.
+    if let Some(cred) = credential {
+        request.env_remove = cred.env_remove;
+        request.extra_env.extend(cred.env);
+    }
     Ok(runner)
+}
+
+/// The app-owned credential for a CLI turn, or the user-facing reason the turn cannot run.
+async fn resolve_cli_credential(
+    shared: &RuntimeShared,
+    kind: CliHarnessKind,
+) -> std::result::Result<Option<CliCredential>, Blocked> {
+    match &shared.providers {
+        Some(providers) => {
+            // Keychain / vault reads block (and may prompt): keep them off async workers.
+            let providers = Arc::clone(providers);
+            tokio::task::spawn_blocking(move || providers.cli_credential(kind))
+                .await
+                .map_err(|e| Blocked(format!("Could not read the provider credential: {e}")))?
+                .map(Some)
+                .map_err(Blocked)
+        }
+        // Test runners may skip provider auth entirely.
+        None if shared.runner_override.is_some() => Ok(None),
+        None => Err(Blocked(format!(
+            "Provider sign-in is not configured on this node, so `{}` has no credential. \
+             Sign in from {SIGN_IN_HINT}.",
+            cli_name(kind)
+        ))),
+    }
 }
 
 async fn plan_api(

@@ -154,19 +154,6 @@ pub(crate) fn binary_readable_paths(binary: &Path, user_home: Option<&Path>) -> 
     dedup_paths(out)
 }
 
-/// Per-harness CLI state that must stay writable inside the sandbox (login, settings, sessions).
-pub(crate) fn harness_state_paths(cli_name: &str, user_home: Option<&Path>) -> Vec<PathBuf> {
-    let Some(home) = user_home else {
-        return Vec::new();
-    };
-    match cli_name {
-        "claude" => vec![home.join(".claude"), home.join(".claude.json")],
-        "codex" => vec![home.join(".codex")],
-        "agy" => vec![home.join(".gemini"), home.join(".antigravity")],
-        _ => Vec::new(),
-    }
-}
-
 /// Builds the denied-path list for a CLI sandbox.
 ///
 /// Starts from [`SandboxSpec::default_denied_paths`] (`~/.ssh`, `~/.aws`, `~/.gnupg`,

@@ -3,6 +3,7 @@
 use crate::config::RuntimeConfig;
 use crate::executor::HarnessSessionExecutor;
 use crate::mcp_backend::CoreRuntimeMcpBackend;
+use crate::providers::ProviderAuth;
 use bs_core::{
     ApprovalGate, GroupChatRouter, RecoveryReport, SessionExecutor, SessionScheduler, WorldHub,
 };
@@ -50,6 +51,9 @@ pub struct RuntimeDeps {
     pub api: Option<ApiHarnessDeps>,
     /// Test hook: route every harness to this runner instead of the production runners.
     pub runner_override: Option<Arc<dyn AgentRunner>>,
+    /// App-owned provider credentials for CLI harnesses. Without it, production CLI turns fail
+    /// closed (they never fall back to the user's personal CLI login).
+    pub providers: Option<Arc<ProviderAuth>>,
 }
 
 /// Late-bound Core services (created after the scheduler, which needs the executor first).
@@ -79,6 +83,7 @@ pub(crate) struct RuntimeShared {
     pub sandbox: std::result::Result<Arc<dyn SandboxRunner>, String>,
     pub api: Option<ApiHarnessDeps>,
     pub runner_override: Option<Arc<dyn AgentRunner>>,
+    pub providers: Option<Arc<ProviderAuth>>,
     pub services: RwLock<Services>,
     pub mcp: Mutex<Option<McpRuntime>>,
     /// External CLI session IDs (`claude --resume`) keyed by Bot Swarm session.
@@ -173,6 +178,7 @@ impl AgentRuntime {
             sandbox,
             api: deps.api,
             runner_override: deps.runner_override,
+            providers: deps.providers,
             services: RwLock::new(Services::default()),
             mcp: Mutex::new(None),
             external_sessions: Mutex::new(HashMap::new()),
@@ -197,6 +203,11 @@ impl AgentRuntime {
     /// A Core MCP backend bound to this runtime (for in-process tool dispatch).
     pub fn mcp_backend(&self) -> Arc<dyn CoreMcpBackend> {
         self.shared.mcp_backend()
+    }
+
+    /// Provider sign-in manager, if configured.
+    pub fn providers(&self) -> Option<Arc<ProviderAuth>> {
+        self.shared.providers.clone()
     }
 
     /// Socket path of the running Core MCP server, if bound.

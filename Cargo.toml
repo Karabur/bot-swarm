@@ -74,6 +74,7 @@ hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
 keyring = { version = "3", features = ["apple-native"] }
+libc = "0.2"
 rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 regex = "1"
