@@ -17,6 +17,10 @@
 //!
 //! The proxy forms are open only when the session runs in proxy mode. Then every target is
 //! checked with an [`EgressAuthorizer`], which may hold the connection while the user decides.
+//!
+//! `CONNECT` also works on the Unix door, without the session token: only this session can
+//! reach that socket. `ssh` uses it (through a small `ProxyCommand` helper), because `ssh`
+//! cannot use an HTTP proxy by itself.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -348,6 +352,9 @@ async fn handle(
     door: Door,
     request: Request<Incoming>,
 ) -> Response<GatewayBody> {
+    if request.method() == Method::CONNECT {
+        return proxy_connect(&state, door, request).await;
+    }
     match door {
         Door::Unix => {
             let Some(host) = request
@@ -366,9 +373,6 @@ async fn handle(
             routed(&state, &host, &path, request).await
         }
         Door::Tcp => {
-            if request.method() == Method::CONNECT {
-                return proxy_connect(&state, request).await;
-            }
             if request.uri().scheme().is_some() {
                 return proxy_http(&state, request).await;
             }
@@ -602,8 +606,11 @@ fn host_refused(host: &str) -> Response<GatewayBody> {
 }
 
 /// Gate of both proxy forms: proxy mode on, session token right, host allowed.
+///
+/// The Unix door needs no token: the socket itself is reachable by this session only.
 async fn proxy_gate(
     state: &GatewayState,
+    door: Door,
     headers: &HeaderMap,
     host: &str,
     port: u16,
@@ -614,7 +621,7 @@ async fn proxy_gate(
             "Bot Swarm gateway: this session does not use a proxy",
         )));
     };
-    if !proxy_authorized(state, headers) {
+    if door == Door::Tcp && !proxy_authorized(state, headers) {
         return Err(Box::new(proxy_auth_required()));
     }
     if !egress.authorize(host, port).await {
@@ -623,20 +630,33 @@ async fn proxy_gate(
     Ok(())
 }
 
-async fn proxy_connect(state: &GatewayState, request: Request<Incoming>) -> Response<GatewayBody> {
+/// Marks a refusal of a tunnel so that the server closes the connection after it. A client
+/// that only pipes bytes (the `ssh` tunnel helper) then sees the end of the stream.
+fn closing(mut response: Response<GatewayBody>) -> Response<GatewayBody> {
+    response
+        .headers_mut()
+        .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
+async fn proxy_connect(
+    state: &GatewayState,
+    door: Door,
+    request: Request<Incoming>,
+) -> Response<GatewayBody> {
     let authority = request
         .uri()
         .authority()
         .map(|a| a.as_str().to_owned())
         .unwrap_or_default();
     let Some((host, port)) = split_host_port(&authority, 443) else {
-        return text(
+        return closing(text(
             StatusCode::BAD_REQUEST,
             "Bot Swarm gateway: bad CONNECT target",
-        );
+        ));
     };
-    if let Err(refusal) = proxy_gate(state, request.headers(), &host, port).await {
-        return *refusal;
+    if let Err(refusal) = proxy_gate(state, door, request.headers(), &host, port).await {
+        return closing(*refusal);
     }
     let target = match tokio::time::timeout(
         CONNECT_TIMEOUT,
@@ -646,16 +666,16 @@ async fn proxy_connect(state: &GatewayState, request: Request<Incoming>) -> Resp
     {
         Ok(Ok(stream)) => stream,
         Ok(Err(err)) => {
-            return text(
+            return closing(text(
                 StatusCode::BAD_GATEWAY,
                 format!("Bot Swarm gateway: could not connect to {host}:{port}: {err}"),
-            );
+            ));
         }
         Err(_) => {
-            return text(
+            return closing(text(
                 StatusCode::GATEWAY_TIMEOUT,
                 format!("Bot Swarm gateway: connecting to {host}:{port} timed out"),
-            );
+            ));
         }
     };
     tokio::spawn(async move {
@@ -689,7 +709,7 @@ async fn proxy_http(state: &GatewayState, request: Request<Incoming>) -> Respons
             "Bot Swarm gateway: bad proxy target",
         );
     };
-    if let Err(refusal) = proxy_gate(state, request.headers(), &host, port).await {
+    if let Err(refusal) = proxy_gate(state, Door::Tcp, request.headers(), &host, port).await {
         return *refusal;
     }
     let url = request.uri().to_string();

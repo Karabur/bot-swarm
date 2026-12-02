@@ -27,7 +27,7 @@ pub use contract::{
 pub use extensions::docker::{DockerExtension, DOCKER_EXTENSION_ID};
 pub use extensions::gh::{GhExtension, GH_EXTENSION_ID, GH_PLACEHOLDER_TOKEN};
 pub use extensions::git::{risky_git_config_keys, GitExtension, GIT_EXTENSION_ID};
-pub use extensions::ssh::{SshExtension, SSH_EXTENSION_ID};
+pub use extensions::ssh::{ssh_proxy_command_script, SshExtension, SSH_EXTENSION_ID};
 pub use grants::{covers, describe_request, grant_key, Grant, GrantScope, GrantSet};
 pub use host::SystemExtensionHost;
 pub use kernel::{

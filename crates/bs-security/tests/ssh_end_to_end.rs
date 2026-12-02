@@ -214,19 +214,16 @@ async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
         "TMPDIR".to_owned(),
         session_tmp.to_string_lossy().into_owned(),
     );
-    let plan = kernel.plan_session(
-        &ctx,
-        BaseGrants {
-            readable: Vec::new(),
-            writable: vec![session_tmp.clone()],
-            denied: vec![server_dir.clone()],
-            env,
-            session_tmp: session_tmp.clone(),
-            core_sockets: Vec::new(),
-            ..BaseGrants::default()
-        },
-        &|_| true,
-    )?;
+    let base = BaseGrants {
+        readable: Vec::new(),
+        writable: vec![session_tmp.clone()],
+        denied: vec![server_dir.clone()],
+        env,
+        session_tmp: session_tmp.clone(),
+        core_sockets: Vec::new(),
+        ..BaseGrants::default()
+    };
+    let plan = kernel.plan_session(&ctx, base.clone(), &|_| true)?;
     assert!(plan
         .active_extensions
         .contains(&SSH_EXTENSION_ID.to_owned()));
@@ -384,6 +381,128 @@ async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
     );
     assert!(authorizer.attempts.lock().expect("lock").len() > before);
     authorizer.allow.store(true, Ordering::SeqCst);
+
+    // Proxy network mode: the sandbox reaches only the loopback interface, and `ssh` cannot
+    // use an HTTP proxy. The extension gives it a helper that tunnels through the session
+    // gateway's socket, and the gateway applies the network rules to the target.
+    {
+        use bs_security::{GatewayEndpoint, NetworkMode};
+        use bs_vault::{EgressAuthorizer, EgressFuture, SessionGateway, SessionGatewayConfig};
+
+        struct RecordingEgress {
+            allow: AtomicBool,
+            asked: Mutex<Vec<(String, u16)>>,
+        }
+        impl EgressAuthorizer for RecordingEgress {
+            fn authorize<'a>(&'a self, host: &'a str, port: u16) -> EgressFuture<'a> {
+                Box::pin(async move {
+                    self.asked
+                        .lock()
+                        .expect("lock")
+                        .push((host.to_owned(), port));
+                    self.allow.load(Ordering::SeqCst)
+                })
+            }
+        }
+
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = GatewayEndpoint {
+            socket: root.join("s").join("gw.sock"),
+            port: tcp.local_addr()?.port(),
+            token: "sessiontoken".to_owned(),
+        };
+        let mut proxy_ctx = ctx.clone();
+        proxy_ctx.network = NetworkMode::Proxy;
+        proxy_ctx.gateway = Some(endpoint.clone());
+        // Planning again rewrites the generated ssh config, now with the tunnel helper.
+        let proxy_plan = kernel.plan_session(&proxy_ctx, base.clone(), &|_| true)?;
+        let egress = Arc::new(RecordingEgress {
+            allow: AtomicBool::new(true),
+            asked: Mutex::new(Vec::new()),
+        });
+        let _gateway = SessionGateway::start(
+            &tokio::runtime::Handle::current(),
+            SessionGatewayConfig {
+                unix_socket: endpoint.socket.clone(),
+                tcp_listener: Some(tcp),
+                token: endpoint.token.clone(),
+                routes: Vec::new(),
+                egress: Some(Arc::clone(&egress) as Arc<dyn EgressAuthorizer>),
+            },
+        )?;
+        let mut proxy_spec = SandboxSpec::new(&workspace);
+        proxy_spec.writable_paths.push(workspace.clone());
+        proxy_spec.allow_network = true;
+        proxy_plan.apply_to_spec(&mut proxy_spec);
+        assert!(proxy_spec.local_network_only);
+        let proxied = |script: String| {
+            let (runner, spec, scrubber) =
+                (runner.clone(), proxy_spec.clone(), Arc::clone(&scrubber));
+            async move {
+                runner
+                    .run_captured(
+                        &spec,
+                        Path::new("/bin/sh"),
+                        &["-c".to_owned(), script],
+                        scrubber,
+                    )
+                    .await
+            }
+        };
+
+        let step =
+            |name: &'static str| move |_| anyhow::anyhow!("the step `{name}` did not finish");
+        let tunnelled = tokio::time::timeout(
+            Duration::from_secs(30),
+            proxied(format!("ssh -p {port} 127.0.0.1 'echo ssh-ok' 2>&1")),
+        )
+        .await
+        .map_err(step("ssh through the tunnel"))??;
+        assert!(
+            tunnelled.stdout.contains("ssh-ok"),
+            "ssh must work through the gateway in proxy mode: {}",
+            tunnelled.stdout
+        );
+        assert!(
+            egress
+                .asked
+                .lock()
+                .expect("lock")
+                .contains(&("127.0.0.1".to_owned(), port)),
+            "the connection went through the gateway's rules"
+        );
+        let pushed = tokio::time::timeout(
+            Duration::from_secs(30),
+            proxied(format!(
+                "git commit -q --allow-empty -m via-proxy && \
+                 git push -q 'ssh://127.0.0.1:{port}{}/remote.git' HEAD:refs/heads/proxied 2>&1",
+                server_dir.display()
+            )),
+        )
+        .await
+        .map_err(step("git push through the tunnel"))??;
+        assert_eq!(
+            pushed.exit_code,
+            Some(0),
+            "git push over SSH must work in proxy mode: {}",
+            pushed.stdout
+        );
+
+        // A host that the network rules refuse: the helper says so, and ssh fails.
+        egress.allow.store(false, Ordering::SeqCst);
+        let refused = tokio::time::timeout(
+            Duration::from_secs(30),
+            proxied(format!("ssh -p {port} 127.0.0.1 'echo ssh-ok' 2>&1")),
+        )
+        .await
+        .map_err(step("ssh to a refused host"))??;
+        assert!(!refused.stdout.contains("ssh-ok"), "{}", refused.stdout);
+        assert!(
+            refused.stdout.contains("Bot Swarm gateway refused"),
+            "{}",
+            refused.stdout
+        );
+    }
 
     // Without the broker the same command fails: the key is nowhere in the sandbox.
     drop(brokers);
