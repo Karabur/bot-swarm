@@ -100,6 +100,8 @@ pub struct SandboxInvocation {
     pub cwd: PathBuf,
     /// Environment variables applied to the spawned process.
     pub env: HashMap<String, String>,
+    /// Inherited environment variables removed from the spawned process.
+    pub env_remove: Vec<String>,
     /// Generated macOS Seatbelt SBPL profile when using [`KernelSandboxBackend::MacOsSeatbelt`].
     pub generated_sbpl: Option<String>,
     /// Generated Linux Landlock ruleset spec when using [`KernelSandboxBackend::LinuxLandlock`].
@@ -239,6 +241,7 @@ impl KernelSandboxRunner {
                     args: nono_args,
                     cwd: canonical_cwd,
                     env: spec.env.clone(),
+                    env_remove: spec.env_remove.clone(),
                     generated_sbpl: None,
                     generated_landlock: None,
                 })
@@ -257,6 +260,7 @@ impl KernelSandboxRunner {
                     args: exec_args,
                     cwd: canonical_cwd,
                     env: spec.env.clone(),
+                    env_remove: spec.env_remove.clone(),
                     generated_sbpl: Some(sbpl),
                     generated_landlock: None,
                 })
@@ -279,6 +283,7 @@ impl KernelSandboxRunner {
                     args: exec_args,
                     cwd: canonical_cwd,
                     env: spec.env.clone(),
+                    env_remove: spec.env_remove.clone(),
                     generated_sbpl: None,
                     generated_landlock: Some(ruleset),
                 })
@@ -307,6 +312,9 @@ impl SandboxRunner for KernelSandboxRunner {
         Box::pin(async move {
             let invocation = self.build_invocation(spec, program, args)?;
             let mut cmd = Command::new(&invocation.executable);
+            for key in &invocation.env_remove {
+                cmd.env_remove(key);
+            }
             cmd.args(&invocation.args)
                 .current_dir(&invocation.cwd)
                 .envs(&invocation.env)

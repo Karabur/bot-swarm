@@ -87,6 +87,10 @@ pub struct SandboxSpec {
     pub allow_network: bool,
     /// Environment variables explicitly supplied to the child process.
     pub env: HashMap<String, String>,
+    /// Inherited environment variables removed from the child process (applied before `env`),
+    /// e.g. provider credentials of the host shell that must not reach an agent.
+    #[serde(default)]
+    pub env_remove: Vec<String>,
 }
 
 impl SandboxSpec {
@@ -99,6 +103,7 @@ impl SandboxSpec {
             denied_paths: Vec::new(),
             allow_network: false,
             env: HashMap::new(),
+            env_remove: Vec::new(),
         }
     }
 

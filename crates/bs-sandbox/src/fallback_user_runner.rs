@@ -94,6 +94,9 @@ impl SandboxRunner for SeparateUserFallbackRunner {
         Box::pin(async move {
             let sudo_args = self.build_sudo_args(spec, program, args)?;
             let mut cmd = Command::new(&self.sudo_path);
+            for key in &spec.env_remove {
+                cmd.env_remove(key);
+            }
             cmd.args(&sudo_args)
                 .current_dir(&spec.cwd)
                 .envs(&spec.env)
@@ -162,6 +165,9 @@ impl SandboxRunner for DirectUnsandboxedTestRunner {
             }
 
             let mut cmd = Command::new(program);
+            for key in &spec.env_remove {
+                cmd.env_remove(key);
+            }
             cmd.args(args)
                 .current_dir(&spec.cwd)
                 .envs(&spec.env)
@@ -305,6 +311,36 @@ mod tests {
 
         let status = child.wait().await?;
         assert!(status.success());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn env_remove_strips_inherited_variables_before_spec_env() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let runner = DirectUnsandboxedTestRunner::new_for_tests();
+        let mut spec = SandboxSpec::new(tmp.path());
+        // `HOME` and `PATH` are always inherited from the test process.
+        spec.env_remove = vec!["HOME".to_owned(), "PATH".to_owned()];
+        spec.env
+            .insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
+        let output = runner
+            .run_captured(
+                &spec,
+                Path::new("/usr/bin/env"),
+                &[],
+                Arc::new(crate::policy::NoopScrubber),
+            )
+            .await?;
+        assert!(
+            !output.stdout.lines().any(|l| l.starts_with("HOME=")),
+            "{}",
+            output.stdout
+        );
+        assert!(
+            output.stdout.lines().any(|l| l == "PATH=/usr/bin:/bin"),
+            "{}",
+            output.stdout
+        );
         Ok(())
     }
 }
