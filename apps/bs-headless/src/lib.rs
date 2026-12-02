@@ -4,6 +4,7 @@ pub mod admin;
 pub mod cli;
 pub mod daemon;
 pub mod logging;
+pub mod sandbox_cmd;
 pub mod systemd;
 
 pub use admin::{
