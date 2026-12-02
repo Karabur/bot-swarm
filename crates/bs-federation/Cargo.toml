@@ -11,6 +11,8 @@ workspace = true
 default = ["server"]
 client = []
 server = ["dep:bs-core", "dep:bs-storage", "dep:bs-vault"]
+# Real LAN mDNS advertise/browse (`_botswarm._tcp.local.`) via `mdns-sd`.
+mdns = ["dep:mdns-sd"]
 
 [dependencies]
 base64.workspace = true
@@ -23,8 +25,10 @@ ed25519-dalek.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 hmac.workspace = true
+mdns-sd = { workspace = true, optional = true }
 http.workspace = true
 http-body-util.workspace = true
+qrcode.workspace = true
 rand.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
@@ -47,4 +51,5 @@ anyhow.workspace = true
 bs-core.workspace = true
 bs-storage.workspace = true
 bs-vault.workspace = true
+rqrr.workspace = true
 tempfile.workspace = true

@@ -20,7 +20,10 @@ pub use cli::{
     parse_endpoint_host_port, resolve_home_dir, run_cli, CliPeerRole, HeadlessCli, HeadlessCommand,
     ProviderCommand,
 };
-pub use daemon::{read_offline_status, HeadlessBootOptions, HeadlessNodeRuntime, NodeStatusReport};
+pub use daemon::{
+    read_offline_status, FederationServices, HeadlessBootOptions, HeadlessNodeRuntime,
+    LanDiscoveryMode, NodeStatusReport,
+};
 pub use logging::{init_headless_logging, LogBackend};
 pub use systemd::{default_systemd_unit_path, generate_systemd_unit, write_systemd_unit_file};
 
@@ -265,7 +268,7 @@ net = ["api.example.com"]
             AdminResponse::Pair { uri, banner, .. } => {
                 assert!(uri.starts_with("bspair://100.64.0.42:9443?fp="));
                 assert!(banner.contains(&uri));
-                assert!(banner.contains("##"));
+                assert!(banner.contains('█'), "banner holds a block QR code");
             }
             other => anyhow::bail!("expected Pair, got {other:?}"),
         }

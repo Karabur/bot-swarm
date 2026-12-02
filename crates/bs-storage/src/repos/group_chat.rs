@@ -142,6 +142,30 @@ impl GroupChatRepo {
             .await
     }
 
+    /// Lists every channel that holds at least one message, with its Project (if any), ordered
+    /// by channel ID. Federation gossip pulls these channels from paired nodes (`T8.5`).
+    pub async fn list_channels(&self) -> Result<Vec<(String, Option<ProjectId>)>> {
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT channel_id, MAX(project_id)
+                     FROM group_messages
+                     GROUP BY channel_id
+                     ORDER BY channel_id ASC",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (channel_id, project_id) = row?;
+                    out.push((channel_id, project_id.map(ProjectId::new)));
+                }
+                Ok(out)
+            })
+            .await
+    }
+
     /// Inserts or updates the replication cursor for `(peer_node_id, channel_id)`.
     pub async fn upsert_peer_sync_cursor(&self, cursor: &PeerSyncCursorRecord) -> Result<()> {
         let peer_node_id = cursor.peer_node_id.as_str().to_owned();

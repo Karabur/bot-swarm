@@ -594,6 +594,127 @@ impl GroupChatRouter {
         })
     }
 
+    /// Routes a message that another paired node wrote and that federation sync already stored
+    /// in `group_messages` (`T8.5`). The message is not stored again.
+    ///
+    /// Only Bots the message `@mentions` wake: an unmentioned user message stays with the
+    /// origin node's Main Bot. A Bot message counts as a bot-to-bot turn on this node too, goes
+    /// through the `PolicyGate` check, and pauses the channel at `max_autonomous_turns`, so two
+    /// nodes cannot loop forever. A user message resets the count.
+    pub async fn route_synced_message(
+        &self,
+        record: &GroupMessageRecord,
+    ) -> Result<GroupChatRouteOutcome> {
+        let now_ms = Utc::now().timestamp_millis();
+        {
+            let mut clock = self
+                .clock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Sync already rejected excessive drift; keep local stamps after the remote one.
+            if let Err(err) = clock.observe(now_ms.max(0) as u64, &record.hlc) {
+                tracing::warn!(error = %err, msg_id = %record.msg_id, "remote group message HLC not observed");
+            }
+        }
+        let project_id = record
+            .project_id
+            .clone()
+            .or_else(|| project_from_channel_id(&record.channel_id));
+        let mut mentions = record.mentions.clone();
+        for parsed in parse_mentions(&record.body) {
+            if !mentions.iter().any(|m| m.eq_ignore_ascii_case(&parsed)) {
+                mentions.push(parsed);
+            }
+        }
+        // The sender lives on another node, so a local Bot with the same id is a different Bot.
+        let exclude_sender = (record.origin_node_id == self.node_id && record.sender_kind == "bot")
+            .then_some(record.sender_id.as_str());
+
+        let (consecutive_bot_turns, paused_for_turn_limit) = if record.sender_kind == "bot" {
+            let next_turns = {
+                let mut states = self
+                    .channel_states
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let entry = states.entry(record.channel_id.clone()).or_default();
+                entry.consecutive_bot_turns = entry.consecutive_bot_turns.saturating_add(1);
+                if entry.consecutive_bot_turns >= self.max_autonomous_turns {
+                    entry.paused = true;
+                }
+                entry.consecutive_bot_turns
+            };
+            let policy_ctx = PolicyCheckContext {
+                node_id: self.node_id.clone(),
+                project_id: project_id.clone(),
+                bot_id: Some(BotId::new(record.sender_id.clone())),
+                session_id: None,
+                session_kind: Some(SessionKind::Chat),
+                trigger_provenance: Some(TriggerProvenance::UserInteractive),
+            };
+            enforce_policy(
+                self.policy_gate.as_ref(),
+                &policy_ctx,
+                &PolicyAction::GroupChatRoute {
+                    channel_id: record.channel_id.clone(),
+                    consecutive_bot_turns: next_turns,
+                },
+            )?;
+            (next_turns, next_turns >= self.max_autonomous_turns)
+        } else {
+            let mut states = self
+                .channel_states
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = states.entry(record.channel_id.clone()).or_default();
+            entry.consecutive_bot_turns = 0;
+            entry.paused = false;
+            (0, false)
+        };
+
+        let woken_bots = if paused_for_turn_limit {
+            Vec::new()
+        } else {
+            let scoped = self.scoped_participants(project_id.as_ref());
+            match_mentions(&scoped, &mentions, exclude_sender)
+        };
+
+        self.world_hub.emit_flow(FlowEdge {
+            id: format!("flow_{}", Ulid::new().to_string().to_lowercase()),
+            timestamp_ms: now_ms.max(0) as u64,
+            from_id: record.sender_id.clone(),
+            to_id: record.channel_id.clone(),
+            kind: FlowKind::GroupMessage,
+            summary: truncate_summary(&record.body, 120),
+        });
+
+        let pause_banner = paused_for_turn_limit.then(|| {
+            let message = format!(
+                "Group chat paused after {} bot-to-bot turns — click Continue or reply",
+                self.max_autonomous_turns
+            );
+            let _ = self.banner_tx.send(GroupChatPauseBanner {
+                channel_id: record.channel_id.clone(),
+                project_id: project_id.clone(),
+                consecutive_bot_turns,
+                message: message.clone(),
+            });
+            message
+        });
+
+        let mut message = record.clone();
+        message.project_id = project_id;
+        let woken_sessions = self.wake_bots(&message, &woken_bots).await;
+
+        Ok(GroupChatRouteOutcome {
+            message,
+            woken_bots,
+            woken_sessions,
+            paused_for_turn_limit,
+            pause_banner,
+            consecutive_bot_turns,
+        })
+    }
+
     /// Acknowledges a group chat message with an emoji without incrementing bot turn counters
     /// or waking any downstream Bots (`FR-S9`).
     pub async fn ack_no_reply(

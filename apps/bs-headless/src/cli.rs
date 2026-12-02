@@ -3,7 +3,9 @@
 use crate::admin::{
     admin_socket_path, query_admin_uds, send_admin_request, AdminRequest, AdminResponse,
 };
-use crate::daemon::{read_offline_status, HeadlessNodeRuntime};
+use crate::daemon::{
+    read_offline_status, FederationServices, HeadlessNodeRuntime, LanDiscoveryMode,
+};
 use crate::logging::init_headless_logging;
 use crate::provider_cli;
 use crate::systemd::{default_systemd_unit_path, write_systemd_unit_file};
@@ -143,6 +145,11 @@ pub struct RunArgs {
     /// client certificate. Without this flag the node accepts no remote connections.
     #[arg(long, verbatim_doc_comment)]
     pub listen: Option<String>,
+    /// Do not announce the federation listener with LAN mDNS (`_botswarm._tcp.local.`) or
+    /// browse for paired peers on the LAN. Discovery never pairs: only nodes already paired
+    /// with `pair` are dialed for group chat sync.
+    #[arg(long)]
+    pub no_mdns: bool,
     /// Emit structured JSON logs to stderr when journald is unavailable or bypassed.
     #[arg(long)]
     pub json_logs: bool,
@@ -252,6 +259,14 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
             let _backend = init_headless_logging(args.json_logs);
             let home = resolve_home_dir(args.home.as_deref())?;
             let runtime = Arc::new(HeadlessNodeRuntime::boot(&home).await?);
+            runtime.configure_federation(FederationServices {
+                lan: if args.no_mdns {
+                    LanDiscoveryMode::Off
+                } else {
+                    LanDiscoveryMode::Mdns
+                },
+                ..FederationServices::default()
+            });
             let sock_path = admin_socket_path(runtime.paths());
 
             let shutdown = runtime.shutdown_token().clone();

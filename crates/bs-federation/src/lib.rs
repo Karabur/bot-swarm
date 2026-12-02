@@ -5,14 +5,19 @@
 pub mod causal_sync;
 pub mod discovery;
 pub mod error;
+#[cfg(feature = "server")]
+pub mod gossip;
 pub mod identity;
+#[cfg(feature = "mdns")]
+pub mod mdns;
 pub mod pairing;
+pub mod qr;
 pub mod remote_world;
 pub mod signed_approvals;
 pub mod transport;
 
 #[cfg(feature = "server")]
-pub use causal_sync::{BotMentionWakeup, CausalSyncEngine, SyncIngestResult};
+pub use causal_sync::{BotMentionWakeup, CausalSyncEngine, ParticipantSource, SyncIngestResult};
 pub use causal_sync::{ContextSnippetHandoff, WireGroupMessage};
 pub use discovery::{
     parse_tailscale_status_json, DiscoveryBoxFuture, InMemoryLanDiscoveryBackend,
@@ -22,6 +27,11 @@ pub use discovery::{
     MDNS_SERVICE_TYPE,
 };
 pub use error::{FederationError, Result};
+#[cfg(feature = "server")]
+pub use gossip::{
+    select_dial_candidates, DialCandidate, EndpointSource, FederationGossip, GossipChannel,
+    GossipChannelSource, GossipConfig, GossipRoundReport, PeerPullOutcome,
+};
 pub use identity::{
     cert_fingerprint_sha256, ensure_rustls_crypto_provider, parse_ed25519_pubkey_hex,
     verify_ed25519_signature_hex, DeviceIdentity, PeerRole,
@@ -36,6 +46,7 @@ pub use pairing::{
     client_complete_pairing_raw, client_complete_pairing_raw_at, client_connect_pairing_raw_tcp,
     PairedPeerRecord, PairingTicket, PAIRING_EXPORTER_LABEL, PAIRING_TTL_MS,
 };
+pub use qr::render_terminal_qr;
 pub use remote_world::FederatedWorldAggregator;
 pub use signed_approvals::{
     canonical_approval_signing_bytes, compute_canonical_payload_sha256, SignedApprovalEnvelope,

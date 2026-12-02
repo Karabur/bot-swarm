@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 bs-core.workspace = true
-bs-federation.workspace = true
+bs-federation = { workspace = true, features = ["mdns"] }
 bs-harnesses.workspace = true
 bs-mcp.workspace = true
 bs-plugins.workspace = true

@@ -125,6 +125,10 @@ pub struct SyncIngestResult {
 type MentionCallback = Arc<dyn Fn(BotMentionWakeup) + Send + Sync>;
 #[cfg(feature = "server")]
 type SnippetCallback = Arc<dyn Fn(ContextSnippetHandoff) + Send + Sync>;
+/// Live list of the local Bots in a scope (for example `GroupChatRouter::participants`).
+#[cfg(feature = "server")]
+pub type ParticipantSource =
+    Arc<dyn Fn(Option<&ProjectId>) -> Vec<GroupChatParticipant> + Send + Sync>;
 
 /// Leaderless HLC causal log anti-entropy engine (`FR-U7`, `FR-S10`).
 ///
@@ -137,6 +141,7 @@ pub struct CausalSyncEngine {
     db: StorageDb,
     clock: Mutex<HlcClock>,
     local_participants: RwLock<Vec<GroupChatParticipant>>,
+    participant_source: RwLock<Option<ParticipantSource>>,
     mention_callback: RwLock<Option<MentionCallback>>,
     snippet_callback: RwLock<Option<SnippetCallback>>,
     received_snippets: Mutex<Vec<ContextSnippetHandoff>>,
@@ -161,6 +166,7 @@ impl CausalSyncEngine {
             db,
             clock: Mutex::new(clock),
             local_participants: RwLock::new(Vec::new()),
+            participant_source: RwLock::new(None),
             mention_callback: RwLock::new(None),
             snippet_callback: RwLock::new(None),
             received_snippets: Mutex::new(Vec::new()),
@@ -186,6 +192,17 @@ impl CausalSyncEngine {
         } else {
             guard.push(participant);
         }
+    }
+
+    /// Installs a live source of local Bots, consulted next to [`Self::register_local_bot`]
+    /// entries when a synced message `@mentions` someone (the daemon passes its
+    /// `GroupChatRouter`, so Bots registered later are found too).
+    pub fn set_participant_source(&self, source: ParticipantSource) {
+        let mut guard = self
+            .participant_source
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(source);
     }
 
     /// Installs a callback invoked whenever newly synced remote messages `@mention` local Bots.
@@ -506,20 +523,30 @@ impl CausalSyncEngine {
             return Vec::new();
         }
 
-        let exclude_sender = if msg.sender_kind == "bot" {
-            Some(msg.sender_id.as_str())
-        } else {
-            None
-        };
+        // A Bot on another node is a different Bot even when its id matches a local one.
+        let exclude_sender = (msg.sender_kind == "bot" && msg.origin_node_id == self.local_node_id)
+            .then_some(msg.sender_id.as_str());
 
-        let guard = self
+        let mut scoped: Vec<GroupChatParticipant> = self
             .local_participants
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let scoped: Vec<&GroupChatParticipant> = guard
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .filter(|p| p.project_id.as_ref() == msg.project_id.as_ref())
+            .cloned()
             .collect();
+        let source = self
+            .participant_source
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(source) = source {
+            for p in source(msg.project_id.as_ref()) {
+                if !scoped.iter().any(|known| known.bot_id == p.bot_id) {
+                    scoped.push(p);
+                }
+            }
+        }
 
         let mut woken = Vec::new();
         let mut seen = HashSet::new();

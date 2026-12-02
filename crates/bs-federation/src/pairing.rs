@@ -409,46 +409,20 @@ impl PairingTicket {
         })
     }
 
-    /// Renders a compact terminal banner containing an ASCII matrix visual and the `bspair://` URI
-    /// for `bot-swarm-daemon pair`.
+    /// Renders the terminal banner for `bot-swarm-daemon pair`: a scannable QR code of the
+    /// `bspair://` URI (Unicode half blocks) followed by the plain URI for pasting.
     pub fn render_pairing_banner(&self) -> String {
         let uri = self.to_uri();
-        let digest = Sha256::digest(uri.as_bytes());
-        const SIZE: usize = 11;
 
         let mut lines = Vec::new();
         lines.push("+----------------------------------------------------------+".to_owned());
         lines.push("| Bot Swarm 1-Time Pairing Ticket (5 min TTL, single-use)  |".to_owned());
         lines.push("+----------------------------------------------------------+".to_owned());
-
-        for row in 0..SIZE {
-            let mut matrix_row = String::from("  ");
-            for col in 0..SIZE {
-                let is_finder = (row < 3 && col < 3)
-                    || (row < 3 && col >= SIZE - 3)
-                    || (row >= SIZE - 3 && col < 3);
-                let bit = if is_finder {
-                    let r = if row >= SIZE - 3 {
-                        row - (SIZE - 3)
-                    } else {
-                        row
-                    };
-                    let c = if col >= SIZE - 3 {
-                        col - (SIZE - 3)
-                    } else {
-                        col
-                    };
-                    r == 0 || r == 2 || c == 0 || c == 2
-                } else {
-                    let idx = row * SIZE + col;
-                    let byte = digest[idx % digest.len()];
-                    ((byte >> (idx % 8)) & 1) == 1
-                };
-                matrix_row.push_str(if bit { "##" } else { "  " });
-            }
-            lines.push(matrix_row);
+        match crate::qr::render_terminal_qr(&uri) {
+            Ok(qr) => lines.push(qr),
+            Err(err) => lines.push(format!("(QR code unavailable: {err})")),
         }
-
+        lines.push("Scan the code, or paste this URI into the pairing screen:".to_owned());
         lines.push(format!("URI: {uri}"));
         lines.push(format!("FP : {}", self.cert_sha256));
         lines.push(format!("EXP: {}", self.expires_at_ms));
@@ -1150,7 +1124,8 @@ mod tests {
 
         let banner = ticket.render_pairing_banner();
         assert!(banner.contains(&uri));
-        assert!(banner.contains("##"));
+        assert!(banner.contains('█'), "banner holds a block QR code");
+        assert!(!banner.contains("##"), "the old hash matrix is gone");
         Ok(())
     }
 
