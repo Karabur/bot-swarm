@@ -1213,6 +1213,7 @@ async fn core_mcp_backend_maps_tools_onto_core_services() -> Result<()> {
         session_id: chat.clone(),
         session_kind: SessionKind::Chat,
         trigger_provenance: TriggerProvenance::UserInteractive,
+        subagent_id: None,
     };
     let call = |name: &str, args: serde_json::Value| CallToolParams {
         name: name.to_owned(),
@@ -1502,6 +1503,7 @@ async fn a_granted_folder_restarts_the_turn_with_the_new_access() -> Result<()> 
         session_id: task.clone(),
         session_kind: SessionKind::Task,
         trigger_provenance: TriggerProvenance::UserInteractive,
+        subagent_id: None,
     };
     let tools = bs_mcp::list_tools_for_principal(backend.as_ref(), &principal);
     assert!(tools.iter().any(|t| t.name == "access.request"));

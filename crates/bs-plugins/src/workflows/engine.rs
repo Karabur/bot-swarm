@@ -1138,6 +1138,7 @@ mod tests {
             session_id: session_id.clone(),
             session_kind: SessionKind::Task,
             trigger_provenance: TriggerProvenance::UserInteractive,
+            subagent_id: None,
         }
     }
 

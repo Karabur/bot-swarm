@@ -22,7 +22,7 @@ pub use runner::{
     HarnessEvent, TurnOutcome, TurnRequest,
 };
 pub use subagents::{
-    SpawnedSubagent, SubagentExecutor, SubagentManager, DEFAULT_MAX_SUBAGENT_DEPTH,
+    SpawnedSubagent, SubagentExecutor, SubagentManager, SubagentSnapshot, DEFAULT_MAX_SUBAGENT_DEPTH,
 };
 
 #[cfg(test)]
@@ -87,6 +87,7 @@ mod tests {
             session_id: SessionId::new_ulid(),
             session_kind: kind,
             trigger_provenance: TriggerProvenance::UserInteractive,
+            subagent_id: None,
         }
     }
 
@@ -886,6 +887,7 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
             codex_bin: dir.path().join("fake-codex"),
             agy_bin: dir.path().join("fake-agy"),
             mcp_config_dir: mcp_dir.clone(),
+            agy_home: None,
         };
 
         let runner = CliHarnessRunner::new(

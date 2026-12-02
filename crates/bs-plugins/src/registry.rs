@@ -418,6 +418,7 @@ mod tests {
             session_id: SessionId::new("sess_01j9x9a1b2c3d4e5f6g7h8j9k0"),
             session_kind: SessionKind::Chat,
             trigger_provenance: TriggerProvenance::UserInteractive,
+            subagent_id: None,
         }
     }
 

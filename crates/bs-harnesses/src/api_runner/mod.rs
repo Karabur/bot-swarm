@@ -250,12 +250,13 @@ impl ApiAgentRunner {
                 } else {
                     serde_json::from_value(call.arguments.clone())?
                 };
-                let items = mgr.status(args.subagent_id.as_ref());
+                let items =
+                    mgr.status_in_session(&principal.session_id, args.subagent_id.as_ref());
                 Ok(CallToolResult::json(&json!({ "subagents": items }))?)
             }
             TOOL_SUBAGENT_CANCEL => {
                 let args: CancelArgs = serde_json::from_value(call.arguments.clone())?;
-                let cancelled = mgr.cancel_subagent(&args.subagent_id);
+                let cancelled = mgr.cancel_in_session(&principal.session_id, &args.subagent_id);
                 Ok(CallToolResult::json(&json!({ "cancelled": cancelled }))?)
             }
             other => Err(HarnessError::ToolExecution(format!(

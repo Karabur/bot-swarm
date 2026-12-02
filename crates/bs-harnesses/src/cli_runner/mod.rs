@@ -50,6 +50,10 @@ pub struct CliHarnessConfig {
     pub codex_bin: PathBuf,
     pub agy_bin: PathBuf,
     pub mcp_config_dir: PathBuf,
+    /// App-owned `HOME` of `agy`. The Core MCP server is registered in its global
+    /// `mcp_config.json` before each agy turn (agy has no per-run MCP flag). `None` leaves agy's
+    /// config alone, so a personal `~/.gemini` is never written.
+    pub agy_home: Option<PathBuf>,
 }
 
 impl Default for CliHarnessConfig {
@@ -61,6 +65,7 @@ impl Default for CliHarnessConfig {
             codex_bin: PathBuf::from("codex"),
             agy_bin: PathBuf::from("agy"),
             mcp_config_dir: std::env::temp_dir(),
+            agy_home: None,
         }
     }
 }
@@ -236,9 +241,20 @@ impl AgentRunner for CliHarnessRunner {
 
             let args = match kind {
                 CliHarnessKind::Claude => claude::build_claude_args(&req, mcp_file.path()),
-                CliHarnessKind::Codex => codex::build_codex_args(&req, mcp_file.path()),
+                CliHarnessKind::Codex => codex::build_codex_args(&req, &self.config.bot_swarm_bin),
                 CliHarnessKind::Agy => agy::build_agy_args(&req, mcp_file.path()),
             };
+            if kind == CliHarnessKind::Agy {
+                if let Some(home) = &self.config.agy_home {
+                    let sock = req.mcp_sock_path.as_deref().filter(|_| req.mcp_token.is_some());
+                    if let Err(err) =
+                        agy::write_agy_mcp_config(home, &self.config.bot_swarm_bin, sock)
+                    {
+                        // The turn still runs, only without the Core MCP tools.
+                        tracing::warn!(error = %err, "could not register the Core MCP server for agy");
+                    }
+                }
+            }
 
             let mut spec = SandboxSpec::new(&req.workspace_root);
             spec.readable_paths.push(req.workspace_root.clone());

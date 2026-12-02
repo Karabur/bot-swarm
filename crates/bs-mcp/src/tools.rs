@@ -76,6 +76,10 @@ pub struct McpSessionPrincipal {
     pub session_id: SessionId,
     pub session_kind: SessionKind,
     pub trigger_provenance: TriggerProvenance,
+    /// Set when the caller is an ad-hoc subagent of the session (`T3.5`). Subagent spawns from
+    /// such a caller nest under it, so the depth limit cannot be bypassed by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<SubagentId>,
 }
 
 impl McpSessionPrincipal {
@@ -178,6 +182,10 @@ pub struct SubagentSpawnParams {
     pub prompt: String,
     #[serde(default)]
     pub parent_subagent_id: Option<SubagentId>,
+    /// Wait for the subagent to finish and return its output (default `true`). With `false`
+    /// the call returns at once; read the result later with `subagent.status`.
+    #[serde(default)]
+    pub wait: Option<bool>,
 }
 
 /// Parameters for `subagent.status`.
@@ -593,13 +601,16 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_SUBAGENT_SPAWN,
-            "Spawn an ephemeral ad-hoc subagent inside the active session.",
+            "Spawn an ephemeral ad-hoc subagent inside the active session. It runs the focused \
+             prompt with the same harness and sandbox as this session, and returns its final \
+             answer. Subagents can nest up to a fixed depth.",
             json!({
                 "type": "object",
                 "properties": {
                     "role": { "type": "string" },
                     "prompt": { "type": "string" },
-                    "parent_subagent_id": { "type": "string" }
+                    "parent_subagent_id": { "type": "string" },
+                    "wait": { "type": "boolean", "default": true, "description": "Wait for the subagent's answer. With false, poll `subagent.status`." }
                 },
                 "required": ["role", "prompt"]
             }),

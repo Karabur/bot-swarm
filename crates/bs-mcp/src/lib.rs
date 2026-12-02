@@ -496,6 +496,7 @@ mod tests {
             session_id: SessionId::new_ulid(),
             session_kind: kind,
             trigger_provenance: TriggerProvenance::UserInteractive,
+            subagent_id: None,
         }
     }
 
