@@ -72,6 +72,8 @@
 
 ## Task `T6.4`: Unspoofable Trusted Core Windows (`core-approval://` + TouchID & `Cmd+K` Palette) (`apps/bs-desktop`)
 
+> **Status (2026-12-02).** `Cmd+Shift+Space` opens the trusted Command Palette from any app (`tauri-plugin-global-shortcut`, used from Rust only; no web page can call the plugin). A global `Cmd+K` is not used: it would take that key from every other app. If another app owns the shortcut, registration fails with a log line and the tray item still works. Not verified in a running app yet. TouchID still runs `/usr/bin/swift`, which needs a Swift toolchain on the user's Mac.
+
 - **Depends On:** `T5.5`, `T6.1`
 - **Files to Create:**
   - `apps/bs-desktop/src/trusted_ui/{mod.rs, approval_window.rs, touchid_macos.rs, palette_window.rs}`

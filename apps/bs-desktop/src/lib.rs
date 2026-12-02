@@ -139,6 +139,35 @@ steps:
 /// still has this exact file, it is replaced with [`FIRST_RUN_SAMPLE_WORKFLOW_YAML`].
 pub const LEGACY_INVALID_SAMPLE_WORKFLOW_YAML: &str = "id: code-review\ntitle: Automated Branch Review\ndescription: Inspect diffs, run tests, and summarize findings.\nsteps:\n  - id: analyze\n    label: Analyze repository changes\n    bot: bot_main\n    prompt: Summarize current changes and risks.\n  - id: verify\n    label: Run verification checks\n    depends_on: [analyze]\n    bot: bot_reviewer\n    prompt: Verify test coverage and edge cases.\n";
 
+/// Global shortcut that opens the trusted Command Palette from any app (`T6.4`). Not `Cmd+K`:
+/// a global `Cmd+K` would take that key from every other app.
+pub const PALETTE_SHORTCUT_LABEL: &str = "Cmd+Shift+Space";
+
+/// Registers [`PALETTE_SHORTCUT_LABEL`]. Only Rust uses the plugin; no web page can call it.
+fn register_palette_shortcut(app: &tauri::AppHandle) {
+    use tauri_plugin_global_shortcut::{
+        Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
+    };
+    let palette = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::Space);
+    let plugin = tauri_plugin_global_shortcut::Builder::new()
+        .with_handler(move |app, shortcut, event| {
+            if shortcut == &palette && event.state() == ShortcutState::Pressed {
+                if let Err(err) = trusted_ui::palette_window::open_or_focus_palette_window(app) {
+                    tracing::warn!(error = %err, "could not open the Command Palette");
+                }
+            }
+        })
+        .build();
+    if let Err(err) = app.plugin(plugin) {
+        tracing::warn!(error = %err, "global shortcut plugin did not start");
+        return;
+    }
+    if let Err(err) = app.global_shortcut().register(palette) {
+        // Another app may own the shortcut; the tray item still opens the palette.
+        tracing::warn!(error = %err, shortcut = PALETTE_SHORTCUT_LABEL, "could not register the palette shortcut");
+    }
+}
+
 async fn bootstrap_first_run_workspace(state: &DesktopHostState) {
     let workflow_dirs = ipc_commands::desktop_workflow_dirs(state);
     if let Some(workflows_dir) = workflow_dirs.first() {
@@ -399,6 +428,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 let state = app_handle.state::<DesktopHostState>();
                 tray::setup_system_tray(&app_handle, state.inner())?;
             }
+            register_palette_shortcut(&app_handle);
             live_update::start(&app_handle);
             // A new access request brings up the Access & Security window.
             trusted_ui::access_window::spawn_pending_request_watcher(&app_handle);
