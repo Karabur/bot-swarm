@@ -1,7 +1,7 @@
 # Phase 10 (Planned): Safe Access to User-Level Secrets from Inside the Sandbox
 
 > **Pre-Read Required:** [`00-workspace-and-conventions.md`](./00-workspace-and-conventions.md)
-> **Status:** Planned. Starts with research spike `RES-4`. Nothing in this file is implemented yet.
+> **Status:** `RES-4` is done, and tasks `T10.0`–`T10.9` are implemented on macOS (2026-12-02). What is built and what is not verified: [`spikes/res-4-sandbox-extensions-design.md`](./spikes/res-4-sandbox-extensions-design.md) §11a.
 > **Satisfies:** `SEC-U2`, `SEC-U3`, `SEC-S1`, `RES-4`.
 
 ---
@@ -11,7 +11,7 @@
 - **The sandbox is the main guard, not the CLI's run mode.** Every CLI harness (`claude`, `codex`, `agy`) runs in its full-access ("yolo") mode by default. Bot Swarm confines it with the kernel sandbox (`nono` / Seatbelt on macOS, Landlock on Linux). If no kernel sandbox is available, the runtime fails closed.
 - **The deny list is explicit and maintained.** Core entries (Bot Swarm state, the vault, packages, sibling Bot workspaces) are always denied. A user-managed list of personal data (`~/.ssh`, `~/.aws`, `~/.gnupg`, cloud and registry credentials, and so on) is seeded with defaults. The user can review and edit it in **Settings → Sandbox** (a trusted core window) and on headless nodes with `bot-swarm-daemon sandbox …`. Every entry is passed to the sandbox, including entries that are inside a granted path.
 - **The macOS backend is the built-in Seatbelt generator (decided 2026-12-01, after `RES-4`).** `nono` stays an optional backend. The spec, the backends and the brokers are separate layers, and a backend must refuse a spec that it cannot enforce in full. See [`spikes/res-4-sandbox-and-secret-access-report.md`](./spikes/res-4-sandbox-and-secret-access-report.md) §2.1.
-- **Security features are a separate layer with sandbox extensions (decided 2026-12-01).** A kernel builds a closed base profile; each tool family is opened by a self-contained extension. The built-in extensions are `git`, `ssh`, `docker` and `gh`. v1 ships built-in extensions only. Third-party and user-made extensions come later through the package and approval system. Design and tasks `T10.0`–`T10.9`: [`spikes/res-4-sandbox-extensions-design.md`](./spikes/res-4-sandbox-extensions-design.md).
+- **Security features are a separate layer with sandbox extensions (decided 2026-12-01).** A kernel builds a closed base profile; each tool family is opened by a self-contained extension. The built-in extensions are `git`, `ssh`, `docker` and `gh`. Third-party and user-made extensions are packages of kind `sandbox-extension`; they go through the package approval gate and stay off until the user switches them on. Design and tasks `T10.0`–`T10.9`: [`spikes/res-4-sandbox-extensions-design.md`](./spikes/res-4-sandbox-extensions-design.md).
 - **`gh` runs under the user's own login by default (decided 2026-12-01).** The token is injected outside the sandbox and must not leak. The user is told that the Bot acts as them. Narrower access needs a Bot token that the user creates on GitHub.
 - **Result for v1:** sandboxed full access. Bots cannot read user-level secrets at all. Provider credentials that Bot Swarm owns (signed in through **Providers & Sign-in**) are the only credentials that reach a sandboxed CLI.
 

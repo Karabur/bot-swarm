@@ -1,7 +1,7 @@
 # Design Note: The Security Layer and Sandbox Extensions
 
 - **Date:** 2026-12-01
-- **Status:** proposed design. Nothing here is implemented.
+- **Status:** implemented on macOS (2026-12-02). Section 11a says what is built, where it differs from this design, and what is not verified.
 - **Basis:** [`res-4-sandbox-and-secret-access-report.md`](./res-4-sandbox-and-secret-access-report.md). This note replaces its section 2.1 and its task table.
 
 ---
@@ -77,6 +77,7 @@ So without the `ssh` extension, no ssh-agent is reachable. Without the `docker` 
 Built-in extensions are Rust. Later extensions are packages. Both use the same contract, so built-ins get no private door.
 
 ```rust
+// The design sketch. The built trait is in `crates/bs-security/src/contract.rs`.
 pub trait SandboxExtension: Send + Sync {
     fn manifest(&self) -> &ExtensionManifest;
     /// Is this extension useful here? (for example: is `docker` installed, is this a git repo)
@@ -303,27 +304,69 @@ A purely declarative form (manifest only, with a static `[contribute]` table) co
 
 | Task | State | Notes |
 | :--- | :--- | :--- |
-| `T10.0` | Done, with one part left | New spec fields, capability report, fail-closed check, Seatbelt default. `allow_network` is still a boolean; the `ProxyOnly` mode comes with `T10.6`. |
-| `T10.1` | Done, with parts left | `bs-security` crate: kernel, contract, fixed rules, provenance, generated files, broker plan. Wired into every CLI turn. |
-| `T10.2` | Done, with one part left | `git` extension, config guard, hardened host-side git. The HTTPS token part comes with `T10.4`. |
-| `T10.3` | Done, with parts left | Key store with three scopes, `ssh_agent` broker (stock `ssh-agent`), `ssh` extension, trusted SSH Keys window. No host limits yet. |
-| `T10.4`–`T10.9` | Not started | |
+| `T10.0` | Done | New spec fields, capability report, fail-closed check, Seatbelt default. The network has three states now: blocked, open, and loopback only (for proxy mode). |
+| `T10.1` | Done | `bs-security` crate: kernel, contract, fixed rules, provenance, generated files, broker plan, grants, settings. Wired into every CLI turn. |
+| `T10.2` | Done | `git` extension, config guard, hardened host-side git, and git over HTTPS through the session gateway. |
+| `T10.3` | Done | Key store with three scopes, `ssh` extension, trusted SSH Keys window. |
+| `T10.4` | Done | Session gateway (`http_injector`), `gh` extension, GitHub token store with three scopes, fallback to the user's own `gh` login. |
+| `T10.5` | Done | MCP tools `access.request` and `access.status`, grant store with scopes, restart of the CLI after a folder grant, trusted Access window, headless commands. |
+| `T10.6` | Done, off by default | Proxy network mode: loopback-only sandbox, the gateway as proxy, allowlist, live approval of a new host. The node default stays `open` until `codex` and `agy` are tested with it. |
+| `T10.7` | Done, off by default | `socket_filter` broker for the Docker Engine API and the `docker` extension. |
+| `T10.8` | Done | Agent proxy in front of the stock agent: host of each signature, per-host approval, audit, linked user keys. |
+| `T10.9` | Done | Package kind `sandbox-extension`: declarative form, script form, ceiling delta in the approval window, extension secrets. |
 
-Choices made during implementation:
+### How the built layer differs from the sections above
 
-- **Linux:** the backends there cannot filter Unix sockets or host services yet. On Linux the gap is logged on every run and does not block the run. On macOS a gap blocks the run.
-- **Backend setting:** the environment variable `BOT_SWARM_SANDBOX_BACKEND` (`seatbelt` or `nono`). A Settings entry can replace it later.
-- **Temp directory:** the shared `/private/tmp` is no longer granted. Each session has its own temp directory (`TMPDIR`), and `CLAUDE_CODE_TMPDIR` points `claude` at it. `codex` and `agy` were not tested without the shared directory.
-- **All built-in extensions are on** for every CLI session. Switches per Bot and per project are not built yet.
-- **Brokers live for one turn.** The runtime starts the agent before the CLI and stops it when the turn ends.
+- **One gateway per session, owned by the kernel (sections 5 and 6).** Extensions do not start their own `http_injector`. They contribute *routes* (`http_routes`) and network rules, and the kernel starts one gateway with all of them. The gateway has two doors: a Unix socket (for `gh`) and a loopback TCP port. The TCP port serves a URL form `/<token>/https/<host>/…` (for git) and, in proxy mode, the proxy forms. Reason: git and proxies cannot use a Unix socket, and a session should have one port.
+- **A secret reference is checked (section 3, rule 4).** A contribution may name only a secret that the host offers to this session for a secret kind in the extension's ceiling. So a package extension cannot name a provider credential.
+- **`decide` gets the request only**, not the session context. A request that names an extension goes to that extension; an approved one reaches the extension on the next turn (`extension_grants`).
+- **SSH (section 6.2).** The session talks to a proxy agent. It holds no key. Behind it runs a private stock `ssh-agent` (Bot Swarm-owned keys) and, for linked keys, the user's own agent. OpenSSH tells the agent the host key of each connection (`session-bind@openssh.com`), and the stock agent checks the host's signature. The proxy signs only an SSH login for a bound session. So a signature cannot serve another host, and the agent signs no other data (no commit signing). Agent forwarding through a Bot is refused. A grant is per **host key**, not per host name: only the key is proven.
+- **Docker (section 6.4).** Builds use the classic builder (`DOCKER_BUILDKIT=0`): the filter cannot inspect a BuildKit session, so it refuses one. Registry credentials are not added by the filter yet. Image removal is refused. `docker compose` may be missing, because the CLI config directory is an empty Bot-owned one.
+- **Package extensions (section 8).** The script defines the functions `detect(input)` and `prepare(input)`; there is no `decide` in the script. A request that names the extension always asks the user. Tables are `[ceiling]`, `[detect]`, `[contribute]`. A secret for a package extension lives under the vault prefix `ext.` and has the kind `vault:<name>`; no other vault name is open to packages. The kernel **refuses** a contribution that passes the ceiling (the session does not start); it does not cut it down.
+- **Settings.** Extension switches (node, project, Bot), network mode, allowlist and linked keys live in `state.db`, not in `project.toml` or `bot.toml`. A Bot cannot write that file, and each change writes an audit row.
+- **Brokers live for one turn.** The runtime starts them before the CLI and stops them when the turn ends. The session directory is not deleted at session end yet.
+
+### Choices made during implementation
+
+- **Linux:** the backends there cannot filter Unix sockets, host services or loopback-only traffic yet. On Linux the gap is logged on every run and does not block the run. On macOS a gap blocks the run.
+- **Backend setting:** the environment variable `BOT_SWARM_SANDBOX_BACKEND` (`seatbelt` or `nono`).
+- **Temp directory:** the shared `/private/tmp` is not granted. Each session has its own temp directory, and `CLAUDE_CODE_TMPDIR` points `claude` at it.
+- **Proxy mode keeps the loopback interface open.** A Bot must reach its own local servers (tests do this all the time). So it can also reach other services on 127.0.0.1. The proxy needs the session token, so one session cannot use the proxy of another.
+- **Socket paths:** `~/.bot-swarm/run/s/<end of the session id>/`. With a very long home path they move to `/private/tmp/bot-swarm-s-<uid>/`.
+- **The user's `gh` token** is read with `gh auth token` when a turn starts, outside the sandbox, and kept in memory only (open point 2).
 - **Left in the runtime:** the workspace, CLI binary and provider paths are still computed in `executor.rs` and passed to the kernel as base grants.
 
-Verified by tests on macOS:
+### Verified by tests on macOS
 
-- The real `claude` CLI reaches its API under the new profile, with a private temp directory.
-- Real git under Seatbelt: commit, branch, merge, `git worktree add`, and a commit from a linked worktree.
-- A Bot pushes over SSH to a local test server with a key from the vault. It cannot read the key, and the push fails once the broker stops.
-- Unlisted sockets are blocked, `hooks` is read-only, and the inherited environment is empty.
+- The real `claude` CLI reaches its API under the profile, in open mode and in proxy mode (through the gateway).
+- Real `git` under Seatbelt: commit, branch, merge, `git worktree add`, a commit from a linked worktree.
+- The real `gh` under Seatbelt: `gh api user` over the Unix socket. A local fake upstream sees the real token; the sandbox holds a placeholder.
+- Real `git` over HTTPS: the request goes to the gateway and arrives upstream with the credential.
+- Proxy mode with real `curl`: a direct outside connection fails, a refused host gets 403, an allowed host passes, loopback stays direct.
+- A Bot pushes over SSH to a local test `sshd` through the agent proxy. The proxy saw the server's real host key. A refused host fails. Signing a file through the agent fails.
+- The real `docker` CLI against the real daemon (29.10.1) through the filter: `version`, `ps`, and refusals of `--privileged`, a host mount, the host network, host PID, an added capability and swarm. The real socket is not reachable from the sandbox.
+- A folder request restarts the turn with the folder; the deny list cannot be asked past; a session that no user started cannot ask.
+- A new host in proxy mode waits for the user; a refusal gives 403; an approval holds.
+- A package extension is off until switched on; a hostile script that passes its ceiling stops the session; a failing or looping script only switches its own extension off.
+
+### Not verified
+
+- **GitHub itself.** No test talks to github.com. The token path (`gh auth token`, a stored token) and the TLS leg to `api.github.com` are not run by a test. Git **push** over HTTPS (a large streamed body to a real git server) is not tested; only the request head is.
+- **A real container run through the Docker filter.** No small image was on the test machine, and the test pulls none. The filter's handling of attach and exec streams is tested against a fake daemon only.
+- **`codex` and `agy`** in the closed profile, without the shared `/tmp`, and in proxy mode.
+- **The trusted windows** (SSH Keys, Access) were not opened in the running app. Their logic is tested.
+- **Linked user keys** with a real user agent. The proxy path for them has no end-to-end test.
+- **Host key names.** The built-in fingerprints for github.com and gitlab.com come from memory of the published values. A wrong one can only fail to match; check them before relying on the names.
+- **Linux.** Nothing was run there.
+
+### Known weak points
+
+- A granted token still does everything the token allows. The gateway hides it; it does not narrow it.
+- An allowed host can carry data out (a gist on `github.com`). The allowlist limits where, not what.
+- A container has its own network path. It does not pass the session's network rules.
+- The Docker filter checks a mount path a moment before the daemon uses it. A Bot could swap a folder for a symlink in between.
+- The proxy does not resolve names itself before the allow check against private addresses. A name on the allowlist that points to an internal address would pass.
+- The config guard for `.git/config` warns after the fact.
 
 ---
 

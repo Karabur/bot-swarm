@@ -255,6 +255,8 @@ The task list moved to [`res-4-sandbox-extensions-design.md`](./res-4-sandbox-ex
 
 ## 7. Not Verified
 
+This list is from the spike (2026-12-01). The implementation that followed has its own list: [`res-4-sandbox-extensions-design.md`](./res-4-sandbox-extensions-design.md) §11a.
+
 - Whether `github.com` accepts destination-constrained keys in practice. A third-party measurement says it advertises the needed extension. The first hop does not need server support, so this should work. Test with a real deploy key.
 - Git clone and push through the existing HTTP gateway.
 - Findings 8 and 9 in section 2 come from the code, not from a test.
