@@ -1,0 +1,27 @@
+//! Shared agent runtime composition root for `bs-desktop` and `bs-headless`.
+//!
+//! Lives in its own crate because it depends on both `bs-core` (scheduler, World Graph,
+//! group chat, approval gate) and `bs-harnesses` (agent runners) — neither of which may
+//! depend on the other without inverting the layering (`bs-harnesses` is a pure execution
+//! backend; `bs-core` is the orchestrator). Both apps already depend on every crate this one
+//! uses, so the crate graph stays acyclic:
+//!
+//! `bs-proto ← bs-storage/bs-vault/bs-sandbox/bs-mcp ← bs-harnesses ← bs-runtime → bs-core`
+//!
+//! It provides:
+//! - [`HarnessSessionExecutor`]: the production `SessionExecutor` (CLI harnesses inside the
+//!   kernel sandbox, API harnesses through the vault HTTP client, cancel + live steer,
+//!   streamed World Graph deltas, honest failures).
+//! - [`CoreRuntimeMcpBackend`]: the Core MCP tools mapped onto Core services, served over the
+//!   embedded Unix-socket MCP server.
+//! - Startup recovery of sessions interrupted by a restart ([`AgentRuntime::start`]).
+
+pub mod config;
+pub mod executor;
+pub mod mcp_backend;
+pub mod runtime;
+
+pub use config::{default_search_path, find_executable, RuntimeConfig, DEFAULT_STANDALONE_HARNESS};
+pub use executor::{HarnessSessionExecutor, HARNESS_SESSION_EVENT_ROLE};
+pub use mcp_backend::CoreRuntimeMcpBackend;
+pub use runtime::{AgentRuntime, ApiHarnessDeps, RuntimeDeps, SandboxChoice, ScrubberProvider};

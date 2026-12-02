@@ -1,0 +1,1101 @@
+//! End-to-end tests of the production agent runtime: real `SessionScheduler` + `WorldHub` +
+//! SQLite, with either a scripted fake `AgentRunner` or a fake `claude` executable driven
+//! through the production CLI harness path.
+
+use anyhow::{anyhow, Result};
+use bs_core::{
+    AllowAllV1PolicyGate, BackgroundSessionRequest, SessionScheduler, WorldHub,
+    INTERRUPTED_BY_RESTART,
+};
+use bs_harnesses::{
+    AgentRunner, BoxFuture, HarnessCancelToken, HarnessError, HarnessEvent, TurnOutcome,
+    TurnRequest,
+};
+use bs_mcp::{dispatch_tool_call, CallToolParams, McpSessionPrincipal};
+use bs_proto::{
+    ActivityKind, BotId, BotManifest, NodeId, PolicyGate, SessionId, SessionKind,
+    SessionOutputChannel, SessionState, SubagentId, TriggerProvenance, WorldDelta, WorldEntity,
+    WorldSubagent,
+};
+use bs_runtime::{
+    AgentRuntime, RuntimeConfig, RuntimeDeps, SandboxChoice, HARNESS_SESSION_EVENT_ROLE,
+};
+use bs_sandbox::DirectUnsandboxedTestRunner;
+use bs_storage::{
+    AppPaths, BotRecord, NewSessionEvent, SessionRecord, StorageDb, StoredTrustStatus,
+};
+use bs_vault::SecretScrubber;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
+
+const BOT: &str = "bot_main";
+const WAIT: Duration = Duration::from_secs(10);
+
+type RunFn = dyn Fn(
+        TurnRequest,
+        mpsc::Sender<HarnessEvent>,
+        HarnessCancelToken,
+    ) -> BoxFuture<'static, bs_harnesses::Result<TurnOutcome>>
+    + Send
+    + Sync;
+
+/// Fake [`AgentRunner`] that records every request and delegates to a closure.
+struct ScriptedRunner {
+    requests: Mutex<Vec<TurnRequest>>,
+    run: Box<RunFn>,
+}
+
+impl ScriptedRunner {
+    fn new(run: Box<RunFn>) -> Arc<Self> {
+        Arc::new(Self {
+            requests: Mutex::new(Vec::new()),
+            run,
+        })
+    }
+
+    fn requests(&self) -> Vec<TurnRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+impl AgentRunner for ScriptedRunner {
+    fn run_turn<'a>(
+        &'a self,
+        req: TurnRequest,
+        events_tx: mpsc::Sender<HarnessEvent>,
+        cancel: HarnessCancelToken,
+    ) -> BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(req.clone());
+        (self.run)(req, events_tx, cancel)
+    }
+}
+
+struct Env {
+    tmp: tempfile::TempDir,
+    db: StorageDb,
+    world_hub: Arc<WorldHub>,
+    scheduler: Arc<SessionScheduler>,
+    runtime: AgentRuntime,
+    bot_workspace: PathBuf,
+}
+
+struct EnvOptions {
+    harness: &'static str,
+    runner: Option<Arc<dyn AgentRunner>>,
+    sandbox: SandboxChoice,
+    search_path: Vec<PathBuf>,
+    with_mcp: bool,
+    /// Parent for the test's temp root (defaults to the system temp dir).
+    tmp_in: Option<PathBuf>,
+}
+
+impl Default for EnvOptions {
+    fn default() -> Self {
+        Self {
+            harness: "cli:claude",
+            runner: None,
+            sandbox: SandboxChoice::Runner(Arc::new(DirectUnsandboxedTestRunner::new_for_tests())),
+            search_path: Vec::new(),
+            with_mcp: false,
+            tmp_in: None,
+        }
+    }
+}
+
+async fn setup_db(tmp: &Path, harness: &str) -> Result<(AppPaths, StorageDb, PathBuf)> {
+    let paths = AppPaths::new(tmp.join("bshome"));
+    paths.ensure_base_dirs().await?;
+    let db = StorageDb::open_and_migrate(paths.state_db_path()).await?;
+    let bot_workspace = paths.bots_dir().join("main");
+    std::fs::create_dir_all(&bot_workspace)?;
+    db.bots()
+        .upsert_bot(&BotRecord {
+            scope_project_id: None,
+            bot_id: BotId::new(BOT),
+            workspace_path: bot_workspace.to_string_lossy().into_owned(),
+            manifest: BotManifest {
+                id: Some(BotId::new(BOT)),
+                name: "Main".to_owned(),
+                role: Some("Coordinator".to_owned()),
+                harness: harness.to_owned(),
+                max_concurrent_sessions: 2,
+                triggers: Vec::new(),
+                allowed_secrets: Vec::new(),
+            },
+            trust_status: StoredTrustStatus::Trusted,
+            paused: false,
+            updated_at_ms: 1,
+        })
+        .await?;
+    Ok((paths, db, bot_workspace))
+}
+
+async fn start_env_with_db(
+    tmp: tempfile::TempDir,
+    paths: AppPaths,
+    db: StorageDb,
+    bot_workspace: PathBuf,
+    opts: EnvOptions,
+) -> Result<Env> {
+    let node_id = NodeId::new("node_test");
+    let world_hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+    world_hub.hydrate_from_storage(&db).await?;
+    let policy_gate: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+    let config = RuntimeConfig {
+        bot_swarm_home: paths.home_dir().to_path_buf(),
+        user_home: Some(tmp.path().join("home")),
+        mcp_socket_path: opts.with_mcp.then(|| tmp.path().join("mcp.sock")),
+        bot_swarm_bin: PathBuf::from("/bin/echo"),
+        search_path: opts.search_path,
+        default_harness: "cli:claude".to_owned(),
+        mcp_config_dir: tmp.path().join("mcpcfg"),
+        session_tmp_root: tmp.path().join("sess"),
+    };
+    let runtime = AgentRuntime::new(
+        config,
+        RuntimeDeps {
+            node_id: node_id.clone(),
+            db: db.clone(),
+            world_hub: Arc::clone(&world_hub),
+            policy_gate: Arc::clone(&policy_gate),
+            scrubber: Arc::new(|| Arc::new(SecretScrubber::empty())),
+            sandbox: opts.sandbox,
+            api: None,
+            runner_override: opts.runner,
+        },
+    );
+    let scheduler = Arc::new(SessionScheduler::new(
+        node_id,
+        db.clone(),
+        Arc::clone(&world_hub),
+        policy_gate,
+        runtime.executor(),
+        Arc::new(bs_sandbox::WorktreeManager::new()),
+    ));
+    for bot in db.bots().list_all_bots().await? {
+        scheduler.register_bot(
+            bot.scope_project_id,
+            bot.bot_id,
+            bot.manifest,
+            Some(PathBuf::from(bot.workspace_path)),
+        );
+    }
+    Ok(Env {
+        tmp,
+        db,
+        world_hub,
+        scheduler,
+        runtime,
+        bot_workspace,
+    })
+}
+
+async fn start_env(opts: EnvOptions) -> Result<Env> {
+    let tmp = match &opts.tmp_in {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)?;
+            tempfile::tempdir_in(dir)?
+        }
+        None => tempfile::tempdir()?,
+    };
+    let (paths, db, bot_ws) = setup_db(tmp.path(), opts.harness).await?;
+    let env = start_env_with_db(tmp, paths, db, bot_ws, opts).await?;
+    env.runtime.start(&env.scheduler, None, None).await?;
+    Ok(env)
+}
+
+/// Collects deltas until `SessionTurnFinished` for `session_id`.
+async fn collect_turn(
+    rx: &mut broadcast::Receiver<WorldDelta>,
+    session_id: &SessionId,
+) -> Result<(Vec<WorldDelta>, SessionState, String)> {
+    let mut seen = Vec::new();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let delta = rx.recv().await.map_err(|e| anyhow!("delta stream: {e}"))?;
+            if let WorldDelta::SessionTurnFinished {
+                session_id: sid,
+                final_state,
+                output_text,
+                ..
+            } = &delta
+            {
+                if sid == session_id {
+                    let out = (seen, *final_state, output_text.clone());
+                    return Ok(out);
+                }
+            }
+            seen.push(delta);
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("timed out waiting for turn on {session_id}"))?
+}
+
+fn assistant_text(deltas: &[WorldDelta], session_id: &SessionId) -> String {
+    deltas
+        .iter()
+        .filter_map(|d| match d {
+            WorldDelta::SessionOutputDelta {
+                session_id: sid,
+                channel: SessionOutputChannel::Assistant,
+                text,
+                ..
+            } if sid == session_id => Some(text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+async fn new_chat(env: &Env) -> Result<SessionId> {
+    Ok(env
+        .scheduler
+        .start_chat_session(
+            None,
+            Some(BotId::new(BOT)),
+            None,
+            "Chat".to_owned(),
+            Some(TriggerProvenance::UserInteractive),
+        )
+        .await?)
+}
+
+fn streaming_runner() -> Arc<ScriptedRunner> {
+    ScriptedRunner::new(Box::new(|req, tx, _cancel| {
+        Box::pin(async move {
+            let sub = SubagentId::new_ulid();
+            let _ = tx
+                .send(HarnessEvent::ExternalSessionId("ext_123".to_owned()))
+                .await;
+            let _ = tx
+                .send(HarnessEvent::ThinkingDelta("planning".to_owned()))
+                .await;
+            let _ = tx
+                .send(HarnessEvent::ToolStarted {
+                    call_id: "c1".to_owned(),
+                    tool_name: "Edit".to_owned(),
+                    activity_kind: ActivityKind::Editing,
+                    summary: "Edit(x)".to_owned(),
+                })
+                .await;
+            let _ = tx
+                .send(HarnessEvent::SubagentSpawned(WorldSubagent {
+                    id: sub.clone(),
+                    session_id: req.principal.session_id.clone(),
+                    parent_subagent_id: None,
+                    role: "explorer".to_owned(),
+                    state: SessionState::Acting,
+                    activity: ActivityKind::Reading,
+                }))
+                .await;
+            let _ = tx
+                .send(HarnessEvent::SubagentFinished {
+                    subagent_id: sub,
+                    status: SessionState::Completed,
+                })
+                .await;
+            let _ = tx
+                .send(HarnessEvent::ToolFinished {
+                    call_id: "c1".to_owned(),
+                    tool_name: "Edit".to_owned(),
+                    is_error: false,
+                })
+                .await;
+            let _ = tx
+                .send(HarnessEvent::AssistantMessage("Hello there".to_owned()))
+                .await;
+            Ok(TurnOutcome {
+                final_message: "Hello there".to_owned(),
+                external_session_id: Some("ext_123".to_owned()),
+                tool_calls_executed: 1,
+                cancelled: false,
+            })
+        })
+    }))
+}
+
+#[tokio::test]
+async fn harness_events_stream_as_world_deltas_and_resume_next_turn() -> Result<()> {
+    let runner = streaming_runner();
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        with_mcp: true,
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let mut rx = env.world_hub.subscribe();
+
+    let done = env
+        .scheduler
+        .submit_chat_turn(&chat, "hi".to_owned())
+        .await?;
+    let (deltas, final_state, output) = collect_turn(&mut rx, &chat).await?;
+    assert_eq!(final_state, SessionState::Completed);
+    assert_eq!(output, "Hello there");
+    assert_eq!(assistant_text(&deltas, &chat), "Hello there");
+    assert!(deltas.iter().any(|d| matches!(d,
+        WorldDelta::SessionOutputDelta { channel: SessionOutputChannel::Thinking, text, .. } if text == "planning")));
+    assert!(deltas.iter().any(|d| matches!(d,
+        WorldDelta::EntityUpserted { entity: WorldEntity::Session(s) }
+            if s.id == chat && s.state == SessionState::Acting && s.activity == ActivityKind::Editing)));
+    assert!(deltas.iter().any(|d| matches!(d,
+        WorldDelta::EntityUpserted { entity: WorldEntity::Subagent(s) } if s.role == "explorer")));
+    assert!(deltas.iter().any(|d| matches!(
+        d,
+        WorldDelta::EntityRemoved {
+            entity_kind: bs_proto::WorldEntityKind::Subagent,
+            ..
+        }
+    )));
+    let result = done.await??;
+    assert_eq!(result.final_state, SessionState::Completed);
+
+    // The request carried the bot preamble context, workspace, sandbox policy, and MCP token.
+    let first = runner.requests().remove(0);
+    assert_eq!(first.harness, "cli:claude");
+    assert_eq!(first.workspace_root, env.bot_workspace);
+    assert!(first.allow_network_in_sandbox);
+    assert!(first.mcp_token.is_some(), "per-turn MCP token issued");
+    assert_eq!(first.mcp_sock_path, env.runtime.mcp_socket_path());
+    assert!(first.mcp_sock_path.as_ref().is_some_and(|p| p.exists()));
+    assert!(first.denied_paths.iter().any(|p| p.ends_with(".ssh")));
+    assert!(first.external_session_id.is_none());
+
+    // External session id was persisted and is resumed on the next chat turn.
+    let events = env
+        .db
+        .sessions()
+        .list_session_events(&chat, None, None)
+        .await?;
+    assert!(events.iter().any(|e| e.role == HARNESS_SESSION_EVENT_ROLE));
+    env.scheduler
+        .run_chat_turn(&chat, "again".to_owned())
+        .await?;
+    let second = runner.requests().remove(1);
+    assert_eq!(second.external_session_id.as_deref(), Some("ext_123"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn runner_failure_is_reported_honestly() -> Result<()> {
+    let runner = ScriptedRunner::new(Box::new(|_req, tx, _cancel| {
+        Box::pin(async move {
+            let _ = tx
+                .send(HarnessEvent::AssistantMessage("partial".to_owned()))
+                .await;
+            Err(HarnessError::ToolExecution(
+                "CLI harness `claude` exited with status 1: auth expired".to_owned(),
+            ))
+        })
+    }));
+    let env = start_env(EnvOptions {
+        runner: Some(runner as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let mut rx = env.world_hub.subscribe();
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result.output_text.contains("auth expired"),
+        "{}",
+        result.output_text
+    );
+    let (_, state, text) = collect_turn(&mut rx, &chat).await?;
+    assert_eq!(state, SessionState::Failed);
+    assert!(text.contains("auth expired"));
+    let rec = env
+        .db
+        .sessions()
+        .get_session(&chat)
+        .await?
+        .ok_or_else(|| anyhow!("missing"))?;
+    assert_eq!(rec.state, SessionState::Failed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_output_is_not_reported_as_completion() -> Result<()> {
+    let runner = ScriptedRunner::new(Box::new(|_req, _tx, _cancel| {
+        Box::pin(async move {
+            Ok(TurnOutcome {
+                final_message: "  ".to_owned(),
+                external_session_id: None,
+                tool_calls_executed: 0,
+                cancelled: false,
+            })
+        })
+    }));
+    let env = start_env(EnvOptions {
+        runner: Some(runner as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(result.output_text.contains("without producing any output"));
+    Ok(())
+}
+
+fn wait_for_cancel_runner(started: Arc<tokio::sync::Notify>) -> Arc<ScriptedRunner> {
+    ScriptedRunner::new(Box::new(move |req, _tx, mut cancel| {
+        let started = Arc::clone(&started);
+        Box::pin(async move {
+            started.notify_one();
+            tokio::select! {
+                _ = cancel.cancelled() => Err(HarnessError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_secs(30)) => Ok(TurnOutcome {
+                    final_message: format!("finished: {}", req.prompt),
+                    external_session_id: None,
+                    tool_calls_executed: 0,
+                    cancelled: false,
+                }),
+            }
+        })
+    }))
+}
+
+#[tokio::test]
+async fn cancel_stops_the_running_harness() -> Result<()> {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let runner = wait_for_cancel_runner(Arc::clone(&started));
+    let env = start_env(EnvOptions {
+        runner: Some(runner as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let mut rx = env.world_hub.subscribe();
+    let task = env
+        .scheduler
+        .start_background_session(BackgroundSessionRequest {
+            project_id: None,
+            bot_id: Some(BotId::new(BOT)),
+            kind: SessionKind::Task,
+            title: "long".to_owned(),
+            prompt: "do it".to_owned(),
+            distilled_brief: None,
+            context_refs: Vec::new(),
+            workflow_id: None,
+            isolate_worktree: false,
+            trigger_provenance: None,
+        })
+        .await?;
+    tokio::time::timeout(WAIT, started.notified()).await?;
+    env.scheduler.cancel_session(&task).await?;
+    let (_, state, _) = collect_turn(&mut rx, &task).await?;
+    assert_eq!(state, SessionState::Cancelled);
+    let rec = env
+        .db
+        .sessions()
+        .get_session(&task)
+        .await?
+        .ok_or_else(|| anyhow!("missing"))?;
+    assert_eq!(rec.state, SessionState::Cancelled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn steer_restarts_the_turn_with_guidance() -> Result<()> {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(Mutex::new(0usize));
+    let calls_c = Arc::clone(&calls);
+    let started_c = Arc::clone(&started);
+    let runner = ScriptedRunner::new(Box::new(move |req, _tx, mut cancel| {
+        let started = Arc::clone(&started_c);
+        let calls = Arc::clone(&calls_c);
+        Box::pin(async move {
+            let n = {
+                let mut g = calls.lock().unwrap_or_else(|p| p.into_inner());
+                *g += 1;
+                *g
+            };
+            if n == 1 {
+                started.notify_one();
+                cancel.cancelled().await;
+                return Err(HarnessError::Cancelled);
+            }
+            Ok(TurnOutcome {
+                final_message: format!("steered result for: {}", req.prompt),
+                external_session_id: None,
+                tool_calls_executed: 0,
+                cancelled: false,
+            })
+        })
+    }));
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let mut rx = env.world_hub.subscribe();
+    let task = env
+        .scheduler
+        .start_background_session(BackgroundSessionRequest {
+            project_id: None,
+            bot_id: Some(BotId::new(BOT)),
+            kind: SessionKind::Task,
+            title: "steerable".to_owned(),
+            prompt: "write docs".to_owned(),
+            distilled_brief: None,
+            context_refs: Vec::new(),
+            workflow_id: None,
+            isolate_worktree: false,
+            trigger_provenance: None,
+        })
+        .await?;
+    tokio::time::timeout(WAIT, started.notified()).await?;
+    env.scheduler
+        .steer_session(&task, "use British spelling".to_owned())
+        .await?;
+    let (_, state, output) = collect_turn(&mut rx, &task).await?;
+    assert_eq!(state, SessionState::Completed);
+    assert!(output.contains("use British spelling"), "{output}");
+    assert!(
+        output.contains("write docs"),
+        "original prompt kept: {output}"
+    );
+    assert_eq!(runner.requests().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_kernel_sandbox_fails_closed() -> Result<()> {
+    let env = start_env(EnvOptions {
+        sandbox: SandboxChoice::Unavailable("sandbox-exec not found".to_owned()),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result.output_text.contains("fails closed"),
+        "{}",
+        result.output_text
+    );
+    assert!(result.output_text.contains("sandbox-exec not found"));
+    assert!(env.runtime.sandbox_status().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_cli_binary_fails_with_clear_error() -> Result<()> {
+    let empty = tempfile::tempdir()?;
+    let env = start_env(EnvOptions {
+        search_path: vec![empty.path().to_path_buf()],
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result.output_text.contains("`claude` CLI was not found"),
+        "{}",
+        result.output_text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsupported_harness_fails_with_clear_error() -> Result<()> {
+    let env = start_env(EnvOptions {
+        harness: "cli:cursor",
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result.output_text.contains("Unsupported harness"),
+        "{}",
+        result.output_text
+    );
+    Ok(())
+}
+
+fn write_fake_claude(dir: &Path, body: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("claude");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}"))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(path)
+}
+
+#[tokio::test]
+async fn fake_claude_cli_streams_through_production_executor() -> Result<()> {
+    let tmp_bin = tempfile::tempdir()?;
+    let argv_log = tmp_bin.path().join("argv.log");
+    // Emits the stream-json format the claude adapter parses; the reply echoes whether the
+    // `--resume` flag was passed so the second turn proves session continuity.
+    let script = format!(
+        r#"set -eu
+printf '%s\n' "$*" >> "{log}"
+case "$*" in *"--resume claude_sess_1"*) REPLY="resumed reply";; *) REPLY="first reply";; esac
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"claude_sess_1"}}'
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"thinking","thinking":"Considering"}},{{"type":"tool_use","id":"tu_1","name":"Read","input":{{"file_path":"SOUL.md"}}}}]}}}}'
+printf '%s\n' '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"tu_1","is_error":false}}]}}}}'
+printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"%s"}}]}}}}\n' "$REPLY"
+printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"claude_sess_1","result":"%s"}}\n' "$REPLY"
+"#,
+        log = argv_log.display()
+    );
+    write_fake_claude(tmp_bin.path(), &script)?;
+
+    let env = start_env(EnvOptions {
+        search_path: vec![tmp_bin.path().to_path_buf()],
+        with_mcp: true,
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let mut rx = env.world_hub.subscribe();
+
+    let first = env
+        .scheduler
+        .run_chat_turn(&chat, "hello".to_owned())
+        .await?;
+    assert_eq!(first.final_state, SessionState::Completed);
+    assert_eq!(first.output_text, "first reply");
+    let (deltas, state, output) = collect_turn(&mut rx, &chat).await?;
+    assert_eq!(state, SessionState::Completed);
+    assert_eq!(output, "first reply");
+    assert_eq!(assistant_text(&deltas, &chat), "first reply");
+    assert!(deltas.iter().any(|d| matches!(d,
+        WorldDelta::SessionOutputDelta { channel: SessionOutputChannel::Thinking, text, .. } if text == "Considering")));
+    assert!(deltas.iter().any(|d| matches!(d,
+        WorldDelta::EntityUpserted { entity: WorldEntity::Session(s) }
+            if s.id == chat && s.activity == ActivityKind::Reading)));
+
+    let second = env
+        .scheduler
+        .run_chat_turn(&chat, "again".to_owned())
+        .await?;
+    assert_eq!(second.output_text, "resumed reply");
+
+    let argv = std::fs::read_to_string(&argv_log)?;
+    let lines: Vec<&str> = argv.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("-p --verbose --output-format stream-json --mcp-config"));
+    assert!(!lines[0].contains("--resume"));
+    assert!(lines[1].contains("--resume claude_sess_1"));
+
+    let rec = env
+        .db
+        .sessions()
+        .get_session(&chat)
+        .await?
+        .ok_or_else(|| anyhow!("missing"))?;
+    assert_eq!(rec.state, SessionState::Completed);
+    drop(env.tmp);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fake_claude_nonzero_exit_fails_with_stderr() -> Result<()> {
+    let tmp_bin = tempfile::tempdir()?;
+    write_fake_claude(
+        tmp_bin.path(),
+        r#"printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Starting"}]}}'
+echo "Invalid API key - please run /login" >&2
+exit 1
+"#,
+    )?;
+    let env = start_env(EnvOptions {
+        search_path: vec![tmp_bin.path().to_path_buf()],
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result.output_text.contains("Invalid API key"),
+        "{}",
+        result.output_text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fake_claude_error_result_fails_even_with_exit_zero() -> Result<()> {
+    let tmp_bin = tempfile::tempdir()?;
+    write_fake_claude(
+        tmp_bin.path(),
+        r#"printf '%s\n' '{"type":"result","subtype":"error_max_turns","is_error":true,"session_id":"s1","result":""}'
+exit 0
+"#,
+    )?;
+    let env = start_env(EnvOptions {
+        search_path: vec![tmp_bin.path().to_path_buf()],
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result.output_text.contains("error_max_turns"),
+        "{}",
+        result.output_text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_recovery_requeues_tasks_and_fails_the_rest() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (paths, db, bot_ws) = setup_db(tmp.path(), "cli:claude").await?;
+
+    let make = |kind: SessionKind, state: SessionState, title: &str| SessionRecord {
+        session_id: SessionId::new_ulid(),
+        project_id: None,
+        bot_id: Some(BotId::new(BOT)),
+        kind,
+        channel_key: None,
+        origin_session_id: None,
+        title: title.to_owned(),
+        state,
+        worktree_path: None,
+        worktree_branch: None,
+        trigger_provenance: None,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let task_with_seed = make(SessionKind::Task, SessionState::Thinking, "seeded");
+    let task_without_seed = make(SessionKind::Task, SessionState::Queued, "unseeded");
+    let chat_running = make(SessionKind::Chat, SessionState::Acting, "chat");
+    let workflow_task = make(SessionKind::Automation, SessionState::Thinking, "workflow");
+    let finished = make(SessionKind::Task, SessionState::Completed, "done");
+    for rec in [
+        &task_with_seed,
+        &task_without_seed,
+        &chat_running,
+        &workflow_task,
+        &finished,
+    ] {
+        db.sessions().upsert_session(rec).await?;
+    }
+    for (rec, workflow) in [(&task_with_seed, None), (&workflow_task, Some("wf_x"))] {
+        db.sessions()
+            .append_session_event(&NewSessionEvent {
+                session_id: rec.session_id.clone(),
+                seq: None,
+                role: "task_seed".to_owned(),
+                payload: serde_json::json!({
+                    "prompt": "resume me",
+                    "distilled_brief": null,
+                    "context_refs": [],
+                    "workflow_id": workflow,
+                }),
+                created_at_ms: 1,
+            })
+            .await?;
+    }
+
+    let runner = ScriptedRunner::new(Box::new(|req, _tx, _cancel| {
+        Box::pin(async move {
+            Ok(TurnOutcome {
+                final_message: format!("recovered: {}", req.prompt),
+                external_session_id: None,
+                tool_calls_executed: 0,
+                cancelled: false,
+            })
+        })
+    }));
+    let env = start_env_with_db(
+        tmp,
+        paths,
+        db,
+        bot_ws,
+        EnvOptions {
+            runner: Some(runner as Arc<dyn AgentRunner>),
+            ..EnvOptions::default()
+        },
+    )
+    .await?;
+    let mut rx = env.world_hub.subscribe();
+    let report = env.runtime.start(&env.scheduler, None, None).await?;
+
+    assert_eq!(report.requeued, vec![task_with_seed.session_id.clone()]);
+    let mut failed = report.failed.clone();
+    failed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let mut expected = vec![
+        task_without_seed.session_id.clone(),
+        chat_running.session_id.clone(),
+    ];
+    expected.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    assert_eq!(failed, expected);
+    assert_eq!(
+        report.left_to_workflow_engine,
+        vec![workflow_task.session_id.clone()]
+    );
+
+    // The requeued task really runs to completion with its persisted prompt.
+    let (_, state, output) = collect_turn(&mut rx, &task_with_seed.session_id).await?;
+    assert_eq!(state, SessionState::Completed);
+    assert_eq!(output, "recovered: resume me");
+
+    for id in [&task_without_seed.session_id, &chat_running.session_id] {
+        let rec = env
+            .db
+            .sessions()
+            .get_session(id)
+            .await?
+            .ok_or_else(|| anyhow!("missing"))?;
+        assert_eq!(rec.state, SessionState::Failed);
+        let events = env
+            .db
+            .sessions()
+            .list_session_events(id, None, None)
+            .await?;
+        assert!(events.iter().any(
+            |e| e.payload.get("text").and_then(|t| t.as_str()) == Some(INTERRUPTED_BY_RESTART)
+        ));
+    }
+    let done = env
+        .db
+        .sessions()
+        .get_session(&finished.session_id)
+        .await?
+        .ok_or_else(|| anyhow!("missing"))?;
+    assert_eq!(done.state, SessionState::Completed);
+    let snapshot = env.world_hub.snapshot();
+    let chat_world = snapshot
+        .sessions
+        .iter()
+        .find(|s| s.id == chat_running.session_id)
+        .ok_or_else(|| anyhow!("chat not in world"))?;
+    assert_eq!(chat_world.state, SessionState::Failed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn core_mcp_backend_maps_tools_onto_core_services() -> Result<()> {
+    let runner = streaming_runner();
+    let env = start_env(EnvOptions {
+        runner: Some(runner as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let backend = env.runtime.mcp_backend();
+    let policy = AllowAllV1PolicyGate::new(env.db.clone());
+    let principal = McpSessionPrincipal {
+        node_id: NodeId::new("node_test"),
+        project_id: None,
+        bot_id: Some(BotId::new(BOT)),
+        session_id: chat.clone(),
+        session_kind: SessionKind::Chat,
+        trigger_provenance: TriggerProvenance::UserInteractive,
+    };
+    let call = |name: &str, args: serde_json::Value| CallToolParams {
+        name: name.to_owned(),
+        arguments: args,
+        meta: None,
+    };
+
+    // memory.append writes into the Bot's own workspace.
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        call(
+            "memory.append",
+            serde_json::json!({ "content": "# Decision\nUse SQLite" }),
+        ),
+    )
+    .await?;
+    assert!(!res.is_error, "{res:?}");
+    let entries = std::fs::read_dir(env.bot_workspace.join("memory").join("entries"))?.count();
+    assert_eq!(entries, 1);
+
+    // group_chat.post goes through the router and is readable via group_chat.read.
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        call(
+            "group_chat.post",
+            serde_json::json!({ "channel_id": "global:general", "body": "hello team" }),
+        ),
+    )
+    .await?;
+    assert!(!res.is_error, "{res:?}");
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        call(
+            "group_chat.read",
+            serde_json::json!({ "channel_id": "global:general" }),
+        ),
+    )
+    .await?;
+    assert!(format!("{res:?}").contains("hello team"));
+
+    // Cross-project channels are rejected.
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        call(
+            "group_chat.post",
+            serde_json::json!({ "channel_id": "proj:other:general", "body": "x" }),
+        ),
+    )
+    .await?;
+    assert!(res.is_error);
+
+    // session.spawn_task creates a task on the same Bot; session.list sees it.
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        call(
+            "session.spawn_task",
+            serde_json::json!({ "title": "Sub task", "distilled_brief": "do x" }),
+        ),
+    )
+    .await?;
+    assert!(!res.is_error, "{res:?}");
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        call(
+            "session.list",
+            serde_json::json!({ "include_finished": true }),
+        ),
+    )
+    .await?;
+    assert!(format!("{res:?}").contains("Sub task"));
+
+    // Sessions of other Bots cannot be cancelled.
+    let foreign = env
+        .scheduler
+        .start_chat_session(
+            None,
+            Some(BotId::new("bot_other")),
+            None,
+            "x".to_owned(),
+            None,
+        )
+        .await?;
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        call(
+            "session.cancel",
+            serde_json::json!({ "session_id": foreign }),
+        ),
+    )
+    .await?;
+    assert!(res.is_error);
+
+    // Unmapped tools return a clear error.
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        call("workflow.run", serde_json::json!({ "workflow_id": "x" })),
+    )
+    .await?;
+    assert!(res.is_error);
+    assert!(format!("{res:?}").contains("not available on this node"));
+    Ok(())
+}
+
+/// Runs the fake CLI under the real OS kernel sandbox. Skips (with a message) when the
+/// sandbox cannot be applied in this environment, e.g. when the test itself already runs
+/// inside a Seatbelt sandbox (nested `sandbox_apply` is forbidden).
+async fn run_real_sandbox_probe(sandbox: SandboxChoice, label: &str) -> Result<()> {
+    // Keep every path under a normal user directory (like a real HOME): sandbox backends such
+    // as `nono` grant system dirs like `/private/var` and refuse overlapping state roots.
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bs-runtime-sandbox");
+    std::fs::create_dir_all(&root)?;
+    let tmp_bin = tempfile::tempdir_in(&root)?;
+    write_fake_claude(
+        tmp_bin.path(),
+        r#"set -eu
+cat SOUL.md >/dev/null
+echo "sandboxed" > "$TMPDIR/probe.txt"
+if cat "$HOME/.ssh/id_test" >/dev/null 2>&1; then LEAK="ssh-readable"; else LEAK="ssh-denied"; fi
+printf '{"type":"result","subtype":"success","is_error":false,"session_id":"s1","result":"%s"}\n' "$LEAK"
+"#,
+    )?;
+    let env = start_env(EnvOptions {
+        sandbox,
+        search_path: vec![tmp_bin.path().to_path_buf()],
+        tmp_in: Some(root.clone()),
+        ..EnvOptions::default()
+    })
+    .await?;
+    if let Err(reason) = env.runtime.sandbox_status() {
+        eprintln!("[{label}] skipping: no kernel sandbox on this host ({reason})");
+        return Ok(());
+    }
+    std::fs::write(env.bot_workspace.join("SOUL.md"), "# Soul")?;
+    let ssh_dir = env.tmp.path().join("home").join(".ssh");
+    std::fs::create_dir_all(&ssh_dir)?;
+    std::fs::write(ssh_dir.join("id_test"), "PRIVATE")?;
+
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    if result.final_state == SessionState::Failed
+        && result
+            .output_text
+            .contains("kernel sandbox could not be applied")
+    {
+        eprintln!(
+            "[{label}] skipping: kernel sandbox cannot be applied here: {}",
+            result.output_text
+        );
+        return Ok(());
+    }
+    assert_eq!(
+        result.final_state,
+        SessionState::Completed,
+        "[{label}] {}",
+        result.output_text
+    );
+    assert_eq!(result.output_text, "ssh-denied", "[{label}]");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fake_claude_runs_under_auto_detected_kernel_sandbox() -> Result<()> {
+    run_real_sandbox_probe(SandboxChoice::AutoDetect, "auto").await
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "built-in Seatbelt currently kills sandboxed children with a signal on this macOS \
+            version (same failure as bs-sandbox `macos_seatbelt_enforces_rules_*`); being fixed \
+            separately in bs-sandbox"]
+async fn fake_claude_runs_under_builtin_macos_seatbelt() -> Result<()> {
+    match bs_sandbox::KernelSandboxRunner::macos_seatbelt() {
+        Ok(runner) => {
+            run_real_sandbox_probe(SandboxChoice::Runner(Arc::new(runner)), "seatbelt").await
+        }
+        Err(err) => {
+            eprintln!("[seatbelt] skipping: {err}");
+            Ok(())
+        }
+    }
+}

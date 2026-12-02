@@ -1,0 +1,678 @@
+//! Production [`CoreMcpBackend`] mapping Core MCP tools onto `SessionScheduler`,
+//! `GroupChatRouter`, Bot memory, and `ApprovalGate`.
+//!
+//! `PolicyGate::check(ToolCall)` and the `FR-U2` / `spawn_task` guards run in
+//! [`bs_mcp::dispatch_tool_call`] before any method here is reached. Every session-control tool
+//! is restricted to sessions of the caller's own Bot.
+
+use crate::runtime::RuntimeShared;
+use bs_core::{slug_from_bot_id, GroupChatPost, ProposedFileChange, SenderKind, SessionScheduler};
+use bs_mcp::{
+    AppRequestChangeParams, BoxFuture, CallToolResult, ContextListMountsParams, ContextReadParams,
+    ContextSearchParams, CoreMcpBackend, GroupChatAckParams, GroupChatPostParams,
+    GroupChatReadParams, ListBotsParams, McpSessionPrincipal, MemoryAppendParams,
+    MemorySearchParams, Result, SessionCancelParams, SessionListParams, SessionSteerParams,
+    SpawnTaskParams, SubagentCancelParams, SubagentSpawnParams, SubagentStatusParams,
+    WorkflowDefineParams, WorkflowListParams, WorkflowRunParams, WriteProjectNoteParams,
+};
+use bs_proto::{HlcTimestamp, ProjectId, SessionState};
+use bs_storage::{append_memory_entry, search_memory, BotRecord, SessionRecord};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
+
+const DEFAULT_GROUP_READ_LIMIT: usize = 50;
+const MAX_GROUP_READ_LIMIT: usize = 200;
+const DEFAULT_MEMORY_SEARCH_LIMIT: usize = 10;
+
+/// Core MCP backend bound (weakly) to the running [`crate::AgentRuntime`].
+pub struct CoreRuntimeMcpBackend {
+    shared: Weak<RuntimeShared>,
+}
+
+impl CoreRuntimeMcpBackend {
+    pub(crate) fn new(shared: Weak<RuntimeShared>) -> Self {
+        Self { shared }
+    }
+
+    fn shared(&self) -> std::result::Result<Arc<RuntimeShared>, CallToolResult> {
+        self.shared
+            .upgrade()
+            .ok_or_else(|| CallToolResult::error("Bot Swarm runtime is shutting down"))
+    }
+
+    fn scheduler(&self) -> std::result::Result<Arc<SessionScheduler>, CallToolResult> {
+        self.shared()?
+            .scheduler()
+            .ok_or_else(|| CallToolResult::error("session scheduler is not running"))
+    }
+}
+
+/// Collapses `Result<CallToolResult, CallToolResult>` (domain errors become `isError` results
+/// the agent can read, which is the MCP convention for tool failures).
+fn done(res: std::result::Result<CallToolResult, CallToolResult>) -> Result<CallToolResult> {
+    Ok(res.unwrap_or_else(|err| err))
+}
+
+fn fail(msg: impl std::fmt::Display) -> CallToolResult {
+    CallToolResult::error(msg.to_string())
+}
+
+fn json_result(value: &Value) -> std::result::Result<CallToolResult, CallToolResult> {
+    CallToolResult::json(value).map_err(fail)
+}
+
+fn not_available(tool: &str) -> Result<CallToolResult> {
+    Ok(CallToolResult::error(format!(
+        "`{tool}` is not available on this node yet"
+    )))
+}
+
+/// Rejects channels that belong to another Project (`proj:<other>:<topic>`).
+fn check_channel_scope(
+    principal: &McpSessionPrincipal,
+    channel_id: &str,
+) -> std::result::Result<Option<ProjectId>, CallToolResult> {
+    let Some(rest) = channel_id.strip_prefix("proj:") else {
+        return Ok(None);
+    };
+    let channel_project = rest.split(':').next().unwrap_or_default();
+    match &principal.project_id {
+        Some(pid) if pid.as_str() == channel_project => Ok(Some(pid.clone())),
+        _ => Err(fail(format!(
+            "channel `{channel_id}` belongs to another project"
+        ))),
+    }
+}
+
+fn session_json(rec: &SessionRecord) -> Value {
+    json!({
+        "session_id": rec.session_id,
+        "kind": rec.kind,
+        "title": rec.title,
+        "state": rec.state,
+        "origin_session_id": rec.origin_session_id,
+        "worktree_branch": rec.worktree_branch,
+        "updated_at_ms": rec.updated_at_ms,
+    })
+}
+
+fn is_finished(state: SessionState) -> bool {
+    matches!(
+        state,
+        SessionState::Completed | SessionState::Failed | SessionState::Cancelled
+    )
+}
+
+impl CoreRuntimeMcpBackend {
+    async fn own_bot(
+        &self,
+        principal: &McpSessionPrincipal,
+    ) -> std::result::Result<BotRecord, CallToolResult> {
+        let shared = self.shared()?;
+        let Some(bot_id) = &principal.bot_id else {
+            return Err(fail("this session is not bound to a Bot"));
+        };
+        let bots = shared.db.bots();
+        let mut found = bots
+            .get_bot(principal.project_id.as_ref(), bot_id)
+            .await
+            .map_err(fail)?;
+        if found.is_none() && principal.project_id.is_some() {
+            found = bots.get_bot(None, bot_id).await.map_err(fail)?;
+        }
+        found.ok_or_else(|| fail(format!("Bot `{bot_id}` is not registered on this node")))
+    }
+
+    /// Loads `session_id` and checks it belongs to the caller's own Bot (or is the caller's
+    /// own session for bot-less sessions).
+    async fn owned_session(
+        &self,
+        principal: &McpSessionPrincipal,
+        session_id: &bs_proto::SessionId,
+    ) -> std::result::Result<SessionRecord, CallToolResult> {
+        let shared = self.shared()?;
+        let rec = shared
+            .db
+            .sessions()
+            .get_session(session_id)
+            .await
+            .map_err(fail)?
+            .ok_or_else(|| fail(format!("session `{session_id}` not found")))?;
+        let owned = match &principal.bot_id {
+            Some(bot) => rec.bot_id.as_ref() == Some(bot) && rec.project_id == principal.project_id,
+            None => rec.session_id == principal.session_id,
+        };
+        if !owned {
+            return Err(fail(format!(
+                "session `{session_id}` does not belong to this Bot"
+            )));
+        }
+        Ok(rec)
+    }
+}
+
+impl CoreMcpBackend for CoreRuntimeMcpBackend {
+    fn environment_info<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(json_result(&json!({
+                "node_id": principal.node_id,
+                "os": std::env::consts::OS,
+                "project_id": principal.project_id,
+                "bot_id": principal.bot_id,
+                "session_id": principal.session_id,
+                "session_kind": principal.session_kind,
+            })))
+        })
+    }
+
+    fn list_bots<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        _params: ListBotsParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async {
+                    let shared = self.shared()?;
+                    let bots_repo = shared.db.bots();
+                    let mut bots = bots_repo.list_bots_in_scope(None).await.map_err(fail)?;
+                    if let Some(pid) = &principal.project_id {
+                        bots.extend(
+                            bots_repo
+                                .list_bots_in_scope(Some(pid))
+                                .await
+                                .map_err(fail)?,
+                        );
+                    }
+                    let items: Vec<Value> = bots
+                        .iter()
+                        .map(|b| {
+                            json!({
+                                "bot_id": b.bot_id,
+                                "handle": format!("@{}", slug_from_bot_id(&b.bot_id)),
+                                "name": b.manifest.name,
+                                "role": b.manifest.role,
+                                "project_id": b.scope_project_id,
+                                "paused": b.paused,
+                            })
+                        })
+                        .collect();
+                    json_result(&json!({ "bots": items }))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn group_chat_read<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: GroupChatReadParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async {
+                    check_channel_scope(principal, &params.channel_id)?;
+                    let shared = self.shared()?;
+                    let after = match params.after_hlc.as_deref() {
+                        Some(raw) => Some(
+                            raw.parse::<HlcTimestamp>()
+                                .map_err(|e| fail(format!("invalid after_hlc: {e}")))?,
+                        ),
+                        None => None,
+                    };
+                    let limit = params
+                        .limit
+                        .map(|l| l as usize)
+                        .unwrap_or(DEFAULT_GROUP_READ_LIMIT)
+                        .clamp(1, MAX_GROUP_READ_LIMIT);
+                    let all = shared
+                        .db
+                        .group_chat()
+                        .list_group_messages_since_hlc(&params.channel_id, after.as_ref(), None)
+                        .await
+                        .map_err(fail)?;
+                    let skip = all.len().saturating_sub(limit);
+                    let messages: Vec<Value> = all
+                        .iter()
+                        .skip(skip)
+                        .map(|m| {
+                            json!({
+                                "message_id": m.msg_id,
+                                "hlc": m.hlc.to_string(),
+                                "sender_kind": m.sender_kind,
+                                "sender_id": m.sender_id,
+                                "body": m.body,
+                                "mentions": m.mentions,
+                                "reply_to_msg_id": m.reply_to_msg_id,
+                                "created_at_ms": m.created_at_ms,
+                            })
+                        })
+                        .collect();
+                    json_result(&json!({ "channel_id": params.channel_id, "messages": messages }))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn group_chat_post<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: GroupChatPostParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async {
+                    let project_id = check_channel_scope(principal, &params.channel_id)?;
+                    let Some(bot_id) = &principal.bot_id else {
+                        return Err(fail("only Bot sessions can post to group chat"));
+                    };
+                    let router = self
+                        .shared()?
+                        .group_chat()
+                        .ok_or_else(|| fail("group chat is not running on this node"))?;
+                    let outcome = router
+                        .post_message(GroupChatPost {
+                            channel_id: params.channel_id.clone(),
+                            project_id,
+                            sender_kind: SenderKind::Bot,
+                            sender_id: bot_id.to_string(),
+                            body: params.body,
+                            reply_to_msg_id: None,
+                        })
+                        .await
+                        .map_err(fail)?;
+                    json_result(&json!({
+                        "message_id": outcome.message.msg_id,
+                        "hlc": outcome.message.hlc.to_string(),
+                        "woken_bots": outcome.woken_bots,
+                        "paused_for_turn_limit": outcome.paused_for_turn_limit,
+                        "pause_banner": outcome.pause_banner,
+                    }))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn group_chat_ack_no_reply<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: GroupChatAckParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async {
+                    check_channel_scope(principal, &params.channel_id)?;
+                    let Some(bot_id) = &principal.bot_id else {
+                        return Err(fail("only Bot sessions can acknowledge messages"));
+                    };
+                    let router = self
+                        .shared()?
+                        .group_chat()
+                        .ok_or_else(|| fail("group chat is not running on this node"))?;
+                    let emoji = params.emoji.unwrap_or_else(|| "👍".to_owned());
+                    router
+                        .ack_no_reply(&params.channel_id, &params.message_id, bot_id, &emoji)
+                        .await
+                        .map_err(fail)?;
+                    json_result(&json!({ "acknowledged": true }))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn session_spawn_task<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: SpawnTaskParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async {
+                    // dispatch_tool_call already enforced chat-only + bound bot (FR-U2: same BotId).
+                    let scheduler = self.scheduler()?;
+                    let task_id = scheduler
+                        .spawn_task_from_chat(
+                            &principal.session_id,
+                            params.title,
+                            params.distilled_brief,
+                            params.context_refs,
+                            params.isolate_worktree,
+                            params.workflow_id,
+                        )
+                        .await
+                        .map_err(fail)?;
+                    json_result(&json!({ "task_session_id": task_id, "state": "queued" }))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn session_list<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: SessionListParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async {
+                    let shared = self.shared()?;
+                    let records = match &principal.bot_id {
+                        Some(bot) => shared
+                            .db
+                            .sessions()
+                            .list_sessions(principal.project_id.as_ref(), Some(bot))
+                            .await
+                            .map_err(fail)?
+                            .into_iter()
+                            .filter(|r| r.project_id == principal.project_id)
+                            .collect::<Vec<_>>(),
+                        None => shared
+                            .db
+                            .sessions()
+                            .get_session(&principal.session_id)
+                            .await
+                            .map_err(fail)?
+                            .into_iter()
+                            .collect(),
+                    };
+                    let items: Vec<Value> = records
+                        .iter()
+                        .filter(|r| params.kind.is_none_or(|k| r.kind == k))
+                        .filter(|r| params.include_finished || !is_finished(r.state))
+                        .map(session_json)
+                        .collect();
+                    json_result(&json!({ "sessions": items }))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn session_steer<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: SessionSteerParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async {
+                    if params.session_id == principal.session_id {
+                        return Err(fail("a session cannot steer itself"));
+                    }
+                    self.owned_session(principal, &params.session_id).await?;
+                    self.scheduler()?
+                        .steer_session(&params.session_id, params.instruction)
+                        .await
+                        .map_err(fail)?;
+                    json_result(&json!({ "steered": true, "session_id": params.session_id }))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn session_cancel<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: SessionCancelParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async {
+                    self.owned_session(principal, &params.session_id).await?;
+                    self.scheduler()?
+                        .cancel_session(&params.session_id)
+                        .await
+                        .map_err(fail)?;
+                    json_result(&json!({ "cancelled": true, "session_id": params.session_id }))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn subagent_spawn<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: SubagentSpawnParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { not_available("subagent.spawn") })
+    }
+
+    fn subagent_status<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: SubagentStatusParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { not_available("subagent.status") })
+    }
+
+    fn subagent_cancel<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: SubagentCancelParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { not_available("subagent.cancel") })
+    }
+
+    fn memory_append<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: MemoryAppendParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async {
+                    if params.content.trim().is_empty() {
+                        return Err(fail("memory content cannot be empty"));
+                    }
+                    let bot = self.own_bot(principal).await?;
+                    let title: String = params
+                        .content
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("memory")
+                        .trim_start_matches('#')
+                        .trim()
+                        .chars()
+                        .take(60)
+                        .collect();
+                    let mut body = params.content.clone();
+                    if !params.tags.is_empty() {
+                        body.push_str(&format!("\n\nTags: {}", params.tags.join(", ")));
+                    }
+                    if let Some(importance) = params.importance {
+                        body.push_str(&format!("\nImportance: {importance}/10"));
+                    }
+                    let path = append_memory_entry(
+                        &PathBuf::from(&bot.workspace_path),
+                        &principal.session_id,
+                        &title,
+                        &body,
+                    )
+                    .await
+                    .map_err(fail)?;
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    json_result(&json!({ "stored": true, "entry": file_name }))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn memory_search<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: MemorySearchParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(async {
+                let bot = self.own_bot(principal).await?;
+                let hits = search_memory(&PathBuf::from(&bot.workspace_path), &params.query)
+                    .await
+                    .map_err(fail)?;
+                let limit = params
+                    .limit
+                    .map(|l| l as usize)
+                    .unwrap_or(DEFAULT_MEMORY_SEARCH_LIMIT)
+                    .max(1);
+                let items: Vec<Value> = hits
+                    .iter()
+                    .take(limit)
+                    .map(|h| json!({ "entry": h.file_name, "score": h.score, "snippet": h.snippet }))
+                    .collect();
+                json_result(&json!({ "hits": items }))
+            }
+            .await)
+        })
+    }
+
+    fn context_list_mounts<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: ContextListMountsParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { not_available("context.list_mounts") })
+    }
+
+    fn context_search<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: ContextSearchParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { not_available("context.search") })
+    }
+
+    fn context_read<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: ContextReadParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { not_available("context.read") })
+    }
+
+    fn context_write_project_note<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: WriteProjectNoteParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { not_available("context.write_project_note") })
+    }
+
+    fn workflow_define<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: WorkflowDefineParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { not_available("workflow.define") })
+    }
+
+    fn workflow_list<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: WorkflowListParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { not_available("workflow.list") })
+    }
+
+    fn workflow_run<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: WorkflowRunParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { not_available("workflow.run") })
+    }
+
+    fn app_request_change<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: AppRequestChangeParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async {
+                    let gate = self
+                        .shared()?
+                        .approval_gate()
+                        .ok_or_else(|| fail("the approval gate is not running on this node"))?;
+                    let changes = parse_proposed_changes(&params.unified_diff_or_files)?;
+                    let outcome = gate
+                        .submit_change_request(
+                            Some(&principal.session_id),
+                            principal.bot_id.as_ref(),
+                            &params.target_package_id,
+                            &changes,
+                            &params.rationale,
+                        )
+                        .await
+                        .map_err(fail)?;
+                    let value = serde_json::to_value(&outcome).map_err(fail)?;
+                    json_result(&value)
+                }
+                .await,
+            )
+        })
+    }
+}
+
+/// Accepts `{"<rel_path>": "<content>" | null}` or
+/// `[{"rel_path"|"path": ..., "new_content"|"content": ... | null}]`.
+fn parse_proposed_changes(
+    value: &Value,
+) -> std::result::Result<Vec<ProposedFileChange>, CallToolResult> {
+    let content_of = |v: &Value| -> std::result::Result<Option<String>, CallToolResult> {
+        match v {
+            Value::Null => Ok(None),
+            Value::String(s) => Ok(Some(s.clone())),
+            other => Err(fail(format!(
+                "file content must be a string or null, got {other}"
+            ))),
+        }
+    };
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .map(|(path, content)| {
+                Ok(ProposedFileChange {
+                    rel_path: path.clone(),
+                    new_content: content_of(content)?,
+                })
+            })
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                let path = item
+                    .get("rel_path")
+                    .or_else(|| item.get("path"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| fail("each change needs `rel_path`"))?;
+                let content = item
+                    .get("new_content")
+                    .or_else(|| item.get("content"))
+                    .unwrap_or(&Value::Null);
+                Ok(ProposedFileChange {
+                    rel_path: path.to_owned(),
+                    new_content: content_of(content)?,
+                })
+            })
+            .collect(),
+        Value::String(_) => Err(fail(
+            "unified diffs are not supported yet; pass a map of package-relative paths to full \
+             file contents (null deletes a file)",
+        )),
+        _ => Err(fail("`unified_diff_or_files` must be an object or array")),
+    }
+}

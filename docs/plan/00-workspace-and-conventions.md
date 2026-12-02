@@ -23,6 +23,7 @@ bot-swarm/
 │   ├── bs-harnesses/                  # AgentRunner trait, Native API loop (Anthropic/OpenAI/Gemini/Ollama), CLI adapters (claude, codex, gemini)
 │   ├── bs-plugins/                    # rquickjs sandbox, TS stripper, WinterCG shim, Workflows engine, 3-layer overlay, diffy merge, GitHub PR client
 │   ├── bs-core/                       # Orchestrator: BotManager, SessionScheduler (chat/task/automation), GroupChatRouter, TriggerBus, ContextManager, ApprovalGate
+│   ├── bs-runtime/                    # Shared app composition root: production SessionExecutor (AgentRunner adapter), Core MCP backend + UDS server, restart recovery
 │   └── bs-federation/                 # Phase 8: mTLS/Noise pairing, mDNS + Tailscale discovery, HLC log gossip, remote WorldGraph & Ed25519 signed approvals
 ├── apps/
 │   ├── bs-desktop/                    # Phase 6: Tauri v2 desktop app (macOS first, Linux Phase 8) — skin:// protocol, polygon hit-testing, tray, core-approval:// window

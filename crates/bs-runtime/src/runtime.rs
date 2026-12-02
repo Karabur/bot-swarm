@@ -1,0 +1,273 @@
+//! Composition root shared by `bs-desktop` and `bs-headless`.
+
+use crate::config::RuntimeConfig;
+use crate::executor::HarnessSessionExecutor;
+use crate::mcp_backend::CoreRuntimeMcpBackend;
+use bs_core::{
+    ApprovalGate, GroupChatRouter, RecoveryReport, SessionExecutor, SessionScheduler, WorldHub,
+};
+use bs_harnesses::AgentRunner;
+use bs_mcp::{CoreMcpBackend, McpServer, UdsMcpServer};
+use bs_proto::{NodeId, PolicyGate, SessionId};
+use bs_sandbox::{KernelSandboxRunner, SandboxRunner};
+use bs_storage::StorageDb;
+use bs_vault::{SecretLeaseManager, SecretScrubber, VaultHttpClient};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+
+/// Returns the scrubber to apply to child output for the next turn (it may change as the
+/// vault is unlocked or secrets are added).
+pub type ScrubberProvider = Arc<dyn Fn() -> Arc<SecretScrubber> + Send + Sync>;
+
+/// Which OS sandbox runs CLI harnesses.
+#[derive(Clone)]
+pub enum SandboxChoice {
+    /// Detect the kernel sandbox (`nono` / Seatbelt / Landlock). If none is available, every
+    /// CLI turn fails closed with a user-visible error.
+    AutoDetect,
+    /// Use this runner (tests inject `DirectUnsandboxedTestRunner` or failing runners).
+    Runner(Arc<dyn SandboxRunner>),
+    /// No sandbox is available, for this reason: every CLI turn fails closed.
+    Unavailable(String),
+}
+
+/// Vault plumbing for `api:<provider>/<model>` harnesses.
+#[derive(Clone)]
+pub struct ApiHarnessDeps {
+    pub http_client: Arc<VaultHttpClient>,
+    pub leases: Arc<SecretLeaseManager>,
+}
+
+/// Process-wide dependencies of the runtime.
+pub struct RuntimeDeps {
+    pub node_id: NodeId,
+    pub db: StorageDb,
+    pub world_hub: Arc<WorldHub>,
+    pub policy_gate: Arc<dyn PolicyGate>,
+    pub scrubber: ScrubberProvider,
+    pub sandbox: SandboxChoice,
+    pub api: Option<ApiHarnessDeps>,
+    /// Test hook: route every harness to this runner instead of the production runners.
+    pub runner_override: Option<Arc<dyn AgentRunner>>,
+}
+
+/// Late-bound Core services (created after the scheduler, which needs the executor first).
+#[derive(Default)]
+pub(crate) struct Services {
+    pub scheduler: Option<Weak<SessionScheduler>>,
+    pub group_chat: Option<Arc<GroupChatRouter>>,
+    pub approval_gate: Option<Arc<ApprovalGate>>,
+}
+
+pub(crate) struct McpRuntime {
+    pub server: Arc<McpServer>,
+    pub socket_path: PathBuf,
+    // Kept alive for the lifetime of the runtime; dropping it stops accepting connections.
+    pub _listener: UdsMcpServer,
+}
+
+/// State shared by the executor and the MCP backend.
+pub(crate) struct RuntimeShared {
+    pub config: RuntimeConfig,
+    pub node_id: NodeId,
+    pub db: StorageDb,
+    pub world_hub: Arc<WorldHub>,
+    pub policy_gate: Arc<dyn PolicyGate>,
+    pub scrubber: ScrubberProvider,
+    /// Kernel sandbox, or the reason it is unavailable (fail closed).
+    pub sandbox: std::result::Result<Arc<dyn SandboxRunner>, String>,
+    pub api: Option<ApiHarnessDeps>,
+    pub runner_override: Option<Arc<dyn AgentRunner>>,
+    pub services: RwLock<Services>,
+    pub mcp: Mutex<Option<McpRuntime>>,
+    /// External CLI session IDs (`claude --resume`) keyed by Bot Swarm session.
+    pub external_sessions: Mutex<HashMap<SessionId, (String, String)>>,
+}
+
+impl RuntimeShared {
+    pub fn scheduler(&self) -> Option<Arc<SessionScheduler>> {
+        self.services
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .scheduler
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+
+    pub fn group_chat(&self) -> Option<Arc<GroupChatRouter>> {
+        self.services
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .group_chat
+            .clone()
+    }
+
+    pub fn approval_gate(&self) -> Option<Arc<ApprovalGate>> {
+        self.services
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .approval_gate
+            .clone()
+    }
+
+    /// A fresh MCP backend bound (weakly) to this runtime.
+    pub fn mcp_backend(self: &Arc<Self>) -> Arc<dyn CoreMcpBackend> {
+        Arc::new(CoreRuntimeMcpBackend::new(Arc::downgrade(self)))
+    }
+
+    pub fn mcp_server(&self) -> Option<(Arc<McpServer>, PathBuf)> {
+        self.mcp
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|m| (Arc::clone(&m.server), m.socket_path.clone()))
+    }
+}
+
+/// The production agent runtime: a [`SessionExecutor`] that runs real harnesses, the embedded
+/// Core MCP server, and startup recovery.
+///
+/// Wiring order (the scheduler needs the executor, the MCP backend needs the scheduler):
+/// 1. [`AgentRuntime::new`] → [`AgentRuntime::executor`] → build `SessionScheduler`.
+/// 2. Register Bots/Projects with the scheduler.
+/// 3. [`AgentRuntime::start`] binds the MCP socket, attaches Core services, and recovers
+///    sessions interrupted by the previous shutdown.
+pub struct AgentRuntime {
+    shared: Arc<RuntimeShared>,
+    executor: Arc<HarnessSessionExecutor>,
+}
+
+impl std::fmt::Debug for AgentRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRuntime")
+            .field("node_id", &self.shared.node_id)
+            .field("sandbox", &self.sandbox_status())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AgentRuntime {
+    /// Builds the runtime. Never fails: a missing kernel sandbox is recorded and reported on
+    /// every CLI turn instead (fail closed).
+    pub fn new(config: RuntimeConfig, deps: RuntimeDeps) -> Self {
+        let sandbox: std::result::Result<Arc<dyn SandboxRunner>, String> = match deps.sandbox {
+            SandboxChoice::Runner(runner) => Ok(runner),
+            SandboxChoice::Unavailable(reason) => Err(reason),
+            SandboxChoice::AutoDetect => match KernelSandboxRunner::auto_detect() {
+                Ok(runner) => Ok(Arc::new(runner)),
+                Err(err) => {
+                    tracing::error!(error = %err, "no OS kernel sandbox available; CLI agent runs are blocked");
+                    Err(err.to_string())
+                }
+            },
+        };
+
+        let shared = Arc::new(RuntimeShared {
+            config,
+            node_id: deps.node_id,
+            db: deps.db,
+            world_hub: deps.world_hub,
+            policy_gate: deps.policy_gate,
+            scrubber: deps.scrubber,
+            sandbox,
+            api: deps.api,
+            runner_override: deps.runner_override,
+            services: RwLock::new(Services::default()),
+            mcp: Mutex::new(None),
+            external_sessions: Mutex::new(HashMap::new()),
+        });
+        let executor = Arc::new(HarnessSessionExecutor::new(Arc::clone(&shared)));
+        Self { shared, executor }
+    }
+
+    /// The production [`SessionExecutor`] to hand to `SessionScheduler::new`.
+    pub fn executor(&self) -> Arc<dyn SessionExecutor> {
+        Arc::clone(&self.executor) as Arc<dyn SessionExecutor>
+    }
+
+    /// `Ok(backend name)` or the reason the kernel sandbox is unavailable.
+    pub fn sandbox_status(&self) -> std::result::Result<&'static str, String> {
+        match &self.shared.sandbox {
+            Ok(runner) => Ok(runner.name()),
+            Err(reason) => Err(reason.clone()),
+        }
+    }
+
+    /// A Core MCP backend bound to this runtime (for in-process tool dispatch).
+    pub fn mcp_backend(&self) -> Arc<dyn CoreMcpBackend> {
+        self.shared.mcp_backend()
+    }
+
+    /// Socket path of the running Core MCP server, if bound.
+    pub fn mcp_socket_path(&self) -> Option<PathBuf> {
+        self.shared.mcp_server().map(|(_, path)| path)
+    }
+
+    /// Attaches Core services, binds the Core MCP socket, and recovers sessions interrupted by
+    /// the previous shutdown. When `group_chat` is `None` the runtime creates its own router.
+    pub async fn start(
+        &self,
+        scheduler: &Arc<SessionScheduler>,
+        group_chat: Option<Arc<GroupChatRouter>>,
+        approval_gate: Option<Arc<ApprovalGate>>,
+    ) -> bs_core::Result<RecoveryReport> {
+        let group_chat = group_chat.unwrap_or_else(|| {
+            Arc::new(GroupChatRouter::new(
+                self.shared.node_id.clone(),
+                self.shared.db.clone(),
+                Arc::clone(&self.shared.world_hub),
+                Arc::clone(&self.shared.policy_gate),
+            ))
+        });
+        {
+            let mut services = self
+                .shared
+                .services
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            services.scheduler = Some(Arc::downgrade(scheduler));
+            services.group_chat = Some(group_chat);
+            if approval_gate.is_some() {
+                services.approval_gate = approval_gate;
+            }
+        }
+
+        if let Some(socket_path) = self.shared.config.mcp_socket_path.clone() {
+            if let Err(err) = self.bind_mcp(socket_path.clone()) {
+                // Agents still run; they just lack Core MCP tools. Surface it in logs.
+                tracing::error!(error = %err, socket = %socket_path.display(), "failed to start Core MCP server");
+            }
+        }
+
+        scheduler.recover_interrupted_sessions().await
+    }
+
+    /// Attaches the [`ApprovalGate`] used by `app.request_change` (if it is created after
+    /// [`AgentRuntime::start`]).
+    pub fn attach_approval_gate(&self, approval_gate: Arc<ApprovalGate>) {
+        let mut services = self
+            .shared
+            .services
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        services.approval_gate = Some(approval_gate);
+    }
+
+    fn bind_mcp(&self, socket_path: PathBuf) -> std::result::Result<(), bs_mcp::McpError> {
+        let backend = self.shared.mcp_backend();
+        let server = Arc::new(McpServer::new(
+            backend,
+            Arc::clone(&self.shared.policy_gate),
+        ));
+        let listener = UdsMcpServer::bind(&socket_path, Arc::clone(&server))?;
+        tracing::info!(socket = %socket_path.display(), "Core MCP server listening");
+        let mut guard = self.shared.mcp.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some(McpRuntime {
+            server,
+            socket_path,
+            _listener: listener,
+        });
+        Ok(())
+    }
+}

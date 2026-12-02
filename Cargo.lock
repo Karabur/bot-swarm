@@ -453,6 +453,7 @@ dependencies = [
  "bs-mcp",
  "bs-plugins",
  "bs-proto",
+ "bs-runtime",
  "bs-sandbox",
  "bs-storage",
  "bs-vault",
@@ -541,6 +542,7 @@ dependencies = [
  "bs-mcp",
  "bs-plugins",
  "bs-proto",
+ "bs-runtime",
  "bs-sandbox",
  "bs-storage",
  "bs-vault",
@@ -646,6 +648,27 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "ulid",
+]
+
+[[package]]
+name = "bs-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bs-core",
+ "bs-harnesses",
+ "bs-mcp",
+ "bs-proto",
+ "bs-sandbox",
+ "bs-storage",
+ "bs-vault",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
  "ulid",
 ]
 

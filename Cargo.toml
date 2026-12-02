@@ -9,6 +9,7 @@ members = [
     "crates/bs-harnesses",
     "crates/bs-plugins",
     "crates/bs-core",
+    "crates/bs-runtime",
     "crates/bs-federation",
     "apps/bs-desktop",
     "apps/bs-headless",
@@ -33,6 +34,7 @@ bs-mcp = { path = "crates/bs-mcp" }
 bs-harnesses = { path = "crates/bs-harnesses" }
 bs-plugins = { path = "crates/bs-plugins" }
 bs-core = { path = "crates/bs-core" }
+bs-runtime = { path = "crates/bs-runtime" }
 bs-federation = { path = "crates/bs-federation" }
 
 # Serialization & config
