@@ -1,0 +1,203 @@
+//! Task worktree diff and merge from the desktop host (`T2.6`, `FR-S13`).
+//!
+//! The desktop rebuilds a task worktree handle from the persisted session row. These tests make
+//! sure the diff and the merge use the commit the task branch was made from, whether the task
+//! made zero commits or several.
+
+use anyhow::Result;
+use bs_desktop::ipc_commands::{worktree_get_diff_impl, worktree_merge_impl};
+use bs_desktop::state::{AckTestExecutor, DesktopHostState};
+use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
+use bs_proto::{BotId, ProjectId, ProjectManifest, SessionId, SessionKind, SessionState};
+use bs_sandbox::{MergeOutcome, TaskWorktree};
+use bs_storage::{AppPaths, ProjectRecord, SessionRecord, StoredTrustStatus};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+const PROJECT: &str = "proj_wt";
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn commit_file(dir: &Path, name: &str, body: &str) -> Result<()> {
+    std::fs::write(dir.join(name), body)?;
+    git(dir, &["add", name])?;
+    git(dir, &["commit", "-q", "-m", &format!("add {name}")])?;
+    Ok(())
+}
+
+/// A repository with two commits, so a wrong `HEAD~1` base would still resolve.
+fn init_repo(root: &Path) -> Result<()> {
+    std::fs::create_dir_all(root)?;
+    git(root, &["init", "-q", "-b", "main"])?;
+    git(root, &["config", "user.name", "Bot Swarm Test"])?;
+    git(root, &["config", "user.email", "test@botswarm.local"])?;
+    commit_file(root, "README.md", "# repo\n")?;
+    commit_file(root, "base.txt", "base\n")?;
+    Ok(())
+}
+
+async fn host_with_project(tmp: &TempDir, repo: &Path) -> Result<DesktopHostState> {
+    let paths = AppPaths::new(tmp.path().join("home"));
+    let sdk_dir = tmp.path().join("sdk-dist");
+    std::fs::create_dir_all(&sdk_dir)?;
+    let state = DesktopHostState::init_with_deps(
+        paths,
+        sdk_dir,
+        Arc::new(AckTestExecutor),
+        Arc::new(MockBiometricVerifier::allow()),
+    )
+    .await?;
+    state
+        .db
+        .projects()
+        .upsert_project(&ProjectRecord {
+            project_id: ProjectId::new(PROJECT),
+            name: "Worktree Project".to_owned(),
+            anchor_path: repo.to_string_lossy().into_owned(),
+            repo_path: Some(repo.to_string_lossy().into_owned()),
+            manifest: ProjectManifest {
+                project_id: ProjectId::new(PROJECT),
+                name: "Worktree Project".to_owned(),
+                context: Vec::new(),
+            },
+            trust_status: StoredTrustStatus::Trusted,
+            updated_at_ms: 1,
+        })
+        .await?;
+    Ok(state)
+}
+
+/// Creates a task worktree and records it on a completed task session, the way the scheduler
+/// leaves it: only the path and the branch are persisted.
+async fn task_session(
+    state: &DesktopHostState,
+    repo: &Path,
+    wt_base: &Path,
+    slug: &str,
+) -> Result<TaskWorktree> {
+    let sid = SessionId::new_ulid();
+    let bot = BotId::new("bot_main");
+    let wt = state
+        .worktree_manager
+        .create_task_worktree(repo, wt_base, &bot, &sid, slug)
+        .await?;
+    git(
+        &wt.worktree_path,
+        &["config", "user.name", "Bot Swarm Test"],
+    )?;
+    git(
+        &wt.worktree_path,
+        &["config", "user.email", "test@botswarm.local"],
+    )?;
+    state
+        .db
+        .sessions()
+        .upsert_session(&SessionRecord {
+            session_id: sid,
+            project_id: Some(ProjectId::new(PROJECT)),
+            bot_id: Some(bot),
+            kind: SessionKind::Task,
+            channel_key: None,
+            origin_session_id: None,
+            title: slug.to_owned(),
+            state: SessionState::Completed,
+            worktree_path: Some(wt.worktree_path.to_string_lossy().into_owned()),
+            worktree_branch: Some(wt.branch_name.clone()),
+            trigger_provenance: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .await?;
+    Ok(wt)
+}
+
+#[tokio::test]
+async fn task_with_zero_commits_diffs_and_merges_against_its_true_base() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let repo = tmp.path().join("repo");
+    init_repo(&repo)?;
+    let state = host_with_project(&tmp, &repo).await?;
+    let wt = task_session(&state, &repo, &tmp.path().join("wts"), "idle").await?;
+    let head_before = git(&repo, &["rev-parse", "HEAD"])?;
+
+    let summary = worktree_get_diff_impl(&state, wt.session_id.to_string()).await?;
+    assert!(
+        summary.changed_files.is_empty(),
+        "a task with no commits must show no changes, got {:?}",
+        summary.changed_files
+    );
+    assert!(summary.unified_diff.is_empty());
+
+    let outcome = worktree_merge_impl(&state, wt.session_id.to_string(), Some(false)).await?;
+    assert_eq!(outcome, MergeOutcome::NoChanges);
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, head_before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_with_two_commits_diffs_and_merges_against_its_true_base() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let repo = tmp.path().join("repo");
+    init_repo(&repo)?;
+    let state = host_with_project(&tmp, &repo).await?;
+    let wt = task_session(&state, &repo, &tmp.path().join("wts"), "busy").await?;
+    commit_file(&wt.worktree_path, "first.txt", "one\n")?;
+    commit_file(&wt.worktree_path, "second.txt", "two\n")?;
+
+    // The main branch moves on after the task starts; the base must stay where the task forked.
+    commit_file(&repo, "unrelated.txt", "main moved\n")?;
+
+    let summary = worktree_get_diff_impl(&state, wt.session_id.to_string()).await?;
+    assert_eq!(summary.changed_files, vec!["first.txt", "second.txt"]);
+    assert!(summary.unified_diff.contains("+one"));
+    assert!(summary.unified_diff.contains("+two"));
+    assert!(!summary.unified_diff.contains("base.txt"));
+
+    let outcome = worktree_merge_impl(&state, wt.session_id.to_string(), Some(true)).await?;
+    assert!(
+        matches!(outcome, MergeOutcome::MergedCleanly { .. }),
+        "expected a clean merge, got {outcome:?}"
+    );
+    for name in ["first.txt", "second.txt", "unrelated.txt", "base.txt"] {
+        assert!(repo.join(name).is_file(), "{name} missing after merge");
+    }
+    assert!(
+        !wt.worktree_path.exists(),
+        "cleanup after a clean merge removes the worktree"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_without_persisted_branch_is_refused() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let repo = tmp.path().join("repo");
+    init_repo(&repo)?;
+    let state = host_with_project(&tmp, &repo).await?;
+    let wt = task_session(&state, &repo, &tmp.path().join("wts"), "nobranch").await?;
+    let mut rec = state
+        .db
+        .sessions()
+        .get_session(&wt.session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("session row missing"))?;
+    rec.worktree_branch = None;
+    state.db.sessions().upsert_session(&rec).await?;
+
+    let err = worktree_get_diff_impl(&state, wt.session_id.to_string())
+        .await
+        .expect_err("no branch means no worktree to diff");
+    assert!(matches!(err, bs_desktop::DesktopError::InvalidArgument(_)));
+    Ok(())
+}

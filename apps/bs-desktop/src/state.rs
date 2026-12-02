@@ -10,12 +10,12 @@ use bs_core::{
 use bs_plugins::{
     ExtensionManifest, ExtensionRegistry, OverlayResolver, PackageLayer, PackageSnapshotManager,
 };
-use bs_proto::{NodeId, PolicyGate, SessionId, WorldNode};
+use bs_proto::{NodeId, PolicyGate, WorldNode};
 use bs_runtime::{
     AgentRuntime, ApiHarnessDeps, ProviderAuth, ProviderAuthConfig, RuntimeConfig, RuntimeDeps,
     SandboxChoice, ScrubberProvider,
 };
-use bs_sandbox::{TaskWorktree, WorktreeManager};
+use bs_sandbox::WorktreeManager;
 use bs_storage::{AppPaths, ConfigTrustVerifier, StorageDb, StoredTrustStatus};
 use bs_vault::SecretScrubber;
 use serde::{Deserialize, Serialize};
@@ -99,7 +99,6 @@ pub struct DesktopHostState {
     pub hit_test_state: Arc<RwLock<HitTestState>>,
     pub window_positions: Arc<RwLock<HashMap<String, [f64; 2]>>>,
     pub worktree_manager: Arc<WorktreeManager>,
-    pub worktrees: Arc<RwLock<HashMap<SessionId, TaskWorktree>>>,
     pub biometric_verifier: Arc<dyn BiometricVerifier>,
     pub scrubber: Arc<RwLock<SecretScrubber>>,
     /// Production agent runtime (`None` when an executor was injected for tests).
@@ -320,7 +319,6 @@ impl DesktopHostState {
             hit_test_state: Arc::new(RwLock::new(HitTestState::default())),
             window_positions: Arc::new(RwLock::new(HashMap::new())),
             worktree_manager,
-            worktrees: Arc::new(RwLock::new(HashMap::new())),
             biometric_verifier,
             scrubber,
             agent_runtime,
