@@ -159,6 +159,12 @@ pub struct TurnRequest {
     pub mcp_token: Option<String>,
     /// Extra environment variables passed into sandboxed command invocations.
     pub extra_env: HashMap<String, String>,
+    /// Run the CLI without interactive permission prompts (`claude --permission-mode
+    /// bypassPermissions`, `agy --dangerously-skip-permissions`).
+    ///
+    /// Turns are headless, so a prompt would hang or deny every tool call. Only set this when
+    /// the CLI runs inside the OS kernel sandbox, which is then the security boundary.
+    pub skip_permission_prompts: bool,
     /// Additional paths explicitly denied inside sandboxed executions.
     pub denied_paths: Vec<PathBuf>,
     /// Extra read-only paths granted to sandboxed CLI harnesses (e.g. the CLI's install dir).
@@ -192,6 +198,7 @@ impl TurnRequest {
             mcp_sock_path: None,
             mcp_token: None,
             extra_env: HashMap::new(),
+            skip_permission_prompts: false,
             denied_paths: Vec::new(),
             extra_readable_paths: Vec::new(),
             extra_writable_paths: Vec::new(),

@@ -155,7 +155,9 @@ impl AgentRuntime {
             SandboxChoice::Runner(runner) => Ok(runner),
             SandboxChoice::Unavailable(reason) => Err(reason),
             SandboxChoice::AutoDetect => match KernelSandboxRunner::auto_detect() {
-                Ok(runner) => Ok(Arc::new(runner)),
+                Ok(runner) => Ok(Arc::new(runner.with_nono_profile_dir(
+                    crate::sandbox_policy::nono_profile_dir(&config.bot_swarm_home),
+                ))),
                 Err(err) => {
                     tracing::error!(error = %err, "no OS kernel sandbox available; CLI agent runs are blocked");
                     Err(err.to_string())

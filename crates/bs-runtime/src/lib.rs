@@ -20,6 +20,7 @@ pub mod config;
 pub mod executor;
 pub mod mcp_backend;
 pub mod runtime;
+pub mod sandbox_policy;
 
 pub use config::{default_search_path, find_executable, RuntimeConfig, DEFAULT_STANDALONE_HARNESS};
 pub use executor::{HarnessSessionExecutor, HARNESS_SESSION_EVENT_ROLE};

@@ -308,6 +308,17 @@ async fn plan_turn(
             &workspace_root,
         )
         .await?;
+        // User deny list (read fresh every turn) and the CLI run mode (full access by default,
+        // only inside the kernel sandbox).
+        crate::sandbox_policy::apply_to_cli_turn(
+            shared,
+            &mut request,
+            bot.as_ref().map(|b| &b.manifest),
+            bot_workspace.as_deref(),
+            &workspace_root,
+        )
+        .await
+        .map_err(Blocked)?;
         return Ok(TurnPlan {
             harness,
             runner,
