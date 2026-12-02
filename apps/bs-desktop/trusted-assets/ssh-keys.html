@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bot Swarm — SSH Keys</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c0f16;
+      --panel: #141925;
+      --border: #273043;
+      --text: #edf2f8;
+      --muted: #93a1b8;
+      --accent: #4f8cff;
+      --danger: #ff5c6c;
+      --warn: #f5a623;
+      --ok: #38c976;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px 20px 28px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      font-size: 13px;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      margin-bottom: 14px;
+    }
+    h1 { margin: 0; font-size: 17px; }
+    h2 { margin: 0 0 4px; font-size: 14px; }
+    .sub { font-size: 12px; color: var(--muted); }
+    .trust-pill {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(79, 140, 255, 0.16);
+      color: #8bb4ff;
+      border: 1px solid rgba(79, 140, 255, 0.35);
+      white-space: nowrap;
+    }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 14px;
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+    .key { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
+    .key.bot { margin-left: 18px; }
+    .name { font-weight: 600; }
+    textarea {
+      display: block;
+      width: 100%;
+      margin-top: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0c1018;
+      color: var(--text);
+      resize: none;
+    }
+    button {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      color: var(--text);
+      background: #1d2536;
+    }
+    button.primary { background: #1f3c78; border-color: var(--accent); }
+    button.danger { color: #ff9ba5; border-color: var(--danger); }
+    button.armed { background: #5a1d26; color: #fff; border-color: var(--danger); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .badge.ok { color: #8ae7b0; border-color: var(--ok); }
+    .result { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: #0c1018; }
+    .result.deny { border-color: var(--danger); }
+    .status { color: var(--muted); }
+    .status.error { color: var(--danger); }
+    .status.warn { color: #ffd084; }
+    ul.help { margin: 6px 0 0; padding-left: 18px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>SSH Keys</h1>
+      <div class="sub">A Bot can use three keys: its own key, the key of its project, and the global key.
+        A Bot never sees a private key. It can only ask Bot Swarm to sign with it.</div>
+    </div>
+    <span class="trust-pill">core-ssh-keys isolated</span>
+  </header>
+
+  <section>
+    <h2>Where to put a public key</h2>
+    <div class="sub">Register the public key where the Bot must connect.</div>
+    <ul class="help">
+      <li>GitHub: repository → Settings → Deploy keys (tick 'Allow write access' if the Bot must push).</li>
+      <li>A server: add the line to <span class="mono">~/.ssh/authorized_keys</span> of the account.</li>
+    </ul>
+  </section>
+
+  <div id="unavailable" class="result deny" hidden>
+    No secret store is available on this computer. Bot Swarm cannot keep SSH keys here.
+  </div>
+  <div id="groups"></div>
+  <div id="status" class="status">Loading…</div>
+
+  <script>
+    const invoke = window.__TAURI__?.core?.invoke;
+    const statusEl = document.getElementById("status");
+    const SCOPE_HINTS = {
+      global: "every Bot on this computer",
+      project: "every Bot of this project",
+      bot: "only this Bot",
+    };
+    // Shown once on the row of the key that was just created, replaced or deleted.
+    let notice = null;
+
+    function el(tag, value, className) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (value != null) node.textContent = String(value);
+      return node;
+    }
+
+    function setStatus(node, message, kind) {
+      node.textContent = message || "";
+      node.className = "status" + (kind ? " " + kind : "");
+    }
+
+    function scopeKey(scope) {
+      return JSON.stringify([scope.scope, scope.project_id ?? null, scope.bot_id ?? null]);
+    }
+
+    async function copyPublicKey(field, rowStatus) {
+      try {
+        if (!navigator.clipboard) throw new Error("clipboard unavailable");
+        await navigator.clipboard.writeText(field.value);
+        setStatus(rowStatus, "Copied.");
+      } catch (_) {
+        field.focus();
+        field.select();
+        setStatus(rowStatus, "The key is selected. Press Cmd+C to copy it.");
+      }
+    }
+
+    // First click arms the button and shows the warning. Second click does the action.
+    function confirmThenRun(button, armedText, warning, rowStatus, action) {
+      const idleText = button.textContent;
+      const idleClass = button.className;
+      let armed = false;
+      let timer = null;
+      button.addEventListener("click", async () => {
+        if (!armed) {
+          armed = true;
+          button.textContent = armedText;
+          button.className = "armed";
+          setStatus(rowStatus, warning, "warn");
+          timer = setTimeout(() => {
+            armed = false;
+            button.textContent = idleText;
+            button.className = idleClass;
+            setStatus(rowStatus, "");
+          }, 8000);
+          return;
+        }
+        clearTimeout(timer);
+        button.disabled = true;
+        await action();
+      });
+    }
+
+    async function run(row, message, call) {
+      try {
+        await call();
+        notice = { key: scopeKey(row.scope), message };
+      } catch (err) {
+        notice = { key: scopeKey(row.scope), message: "Error: " + String(err), kind: "error" };
+      }
+      await load();
+    }
+
+    function renderRow(row) {
+      const kind = row.scope.scope;
+      const box = el("div", null, "key" + (kind === "bot" ? " bot" : ""));
+      const head = el("div", null, "row");
+      head.appendChild(el("span", row.label, "name"));
+      head.appendChild(el("span", "Used by " + (SCOPE_HINTS[kind] || kind), "sub"));
+      head.appendChild(el("span", row.public_key ? "key" : "no key", "badge" + (row.public_key ? " ok" : "")));
+      box.appendChild(head);
+
+      const rowStatus = el("span", null, "status");
+      const actions = el("div", null, "row");
+
+      if (row.public_key) {
+        const print = el("div", "Fingerprint: ", "sub");
+        print.appendChild(el("span", row.fingerprint || "unknown", "mono"));
+        box.appendChild(print);
+
+        const field = el("textarea", null, "mono");
+        field.readOnly = true;
+        field.rows = 2;
+        field.spellcheck = false;
+        field.value = row.public_key;
+        field.setAttribute("aria-label", "Public key of " + row.label);
+        field.addEventListener("focus", () => field.select());
+        box.appendChild(field);
+
+        const copy = el("button", "Copy public key", "primary");
+        copy.addEventListener("click", () => copyPublicKey(field, rowStatus));
+        const replace = el("button", "Replace key");
+        confirmThenRun(
+          replace,
+          "Confirm: replace key",
+          "The old public key stops working. You must register the new public key.",
+          rowStatus,
+          () => run(row, "New key created. The old public key no longer works. Register the new one.",
+            () => invoke("ssh_keys_generate", { scope: row.scope, replace: true })),
+        );
+        const remove = el("button", "Delete key", "danger");
+        confirmThenRun(
+          remove,
+          "Confirm: delete key",
+          "Bots can no longer connect with this key.",
+          rowStatus,
+          () => run(row, "Key deleted.", () => invoke("ssh_keys_delete", { scope: row.scope })),
+        );
+        actions.append(copy, replace, remove);
+      } else {
+        const create = el("button", "Create key", "primary");
+        create.addEventListener("click", async () => {
+          create.disabled = true;
+          await run(row, "Key created. Register the public key where the Bot must connect.",
+            () => invoke("ssh_keys_generate", { scope: row.scope, replace: false }));
+        });
+        actions.appendChild(create);
+      }
+      actions.appendChild(rowStatus);
+      box.appendChild(actions);
+
+      if (notice && notice.key === scopeKey(row.scope)) {
+        setStatus(rowStatus, notice.message, notice.kind);
+        notice = null;
+      }
+      return box;
+    }
+
+    function group(title, hint) {
+      const section = document.createElement("section");
+      section.appendChild(el("h2", title));
+      if (hint) section.appendChild(el("div", hint, "sub"));
+      return section;
+    }
+
+    function render(view) {
+      const groups = document.getElementById("groups");
+      groups.replaceChildren();
+      document.getElementById("unavailable").hidden = view.available;
+      if (!view.available) return;
+
+      let projectSection = null;
+      let looseSection = null;
+      for (const row of view.rows || []) {
+        const kind = row.scope.scope;
+        if (kind === "global") {
+          const section = group("Global key", "One key for " + SCOPE_HINTS.global + ".");
+          section.appendChild(renderRow(row));
+          groups.appendChild(section);
+        } else if (kind === "project") {
+          projectSection = group("Project: " + row.label, "The project key, then the key of each Bot of this project.");
+          projectSection.appendChild(renderRow(row));
+          groups.appendChild(projectSection);
+        } else if (row.scope.project_id && projectSection) {
+          projectSection.appendChild(renderRow(row));
+        } else {
+          if (!looseSection) {
+            looseSection = group("Bots without a project", "These Bots can use their own key and the global key.");
+            groups.appendChild(looseSection);
+          }
+          looseSection.appendChild(renderRow(row));
+        }
+      }
+    }
+
+    async function load() {
+      if (!invoke) {
+        setStatus(statusEl, "Tauri IPC bridge unavailable.", "error");
+        return;
+      }
+      try {
+        render(await invoke("ssh_keys_list"));
+        statusEl.hidden = true;
+      } catch (err) {
+        statusEl.hidden = false;
+        setStatus(statusEl, "Error: " + String(err), "error");
+      }
+    }
+
+    load();
+  </script>
+</body>
+</html>

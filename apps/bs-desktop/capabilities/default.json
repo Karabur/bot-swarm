@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for Bot Swarm skin and trusted core windows",
-  "windows": ["main-skin", "core-approval", "core-palette", "core-audit", "core-providers", "core-settings"],
+  "windows": ["main-skin", "core-approval", "core-palette", "core-audit", "core-providers", "core-settings", "core-ssh-keys"],
   "remote": {
     "urls": [
       "skin://*",

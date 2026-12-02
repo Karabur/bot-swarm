@@ -4,6 +4,7 @@ pub mod approval_window;
 pub mod palette_window;
 pub mod providers_window;
 pub mod settings_window;
+pub mod ssh_keys_window;
 pub mod touchid_macos;
 
 use crate::error::{DesktopError, Result};
@@ -21,6 +22,9 @@ pub const TRUSTED_WINDOW_SETTINGS: &str = "core-settings";
 /// Trusted window label for the Core Providers & Sign-in window.
 pub const TRUSTED_WINDOW_PROVIDERS: &str = "core-providers";
 
+/// Trusted window label for the Core SSH Keys window.
+pub const TRUSTED_WINDOW_SSH_KEYS: &str = "core-ssh-keys";
+
 /// Compiled-in approval UI HTML (never overridable by `packages/local/`).
 pub const APPROVAL_HTML: &str = include_str!("../../trusted-assets/approval.html");
 /// Compiled-in command palette HTML (never overridable by `packages/local/`).
@@ -35,6 +39,9 @@ pub const SETTINGS_HTML: &str = include_str!("../../trusted-assets/settings.html
 /// Compiled-in Providers & Sign-in HTML (never overridable by `packages/local/`).
 pub const PROVIDERS_HTML: &str = include_str!("../../trusted-assets/providers.html");
 
+/// Compiled-in SSH Keys HTML (never overridable by `packages/local/`).
+pub const SSH_KEYS_HTML: &str = include_str!("../../trusted-assets/ssh-keys.html");
+
 /// `true` for every Core-owned trusted window label.
 pub fn is_trusted_window_label(label: &str) -> bool {
     matches!(
@@ -44,6 +51,7 @@ pub fn is_trusted_window_label(label: &str) -> bool {
             | TRUSTED_WINDOW_AUDIT
             | TRUSTED_WINDOW_PROVIDERS
             | TRUSTED_WINDOW_SETTINGS
+            | TRUSTED_WINDOW_SSH_KEYS
     )
 }
 
@@ -83,12 +91,19 @@ pub fn resolve_trusted_asset(rel_path: &str, window_label: &str) -> Result<SkinA
             csp: TRUSTED_CORE_CSP,
             body: SETTINGS_HTML.as_bytes().to_vec(),
         }),
+        (TRUSTED_WINDOW_SSH_KEYS, "" | "index.html" | "ssh-keys.html") => Ok(SkinAssetResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            csp: TRUSTED_CORE_CSP,
+            body: SSH_KEYS_HTML.as_bytes().to_vec(),
+        }),
         (
             TRUSTED_WINDOW_APPROVAL
             | TRUSTED_WINDOW_PALETTE
             | TRUSTED_WINDOW_AUDIT
             | TRUSTED_WINDOW_PROVIDERS
-            | TRUSTED_WINDOW_SETTINGS,
+            | TRUSTED_WINDOW_SETTINGS
+            | TRUSTED_WINDOW_SSH_KEYS,
             other,
         ) => Err(DesktopError::NotFound(format!(
             "trusted core asset `{other}` not found"
@@ -152,6 +167,21 @@ mod tests {
                 .map(|a| a.body != settings.body)
                 .unwrap_or(true));
         }
+
+        let ssh_keys = resolve_trusted_asset("ssh-keys.html", TRUSTED_WINDOW_SSH_KEYS)
+            .expect("core-ssh-keys must load embedded ssh-keys.html");
+        let ssh_keys_html = String::from_utf8_lossy(&ssh_keys.body);
+        for command in ["ssh_keys_list", "ssh_keys_generate", "ssh_keys_delete"] {
+            assert!(ssh_keys_html.contains(command), "{command}");
+        }
+        assert!(!ssh_keys_html.contains("http://") && !ssh_keys_html.contains("https://"));
+        assert!(!ssh_keys_html.contains("<script src"));
+        let err = resolve_trusted_asset("ssh-keys.html", "main-skin")
+            .expect_err("main-skin must not load the SSH Keys window");
+        assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
+        let err = resolve_trusted_asset("ssh-keys.html", TRUSTED_WINDOW_SETTINGS)
+            .expect_err("each trusted window only loads its own page");
+        assert!(matches!(err, DesktopError::NotFound(_)));
 
         let approval_html = String::from_utf8_lossy(&approval.body);
         assert!(approval_html.contains("config_trust_list_pending"));

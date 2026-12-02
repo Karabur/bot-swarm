@@ -10,6 +10,7 @@ pub mod ipc_commands;
 pub mod live_update;
 pub mod settings_commands;
 pub mod skin_protocol;
+pub mod ssh_keys_commands;
 pub mod state;
 pub mod tray;
 pub mod trusted_ui;
@@ -319,6 +320,9 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             settings_commands::sandbox_deny_remove,
             settings_commands::sandbox_check_path,
             settings_commands::sandbox_set_cli_mode,
+            ssh_keys_commands::ssh_keys_list,
+            ssh_keys_commands::ssh_keys_generate,
+            ssh_keys_commands::ssh_keys_delete,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main-skin" {

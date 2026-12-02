@@ -63,6 +63,10 @@ pub enum DesktopError {
     #[error("provider sign-in error: {0}")]
     Provider(#[from] bs_runtime::ProviderError),
 
+    /// No secret store is available, so Bot Swarm cannot keep SSH keys.
+    #[error("no secret store is available on this computer")]
+    SecretStoreUnavailable,
+
     /// Tauri runtime or window management error.
     #[error("tauri error: {0}")]
     Tauri(String),

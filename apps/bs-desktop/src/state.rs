@@ -106,6 +106,8 @@ pub struct DesktopHostState {
     pub agent_runtime: Option<Arc<AgentRuntime>>,
     /// App-owned provider credentials and sign-in flows (Providers & Sign-in window).
     pub providers: Arc<ProviderAuth>,
+    /// Bot Swarm-owned SSH keys (SSH Keys window). `None` when no secret store is available.
+    pub ssh_keys: Option<Arc<bs_vault::SshKeyStore>>,
 }
 
 impl std::fmt::Debug for DesktopHostState {
@@ -178,14 +180,15 @@ impl DesktopHostState {
         let runtime_config = RuntimeConfig::for_app_paths(&paths);
         let provider_config =
             ProviderAuthConfig::new(paths.home_dir(), runtime_config.search_path.clone());
-        let (executor, agent_runtime, providers) = match executor_source {
+        let (executor, agent_runtime, providers, ssh_keys) = match executor_source {
             ExecutorSource::Injected(executor) => {
                 // Tests never touch the real Keychain.
                 let store: Arc<dyn bs_vault::SecretStore> =
                     Arc::new(bs_vault::InMemorySecretStore::new());
+                let ssh_keys = Arc::new(bs_vault::SshKeyStore::new(Arc::clone(&store)));
                 let providers =
                     Arc::new(ProviderAuth::new(provider_config, store).with_audit(db.clone()));
-                (executor, None, providers)
+                (executor, None, providers, Some(ssh_keys))
             }
             ExecutorSource::AgentRuntime => {
                 let providers = Arc::new(
@@ -204,7 +207,9 @@ impl DesktopHostState {
                     &scrubber,
                     Arc::clone(&providers),
                 ));
-                (runtime.executor(), Some(runtime), providers)
+                // The same key store the runtime gives to sessions.
+                let ssh_keys = runtime.ssh_keys();
+                (runtime.executor(), Some(runtime), providers, ssh_keys)
             }
         };
 
@@ -302,6 +307,7 @@ impl DesktopHostState {
             scrubber,
             agent_runtime,
             providers,
+            ssh_keys,
         })
     }
 
