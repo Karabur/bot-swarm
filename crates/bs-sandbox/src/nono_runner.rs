@@ -696,6 +696,16 @@ pub fn build_nono_cli_args(
         if is_path_denied(&resolved, &canonical_denied) {
             continue;
         }
+        // Landlock cannot carve a deny out of a grant, and nono refuses to start when a deny
+        // overlaps a grant. Drop read-only grants that contain a denied path (same rule as
+        // `generate_landlock_ruleset_spec`) so one broad read grant does not block every run.
+        if cfg!(target_os = "linux") && canonical_denied.iter().any(|d| d.starts_with(&resolved)) {
+            tracing::warn!(
+                path = %resolved.display(),
+                "dropping read-only grant that contains a denied path (Landlock cannot deny inside it)"
+            );
+            continue;
+        }
         let flag = if resolved.is_file() {
             "--read-file"
         } else {
