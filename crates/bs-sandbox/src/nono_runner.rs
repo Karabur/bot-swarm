@@ -187,9 +187,9 @@ impl KernelSandboxRunner {
             if let Some(bwrap_path) = find_binary_in_path("bwrap") {
                 return Ok(Self::linux_bwrap(bwrap_path));
             }
-            return Err(SandboxError::UnsupportedPlatform(
+            Err(SandboxError::UnsupportedPlatform(
                 "neither `nono` nor `bwrap` was found on PATH for LinuxLandlock".to_owned(),
-            ));
+            ))
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -854,6 +854,7 @@ fn find_binary_in_path(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use crate::policy::NoopScrubber;
     use anyhow::Result;
     use tempfile::TempDir;
