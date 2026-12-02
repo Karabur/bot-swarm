@@ -7,7 +7,8 @@ use std::sync::Arc;
 use tokio::process::Command;
 
 use crate::policy::{
-    BoxFuture, SandboxError, SandboxRunner, SandboxSpec, SandboxedChild, TextScrubber,
+    BackendCapabilities, BoxFuture, SandboxError, SandboxRunner, SandboxSpec, SandboxedChild,
+    TextScrubber,
 };
 
 /// Default location of `sudo` on macOS and Linux.
@@ -16,7 +17,10 @@ pub const DEFAULT_SUDO_PATH: &str = "/usr/bin/sudo";
 /// Fallback isolation runner executing commands under a dedicated unprivileged POSIX user
 /// via `sudo -n -u <agent_user>`.
 ///
-/// Used when kernel sandboxing (`nono` / Seatbelt / Landlock) is disabled or unsupported on the host.
+/// Chosen only explicitly (`BOT_SWARM_SANDBOX_BACKEND=separate_user`, see
+/// [`crate::select_sandbox_runner`]), never by auto-detection. It enforces no kernel rule
+/// ([`BackendCapabilities::NONE`]), so [`SandboxRunner::spawn`] refuses every spec that needs
+/// one: a blocked network, a deny list, Unix socket or host service filtering.
 #[derive(Debug, Clone)]
 pub struct SeparateUserFallbackRunner {
     agent_user: String,
@@ -48,6 +52,58 @@ impl SeparateUserFallbackRunner {
     /// Returns the configured `sudo` executable path.
     pub fn sudo_path(&self) -> &Path {
         &self.sudo_path
+    }
+
+    /// Checks that this process can run commands as the agent user without a password, and that
+    /// the agent user is a different, unprivileged user.
+    ///
+    /// Runs `sudo -n -u <agent_user> -- id -u` once. Blocking: call it at startup, not on an
+    /// async worker thread in a hot path.
+    pub fn check_sudo_access(&self) -> Result<(), SandboxError> {
+        let user = &self.agent_user;
+        let output = std::process::Command::new(&self.sudo_path)
+            .args(["-n", "-u", user, "--", "id", "-u"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|source| SandboxError::SpawnFailed {
+                program: self.sudo_path.display().to_string(),
+                source,
+            })?;
+        if !output.status.success() {
+            return Err(SandboxError::UnsupportedPlatform(format!(
+                "`sudo -n -u {user}` does not work (exit {:?}): {}. Allow this user to run \
+                 commands as `{user}` without a password",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let agent_uid = parse_uid(&output.stdout).ok_or_else(|| {
+            SandboxError::UnsupportedPlatform(format!(
+                "`sudo -n -u {user} -- id -u` printed no user ID"
+            ))
+        })?;
+        if agent_uid == 0 {
+            return Err(SandboxError::InvalidSpec(format!(
+                "agent user `{user}` is root; use an unprivileged user"
+            )));
+        }
+        let own = std::process::Command::new("id")
+            .arg("-u")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|source| SandboxError::SpawnFailed {
+                program: "id".to_owned(),
+                source,
+            })?;
+        let own_uid = parse_uid(&own.stdout).ok_or_else(|| {
+            SandboxError::UnsupportedPlatform("`id -u` printed no user ID".to_owned())
+        })?;
+        if agent_uid == own_uid {
+            return Err(SandboxError::InvalidSpec(format!(
+                "agent user `{user}` is the user that runs Bot Swarm; use a separate user"
+            )));
+        }
+        Ok(())
     }
 
     /// Constructs the exact `sudo` argument vector (`-n -u <agent_user> -- <program> <args...>`).
@@ -84,6 +140,10 @@ impl SandboxRunner for SeparateUserFallbackRunner {
         "separate_user_fallback"
     }
 
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::NONE
+    }
+
     fn spawn<'a>(
         &'a self,
         spec: &'a SandboxSpec,
@@ -92,6 +152,14 @@ impl SandboxRunner for SeparateUserFallbackRunner {
         scrubber: Arc<dyn TextScrubber>,
     ) -> BoxFuture<'a, Result<SandboxedChild, SandboxError>> {
         Box::pin(async move {
+            // Fail closed on every platform: a separate user never runs with a weaker policy.
+            let gaps = self.capabilities().gaps(spec);
+            if !gaps.is_empty() {
+                return Err(SandboxError::UnsupportedByBackend {
+                    backend: self.name(),
+                    gaps,
+                });
+            }
             let sudo_args = self.build_sudo_args(spec, program, args)?;
             let mut cmd = Command::new(&self.sudo_path);
             if spec.clear_env {
@@ -189,6 +257,10 @@ impl SandboxRunner for DirectUnsandboxedTestRunner {
             Ok(SandboxedChild::from_child(child, scrubber))
         })
     }
+}
+
+fn parse_uid(stdout: &[u8]) -> Option<u32> {
+    String::from_utf8_lossy(stdout).trim().parse().ok()
 }
 
 fn validate_posix_username(user: &str) -> Result<(), SandboxError> {
