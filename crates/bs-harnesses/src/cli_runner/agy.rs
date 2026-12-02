@@ -19,7 +19,10 @@ const MCP_SERVER_NAME: &str = "bot-swarm";
 
 /// Path of agy's global MCP server list under its `HOME`.
 pub fn agy_mcp_config_path(agy_home: &Path) -> PathBuf {
-    agy_home.join(".gemini").join("config").join("mcp_config.json")
+    agy_home
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json")
 }
 
 /// Registers (or with `mcp_sock_path = None`, removes) the Core MCP server in agy's global

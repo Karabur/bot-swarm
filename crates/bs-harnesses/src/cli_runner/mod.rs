@@ -246,7 +246,10 @@ impl AgentRunner for CliHarnessRunner {
             };
             if kind == CliHarnessKind::Agy {
                 if let Some(home) = &self.config.agy_home {
-                    let sock = req.mcp_sock_path.as_deref().filter(|_| req.mcp_token.is_some());
+                    let sock = req
+                        .mcp_sock_path
+                        .as_deref()
+                        .filter(|_| req.mcp_token.is_some());
                     if let Err(err) =
                         agy::write_agy_mcp_config(home, &self.config.bot_swarm_bin, sock)
                     {

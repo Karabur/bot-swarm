@@ -379,3 +379,113 @@ impl SubagentManager {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bs_proto::{NodeId, PolicyCheckContext, SessionId, SessionKind, TriggerProvenance};
+
+    struct AllowAll;
+    impl PolicyGate for AllowAll {
+        fn check(&self, _ctx: &PolicyCheckContext, _action: &PolicyAction) -> PolicyDecision {
+            PolicyDecision::Allow
+        }
+    }
+
+    struct Echo;
+    impl SubagentExecutor for Echo {
+        fn execute<'a>(
+            &'a self,
+            subagent: &'a WorldSubagent,
+            _prompt: &'a str,
+            _events_tx: mpsc::Sender<HarnessEvent>,
+            _cancel: HarnessCancelToken,
+        ) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async move { Ok(subagent.role.clone()) })
+        }
+    }
+
+    fn principal(session_id: &SessionId) -> McpSessionPrincipal {
+        McpSessionPrincipal {
+            node_id: NodeId::new("node_test"),
+            project_id: None,
+            bot_id: None,
+            session_id: session_id.clone(),
+            session_kind: SessionKind::Chat,
+            trigger_provenance: TriggerProvenance::UserInteractive,
+            subagent_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subagent_cannot_reset_its_depth_or_reach_another_session() -> Result<()> {
+        let mgr = SubagentManager::new(Arc::new(AllowAll), Arc::new(Echo));
+        let session = SessionId::new_ulid();
+        let root = principal(&session);
+        let cancel = HarnessCancelToken::new();
+        let (tx, _rx) = mpsc::channel(64);
+
+        let first = mgr
+            .spawn_async(&root, None, "a", "p", &cancel, tx.clone())
+            .await?;
+        let second = mgr
+            .spawn_async(&root, None, "b", "p", &cancel, tx.clone())
+            .await?;
+
+        // A call from subagent `first` without a parent nests under `first`.
+        let mut as_first = root.clone();
+        as_first.subagent_id = Some(first.subagent_id.clone());
+        let nested = mgr
+            .spawn_async(&as_first, None, "c", "p", &cancel, tx.clone())
+            .await?;
+        assert_eq!(nested.depth, 2);
+        assert_eq!(
+            nested.world.parent_subagent_id.as_ref(),
+            Some(&first.subagent_id)
+        );
+
+        // It cannot name a sibling (shallower or unrelated) as parent.
+        let err = mgr
+            .spawn_async(
+                &as_first,
+                Some(second.subagent_id.clone()),
+                "d",
+                "p",
+                &cancel,
+                tx.clone(),
+            )
+            .await
+            .err();
+        assert!(matches!(err, Some(HarnessError::SubagentNotFound(_))));
+
+        // Another session cannot spawn under, see, or cancel this session's subagents.
+        let other_session = SessionId::new_ulid();
+        let other = principal(&other_session);
+        let err = mgr
+            .spawn_async(
+                &other,
+                Some(first.subagent_id.clone()),
+                "e",
+                "p",
+                &cancel,
+                tx.clone(),
+            )
+            .await
+            .err();
+        assert!(matches!(err, Some(HarnessError::SubagentNotFound(_))));
+        assert!(mgr.status_in_session(&other_session, None).is_empty());
+        assert!(!mgr.cancel_in_session(&other_session, &first.subagent_id));
+
+        assert_eq!(
+            first
+                .handle
+                .await
+                .map_err(|e| HarnessError::ToolExecution(e.to_string()))??,
+            "a"
+        );
+        assert_eq!(mgr.status_in_session(&session, None).len(), 3);
+        mgr.end_session(&session);
+        assert!(mgr.status_in_session(&session, None).is_empty());
+        Ok(())
+    }
+}

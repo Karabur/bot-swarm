@@ -536,7 +536,10 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         params: SubagentSpawnParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
         Box::pin(async move {
-            done(async { crate::subagents::mcp_spawn(&self.shared()?, principal, params).await }.await)
+            done(
+                async { crate::subagents::mcp_spawn(&self.shared()?, principal, params).await }
+                    .await,
+            )
         })
     }
 
@@ -546,9 +549,10 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         params: SubagentStatusParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
         Box::pin(async move {
-            done(self.shared().and_then(|shared| {
-                crate::subagents::mcp_status(&shared, principal, params)
-            }))
+            done(
+                self.shared()
+                    .and_then(|shared| crate::subagents::mcp_status(&shared, principal, params)),
+            )
         })
     }
 
@@ -558,9 +562,10 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         params: SubagentCancelParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
         Box::pin(async move {
-            done(self.shared().and_then(|shared| {
-                crate::subagents::mcp_cancel(&shared, principal, params)
-            }))
+            done(
+                self.shared()
+                    .and_then(|shared| crate::subagents::mcp_cancel(&shared, principal, params)),
+            )
         })
     }
 
