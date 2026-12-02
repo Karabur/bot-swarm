@@ -14,9 +14,8 @@ use crate::policy::{
     SandboxedOutput, TextScrubber,
 };
 
-/// Environment variable that selects the sandbox backend explicitly (`seatbelt`, `nono`, or
-/// `separate_user`, see [`crate::select_sandbox_runner`]). Unset: the platform default
-/// ([`KernelSandboxRunner::auto_detect`]).
+/// Environment variable that selects the macOS sandbox backend explicitly (`seatbelt` or
+/// `nono`). Unset: the platform default ([`KernelSandboxRunner::auto_detect`]).
 pub const SANDBOX_BACKEND_ENV: &str = "BOT_SWARM_SANDBOX_BACKEND";
 
 /// `AF_UNIX` socket of the macOS DNS resolver; needed for name lookups when the network is open.
@@ -261,12 +260,6 @@ impl KernelSandboxRunner {
     /// [`Self::auto_detect`] with the value of [`SANDBOX_BACKEND_ENV`] passed in.
     pub(crate) fn auto_detect_for(choice: Option<&str>) -> Result<Self, SandboxError> {
         let choice = normalize_backend_choice(choice);
-        if choice.as_deref() == Some(crate::selection::SEPARATE_USER_BACKEND) {
-            return Err(SandboxError::UnsupportedPlatform(format!(
-                "`{}` is not a kernel sandbox backend; it is chosen by `select_sandbox_runner`",
-                crate::selection::SEPARATE_USER_BACKEND
-            )));
-        }
 
         #[cfg(target_os = "linux")]
         {
@@ -300,7 +293,7 @@ impl KernelSandboxRunner {
                 Some(other) => {
                     return Err(SandboxError::UnsupportedPlatform(format!(
                         "unknown sandbox backend `{other}` in {SANDBOX_BACKEND_ENV} \
-                         (expected `seatbelt`, `nono` or `separate_user`)"
+                         (expected `seatbelt` or `nono`)"
                     )));
                 }
             }

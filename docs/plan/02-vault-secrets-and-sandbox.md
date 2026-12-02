@@ -9,7 +9,7 @@
 > - **T2.2.** Both apps use one `TrackedSecretStore`. Its scrubber is rebuilt after every write and after an unseal, so secrets added while the app runs are scrubbed too. `VaultHttpClient` reads the scrubber on every request.
 > - **T2.3.** There is no second gateway. Bot secrets go through the Phase 10 session gateway (`/<token>/https/<host>/…`). It replaces `{{BS_SECRET:…}}` in headers and the query string, refuses other hosts with 403, and scrubs the answer. `CredentialGatewayServer` stays a library part.
 > - **T2.4.** Not usable for sandboxed agents. Seatbelt refuses to start a setuid program (`sudo`) even with `(allow default)`, and Landlock sets `no_new_privs`. The askpass broker stays a library part. Secrets with `require_per_use_approval` are not given to CLI sessions yet.
-> - **T2.5.** `BOT_SWARM_SANDBOX_BACKEND=separate_user` selects the separate-user runner. It refuses every spec the security kernel builds today (deny list, network modes, socket rules), so it fails closed.
+> - **T2.5.** The separate-user fallback was removed (decided 2026-12-02): the kernel sandbox is the only guard, and a host without one fails closed. On a headless server the whole daemon runs as a dedicated system user instead (`install-service --run-as <user>`), which gives the Unix-permission wall without per-turn `sudo`.
 > - **T2.6.** The desktop app rebuilds a task worktree from the saved session branch, like the headless daemon.
 
 ---
@@ -113,7 +113,7 @@
   2. **`NonoSandboxRunner` (`nono_runner.rs`):**
      - Evaluate the `nono` crate (`crates.io/crates/nono`) / `nono` CLI on macOS (Seatbelt) and Linux (`#[cfg(target_os = "linux")]` Landlock):
      - Construct kernel sandbox profile granting read to system binaries (`/usr`, `/bin`, `/opt/homebrew`, toolchain paths), read/write *only* to `spec.writable_paths` + `/tmp/bs-sess-<id>`, and explicitly denying `spec.denied_paths` (including `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.bot-swarm/packages`, `~/.bot-swarm/vault`, and `.bot-swarm/bots/` config files on macOS Seatbelt).
-  3. **`SeparateUserFallbackRunner` (`fallback_user_runner.rs`):**
+  3. **`SeparateUserFallbackRunner` (`fallback_user_runner.rs`), removed 2026-12-02 (see the status note above):**
      - Clean fallback implementing `SandboxRunner` via `sudo -n -u <unprivileged_agent_user>` + group ACL staging directory if `nono` is disabled or unsupported on a host, selectable in node config (`sandbox_mode = "nono" | "separate_user"`).
 - **Verification:**
   - Automated security test on macOS (`cargo test -p bs-sandbox`):

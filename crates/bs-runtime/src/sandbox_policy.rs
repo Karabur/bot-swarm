@@ -560,7 +560,7 @@ mod tests {
         assert!(is_kernel_sandbox_backend("nono"));
         assert!(is_kernel_sandbox_backend("macos_seatbelt"));
         assert!(!is_kernel_sandbox_backend("direct_unsandboxed_test"));
-        assert!(!is_kernel_sandbox_backend("separate_user_fallback"));
+        assert!(!is_kernel_sandbox_backend("direct_unsandboxed_test"));
     }
 
     #[tokio::test]

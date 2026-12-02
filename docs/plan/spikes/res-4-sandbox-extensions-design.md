@@ -329,7 +329,7 @@ A purely declarative form (manifest only, with a static `[contribute]` table) co
 ### Choices made during implementation
 
 - **Linux:** the backends there cannot filter Unix sockets, host services or loopback-only traffic yet. On Linux the gap is logged on every run and does not block the run. On macOS a gap blocks the run.
-- **Backend setting:** the environment variable `BOT_SWARM_SANDBOX_BACKEND` (`seatbelt`, `nono` or `separate_user`). `separate_user` is an explicit opt-in that needs `BOT_SWARM_SANDBOX_USER` and a password-less `sudo -n -u`. Its capability report is empty, so it refuses every spec that needs a kernel rule, on every platform.
+- **Backend setting:** the environment variable `BOT_SWARM_SANDBOX_BACKEND` (`seatbelt` or `nono`, macOS). The separate-user fallback was removed on 2026-12-02; the kernel sandbox is the only guard.
 - **Temp directory:** the shared `/private/tmp` is not granted. Each session has its own temp directory, and `CLAUDE_CODE_TMPDIR` points `claude` at it.
 - **SSH in proxy mode.** `ssh` cannot use an HTTP proxy. The `ssh` extension adds a `ProxyCommand` helper that opens a tunnel through the gateway's Unix socket, so SSH targets pass the same network rules. The helper is a small Perl script (one process); a shell pipeline could not stop cleanly when the gateway refuses a host. Without `perl`, SSH is not available in proxy mode, and the Bot is told so. A new SSH host then asks twice: once for the network host, once for the use of the key.
 - **Proxy mode keeps the loopback interface open.** A Bot must reach its own local servers (tests do this all the time). So it can also reach other services on 127.0.0.1. The proxy needs the session token, so one session cannot use the proxy of another.

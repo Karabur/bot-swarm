@@ -418,7 +418,7 @@ impl SandboxedChild {
 
 /// Executes commands inside an OS-enforced or fallback isolation boundary.
 pub trait SandboxRunner: Send + Sync {
-    /// Human-readable backend identifier (e.g. `"nono"`, `"macos_seatbelt"`, `"separate_user_fallback"`).
+    /// Human-readable backend identifier (e.g. `"nono"`, `"macos_seatbelt"`, `"direct_unsandboxed_test"`).
     fn name(&self) -> &'static str;
 
     /// What this backend can enforce beyond path grants. Callers use it to explain a refusal

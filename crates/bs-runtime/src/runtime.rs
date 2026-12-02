@@ -11,7 +11,7 @@ use bs_core::{
 use bs_harnesses::{AgentRunner, SubagentManager};
 use bs_mcp::{CoreMcpBackend, McpServer, UdsMcpServer};
 use bs_proto::{NodeId, PolicyGate, SessionId};
-use bs_sandbox::{SandboxRunner, SelectedSandbox};
+use bs_sandbox::{KernelSandboxRunner, SandboxRunner};
 use bs_storage::StorageDb;
 use bs_vault::{SecretLeaseManager, SecretScrubber, VaultHttpClient};
 use std::collections::HashMap;
@@ -25,10 +25,8 @@ pub type ScrubberProvider = Arc<dyn Fn() -> Arc<SecretScrubber> + Send + Sync>;
 /// Which OS sandbox runs CLI harnesses.
 #[derive(Clone)]
 pub enum SandboxChoice {
-    /// Detect the kernel sandbox (`nono` / Seatbelt / Landlock), or use the separate-user
-    /// fallback when `BOT_SWARM_SANDBOX_BACKEND=separate_user` asks for it
-    /// ([`bs_sandbox::select_sandbox_runner`]). If the chosen sandbox is not available, every
-    /// CLI turn fails closed with a user-visible error.
+    /// Detect the kernel sandbox (`nono` / Seatbelt / Landlock). The kernel sandbox is the only
+    /// guard: if it is not available, every CLI turn fails closed with a user-visible error.
     AutoDetect,
     /// Use this runner (tests inject `DirectUnsandboxedTestRunner` or failing runners).
     Runner(Arc<dyn SandboxRunner>),
@@ -197,13 +195,12 @@ impl AgentRuntime {
         let sandbox: std::result::Result<Arc<dyn SandboxRunner>, String> = match deps.sandbox {
             SandboxChoice::Runner(runner) => Ok(runner),
             SandboxChoice::Unavailable(reason) => Err(reason),
-            SandboxChoice::AutoDetect => match bs_sandbox::select_sandbox_runner() {
-                Ok(SelectedSandbox::Kernel(runner)) => Ok(Arc::new(runner.with_nono_profile_dir(
+            SandboxChoice::AutoDetect => match KernelSandboxRunner::auto_detect() {
+                Ok(runner) => Ok(Arc::new(runner.with_nono_profile_dir(
                     crate::sandbox_policy::nono_profile_dir(&config.bot_swarm_home),
                 ))),
-                Ok(SelectedSandbox::SeparateUser(runner)) => Ok(Arc::new(runner)),
                 Err(err) => {
-                    tracing::error!(error = %err, "no OS sandbox available; CLI agent runs are blocked");
+                    tracing::error!(error = %err, "no OS kernel sandbox available; CLI agent runs are blocked");
                     Err(err.to_string())
                 }
             },

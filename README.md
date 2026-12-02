@@ -160,23 +160,22 @@ To set them up:
 
 ### Sandbox backend
 
-To choose the sandbox backend, set the environment variable `BOT_SWARM_SANDBOX_BACKEND` before you start Bot Swarm:
+The OS kernel sandbox is the only guard for agents. If it is not available, agent runs fail; Bot Swarm never runs an agent with a weaker policy.
 
-- Not set, or `seatbelt`: the built-in macOS Seatbelt profile. This is the default on macOS.
-- `nono`: the `nono` CLI. It must be on `PATH`.
-- `separate_user`: agents run as a different OS user, through `sudo -n -u`. Bot Swarm never selects this backend automatically.
+- macOS: the built-in Seatbelt profile. To use the `nono` CLI instead, set `BOT_SWARM_SANDBOX_BACKEND=nono` before you start Bot Swarm (`nono` must be on `PATH`).
+- Linux: `nono` or `bwrap` from `PATH`.
 
-On Linux, Bot Swarm uses `nono` or `bwrap` from `PATH`. Only `separate_user` changes this.
+### Run a headless node as a dedicated user
 
-To use `separate_user`:
+On a server, run the daemon as its own system user. Unix permissions then keep the daemon and every agent it starts out of all other accounts, on top of the kernel sandbox.
 
-1. Create an unprivileged user for the agents. Do not use `root` or your own user.
-2. Let your user run commands as the agent user without a password (a `sudoers` rule).
-3. Set `BOT_SWARM_SANDBOX_USER` to the agent user name.
+1. Create the user and its home, for example `sudo useradd --system --create-home --home-dir /var/lib/bot-swarm botswarm`.
+2. Write a system unit that runs as that user:
 
-Bot Swarm runs `sudo -n -u <user> id -u` at start. If the user name is missing, if `sudo` asks for a password, or if the user is `root` or your own user, every agent run fails with an error.
-
-A separate user cannot block the network, enforce the deny list, or filter Unix sockets. Bot Swarm refuses every run that needs one of these rules. It never runs an agent with a weaker policy. Every agent run needs at least one of these rules now, so this backend refuses all agent runs in this version.
+   ```sh
+   sudo bot-swarm-daemon install-service --home /var/lib/bot-swarm --run-as botswarm
+   sudo systemctl enable --now bot-swarm
+   ```
 
 ## Rollout Roadmap (User-Specified)
 

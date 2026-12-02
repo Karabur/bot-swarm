@@ -13,12 +13,16 @@ use std::path::{Path, PathBuf};
 ///   so `EncryptedFileVault::open` auto-unseals unattended on boot (`T8.3`).
 /// - When `listen_addr` is set, `ExecStart` passes `--listen <addr>` so the service accepts
 ///   pairing, mobile mTLS WebSocket, and peer mTLS connections on that port.
+/// - When `run_as` is set (system units only), the daemon and every agent it starts run as that
+///   dedicated user (`User=` / `Group=`): Unix permissions then keep them out of every other
+///   account, on top of the kernel sandbox.
 pub fn generate_systemd_unit(
     bin_path: &Path,
     home_dir: &Path,
     user_mode: bool,
     enable_systemd_creds: bool,
     listen_addr: Option<&str>,
+    run_as: Option<&str>,
 ) -> String {
     let bin = bin_path.display();
     let home = home_dir.display();
@@ -30,6 +34,11 @@ pub fn generate_systemd_unit(
 
     let listen_arg = listen_addr
         .map(|addr| format!(" --listen {addr}"))
+        .unwrap_or_default();
+
+    let run_as_lines = run_as
+        .filter(|_| !user_mode)
+        .map(|user| format!("User={user}\nGroup={user}\n"))
         .unwrap_or_default();
 
     let cred_line = if enable_systemd_creds {
@@ -48,6 +57,7 @@ pub fn generate_systemd_unit(
          \n\
          [Service]\n\
          Type=simple\n\
+         {run_as_lines}\
          ExecStart={bin} run --home {home}{listen_arg}\n\
          Restart=on-failure\n\
          RestartSec=5\n\
@@ -90,7 +100,11 @@ pub fn write_systemd_unit_file(
     user_mode: bool,
     enable_systemd_creds: bool,
     listen_addr: Option<&str>,
+    run_as: Option<&str>,
 ) -> Result<String> {
+    if let Some(user) = run_as {
+        validate_run_as_user(user, user_mode)?;
+    }
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).with_context(|| {
@@ -107,10 +121,33 @@ pub fn write_systemd_unit_file(
         user_mode,
         enable_systemd_creds,
         listen_addr,
+        run_as,
     );
     fs::write(output_path, content.as_bytes())
         .with_context(|| format!("failed to write systemd unit to {}", output_path.display()))?;
     Ok(content)
+}
+
+/// Checks the dedicated service user: a plain account name, not `root`, system units only.
+pub fn validate_run_as_user(user: &str, user_mode: bool) -> Result<()> {
+    if user_mode {
+        anyhow::bail!("--run-as needs a system unit; leave out --user");
+    }
+    let valid = !user.is_empty()
+        && user.len() <= 32
+        && !user.starts_with('-')
+        && user
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if !valid {
+        anyhow::bail!(
+            "`{user}` is not a valid account name (lower-case letters, digits, `_`, `-`)"
+        );
+    }
+    if user == "root" {
+        anyhow::bail!("the service must not run as root");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -123,7 +160,7 @@ mod tests {
         let bin = Path::new("/usr/local/bin/bot-swarm-daemon");
         let home = Path::new("/var/lib/bot-swarm");
 
-        let standard_user = generate_systemd_unit(bin, home, true, false, None);
+        let standard_user = generate_systemd_unit(bin, home, true, false, None, None);
         assert!(standard_user
             .contains("ExecStart=/usr/local/bin/bot-swarm-daemon run --home /var/lib/bot-swarm"));
         assert!(standard_user.contains("Restart=on-failure"));
@@ -131,7 +168,8 @@ mod tests {
         assert!(standard_user.contains("WantedBy=default.target"));
         assert!(!standard_user.contains("LoadCredentialEncrypted="));
 
-        let system_creds = generate_systemd_unit(bin, home, false, true, Some("0.0.0.0:9443"));
+        let system_creds =
+            generate_systemd_unit(bin, home, false, true, Some("0.0.0.0:9443"), None);
         assert!(system_creds.contains(
             "LoadCredentialEncrypted=bs_vault_key:/var/lib/bot-swarm/vault/bs_vault_key.cred"
         ));
@@ -143,8 +181,24 @@ mod tests {
 
         let tmp = TempDir::new()?;
         let out_path = tmp.path().join("systemd/bot-swarm.service");
-        let written = write_systemd_unit_file(&out_path, bin, home, true, true, None)?;
+        let written = write_systemd_unit_file(&out_path, bin, home, true, true, None, None)?;
         assert_eq!(fs::read_to_string(&out_path)?, written);
+        Ok(())
+    }
+
+    #[test]
+    fn a_system_unit_can_run_as_a_dedicated_user() -> Result<()> {
+        let bin = Path::new("/usr/local/bin/bot-swarm-daemon");
+        let home = Path::new("/var/lib/bot-swarm");
+        let unit = generate_systemd_unit(bin, home, false, false, None, Some("botswarm"));
+        assert!(unit.contains("User=botswarm\nGroup=botswarm\n"), "{unit}");
+        assert!(!generate_systemd_unit(bin, home, false, false, None, None).contains("User="));
+
+        assert!(validate_run_as_user("botswarm", false).is_ok());
+        assert!(validate_run_as_user("root", false).is_err());
+        assert!(validate_run_as_user("bot swarm", false).is_err());
+        assert!(validate_run_as_user("-x", false).is_err());
+        assert!(validate_run_as_user("botswarm", true).is_err());
         Ok(())
     }
 }

@@ -218,6 +218,10 @@ pub struct InstallServiceArgs {
     /// Run the service without a federation listener (no pairing, no remote clients or peers).
     #[arg(long)]
     pub no_listen: bool,
+    /// Run the daemon (and every agent it starts) as this dedicated system user (`User=`).
+    /// Create the user first and give it the Bot Swarm home. System units only.
+    #[arg(long, conflicts_with = "user")]
+    pub run_as: Option<String>,
 }
 
 /// Resolves the effective Bot Swarm home directory from `--home`, `BOT_SWARM_HOME`, or `~/.bot-swarm`.
@@ -410,6 +414,7 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
                 args.user,
                 args.systemd_creds,
                 (!args.no_listen).then_some(args.listen.as_str()),
+                args.run_as.as_deref(),
             )?;
             println!(
                 "Wrote systemd unit to {}:\n{written}",
