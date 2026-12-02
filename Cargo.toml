@@ -5,6 +5,7 @@ members = [
     "crates/bs-storage",
     "crates/bs-vault",
     "crates/bs-sandbox",
+    "crates/bs-security",
     "crates/bs-mcp",
     "crates/bs-harnesses",
     "crates/bs-plugins",
@@ -30,6 +31,7 @@ bs-proto = { path = "crates/bs-proto" }
 bs-storage = { path = "crates/bs-storage" }
 bs-vault = { path = "crates/bs-vault" }
 bs-sandbox = { path = "crates/bs-sandbox" }
+bs-security = { path = "crates/bs-security" }
 bs-mcp = { path = "crates/bs-mcp" }
 bs-harnesses = { path = "crates/bs-harnesses" }
 bs-plugins = { path = "crates/bs-plugins" }

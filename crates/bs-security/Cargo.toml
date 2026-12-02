@@ -1,0 +1,20 @@
+[package]
+name = "bs-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bs-proto.workspace = true
+bs-sandbox.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

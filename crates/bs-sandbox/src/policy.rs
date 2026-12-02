@@ -53,6 +53,15 @@ pub enum SandboxError {
     #[error("nested sandbox initialization not permitted: {0}")]
     NestedSandboxNotPermitted(String),
 
+    /// The backend cannot enforce part of the [`SandboxSpec`]; the run is refused (fail closed).
+    #[error("sandbox backend `{backend}` cannot enforce this policy: {}", gaps.join("; "))]
+    UnsupportedByBackend {
+        /// Backend name ([`SandboxRunner::name`]).
+        backend: &'static str,
+        /// One human-readable line per rule the backend cannot enforce.
+        gaps: Vec<String>,
+    },
+
     /// Spawning the sandboxed child process failed.
     #[error("failed to spawn sandboxed process `{program}`: {source}")]
     SpawnFailed {
@@ -91,6 +100,91 @@ pub struct SandboxSpec {
     /// e.g. provider credentials of the host shell that must not reach an agent.
     #[serde(default)]
     pub env_remove: Vec<String>,
+    /// Start the child with an empty environment: only `env` is passed, nothing is inherited.
+    #[serde(default)]
+    pub clear_env: bool,
+    /// `AF_UNIX` sockets the child may connect to. Every other socket is denied, even when
+    /// `allow_network` is true (the Docker socket and the user's ssh-agent are such sockets).
+    #[serde(default)]
+    pub unix_socket_connect: Vec<PathBuf>,
+    /// Directories in which the child may create and use its own `AF_UNIX` sockets.
+    #[serde(default)]
+    pub unix_socket_dirs: Vec<PathBuf>,
+    /// Paths the child may read but never write, even inside a writable path.
+    #[serde(default)]
+    pub write_denied_paths: Vec<PathBuf>,
+    /// Host services the child may use. All are off by default.
+    #[serde(default)]
+    pub host_services: HostServices,
+}
+
+/// Host services outside the filesystem and the network that a sandboxed child may use.
+///
+/// Backend-neutral: Seatbelt maps each switch to mach-service rules; other backends map them
+/// their own way or report that they cannot ([`BackendCapabilities::filters_host_services`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostServices {
+    /// Read and write the user's clipboard.
+    #[serde(default)]
+    pub clipboard: bool,
+    /// Talk to the user's Keychain / security daemon.
+    #[serde(default)]
+    pub keychain: bool,
+}
+
+impl HostServices {
+    /// Every host service allowed (the behaviour before host services were filtered).
+    pub const ALL: Self = Self {
+        clipboard: true,
+        keychain: true,
+    };
+}
+
+/// What a sandbox backend can enforce beyond plain read/write path grants.
+///
+/// A backend must refuse a [`SandboxSpec`] that needs a rule it cannot enforce
+/// ([`BackendCapabilities::gaps`]); silently running with a weaker policy is never acceptable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendCapabilities {
+    /// Limits `AF_UNIX` connections to the listed sockets while the network is open.
+    pub filters_unix_sockets: bool,
+    /// Enforces [`SandboxSpec::host_services`].
+    pub filters_host_services: bool,
+    /// Enforces [`SandboxSpec::write_denied_paths`] inside writable paths.
+    pub write_denies_inside_grants: bool,
+}
+
+impl BackendCapabilities {
+    /// Every rule of [`SandboxSpec`] is enforced.
+    pub const FULL: Self = Self {
+        filters_unix_sockets: true,
+        filters_host_services: true,
+        write_denies_inside_grants: true,
+    };
+    /// Only path grants, the deny list and the network on/off switch are enforced.
+    pub const BASIC: Self = Self {
+        filters_unix_sockets: false,
+        filters_host_services: false,
+        write_denies_inside_grants: false,
+    };
+
+    /// Rules of `spec` that this backend cannot enforce (empty when the spec is fully covered).
+    pub fn gaps(&self, spec: &SandboxSpec) -> Vec<String> {
+        let mut gaps = Vec::new();
+        if spec.allow_network && !self.filters_unix_sockets {
+            gaps.push(
+                "cannot limit Unix sockets while the network is open (Docker socket, ssh-agent)"
+                    .to_owned(),
+            );
+        }
+        if spec.host_services != HostServices::ALL && !self.filters_host_services {
+            gaps.push("cannot block host services (clipboard, Keychain)".to_owned());
+        }
+        if !spec.write_denied_paths.is_empty() && !self.write_denies_inside_grants {
+            gaps.push("cannot make a path read-only inside a writable path".to_owned());
+        }
+        gaps
+    }
 }
 
 impl SandboxSpec {
@@ -104,6 +198,11 @@ impl SandboxSpec {
             allow_network: false,
             env: HashMap::new(),
             env_remove: Vec::new(),
+            clear_env: false,
+            unix_socket_connect: Vec::new(),
+            unix_socket_dirs: Vec::new(),
+            write_denied_paths: Vec::new(),
+            host_services: HostServices::default(),
         }
     }
 
@@ -285,6 +384,12 @@ impl SandboxedChild {
 pub trait SandboxRunner: Send + Sync {
     /// Human-readable backend identifier (e.g. `"nono"`, `"macos_seatbelt"`, `"separate_user_fallback"`).
     fn name(&self) -> &'static str;
+
+    /// What this backend can enforce beyond path grants. Callers use it to explain a refusal
+    /// before a run; kernel backends also check it at spawn time and fail closed.
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::BASIC
+    }
 
     /// Spawns `program` with `args` under `spec`, wrapping child streams in `scrubber`.
     fn spawn<'a>(

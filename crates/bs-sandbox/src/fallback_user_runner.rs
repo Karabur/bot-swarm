@@ -94,6 +94,9 @@ impl SandboxRunner for SeparateUserFallbackRunner {
         Box::pin(async move {
             let sudo_args = self.build_sudo_args(spec, program, args)?;
             let mut cmd = Command::new(&self.sudo_path);
+            if spec.clear_env {
+                cmd.env_clear();
+            }
             for key in &spec.env_remove {
                 cmd.env_remove(key);
             }
@@ -165,6 +168,9 @@ impl SandboxRunner for DirectUnsandboxedTestRunner {
             }
 
             let mut cmd = Command::new(program);
+            if spec.clear_env {
+                cmd.env_clear();
+            }
             for key in &spec.env_remove {
                 cmd.env_remove(key);
             }

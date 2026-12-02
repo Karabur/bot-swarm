@@ -666,6 +666,7 @@ dependencies = [
  "bs-mcp",
  "bs-proto",
  "bs-sandbox",
+ "bs-security",
  "bs-storage",
  "bs-vault",
  "chrono",
@@ -694,6 +695,20 @@ dependencies = [
  "tokio",
  "tracing",
  "ulid",
+]
+
+[[package]]
+name = "bs-security"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bs-proto",
+ "bs-sandbox",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -176,6 +176,14 @@ pub struct TurnRequest {
     pub extra_readable_paths: Vec<PathBuf>,
     /// Extra read/write paths granted to sandboxed CLI harnesses (e.g. `~/.claude` state).
     pub extra_writable_paths: Vec<PathBuf>,
+    /// Paths that stay readable but can never be written, even inside a writable path.
+    pub write_denied_paths: Vec<PathBuf>,
+    /// `AF_UNIX` sockets the sandboxed CLI may connect to. Every other socket is denied.
+    pub unix_socket_connect: Vec<PathBuf>,
+    /// Directories in which the sandboxed CLI may create its own `AF_UNIX` sockets.
+    pub unix_socket_dirs: Vec<PathBuf>,
+    /// Start the CLI with an empty environment: only `extra_env` (and the MCP variables) pass.
+    pub clear_env: bool,
     /// Whether sandboxed subprocesses may access the network.
     pub allow_network_in_sandbox: bool,
     /// Safety cap on sequential tool-calling iterations in a single turn.
@@ -208,6 +216,10 @@ impl TurnRequest {
             denied_paths: Vec::new(),
             extra_readable_paths: Vec::new(),
             extra_writable_paths: Vec::new(),
+            write_denied_paths: Vec::new(),
+            unix_socket_connect: Vec::new(),
+            unix_socket_dirs: Vec::new(),
+            clear_env: false,
             allow_network_in_sandbox: false,
             max_tool_turns: 16,
         }

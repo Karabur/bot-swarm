@@ -14,6 +14,7 @@ bs-harnesses.workspace = true
 bs-mcp.workspace = true
 bs-proto.workspace = true
 bs-sandbox.workspace = true
+bs-security.workspace = true
 bs-storage.workspace = true
 bs-vault.workspace = true
 chrono.workspace = true

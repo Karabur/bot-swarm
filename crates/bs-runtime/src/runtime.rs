@@ -81,6 +81,8 @@ pub(crate) struct RuntimeShared {
     pub scrubber: ScrubberProvider,
     /// Kernel sandbox, or the reason it is unavailable (fail closed).
     pub sandbox: std::result::Result<Arc<dyn SandboxRunner>, String>,
+    /// The security layer: closed base profile plus sandbox extensions, applied to every CLI turn.
+    pub security: Arc<bs_security::SecurityKernel>,
     pub api: Option<ApiHarnessDeps>,
     pub runner_override: Option<Arc<dyn AgentRunner>>,
     pub providers: Option<Arc<ProviderAuth>>,
@@ -170,8 +172,15 @@ impl AgentRuntime {
             },
         };
 
+        let security = Arc::new(bs_security::SecurityKernel::with_builtin_extensions(
+            Arc::new(bs_security::SystemExtensionHost::new(
+                config.search_path.clone(),
+            )),
+        ));
+
         let shared = Arc::new(RuntimeShared {
             config,
+            security,
             node_id: deps.node_id,
             db: deps.db,
             world_hub: deps.world_hub,

@@ -324,6 +324,13 @@ async fn plan_turn(
         )
         .await
         .map_err(Blocked)?;
+        // Last step: the security layer sees the complete deny list and closes everything that
+        // no extension opened.
+        apply_security_layer(
+            shared,
+            &mut request,
+            bot.as_ref().map(|b| b.manifest.name.as_str()),
+        )?;
         return Ok(TurnPlan {
             harness,
             runner,
@@ -576,6 +583,66 @@ async fn plan_cli(
         request.extra_env.extend(cred.env);
     }
     Ok(runner)
+}
+
+/// Runs the security kernel over a planned CLI turn.
+///
+/// The kernel takes the grants the runtime computed, starts from a closed base profile (empty
+/// environment, no Unix socket except Core's own, no host service), lets the enabled sandbox
+/// extensions open what their tool needs, and writes the result back into the request.
+fn apply_security_layer(
+    shared: &RuntimeShared,
+    request: &mut TurnRequest,
+    bot_name: Option<&str>,
+) -> std::result::Result<(), Blocked> {
+    let config = &shared.config;
+    let session_tmp = config
+        .session_tmp_root
+        .join(request.principal.session_id.as_str());
+    let ctx = bs_security::SessionSecurityContext {
+        session_id: request.principal.session_id.clone(),
+        session_kind: request.principal.session_kind,
+        bot_id: request.principal.bot_id.clone(),
+        bot_name: bot_name.map(ToOwned::to_owned),
+        project_id: request.principal.project_id.clone(),
+        workspace_root: request.workspace_root.clone(),
+        session_dir: bs_security::SecurityKernel::session_dir(&session_tmp),
+    };
+    let base = bs_security::BaseGrants {
+        readable: std::mem::take(&mut request.extra_readable_paths),
+        writable: std::mem::take(&mut request.extra_writable_paths),
+        denied: std::mem::take(&mut request.denied_paths),
+        env: std::mem::take(&mut request.extra_env).into_iter().collect(),
+        session_tmp,
+        core_sockets: config.mcp_socket_path.iter().cloned().collect(),
+    };
+    // Every built-in extension is on. Per-Bot and per-project switches come with Settings.
+    let plan = shared
+        .security
+        .plan_session(&ctx, base, &|_| true)
+        .map_err(|e| Blocked(format!("Agent run blocked by the security layer: {e}")))?;
+    for skipped in &plan.skipped_extensions {
+        tracing::debug!(extension = %skipped.id, reason = %skipped.reason, "sandbox extension skipped");
+    }
+
+    request.extra_readable_paths = dedup_paths(plan.readable);
+    request.extra_writable_paths = dedup_paths(plan.writable);
+    request.denied_paths = dedup_paths(plan.denied);
+    request.write_denied_paths = dedup_paths(plan.write_denied);
+    request.unix_socket_connect = dedup_paths(plan.unix_socket_connect);
+    request.unix_socket_dirs = dedup_paths(plan.unix_socket_dirs);
+    request.extra_env = plan.env.into_iter().collect();
+    // The plan's environment is complete: nothing is inherited from the app's own environment.
+    request.clear_env = true;
+    request.env_remove.clear();
+    if !plan.preamble.is_empty() {
+        if !request.system_preamble.is_empty() {
+            request.system_preamble.push_str("\n\n");
+        }
+        request.system_preamble.push_str("## Sandbox\n");
+        request.system_preamble.push_str(&plan.preamble);
+    }
+    Ok(())
 }
 
 /// The app-owned credential for a CLI turn, or the user-facing reason the turn cannot run.

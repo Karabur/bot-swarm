@@ -12,10 +12,10 @@ pub use nono_runner::{
     is_nested_seatbelt_eperm, KernelSandboxBackend, KernelSandboxRunner, LandlockRulesetSpec,
     LinuxLandlockDriver, LinuxLandlockProfile, NonoRunProfile, SandboxInvocation,
     LINUX_LANDLOCK_ABI_VERSION, LINUX_SESSION_TMP_PATTERN, LINUX_SYSTEM_RO_PATHS,
-    NONO_BASE_PROFILE,
+    NONO_BASE_PROFILE, SANDBOX_BACKEND_ENV,
 };
 pub use policy::{
-    new_sandbox_run_id, BoxFuture, NoopScrubber, SandboxError, SandboxRunner, SandboxSpec,
-    SandboxedChild, SandboxedOutput, ScrubbedReader, TextScrubber,
+    new_sandbox_run_id, BackendCapabilities, BoxFuture, HostServices, NoopScrubber, SandboxError,
+    SandboxRunner, SandboxSpec, SandboxedChild, SandboxedOutput, ScrubbedReader, TextScrubber,
 };
 pub use worktree::{MergeOutcome, TaskWorktree, WorktreeError, WorktreeManager, WorktreeSummary};

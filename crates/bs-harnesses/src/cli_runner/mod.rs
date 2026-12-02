@@ -249,6 +249,13 @@ impl AgentRunner for CliHarnessRunner {
             spec.writable_paths
                 .extend(req.extra_writable_paths.iter().cloned());
             spec.denied_paths.extend(req.denied_paths.iter().cloned());
+            spec.write_denied_paths
+                .extend(req.write_denied_paths.iter().cloned());
+            spec.unix_socket_connect
+                .extend(req.unix_socket_connect.iter().cloned());
+            spec.unix_socket_dirs
+                .extend(req.unix_socket_dirs.iter().cloned());
+            spec.clear_env = req.clear_env;
             spec.allow_network = req.allow_network_in_sandbox;
             spec.env
                 .extend(req.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));

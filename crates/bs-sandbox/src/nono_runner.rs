@@ -10,9 +10,26 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::policy::{
-    BoxFuture, SandboxError, SandboxRunner, SandboxSpec, SandboxedChild, SandboxedOutput,
-    TextScrubber,
+    BackendCapabilities, BoxFuture, SandboxError, SandboxRunner, SandboxSpec, SandboxedChild,
+    SandboxedOutput, TextScrubber,
 };
+
+/// Environment variable that selects the kernel sandbox backend explicitly
+/// (`seatbelt`, `nono`, `bwrap`). Unset: the platform default ([`KernelSandboxRunner::auto_detect`]).
+pub const SANDBOX_BACKEND_ENV: &str = "BOT_SWARM_SANDBOX_BACKEND";
+
+/// `AF_UNIX` socket of the macOS DNS resolver; needed for name lookups when the network is open.
+const MACOS_MDNS_RESPONDER_SOCKET: &str = "/private/var/run/mDNSResponder";
+
+/// Mach services that give access to the user's clipboard.
+const MACOS_CLIPBOARD_SERVICES: &[&str] = &["com.apple.pasteboard.1"];
+
+/// Mach services that give access to the user's Keychain and security prompts.
+const MACOS_KEYCHAIN_SERVICES: &[&str] = &[
+    "com.apple.SecurityServer",
+    "com.apple.securityd.xpc",
+    "com.apple.security.agent",
+];
 
 /// Default location of the built-in macOS Seatbelt profile executor.
 pub const MACOS_SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
@@ -142,6 +159,8 @@ pub struct KernelSandboxRunner {
     backend: KernelSandboxBackend,
     /// Private directory for per-run `nono` profiles (always denied inside the sandbox).
     nono_profile_dir: PathBuf,
+    /// Refuse a spec that the backend cannot enforce in full ([`BackendCapabilities::gaps`]).
+    enforce_capabilities: bool,
 }
 
 /// Default directory for per-run `nono` profiles when the caller does not set one.
@@ -155,7 +174,17 @@ impl KernelSandboxRunner {
         Self {
             backend,
             nono_profile_dir: default_nono_profile_dir(),
+            // Linux backends cannot filter Unix sockets or host services yet (Phase 8). There
+            // the gap is logged on every run instead of blocking every run.
+            enforce_capabilities: !cfg!(target_os = "linux"),
         }
+    }
+
+    /// Sets whether a spec with rules this backend cannot enforce is refused (`true`) or run
+    /// with a logged warning (`false`).
+    pub fn with_capability_enforcement(mut self, enforce: bool) -> Self {
+        self.enforce_capabilities = enforce;
+        self
     }
 
     /// Stores per-run `nono` profiles in `dir` (created `0700` on first spawn).
@@ -221,7 +250,8 @@ impl KernelSandboxRunner {
     ///
     /// - On Linux (`#[cfg(target_os = "linux")]`): prefers `nono` on `PATH`, then `bwrap` on `PATH`
     ///   with [`KernelSandboxBackend::LinuxLandlock`].
-    /// - On macOS: prefers `nono` on `PATH`, falling back to built-in `/usr/bin/sandbox-exec`.
+    /// - On macOS: the built-in `/usr/bin/sandbox-exec` Seatbelt backend. `nono` is used only
+    ///   when [`SANDBOX_BACKEND_ENV`] is set to `nono`.
     pub fn auto_detect() -> Result<Self, SandboxError> {
         #[cfg(target_os = "linux")]
         {
@@ -238,8 +268,29 @@ impl KernelSandboxRunner {
 
         #[cfg(not(target_os = "linux"))]
         {
-            if let Some(nono_path) = find_binary_in_path("nono") {
-                return Ok(Self::nono_cli(nono_path));
+            // The backend is an explicit choice, never a side effect of `PATH`: the built-in
+            // Seatbelt generator is the macOS default; `nono` runs only when asked for.
+            let choice = std::env::var(SANDBOX_BACKEND_ENV)
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty());
+            match choice.as_deref() {
+                Some("nono") => {
+                    return find_binary_in_path("nono")
+                        .map(Self::nono_cli)
+                        .ok_or_else(|| {
+                            SandboxError::BinaryNotFound(format!(
+                                "`nono` (requested by {SANDBOX_BACKEND_ENV}) was not found on PATH"
+                            ))
+                        });
+                }
+                Some("seatbelt") | None => {}
+                Some(other) => {
+                    return Err(SandboxError::UnsupportedPlatform(format!(
+                        "unknown sandbox backend `{other}` in {SANDBOX_BACKEND_ENV} \
+                         (expected `seatbelt` or `nono`)"
+                    )));
+                }
             }
 
             #[cfg(target_os = "macos")]
@@ -253,7 +304,7 @@ impl KernelSandboxRunner {
             }
 
             Err(SandboxError::UnsupportedPlatform(
-                "neither `nono` on PATH nor `/usr/bin/sandbox-exec` was found".to_owned(),
+                "`/usr/bin/sandbox-exec` was not found".to_owned(),
             ))
         }
     }
@@ -415,6 +466,17 @@ impl SandboxRunner for KernelSandboxRunner {
         }
     }
 
+    fn capabilities(&self) -> BackendCapabilities {
+        match &self.backend {
+            #[cfg(target_os = "macos")]
+            KernelSandboxBackend::MacOsSeatbelt { .. } => BackendCapabilities::FULL,
+            // `nono run` flags and the per-run profile carry grants and the deny list only.
+            KernelSandboxBackend::NonoCli { .. } | KernelSandboxBackend::LinuxLandlock { .. } => {
+                BackendCapabilities::BASIC
+            }
+        }
+    }
+
     fn spawn<'a>(
         &'a self,
         spec: &'a SandboxSpec,
@@ -423,12 +485,29 @@ impl SandboxRunner for KernelSandboxRunner {
         scrubber: Arc<dyn TextScrubber>,
     ) -> BoxFuture<'a, Result<SandboxedChild, SandboxError>> {
         Box::pin(async move {
+            let gaps = self.capabilities().gaps(spec);
+            if !gaps.is_empty() {
+                if self.enforce_capabilities {
+                    return Err(SandboxError::UnsupportedByBackend {
+                        backend: self.name(),
+                        gaps,
+                    });
+                }
+                tracing::warn!(
+                    backend = self.name(),
+                    gaps = %gaps.join("; "),
+                    "sandbox backend cannot enforce part of the policy; running with the gap"
+                );
+            }
             let invocation = self.build_invocation(spec, program, args)?;
             let profile_guard = match &invocation.nono_profile {
                 Some(profile) => Some(write_nono_profile(profile).await?),
                 None => None,
             };
             let mut cmd = Command::new(&invocation.executable);
+            if spec.clear_env {
+                cmd.env_clear();
+            }
             for key in &invocation.env_remove {
                 cmd.env_remove(key);
             }
@@ -539,9 +618,26 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxEr
         "(allow mach-lookup)".to_owned(),
         "(allow ipc-posix-shm*)".to_owned(),
         "(allow file-read-metadata)".to_owned(),
-        String::new(),
-        ";; System runtime, shared libraries, and toolchain binaries (read-only)".to_owned(),
     ];
+    // Host services are off unless the spec turns them on (last matching rule wins).
+    let mut denied_services: Vec<&str> = Vec::new();
+    if !spec.host_services.clipboard {
+        denied_services.extend(MACOS_CLIPBOARD_SERVICES);
+    }
+    if !spec.host_services.keychain {
+        denied_services.extend(MACOS_KEYCHAIN_SERVICES);
+    }
+    if !denied_services.is_empty() {
+        let names = denied_services
+            .iter()
+            .map(|name| format!("(global-name \"{name}\")"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(format!("(deny mach-lookup {names})"));
+    }
+    lines.push(String::new());
+    lines
+        .push(";; System runtime, shared libraries, and toolchain binaries (read-only)".to_owned());
     let system_ro_subpaths = [
         "/System",
         "/usr/lib",
@@ -571,11 +667,42 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxEr
     lines.push("(allow file-read* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\") (regex #\"^/dev/fd/\"))".to_owned());
     lines.push(String::new());
 
+    // IP traffic and Unix sockets are separate grants: `(allow network*)` would also open
+    // every `AF_UNIX` socket on the machine (Docker, the user's ssh-agent), which file rules
+    // cannot close because `connect()` is not a file operation.
     lines.push(";; Network policy".to_owned());
     if spec.allow_network {
-        lines.push("(allow network*)".to_owned());
+        lines.push("(allow network-outbound (remote ip \"*:*\"))".to_owned());
+        lines.push("(allow network-inbound (local ip \"*:*\"))".to_owned());
+        lines.push("(allow network-bind (local ip \"*:*\"))".to_owned());
+        lines.push(format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{MACOS_MDNS_RESPONDER_SOCKET}\")))"
+        ));
     } else {
         lines.push("(deny network*)".to_owned());
+    }
+    let mut socket_set = BTreeSet::new();
+    for p in &spec.unix_socket_connect {
+        socket_set.insert(resolve_against_cwd(&spec.cwd, p));
+    }
+    for p in &socket_set {
+        let escaped = escape_sbpl_path(p)?;
+        lines.push(format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))"
+        ));
+    }
+    let mut socket_dir_set = BTreeSet::new();
+    for p in &spec.unix_socket_dirs {
+        socket_dir_set.insert(resolve_against_cwd(&spec.cwd, p));
+    }
+    for p in &socket_dir_set {
+        let escaped = escape_sbpl_path(p)?;
+        lines.push(format!(
+            "(allow network-bind network-inbound (local unix-socket (subpath \"{escaped}\")))"
+        ));
+        lines.push(format!(
+            "(allow network-outbound (remote unix-socket (subpath \"{escaped}\")))"
+        ));
     }
     lines.push(String::new());
 
@@ -624,6 +751,14 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxEr
         lines.push(format!(
             "(deny file-read* file-read-metadata file-write* (subpath \"{escaped}\"))"
         ));
+    }
+    let mut write_denied_set = BTreeSet::new();
+    for p in &spec.write_denied_paths {
+        write_denied_set.insert(resolve_against_cwd(&spec.cwd, p));
+    }
+    for p in &write_denied_set {
+        let escaped = escape_sbpl_path(p)?;
+        lines.push(format!("(deny file-write* (subpath \"{escaped}\"))"));
     }
 
     Ok(lines.join("\n"))
@@ -741,6 +876,17 @@ pub fn build_nono_cli_args(
             "--allow"
         };
         nono_args.push(flag.to_owned());
+        nono_args.push(resolved.to_string_lossy().into_owned());
+    }
+
+    for p in &spec.unix_socket_connect {
+        let resolved = resolve_against_cwd(&spec.cwd, p);
+        nono_args.push("--allow-unix-socket".to_owned());
+        nono_args.push(resolved.to_string_lossy().into_owned());
+    }
+    for p in &spec.unix_socket_dirs {
+        let resolved = resolve_against_cwd(&spec.cwd, p);
+        nono_args.push("--allow-unix-socket-subtree-bind".to_owned());
         nono_args.push(resolved.to_string_lossy().into_owned());
     }
 
@@ -1080,7 +1226,7 @@ mod tests {
 
         assert!(sbpl.contains("(deny default)"));
         assert!(sbpl.contains("(deny network*)"));
-        assert!(!sbpl.contains("(allow network*)"));
+        assert!(!sbpl.contains("(allow network"));
         assert!(sbpl.contains("(allow file-write* (literal \"/dev/null\"))"));
         // dyld needs to list `/` itself; the grant must stay a literal, never a subpath.
         assert!(sbpl.contains("(allow file-read-data (literal \"/\"))"));
@@ -1114,11 +1260,178 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("missing deny rule"))?;
         assert!(deny_pos > allow_pos);
 
-        // Enabling network switches to (allow network*).
+        // Enabling the network opens IP traffic only: never the blanket `(allow network*)`,
+        // which would also open every Unix socket on the machine.
         spec.allow_network = true;
         let net_sbpl = generate_seatbelt_profile(&spec)?;
-        assert!(net_sbpl.contains("(allow network*)"));
+        assert!(net_sbpl.contains("(allow network-outbound (remote ip \"*:*\"))"));
+        assert!(net_sbpl.contains("mDNSResponder"));
+        assert!(!net_sbpl.contains("(allow network*)"));
         assert!(!net_sbpl.contains("(deny network*)"));
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_lists_unix_sockets_host_services_and_write_denies() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(worktree.join(".git/hooks"))?;
+        let canon = canonicalize_best_effort(&worktree);
+
+        let mut spec = SandboxSpec::new(&worktree);
+        spec.writable_paths.push(worktree.clone());
+        spec.allow_network = true;
+        let closed = generate_seatbelt_profile(&spec)?;
+        assert!(closed.contains("(global-name \"com.apple.pasteboard.1\")"));
+        assert!(closed.contains("(global-name \"com.apple.SecurityServer\")"));
+        assert_eq!(
+            closed.matches("unix-socket").count(),
+            1,
+            "only the DNS resolver socket is reachable by default"
+        );
+
+        spec.unix_socket_connect.push(worktree.join("broker.sock"));
+        spec.unix_socket_dirs.push(worktree.clone());
+        spec.write_denied_paths.push(worktree.join(".git/hooks"));
+        spec.host_services = crate::policy::HostServices::ALL;
+        let open = generate_seatbelt_profile(&spec)?;
+        assert!(open.contains(&format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{}/broker.sock\")))",
+            canon.display()
+        )));
+        assert!(open.contains(&format!(
+            "(allow network-bind network-inbound (local unix-socket (subpath \"{}\")))",
+            canon.display()
+        )));
+        assert!(open.contains(&format!(
+            "(deny file-write* (subpath \"{}/.git/hooks\"))",
+            canon.display()
+        )));
+        assert!(!open.contains("(deny mach-lookup"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn backend_that_cannot_enforce_the_spec_refuses_to_spawn() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let mut spec = SandboxSpec::new(tmp.path());
+        spec.allow_network = true;
+        // The capability check runs before anything is executed, so the binary need not exist.
+        let runner =
+            KernelSandboxRunner::nono_cli("/nonexistent/nono").with_capability_enforcement(true);
+        let scrubber: Arc<dyn TextScrubber> = Arc::new(crate::policy::NoopScrubber);
+        let err = match runner
+            .spawn(&spec, Path::new("/bin/echo"), &[], scrubber)
+            .await
+        {
+            Ok(_) => anyhow::bail!("a backend with capability gaps must not spawn"),
+            Err(err) => err,
+        };
+        match err {
+            SandboxError::UnsupportedByBackend { backend, gaps } => {
+                assert_eq!(backend, "nono");
+                assert!(gaps.iter().any(|g| g.contains("Unix sockets")));
+                assert!(gaps.iter().any(|g| g.contains("host services")));
+            }
+            other => anyhow::bail!("unexpected error: {other}"),
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_filters_unix_sockets_write_denies_and_environment() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let worktree = tmp.path().join("worktree");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(worktree.join(".git/hooks"))?;
+        std::fs::create_dir_all(&outside)?;
+        std::fs::write(worktree.join(".git/config"), "[core]\n")?;
+        let listed = outside.join("listed.sock");
+        let unlisted = outside.join("unlisted.sock");
+        // Accept and close at once, so a client that connects sees end-of-file and exits.
+        for sock in [&listed, &unlisted] {
+            let listener = tokio::net::UnixListener::bind(sock)?;
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    drop(stream);
+                }
+            });
+        }
+
+        let mut spec = SandboxSpec::new(&worktree);
+        spec.writable_paths.push(worktree.clone());
+        spec.allow_network = true;
+        spec.clear_env = true;
+        spec.env.insert("BS_MARKER".to_owned(), "kept".to_owned());
+        spec.unix_socket_connect.push(listed.clone());
+        spec.write_denied_paths.push(worktree.join(".git/hooks"));
+        spec.write_denied_paths.push(worktree.join(".git/config"));
+
+        let runner = KernelSandboxRunner::macos_seatbelt()?;
+        let scrubber: Arc<dyn TextScrubber> = Arc::new(NoopScrubber);
+        let sh = |script: String| {
+            let runner = runner.clone();
+            let spec = spec.clone();
+            let scrubber = Arc::clone(&scrubber);
+            async move {
+                runner
+                    .run_captured(
+                        &spec,
+                        Path::new("/bin/sh"),
+                        &["-c".to_owned(), script],
+                        scrubber,
+                    )
+                    .await
+            }
+        };
+
+        let probe = sh("echo ok".to_owned()).await?;
+        if is_nested_seatbelt_eperm(&probe) {
+            eprintln!("skipping: running inside an outer Seatbelt sandbox");
+            return Ok(());
+        }
+        assert_eq!(probe.exit_code, Some(0), "stderr: {}", probe.stderr);
+
+        let connect = |sock: &Path| format!("/usr/bin/nc -w 3 -U '{}' < /dev/null", sock.display());
+        let ok = sh(connect(&listed)).await?;
+        assert_eq!(
+            ok.exit_code,
+            Some(0),
+            "listed socket must connect: {}",
+            ok.stderr
+        );
+        let blocked = sh(connect(&unlisted)).await?;
+        assert_ne!(
+            blocked.exit_code,
+            Some(0),
+            "unlisted socket must be blocked"
+        );
+
+        let write_cfg = sh("echo x >> .git/config".to_owned()).await?;
+        assert_ne!(
+            write_cfg.exit_code,
+            Some(0),
+            ".git/config must be read-only"
+        );
+        let write_hook = sh("echo x > .git/hooks/pre-commit".to_owned()).await?;
+        assert_ne!(
+            write_hook.exit_code,
+            Some(0),
+            ".git/hooks must be read-only"
+        );
+        let normal = sh("cat .git/config > /dev/null && echo x > file.txt".to_owned()).await?;
+        assert_eq!(normal.exit_code, Some(0), "stderr: {}", normal.stderr);
+
+        let env = sh("/usr/bin/env".to_owned()).await?;
+        assert!(env.stdout.contains("BS_MARKER=kept"));
+        assert!(
+            !env.stdout
+                .lines()
+                .any(|l| l.starts_with("HOME=") || l.starts_with("USER=")),
+            "inherited variables must not reach the child: {}",
+            env.stdout
+        );
         Ok(())
     }
 
@@ -1441,7 +1754,10 @@ mod tests {
             return Ok(());
         };
         let profiles = TempDir::new()?;
-        let runner = KernelSandboxRunner::nono_cli(nono).with_nono_profile_dir(profiles.path());
+        // This test covers the deny list only; nono cannot enforce the other rules of the spec.
+        let runner = KernelSandboxRunner::nono_cli(nono)
+            .with_nono_profile_dir(profiles.path())
+            .with_capability_enforcement(false);
         if assert_denied_paths_inside_grant_are_blocked(&runner).await? {
             // Per-run profiles are removed once the child finishes.
             let leftover = std::fs::read_dir(profiles.path())?.count();

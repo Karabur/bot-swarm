@@ -776,11 +776,13 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"cla
     assert_eq!(second.output_text, "resumed reply");
 
     let argv = std::fs::read_to_string(&argv_log)?;
-    let lines: Vec<&str> = argv.lines().collect();
-    assert_eq!(lines.len(), 2);
-    assert!(lines[0].contains("-p --verbose --output-format stream-json --mcp-config"));
-    assert!(!lines[0].contains("--resume"));
-    assert!(lines[1].contains("--resume claude_sess_1"));
+    // The system preamble is an argument and may span several lines, so split the log by
+    // invocation, not by line.
+    let calls: Vec<&str> = argv.split("-p --verbose").skip(1).collect();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].contains("--output-format stream-json --mcp-config"));
+    assert!(!calls[0].contains("--resume"));
+    assert!(calls[1].contains("--resume claude_sess_1"));
 
     let rec = env
         .db
@@ -1365,9 +1367,6 @@ async fn fake_claude_runs_under_auto_detected_kernel_sandbox() -> Result<()> {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-#[ignore = "built-in Seatbelt currently kills sandboxed children with a signal on this macOS \
-            version (same failure as bs-sandbox `macos_seatbelt_enforces_rules_*`); being fixed \
-            separately in bs-sandbox"]
 async fn fake_claude_runs_under_builtin_macos_seatbelt() -> Result<()> {
     match bs_sandbox::KernelSandboxRunner::macos_seatbelt() {
         Ok(runner) => {
