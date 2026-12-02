@@ -303,6 +303,13 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::config_trust_list_pending,
             ipc_commands::config_trust_resolve,
             ipc_commands::audit_log_query,
+            ipc_commands::providers_status,
+            ipc_commands::providers_begin_sign_in,
+            ipc_commands::providers_submit_input,
+            ipc_commands::providers_cancel,
+            ipc_commands::providers_sign_out,
+            ipc_commands::providers_open_url,
+            ipc_commands::providers_open_window,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main-skin" {

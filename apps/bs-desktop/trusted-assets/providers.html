@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bot Swarm — Providers &amp; Sign-in</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c0f16;
+      --panel: #141925;
+      --border: #273043;
+      --text: #edf2f8;
+      --muted: #93a1b8;
+      --accent: #4f8cff;
+      --danger: #ff5c6c;
+      --warn: #f5a623;
+      --ok: #38c976;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px 20px 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      font-size: 13px;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      margin-bottom: 12px;
+    }
+    h1 { margin: 0; font-size: 17px; }
+    h2 { margin: 18px 0 8px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .sub { font-size: 12px; color: var(--muted); }
+    .trust-pill {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(79, 140, 255, 0.16);
+      color: #8bb4ff;
+      border: 1px solid rgba(79, 140, 255, 0.35);
+      white-space: nowrap;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 10px;
+    }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .name { font-weight: 600; font-size: 14px; }
+    .meta { font-size: 12px; color: var(--muted); }
+    .pill {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      margin-left: 6px;
+    }
+    .pill.ok { color: #8ae7b0; border-color: var(--ok); }
+    .pill.off { color: var(--muted); }
+    .pill.warn { color: #ffd084; border-color: var(--warn); }
+    button, select, input {
+      font: inherit;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #1d2536;
+      padding: 6px 12px;
+    }
+    button { font-weight: 600; cursor: pointer; }
+    button.primary { background: #1f3c78; border-color: var(--accent); }
+    button.danger { color: #ff9ba5; border-color: rgba(255, 92, 108, 0.5); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    input { background: #0c1018; width: 100%; }
+    .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .flow {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px dashed var(--border);
+      background: #0f141e;
+    }
+    .flow .line { margin: 4px 0; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+    .code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 22px; letter-spacing: 0.12em; font-weight: 700; }
+    .error { color: var(--danger); white-space: pre-wrap; }
+    .done { color: var(--ok); }
+    .status { color: var(--muted); padding: 16px 0; text-align: center; }
+    .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Providers &amp; Sign-in</h1>
+      <div class="sub">Bot Swarm keeps its own credential for each provider and gives only that credential to sandboxed agents. Your personal CLI logins and Keychain stay private.</div>
+    </div>
+    <span class="trust-pill">core-providers isolated</span>
+  </header>
+
+  <div id="status" class="status">Loading providers…</div>
+  <h2 id="cli-title" hidden>Agent CLIs</h2>
+  <div id="cli"></div>
+  <h2 id="api-title" hidden>API keys (api:* harnesses)</h2>
+  <div id="api"></div>
+
+  <script>
+    const tauri = window.__TAURI__;
+    const invoke = tauri?.core?.invoke;
+    const listen = tauri?.event?.listen;
+    const statusEl = document.getElementById("status");
+    // provider -> { flowId, steps: [] }
+    const flows = new Map();
+    let providers = [];
+
+    function el(tag, opts = {}, ...children) {
+      const node = document.createElement(tag);
+      if (opts.className) node.className = opts.className;
+      if (opts.text != null) node.textContent = String(opts.text);
+      for (const [k, v] of Object.entries(opts.attrs || {})) node.setAttribute(k, v);
+      if (opts.onClick) node.addEventListener("click", opts.onClick);
+      for (const child of children) if (child) node.appendChild(child);
+      return node;
+    }
+
+    function formatTime(ms) {
+      if (ms == null) return "";
+      const d = new Date(Number(ms));
+      return Number.isNaN(d.getTime()) ? "" : d.toLocaleString();
+    }
+
+    function methodLabel(p, id) {
+      const m = (p.methods || []).find((x) => x.id === id);
+      return m ? m.label : id;
+    }
+
+    async function refresh() {
+      if (!invoke) {
+        statusEl.textContent = "Tauri IPC bridge unavailable.";
+        statusEl.className = "status error";
+        return;
+      }
+      try {
+        providers = await invoke("providers_status");
+        statusEl.hidden = true;
+        render();
+      } catch (err) {
+        statusEl.hidden = false;
+        statusEl.className = "status error";
+        statusEl.textContent = "Error: " + String(err);
+      }
+    }
+
+    function render() {
+      const cli = document.getElementById("cli");
+      const api = document.getElementById("api");
+      cli.replaceChildren();
+      api.replaceChildren();
+      for (const p of providers) {
+        (p.kind === "cli" ? cli : api).appendChild(renderProvider(p));
+      }
+      document.getElementById("cli-title").hidden = cli.children.length === 0;
+      document.getElementById("api-title").hidden = api.children.length === 0;
+    }
+
+    function renderProvider(p) {
+      const card = el("div", { className: "card", attrs: { "data-provider": p.provider } });
+      const title = el("div", { className: "name", text: p.display_name });
+      if (p.kind === "cli") {
+        title.appendChild(el("span", {
+          className: "pill " + (p.installed ? "ok" : "warn"),
+          text: p.installed ? "installed" : "not installed",
+        }));
+      }
+      title.appendChild(el("span", {
+        className: "pill " + (p.signed_in ? "ok" : "off"),
+        text: p.signed_in ? "signed in" : "signed out",
+      }));
+      const metaBits = [];
+      if (p.version) metaBits.push(p.version);
+      if (p.signed_in && p.method) metaBits.push("via " + methodLabel(p, p.method));
+      if (p.account) metaBits.push(p.account);
+      if (p.signed_in_at_ms) metaBits.push("since " + formatTime(p.signed_in_at_ms));
+      const left = el("div", {}, title, el("div", { className: "meta", text: metaBits.join(" · ") }));
+      if (p.detail) left.appendChild(el("div", { className: "meta error", text: p.detail }));
+
+      const actions = el("div", { className: "actions" });
+      const flow = flows.get(p.provider);
+      if (!flow || flow.finished) {
+        const select = el("select", { attrs: { "aria-label": "Sign-in method" } });
+        for (const m of p.methods || []) {
+          select.appendChild(el("option", { text: m.label, attrs: { value: m.id } }));
+        }
+        actions.appendChild(select);
+        actions.appendChild(el("button", {
+          className: "primary",
+          text: p.signed_in ? "Sign in again" : "Sign in",
+          onClick: () => beginSignIn(p.provider, select.value),
+        }));
+        if (p.signed_in) {
+          actions.appendChild(el("button", {
+            className: "danger",
+            text: "Sign out",
+            onClick: () => signOut(p.provider),
+          }));
+        }
+      } else {
+        actions.appendChild(el("button", { text: "Cancel", onClick: () => cancelFlow(p.provider) }));
+      }
+      card.appendChild(el("div", { className: "row" }, left, actions));
+      if (flow) card.appendChild(renderFlow(p, flow));
+      return card;
+    }
+
+    function renderFlow(p, flow) {
+      const box = el("div", { className: "flow" });
+      for (const step of flow.steps) {
+        switch (step.kind) {
+          case "progress":
+            box.appendChild(el("div", { className: "line meta", text: step.message }));
+            break;
+          case "open_url": {
+            const line = el("div", { className: "line" });
+            line.appendChild(el("div", { text: "Sign in in your browser. If it did not open, open this link:" }));
+            line.appendChild(el("div", { className: "mono", text: step.url }));
+            line.appendChild(el("div", { className: "actions" },
+              el("button", { text: "Open in browser", onClick: () => openUrl(step.url) }),
+              el("button", { text: "Copy link", onClick: () => copy(step.url) })));
+            box.appendChild(line);
+            break;
+          }
+          case "show_device_code": {
+            const line = el("div", { className: "line" });
+            line.appendChild(el("div", { text: "Open this page and enter the code:" }));
+            line.appendChild(el("div", { className: "mono", text: step.url }));
+            line.appendChild(el("div", { className: "code", text: step.code }));
+            line.appendChild(el("div", { className: "actions" },
+              el("button", { text: "Open in browser", onClick: () => openUrl(step.url) }),
+              el("button", { text: "Copy code", onClick: () => copy(step.code) })));
+            box.appendChild(line);
+            break;
+          }
+          case "need_input": {
+            if (flow.finished || step !== lastInputStep(flow)) break;
+            const form = el("form", { className: "line" });
+            form.appendChild(el("div", { text: step.prompt }));
+            const input = el("input", {
+              attrs: {
+                type: step.secret ? "password" : "text",
+                autocomplete: "off",
+                spellcheck: "false",
+                "aria-label": step.prompt,
+              },
+            });
+            form.appendChild(input);
+            form.appendChild(el("div", { className: "actions" }, el("button", { className: "primary", text: "Submit", attrs: { type: "submit" } })));
+            form.addEventListener("submit", async (ev) => {
+              ev.preventDefault();
+              const value = input.value;
+              input.value = "";
+              if (!value.trim()) return;
+              try {
+                await invoke("providers_submit_input", { flowId: flow.flowId, value });
+                flow.inputSubmitted = step;
+                render();
+              } catch (err) {
+                flow.steps.push({ kind: "failed", reason: String(err), local: true });
+                render();
+              }
+            });
+            box.appendChild(form);
+            if (flow.inputSubmitted !== step) setTimeout(() => input.focus(), 0);
+            break;
+          }
+          case "done":
+            box.appendChild(el("div", { className: "line done", text: "Signed in" + (step.account ? " as " + step.account : "") + "." }));
+            break;
+          case "failed":
+            box.appendChild(el("div", { className: "line error", text: step.reason }));
+            break;
+        }
+      }
+      if (flow.finished) {
+        box.appendChild(el("div", { className: "actions" }, el("button", {
+          text: "Dismiss",
+          onClick: () => { flows.delete(p.provider); render(); },
+        })));
+      }
+      return box;
+    }
+
+    function lastInputStep(flow) {
+      for (let i = flow.steps.length - 1; i >= 0; i--) {
+        const s = flow.steps[i];
+        if (s.kind === "need_input") return flow.inputSubmitted === s ? null : s;
+      }
+      return null;
+    }
+
+    async function beginSignIn(provider, method) {
+      try {
+        const flowId = await invoke("providers_begin_sign_in", { provider, method });
+        const existing = flows.get(provider);
+        // Steps may have arrived before the call returned.
+        const early = existing && existing.flowId === flowId ? existing.steps : [];
+        flows.set(provider, { flowId, steps: early, finished: false });
+        render();
+      } catch (err) {
+        flows.set(provider, { flowId: null, steps: [{ kind: "failed", reason: String(err) }], finished: true });
+        render();
+      }
+    }
+
+    async function cancelFlow(provider) {
+      const flow = flows.get(provider);
+      if (!flow || !flow.flowId) return;
+      try { await invoke("providers_cancel", { flowId: flow.flowId }); } catch (_) { /* already finished */ }
+    }
+
+    async function signOut(provider) {
+      try {
+        await invoke("providers_sign_out", { provider });
+      } catch (err) {
+        flows.set(provider, { flowId: null, steps: [{ kind: "failed", reason: String(err) }], finished: true });
+      }
+      await refresh();
+    }
+
+    async function openUrl(url) {
+      try { await invoke("providers_open_url", { url }); } catch (err) { console.warn(err); }
+    }
+
+    function copy(value) {
+      navigator.clipboard?.writeText(value).catch(() => {});
+    }
+
+    if (listen) {
+      listen("bs://provider-sign-in", (event) => {
+        const { flow_id: flowId, provider, step } = event.payload || {};
+        if (!provider || !step) return;
+        let flow = flows.get(provider);
+        if (!flow || (flow.flowId && flow.flowId !== flowId)) {
+          if (flow && flow.flowId && flow.flowId !== flowId && !flow.finished) return;
+          flow = { flowId, steps: [], finished: false };
+          flows.set(provider, flow);
+        }
+        if (!flow.flowId) flow.flowId = flowId;
+        flow.steps.push(step);
+        if (step.kind === "done" || step.kind === "failed") {
+          flow.finished = true;
+          refresh();
+          return;
+        }
+        render();
+      });
+    }
+
+    refresh();
+  </script>
+</body>
+</html>

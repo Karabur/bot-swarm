@@ -12,7 +12,8 @@ use bs_plugins::{
 };
 use bs_proto::{NodeId, PolicyGate, SessionId, WorldNode};
 use bs_runtime::{
-    AgentRuntime, ApiHarnessDeps, RuntimeConfig, RuntimeDeps, SandboxChoice, ScrubberProvider,
+    AgentRuntime, ApiHarnessDeps, ProviderAuth, ProviderAuthConfig, RuntimeConfig, RuntimeDeps,
+    SandboxChoice, ScrubberProvider,
 };
 use bs_sandbox::{TaskWorktree, WorktreeManager};
 use bs_storage::{AppPaths, ConfigTrustVerifier, StorageDb, StoredTrustStatus};
@@ -103,6 +104,8 @@ pub struct DesktopHostState {
     pub scrubber: Arc<RwLock<SecretScrubber>>,
     /// Production agent runtime (`None` when an executor was injected for tests).
     pub agent_runtime: Option<Arc<AgentRuntime>>,
+    /// App-owned provider credentials and sign-in flows (Providers & Sign-in window).
+    pub providers: Arc<ProviderAuth>,
 }
 
 impl std::fmt::Debug for DesktopHostState {
@@ -172,18 +175,36 @@ impl DesktopHostState {
         let worktree_manager = Arc::new(WorktreeManager::new());
         let scrubber = Arc::new(RwLock::new(SecretScrubber::empty()));
 
-        let (executor, agent_runtime) = match executor_source {
-            ExecutorSource::Injected(executor) => (executor, None),
+        let runtime_config = RuntimeConfig::for_app_paths(&paths);
+        let provider_config =
+            ProviderAuthConfig::new(paths.home_dir(), runtime_config.search_path.clone());
+        let (executor, agent_runtime, providers) = match executor_source {
+            ExecutorSource::Injected(executor) => {
+                // Tests never touch the real Keychain.
+                let store: Arc<dyn bs_vault::SecretStore> =
+                    Arc::new(bs_vault::InMemorySecretStore::new());
+                let providers =
+                    Arc::new(ProviderAuth::new(provider_config, store).with_audit(db.clone()));
+                (executor, None, providers)
+            }
             ExecutorSource::AgentRuntime => {
+                let providers = Arc::new(
+                    ProviderAuth::new(provider_config, desktop_secret_store())
+                        .with_audit(db.clone()),
+                );
+                if let Err(err) = providers.ensure_dirs() {
+                    tracing::warn!(error = %err, "could not create provider directories");
+                }
                 let runtime = Arc::new(build_agent_runtime(
-                    &paths,
+                    runtime_config,
                     &node_id,
                     &db,
                     &world_hub,
                     &policy_gate,
                     &scrubber,
+                    Arc::clone(&providers),
                 ));
-                (runtime.executor(), Some(runtime))
+                (runtime.executor(), Some(runtime), providers)
             }
         };
 
@@ -280,6 +301,7 @@ impl DesktopHostState {
             biometric_verifier,
             scrubber,
             agent_runtime,
+            providers,
         })
     }
 
@@ -365,12 +387,13 @@ impl DesktopHostState {
 /// Builds the production agent runtime (CLI harnesses in the kernel sandbox, API harnesses
 /// with Keychain-backed key leases, Core MCP server at `~/.bot-swarm/run/mcp.sock`).
 fn build_agent_runtime(
-    paths: &AppPaths,
+    config: RuntimeConfig,
     node_id: &NodeId,
     db: &StorageDb,
     world_hub: &Arc<WorldHub>,
     policy_gate: &Arc<dyn PolicyGate>,
     scrubber: &Arc<RwLock<SecretScrubber>>,
+    providers: Arc<ProviderAuth>,
 ) -> AgentRuntime {
     let scrub_source = Arc::clone(scrubber);
     let scrubber_provider: ScrubberProvider = Arc::new(move || {
@@ -382,7 +405,7 @@ fn build_agent_runtime(
         )
     });
     AgentRuntime::new(
-        RuntimeConfig::for_app_paths(paths),
+        config,
         RuntimeDeps {
             node_id: node_id.clone(),
             db: db.clone(),
@@ -392,8 +415,23 @@ fn build_agent_runtime(
             sandbox: SandboxChoice::AutoDetect,
             api: desktop_api_deps(&scrubber_provider),
             runner_override: None,
+            providers: Some(providers),
         },
     )
+}
+
+/// The app secret store: Bot Swarm's own Keychain items (`dev.botswarm.vault`) on macOS.
+///
+/// Agents never reach the Keychain (the kernel sandbox blocks it); Core reads a provider
+/// credential here and hands only that value to the sandboxed CLI.
+#[cfg(target_os = "macos")]
+fn desktop_secret_store() -> Arc<dyn bs_vault::SecretStore> {
+    Arc::new(bs_vault::MacOsKeychainStore::new())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn desktop_secret_store() -> Arc<dyn bs_vault::SecretStore> {
+    Arc::new(bs_vault::InMemorySecretStore::new())
 }
 
 #[cfg(target_os = "macos")]

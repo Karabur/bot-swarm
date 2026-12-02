@@ -1,9 +1,7 @@
 //! Custom `skin://` asset protocol resolver with strict CSP, MIME types, and traversal guards (`T6.1`, `NFR-S1`).
 
 use crate::error::{DesktopError, Result};
-use crate::trusted_ui::{
-    resolve_trusted_asset, TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_AUDIT, TRUSTED_WINDOW_PALETTE,
-};
+use crate::trusted_ui::{is_trusted_window_label, resolve_trusted_asset};
 use http::{header, Response, StatusCode};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -166,11 +164,7 @@ pub fn resolve_skin_request_for_window(
 ) -> Result<SkinAssetResponse> {
     let (namespace, raw_rel) = parse_skin_namespace_and_rel(uri)?;
     if namespace == "core-trusted" {
-        let is_trusted_label = matches!(
-            window_label,
-            TRUSTED_WINDOW_APPROVAL | TRUSTED_WINDOW_PALETTE | TRUSTED_WINDOW_AUDIT
-        );
-        if !is_trusted_label {
+        if !is_trusted_window_label(window_label) {
             return Err(DesktopError::UntrustedWindowCaller {
                 label: window_label.to_owned(),
             });

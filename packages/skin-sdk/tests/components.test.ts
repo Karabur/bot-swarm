@@ -774,6 +774,7 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     await client.skin_activate({ skin_id: "skin-classic-dashboard" });
     await client.package_import_zip({ filename: "custom.zip", bytes_base64: "UEs=" });
     await client.package_rollback({ package_id: "skin-classic-dashboard" });
+    await client.providers_open_window();
     expect(transport.calls.map((c) => c.cmd)).toEqual(
       expect.arrayContaining([
         "skin_set_hit_regions",
@@ -781,8 +782,12 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
         "skin_activate",
         "package_import_zip",
         "package_rollback",
+        "providers_open_window",
       ]),
     );
+    expect(
+      transport.calls.find((c) => c.cmd === "providers_open_window")?.args,
+    ).toBeUndefined();
   });
   it("streams the bot reply into <bs-chat-pane> from World deltas after an enqueue-only send", async () => {
     transport.onInvoke("chat_send_message", () => ({

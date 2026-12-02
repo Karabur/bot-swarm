@@ -350,6 +350,16 @@ export class SkinSdkClient {
     );
   }
 
+  /**
+   * Asks Core to open (or focus) the trusted "Providers & Sign-in" window.
+   *
+   * Skins can only open the window: provider status, sign-in flows, and credentials are
+   * reachable solely from that Core-owned window, never from skin JavaScript.
+   */
+  providers_open_window(): Promise<void> {
+    return this.transport.invoke<void>("providers_open_window");
+  }
+
   onWorldDelta(cb: (delta: WorldDelta) => void): Promise<() => void> {
     return this.transport.listen<WorldDelta>("bs://world-delta", cb);
   }

@@ -59,6 +59,10 @@ pub enum DesktopError {
     #[error("invalid identifier: {0}")]
     ProtoId(#[from] bs_proto::IdParseError),
 
+    /// Provider sign-in error (never contains a credential).
+    #[error("provider sign-in error: {0}")]
+    Provider(#[from] bs_runtime::ProviderError),
+
     /// Tauri runtime or window management error.
     #[error("tauri error: {0}")]
     Tauri(String),

@@ -5,8 +5,12 @@ use crate::state::DesktopHostState;
 use crate::trusted_ui::approval_window::{
     build_approval_queue_item, open_or_focus_approval_window, ApprovalQueueItem,
 };
+use crate::trusted_ui::providers_window::{open_or_focus_providers_window, providers_window_sink};
 use crate::trusted_ui::touchid_macos::{requires_biometric_confirmation, BiometricOutcome};
-use crate::trusted_ui::{TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_AUDIT, TRUSTED_WINDOW_PALETTE};
+use crate::trusted_ui::{
+    is_trusted_window_label, TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_AUDIT,
+    TRUSTED_WINDOW_PROVIDERS,
+};
 use crate::window_manager::open_or_recreate_main_skin_window;
 use base64::Engine as _;
 use bs_core::{
@@ -25,6 +29,7 @@ use bs_proto::{
     BotId, BotManifest, BotState, ChangeReqId, ProjectId, ProjectManifest, SessionId, SessionKind,
     TriggerProvenance, WorldBot, WorldProject, WorldSnapshot,
 };
+use bs_runtime::{ProviderId, ProviderStatus, SignInMethod, StepSink};
 use bs_sandbox::{MergeOutcome, TaskWorktree, WorktreeSummary};
 use bs_storage::{
     init_bot_workspace, load_bot_context, AuditLogQuery, BotRecord, ChangeRequestStatus,
@@ -49,6 +54,18 @@ fn now_ms_i64() -> i64 {
 /// may list or resolve pending self-update / trust approvals.
 pub fn ensure_trusted_approval_caller(window_label: &str) -> Result<()> {
     if window_label == TRUSTED_WINDOW_APPROVAL {
+        Ok(())
+    } else {
+        Err(DesktopError::UntrustedWindowCaller {
+            label: window_label.to_owned(),
+        })
+    }
+}
+
+/// **Mandatory Security Boundary (`SEC-U3`, `SEC-S3`):** Only the Core-owned `"core-providers"`
+/// window may read provider status, drive sign-in flows, or sign out.
+pub fn ensure_trusted_providers_caller(window_label: &str) -> Result<()> {
+    if window_label == TRUSTED_WINDOW_PROVIDERS {
         Ok(())
     } else {
         Err(DesktopError::UntrustedWindowCaller {
@@ -126,11 +143,9 @@ impl IpcCaller {
 /// Classifies the caller of an IPC command from its WebView label (`SEC-U1`).
 pub fn classify_ipc_caller(state: &DesktopHostState, window_label: &str) -> IpcCaller {
     match window_label {
-        TRUSTED_WINDOW_APPROVAL | TRUSTED_WINDOW_PALETTE | TRUSTED_WINDOW_AUDIT => {
-            IpcCaller::TrustedWindow {
-                label: window_label.to_owned(),
-            }
-        }
+        label if is_trusted_window_label(label) => IpcCaller::TrustedWindow {
+            label: window_label.to_owned(),
+        },
         MAIN_SKIN_WINDOW_LABEL => {
             let skin_id = state.active_skin_id();
             if !state.main_skin_tainted() && state.is_first_party_skin(&skin_id) {
@@ -2147,4 +2162,167 @@ pub async fn audit_log_query(
     query: Option<AuditLogQueryInput>,
 ) -> Result<AuditLogPage> {
     audit_log_query_impl(state.inner(), window.label(), query.unwrap_or_default()).await
+}
+
+// ---------------------------------------------------------------------------------------------
+// Providers & Sign-in (trusted `core-providers` window only)
+// ---------------------------------------------------------------------------------------------
+
+fn parse_provider(raw: &str) -> Result<ProviderId> {
+    ProviderId::parse(raw)
+        .ok_or_else(|| DesktopError::InvalidArgument(format!("unknown provider `{raw}`")))
+}
+
+/// Status of every provider (no credentials).
+pub async fn providers_status_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+) -> Result<Vec<ProviderStatus>> {
+    ensure_trusted_providers_caller(caller_window_label)?;
+    Ok(state.providers.status_all().await)
+}
+
+/// Starts a sign-in flow; steps go to `sink`. Returns the flow ID.
+pub fn providers_begin_sign_in_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    provider: &str,
+    method: &str,
+    sink: StepSink,
+) -> Result<String> {
+    ensure_trusted_providers_caller(caller_window_label)?;
+    let provider = parse_provider(provider)?;
+    let method = SignInMethod::parse(method).ok_or_else(|| {
+        DesktopError::InvalidArgument(format!("unknown sign-in method `{method}`"))
+    })?;
+    Ok(state.providers.begin_sign_in(provider, method, sink)?)
+}
+
+/// Delivers a pasted code, token, or key to a waiting flow.
+pub async fn providers_submit_input_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    flow_id: &str,
+    value: String,
+) -> Result<()> {
+    ensure_trusted_providers_caller(caller_window_label)?;
+    let value = zeroize::Zeroizing::new(value);
+    Ok(state.providers.submit_input(flow_id, value).await?)
+}
+
+/// Cancels a running flow.
+pub fn providers_cancel_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    flow_id: &str,
+) -> Result<()> {
+    ensure_trusted_providers_caller(caller_window_label)?;
+    Ok(state.providers.cancel(flow_id)?)
+}
+
+/// Removes a provider's credential.
+pub async fn providers_sign_out_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    provider: &str,
+) -> Result<()> {
+    ensure_trusted_providers_caller(caller_window_label)?;
+    let provider = parse_provider(provider)?;
+    Ok(state.providers.sign_out(provider).await?)
+}
+
+/// Validates a sign-in URL before the host opens it: `https` only, no credentials, no
+/// control characters.
+pub fn validate_sign_in_url(raw: &str) -> Result<url::Url> {
+    let parsed = url::Url::parse(raw.trim())
+        .map_err(|e| DesktopError::InvalidArgument(format!("invalid URL: {e}")))?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || raw.chars().any(char::is_control)
+    {
+        return Err(DesktopError::InvalidArgument(
+            "only plain https:// sign-in URLs can be opened".to_owned(),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Opens a sign-in URL in the user's default browser (host `open`, never a WebView).
+pub fn providers_open_url_impl(caller_window_label: &str, raw: &str) -> Result<()> {
+    ensure_trusted_providers_caller(caller_window_label)?;
+    let url = validate_sign_in_url(raw)?;
+    let opener = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(url.as_str())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn providers_status(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+) -> Result<Vec<ProviderStatus>> {
+    providers_status_impl(state.inner(), window.label()).await
+}
+
+#[tauri::command]
+pub async fn providers_begin_sign_in(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, DesktopHostState>,
+    provider: String,
+    method: String,
+) -> Result<String> {
+    let sink = providers_window_sink(&app);
+    providers_begin_sign_in_impl(state.inner(), window.label(), &provider, &method, sink)
+}
+
+#[tauri::command]
+pub async fn providers_submit_input(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    flow_id: String,
+    value: String,
+) -> Result<()> {
+    providers_submit_input_impl(state.inner(), window.label(), &flow_id, value).await
+}
+
+#[tauri::command]
+pub async fn providers_cancel(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    flow_id: String,
+) -> Result<()> {
+    providers_cancel_impl(state.inner(), window.label(), &flow_id)
+}
+
+#[tauri::command]
+pub async fn providers_sign_out(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    provider: String,
+) -> Result<()> {
+    providers_sign_out_impl(state.inner(), window.label(), &provider).await
+}
+
+#[tauri::command]
+pub async fn providers_open_url(window: WebviewWindow, url: String) -> Result<()> {
+    providers_open_url_impl(window.label(), &url)
+}
+
+/// Skin-callable: only opens (or focuses) the trusted Providers & Sign-in window. Returns no
+/// status, so any skin may call it.
+#[tauri::command]
+pub async fn providers_open_window(app: AppHandle) -> Result<()> {
+    open_or_focus_providers_window(&app)
 }
