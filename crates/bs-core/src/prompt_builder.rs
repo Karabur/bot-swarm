@@ -95,17 +95,20 @@ impl PromptBuilder {
             ));
         }
 
-        // 3. Recent Memory Index
+        // 3. Recent Memory (full entries, in load order, so nothing the Bot saved is dropped)
         if !ctx.recent_memories.is_empty() {
             let mut mem_lines = vec!["## Recent Private Memory (`memory/`)".to_owned()];
             for entry in &ctx.recent_memories {
-                let first_line = entry
-                    .content
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or("(empty)");
-                mem_lines.push(format!("- `{}`: {}", entry.file_name, first_line));
+                let content = entry.content.trim();
+                mem_lines.push(format!(
+                    "\n### `{}`\n{}",
+                    entry.file_name,
+                    if content.is_empty() {
+                        "(empty)"
+                    } else {
+                        content
+                    }
+                ));
             }
             sections.push(mem_lines.join("\n"));
         }
@@ -203,7 +206,10 @@ mod tests {
         assert!(preamble.contains("Be concise and verify assumptions."));
         assert!(preamble.contains("Run cargo test before reporting success."));
         assert!(preamble.contains("1764470000000-01j9-notes.md"));
+        assert!(preamble.contains("Verified rounding mode."));
         assert!(preamble.contains("@reviewer"));
+        // Deterministic: the same inputs give the same bytes.
+        assert_eq!(preamble, builder.build_system_preamble(&ctx));
         assert!(!preamble.contains("@main"));
         assert!(preamble.contains(PROJECT_STATE_HYGIENE_RULE));
         assert!(preamble.contains("Mounts: local_dir `.`"));

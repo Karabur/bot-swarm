@@ -3,9 +3,9 @@
 use crate::admin::{bind_admin_uds_listener, handle_admin_stream};
 use anyhow::{Context, Result};
 use bs_core::{
-    parse_mentions, AllowAllV1PolicyGate, ApprovalGate, BackgroundSessionRequest, BoxFuture,
-    CancellationToken, CoreError, RegisteredProject, SessionExecutor, SessionScheduler,
-    SystemClock, TriggerScheduler, WorldHub,
+    slug_from_bot_id, AllowAllV1PolicyGate, ApprovalGate, BackgroundSessionRequest, BoxFuture,
+    CancellationToken, CoreError, GroupChatPost, GroupChatRouter, PostOptions, RegisteredProject,
+    SenderKind, SessionExecutor, SessionScheduler, SystemClock, TriggerScheduler, WorldHub,
 };
 use bs_federation::{
     accept_federation_stream, compute_change_request_payload_sha256, CausalSyncEngine,
@@ -29,8 +29,7 @@ use bs_runtime::{
 };
 use bs_sandbox::{MergeOutcome, WorktreeManager};
 use bs_storage::{
-    AppPaths, ChangeRequestStatus, GroupMessageRecord, ProjectRecord, SessionRecord, StorageDb,
-    StoredTrustStatus,
+    AppPaths, ChangeRequestStatus, ProjectRecord, SessionRecord, StorageDb, StoredTrustStatus,
 };
 use bs_vault::{
     EncryptedFileVault, ReqwestTransport, ScrubberSource, SecretLeaseManager, SecretStore,
@@ -156,6 +155,7 @@ pub struct HeadlessNodeRuntime {
     ticket_store: Arc<PairingTicketStore>,
     causal_sync: Arc<CausalSyncEngine>,
     session_scheduler: Arc<SessionScheduler>,
+    group_chat: Arc<GroupChatRouter>,
     trigger_scheduler: Arc<TriggerScheduler>,
     extension_registry: Arc<ExtensionRegistry>,
     paused: Arc<AtomicBool>,
@@ -304,8 +304,16 @@ impl HeadlessNodeRuntime {
         };
         // After registration, so requeued sessions find their bots: binds the Core MCP socket
         // and requeues/fails sessions interrupted by the last stop.
+        // One router for the MCP tools and peer `SendChatReq`, so both use the same anti-loop
+        // state (`T3.3`). `start` attaches it to the scheduler.
+        let group_chat = Arc::new(GroupChatRouter::new(
+            node_id.clone(),
+            db.clone(),
+            Arc::clone(&world_hub),
+            Arc::clone(&policy_gate),
+        ));
         agent_runtime
-            .start(&session_scheduler, None, None)
+            .start(&session_scheduler, Some(Arc::clone(&group_chat)), None)
             .await
             .context("failed to start agent runtime")?;
 
@@ -392,6 +400,7 @@ impl HeadlessNodeRuntime {
             ticket_store,
             causal_sync,
             session_scheduler,
+            group_chat,
             trigger_scheduler,
             extension_registry,
             paused,
@@ -710,46 +719,33 @@ impl HeadlessNodeRuntime {
                 body,
                 mentions,
             } => {
-                let msg_id = format!("msg_{}", Ulid::new().to_string().to_lowercase());
-                let now_u64 = now_ms.max(0) as u64;
-                let hlc = self.causal_sync.tick_hlc(now_u64);
-                let resolved_mentions = if mentions.is_empty() {
-                    parse_mentions(&body)
-                } else {
-                    mentions
-                };
-                let record = GroupMessageRecord {
-                    msg_id: msg_id.clone(),
-                    channel_id: channel_id.clone(),
-                    project_id,
-                    hlc: hlc.clone(),
-                    origin_node_id: self.identity.peer_id().clone(),
-                    sender_kind: "user".to_owned(),
-                    sender_id: "mobile_admin".to_owned(),
-                    body: body.clone(),
-                    mentions: resolved_mentions,
-                    reply_to_msg_id: None,
-                    created_at_ms: now_ms,
-                };
-                self.db
-                    .group_chat()
-                    .insert_group_message_idempotent(&record)
+                // The shared router stamps the HLC, persists, emits the FlowEdge, applies the
+                // anti-loop guard, and wakes the addressed Bots (`T3.3`).
+                let mut extra_mentions = mentions;
+                if let Some(bot) = &bot_id {
+                    extra_mentions.push(slug_from_bot_id(bot));
+                }
+                let outcome = self
+                    .group_chat
+                    .post_message_with(
+                        GroupChatPost {
+                            channel_id,
+                            project_id,
+                            sender_kind: SenderKind::User,
+                            sender_id: "mobile_admin".to_owned(),
+                            body,
+                            reply_to_msg_id: None,
+                        },
+                        PostOptions {
+                            extra_mentions,
+                            from_session: None,
+                        },
+                    )
                     .await?;
-
-                let to_id = bot_id
-                    .as_ref()
-                    .map(|b| b.as_str().to_owned())
-                    .unwrap_or(channel_id);
-                self.world_hub.emit_flow(FlowEdge {
-                    id: format!("flow_{}", Ulid::new().to_string().to_lowercase()),
-                    timestamp_ms: now_u64,
-                    from_id: self.identity.peer_id().as_str().to_owned(),
-                    to_id,
-                    kind: FlowKind::GroupMessage,
-                    summary: body.chars().take(120).collect(),
-                });
-
-                Ok(Some(PeerRpcMessage::SendChatResp { msg_id, hlc }))
+                Ok(Some(PeerRpcMessage::SendChatResp {
+                    msg_id: outcome.message.msg_id,
+                    hlc: outcome.message.hlc,
+                }))
             }
             PeerRpcMessage::SpinOffTaskReq {
                 project_id,

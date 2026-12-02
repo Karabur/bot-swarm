@@ -2,7 +2,9 @@
 //! `spawn_task_from_chat`, live steer/cancel, and `TaskCallbackEvent` delivery (`T3.2`, `FR-S2`, `FR-S3`).
 
 use crate::error::{CoreError, Result};
+use crate::group_chat::slug_from_bot_id;
 use crate::policy_gate::enforce_policy;
+use crate::prompt_builder::{PromptBuilder, PromptContext, SiblingBotInfo};
 use crate::session_events::SessionEventSink;
 use crate::world_hub::WorldHub;
 use bs_proto::{
@@ -257,6 +259,16 @@ pub struct RegisteredProject {
     pub worktrees_base_dir: Option<PathBuf>,
 }
 
+/// A Bot registered with [`SessionScheduler`], as seen by group chat routing and the system
+/// preamble's sibling list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredBotInfo {
+    pub scope_project_id: Option<ProjectId>,
+    pub bot_id: BotId,
+    pub name: String,
+    pub role: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct RegisteredBot {
     manifest: BotManifest,
@@ -451,6 +463,28 @@ impl SessionScheduler {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(project_id)
+    }
+
+    /// Lists the registered Bots, sorted by scope and then by `BotId` (deterministic order).
+    pub fn registered_bots(&self) -> Vec<RegisteredBotInfo> {
+        let mut out: Vec<RegisteredBotInfo> = self
+            .bots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|((scope, bot_id), bot)| RegisteredBotInfo {
+                scope_project_id: scope.clone(),
+                bot_id: bot_id.clone(),
+                name: bot.manifest.name.clone(),
+                role: bot.manifest.role.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            let a_scope = a.scope_project_id.as_ref().map(|p| p.as_str());
+            let b_scope = b.scope_project_id.as_ref().map(|p| p.as_str());
+            (a_scope, a.bot_id.as_str()).cmp(&(b_scope, b.bot_id.as_str()))
+        });
+        out
     }
 
     /// Subscribes to [`TaskCallbackEvent`] notifications routed back to `origin_session_id`.
@@ -1146,15 +1180,29 @@ impl SessionScheduler {
         Ok(Some(wt))
     }
 
+    /// System context for a `chat` turn: the canonical [`PromptBuilder`] preamble with the
+    /// Project manifest summary.
     async fn load_bot_system_context(
         &self,
         project_id: Option<&ProjectId>,
         bot_id: Option<&BotId>,
     ) -> String {
+        self.bot_system_preamble(project_id, bot_id, true).await
+    }
+
+    /// Builds the canonical system preamble (`FR-U5`): environment, `SOUL.md`, `AGENTS.md`,
+    /// recent memory, sibling Bots in the same scope, and the Project-State Hygiene rule.
+    /// Returns an empty string for sessions without a Bot.
+    async fn bot_system_preamble(
+        &self,
+        project_id: Option<&ProjectId>,
+        bot_id: Option<&BotId>,
+        include_project_summary: bool,
+    ) -> String {
         let Some(bot_id) = bot_id else {
             return String::new();
         };
-        let workspace_dir = {
+        let registered = {
             let guard = self
                 .bots
                 .read()
@@ -1162,18 +1210,72 @@ impl SessionScheduler {
             guard
                 .get(&(project_id.cloned(), bot_id.clone()))
                 .or_else(|| guard.get(&(None, bot_id.clone())))
-                .and_then(|b| b.workspace_dir.clone())
+                .cloned()
         };
-        let Some(dir) = workspace_dir else {
-            return String::new();
+        let bot_ctx = match registered.as_ref().and_then(|b| b.workspace_dir.clone()) {
+            Some(dir) => match load_bot_context(&dir, 8).await {
+                Ok(ctx) => Some(ctx),
+                Err(err) => {
+                    tracing::debug!(error = %err, bot_dir = %dir.display(), "unable to load bot context");
+                    None
+                }
+            },
+            None => None,
         };
-        match load_bot_context(&dir, 8).await {
-            Ok(ctx) => ctx.combined_system_context,
-            Err(err) => {
-                tracing::debug!(error = %err, bot_dir = %dir.display(), "unable to load bot context");
-                String::new()
-            }
+        let project = project_id.and_then(|pid| {
+            self.projects
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(pid)
+                .cloned()
+        });
+        let (bot_name, bot_role) = match registered.as_ref().map(|b| &b.manifest) {
+            Some(manifest) => (manifest.name.clone(), manifest.role.clone()),
+            None => (bot_id.to_string(), None),
+        };
+        let sibling_bots = self
+            .registered_bots()
+            .into_iter()
+            .filter(|b| b.scope_project_id.as_ref() == project_id)
+            .map(|b| SiblingBotInfo {
+                slug: slug_from_bot_id(&b.bot_id),
+                bot_id: b.bot_id,
+                name: b.name,
+                role: b.role,
+            })
+            .collect();
+        let node_name = self
+            .world_hub
+            .snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.id == self.node_id)
+            .map(|n| n.name)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| self.node_id.to_string());
+
+        let mut ctx = PromptContext {
+            node_id: self.node_id.clone(),
+            node_name,
+            os: std::env::consts::OS.to_owned(),
+            project_id: project_id.cloned(),
+            project_name: project.as_ref().map(|p| p.name.clone()),
+            bot_id: bot_id.clone(),
+            bot_name,
+            bot_role,
+            soul_md: String::new(),
+            agents_md: String::new(),
+            recent_memories: Vec::new(),
+            sibling_bots,
+            project_context_summary: project
+                .as_ref()
+                .filter(|_| include_project_summary)
+                .map(project_manifest_summary),
+        };
+        if let Some(bot_ctx) = &bot_ctx {
+            ctx = ctx.with_bot_context(bot_ctx);
         }
+        PromptBuilder::new().build_system_preamble(&ctx)
     }
 
     async fn build_distilled_task_system_context(
@@ -1184,7 +1286,7 @@ impl SessionScheduler {
         context_refs: &[String],
     ) -> String {
         let mut sections = Vec::new();
-        let bot_ctx = self.load_bot_system_context(project_id, bot_id).await;
+        let bot_ctx = self.bot_system_preamble(project_id, bot_id, false).await;
         if !bot_ctx.trim().is_empty() {
             sections.push(bot_ctx);
         }
@@ -1198,17 +1300,10 @@ impl SessionScheduler {
                 guard.get(proj_id).cloned()
             };
             if let Some(proj) = proj {
-                let mut proj_summary = format!(
-                    "## Project Context Manifest\nProject: {} ({})",
-                    proj.name, proj.project_id
-                );
-                if !proj.manifest.context.is_empty() {
-                    proj_summary.push_str("\nMounts:");
-                    for mount in &proj.manifest.context {
-                        proj_summary.push_str(&format!("\n- {mount:?}"));
-                    }
-                }
-                sections.push(proj_summary);
+                sections.push(format!(
+                    "## Project Context Manifest\n{}",
+                    project_manifest_summary(&proj)
+                ));
             }
         }
 
@@ -1705,6 +1800,18 @@ async fn deliver_task_callback(
         kind: FlowKind::TaskCallback,
         summary,
     });
+}
+
+/// One-paragraph summary of a Project's context manifest (name and mounts).
+fn project_manifest_summary(proj: &RegisteredProject) -> String {
+    let mut summary = format!("Project: {} ({})", proj.name, proj.project_id);
+    if !proj.manifest.context.is_empty() {
+        summary.push_str("\nMounts:");
+        for mount in &proj.manifest.context {
+            summary.push_str(&format!("\n- {mount:?}"));
+        }
+    }
+    summary
 }
 
 fn bot_lane_key(project_id: Option<&ProjectId>, bot_id: &BotId) -> String {

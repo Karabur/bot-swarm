@@ -2,17 +2,18 @@
 
 use crate::error::Result;
 use crate::policy_gate::enforce_policy;
+use crate::scheduler::{BoxFuture, SessionScheduler, SessionTurnResult};
 use crate::world_hub::WorldHub;
 use bs_proto::{
     ActivityKind, BotId, FlowEdge, FlowKind, HlcClock, NodeId, PolicyAction, PolicyCheckContext,
-    PolicyGate, ProjectId, SessionKind, SessionState, TriggerProvenance, WorldSession,
+    PolicyGate, ProjectId, SessionId, SessionKind, SessionState, TriggerProvenance, WorldSession,
 };
 use bs_storage::{GroupMessageRecord, StorageDb};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, RwLock};
-use tokio::sync::broadcast;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use tokio::sync::{broadcast, oneshot};
 use ulid::Ulid;
 
 /// Default maximum consecutive bot-to-bot turns before pausing group chat (`FR-S9`).
@@ -20,9 +21,31 @@ pub const DEFAULT_MAX_AUTONOMOUS_TURNS: u32 = 6;
 
 const BANNER_CHANNEL_CAPACITY: usize = 128;
 
+/// Number of recent channel messages a woken Bot receives as its turn prompt.
+pub const WAKE_CONTEXT_MESSAGES: usize = 20;
+
+/// A woken Bot answers with exactly this text to stay silent (no message is posted).
+pub const NO_REPLY_SENTINEL: &str = "NO_REPLY";
+
+/// `BotId` treated as a Project's Main Bot for unmentioned user messages (`FR-U2`).
+pub const MAIN_BOT_ID: &str = "bot_main";
+
 /// Formats a canonical Project group chat channel ID (`proj:<project_id>:<topic>`).
 pub fn project_channel_id(project_id: &ProjectId, topic: &str) -> String {
     format!("proj:{project_id}:{topic}")
+}
+
+/// Returns the Project of a `proj:<project_id>:<topic>` channel, or `None` for other channels.
+pub fn project_from_channel_id(channel_id: &str) -> Option<ProjectId> {
+    let rest = channel_id.strip_prefix("proj:")?;
+    let (project, _topic) = rest.split_once(':')?;
+    (!project.is_empty()).then(|| ProjectId::new(project))
+}
+
+/// Channel key of the `chat` session that serves `bot_id` in `channel_id`
+/// (`group:<channel_id>:<bot_id>`).
+pub fn group_session_channel_key(channel_id: &str, bot_id: &BotId) -> String {
+    format!("group:{channel_id}:{bot_id}")
 }
 
 /// Formats a canonical Global group chat channel ID (`global:<topic>`).
@@ -87,11 +110,25 @@ pub struct GroupChatPost {
     pub reply_to_msg_id: Option<String>,
 }
 
+/// Extra inputs for [`GroupChatRouter::post_message_with`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostOptions {
+    /// Mentions supplied next to the body (for example by a remote client), merged with the
+    /// `@mentions` parsed from the body.
+    pub extra_mentions: Vec<String>,
+    /// The session that posts (a Bot calling `group_chat.post`). Its pending wake turn then
+    /// does not post its final answer again.
+    pub from_session: Option<SessionId>,
+}
+
 /// Routing result returned by [`GroupChatRouter::post_message`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupChatRouteOutcome {
     pub message: GroupMessageRecord,
     pub woken_bots: Vec<BotId>,
+    /// `chat` sessions that received a turn for the woken Bots (empty when no
+    /// [`SessionScheduler`] is attached).
+    pub woken_sessions: Vec<SessionId>,
     pub paused_for_turn_limit: bool,
     pub pause_banner: Option<String>,
     pub consecutive_bot_turns: u32,
@@ -104,6 +141,20 @@ pub struct GroupChatPauseBanner {
     pub project_id: Option<ProjectId>,
     pub consecutive_bot_turns: u32,
     pub message: String,
+}
+
+/// Link to the scheduler that runs woken Bots' turns (set by [`GroupChatRouter::attach_scheduler`]).
+struct WakeLink {
+    router: Weak<GroupChatRouter>,
+    scheduler: Weak<SessionScheduler>,
+}
+
+/// Wake turns that are queued or running on a session, and whether the session posted to
+/// group chat itself while they ran.
+#[derive(Debug, Default, Clone, Copy)]
+struct PendingWake {
+    turns: u32,
+    replied: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -164,6 +215,8 @@ pub struct GroupChatRouter {
     participants: RwLock<Vec<GroupChatParticipant>>,
     channel_states: Mutex<HashMap<String, ChannelRoutingState>>,
     banner_tx: broadcast::Sender<GroupChatPauseBanner>,
+    wake: RwLock<Option<WakeLink>>,
+    pending_wakes: Mutex<HashMap<SessionId, PendingWake>>,
 }
 
 impl std::fmt::Debug for GroupChatRouter {
@@ -212,7 +265,68 @@ impl GroupChatRouter {
             participants: RwLock::new(Vec::new()),
             channel_states: Mutex::new(HashMap::new()),
             banner_tx,
+            wake: RwLock::new(None),
+            pending_wakes: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Connects the router to the scheduler (`T3.3`).
+    ///
+    /// After this call:
+    /// - every Bot registered with the scheduler is a participant of its scope's channels
+    ///   (Project Bots in `proj:<project_id>:*`, global Bots in `global:*`), so registering or
+    ///   unregistering a Bot changes membership at once;
+    /// - each post starts or continues a `chat` session (`group:<channel_id>:<bot_id>`) for every
+    ///   woken Bot, with the recent channel messages as the turn prompt;
+    /// - the final answer of that turn is posted back to the channel as the Bot's message, which
+    ///   goes through the same anti-loop guard and `PolicyGate` check as any Bot post.
+    pub fn attach_scheduler(self: &Arc<Self>, scheduler: &Arc<SessionScheduler>) {
+        let mut guard = self
+            .wake
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(WakeLink {
+            router: Arc::downgrade(self),
+            scheduler: Arc::downgrade(scheduler),
+        });
+    }
+
+    /// Removes an explicitly registered participant. Returns `true` if it was registered.
+    pub fn unregister_participant(&self, project_id: Option<&ProjectId>, bot_id: &BotId) -> bool {
+        let mut guard = self
+            .participants
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = guard.len();
+        guard.retain(|p| !(p.bot_id == *bot_id && p.project_id.as_ref() == project_id));
+        guard.len() != before
+    }
+
+    /// Lists the participants of a scope: explicitly registered ones first, then the Bots
+    /// registered with the attached scheduler (deterministic order).
+    pub fn participants(&self, project_id: Option<&ProjectId>) -> Vec<GroupChatParticipant> {
+        self.scoped_participants(project_id)
+    }
+
+    /// Records that `session_id` answered in group chat itself (`group_chat.post` or
+    /// `group_chat.ack_no_reply`), so its pending wake turn does not post its final answer.
+    pub fn note_session_replied(&self, session_id: &SessionId) {
+        let mut guard = self
+            .pending_wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pending) = guard.get_mut(session_id) {
+            pending.replied = true;
+        }
+    }
+
+    fn scheduler(&self) -> Option<(Arc<GroupChatRouter>, Arc<SessionScheduler>)> {
+        let guard = self
+            .wake
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let link = guard.as_ref()?;
+        Some((link.router.upgrade()?, link.scheduler.upgrade()?))
     }
 
     /// Registers a Bot participant for mention resolution and main-bot fallback routing.
@@ -271,7 +385,28 @@ impl GroupChatRouter {
     /// Persists a message stamped with `HlcClock::tick`, evaluates `PolicyGate`, emits a
     /// [`FlowEdge`], and returns the exact list of woken Bots (or pauses at turn `max_autonomous_turns`).
     pub async fn post_message(&self, post: GroupChatPost) -> Result<GroupChatRouteOutcome> {
-        let mentions = parse_mentions(&post.body);
+        self.post_message_with(post, PostOptions::default()).await
+    }
+
+    /// [`Self::post_message`] with extra mentions and the posting session.
+    pub async fn post_message_with(
+        &self,
+        mut post: GroupChatPost,
+        options: PostOptions,
+    ) -> Result<GroupChatRouteOutcome> {
+        if post.project_id.is_none() {
+            post.project_id = project_from_channel_id(&post.channel_id);
+        }
+        if let Some(session_id) = &options.from_session {
+            self.note_session_replied(session_id);
+        }
+        let mut mentions = parse_mentions(&post.body);
+        for extra in &options.extra_mentions {
+            let token = extra.trim().trim_start_matches('@').to_ascii_lowercase();
+            if !token.is_empty() && !mentions.contains(&token) {
+                mentions.push(token);
+            }
+        }
         let now_ms = Utc::now().timestamp_millis();
         let hlc = {
             let mut clock = self
@@ -446,9 +581,12 @@ impl GroupChatRouter {
             None
         };
 
+        let woken_sessions = self.wake_bots(&record, &woken_bots).await;
+
         Ok(GroupChatRouteOutcome {
             message: record,
             woken_bots,
+            woken_sessions,
             paused_for_turn_limit,
             pause_banner,
             consecutive_bot_turns,
@@ -530,16 +668,250 @@ impl GroupChatRouter {
     }
 
     fn scoped_participants(&self, project_id: Option<&ProjectId>) -> Vec<GroupChatParticipant> {
-        let guard = self
-            .participants
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .iter()
-            .filter(|p| p.project_id.as_ref() == project_id)
-            .cloned()
-            .collect()
+        let mut out: Vec<GroupChatParticipant> = {
+            let guard = self
+                .participants
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .iter()
+                .filter(|p| p.project_id.as_ref() == project_id)
+                .cloned()
+                .collect()
+        };
+        if let Some((_, scheduler)) = self.scheduler() {
+            for bot in scheduler.registered_bots() {
+                if bot.scope_project_id.as_ref() != project_id
+                    || out.iter().any(|p| p.bot_id == bot.bot_id)
+                {
+                    continue;
+                }
+                let is_main = bot.bot_id.as_str() == MAIN_BOT_ID;
+                out.push(GroupChatParticipant::new(
+                    bot.bot_id,
+                    bot.scope_project_id,
+                    is_main,
+                ));
+            }
+        }
+        out
     }
+
+    /// Starts or continues a `chat` session for every woken Bot and queues a turn with the
+    /// recent channel messages. A task waits for each turn and posts its answer back.
+    async fn wake_bots(&self, trigger: &GroupMessageRecord, woken: &[BotId]) -> Vec<SessionId> {
+        if woken.is_empty() {
+            return Vec::new();
+        }
+        let Some((router, scheduler)) = self.scheduler() else {
+            return Vec::new();
+        };
+        let prompt_source = match self
+            .db
+            .group_chat()
+            .list_group_messages_since_hlc(&trigger.channel_id, None, None)
+            .await
+        {
+            Ok(messages) => messages,
+            Err(err) => {
+                tracing::warn!(error = %err, channel = %trigger.channel_id, "cannot read channel history for woken bots");
+                vec![trigger.clone()]
+            }
+        };
+
+        let mut sessions = Vec::new();
+        for bot_id in woken {
+            let session_id = match self.group_session_for(&scheduler, trigger, bot_id).await {
+                Ok(id) => id,
+                Err(err) => {
+                    tracing::warn!(error = %err, bot = %bot_id, channel = %trigger.channel_id, "cannot start group chat session for woken bot");
+                    continue;
+                }
+            };
+            let prompt = wake_prompt(trigger, bot_id, &prompt_source);
+            self.begin_pending_wake(&session_id);
+            match scheduler.submit_chat_turn(&session_id, prompt).await {
+                Ok(done_rx) => {
+                    tokio::spawn(finish_wake(
+                        Arc::downgrade(&router),
+                        session_id.clone(),
+                        bot_id.clone(),
+                        trigger.clone(),
+                        done_rx,
+                    ));
+                    sessions.push(session_id);
+                }
+                Err(err) => {
+                    self.end_pending_wake(&session_id);
+                    tracing::warn!(error = %err, bot = %bot_id, session = %session_id, "cannot queue group chat turn for woken bot");
+                }
+            }
+        }
+        sessions
+    }
+
+    /// Finds the Bot's `chat` session for the channel, or starts one (`PolicyGate`
+    /// `SessionStart` runs inside [`SessionScheduler::start_chat_session`]).
+    async fn group_session_for(
+        &self,
+        scheduler: &SessionScheduler,
+        trigger: &GroupMessageRecord,
+        bot_id: &BotId,
+    ) -> Result<SessionId> {
+        let key = group_session_channel_key(&trigger.channel_id, bot_id);
+        let existing = self
+            .db
+            .sessions()
+            .list_sessions(trigger.project_id.as_ref(), Some(bot_id))
+            .await?
+            .into_iter()
+            .rfind(|s| {
+                s.kind == SessionKind::Chat
+                    && s.project_id == trigger.project_id
+                    && s.channel_key.as_deref() == Some(key.as_str())
+            });
+        if let Some(found) = existing {
+            return Ok(found.session_id);
+        }
+        scheduler
+            .start_chat_session(
+                trigger.project_id.clone(),
+                Some(bot_id.clone()),
+                Some(key),
+                format!("#{}", trigger.channel_id),
+                Some(TriggerProvenance::UserInteractive),
+            )
+            .await
+    }
+
+    fn begin_pending_wake(&self, session_id: &SessionId) {
+        let mut guard = self
+            .pending_wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(session_id.clone()).or_default();
+        entry.turns = entry.turns.saturating_add(1);
+    }
+
+    /// Ends one pending wake turn and returns whether the session answered in group chat itself.
+    fn end_pending_wake(&self, session_id: &SessionId) -> bool {
+        let mut guard = self
+            .pending_wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = guard.get_mut(session_id) else {
+            return false;
+        };
+        let replied = entry.replied;
+        entry.replied = false;
+        entry.turns = entry.turns.saturating_sub(1);
+        if entry.turns == 0 {
+            guard.remove(session_id);
+        }
+        replied
+    }
+}
+
+/// Waits for a woken Bot's turn and posts its final answer to the channel as the Bot's message
+/// (unless the Bot already answered through `group_chat.post` / `ack_no_reply`, answered
+/// [`NO_REPLY_SENTINEL`], or the turn did not complete).
+fn finish_wake(
+    router: Weak<GroupChatRouter>,
+    session_id: SessionId,
+    bot_id: BotId,
+    trigger: GroupMessageRecord,
+    done_rx: oneshot::Receiver<Result<SessionTurnResult>>,
+) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let result = done_rx.await;
+        let Some(router) = router.upgrade() else {
+            return;
+        };
+        let replied_itself = router.end_pending_wake(&session_id);
+        let result = match result {
+            Ok(Ok(result)) => result,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, bot = %bot_id, session = %session_id, "group chat turn failed");
+                return;
+            }
+            Err(_) => return,
+        };
+        let Some(body) = reply_body(&result) else {
+            return;
+        };
+        if replied_itself {
+            return;
+        }
+        let post = GroupChatPost {
+            channel_id: trigger.channel_id.clone(),
+            project_id: trigger.project_id.clone(),
+            sender_kind: SenderKind::Bot,
+            sender_id: bot_id.to_string(),
+            body,
+            reply_to_msg_id: Some(trigger.msg_id.clone()),
+        };
+        if let Err(err) = router.post_message(post).await {
+            tracing::warn!(error = %err, bot = %bot_id, channel = %trigger.channel_id, "cannot post bot reply to group chat");
+        }
+    })
+}
+
+/// The text a completed wake turn posts to the channel, if any.
+fn reply_body(result: &SessionTurnResult) -> Option<String> {
+    if result.final_state != SessionState::Completed {
+        return None;
+    }
+    let text = result.output_text.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case(NO_REPLY_SENTINEL) {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+/// Builds the turn prompt for a woken Bot: who woke it, the last [`WAKE_CONTEXT_MESSAGES`]
+/// channel messages (oldest first), and how its answer is routed. Deterministic for the same
+/// inputs.
+pub fn wake_prompt(
+    trigger: &GroupMessageRecord,
+    bot_id: &BotId,
+    history: &[GroupMessageRecord],
+) -> String {
+    let mut recent: Vec<&GroupMessageRecord> =
+        history.iter().filter(|m| m.hlc <= trigger.hlc).collect();
+    if !recent.iter().any(|m| m.msg_id == trigger.msg_id) {
+        recent.push(trigger);
+    }
+    let skip = recent.len().saturating_sub(WAKE_CONTEXT_MESSAGES);
+    let mut lines = vec![
+        format!(
+            "You are `@{}` in group chat channel `{}`. {} `{}` woke you with message `{}`.",
+            slug_from_bot_id(bot_id),
+            trigger.channel_id,
+            if trigger.sender_kind == SenderKind::Bot.as_str() {
+                "Bot"
+            } else {
+                "User"
+            },
+            trigger.sender_id,
+            trigger.msg_id
+        ),
+        String::new(),
+        "Recent messages (oldest first):".to_owned(),
+    ];
+    for msg in recent.into_iter().skip(skip) {
+        lines.push(format!(
+            "- [{}] {} `{}`: {}",
+            msg.msg_id, msg.sender_kind, msg.sender_id, msg.body
+        ));
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "Your final answer is posted to `{}` as your message. Mention another Bot with \
+         `@<slug>` only when it must act; every Bot-to-Bot turn counts toward the pause limit. \
+         To stay silent, answer exactly `{NO_REPLY_SENTINEL}` or call `group_chat.ack_no_reply`.",
+        trigger.channel_id
+    ));
+    lines.join("\n")
 }
 
 fn match_mentions(
@@ -756,5 +1128,198 @@ mod tests {
             .last()
             .is_some_and(|f| f.summary.contains("ack 👍 on msg_123")));
         Ok(())
+    }
+
+    /// Executor that answers every chat turn with a fixed text and records the prompts.
+    struct EchoExecutor {
+        answer: String,
+        prompts: Mutex<Vec<(Option<BotId>, String, String)>>,
+    }
+
+    impl crate::scheduler::SessionExecutor for EchoExecutor {
+        fn execute_turn(
+            &self,
+            ctx: crate::scheduler::SessionTurnContext,
+            _cancel: crate::scheduler::CancellationToken,
+        ) -> BoxFuture<'_, crate::error::Result<SessionTurnResult>> {
+            self.prompts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((
+                    ctx.bot_id.clone(),
+                    ctx.input_prompt.clone(),
+                    ctx.system_context,
+                ));
+            let answer = self.answer.clone();
+            Box::pin(async move { Ok(SessionTurnResult::completed(answer)) })
+        }
+    }
+
+    fn manifest(name: &str) -> bs_proto::BotManifest {
+        bs_proto::BotManifest {
+            id: None,
+            name: name.to_owned(),
+            role: Some(format!("{name} role")),
+            harness: "cli:claude".to_owned(),
+            max_concurrent_sessions: 1,
+            triggers: Vec::new(),
+            allowed_secrets: Vec::new(),
+            cli_mode: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduler_bots_join_project_channels_and_main_bot_answers_unmentioned_posts(
+    ) -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let executor = Arc::new(EchoExecutor {
+            answer: "On it.".to_owned(),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let scheduler = Arc::new(SessionScheduler::new(
+            node_id.clone(),
+            db.clone(),
+            Arc::clone(&hub),
+            Arc::clone(&gate),
+            Arc::clone(&executor) as Arc<dyn crate::scheduler::SessionExecutor>,
+            Arc::new(bs_sandbox::WorktreeManager::new()),
+        ));
+        let proj = ProjectId::new("proj_acme");
+        scheduler.register_bot(
+            Some(proj.clone()),
+            BotId::new("bot_main"),
+            manifest("Main"),
+            None,
+        );
+        scheduler.register_bot(
+            Some(proj.clone()),
+            BotId::new("bot_qa"),
+            manifest("QA"),
+            None,
+        );
+        scheduler.register_bot(None, BotId::new("bot_personal"), manifest("Personal"), None);
+
+        let router = Arc::new(GroupChatRouter::new(node_id, db.clone(), hub, gate));
+        // Before the scheduler is attached, nobody is a participant and nothing is woken.
+        assert!(router.participants(Some(&proj)).is_empty());
+        router.attach_scheduler(&scheduler);
+
+        let slugs = |scope: Option<&ProjectId>| -> Vec<String> {
+            router
+                .participants(scope)
+                .into_iter()
+                .map(|p| p.slug)
+                .collect()
+        };
+        assert_eq!(slugs(Some(&proj)), vec!["main", "qa"]);
+        assert_eq!(slugs(None), vec!["personal"]);
+
+        // Project inferred from the channel; unmentioned user post goes to the Main Bot.
+        let channel_id = project_channel_id(&proj, "general");
+        let outcome = router
+            .post_message(GroupChatPost {
+                channel_id: channel_id.clone(),
+                project_id: None,
+                sender_kind: SenderKind::User,
+                sender_id: "user".to_owned(),
+                body: "What is the status?".to_owned(),
+                reply_to_msg_id: None,
+            })
+            .await?;
+        assert_eq!(outcome.message.project_id.as_ref(), Some(&proj));
+        assert_eq!(outcome.woken_bots, vec![BotId::new("bot_main")]);
+        assert_eq!(outcome.woken_sessions.len(), 1);
+
+        // Main's answer is posted back as a Bot message replying to the user's post.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let msgs = db
+                    .group_chat()
+                    .list_group_messages_since_hlc(&channel_id, None, None)
+                    .await?;
+                if msgs.len() >= 2 {
+                    return Ok::<_, anyhow::Error>(msgs[1].clone());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert_eq!(reply.sender_id, "bot_main");
+        assert_eq!(reply.body, "On it.");
+        assert_eq!(reply.reply_to_msg_id, Some(outcome.message.msg_id.clone()));
+        assert_eq!(router.channel_turn_count(&channel_id), 1);
+
+        let session = db
+            .sessions()
+            .get_session(&outcome.woken_sessions[0])
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("woken session missing"))?;
+        assert_eq!(
+            session.channel_key.as_deref(),
+            Some(group_session_channel_key(&channel_id, &BotId::new("bot_main")).as_str())
+        );
+
+        // The chat turn got the PromptBuilder preamble: siblings and the hygiene rule.
+        let (bot, prompt, system) =
+            executor.prompts.lock().unwrap_or_else(|p| p.into_inner())[0].clone();
+        assert_eq!(bot, Some(BotId::new("bot_main")));
+        assert!(prompt.contains("What is the status?"));
+        assert!(system.contains("`@qa`"));
+        assert!(!system.contains("`@personal`"));
+        assert!(system.contains(crate::prompt_builder::PROJECT_STATE_HYGIENE_RULE));
+
+        // Unregistered Bots leave the channel at once.
+        assert!(scheduler.unregister_bot(Some(&proj), &BotId::new("bot_qa")));
+        assert_eq!(slugs(Some(&proj)), vec!["main"]);
+        Ok(())
+    }
+
+    #[test]
+    fn wake_prompt_is_deterministic_and_keeps_the_last_messages() {
+        let node = NodeId::new("node_local");
+        let msgs: Vec<GroupMessageRecord> = (0..30u16)
+            .map(|i| GroupMessageRecord {
+                msg_id: format!("msg_{i:02}"),
+                channel_id: "global:general".to_owned(),
+                project_id: None,
+                hlc: bs_proto::HlcTimestamp {
+                    wall_ms: 1_000 + u64::from(i),
+                    logical: 0,
+                    node_id: node.clone(),
+                },
+                origin_node_id: node.clone(),
+                sender_kind: "user".to_owned(),
+                sender_id: "user".to_owned(),
+                body: format!("body {i}"),
+                mentions: Vec::new(),
+                reply_to_msg_id: None,
+                created_at_ms: 1_000 + i64::from(i),
+            })
+            .collect();
+        let trigger = &msgs[25];
+        let bot = BotId::new("bot_bob");
+        let prompt = wake_prompt(trigger, &bot, &msgs);
+        assert_eq!(prompt, wake_prompt(trigger, &bot, &msgs));
+        assert!(prompt.starts_with("You are `@bob` in group chat channel `global:general`."));
+        // Messages after the trigger are left out; only the last 20 up to it are kept.
+        assert!(prompt.contains("body 25"));
+        assert!(!prompt.contains("body 26"));
+        assert!(prompt.contains("body 6"));
+        assert!(!prompt.contains("body 5\n"));
+        assert_eq!(prompt.matches("- [msg_").count(), WAKE_CONTEXT_MESSAGES);
+    }
+
+    #[test]
+    fn project_is_read_from_project_channels_only() {
+        assert_eq!(
+            project_from_channel_id("proj:proj_acme:general"),
+            Some(ProjectId::new("proj_acme"))
+        );
+        assert_eq!(project_from_channel_id("global:general"), None);
+        assert_eq!(project_from_channel_id("proj::general"), None);
     }
 }
