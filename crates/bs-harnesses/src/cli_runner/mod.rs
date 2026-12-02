@@ -1,8 +1,8 @@
-//! External CLI harness runner (`claude`, `codex`, `gemini`) inside OS sandbox (`T3.7`).
+//! External CLI harness runner (`claude`, `codex`, `agy`) inside OS sandbox (`T3.7`).
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
-pub mod gemini;
 
 use crate::api_runner::builtin_tools::SecretScrubberAdapter;
 use crate::error::{HarnessError, Result};
@@ -26,16 +26,17 @@ use ulid::Ulid;
 pub enum CliHarnessKind {
     Claude,
     Codex,
-    Gemini,
+    /// Google Antigravity CLI (`agy`).
+    Agy,
 }
 
-/// Parses `"cli:claude"`, `"cli:codex"`, `"cli:gemini"` (or bare `"claude"`, `"codex"`, `"gemini"`).
+/// Parses `"cli:claude"`, `"cli:codex"`, `"cli:agy"` (or bare `"claude"`, `"codex"`, `"agy"`).
 pub fn parse_cli_harness_spec(spec: &str) -> Result<CliHarnessKind> {
     let normalized = spec.strip_prefix("cli:").unwrap_or(spec);
     match normalized {
         "claude" => Ok(CliHarnessKind::Claude),
         "codex" => Ok(CliHarnessKind::Codex),
-        "gemini" => Ok(CliHarnessKind::Gemini),
+        "agy" => Ok(CliHarnessKind::Agy),
         other => Err(HarnessError::InvalidHarnessSpec(format!(
             "unsupported CLI harness `{other}` in `{spec}`"
         ))),
@@ -48,7 +49,7 @@ pub struct CliHarnessConfig {
     pub bot_swarm_bin: PathBuf,
     pub claude_bin: PathBuf,
     pub codex_bin: PathBuf,
-    pub gemini_bin: PathBuf,
+    pub agy_bin: PathBuf,
     pub mcp_config_dir: PathBuf,
 }
 
@@ -59,7 +60,7 @@ impl Default for CliHarnessConfig {
             bot_swarm_bin,
             claude_bin: PathBuf::from("claude"),
             codex_bin: PathBuf::from("codex"),
-            gemini_bin: PathBuf::from("gemini"),
+            agy_bin: PathBuf::from("agy"),
             mcp_config_dir: std::env::temp_dir(),
         }
     }
@@ -132,7 +133,7 @@ impl Drop for EphemeralMcpConfig {
     }
 }
 
-/// Executes external CLIs (`claude`, `codex`, `gemini`) inside [`SandboxRunner`] with
+/// Executes external CLIs (`claude`, `codex`, `agy`) inside [`SandboxRunner`] with
 /// Core MCP injection, scrubbed streams, zero-hang closed stdin, and instant cancellation.
 pub struct CliHarnessRunner {
     config: CliHarnessConfig,
@@ -162,7 +163,7 @@ impl CliHarnessRunner {
         match kind {
             CliHarnessKind::Claude => &self.config.claude_bin,
             CliHarnessKind::Codex => &self.config.codex_bin,
-            CliHarnessKind::Gemini => &self.config.gemini_bin,
+            CliHarnessKind::Agy => &self.config.agy_bin,
         }
     }
 }
@@ -212,7 +213,7 @@ impl AgentRunner for CliHarnessRunner {
             let args = match kind {
                 CliHarnessKind::Claude => claude::build_claude_args(&req, mcp_file.path()),
                 CliHarnessKind::Codex => codex::build_codex_args(&req, mcp_file.path()),
-                CliHarnessKind::Gemini => gemini::build_gemini_args(&req, mcp_file.path()),
+                CliHarnessKind::Agy => agy::build_agy_args(&req, mcp_file.path()),
             };
 
             let mut spec = SandboxSpec::new(&req.workspace_root);
@@ -279,8 +280,8 @@ impl AgentRunner for CliHarnessRunner {
                                 CliHarnessKind::Codex => {
                                     codex::parse_ndjson_line(&line, &mut parse_state)?
                                 }
-                                CliHarnessKind::Gemini => {
-                                    gemini::parse_ndjson_line(&line, &mut parse_state)?
+                                CliHarnessKind::Agy => {
+                                    agy::parse_ndjson_line(&line, &mut parse_state)?
                                 }
                             };
                             for ev in events {

@@ -19,7 +19,7 @@ pub struct RuntimeConfig {
     pub mcp_socket_path: Option<PathBuf>,
     /// Executable that implements `internal-mcp-stdio` (the running app binary).
     pub bot_swarm_bin: PathBuf,
-    /// Directories searched (in order) for `claude` / `codex` / `gemini`.
+    /// Directories searched (in order) for `claude` / `codex` / `agy`.
     ///
     /// GUI apps on macOS start with a minimal `PATH`, so this list also includes the usual
     /// per-user install locations. It is also exported as `PATH` to the sandboxed CLI.
@@ -162,7 +162,7 @@ pub(crate) fn harness_state_paths(cli_name: &str, user_home: Option<&Path>) -> V
     match cli_name {
         "claude" => vec![home.join(".claude"), home.join(".claude.json")],
         "codex" => vec![home.join(".codex")],
-        "gemini" => vec![home.join(".gemini")],
+        "agy" => vec![home.join(".gemini"), home.join(".antigravity")],
         _ => Vec::new(),
     }
 }

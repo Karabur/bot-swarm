@@ -84,7 +84,7 @@ pub struct BotManifest {
     /// Optional role summary shown in the World Graph and system context.
     #[serde(default)]
     pub role: Option<String>,
-    /// Execution harness identifier (e.g. `"claude"`, `"codex"`, `"gemini"`, `"api:anthropic/claude-sonnet-4-5"`).
+    /// Execution harness identifier (e.g. `"claude"`, `"codex"`, `"agy"`, `"api:anthropic/claude-sonnet-4-5"`).
     pub harness: String,
     /// Maximum concurrent background `task` + `automation` sessions (`chat` stays unblocked).
     #[serde(default = "default_max_concurrent_sessions")]

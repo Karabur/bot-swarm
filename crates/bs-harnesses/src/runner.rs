@@ -247,7 +247,15 @@ pub fn activity_kind_for_tool(
         | "swarm.list_bots"
         | "session.list"
         | "subagent.status"
-        | "workflow.list" => ActivityKind::Reading,
+        | "workflow.list"
+        // Antigravity `agy` built-in tools.
+        | "read_file"
+        | "view_file"
+        | "list_dir"
+        | "find_by_name"
+        | "grep_search"
+        | "read_url_content"
+        | "search_web" => ActivityKind::Reading,
 
         "fs_edit"
         | "Edit"
@@ -257,14 +265,21 @@ pub fn activity_kind_for_tool(
         | "context.write_project_note"
         | "memory.append"
         | "workflow.define"
-        | "app.request_change" => ActivityKind::Editing,
+        | "app.request_change"
+        | "write_to_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "sed_file"
+        | "notebook_edit" => ActivityKind::Editing,
 
         "group_chat.read" | "group_chat.post" | "group_chat.ack_no_reply" => ActivityKind::Chatting,
 
         "session.spawn_task" | "session.steer" | "session.cancel" | "subagent.spawn"
-        | "subagent.cancel" | "workflow.run" | "Task" => ActivityKind::Thinking,
+        | "subagent.cancel" | "workflow.run" | "Task" | "invoke_subagent" | "browser_subagent" => {
+            ActivityKind::Thinking
+        }
 
-        "exec" | "Bash" | "command_execution" => classify_exec_activity(arguments),
+        "exec" | "Bash" | "command_execution" | "run_command" => classify_exec_activity(arguments),
 
         _ => ActivityKind::RunningCli,
     }

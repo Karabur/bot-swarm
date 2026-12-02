@@ -358,7 +358,7 @@ async fn load_bot(
     Ok(bot)
 }
 
-/// Accepts `claude`/`codex`/`gemini`, `cli:<name>`, and `api:<provider>/<model>`.
+/// Accepts `claude`/`codex`/`agy`, `cli:<name>`, and `api:<provider>/<model>`.
 fn normalize_harness(raw: &str) -> std::result::Result<String, Blocked> {
     let trimmed = raw.trim();
     if trimmed.starts_with("api:") {
@@ -367,7 +367,7 @@ fn normalize_harness(raw: &str) -> std::result::Result<String, Blocked> {
     }
     let kind = parse_cli_harness_spec(trimmed).map_err(|_| {
         Blocked(format!(
-            "Unsupported harness `{trimmed}` (expected cli:claude, cli:codex, cli:gemini, or \
+            "Unsupported harness `{trimmed}` (expected cli:claude, cli:codex, cli:agy, or \
              api:<provider>/<model>)"
         ))
     })?;
@@ -378,7 +378,7 @@ fn cli_name(kind: CliHarnessKind) -> &'static str {
     match kind {
         CliHarnessKind::Claude => "claude",
         CliHarnessKind::Codex => "codex",
-        CliHarnessKind::Gemini => "gemini",
+        CliHarnessKind::Agy => "agy",
     }
 }
 
@@ -501,7 +501,7 @@ async fn plan_cli(
         match kind {
             CliHarnessKind::Claude => cli_config.claude_bin = binary,
             CliHarnessKind::Codex => cli_config.codex_bin = binary,
-            CliHarnessKind::Gemini => cli_config.gemini_bin = binary,
+            CliHarnessKind::Agy => cli_config.agy_bin = binary,
         }
         Arc::new(CliHarnessRunner::new(
             cli_config,

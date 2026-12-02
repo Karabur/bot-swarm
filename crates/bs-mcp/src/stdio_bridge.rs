@@ -1,4 +1,4 @@
-//! Stdio-to-Unix-socket MCP relay for external CLI harnesses (`claude`, `codex`, `gemini`).
+//! Stdio-to-Unix-socket MCP relay for external CLI harnesses (`claude`, `codex`, `agy`).
 
 use crate::error::{McpError, Result, MCP_ERR_UNAUTHORIZED};
 use crate::protocol::{AuthenticateResult, JsonRpcRequest, JsonRpcResponse, METHOD_AUTHENTICATE};

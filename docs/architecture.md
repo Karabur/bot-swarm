@@ -79,7 +79,7 @@ Every Bot owns a persistent, user-editable workspace (`SOUL.md`, `AGENTS.md`, `b
 ### 2.2 Dual-Backend Harness Runner (`FR-U2`, `FR-S7`)
 Rust Core provides tool and telemetry parity across both execution backends:
 - **Native API Agent Backend:** Built-in Rust agent loop talking directly to configured LLM APIs (Anthropic, OpenAI, Gemini, Ollama/local) with native file/search, `nono`-sandboxed `exec`, recursive subagent spawning, and Core MCP tools.
-- **External CLI Harness Backend:** Wraps installed CLI agents (`claude`, `codex`, `gemini`) inside `nono` in structured non-interactive `stream-json` mode (bridging permission prompts to Core UI so background runs never hang on TTY) and injects the **Local Core MCP Server** (Group Chat, `session.spawn_task`, Project Context Connectors, Workflows, `ChangeRequest`).
+- **External CLI Harness Backend:** Wraps installed CLI agents (`claude`, `codex`, `agy`) inside `nono` in structured non-interactive `stream-json` mode (bridging permission prompts to Core UI so background runs never hang on TTY) and injects the **Local Core MCP Server** (Group Chat, `session.spawn_task`, Project Context Connectors, Workflows, `ChangeRequest`).
 
 ### 2.3 Event Trigger Bus (`bot.toml`) & Composable Project Context (`project.toml`) (`FR-U4`, `FR-U6`, `FR-S4`, `FR-S5`)
 

@@ -884,7 +884,7 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
             bot_swarm_bin: dir.path().join("bot-swarm"),
             claude_bin: fake_claude,
             codex_bin: dir.path().join("fake-codex"),
-            gemini_bin: dir.path().join("fake-gemini"),
+            agy_bin: dir.path().join("fake-agy"),
             mcp_config_dir: mcp_dir.clone(),
         };
 
@@ -989,7 +989,7 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
     }
 
     #[test]
-    fn codex_and_gemini_cli_parsers_normalize_events() -> Result<()> {
+    fn codex_and_agy_cli_parsers_normalize_events() -> Result<()> {
         let req = TurnRequest::new(
             test_principal(SessionKind::Automation),
             "cli:codex",
@@ -1037,36 +1037,70 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
             vec![HarnessEvent::AssistantMessage("All green".to_owned())]
         );
 
-        let mut gemini_state = CliParseState::default();
-        let gev1 = cli_runner::gemini::parse_ndjson_line(
-            r#"{"type":"init","session_id":"gem_456"}"#,
-            &mut gemini_state,
-        )?;
-        let gev2 = cli_runner::gemini::parse_ndjson_line(
-            r#"{"type":"tool_use","tool_id":"g1","tool_name":"Read","parameters":{"path":"README.md"}}"#,
-            &mut gemini_state,
-        )?;
-        let gev3 = cli_runner::gemini::parse_ndjson_line(
-            r#"{"type":"result","response":"Done via Gemini CLI"}"#,
-            &mut gemini_state,
+        // Real `agy --output-format stream-json` lines (captured from agy, trimmed).
+        let mut agy_state = CliParseState::default();
+        let agy_lines = [
+            r#"{"event":"init","conversation_id":"conv_789","init":{"cwd":"/w","permission_mode":"request-review"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv_789","step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv_789","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/w/a.txt"}}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv_789","step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/w/a.txt"},"output":"1 lines, 6 bytes"}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv_789","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"hel"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv_789","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"lo"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"conv_789","status":"SUCCESS","response":"hello","num_turns":1}}"#,
+        ];
+        let mut agy_events = Vec::new();
+        for line in agy_lines {
+            agy_events.extend(cli_runner::agy::parse_ndjson_line(line, &mut agy_state)?);
+        }
+        assert_eq!(
+            agy_events,
+            vec![
+                HarnessEvent::ExternalSessionId("conv_789".to_owned()),
+                HarnessEvent::ToolStarted {
+                    call_id: "agy_step_2".to_owned(),
+                    tool_name: "read_file".to_owned(),
+                    activity_kind: ActivityKind::Reading,
+                    summary: "read_file".to_owned(),
+                },
+                HarnessEvent::ToolFinished {
+                    call_id: "agy_step_2".to_owned(),
+                    tool_name: "read_file".to_owned(),
+                    is_error: false,
+                },
+                HarnessEvent::AssistantMessage("hel".to_owned()),
+                HarnessEvent::AssistantMessage("lo".to_owned()),
+            ]
+        );
+        assert_eq!(agy_state.final_message.as_deref(), Some("hello"));
+        assert!(agy_state.result_error.is_none());
+
+        // Non-streamed response is emitted once from the result; failures surface as errors.
+        let mut agy_state = CliParseState::default();
+        let gev = cli_runner::agy::parse_ndjson_line(
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Done via agy"}}"#,
+            &mut agy_state,
         )?;
         assert_eq!(
-            gev1,
-            vec![HarnessEvent::ExternalSessionId("gem_456".to_owned())]
+            gev,
+            vec![HarnessEvent::AssistantMessage("Done via agy".to_owned())]
         );
-        assert!(matches!(
-            gev2.first(),
-            Some(HarnessEvent::ToolStarted {
-                activity_kind: ActivityKind::Reading,
-                ..
-            })
-        ));
-        assert_eq!(
-            gev3,
-            vec![HarnessEvent::AssistantMessage(
-                "Done via Gemini CLI".to_owned()
-            )]
-        );
+        let mut agy_state = CliParseState::default();
+        cli_runner::agy::parse_ndjson_line(
+            r#"{"event":"result","result":{"status":"ERROR","error":"quota exhausted"}}"#,
+            &mut agy_state,
+        )?;
+        assert_eq!(agy_state.result_error.as_deref(), Some("quota exhausted"));
+
+        let mut resume_req = req.clone();
+        resume_req.external_session_id = Some("conv_789".to_owned());
+        let agy_args =
+            cli_runner::agy::build_agy_args(&resume_req, std::path::Path::new("/tmp/m.json"));
+        assert!(agy_args
+            .windows(2)
+            .any(|w| w == ["--output-format", "stream-json"]));
+        assert!(agy_args
+            .windows(2)
+            .any(|w| w == ["--conversation", "conv_789"]));
 
         let mcp_json = build_mcp_config_json(
             std::path::Path::new("/usr/local/bin/bot-swarm"),
@@ -1082,7 +1116,6 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
             "tok_abc"
         );
         let _ = cli_runner::codex::build_codex_args(&req, std::path::Path::new("/tmp/m.json"));
-        let _ = cli_runner::gemini::build_gemini_args(&req, std::path::Path::new("/tmp/m.json"));
         Ok(())
     }
 }
