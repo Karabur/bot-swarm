@@ -401,11 +401,9 @@ impl WorkflowSessionExecutor {
         match self.prepare(&workflow_id, ctx, &cancel).await {
             Ok(prepared) => self.drive(prepared, &cancel).await,
             Err(Prepared::Done(result)) => Ok(result),
-            Err(Prepared::Blocked(reason)) => {
-                Ok(SessionTurnResult::failed(format!(
-                    "Workflow `{workflow_id}` cannot run: {reason}"
-                )))
-            }
+            Err(Prepared::Blocked(reason)) => Ok(SessionTurnResult::failed(format!(
+                "Workflow `{workflow_id}` cannot run: {reason}"
+            ))),
         }
     }
 
@@ -463,8 +461,8 @@ impl WorkflowSessionExecutor {
                 // Started without `start_workflow_run` (for example `session.spawn_task` with a
                 // `workflow_id`): the seed prompt becomes the inputs.
                 let inputs = inputs_from_prompt(&ctx.input_prompt);
-                let inputs = resolve_inputs(&spec, inputs)
-                    .map_err(|e| Prepared::Blocked(e.to_string()))?;
+                let inputs =
+                    resolve_inputs(&spec, inputs).map_err(|e| Prepared::Blocked(e.to_string()))?;
                 let run_id = WorkflowRunId::new_ulid();
                 let state = WorkflowRunState {
                     eval: bs_plugins::WorkflowEvalContext {
@@ -824,7 +822,11 @@ impl StepTemplate {
         }
     }
 
-    fn turn(&self, prompt: String, steer_rx: mpsc::UnboundedReceiver<String>) -> SessionTurnContext {
+    fn turn(
+        &self,
+        prompt: String,
+        steer_rx: mpsc::UnboundedReceiver<String>,
+    ) -> SessionTurnContext {
         SessionTurnContext {
             session_id: self.session_id.clone(),
             node_id: self.node_id.clone(),
@@ -889,19 +891,13 @@ impl AgentRunner for StepTurnRunner {
             }
             let harness = self.harness_override(&req.harness)?;
             let (steer_tx, steer_rx) = mpsc::unbounded_channel();
-            *self
-                .steer_target
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(steer_tx);
+            *self.steer_target.lock().unwrap_or_else(|p| p.into_inner()) = Some(steer_tx);
             let ctx = self.template.turn(req.prompt, steer_rx);
             let result = self
                 .harness
                 .execute_turn_with_harness(ctx, self.cancel.child_token(), harness)
                 .await;
-            *self
-                .steer_target
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = None;
+            *self.steer_target.lock().unwrap_or_else(|p| p.into_inner()) = None;
             match result {
                 Ok(turn) => match turn.final_state {
                     bs_proto::SessionState::Failed => {
@@ -950,12 +946,16 @@ async fn step_sandbox(
         String::new(),
     );
     scratch.denied_paths = denied_paths_for_bot(config, bot_workspace, workspace_root, &all_bots);
-    crate::sandbox_policy::apply_to_cli_turn(shared, &mut scratch, None, bot_workspace, workspace_root)
-        .await?;
+    crate::sandbox_policy::apply_to_cli_turn(
+        shared,
+        &mut scratch,
+        None,
+        bot_workspace,
+        workspace_root,
+    )
+    .await?;
 
-    let session_tmp = config
-        .session_tmp_root
-        .join(principal.session_id.as_str());
+    let session_tmp = config.session_tmp_root.join(principal.session_id.as_str());
     std::fs::create_dir_all(&session_tmp).map_err(|e| {
         format!(
             "could not create session temp dir `{}`: {e}",
@@ -1073,7 +1073,9 @@ impl SandboxRunner for StepSandbox {
             {
                 PolicyDecision::Allow => {}
                 PolicyDecision::Deny { reason } => {
-                    return Err(SandboxError::InvalidSpec(format!("policy denied: {reason}")))
+                    return Err(SandboxError::InvalidSpec(format!(
+                        "policy denied: {reason}"
+                    )))
                 }
                 PolicyDecision::RequireUserApproval { prompt } => {
                     return Err(SandboxError::InvalidSpec(format!(
@@ -1130,8 +1132,8 @@ steps:
     #[test]
     fn inputs_are_checked_and_defaults_filled() {
         let spec = spec_with_inputs();
-        let resolved = resolve_inputs(&spec, serde_json::json!({ "prompt": "go" }))
-            .expect("valid inputs");
+        let resolved =
+            resolve_inputs(&spec, serde_json::json!({ "prompt": "go" })).expect("valid inputs");
         assert_eq!(resolved["level"], "low");
         assert!(matches!(
             resolve_inputs(&spec, serde_json::json!({})),

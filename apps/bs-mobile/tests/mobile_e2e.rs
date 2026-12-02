@@ -12,8 +12,8 @@ use bs_mobile::mobile_identity::{
 };
 use bs_mobile::peer_client::MobilePeerClient;
 use bs_proto::{
-    ActivityKind, BotId, NodeId, ProjectId, RemoteLaunchParamFieldType, RemoteSessionControlAction,
-    SessionKind, SessionState, VaultLockState, WorldDelta, WorldEntity, WorldProject, WorldSession,
+    BotId, NodeId, ProjectId, RemoteLaunchParamFieldType, RemoteSessionControlAction, SessionKind,
+    VaultLockState, WorldDelta, WorldEntity, WorldProject, WorldSession,
 };
 use std::fs;
 use std::path::Path;
@@ -533,14 +533,16 @@ steps:
         .await?;
     assert!(run_id.is_some());
 
-    // Confirm the launched workflow session + 2 DAG steps arrived via WorldDelta in Mobile's aggregator.
+    // Confirm the launched workflow session + 2 DAG steps arrived via WorldDelta in Mobile's
+    // aggregator. The launch starts a real run: the session is queued on the Bot's lane, and its
+    // DAG follows right after, so wait for both.
     let mut found_session: Option<WorldSession> = None;
-    for _ in 0..10 {
+    for _ in 0..25 {
         if let Some(sess) = client
             .world_snapshot()
             .sessions
             .into_iter()
-            .find(|s| s.id == session_id)
+            .find(|s| s.id == session_id && s.dag_steps.len() == 2)
         {
             found_session = Some(sess);
             break;
@@ -550,9 +552,7 @@ steps:
 
     let sess = found_session.expect("launched workflow session must stream to mobile aggregator");
     assert_eq!(sess.kind, SessionKind::Task);
-    assert_eq!(sess.state, SessionState::Acting);
-    assert_eq!(sess.activity, ActivityKind::Thinking);
-    assert_eq!(sess.dag_steps.len(), 2);
+    assert_eq!(sess.title, "Workflow: Deploy Check");
     assert_eq!(sess.dag_steps[0].step_id, "build");
     assert_eq!(sess.dag_steps[1].step_id, "deploy");
 

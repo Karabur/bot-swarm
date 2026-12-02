@@ -2,9 +2,10 @@
 
 use crate::error::Result;
 use bs_proto::{
-    ActivityKind, BotId, BotState, ChangeReqId, DagStepView, FlowEdge, NodeId, ProjectId, SessionId,
-    SessionKind, SessionOutputChannel, SessionState, SubagentId, WorldBot, WorldDelta, WorldEntity,
-    WorldEntityKind, WorldNode, WorldProject, WorldSession, WorldSnapshot, WorldSubagent,
+    ActivityKind, BotId, BotState, ChangeReqId, DagStepView, FlowEdge, NodeId, ProjectId,
+    SessionId, SessionKind, SessionOutputChannel, SessionState, SubagentId, WorldBot, WorldDelta,
+    WorldEntity, WorldEntityKind, WorldNode, WorldProject, WorldSession, WorldSnapshot,
+    WorldSubagent,
 };
 use bs_storage::{StorageDb, StoredTrustStatus};
 use chrono::Utc;

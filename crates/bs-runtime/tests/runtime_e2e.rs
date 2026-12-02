@@ -1142,7 +1142,15 @@ async fn restart_recovery_requeues_tasks_and_fails_the_rest() -> Result<()> {
     let mut rx = env.world_hub.subscribe();
     let report = env.runtime.start(&env.scheduler, None, None).await?;
 
-    assert_eq!(report.requeued, vec![task_with_seed.session_id.clone()]);
+    // Workflow sessions are requeued too: the executor resumes them from the workflow journal.
+    let mut requeued = report.requeued.clone();
+    requeued.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let mut expected_requeued = vec![
+        task_with_seed.session_id.clone(),
+        workflow_task.session_id.clone(),
+    ];
+    expected_requeued.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    assert_eq!(requeued, expected_requeued);
     let mut failed = report.failed.clone();
     failed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     let mut expected = vec![
@@ -1151,15 +1159,36 @@ async fn restart_recovery_requeues_tasks_and_fails_the_rest() -> Result<()> {
     ];
     expected.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     assert_eq!(failed, expected);
-    assert_eq!(
-        report.left_to_workflow_engine,
-        vec![workflow_task.session_id.clone()]
-    );
 
-    // The requeued task really runs to completion with its persisted prompt.
-    let (_, state, output) = collect_turn(&mut rx, &task_with_seed.session_id).await?;
-    assert_eq!(state, SessionState::Completed);
-    assert_eq!(output, "recovered: resume me");
+    // The requeued task really runs to completion with its persisted prompt, and the workflow
+    // session (whose workflow `wf_x` does not exist) fails with a clear reason.
+    let mut finished_turns = std::collections::HashMap::new();
+    tokio::time::timeout(WAIT, async {
+        while finished_turns.len() < 2 {
+            if let WorldDelta::SessionTurnFinished {
+                session_id,
+                final_state,
+                output_text,
+                ..
+            } = rx.recv().await?
+            {
+                if session_id == task_with_seed.session_id || session_id == workflow_task.session_id
+                {
+                    finished_turns.insert(session_id, (final_state, output_text));
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("timed out waiting for recovered turns"))??;
+    assert_eq!(
+        finished_turns[&task_with_seed.session_id],
+        (SessionState::Completed, "recovered: resume me".to_owned())
+    );
+    let (wf_state, wf_output) = &finished_turns[&workflow_task.session_id];
+    assert_eq!(*wf_state, SessionState::Failed);
+    assert!(wf_output.contains("`wf_x` cannot run"), "{wf_output}");
 
     for id in [&task_without_seed.session_id, &chat_running.session_id] {
         let rec = env
@@ -1324,11 +1353,22 @@ async fn core_mcp_backend_maps_tools_onto_core_services() -> Result<()> {
         backend.as_ref(),
         &policy,
         &principal,
-        call("workflow.run", serde_json::json!({ "workflow_id": "x" })),
+        call("subagent.status", serde_json::json!({})),
     )
     .await?;
     assert!(res.is_error);
     assert!(format!("{res:?}").contains("not available on this node"));
+
+    // `workflow.run` is mapped: an unknown workflow is refused with the reason.
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        call("workflow.run", serde_json::json!({ "workflow_id": "x" })),
+    )
+    .await?;
+    assert!(res.is_error);
+    assert!(!format!("{res:?}").contains("not available on this node"));
     Ok(())
 }
 

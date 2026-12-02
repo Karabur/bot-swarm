@@ -13,9 +13,7 @@ use bs_federation::{
     PairingTicketStore, PeerConnection, PeerHello, PeerRole, PeerRpcMessage,
     SignedApprovalVerifier, WsPeerConnection,
 };
-use bs_plugins::{
-    register_workflows_catalog, ExtensionRegistry, OverlayResolver,
-};
+use bs_plugins::{register_workflows_catalog, ExtensionRegistry, OverlayResolver};
 use bs_proto::{
     ActivityKind, BotId, FlowEdge, FlowKind, NodeId, PolicyCheckContext, PolicyGate, ProjectId,
     RemoteCatalogDescriptor, RemoteCatalogItem, RemoteCatalogWithItems, RemoteNodeStatus,

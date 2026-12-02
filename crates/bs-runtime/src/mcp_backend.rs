@@ -725,8 +725,7 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
             done(
                 async {
                     let scheduler = self.scheduler()?;
-                    crate::workflow_tools::run(&self.shared()?, &scheduler, principal, params)
-                        .await
+                    crate::workflow_tools::run(&self.shared()?, &scheduler, principal, params).await
                 }
                 .await,
             )

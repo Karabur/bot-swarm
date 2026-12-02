@@ -656,7 +656,8 @@ impl SessionScheduler {
         let seed = self.load_task_seed(session_id).await?.ok_or_else(|| {
             CoreError::InvalidOperation(format!("session `{session_id}` has no persisted input"))
         })?;
-        self.requeue_session(record, seed, "resumed_after_input").await
+        self.requeue_session(record, seed, "resumed_after_input")
+            .await
     }
 
     /// Spawns an isolated `SessionKind::Task` from an active `SessionKind::Chat` session (`FR-U3`, `FR-S2`).

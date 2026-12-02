@@ -3,8 +3,8 @@
 use crate::config::RuntimeConfig;
 use crate::executor::HarnessSessionExecutor;
 use crate::mcp_backend::CoreRuntimeMcpBackend;
-use crate::workflows::WorkflowSessionExecutor;
 use crate::providers::ProviderAuth;
+use crate::workflows::WorkflowSessionExecutor;
 use bs_core::{
     ApprovalGate, GroupChatRouter, RecoveryReport, SessionExecutor, SessionScheduler, WorldHub,
 };
