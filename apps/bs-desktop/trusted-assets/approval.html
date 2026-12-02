@@ -242,6 +242,9 @@
       // A sandbox extension: each new item of its ceiling, in plain words.
       for (const s of delta?.added_sandbox || []) items.push(`<span class="badge exec">+sandbox ${esc(s)}</span>`);
       for (const s of delta?.removed_sandbox || []) items.push(`<span class="badge safe">-sandbox ${esc(s)}</span>`);
+      // A logic plugin: agent sessions that may call its tools.
+      for (const a of delta?.added_agents || []) items.push(`<span class="badge net">+agent tools for: ${esc(a)}</span>`);
+      for (const a of delta?.removed_agents || []) items.push(`<span class="badge safe">-agent tools for: ${esc(a)}</span>`);
       for (const e of delta?.removed_exec || []) items.push(`<span class="badge safe">-exec: ${esc(e)}</span>`);
       for (const n of delta?.removed_net || []) items.push(`<span class="badge safe">-net: ${esc(n)}</span>`);
       for (const f of delta?.removed_fs || []) items.push(`<span class="badge safe">-fs: ${esc(f)}</span>`);

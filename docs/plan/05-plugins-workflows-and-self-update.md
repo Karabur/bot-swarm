@@ -8,6 +8,14 @@
 
 ## Task `T5.1`: `manifest.toml` Validator & Isolated `rquickjs` Runtime (`crates/bs-plugins`)
 
+> **Status (2026-12-02).** Logic plugins run in the production runtime of both apps (`crates/bs-runtime/src/logic_plugins.rs`, `LogicPluginHost`):
+> - **Which packages.** Every package of kind `plugin` or `bundle` that the 3-layer overlay resolves (bundled, or written by the `ApprovalGate`). The entry file is `entry`, else `plugin.ts` / `plugin.js` / `index.ts` / `index.js`. The bundled `plugin-workflows` now loads too.
+> - **Sandbox.** One `PluginRuntime` per plugin: 32 MB heap, 5 s per call (the host can set lower budgets), 512 KB JS stack. A call that goes over the heap limit fails with `MemoryLimitExceeded`. After 3 budget violations in a row the plugin is stopped (its tools are removed) until its package changes. The node and the other plugins keep running.
+> - **`bs.kv`** is the `plugin_kv` table, scoped to the plugin id. **`bs.fetch`** checks `permissions.net` and goes through the node's `VaultHttpClient`. During a tool call it runs for the calling agent session, so it resolves only `{{BS_SECRET:…}}` placeholders leased to that session; the plugin never gets a raw secret. Without a vault HTTP client `bs.fetch` fails.
+> - **Execution model.** A call runs the plugin source in a fresh QuickJS context and then the handler (no state between calls except `bs.kv`).
+> - **Status.** `bot-swarm-daemon package plugins` lists the plugins, their state (`loaded`, `failed`, `stopped`) and tools.
+> - **Not done.** Plugins cannot ask for a secret lease themselves (no manifest field for it); real timers (`setTimeout` runs at once).
+
 - **Depends On:** `T1.3`, `T1.6`, `T2.3`
 - **Files to Create:**
   - `crates/bs-plugins/src/manifest.rs`
@@ -27,6 +35,14 @@
 ---
 
 ## Task `T5.2`: Dynamic Registry for Plugin Catalogs, Typed Launchers, & Agent Tools (`crates/bs-plugins`, `crates/bs-mcp`)
+
+> **Status (2026-12-02).** Plugin tools reach the real Core MCP server:
+> - **Names.** A tool registered with `bs.registerTool("ping", …)` is the MCP tool `<plugin_id>.ping`. A plugin cannot take a tool name of another plugin; a reload replaces all tools and catalogs of the plugin in one step (`ExtensionRegistry::replace_plugin`).
+> - **Who may call.** New manifest field `[permissions] agents = ["*" | "bot:<bot_id>" | "project:<project_id>"]`. Empty means no session. `CoreMcpBackend::extra_tools_for(principal)` lists only the allowed tools in `tools/list`; `tools/call` refuses others as unknown. The field is part of `PermissionDelta` (`added_agents` / `removed_agents`), so the approval window shows it.
+> - **Checks.** `dispatch_tool_call` runs the `PolicyGate` `ToolCall` check first, as for every tool. The result text is scrubbed with the runtime's scrubber before it goes to the agent.
+> - **Catalogs.** Both apps use the runtime's registry, so plugin catalogs appear next to `workflows`.
+> - **Tests.** `crates/bs-runtime/tests/logic_plugins.rs`.
+> - **Not done.** `ContextConnector` / `IntegrationTrigger` hooks from JS.
 
 - **Depends On:** `T3.4`, `T5.1`
 - **Files to Create:**
@@ -83,6 +99,10 @@
 
 ## Task `T5.4`: 3-Layer Package Overlay Resolver, `.zip`/Git Import, & Atomic Code+State Snapshots (`crates/bs-plugins`)
 
+> **Status (2026-12-02).**
+> - **Git import.** `ApprovalGate::submit_git_import(url, git_ref, requested_by)` fetches a tag, branch or commit with `bs_plugins::clone_git_package` into a temp directory, then runs the same verification and approval queue as a `.zip` import. Host `git` runs with `HOST_GIT_HARDENING` (no `core.fsmonitor`, no hooks), no `ext::`/`fd::` transports, no submodules, no LFS filters, `core.symlinks=false`, no system or global config, no terminal prompt, and a 120 s limit. URLs and refs that could be read as options are refused; the tree must have no symbolic links and be at most 32 MB. `.git` is removed before verification. Desktop: IPC `package_import_git` (every caller, Core included, goes through the approval window). Headless: `bot-swarm-daemon package import-git <url> --ref <tag>` (approve from a paired device).
+> - **Export.** Desktop IPC `package_export_zip` (trusted windows may write a `.zip` file; a skin gets base64). Headless: `bot-swarm-daemon package export <id> <out.zip>` (works without the daemon). Export and import round-trip (tests in `approval_gate.rs`, `trust_boundary.rs`, `package_cmd.rs`).
+
 - **Depends On:** `T1.3`, `T5.1`
 - **Files to Create:**
   - `crates/bs-plugins/src/overlay.rs`
@@ -104,6 +124,11 @@
 ---
 
 ## Task `T5.5`: Verification Sandbox, Deterministic Out-of-AI `ApprovalGate`, & `<1s` Hot-Reload (`crates/bs-core`)
+
+> **Status (2026-12-02).** After an approved change:
+> - **Logic plugins** load again (the runtime compares a hash of each package tree). In the test, the new code answers 12 ms after approval. A call that is running finishes with the old code. When the new code fails to load, the old tools stay and the plugin shows `failed`.
+> - **Skins.** The desktop sends `bs://skin-reload` to the skin window for every changed skin or bundle package, and reloads the window when the active skin changed.
+> - **Requesting session.** The gate adds a `system` session event (`event = "change_request_resolved"`, with `approved` and the note) and a live output line on the session. API harness chat history gives the next turn this notice as a user message. `ApprovalResolved` is still sent to the world.
 
 - **Depends On:** `T3.1`, `T5.4`
 - **Files to Create:**

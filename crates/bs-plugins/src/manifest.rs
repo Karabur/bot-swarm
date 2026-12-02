@@ -88,12 +88,58 @@ pub struct ExtensionPermissions {
     /// Allowed filesystem path scopes.
     #[serde(default)]
     pub fs: Vec<String>,
+    /// Agent sessions that may call the MCP tools of this logic plugin. Each entry is `*`
+    /// (every session), `bot:<bot_id>` or `project:<project_id>`. Empty: no session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
 }
 
 impl ExtensionPermissions {
-    /// Returns `true` if the extension requests no `exec`, `net`, or `fs` capabilities.
+    /// Returns `true` if the extension requests no `exec`, `net`, `fs` or agent capabilities.
     pub fn is_empty(&self) -> bool {
-        self.exec.is_empty() && self.net.is_empty() && self.fs.is_empty()
+        self.exec.is_empty() && self.net.is_empty() && self.fs.is_empty() && self.agents.is_empty()
+    }
+
+    /// Returns `true` if an agent session of `bot_id` (in `project_id`) may call the tools of
+    /// this plugin (`permissions.agents`).
+    pub fn allows_agent(&self, bot_id: Option<&str>, project_id: Option<&str>) -> bool {
+        self.agents.iter().any(|entry| {
+            let entry = entry.trim();
+            if entry == "*" {
+                return true;
+            }
+            if let Some(bot) = entry.strip_prefix("bot:") {
+                return bot_id == Some(bot);
+            }
+            if let Some(project) = entry.strip_prefix("project:") {
+                return project_id == Some(project);
+            }
+            false
+        })
+    }
+
+    /// Checks the form of every `permissions.agents` entry.
+    fn validate_agents(&self) -> Result<()> {
+        for entry in &self.agents {
+            let entry = entry.trim();
+            let ok = entry == "*"
+                || entry
+                    .strip_prefix("bot:")
+                    .or_else(|| entry.strip_prefix("project:"))
+                    .is_some_and(|id| {
+                        !id.is_empty()
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    });
+            if !ok {
+                return Err(PluginError::ManifestValidation(format!(
+                    "`permissions.agents` entry `{entry}` must be `*`, `bot:<bot_id>` or \
+                     `project:<project_id>`"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Returns `true` if `host` is permitted by `self.net`.
@@ -261,6 +307,12 @@ pub struct PermissionDelta {
     /// Items that left the ceiling of a sandbox extension.
     #[serde(default)]
     pub removed_sandbox: Vec<String>,
+    /// New agent sessions that may call the plugin's tools (`permissions.agents`).
+    #[serde(default)]
+    pub added_agents: Vec<String>,
+    /// Agent sessions that may no longer call the plugin's tools.
+    #[serde(default)]
+    pub removed_agents: Vec<String>,
 }
 
 impl PermissionDelta {
@@ -269,6 +321,7 @@ impl PermissionDelta {
         let (added_exec, removed_exec) = diff_lists(&old.exec, &new.exec);
         let (added_net, removed_net) = diff_lists(&old.net, &new.net);
         let (added_fs, removed_fs) = diff_lists(&old.fs, &new.fs);
+        let (added_agents, removed_agents) = diff_lists(&old.agents, &new.agents);
         Self {
             added_exec,
             removed_exec,
@@ -278,6 +331,8 @@ impl PermissionDelta {
             removed_fs,
             added_sandbox: Vec::new(),
             removed_sandbox: Vec::new(),
+            added_agents,
+            removed_agents,
         }
     }
 
@@ -301,12 +356,13 @@ impl PermissionDelta {
         delta
     }
 
-    /// Returns `true` if any new `exec`, `net`, `fs` or sandbox permission was added.
+    /// Returns `true` if any new `exec`, `net`, `fs`, sandbox or agent permission was added.
     pub fn has_additions(&self) -> bool {
         !self.added_exec.is_empty()
             || !self.added_net.is_empty()
             || !self.added_fs.is_empty()
             || !self.added_sandbox.is_empty()
+            || !self.added_agents.is_empty()
     }
 
     /// Returns `true` if permissions are identical between `old` and `new`.
@@ -316,6 +372,7 @@ impl PermissionDelta {
             && self.removed_net.is_empty()
             && self.removed_fs.is_empty()
             && self.removed_sandbox.is_empty()
+            && self.removed_agents.is_empty()
     }
 }
 
@@ -406,6 +463,7 @@ impl ExtensionManifest {
                 )));
             }
         }
+        self.permissions.validate_agents()?;
         let sandbox_tables =
             self.ceiling.is_some() || self.contribute.is_some() || self.detect.is_some();
         if self.kind == ExtensionKind::SandboxExtension {
@@ -516,6 +574,7 @@ fs = ["./"]
             exec: vec!["cargo".to_owned(), "npm".to_owned()],
             net: vec!["api.github.com".to_owned(), "api.openai.com".to_owned()],
             fs: vec![],
+            agents: vec!["bot:bot_main".to_owned()],
         };
         let delta = PermissionDelta::diff(&manifest.permissions, &new_perms);
         assert!(delta.has_additions());
@@ -523,7 +582,31 @@ fs = ["./"]
         assert_eq!(delta.added_net, vec!["api.openai.com"]);
         assert_eq!(delta.removed_net, vec!["*.linear.app"]);
         assert_eq!(delta.removed_fs, vec!["./"]);
+        assert_eq!(delta.added_agents, vec!["bot:bot_main"]);
+        assert!(new_perms.allows_agent(Some("bot_main"), None));
+        assert!(!new_perms.allows_agent(Some("bot_other"), None));
+        assert!(!manifest.permissions.allows_agent(Some("bot_main"), None));
         Ok(())
+    }
+
+    #[test]
+    fn agents_permission_entries_are_checked() {
+        let with = |agents: &str| {
+            ExtensionManifest::parse_toml(&format!(
+                "id = \"p\"\nkind = \"plugin\"\nversion = \"0.1.0\"\napi_version = 1\n\
+                 [permissions]\nagents = [{agents}]\n"
+            ))
+        };
+        assert!(with(r#""*", "bot:bot_main", "project:proj_acme""#).is_ok());
+        assert!(with(r#""bot:""#).is_err());
+        assert!(with(r#""everyone""#).is_err());
+        assert!(with(r#""bot:../x""#).is_err());
+        let all = ExtensionPermissions {
+            agents: vec!["project:proj_acme".to_owned()],
+            ..Default::default()
+        };
+        assert!(all.allows_agent(None, Some("proj_acme")));
+        assert!(!all.allows_agent(Some("bot_main"), None));
     }
 
     #[test]

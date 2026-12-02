@@ -361,6 +361,43 @@ impl ApprovalGate {
                 errors: vec![format!("invalid package archive: {err}")],
             });
         }
+        self.queue_package_import(staging_dir, source_label, requested_by)
+            .await
+    }
+
+    /// Stages a package from a Git repository (`FR-S11`): fetches `git_ref` (tag, branch or
+    /// commit) of `url` into an isolated temp directory with hardened host `git`
+    /// ([`bs_plugins::clone_git_package`]: no hooks, no `core.fsmonitor`, no command
+    /// transports, no submodules), then runs the same verification and approval queue as a
+    /// `.zip` import. Nothing is written to `packages/` until the user approves it.
+    pub async fn submit_git_import(
+        &self,
+        url: &str,
+        git_ref: &str,
+        requested_by: &str,
+    ) -> Result<ChangeSubmissionOutcome> {
+        let staging_dir = StagingDir::new("bs-import-git")?;
+        let commit = match bs_plugins::clone_git_package(url, git_ref, staging_dir.path()).await {
+            Ok(commit) => commit,
+            Err(err) => {
+                return Ok(ChangeSubmissionOutcome::ValidationFailed {
+                    errors: vec![err.to_string()],
+                });
+            }
+        };
+        let short: String = commit.chars().take(12).collect();
+        let label = format!("{} @ {git_ref} ({short})", url.trim());
+        self.queue_package_import(staging_dir, &label, requested_by)
+            .await
+    }
+
+    /// Verifies the package extracted in `staging_dir` and queues it for approval.
+    async fn queue_package_import(
+        &self,
+        staging_dir: StagingDir,
+        source_label: &str,
+        requested_by: &str,
+    ) -> Result<ChangeSubmissionOutcome> {
         let Some(content_dir) = locate_package_root(staging_dir.path())? else {
             return Ok(ChangeSubmissionOutcome::ValidationFailed {
                 errors: vec!["package archive is missing `manifest.toml` at its root".to_owned()],
@@ -524,6 +561,8 @@ impl ApprovalGate {
                     })
                     .await?;
 
+                self.notify_requesting_session(&existing, false, note.as_deref())
+                    .await;
                 self.world_hub
                     .emit_approval_resolved(req_id.clone(), false, note);
 
@@ -602,6 +641,8 @@ impl ApprovalGate {
 
                 let elapsed_ms = started.elapsed().as_millis() as u64;
 
+                self.notify_requesting_session(&existing, true, note.as_deref())
+                    .await;
                 self.world_hub
                     .emit_approval_resolved(req_id.clone(), true, note);
 
@@ -623,6 +664,73 @@ impl ApprovalGate {
             }
         }
     }
+}
+
+impl ApprovalGate {
+    /// Tells the session that asked for the change how it was resolved: a `system` event in
+    /// the session's history (role `system`, event [`CHANGE_RESOLVED_SESSION_EVENT`]) and a
+    /// live output line on the session. Best effort: a failure is logged.
+    async fn notify_requesting_session(
+        &self,
+        request: &ChangeRequestRecord,
+        approved: bool,
+        note: Option<&str>,
+    ) {
+        let Some(session_id) = &request.session_id else {
+            return;
+        };
+        let text = change_resolution_text(request, approved, note);
+        let now = Utc::now().timestamp_millis();
+        let event = bs_storage::NewSessionEvent {
+            session_id: session_id.clone(),
+            seq: None,
+            role: "system".to_owned(),
+            payload: serde_json::json!({
+                "event": CHANGE_RESOLVED_SESSION_EVENT,
+                "req_id": request.req_id,
+                "package_id": request.target_package_id,
+                "approved": approved,
+                "note": note,
+                "text": text,
+            }),
+            created_at_ms: now,
+        };
+        if let Err(err) = self.db.sessions().append_session_event(&event).await {
+            tracing::warn!(session = %session_id, error = %err, "could not record the change request result in the session");
+        }
+        self.world_hub.emit_session_output(
+            session_id,
+            &format!("notice-{}", Ulid::new().to_string().to_lowercase()),
+            bs_proto::SessionOutputChannel::Assistant,
+            text,
+            false,
+        );
+    }
+}
+
+/// `event` of the `system` session event that tells a session how its change request
+/// (`app.request_change`) was resolved.
+pub const CHANGE_RESOLVED_SESSION_EVENT: &str = "change_request_resolved";
+
+/// The sentence shown to the requesting session when its change request is resolved.
+fn change_resolution_text(
+    request: &ChangeRequestRecord,
+    approved: bool,
+    note: Option<&str>,
+) -> String {
+    let verdict = if approved {
+        "approved and applied"
+    } else {
+        "rejected"
+    };
+    let mut text = format!(
+        "[Bot Swarm] Your change request {} for package `{}` was {verdict} by the user.",
+        request.req_id, request.target_package_id
+    );
+    if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
+        text.push_str(&format!(" Note: {note}"));
+    }
+    text
 }
 
 /// Atomically replaces `<parent_dir>/<pkg_id>/` with a copy of `content_dir`.
@@ -1104,6 +1212,279 @@ net = ["api.example.com", "docs.rs"]
             fs::read_to_string(overlay.installed_dir.join("acme.neon-skin/index.html"))?,
             "<html>neon</html>"
         );
+        Ok(())
+    }
+
+    /// Runs `git` with an empty config for test fixtures.
+    fn git(dir: &Path, args: &[&str]) -> Result<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=Test", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// A bare repository with the skin `acme.git-skin`: tag `v1.0.0` holds `<html>v1</html>`,
+    /// `main` moved on to `<html>v2</html>`.
+    fn bare_repo_with_tag(root: &Path) -> Result<PathBuf> {
+        let work = root.join("work");
+        fs::create_dir_all(&work)?;
+        git(&work, &["init", "--quiet", "--initial-branch=main"])?;
+        write_skin_pkg(&work, "acme.git-skin", "<html>v1</html>")?;
+        // A hook in the repository is data: it must never run on the host.
+        fs::create_dir_all(work.join("hooks"))?;
+        fs::write(
+            work.join("hooks/post-checkout"),
+            "#!/bin/sh\ntouch HOOK_RAN\n",
+        )?;
+        git(&work, &["add", "-A"])?;
+        git(&work, &["commit", "--quiet", "-m", "v1"])?;
+        git(&work, &["tag", "v1.0.0"])?;
+        write_skin_pkg(&work, "acme.git-skin", "<html>v2</html>")?;
+        git(&work, &["commit", "--quiet", "-am", "v2"])?;
+        let bare = root.join("skin.git");
+        let out = std::process::Command::new("git")
+            .args(["clone", "--quiet", "--bare"])
+            .arg(&work)
+            .arg(&bare)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()?;
+        anyhow::ensure!(out.status.success(), "bare clone failed");
+        // The repository's own config asks for a hooks path: hardened git ignores it.
+        git(&bare, &["config", "core.hooksPath", "hooks"])?;
+        Ok(bare)
+    }
+
+    #[tokio::test]
+    async fn git_import_at_a_tag_is_queued_and_installs_only_after_approval() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(tmp.path().join("state.db")).await?;
+        let hub = Arc::new(WorldHub::with_local_node_id(NodeId::new("node_local")));
+        let overlay = setup_bundled_plugin(tmp.path(), "sample-plugin")?;
+        let gate = ApprovalGate::new(db.clone(), Arc::clone(&hub), overlay.clone());
+        let bare = bare_repo_with_tag(tmp.path())?;
+        let url = bare.to_string_lossy().into_owned();
+
+        // Bad sources and refs are refused before git runs.
+        for (bad_url, bad_ref) in [
+            ("ext::sh -c touch% /tmp/pwned", "v1.0.0"),
+            ("--upload-pack=evil", "v1.0.0"),
+            (url.as_str(), "--output=/tmp/x"),
+        ] {
+            let outcome = gate.submit_git_import(bad_url, bad_ref, "core").await?;
+            assert!(
+                matches!(outcome, ChangeSubmissionOutcome::ValidationFailed { .. }),
+                "{bad_url} {bad_ref}: {outcome:?}"
+            );
+        }
+        // A ref that does not exist fails cleanly.
+        let missing = gate.submit_git_import(&url, "v9.9.9", "core").await?;
+        assert!(matches!(
+            missing,
+            ChangeSubmissionOutcome::ValidationFailed { .. }
+        ));
+        assert!(db.packages().list_change_requests(None).await?.is_empty());
+
+        let queued = gate.submit_git_import(&url, "v1.0.0", "core").await?;
+        let ChangeSubmissionOutcome::QueuedForApproval {
+            req_id,
+            permission_delta,
+            diff_text,
+        } = queued
+        else {
+            anyhow::bail!("expected QueuedForApproval, got {queued:?}");
+        };
+        assert_eq!(permission_delta.added_net, vec!["cdn.example.com"]);
+        assert!(diff_text.contains("+<html>v1</html>"), "{diff_text}");
+        assert!(!diff_text.contains("v2"));
+        let rec = db
+            .packages()
+            .get_change_request(&req_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("change request missing"))?;
+        assert!(rec.rationale.contains("@ v1.0.0"), "{}", rec.rationale);
+        assert!(!overlay.installed_dir.join("acme.git-skin").exists());
+
+        gate.resolve_change_request(
+            &req_id,
+            UserApprovalDecision::Approve { note: None },
+            "core-approval",
+        )
+        .await?;
+        let installed = overlay.installed_dir.join("acme.git-skin");
+        assert_eq!(
+            fs::read_to_string(installed.join("index.html"))?,
+            "<html>v1</html>"
+        );
+        assert!(!installed.join(".git").exists());
+        // No hook ran anywhere.
+        assert!(!installed.join("HOOK_RAN").exists());
+        assert!(!tmp.path().join("work/HOOK_RAN").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn export_round_trips_through_import() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(tmp.path().join("state.db")).await?;
+        let hub = Arc::new(WorldHub::with_local_node_id(NodeId::new("node_local")));
+        let overlay = setup_bundled_plugin(tmp.path(), "sample-plugin")?;
+        let gate = ApprovalGate::new(db.clone(), Arc::clone(&hub), overlay.clone());
+
+        // Export the bundled plugin, import the archive on a second node.
+        let pkg = overlay
+            .resolve("sample-plugin")?
+            .ok_or_else(|| anyhow::anyhow!("bundled plugin missing"))?;
+        let archive = tmp.path().join("out/sample-plugin.zip");
+        bs_plugins::export_zip(&pkg.path, &archive)?;
+
+        let other = tmp.path().join("other");
+        let other_overlay = OverlayResolver::new(
+            other.join("local"),
+            other.join("installed"),
+            other.join("bundled"),
+        );
+        let other_db = StorageDb::open_and_migrate(other.join("state.db")).await?;
+        let other_gate = ApprovalGate::new(other_db, Arc::clone(&hub), other_overlay.clone());
+        let queued = other_gate
+            .submit_package_import(&fs::read(&archive)?, "sample-plugin.zip", "core")
+            .await?;
+        let ChangeSubmissionOutcome::QueuedForApproval { req_id, .. } = queued else {
+            anyhow::bail!("expected QueuedForApproval, got {queued:?}");
+        };
+        other_gate
+            .resolve_change_request(
+                &req_id,
+                UserApprovalDecision::Approve { note: None },
+                "core-approval",
+            )
+            .await?;
+        let imported = other_overlay
+            .resolve("sample-plugin")?
+            .ok_or_else(|| anyhow::anyhow!("imported plugin missing"))?;
+        assert_eq!(imported.layer, PackageLayer::Installed);
+        assert_eq!(
+            compute_dir_tree_hash(&imported.path)?,
+            compute_dir_tree_hash(&pkg.path)?
+        );
+        assert_eq!(imported.manifest, pkg.manifest);
+        drop(gate);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requesting_session_is_told_the_result() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(tmp.path().join("state.db")).await?;
+        let hub = Arc::new(WorldHub::with_local_node_id(NodeId::new("node_local")));
+        let overlay = setup_bundled_plugin(tmp.path(), "sample-plugin")?;
+        let gate = ApprovalGate::new(db.clone(), Arc::clone(&hub), overlay.clone());
+        let session_id = SessionId::new("sess_01j9x9a1b2c3d4e5f6g7h8j9k0");
+        db.sessions()
+            .upsert_session(&bs_storage::SessionRecord {
+                session_id: session_id.clone(),
+                project_id: None,
+                bot_id: Some(BotId::new("bot_main")),
+                kind: bs_proto::SessionKind::Chat,
+                channel_key: None,
+                origin_session_id: None,
+                title: "chat".to_owned(),
+                state: bs_proto::SessionState::Completed,
+                worktree_path: None,
+                worktree_branch: None,
+                trigger_provenance: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            })
+            .await?;
+        let mut world_rx = hub.subscribe();
+
+        let submit = |content: &'static str| {
+            let gate = &gate;
+            let session_id = session_id.clone();
+            async move {
+                match gate
+                    .submit_change_request(
+                        Some(&session_id),
+                        Some(&BotId::new("bot_main")),
+                        "sample-plugin",
+                        &[ProposedFileChange {
+                            rel_path: "plugin.ts".to_owned(),
+                            new_content: Some(content.to_owned()),
+                        }],
+                        "tweak",
+                    )
+                    .await?
+                {
+                    ChangeSubmissionOutcome::QueuedForApproval { req_id, .. } => Ok(req_id),
+                    other => Err(anyhow::anyhow!("not queued: {other:?}")),
+                }
+            }
+        };
+        let rejected = submit("export const v = 1;\n").await?;
+        gate.resolve_change_request(
+            &rejected,
+            UserApprovalDecision::Reject {
+                note: Some("not now".to_owned()),
+            },
+            "core-approval",
+        )
+        .await?;
+        let approved = submit("export const v = 2;\n").await?;
+        gate.resolve_change_request(
+            &approved,
+            UserApprovalDecision::Approve { note: None },
+            "core-approval",
+        )
+        .await?;
+
+        let events = db
+            .sessions()
+            .list_session_events(&session_id, None, None)
+            .await?;
+        let notices: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.role == "system"
+                    && e.payload["event"] == serde_json::json!(CHANGE_RESOLVED_SESSION_EVENT)
+            })
+            .collect();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0].payload["approved"], serde_json::json!(false));
+        assert!(notices[0].payload["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("rejected") && t.contains("not now")));
+        assert_eq!(notices[1].payload["approved"], serde_json::json!(true));
+        assert_eq!(
+            notices[1].payload["req_id"],
+            serde_json::json!(approved.as_str())
+        );
+
+        let mut live = Vec::new();
+        while let Ok(delta) = world_rx.try_recv() {
+            if let WorldDelta::SessionOutputDelta {
+                session_id: sid,
+                text,
+                ..
+            } = delta
+            {
+                assert_eq!(sid, session_id);
+                live.push(text);
+            }
+        }
+        assert_eq!(live.len(), 2, "{live:?}");
+        assert!(live[1].contains("approved"));
         Ok(())
     }
 }

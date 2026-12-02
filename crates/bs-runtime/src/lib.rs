@@ -19,6 +19,9 @@
 //!   tools, with vault-backed credentials for remote mounts.
 //! - Deterministic workflow runs ([`workflows`]): the executor runs the workflow engine for
 //!   sessions bound to a workflow, and [`start_workflow_run`] starts one.
+//! - Logic plugins ([`LogicPluginHost`]): approved plugin packages run in QuickJS; their
+//!   tools join the Core MCP tools for the sessions their manifest allows, and reload after
+//!   an approved change.
 //! - [`ConfigTrustMonitor`]: watches pinned `bot.toml` / `project.toml` files and moves a
 //!   Bot or Project to `PendingConfigTrust` when one changes outside Bot Swarm (`SEC-S2`).
 
@@ -29,6 +32,7 @@ pub mod config_watch;
 pub mod executor;
 pub mod fs_watch;
 pub mod integrations;
+pub mod logic_plugins;
 pub mod mcp_backend;
 pub mod project_context;
 pub mod providers;
@@ -49,6 +53,7 @@ pub use config_watch::{
     ConfigTrustMonitor, ProjectRegistrar, UntrustedConfigFile,
 };
 pub use executor::{HarnessSessionExecutor, HARNESS_SESSION_EVENT_ROLE};
+pub use logic_plugins::{LogicPluginHost, LogicPluginInfo, LogicPluginState, MAX_BUDGET_STRIKES};
 pub use mcp_backend::CoreRuntimeMcpBackend;
 pub use project_context::{
     ContextHit, ContextMountsView, ContextReadOutcome, ContextSearchOutcome, ProjectContext,

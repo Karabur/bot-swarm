@@ -150,6 +150,19 @@ pub(crate) fn fail(msg: impl std::fmt::Display) -> CallToolResult {
     CallToolResult::error(msg.to_string())
 }
 
+/// Replaces every known secret in the text of `result`.
+fn scrub_tool_result(
+    mut result: CallToolResult,
+    scrubber: &bs_vault::SecretScrubber,
+) -> CallToolResult {
+    for content in &mut result.content {
+        match content {
+            bs_mcp::McpContent::Text { text } => *text = scrubber.scrub_str(text),
+        }
+    }
+    result
+}
+
 pub(crate) fn json_result(value: &Value) -> std::result::Result<CallToolResult, CallToolResult> {
     CallToolResult::json(value).map_err(fail)
 }
@@ -787,6 +800,14 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         access_tool_definitions()
     }
 
+    fn extra_tools_for(&self, principal: &McpSessionPrincipal) -> Vec<McpToolDefinition> {
+        let mut tools = access_tool_definitions();
+        if let Some(shared) = self.shared.upgrade() {
+            tools.extend(shared.logic_plugins.tools_for(principal));
+        }
+        tools
+    }
+
     fn call_extra_tool<'a>(
         &'a self,
         principal: &'a McpSessionPrincipal,
@@ -797,7 +818,24 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
             match name {
                 TOOL_ACCESS_REQUEST => done(self.access_request(principal, arguments).await),
                 TOOL_ACCESS_STATUS => done(self.access_status(principal, arguments).await),
-                other => Err(McpError::MethodNotFound(format!("unknown tool `{other}`"))),
+                other => {
+                    let shared = match self.shared() {
+                        Ok(shared) => shared,
+                        Err(err) => return Ok(err),
+                    };
+                    if !shared.logic_plugins.has_tool(other) {
+                        return Err(McpError::MethodNotFound(format!("unknown tool `{other}`")));
+                    }
+                    // The `PolicyGate` `ToolCall` check ran in `dispatch_tool_call`. Plugin
+                    // output goes to an agent: scrub every known secret out of it (`SEC-U3`).
+                    let scrubber = (shared.scrubber)();
+                    let result = match shared.logic_plugins.call(principal, other, arguments).await
+                    {
+                        Ok(result) => result,
+                        Err(message) => fail(message),
+                    };
+                    Ok(scrub_tool_result(result, &scrubber))
+                }
             }
         })
     }

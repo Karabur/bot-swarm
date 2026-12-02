@@ -7,6 +7,7 @@ import type {
   PowerThrottleEvent,
   ProjectId,
   ProjectManifest,
+  PackageExportResult,
   PackageImportOutcome,
   PackageSummary,
   SessionId,
@@ -320,6 +321,19 @@ export class SkinSdkClient {
     bytes_base64: string;
   }): Promise<PackageImportOutcome> {
     return this.transport.invoke<PackageImportOutcome>("package_import_zip", args);
+  }
+
+  /**
+   * Fetches a package from a Git repository at `git_ref` (tag, branch or commit). Every
+   * caller gets a Core approval request; nothing is installed before the user approves.
+   */
+  package_import_git(args: { url: string; git_ref: string }): Promise<PackageImportOutcome> {
+    return this.transport.invoke<PackageImportOutcome>("package_import_git", args);
+  }
+
+  /** Exports a package as `.zip`. A skin gets the archive as base64 (no `out_path`). */
+  package_export_zip(args: { package_id: string }): Promise<PackageExportResult> {
+    return this.transport.invoke<PackageExportResult>("package_export_zip", args);
   }
 
   package_rollback(args: {

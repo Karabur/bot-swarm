@@ -124,6 +124,8 @@ pub(crate) struct RuntimeShared {
     pub active_turns: Mutex<HashMap<SessionId, crate::subagents::ActiveTurn>>,
     /// Project context mounts of trusted Projects (`context.*` tools).
     pub context: crate::project_context::ProjectContextService,
+    /// Logic plugins of the installed packages and their MCP tools.
+    pub logic_plugins: Arc<crate::logic_plugins::LogicPluginHost>,
 }
 
 impl RuntimeShared {
@@ -243,6 +245,10 @@ impl AgentRuntime {
             )),
         ));
 
+        let logic_plugins = Arc::new(crate::logic_plugins::LogicPluginHost::new(
+            deps.db.clone(),
+            deps.api.as_ref().map(|api| Arc::clone(&api.http_client)),
+        ));
         let context = crate::project_context::ProjectContextService::new(
             deps.db.clone(),
             Arc::clone(&deps.policy_gate),
@@ -255,6 +261,7 @@ impl AgentRuntime {
             active_turns: Mutex::new(HashMap::new()),
             config,
             context,
+            logic_plugins,
             security,
             ssh_keys,
             github_tokens,
@@ -452,12 +459,33 @@ impl AgentRuntime {
         sync_package_extensions(&self.shared, overlay)
     }
 
-    /// Loads the package sandbox extensions now, and again after every approved package
-    /// change.
+    /// The registry of plugin tools and catalogs (logic plugins, plus the catalogs the apps
+    /// add, such as `workflows`).
+    pub fn extension_registry(&self) -> bs_plugins::ExtensionRegistry {
+        self.shared.logic_plugins.registry().clone()
+    }
+
+    /// The logic plugins of this node.
+    pub fn logic_plugins(&self) -> Arc<crate::logic_plugins::LogicPluginHost> {
+        Arc::clone(&self.shared.logic_plugins)
+    }
+
+    /// Loads the logic plugins of the attached approval gate's packages now (new and changed
+    /// ones) and returns their status. Empty without an approval gate.
+    pub async fn sync_logic_plugins(&self) -> Vec<crate::logic_plugins::LogicPluginInfo> {
+        let Some(gate) = self.shared.approval_gate() else {
+            return Vec::new();
+        };
+        self.shared.logic_plugins.sync(gate.overlay()).await
+    }
+
+    /// Loads the package sandbox extensions and logic plugins now, and again after every
+    /// approved package change (`T5.5` hot reload).
     fn follow_package_extensions(&self, gate: &Arc<ApprovalGate>) {
         sync_package_extensions(&self.shared, gate.overlay());
-        // Without an async runtime (a plain setup thread) the packages are loaded once; the
-        // caller can load them again with `sync_package_extensions`.
+        // Without an async runtime (a plain setup thread) the sandbox extensions are loaded
+        // once and logic plugins not at all; the caller can load them with
+        // `sync_package_extensions` and `sync_logic_plugins`.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -465,6 +493,9 @@ impl AgentRuntime {
         let overlay = gate.overlay().clone();
         let shared = Arc::downgrade(&self.shared);
         runtime.spawn(async move {
+            if let Some(shared) = shared.upgrade() {
+                shared.logic_plugins.sync(&overlay).await;
+            }
             loop {
                 match reloads.recv().await {
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -473,6 +504,8 @@ impl AgentRuntime {
                 let Some(shared) = shared.upgrade() else {
                     break;
                 };
+                // Logic plugins first: an approved plugin change answers within a second.
+                shared.logic_plugins.sync(&overlay).await;
                 let overlay = overlay.clone();
                 // Loading reads package files: keep it off the async workers.
                 let _ = tokio::task::spawn_blocking(move || {

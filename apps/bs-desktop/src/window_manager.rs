@@ -174,6 +174,38 @@ pub fn emit_power_throttle(
     target_fps
 }
 
+/// Live event sent to `main-skin` after an approved skin package change (`T5.5`).
+pub const EVENT_SKIN_RELOAD: &str = "bs://skin-reload";
+
+/// Handles an approved package change: for a skin (or bundle) package, sends
+/// [`EVENT_SKIN_RELOAD`] to `main-skin`; when it is the active skin, also reloads the window so
+/// the new files are used. Running sessions are not touched.
+pub fn handle_package_reload(app: &AppHandle, notification: &bs_core::ReloadNotification) {
+    let bs_core::ReloadNotification::PackageHotReloaded {
+        package_id, kind, ..
+    } = notification;
+    if !matches!(
+        kind,
+        bs_plugins::ExtensionKind::Skin | bs_plugins::ExtensionKind::Bundle
+    ) {
+        return;
+    }
+    let Some(win) = app.get_webview_window(crate::ipc_commands::MAIN_SKIN_WINDOW_LABEL) else {
+        return;
+    };
+    let _ = win.emit(EVENT_SKIN_RELOAD, notification);
+    let active = app
+        .try_state::<crate::state::DesktopHostState>()
+        .is_some_and(|state| state.active_skin_id() == *package_id);
+    if active {
+        if let Err(err) = win.reload() {
+            tracing::warn!(package = %package_id, error = %err, "could not reload the skin window");
+        } else {
+            tracing::info!(package = %package_id, "skin window reloaded after an approved change");
+        }
+    }
+}
+
 /// Collects active monitors from `win` as logical [`MonitorWorkArea`] values.
 pub fn collect_monitor_work_areas(win: &WebviewWindow) -> Vec<MonitorWorkArea> {
     let primary_name = win

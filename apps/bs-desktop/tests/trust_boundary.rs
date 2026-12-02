@@ -7,9 +7,10 @@ use anyhow::Result;
 use bs_desktop::ipc_commands::{
     approval_list_pending_impl, approval_resolve_impl, audit_log_query_impl, bot_save_workspace_as,
     catalog_list_impl, classify_ipc_caller, config_trust_list_pending_impl,
-    config_trust_resolve_impl, desktop_workflow_dirs, package_import_zip_as,
-    project_save_manifest_as, skin_activate_impl, AuditLogQueryInput, ConfigTrustDecisionInput,
-    ConfigTrustKind, IpcCaller, PackageImportOutcome, PackageImportSource, WORKFLOWS_CATALOG_ID,
+    config_trust_resolve_impl, desktop_workflow_dirs, package_export_zip_as, package_import_git_as,
+    package_import_zip_as, project_save_manifest_as, skin_activate_impl, AuditLogQueryInput,
+    ConfigTrustDecisionInput, ConfigTrustKind, IpcCaller, PackageImportOutcome,
+    PackageImportSource, WORKFLOWS_CATALOG_ID,
 };
 use bs_desktop::state::{AckTestExecutor, DesktopHostState, DEFAULT_SKIN_ID};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
@@ -468,6 +469,72 @@ async fn skin_package_imports_become_change_requests_and_install_only_after_appr
         .packages_installed_dir()
         .join("bundled.skin-classic-dashboard")
         .exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn package_export_writes_files_for_trusted_callers_only_and_round_trips() -> Result<()> {
+    use base64::Engine as _;
+    let tmp = TempDir::new()?;
+    let (state, paths) = new_state(&tmp).await?;
+
+    // A skin gets the archive back; it cannot choose where to write it.
+    let out = tmp.path().join("exports/acme.neon.zip");
+    let denied = package_export_zip_as(&state, &third_party(), "acme.neon", Some(&out)).await;
+    assert!(
+        matches!(denied, Err(DesktopError::UntrustedWindowCaller { .. })),
+        "{denied:?}"
+    );
+    assert!(!out.exists());
+    let view = package_export_zip_as(&state, &third_party(), "acme.neon", None).await?;
+    assert_eq!(view.layer, "installed");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(view.bytes_base64.as_deref().unwrap_or_default())?;
+    assert_eq!(bytes.len() as u64, view.size_bytes);
+
+    // A trusted window writes a `.zip` file.
+    let trusted = classify_ipc_caller(&state, "core-approval");
+    let bad_name = package_export_zip_as(
+        &state,
+        &trusted,
+        "acme.neon",
+        Some(&tmp.path().join("x.txt")),
+    )
+    .await;
+    assert!(bad_name.is_err());
+    let written = package_export_zip_as(&state, &trusted, "acme.neon", Some(&out)).await?;
+    assert_eq!(
+        written.out_path.as_deref(),
+        Some(out.to_string_lossy().as_ref())
+    );
+    assert_eq!(fs::read(&out)?, bytes);
+
+    // The export imports back through the approval window to the same files.
+    fs::remove_dir_all(paths.packages_installed_dir().join("acme.neon"))?;
+    let outcome = package_import_zip_as(
+        &state,
+        &third_party(),
+        PackageImportSource::Path(out.clone()),
+    )
+    .await?;
+    let PackageImportOutcome::QueuedForApproval { req_id, .. } = outcome else {
+        anyhow::bail!("expected QueuedForApproval, got {outcome:?}");
+    };
+    approval_resolve_impl(&state, "core-approval", req_id.to_string(), true, None).await?;
+    assert_eq!(
+        fs::read_to_string(paths.packages_installed_dir().join("acme.neon/index.html"))?,
+        "<html>neon</html>"
+    );
+
+    // Git import is queued for every caller, Core included; a bad URL is refused.
+    let refused =
+        package_import_git_as(&state, &IpcCaller::Core, "ext::sh -c id", "v1.0.0").await?;
+    assert!(
+        matches!(refused, PackageImportOutcome::ValidationFailed { .. }),
+        "{refused:?}"
+    );
+    let missing = package_export_zip_as(&state, &trusted, "nope", None).await;
+    assert!(missing.is_err());
     Ok(())
 }
 

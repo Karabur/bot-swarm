@@ -118,6 +118,13 @@ pub enum AdminRequest {
         step_id: String,
         approved: bool,
     },
+    /// Fetches a package from a Git repository and queues it for approval.
+    PackageImportGit {
+        url: String,
+        git_ref: String,
+    },
+    /// Status of the logic plugins.
+    LogicPlugins,
 }
 
 /// Response returned by [`handle_admin_stream`].
@@ -156,6 +163,19 @@ pub enum AdminResponse {
         items: Vec<bs_runtime::WorkflowApprovalItem>,
     },
     WorkflowApprovalResolved,
+    /// A package import waits for approval from a paired device.
+    PackageImportQueued {
+        req_id: String,
+        package_id: String,
+        permission_delta: bs_plugins::PermissionDelta,
+    },
+    /// The package failed validation; nothing was queued.
+    PackageImportRejected {
+        errors: Vec<String>,
+    },
+    LogicPlugins {
+        plugins: Vec<bs_runtime::LogicPluginInfo>,
+    },
     Error {
         message: String,
     },
@@ -418,6 +438,43 @@ pub async fn dispatch_admin_request(
                     .map(|_| ());
             integration_result(runtime, result).await
         }
+        AdminRequest::PackageImportGit { url, git_ref } => {
+            match runtime
+                .approval_gate()
+                .submit_git_import(&url, &git_ref, HEADLESS_CLI_ACTOR)
+                .await
+            {
+                Ok(bs_core::ChangeSubmissionOutcome::ValidationFailed { errors }) => {
+                    AdminResponse::PackageImportRejected { errors }
+                }
+                Ok(bs_core::ChangeSubmissionOutcome::QueuedForApproval {
+                    req_id,
+                    permission_delta,
+                    ..
+                }) => {
+                    let package_id = runtime
+                        .db()
+                        .packages()
+                        .get_change_request(&req_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|r| r.target_package_id)
+                        .unwrap_or_default();
+                    AdminResponse::PackageImportQueued {
+                        req_id: req_id.to_string(),
+                        package_id,
+                        permission_delta,
+                    }
+                }
+                Err(err) => AdminResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        AdminRequest::LogicPlugins => AdminResponse::LogicPlugins {
+            plugins: runtime.logic_plugins().status(),
+        },
         AdminRequest::WorkflowApprovals => {
             match bs_runtime::list_waiting_approvals(runtime.db()).await {
                 Ok(items) => AdminResponse::WorkflowApprovals { items },

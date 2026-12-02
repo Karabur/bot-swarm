@@ -17,7 +17,9 @@ pub mod workflows;
 
 pub use error::{PluginError, Result};
 pub use importer::{
-    export_zip, extract_zip_bytes_safely, import_zip, validate_zip_entry_name, zip_dir_to_bytes,
+    clone_git_package, export_zip, extract_zip_bytes_safely, import_zip, validate_git_ref,
+    validate_git_source, validate_zip_entry_name, zip_dir_to_bytes, GIT_IMPORT_TIMEOUT,
+    MAX_GIT_PACKAGE_BYTES,
 };
 pub use manifest::{
     validate_package_id, ExtensionKind, ExtensionManifest, ExtensionPermissions, PermissionDelta,
@@ -30,7 +32,8 @@ pub use overlay::{
     ResolvedPackage,
 };
 pub use qjs_runtime::{
-    run_package_verification, PackageVerificationResult, PluginHostDeps, PluginRuntime,
+    namespaced_tool_name, plugin_entry_file, plugin_tool_prefix, run_package_verification,
+    PackageVerificationResult, PluginHostDeps, PluginLoadReport, PluginRuntime,
     PluginRuntimeConfig, DEFAULT_EXECUTION_BUDGET_MS, DEFAULT_MEMORY_LIMIT_BYTES,
 };
 pub use reconcile::{

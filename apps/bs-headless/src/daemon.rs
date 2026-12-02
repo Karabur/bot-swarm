@@ -210,6 +210,8 @@ pub struct HeadlessNodeRuntime {
     group_chat: Arc<GroupChatRouter>,
     trigger_scheduler: Arc<TriggerScheduler>,
     extension_registry: Arc<ExtensionRegistry>,
+    /// Logic plugins of the installed packages (`T5.1`).
+    logic_plugins: Arc<bs_runtime::LogicPluginHost>,
     paused: Arc<AtomicBool>,
     shutdown: CancellationToken,
     worktree_manager: Arc<WorktreeManager>,
@@ -442,7 +444,9 @@ impl HeadlessNodeRuntime {
         tokio::fs::create_dir_all(&workflows_dir)
             .await
             .context("failed to initialize workflows directory")?;
-        let extension_registry = Arc::new(ExtensionRegistry::new());
+        // The runtime's registry also holds the tools and catalogs of logic plugins.
+        let extension_registry = Arc::new(agent_runtime.extension_registry());
+        let logic_plugins = agent_runtime.logic_plugins();
         register_workflows_catalog(&extension_registry, vec![workflows_dir])
             .context("failed to register built-in workflows catalog")?;
 
@@ -462,6 +466,7 @@ impl HeadlessNodeRuntime {
             group_chat,
             trigger_scheduler,
             extension_registry,
+            logic_plugins,
             paused,
             shutdown: CancellationToken::new(),
             worktree_manager: Arc::new(WorktreeManager::new()),
@@ -638,6 +643,11 @@ impl HeadlessNodeRuntime {
     /// Returns the live [`WorldHub`].
     pub fn world_hub(&self) -> &Arc<WorldHub> {
         &self.world_hub
+    }
+
+    /// Returns the logic plugins of this node.
+    pub fn logic_plugins(&self) -> &Arc<bs_runtime::LogicPluginHost> {
+        &self.logic_plugins
     }
 
     /// Returns the deterministic [`ApprovalGate`].
