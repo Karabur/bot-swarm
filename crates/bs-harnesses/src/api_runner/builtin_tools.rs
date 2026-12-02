@@ -230,9 +230,7 @@ pub fn resolve_contained_path(workspace_root: &Path, requested: &str) -> Result<
         };
         suffix.push(name.to_os_string());
         ancestor = ancestor.parent().ok_or_else(|| {
-            HarnessError::PathTraversalDenied(format!(
-                "path `{requested}` escapes workspace root"
-            ))
+            HarnessError::PathTraversalDenied(format!("path `{requested}` escapes workspace root"))
         })?;
     }
 
@@ -287,13 +285,15 @@ pub async fn execute_builtin_tool(
 
     match name {
         BUILTIN_FS_READ => {
-            let args: FsReadArgs = serde_json::from_value(normalized_args)
-                .map_err(|err| HarnessError::ToolExecution(format!("invalid fs_read args: {err}")))?;
+            let args: FsReadArgs = serde_json::from_value(normalized_args).map_err(|err| {
+                HarnessError::ToolExecution(format!("invalid fs_read args: {err}"))
+            })?;
             run_fs_read(ctx, args).await
         }
         BUILTIN_FS_EDIT => {
-            let args: FsEditArgs = serde_json::from_value(normalized_args)
-                .map_err(|err| HarnessError::ToolExecution(format!("invalid fs_edit args: {err}")))?;
+            let args: FsEditArgs = serde_json::from_value(normalized_args).map_err(|err| {
+                HarnessError::ToolExecution(format!("invalid fs_edit args: {err}"))
+            })?;
             run_fs_edit(ctx, args).await
         }
         BUILTIN_GLOB => {
@@ -512,14 +512,10 @@ async fn run_exec(ctx: &BuiltinToolContext<'_>, args: ExecArgs) -> Result<CallTo
     spec.writable_paths.push(canonical_root);
     spec.denied_paths.extend(ctx.denied_paths.iter().cloned());
     spec.allow_network = ctx.allow_network;
-    spec.env.extend(
-        ctx.extra_env
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone())),
-    );
+    spec.env
+        .extend(ctx.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
 
-    let scrubber: Arc<dyn TextScrubber> =
-        Arc::new(SecretScrubberAdapter(Arc::clone(ctx.scrubber)));
+    let scrubber: Arc<dyn TextScrubber> = Arc::new(SecretScrubberAdapter(Arc::clone(ctx.scrubber)));
     let output = ctx
         .sandbox_runner
         .run_captured(&spec, Path::new(&args.program), &args.args, scrubber)

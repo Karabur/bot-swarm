@@ -28,7 +28,9 @@ pub const METHOD_AUTHENTICATE: &str = "bs/authenticate";
 
 /// Deserializes an explicit `"id": null` as `Some(Value::Null)` while treating
 /// an omitted `"id"` field as `None` (a JSON-RPC 2.0 notification).
-fn deserialize_present_id<'de, D>(deserializer: D) -> std::result::Result<Option<serde_json::Value>, D::Error>
+fn deserialize_present_id<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<serde_json::Value>, D::Error>
 where
     D: Deserializer<'de>,
 {

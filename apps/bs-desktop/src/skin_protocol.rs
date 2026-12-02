@@ -1,7 +1,9 @@
 //! Custom `skin://` asset protocol resolver with strict CSP, MIME types, and traversal guards (`T6.1`, `NFR-S1`).
 
 use crate::error::{DesktopError, Result};
-use crate::trusted_ui::{resolve_trusted_asset, TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_AUDIT, TRUSTED_WINDOW_PALETTE};
+use crate::trusted_ui::{
+    resolve_trusted_asset, TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_AUDIT, TRUSTED_WINDOW_PALETTE,
+};
 use http::{header, Response, StatusCode};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -94,7 +96,11 @@ pub fn resolve_skin_uri(
 
     match namespace.as_str() {
         "sdk" => {
-            let default_file = if raw_rel.is_empty() { "index.js" } else { raw_rel.as_str() };
+            let default_file = if raw_rel.is_empty() {
+                "index.js"
+            } else {
+                raw_rel.as_str()
+            };
             let clean_rel = validate_relative_asset_path(default_file)?;
             if sdk_dist_dir.is_dir() {
                 let candidate = resolve_contained_file(sdk_dist_dir, &clean_rel)?;
@@ -121,7 +127,11 @@ pub fn resolve_skin_uri(
             )))
         }
         "active" => {
-            let default_file = if raw_rel.is_empty() { "index.html" } else { raw_rel.as_str() };
+            let default_file = if raw_rel.is_empty() {
+                "index.html"
+            } else {
+                raw_rel.as_str()
+            };
             let clean_rel = validate_relative_asset_path(default_file)?;
             if !active_skin_dir.is_dir() {
                 return Err(DesktopError::NotFound(format!(
@@ -178,9 +188,7 @@ fn parse_skin_namespace_and_rel(uri: &str) -> Result<(String, String)> {
         if decoded_raw.contains('\0')
             || decoded_raw.contains('\\')
             || after_scheme.contains('\\')
-            || decoded_raw
-                .split('/')
-                .any(|seg| seg == "..")
+            || decoded_raw.split('/').any(|seg| seg == "..")
         {
             return Err(DesktopError::ForbiddenPath(uri.to_owned()));
         }
@@ -382,7 +390,10 @@ mod tests {
         fs::create_dir_all(&active_dir)?;
         fs::create_dir_all(&sdk_dir)?;
 
-        fs::write(active_dir.join("index.html"), "<html><body>Skin</body></html>")?;
+        fs::write(
+            active_dir.join("index.html"),
+            "<html><body>Skin</body></html>",
+        )?;
         fs::write(active_dir.join("app.mjs"), "export const x = 1;")?;
         fs::write(active_dir.join("logo.svg"), "<svg></svg>")?;
         fs::write(sdk_dir.join("index.js"), "export class WorldStore {}")?;
@@ -391,17 +402,29 @@ mod tests {
         assert_eq!(html_resp.status, 200);
         assert_eq!(html_resp.content_type, "text/html; charset=utf-8");
         assert!(html_resp.csp.contains("object-src 'none'"));
-        assert!(html_resp.csp.contains("connect-src 'self' skin: ipc: http://ipc.localhost"));
+        assert!(html_resp
+            .csp
+            .contains("connect-src 'self' skin: ipc: http://ipc.localhost"));
         assert_eq!(html_resp.body, b"<html><body>Skin</body></html>");
 
         let sdk_resp = resolve_skin_uri("skin://sdk/index.js", &active_dir, &sdk_dir)?;
         assert_eq!(sdk_resp.status, 200);
-        assert_eq!(sdk_resp.content_type, "application/javascript; charset=utf-8");
+        assert_eq!(
+            sdk_resp.content_type,
+            "application/javascript; charset=utf-8"
+        );
         assert_eq!(sdk_resp.body, b"export class WorldStore {}");
 
         // http://skin.localhost alias + MIME types
-        let mjs_resp = resolve_skin_uri("http://skin.localhost/active/app.mjs", &active_dir, &sdk_dir)?;
-        assert_eq!(mjs_resp.content_type, "application/javascript; charset=utf-8");
+        let mjs_resp = resolve_skin_uri(
+            "http://skin.localhost/active/app.mjs",
+            &active_dir,
+            &sdk_dir,
+        )?;
+        assert_eq!(
+            mjs_resp.content_type,
+            "application/javascript; charset=utf-8"
+        );
         let svg_resp = resolve_skin_uri("skin://active/logo.svg", &active_dir, &sdk_dir)?;
         assert_eq!(svg_resp.content_type, "image/svg+xml");
 
@@ -430,7 +453,10 @@ mod tests {
         let sym_err = resolve_skin_uri("skin://active/escape.txt", &active_dir, &sdk_dir)
             .expect_err("symlink escape must be blocked");
         assert!(matches!(sym_err, DesktopError::ForbiddenPath(_)));
-        assert_eq!(error_to_http_response(&sym_err).status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            error_to_http_response(&sym_err).status(),
+            StatusCode::FORBIDDEN
+        );
 
         // Missing sdk_dist_dir still serves embedded fallback stub
         let missing_sdk = tmp.path().join("does-not-exist");

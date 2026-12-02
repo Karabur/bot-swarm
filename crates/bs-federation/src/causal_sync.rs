@@ -7,9 +7,9 @@ use crate::error::Result;
 use crate::transport::{PeerConnection, PeerRpcMessage};
 #[cfg(feature = "server")]
 use bs_core::{parse_mentions, slug_from_bot_id, GroupChatParticipant};
-use bs_proto::{BotId, HlcTimestamp, NodeId, ProjectId};
 #[cfg(feature = "server")]
 use bs_proto::HlcClock;
+use bs_proto::{BotId, HlcTimestamp, NodeId, ProjectId};
 #[cfg(feature = "server")]
 use bs_storage::{GroupMessageRecord, PeerSyncCursorRecord, StorageDb};
 #[cfg(feature = "server")]
@@ -178,9 +178,10 @@ impl CausalSyncEngine {
             .local_participants
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = guard.iter_mut().find(|p| {
-            p.bot_id == participant.bot_id && p.project_id == participant.project_id
-        }) {
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|p| p.bot_id == participant.bot_id && p.project_id == participant.project_id)
+        {
             *existing = participant;
         } else {
             guard.push(participant);
@@ -763,10 +764,7 @@ mod tests {
             .await?;
         assert!(matches!(
             ack,
-            PeerRpcMessage::ShareContextSnippetAck {
-                accepted: true,
-                ..
-            }
+            PeerRpcMessage::ShareContextSnippetAck { accepted: true, .. }
         ));
         assert_eq!(sync_b.list_received_context_snippets(None), vec![snippet]);
         Ok(())

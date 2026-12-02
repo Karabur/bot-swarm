@@ -39,7 +39,8 @@ impl DiffSanitizer {
     /// Builds a [`DiffSanitizer`] wrapping `scrubber`.
     pub fn new(scrubber: SecretScrubber) -> Result<Self> {
         let compile = |pat: &str| -> Result<Regex> {
-            Regex::new(pat).map_err(|e| PluginError::ManifestValidation(format!("regex error: {e}")))
+            Regex::new(pat)
+                .map_err(|e| PluginError::ManifestValidation(format!("regex error: {e}")))
         };
         Ok(Self {
             scrubber,
@@ -156,11 +157,21 @@ mod tests {
         assert!(!clean.contains("lin_api_secret_987654321"));
         assert!(clean.contains("$HOME/work/bot-swarm"));
 
-        assert!(findings.iter().any(|f| f.kind == RedactionKind::VaultSecret));
-        assert!(findings.iter().any(|f| f.kind == RedactionKind::ApiKeyOrToken));
-        assert!(findings.iter().any(|f| f.kind == RedactionKind::PrivateKeyPem));
-        assert!(findings.iter().any(|f| f.kind == RedactionKind::EmailAddress));
-        assert!(findings.iter().any(|f| f.kind == RedactionKind::LocalHomePath));
+        assert!(findings
+            .iter()
+            .any(|f| f.kind == RedactionKind::VaultSecret));
+        assert!(findings
+            .iter()
+            .any(|f| f.kind == RedactionKind::ApiKeyOrToken));
+        assert!(findings
+            .iter()
+            .any(|f| f.kind == RedactionKind::PrivateKeyPem));
+        assert!(findings
+            .iter()
+            .any(|f| f.kind == RedactionKind::EmailAddress));
+        assert!(findings
+            .iter()
+            .any(|f| f.kind == RedactionKind::LocalHomePath));
         Ok(())
     }
 }

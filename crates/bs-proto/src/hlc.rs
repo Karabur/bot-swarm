@@ -39,7 +39,11 @@ impl PartialOrd for HlcTimestamp {
 
 impl fmt::Display for HlcTimestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:013}:{:04}:{}", self.wall_ms, self.logical, self.node_id)
+        write!(
+            f,
+            "{:013}:{:04}:{}",
+            self.wall_ms, self.logical, self.node_id
+        )
     }
 }
 

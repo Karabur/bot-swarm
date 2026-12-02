@@ -227,7 +227,10 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 let preflight = http::Response::builder()
                     .status(http::StatusCode::NO_CONTENT)
                     .header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .header(http::header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+                    .header(
+                        http::header::ACCESS_CONTROL_ALLOW_METHODS,
+                        "GET, HEAD, OPTIONS",
+                    )
                     .header(http::header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
                     .body(Vec::new())
                     .unwrap_or_else(|_| http::Response::new(Vec::new()));
@@ -345,10 +348,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             }
             live_update::start(&app_handle);
 
-            let _poller = hit_test::spawn_cursor_hit_test_poller(
-                app_handle.clone(),
-                hit_test_state.clone(),
-            );
+            let _poller =
+                hit_test::spawn_cursor_hit_test_poller(app_handle.clone(), hit_test_state.clone());
 
             // Forward live WorldDelta events to the active skin & pop open core-approval:// on requests.
             let delta_app = app_handle.clone();

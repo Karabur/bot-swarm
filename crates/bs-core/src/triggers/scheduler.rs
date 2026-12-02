@@ -120,10 +120,8 @@ impl ParsedSchedule {
     fn next_fire_after(&self, after_ms: i64) -> Result<i64> {
         match self {
             Self::Cron { parsed, .. } => {
-                let dt: DateTime<Utc> = Utc
-                    .timestamp_millis_opt(after_ms)
-                    .single()
-                    .ok_or_else(|| {
+                let dt: DateTime<Utc> =
+                    Utc.timestamp_millis_opt(after_ms).single().ok_or_else(|| {
                         CoreError::InvalidSchedule(format!("invalid timestamp {after_ms}"))
                     })?;
                 let next = parsed
@@ -268,10 +266,7 @@ impl TriggerScheduler {
             {
                 let schedule = parse_timer_schedule(cron.as_deref(), *interval_sec)?;
                 let suffix = id.clone().unwrap_or_else(|| format!("timer_{idx}"));
-                let scope = project_id
-                    .as_ref()
-                    .map(|p| p.as_str())
-                    .unwrap_or("global");
+                let scope = project_id.as_ref().map(|p| p.as_str()).unwrap_or("global");
                 let trigger_key = format!("timer:{scope}:{bot_id}:{suffix}");
 
                 if self
@@ -390,8 +385,8 @@ impl TriggerScheduler {
             // Compute next future fire slot strictly > now_ms (never replaying missed back-to-back ticks).
             let next_future_ms = trig.schedule.next_fire_after(now_ms)?;
 
-            let missed_multiple_or_slept =
-                wake_detected || now_ms.saturating_sub(cursor.next_fire_ms) > SLEEP_JUMP_THRESHOLD_MS;
+            let missed_multiple_or_slept = wake_detected
+                || now_ms.saturating_sub(cursor.next_fire_ms) > SLEEP_JUMP_THRESHOLD_MS;
 
             if trig.catch_up == CatchUpPolicy::SkipMissed && missed_multiple_or_slept {
                 self.db
@@ -485,7 +480,9 @@ fn parse_timer_schedule(cron: Option<&str>, interval_sec: Option<u64>) -> Result
 mod tests {
     use super::*;
     use crate::policy_gate::AllowAllV1PolicyGate;
-    use crate::scheduler::{BoxFuture, CancellationToken, SessionExecutor, SessionTurnContext, SessionTurnResult};
+    use crate::scheduler::{
+        BoxFuture, CancellationToken, SessionExecutor, SessionTurnContext, SessionTurnResult,
+    };
     use crate::world_hub::WorldHub;
     use anyhow::Result;
     use bs_proto::{BotManifest, SessionKind, SessionState};
@@ -501,9 +498,7 @@ mod tests {
             ctx: SessionTurnContext,
             _cancel: CancellationToken,
         ) -> BoxFuture<'_, crate::error::Result<SessionTurnResult>> {
-            Box::pin(async move {
-                Ok(SessionTurnResult::completed(format!("ok: {}", ctx.title)))
-            })
+            Box::pin(async move { Ok(SessionTurnResult::completed(format!("ok: {}", ctx.title))) })
         }
     }
 
@@ -636,14 +631,8 @@ action = { session_prompt = "Run 15m check" }
 
         let clock = Arc::new(ManualTestClock::new(1_767_225_600_000));
         let paused = Arc::new(AtomicBool::new(false));
-        let trig_sched = TriggerScheduler::new(
-            node_id,
-            db.clone(),
-            sess_sched,
-            gate,
-            clock.clone(),
-            paused,
-        );
+        let trig_sched =
+            TriggerScheduler::new(node_id, db.clone(), sess_sched, gate, clock.clone(), paused);
 
         let manifest = BotManifest {
             id: Some(BotId::new("bot_skip")),
@@ -669,7 +658,10 @@ action = { session_prompt = "Run 15m check" }
         assert!(trig_sched.tick().await?.is_empty());
         clock.simulate_sleep_ms(3_600_000);
         let fired = trig_sched.tick().await?;
-        assert!(fired.is_empty(), "SkipMissed must not fire catch-up session");
+        assert!(
+            fired.is_empty(),
+            "SkipMissed must not fire catch-up session"
+        );
 
         let cursor = db
             .workflows()

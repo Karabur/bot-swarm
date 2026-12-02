@@ -15,9 +15,9 @@ pub use protocol::{
     extract_meta_auth_token, AuthenticateParams, AuthenticateResult, CallToolParams,
     CallToolResult, InitializeParams, InitializeResult, JsonRpcError, JsonRpcRequest,
     JsonRpcResponse, McpContent, McpToolDefinition, ServerCapabilities, ServerInfo,
-    ToolsCapability, ToolsListResult, MCP_PROTOCOL_VERSION, METHOD_AUTHENTICATE,
-    METHOD_INITIALIZE, METHOD_NOTIFICATIONS_INITIALIZED, METHOD_PING, METHOD_TOOLS_CALL,
-    METHOD_TOOLS_LIST, SERVER_NAME, SERVER_VERSION,
+    ToolsCapability, ToolsListResult, MCP_PROTOCOL_VERSION, METHOD_AUTHENTICATE, METHOD_INITIALIZE,
+    METHOD_NOTIFICATIONS_INITIALIZED, METHOD_PING, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+    SERVER_NAME, SERVER_VERSION,
 };
 pub use stdio_bridge::{
     bridge_stdio_with_stream, run_stdio_to_uds_bridge, run_stdio_to_uds_bridge_from_env,
@@ -106,7 +106,11 @@ mod tests {
             params: ListBotsParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_SWARM_LIST_BOTS, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_SWARM_LIST_BOTS,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "bots": [] }))
             })
         }
@@ -117,7 +121,11 @@ mod tests {
             params: GroupChatReadParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_GROUP_CHAT_READ, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_GROUP_CHAT_READ,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "messages": [] }))
             })
         }
@@ -128,7 +136,11 @@ mod tests {
             params: GroupChatPostParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_GROUP_CHAT_POST, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_GROUP_CHAT_POST,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({
                     "posted": true,
                     "channel_id": params.channel_id,
@@ -143,7 +155,11 @@ mod tests {
             params: GroupChatAckParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_GROUP_CHAT_ACK_NO_REPLY, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_GROUP_CHAT_ACK_NO_REPLY,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "acked": true }))
             })
         }
@@ -154,7 +170,11 @@ mod tests {
             params: SpawnTaskParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_SESSION_SPAWN_TASK, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_SESSION_SPAWN_TASK,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({
                     "spawned_session_id": "sess_01j9x9a1b2c3d4e5f6g7h8j9kz",
                     "bot_id": principal.bot_id,
@@ -169,7 +189,11 @@ mod tests {
             params: SessionListParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_SESSION_LIST, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_SESSION_LIST,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "sessions": [] }))
             })
         }
@@ -180,7 +204,11 @@ mod tests {
             params: SessionSteerParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_SESSION_STEER, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_SESSION_STEER,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "steered": true }))
             })
         }
@@ -191,7 +219,11 @@ mod tests {
             params: SessionCancelParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_SESSION_CANCEL, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_SESSION_CANCEL,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "cancelled": true }))
             })
         }
@@ -202,7 +234,11 @@ mod tests {
             params: SubagentSpawnParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_SUBAGENT_SPAWN, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_SUBAGENT_SPAWN,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "subagent_id": "sub_01j9x9c3d4e5f6g7h8j9k0m1n2" }))
             })
         }
@@ -213,7 +249,11 @@ mod tests {
             params: SubagentStatusParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_SUBAGENT_STATUS, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_SUBAGENT_STATUS,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "subagents": [] }))
             })
         }
@@ -224,7 +264,11 @@ mod tests {
             params: SubagentCancelParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_SUBAGENT_CANCEL, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_SUBAGENT_CANCEL,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "cancelled": true }))
             })
         }
@@ -235,7 +279,11 @@ mod tests {
             params: MemoryAppendParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_MEMORY_APPEND, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_MEMORY_APPEND,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "appended": true, "content": params.content }))
             })
         }
@@ -246,7 +294,11 @@ mod tests {
             params: MemorySearchParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_MEMORY_SEARCH, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_MEMORY_SEARCH,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "hits": [] }))
             })
         }
@@ -257,7 +309,11 @@ mod tests {
             params: ContextListMountsParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_CONTEXT_LIST_MOUNTS, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_CONTEXT_LIST_MOUNTS,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "mounts": [] }))
             })
         }
@@ -268,7 +324,11 @@ mod tests {
             params: ContextSearchParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_CONTEXT_SEARCH, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_CONTEXT_SEARCH,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "results": [] }))
             })
         }
@@ -279,7 +339,11 @@ mod tests {
             params: ContextReadParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_CONTEXT_READ, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_CONTEXT_READ,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "content": "" }))
             })
         }
@@ -290,7 +354,11 @@ mod tests {
             params: WriteProjectNoteParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_CONTEXT_WRITE_PROJECT_NOTE, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_CONTEXT_WRITE_PROJECT_NOTE,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "written": true }))
             })
         }
@@ -301,7 +369,11 @@ mod tests {
             params: WorkflowDefineParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_WORKFLOW_DEFINE, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_WORKFLOW_DEFINE,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "defined": params.id }))
             })
         }
@@ -312,7 +384,11 @@ mod tests {
             params: WorkflowListParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_WORKFLOW_LIST, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_WORKFLOW_LIST,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({ "workflows": [] }))
             })
         }
@@ -323,8 +399,14 @@ mod tests {
             params: WorkflowRunParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_WORKFLOW_RUN, principal, serde_json::to_value(&params).unwrap_or_default());
-                CallToolResult::json(&json!({ "workflow_run_id": "wfr_01j9x9f5g6h7j8k9m0n1p2q3r4" }))
+                self.record(
+                    TOOL_WORKFLOW_RUN,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
+                CallToolResult::json(
+                    &json!({ "workflow_run_id": "wfr_01j9x9f5g6h7j8k9m0n1p2q3r4" }),
+                )
             })
         }
 
@@ -334,7 +416,11 @@ mod tests {
             params: AppRequestChangeParams,
         ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
             Box::pin(async move {
-                self.record(TOOL_APP_REQUEST_CHANGE, principal, serde_json::to_value(&params).unwrap_or_default());
+                self.record(
+                    TOOL_APP_REQUEST_CHANGE,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
                 CallToolResult::json(&json!({
                     "change_req_id": "chg_01j9x9h7j8k9m0n1p2q3r4s5t6",
                     "status": "awaiting_user_approval",
@@ -413,10 +499,7 @@ mod tests {
         }
     }
 
-    async fn send_req(
-        writer: &mut tokio::io::DuplexStream,
-        req: &serde_json::Value,
-    ) -> Result<()> {
+    async fn send_req(writer: &mut tokio::io::DuplexStream, req: &serde_json::Value) -> Result<()> {
         let mut line = serde_json::to_vec(req)?;
         line.push(b'\n');
         writer.write_all(&line).await?;
@@ -424,9 +507,7 @@ mod tests {
         Ok(())
     }
 
-    async fn read_resp(
-        reader: &mut BufReader<tokio::io::DuplexStream>,
-    ) -> Result<JsonRpcResponse> {
+    async fn read_resp(reader: &mut BufReader<tokio::io::DuplexStream>) -> Result<JsonRpcResponse> {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await?;
         anyhow::ensure!(n > 0, "unexpected EOF waiting for JSON-RPC response");
@@ -451,8 +532,7 @@ mod tests {
 
         let token_clone = token.clone();
         let bridge_handle = tokio::spawn(async move {
-            bridge_stdio_with_stream(bridge_stdin, bridge_stdout, bridge_stream, &token_clone)
-                .await
+            bridge_stdio_with_stream(bridge_stdin, bridge_stdout, bridge_stream, &token_clone).await
         });
 
         let mut client_w = client_to_bridge;
@@ -471,7 +551,9 @@ mod tests {
         .await?;
         let init_resp = read_resp(&mut client_r).await?;
         assert!(init_resp.error.is_none());
-        let init_res = init_resp.result.ok_or_else(|| anyhow::anyhow!("missing result"))?;
+        let init_res = init_resp
+            .result
+            .ok_or_else(|| anyhow::anyhow!("missing result"))?;
         assert_eq!(init_res["serverInfo"]["name"], "bot-swarm-core-mcp");
         assert_eq!(init_res["serverInfo"]["version"], "0.1.0");
         assert!(init_res["capabilities"]["tools"].is_object());
@@ -482,7 +564,11 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         )
         .await?;
-        send_req(&mut client_w, &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" })).await?;
+        send_req(
+            &mut client_w,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+        )
+        .await?;
         let ping_resp = read_resp(&mut client_r).await?;
         assert_eq!(ping_resp.id, json!(2));
         assert_eq!(ping_resp.result, Some(json!({})));
@@ -558,7 +644,11 @@ mod tests {
         )
         .await?;
         let spawn_resp = read_resp(&mut client_r).await?;
-        assert!(spawn_resp.error.is_none(), "unexpected error: {:?}", spawn_resp.error);
+        assert!(
+            spawn_resp.error.is_none(),
+            "unexpected error: {:?}",
+            spawn_resp.error
+        );
 
         send_req(
             &mut client_w,
@@ -621,8 +711,9 @@ mod tests {
                 )
                 .await
                 .ok_or_else(|| anyhow::anyhow!("missing tools/list response"))?;
-            let list_result: ToolsListResult =
-                serde_json::from_value(list_resp.result.ok_or_else(|| anyhow::anyhow!("missing"))?)?;
+            let list_result: ToolsListResult = serde_json::from_value(
+                list_resp.result.ok_or_else(|| anyhow::anyhow!("missing"))?,
+            )?;
             assert!(
                 !list_result
                     .tools

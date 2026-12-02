@@ -59,12 +59,7 @@ impl AuditRecorder {
         }
     }
 
-    fn record(
-        &self,
-        ctx: &PolicyCheckContext,
-        action: &PolicyAction,
-        decision: &PolicyDecision,
-    ) {
+    fn record(&self, ctx: &PolicyCheckContext, action: &PolicyAction, decision: &PolicyDecision) {
         self.ensure_worker_spawned();
         let entry = build_audit_entry(ctx, action, decision);
         if let Err(err) = self.tx.try_send(AuditOp::Log(entry)) {

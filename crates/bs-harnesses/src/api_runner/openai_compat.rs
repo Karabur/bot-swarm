@@ -169,9 +169,11 @@ pub fn parse_response(body: &[u8]) -> Result<ApiProviderResponse> {
                 })?
                 .to_owned();
             let arguments = parse_arguments_value(func.get("arguments"))?;
-            response
-                .tool_calls
-                .push(ApiToolCall { id, name, arguments });
+            response.tool_calls.push(ApiToolCall {
+                id,
+                name,
+                arguments,
+            });
         }
     }
 

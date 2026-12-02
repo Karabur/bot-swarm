@@ -8,7 +8,10 @@ use crate::hit_test::{
 use bs_plugins::{ExtensionManifest, WindowConfig};
 use serde::Serialize;
 use std::sync::{Arc, RwLock};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
 
 /// Minimum visible intersection width/height in logical pixels (`80x80` per `FR-U14`).
 pub const MIN_VISIBLE_WINDOW_PX: f64 = 80.0;
@@ -40,7 +43,11 @@ impl MonitorWorkArea {
         scale_factor: f64,
         is_primary: bool,
     ) -> Self {
-        let scale = if scale_factor > 0.0 { scale_factor } else { 1.0 };
+        let scale = if scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
         Self {
             x: f64::from(x) / scale,
             y: f64::from(y) / scale,
@@ -266,7 +273,10 @@ pub fn open_or_recreate_main_skin_window(
     hit_test_state: &Arc<RwLock<HitTestState>>,
     saved_pos: Option<[f64; 2]>,
 ) -> Result<()> {
-    let win_cfg = manifest.and_then(|m| m.window.as_ref()).cloned().unwrap_or_default();
+    let win_cfg = manifest
+        .and_then(|m| m.window.as_ref())
+        .cloned()
+        .unwrap_or_default();
     let behavior = resolve_host_window_behavior(&win_cfg);
     let title = win_cfg
         .title

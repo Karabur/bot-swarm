@@ -15,7 +15,9 @@ pub mod upstream_pr;
 pub mod workflows;
 
 pub use error::{PluginError, Result};
-pub use importer::{export_zip, extract_zip_bytes_safely, import_zip, validate_zip_entry_name, zip_dir_to_bytes};
+pub use importer::{
+    export_zip, extract_zip_bytes_safely, import_zip, validate_zip_entry_name, zip_dir_to_bytes,
+};
 pub use manifest::{
     validate_package_id, ExtensionKind, ExtensionManifest, ExtensionPermissions, PermissionDelta,
     SettingFieldSchema, SettingFieldType, WindowConfig, SUPPORTED_API_VERSION,

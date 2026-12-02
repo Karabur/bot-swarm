@@ -33,9 +33,7 @@ pub fn global_channel_id(topic: &str) -> String {
 /// Derives the default mention slug from a [`BotId`] (stripping a leading `bot_` prefix if present).
 pub fn slug_from_bot_id(bot_id: &BotId) -> String {
     let raw = bot_id.as_str();
-    raw.strip_prefix("bot_")
-        .unwrap_or(raw)
-        .to_ascii_lowercase()
+    raw.strip_prefix("bot_").unwrap_or(raw).to_ascii_lowercase()
 }
 
 /// Sender category for a group chat message.
@@ -223,9 +221,10 @@ impl GroupChatRouter {
             .participants
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = guard.iter_mut().find(|p| {
-            p.bot_id == participant.bot_id && p.project_id == participant.project_id
-        }) {
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|p| p.bot_id == participant.bot_id && p.project_id == participant.project_id)
+        {
             *existing = participant;
         } else {
             guard.push(participant);
@@ -396,14 +395,19 @@ impl GroupChatRouter {
                 let channel_prefix = format!("group:{}:", post.channel_id);
                 for mut sess in sessions {
                     if sess.kind == SessionKind::Chat
-                        && sess.channel_key.as_deref().is_some_and(|k| {
-                            k == post.channel_id || k.starts_with(&channel_prefix)
-                        })
+                        && sess
+                            .channel_key
+                            .as_deref()
+                            .is_some_and(|k| k == post.channel_id || k.starts_with(&channel_prefix))
                     {
                         let _ = self
                             .db
                             .sessions()
-                            .update_session_state(&sess.session_id, SessionState::WaitingInput, now_ms)
+                            .update_session_state(
+                                &sess.session_id,
+                                SessionState::WaitingInput,
+                                now_ms,
+                            )
                             .await;
                         sess.state = SessionState::WaitingInput;
                         sess.updated_at_ms = now_ms;
@@ -594,7 +598,8 @@ mod tests {
 
     #[test]
     fn parse_mentions_handles_slugs_all_and_ignores_emails() {
-        let parsed = parse_mentions("Hey @alice, please sync with @bot_bob and @all (cc dev@example.com)!");
+        let parsed =
+            parse_mentions("Hey @alice, please sync with @bot_bob and @all (cc dev@example.com)!");
         assert_eq!(parsed, vec!["alice", "bot_bob", "all"]);
     }
 
@@ -612,9 +617,21 @@ mod tests {
         let bob = BotId::new("bot_bob");
         let main = BotId::new("bot_main");
 
-        router.register_participant(GroupChatParticipant::new(main.clone(), Some(proj_id.clone()), true));
-        router.register_participant(GroupChatParticipant::new(alice.clone(), Some(proj_id.clone()), false));
-        router.register_participant(GroupChatParticipant::new(bob.clone(), Some(proj_id.clone()), false));
+        router.register_participant(GroupChatParticipant::new(
+            main.clone(),
+            Some(proj_id.clone()),
+            true,
+        ));
+        router.register_participant(GroupChatParticipant::new(
+            alice.clone(),
+            Some(proj_id.clone()),
+            false,
+        ));
+        router.register_participant(GroupChatParticipant::new(
+            bob.clone(),
+            Some(proj_id.clone()),
+            false,
+        ));
 
         let channel_id = project_channel_id(&proj_id, "general");
         let mut banner_rx = router.subscribe_pause_banners();

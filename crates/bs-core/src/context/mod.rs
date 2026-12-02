@@ -8,7 +8,9 @@ pub mod ssh_dir;
 pub use google_drive::GoogleDriveConnector;
 pub use linear::LinearConnector;
 pub use local_dir::LocalDirConnector;
-pub use ssh_dir::{MockSshTransport, OpenSshCliTransport, SshDirConnector, SshTarget, SshTransport};
+pub use ssh_dir::{
+    MockSshTransport, OpenSshCliTransport, SshDirConnector, SshTarget, SshTransport,
+};
 
 use bs_proto::{PolicyAction, PolicyCheckContext, PolicyDecision, PolicyGate, ProjectId};
 use bs_storage::{ConfigTrustVerifier, StorageDb};
@@ -476,7 +478,11 @@ mod tests {
         let anchor = dir.path().join("project_anchor");
         tokio::fs::create_dir_all(&anchor).await?;
         let project_toml = anchor.join("project.toml");
-        tokio::fs::write(&project_toml, "project_id = \"proj_demo\"\nname = \"Demo\"\n").await?;
+        tokio::fs::write(
+            &project_toml,
+            "project_id = \"proj_demo\"\nname = \"Demo\"\n",
+        )
+        .await?;
 
         let proj_id = ProjectId::new("proj_demo");
         let allow_gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
@@ -496,7 +502,12 @@ mod tests {
 
         let ctx = sample_policy_ctx(&proj_id);
         let note_uri = mgr
-            .write_project_note(&ctx, &proj_id, "decisions/adr-01.md", "# ADR 01\nUse SQLite WAL.\n")
+            .write_project_note(
+                &ctx,
+                &proj_id,
+                "decisions/adr-01.md",
+                "# ADR 01\nUse SQLite WAL.\n",
+            )
             .await?;
         assert_eq!(note_uri, "local://project_context/decisions/adr-01.md");
         assert!(anchor.join("context/decisions/adr-01.md").exists());

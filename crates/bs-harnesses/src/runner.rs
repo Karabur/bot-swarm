@@ -222,7 +222,10 @@ pub trait AgentRunner: Send + Sync {
 }
 
 /// Maps built-in, Core MCP, and external CLI tool names to [`ActivityKind`] for spatial skins.
-pub fn activity_kind_for_tool(tool_name: &str, arguments: Option<&serde_json::Value>) -> ActivityKind {
+pub fn activity_kind_for_tool(
+    tool_name: &str,
+    arguments: Option<&serde_json::Value>,
+) -> ActivityKind {
     // Strip Claude MCP prefix if present (e.g. `mcp__bot-swarm__group_chat.post`).
     let normalized = tool_name
         .strip_prefix("mcp__bot-swarm__")
@@ -256,17 +259,10 @@ pub fn activity_kind_for_tool(tool_name: &str, arguments: Option<&serde_json::Va
         | "workflow.define"
         | "app.request_change" => ActivityKind::Editing,
 
-        "group_chat.read" | "group_chat.post" | "group_chat.ack_no_reply" => {
-            ActivityKind::Chatting
-        }
+        "group_chat.read" | "group_chat.post" | "group_chat.ack_no_reply" => ActivityKind::Chatting,
 
-        "session.spawn_task"
-        | "session.steer"
-        | "session.cancel"
-        | "subagent.spawn"
-        | "subagent.cancel"
-        | "workflow.run"
-        | "Task" => ActivityKind::Thinking,
+        "session.spawn_task" | "session.steer" | "session.cancel" | "subagent.spawn"
+        | "subagent.cancel" | "workflow.run" | "Task" => ActivityKind::Thinking,
 
         "exec" | "Bash" | "command_execution" => classify_exec_activity(arguments),
 

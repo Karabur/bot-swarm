@@ -483,10 +483,7 @@ fn execute_in_qjs(
     }
 
     let value = eval_res?;
-    let tools = pending_tools
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let tools = pending_tools.lock().map(|g| g.clone()).unwrap_or_default();
     let catalogs = pending_catalogs
         .lock()
         .map(|g| g.clone())
@@ -1127,8 +1124,8 @@ if (bs_kv_get("verified") !== true) throw new Error("kv broken");
 
     #[tokio::test]
     async fn bundled_plugin_workflows_passes_package_verification() -> Result<()> {
-        let pkg_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packages/bundled/plugin-workflows");
+        let pkg_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/bundled/plugin-workflows");
         let res = run_package_verification(&pkg_dir, Duration::from_secs(2)).await?;
         assert_eq!(res.manifest.id, "plugin-workflows");
         assert!(res.ran_tests);

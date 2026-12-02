@@ -222,7 +222,12 @@ mod tests {
             Duration::from_secs(60),
         )?;
 
-        for bad_domain in ["evil.com", "api.stripe.com.evil.com", "notapi.stripe.com", ""] {
+        for bad_domain in [
+            "evil.com",
+            "api.stripe.com.evil.com",
+            "notapi.stripe.com",
+            "",
+        ] {
             let err = mgr.resolve_for_sink(
                 lease.as_str(),
                 &sess,

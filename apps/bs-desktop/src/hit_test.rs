@@ -16,10 +16,7 @@ impl LinuxDisplaySession {
     /// Detects the Linux display session from `(WAYLAND_DISPLAY, DISPLAY)`.
     ///
     /// `WAYLAND_DISPLAY` takes precedence when set because XWayland also sets `DISPLAY`.
-    pub fn detect_from_env_vars(
-        wayland_display: Option<&str>,
-        x11_display: Option<&str>,
-    ) -> Self {
+    pub fn detect_from_env_vars(wayland_display: Option<&str>, x11_display: Option<&str>) -> Self {
         if wayland_display.is_some_and(|v| !v.trim().is_empty()) {
             Self::Wayland
         } else if x11_display.is_some_and(|v| !v.trim().is_empty()) {
@@ -436,12 +433,7 @@ mod tests {
         assert!(!point_in_polygon([0.05, 0.50], &helmet));
 
         // Add an explicit interior hole (e.g. eye-slit cutout inside chin area)
-        let eye_hole = vec![
-            [0.35, 0.60],
-            [0.65, 0.60],
-            [0.65, 0.75],
-            [0.35, 0.75],
-        ];
+        let eye_hole = vec![[0.35, 0.60], [0.65, 0.60], [0.65, 0.75], [0.35, 0.75]];
         let regions = vec![helmet, eye_hole];
 
         // Inside helmet solid body -> ignore = false
@@ -460,7 +452,10 @@ mod tests {
     fn adaptive_poll_rate_switches_between_60hz_and_5hz() {
         let win = Rect::new(100.0, 100.0, 400.0, 300.0);
         // Inside window -> 16ms (~60 Hz)
-        assert_eq!(compute_poll_interval_ms(Some([250.0, 200.0]), Some(win)), 16);
+        assert_eq!(
+            compute_poll_interval_ms(Some([250.0, 200.0]), Some(win)),
+            16
+        );
         // Within 40px halo -> 16ms
         assert_eq!(compute_poll_interval_ms(Some([65.0, 120.0]), Some(win)), 16);
         // Far outside (>40px away) -> 200ms (5 Hz)
@@ -471,7 +466,10 @@ mod tests {
     #[test]
     fn normalize_cursor_handles_bounds() {
         let win = Rect::new(100.0, 200.0, 400.0, 200.0);
-        assert_eq!(normalize_cursor_to_window([300.0, 300.0], win), Some([0.5, 0.5]));
+        assert_eq!(
+            normalize_cursor_to_window([300.0, 300.0], win),
+            Some([0.5, 0.5])
+        );
         assert_eq!(normalize_cursor_to_window([50.0, 300.0], win), None);
         assert_eq!(normalize_cursor_to_window([300.0, 450.0], win), None);
     }

@@ -232,9 +232,7 @@ fn tokenize(src: &str) -> Vec<Token> {
         }
 
         // Numbers
-        if b.is_ascii_digit()
-            || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit())
-        {
+        if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
             let start = i;
             i += 1;
             while i < len
@@ -289,8 +287,8 @@ fn tokenize(src: &str) -> Vec<Token> {
         let rest = &src[i..];
         let mut matched_punct: Option<&str> = None;
         for cand in [
-            "===", "!==", ">>>", "...", "=>", "??", "?.", "==", "!=", "<=", ">=", "&&", "||",
-            "++", "--", "**", "+=", "-=", "*=", "/=", "%=", "<<", ">>",
+            "===", "!==", ">>>", "...", "=>", "??", "?.", "==", "!=", "<=", ">=", "&&", "||", "++",
+            "--", "**", "+=", "-=", "*=", "/=", "%=", "<<", ">>",
         ] {
             if rest.starts_with(cand) {
                 matched_punct = Some(cand);
@@ -437,7 +435,9 @@ fn is_statement_boundary(tokens: &[Token], idx: usize) -> bool {
         return true;
     }
     // Check if there is a newline between `p` and `idx` and `p` is not an infix operator.
-    let has_newline = tokens[p + 1..idx].iter().any(|t| t.kind == TokKind::Newline);
+    let has_newline = tokens[p + 1..idx]
+        .iter()
+        .any(|t| t.kind == TokKind::Newline);
     if !has_newline {
         return false;
     }
@@ -800,7 +800,9 @@ fn process_tokens(tokens: &[Token]) -> Vec<bool> {
                     } else if tokens[n1].is_ident("type") {
                         if let Some(n2) = next_non_trivia(tokens, n1 + 1) {
                             if tokens[n2].is_punct("{") {
-                                if let Some(end) = strip_until_semicolon_or_eol(tokens, &mut keep, i) {
+                                if let Some(end) =
+                                    strip_until_semicolon_or_eol(tokens, &mut keep, i)
+                                {
                                     i = end + 1;
                                     continue;
                                 }
@@ -1001,7 +1003,9 @@ fn is_type_assertion_pos(tokens: &[Token], idx: usize) -> bool {
         }
     }
     let same_line_after_brace = tokens[prev].is_punct("}")
-        && !tokens[prev + 1..idx].iter().any(|t| t.kind == TokKind::Newline);
+        && !tokens[prev + 1..idx]
+            .iter()
+            .any(|t| t.kind == TokKind::Newline);
     matches!(
         tokens[prev].kind,
         TokKind::Ident
@@ -1363,7 +1367,12 @@ export async function run<T>(input: { name: string }, count: number = 1): Promis
         assert!(!js.contains("type Status"));
         assert!(!js.contains("declare function"));
         assert!(js.contains("export async function run(input, count = 1)"));
-        assert!(js.contains("const label = (input.name );") || js.contains("const label = (input.name) ;") || js.contains("const label = (input.name ) ;") || !js.contains("as unknown"));
+        assert!(
+            js.contains("const label = (input.name );")
+                || js.contains("const label = (input.name) ;")
+                || js.contains("const label = (input.name ) ;")
+                || !js.contains("as unknown")
+        );
         assert!(js.contains(r#"const ok = count > 0 ? "a:b" : "c:d";"#));
         assert!(js.contains(r#"url: "https://example.com""#));
         assert!(js.contains("`hello ${label }: ${ok}`") || !js.contains("as string"));

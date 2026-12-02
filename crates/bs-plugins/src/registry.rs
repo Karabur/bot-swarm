@@ -1,7 +1,10 @@
 //! Dynamic registry for plugin catalogs, typed launchers, agent tools, and hooks (`T5.2`, `FR-S6`, `FR-U2`).
 
 use crate::error::{PluginError, Result};
-use bs_mcp::{is_forbidden_tool_name, CallToolResult, McpSessionPrincipal, McpToolDefinition, CANONICAL_CORE_TOOL_NAMES};
+use bs_mcp::{
+    is_forbidden_tool_name, CallToolResult, McpSessionPrincipal, McpToolDefinition,
+    CANONICAL_CORE_TOOL_NAMES,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -231,15 +234,20 @@ impl ExtensionRegistry {
             .inner
             .read()
             .map_err(|_| PluginError::QuickJs("extension registry lock poisoned".to_owned()))?;
-        Ok(guard.catalogs.values().map(CatalogSpec::descriptor).collect())
+        Ok(guard
+            .catalogs
+            .values()
+            .map(CatalogSpec::descriptor)
+            .collect())
     }
 
     /// Invokes a catalog's `list_items_fn` to retrieve its current items.
     pub async fn list_catalog_items(&self, catalog_id: &str) -> Result<Vec<CatalogItem>> {
         let list_fn = {
-            let guard = self.inner.read().map_err(|_| {
-                PluginError::QuickJs("extension registry lock poisoned".to_owned())
-            })?;
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| PluginError::QuickJs("extension registry lock poisoned".to_owned()))?;
             guard
                 .catalogs
                 .get(catalog_id)
@@ -295,9 +303,10 @@ impl ExtensionRegistry {
             return Err(PluginError::ForbiddenToolName(name.to_owned()));
         }
         let handler = {
-            let guard = self.inner.read().map_err(|_| {
-                PluginError::QuickJs("extension registry lock poisoned".to_owned())
-            })?;
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| PluginError::QuickJs("extension registry lock poisoned".to_owned()))?;
             guard
                 .tools
                 .get(name)
@@ -339,14 +348,17 @@ impl ExtensionRegistry {
         payload: serde_json::Value,
     ) -> Result<serde_json::Value> {
         let handler = {
-            let guard = self.inner.read().map_err(|_| {
-                PluginError::QuickJs("extension registry lock poisoned".to_owned())
-            })?;
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| PluginError::QuickJs("extension registry lock poisoned".to_owned()))?;
             guard
                 .context_connectors
                 .get(connector_id)
                 .map(|c| Arc::clone(&c.handler))
-                .ok_or_else(|| PluginError::NotFound(format!("context connector `{connector_id}`")))?
+                .ok_or_else(|| {
+                    PluginError::NotFound(format!("context connector `{connector_id}`"))
+                })?
         };
         handler(action.to_owned(), payload).await
     }
@@ -359,9 +371,10 @@ impl ExtensionRegistry {
         payload: serde_json::Value,
     ) -> Result<serde_json::Value> {
         let handler = {
-            let guard = self.inner.read().map_err(|_| {
-                PluginError::QuickJs("extension registry lock poisoned".to_owned())
-            })?;
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| PluginError::QuickJs("extension registry lock poisoned".to_owned()))?;
             guard
                 .integration_triggers
                 .get(connector_id)

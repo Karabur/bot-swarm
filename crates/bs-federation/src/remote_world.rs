@@ -89,7 +89,11 @@ impl FederatedWorldAggregator {
 
         for bot in snapshot.bots {
             guard.bots.insert(
-                (source_node_id.clone(), bot.project_id.clone(), bot.id.clone()),
+                (
+                    source_node_id.clone(),
+                    bot.project_id.clone(),
+                    bot.id.clone(),
+                ),
                 bot.clone(),
             );
             let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
@@ -139,7 +143,11 @@ impl FederatedWorldAggregator {
                 }
                 WorldEntity::Bot(bot) => {
                     guard.bots.insert(
-                        (source_node_id.clone(), bot.project_id.clone(), bot.id.clone()),
+                        (
+                            source_node_id.clone(),
+                            bot.project_id.clone(),
+                            bot.id.clone(),
+                        ),
                         bot.clone(),
                     );
                 }

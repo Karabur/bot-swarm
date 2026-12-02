@@ -191,9 +191,11 @@ fn append_candidate_parts(value: &Value, response: &mut ApiProviderResponse) -> 
                 .to_owned();
             let arguments = fc.get("args").cloned().unwrap_or_else(|| json!({}));
             let id = format!("gemini_call_{}", response.tool_calls.len() + 1);
-            response
-                .tool_calls
-                .push(ApiToolCall { id, name, arguments });
+            response.tool_calls.push(ApiToolCall {
+                id,
+                name,
+                arguments,
+            });
         }
     }
 

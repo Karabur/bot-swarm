@@ -253,9 +253,7 @@ impl WorkflowJournal {
         approved: bool,
     ) -> Result<()> {
         let (run, mut state, _) = self.load_checkpoint(run_id).await?;
-        state
-            .approval_granted
-            .insert(step_id.to_owned(), approved);
+        state.approval_granted.insert(step_id.to_owned(), approved);
         let next_status = if approved {
             WorkflowRunStatus::Running
         } else {

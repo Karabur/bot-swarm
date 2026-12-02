@@ -117,7 +117,11 @@ impl DeviceIdentity {
 
     /// Builds a [`DeviceIdentity`] from an existing Ed25519 [`SigningKey`], minting a fresh
     /// self-signed X.509 certificate bound to that key and `peer_id`.
-    pub fn from_signing_key(peer_id: NodeId, role: PeerRole, signing_key: SigningKey) -> Result<Self> {
+    pub fn from_signing_key(
+        peer_id: NodeId,
+        role: PeerRole,
+        signing_key: SigningKey,
+    ) -> Result<Self> {
         let pkcs8_der = signing_key
             .to_pkcs8_der()
             .map_err(|err| FederationError::Pkcs8(err.to_string()))?;

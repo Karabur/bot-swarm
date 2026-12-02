@@ -510,7 +510,9 @@ mod tests {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .pop_front()
-                    .ok_or_else(|| VaultError::HttpTransport("no scripted response left".to_owned()))
+                    .ok_or_else(|| {
+                        VaultError::HttpTransport("no scripted response left".to_owned())
+                    })
             })
         }
     }
@@ -602,7 +604,8 @@ mod tests {
             transport.clone(),
         ));
         let mcp_backend = Arc::new(MockMcpBackend::default());
-        let sandbox: Arc<dyn SandboxRunner> = Arc::new(DirectUnsandboxedTestRunner::new_for_tests());
+        let sandbox: Arc<dyn SandboxRunner> =
+            Arc::new(DirectUnsandboxedTestRunner::new_for_tests());
 
         let runner = ApiAgentRunner::new(
             vault_http,
@@ -624,9 +627,7 @@ mod tests {
             .insert("DB_PASS".to_owned(), "super_secret_pw_42".to_owned());
 
         let (tx, mut rx) = mpsc::channel(64);
-        let outcome = runner
-            .run_turn(req, tx, HarnessCancelToken::new())
-            .await?;
+        let outcome = runner.run_turn(req, tx, HarnessCancelToken::new()).await?;
 
         assert_eq!(
             outcome.final_message,
@@ -897,7 +898,8 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
         let principal = test_principal(SessionKind::Chat);
 
         // Turn 1
-        let mut req1 = TurnRequest::new(principal.clone(), "cli:claude", &workspace, "Edit main.rs");
+        let mut req1 =
+            TurnRequest::new(principal.clone(), "cli:claude", &workspace, "Edit main.rs");
         req1.system_preamble = "Follow project rules".to_owned();
         req1.mcp_sock_path = Some(dir.path().join("mcp.sock"));
         req1.mcp_token = Some("tok_test".to_owned());
@@ -1012,7 +1014,10 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
             r#"{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"All green"}}"#,
             &mut codex_state,
         )?;
-        assert_eq!(ev1, vec![HarnessEvent::ExternalSessionId("th_123".to_owned())]);
+        assert_eq!(
+            ev1,
+            vec![HarnessEvent::ExternalSessionId("th_123".to_owned())]
+        );
         assert!(matches!(
             ev2.first(),
             Some(HarnessEvent::ToolStarted {
@@ -1022,7 +1027,10 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
         ));
         assert!(matches!(
             ev3.first(),
-            Some(HarnessEvent::ToolFinished { is_error: false, .. })
+            Some(HarnessEvent::ToolFinished {
+                is_error: false,
+                ..
+            })
         ));
         assert_eq!(
             ev4,
@@ -1042,7 +1050,10 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
             r#"{"type":"result","response":"Done via Gemini CLI"}"#,
             &mut gemini_state,
         )?;
-        assert_eq!(gev1, vec![HarnessEvent::ExternalSessionId("gem_456".to_owned())]);
+        assert_eq!(
+            gev1,
+            vec![HarnessEvent::ExternalSessionId("gem_456".to_owned())]
+        );
         assert!(matches!(
             gev2.first(),
             Some(HarnessEvent::ToolStarted {
@@ -1052,7 +1063,9 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
         ));
         assert_eq!(
             gev3,
-            vec![HarnessEvent::AssistantMessage("Done via Gemini CLI".to_owned())]
+            vec![HarnessEvent::AssistantMessage(
+                "Done via Gemini CLI".to_owned()
+            )]
         );
 
         let mcp_json = build_mcp_config_json(

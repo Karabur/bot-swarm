@@ -62,9 +62,7 @@ impl McpServer {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard
-            .token_to_principal
-            .insert(token.clone(), principal);
+        guard.token_to_principal.insert(token.clone(), principal);
         guard
             .session_to_tokens
             .entry(session_id)
@@ -127,9 +125,7 @@ impl McpServer {
         let principal = match self.authenticate_request(authenticated_token, req.params.as_ref()) {
             Ok(principal) => principal,
             Err(err) => {
-                return req
-                    .id
-                    .map(|id| JsonRpcResponse::from_mcp_error(id, &err));
+                return req.id.map(|id| JsonRpcResponse::from_mcp_error(id, &err));
             }
         };
 
@@ -158,8 +154,10 @@ impl McpServer {
     ) -> Result<serde_json::Value> {
         let params_val = params
             .ok_or_else(|| McpError::InvalidParams("missing bs/authenticate params".to_owned()))?;
-        let auth_params: AuthenticateParams = serde_json::from_value(params_val)
-            .map_err(|err| McpError::InvalidParams(format!("invalid bs/authenticate params: {err}")))?;
+        let auth_params: AuthenticateParams =
+            serde_json::from_value(params_val).map_err(|err| {
+                McpError::InvalidParams(format!("invalid bs/authenticate params: {err}"))
+            })?;
 
         let Some(principal) = self.resolve_token(&auth_params.token) else {
             *authenticated_token = None;
@@ -212,9 +210,10 @@ impl McpServer {
             METHOD_INITIALIZE => {
                 if let Some(params_val) = params {
                     if !params_val.is_null() {
-                        let _: InitializeParams = serde_json::from_value(params_val).map_err(|err| {
-                            McpError::InvalidParams(format!("invalid initialize params: {err}"))
-                        })?;
+                        let _: InitializeParams =
+                            serde_json::from_value(params_val).map_err(|err| {
+                                McpError::InvalidParams(format!("invalid initialize params: {err}"))
+                            })?;
                     }
                 }
                 serde_json::to_value(InitializeResult::core_default()).map_err(|err| {
@@ -258,11 +257,7 @@ impl McpServer {
 ///
 /// Used both by [`UdsMcpServer`] for Unix domain socket clients and directly over
 /// `tokio::io::duplex` in sandboxed unit tests.
-pub async fn serve_mcp_stream<R, W>(
-    server: Arc<McpServer>,
-    reader: R,
-    mut writer: W,
-) -> Result<()>
+pub async fn serve_mcp_stream<R, W>(server: Arc<McpServer>, reader: R, mut writer: W) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -354,8 +349,9 @@ async fn write_json_line<W: AsyncWrite + Unpin>(
     writer: &mut W,
     resp: &JsonRpcResponse,
 ) -> Result<()> {
-    let mut encoded = serde_json::to_vec(resp)
-        .map_err(|err| McpError::Internal(format!("failed to serialize JSON-RPC response: {err}")))?;
+    let mut encoded = serde_json::to_vec(resp).map_err(|err| {
+        McpError::Internal(format!("failed to serialize JSON-RPC response: {err}"))
+    })?;
     encoded.push(b'\n');
     writer.write_all(&encoded).await?;
     writer.flush().await?;

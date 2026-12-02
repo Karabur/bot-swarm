@@ -163,7 +163,10 @@ impl SlackSocketClient {
 mod tests {
     use super::*;
     use crate::policy_gate::AllowAllV1PolicyGate;
-    use crate::scheduler::{BoxFuture, CancellationToken, SessionExecutor, SessionScheduler, SessionTurnContext, SessionTurnResult};
+    use crate::scheduler::{
+        BoxFuture, CancellationToken, SessionExecutor, SessionScheduler, SessionTurnContext,
+        SessionTurnResult,
+    };
     use crate::triggers::scheduler::ManualTestClock;
     use crate::world_hub::WorldHub;
     use anyhow::Result;
@@ -203,7 +206,10 @@ mod tests {
     impl Sink<Message> for DuplexMessageChannel {
         type Error = String;
 
-        fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
         }
 
@@ -211,11 +217,17 @@ mod tests {
             self.tx.send(item).map_err(|e| e.to_string())
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -273,7 +285,10 @@ mod tests {
         let client = SlackSocketClient::new(dispatcher);
         let (in_tx, in_rx) = tokio_mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel();
-        let channel = DuplexMessageChannel { rx: in_rx, tx: out_tx };
+        let channel = DuplexMessageChannel {
+            rx: in_rx,
+            tx: out_tx,
+        };
 
         let event_frame = serde_json::json!({
             "envelope_id": "env_001",
@@ -301,7 +316,10 @@ mod tests {
         assert_eq!(count, 2);
 
         let ack_msg = out_rx.recv().await.expect("ack sent");
-        assert_eq!(ack_msg, Message::Text("{\"envelope_id\":\"env_001\"}".to_owned()));
+        assert_eq!(
+            ack_msg,
+            Message::Text("{\"envelope_id\":\"env_001\"}".to_owned())
+        );
 
         let sessions = db.sessions().list_sessions(None, None).await?;
         assert_eq!(sessions.len(), 1);

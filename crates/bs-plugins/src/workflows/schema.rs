@@ -147,8 +147,9 @@ impl WorkflowEvalContext {
                             .map(|s| serde_json::Value::String(s.to_owned()))
                             .unwrap_or(serde_json::Value::Null),
                         Some("iteration") => serde_json::Value::from(step_out.iteration),
-                        Some("status") => serde_json::to_value(step_out.status)
-                            .unwrap_or(serde_json::Value::Null),
+                        Some("status") => {
+                            serde_json::to_value(step_out.status).unwrap_or(serde_json::Value::Null)
+                        }
                         Some("output") => step_out.output.clone(),
                         Some(sub) if sub.starts_with("output.") => {
                             lookup_json_path(&step_out.output, &sub["output.".len()..])
@@ -597,7 +598,10 @@ steps:
             )]),
         };
 
-        assert_eq!(ctx.render_template("Fix {{inputs.issue}}"), "Fix tax rounding");
+        assert_eq!(
+            ctx.render_template("Fix {{inputs.issue}}"),
+            "Fix tax rounding"
+        );
         assert!(!ConditionExpr::ExitCodeZero {
             step_id: "run_tests".to_owned(),
         }

@@ -75,10 +75,7 @@ impl WebhookState {
         hook_id: impl Into<String>,
         config: WebhookHookConfig,
     ) {
-        let key = (
-            connector.into().to_ascii_lowercase(),
-            hook_id.into(),
-        );
+        let key = (connector.into().to_ascii_lowercase(), hook_id.into());
         let mut guard = self
             .hooks
             .write()
@@ -301,13 +298,18 @@ fn extract_event_metadata(
 mod tests {
     use super::*;
     use crate::policy_gate::AllowAllV1PolicyGate;
-    use crate::scheduler::{BoxFuture, CancellationToken, SessionExecutor, SessionScheduler, SessionTurnContext, SessionTurnResult};
+    use crate::scheduler::{
+        BoxFuture, CancellationToken, SessionExecutor, SessionScheduler, SessionTurnContext,
+        SessionTurnResult,
+    };
     use crate::triggers::scheduler::ManualTestClock;
     use crate::world_hub::WorldHub;
     use anyhow::Result;
     use axum::body::Body;
     use axum::http::Request;
-    use bs_proto::{BotId, BotManifest, NodeId, SessionKind, TriggerAction, TriggerProvenance, TriggerSpec};
+    use bs_proto::{
+        BotId, BotManifest, NodeId, SessionKind, TriggerAction, TriggerProvenance, TriggerSpec,
+    };
     use bs_sandbox::WorktreeManager;
     use bs_storage::StorageDb;
     use bs_vault::InMemorySecretStore;
@@ -322,9 +324,7 @@ mod tests {
             ctx: SessionTurnContext,
             _cancel: CancellationToken,
         ) -> BoxFuture<'_, crate::error::Result<SessionTurnResult>> {
-            Box::pin(async move {
-                Ok(SessionTurnResult::completed(format!("ok: {}", ctx.title)))
-            })
+            Box::pin(async move { Ok(SessionTurnResult::completed(format!("ok: {}", ctx.title))) })
         }
     }
 
@@ -335,7 +335,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn github_slack_linear_webhooks_verify_hmac_and_reject_tampering_or_replay() -> Result<()> {
+    async fn github_slack_linear_webhooks_verify_hmac_and_reject_tampering_or_replay() -> Result<()>
+    {
         let dir = TempDir::new()?;
         let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
         let node_id = NodeId::new("node_local");
@@ -473,7 +474,10 @@ mod tests {
         let stale_ts = 1_767_225_600i64 - 305;
         let slack_body = br#"{"type":"event_callback","event":{"type":"app_mention","text":"hi"}}"#;
         let stale_base = format!("v0:{stale_ts}:{}", std::str::from_utf8(slack_body)?);
-        let stale_sig = format!("v0={}", sign_hmac_hex(b"slack_secret_456", stale_base.as_bytes()));
+        let stale_sig = format!(
+            "v0={}",
+            sign_hmac_hex(b"slack_secret_456", stale_base.as_bytes())
+        );
         let stale_resp = app
             .clone()
             .oneshot(
@@ -490,7 +494,10 @@ mod tests {
         // 4. Fresh Slack signature -> 202 Accepted.
         let fresh_ts = 1_767_225_600i64 - 10;
         let fresh_base = format!("v0:{fresh_ts}:{}", std::str::from_utf8(slack_body)?);
-        let fresh_sig = format!("v0={}", sign_hmac_hex(b"slack_secret_456", fresh_base.as_bytes()));
+        let fresh_sig = format!(
+            "v0={}",
+            sign_hmac_hex(b"slack_secret_456", fresh_base.as_bytes())
+        );
         let fresh_resp = app
             .clone()
             .oneshot(

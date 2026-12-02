@@ -8,10 +8,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use bs_core::{
     webhook_router, AllowAllV1PolicyGate, ApprovalGate, BoxFuture, CancellationToken,
-    ChangeSubmissionOutcome, ManualTestClock, ProposedFileChange, RegisteredProject,
-    ReloadNotification, SessionExecutor, SessionScheduler, SessionTurnContext, SessionTurnResult,
-    TriggerScheduler, UserApprovalDecision, WebhookHookConfig, WebhookState, WorldHub,
-    IntegrationDispatcher,
+    ChangeSubmissionOutcome, IntegrationDispatcher, ManualTestClock, ProposedFileChange,
+    RegisteredProject, ReloadNotification, SessionExecutor, SessionScheduler, SessionTurnContext,
+    SessionTurnResult, TriggerScheduler, UserApprovalDecision, WebhookHookConfig, WebhookState,
+    WorldHub,
 };
 use bs_harnesses::{AgentRunner, HarnessCancelToken, HarnessEvent, TurnOutcome, TurnRequest};
 use bs_mcp::{
@@ -30,9 +30,9 @@ use bs_plugins::{
     WorkflowSpec,
 };
 use bs_proto::{
-    BotId, BotManifest, ContextMountSpec, NodeId, PolicyAction, PolicyCheckContext,
-    PolicyDecision, PolicyGate, ProjectId, ProjectManifest, SessionId, SessionKind, SessionState,
-    TriggerAction, TriggerProvenance, TriggerSpec,
+    BotId, BotManifest, ContextMountSpec, NodeId, PolicyAction, PolicyCheckContext, PolicyDecision,
+    PolicyGate, ProjectId, ProjectManifest, SessionId, SessionKind, SessionState, TriggerAction,
+    TriggerProvenance, TriggerSpec,
 };
 use bs_sandbox::{
     generate_seatbelt_profile, DirectUnsandboxedTestRunner, MergeOutcome, NoopScrubber,
@@ -42,7 +42,8 @@ use bs_storage::{ChangeRequestStatus, ConfigTrustVerifier, StorageDb};
 use bs_vault::{
     credential_gateway_router, CredentialGatewayState, HttpBoxFuture, HttpExchangeTransport,
     InMemorySecretStore, RawHttpResponse, ResolvedHttpRequest, ScrubbingReader, SecretLeaseManager,
-    SecretScrubber, SecretSinkPolicy, SecretStore, VaultError, VaultHttpClient, HEADER_SESSION_AUTH,
+    SecretScrubber, SecretSinkPolicy, SecretStore, VaultError, VaultHttpClient,
+    HEADER_SESSION_AUTH,
 };
 use hmac::{Hmac, Mac};
 use serde_json::json;
@@ -189,12 +190,9 @@ impl SessionExecutor for WorktreeTaskExecutor {
                         } else {
                             "gamma.rs"
                         };
-                        tokio::fs::write(
-                            wt_path.join(file_name),
-                            format!("// {}\n", ctx.title),
-                        )
-                        .await
-                        .map_err(bs_core::CoreError::Io)?;
+                        tokio::fs::write(wt_path.join(file_name), format!("// {}\n", ctx.title))
+                            .await
+                            .map_err(bs_core::CoreError::Io)?;
 
                         run_git(&wt_path, &["add", file_name])
                             .await
@@ -314,16 +312,31 @@ async fn e2e_unblocked_chat_spawns_parallel_worktree_tasks_and_merges() -> Resul
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let snap = hub.snapshot();
-        let sa = snap.sessions.iter().find(|s| s.id == task_alpha).map(|s| s.state);
-        let sb = snap.sessions.iter().find(|s| s.id == task_beta).map(|s| s.state);
-        let sg = snap.sessions.iter().find(|s| s.id == task_gamma).map(|s| s.state);
+        let sa = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == task_alpha)
+            .map(|s| s.state);
+        let sb = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == task_beta)
+            .map(|s| s.state);
+        let sg = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == task_gamma)
+            .map(|s| s.state);
         if sa == Some(SessionState::Thinking)
             && sb == Some(SessionState::Thinking)
             && sg == Some(SessionState::Queued)
         {
             break;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for 2 Thinking + 1 Queued");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for 2 Thinking + 1 Queued"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
@@ -501,7 +514,10 @@ async fn e2e_webhook_triggers_durable_looping_workflow_and_resumes_after_crash()
         "action": "closed",
         "pull_request": { "number": 77, "merged": true }
     }))?;
-    let sig = format!("sha256={}", sign_github_hmac_hex(b"whsec_test_999", &gh_payload));
+    let sig = format!(
+        "sha256={}",
+        sign_github_hmac_hex(b"whsec_test_999", &gh_payload)
+    );
     let resp = app
         .oneshot(
             Request::builder()
@@ -746,9 +762,18 @@ async fn e2e_zero_secret_leak_across_gateway_scrubber_and_upstream_pr_diff() -> 
     scrubbing_reader.read_to_string(&mut scrubbed_out).await?;
     writer_handle.await??;
 
-    assert!(!scrubbed_out.contains(raw_secret), "raw leaked: {scrubbed_out}");
-    assert!(!scrubbed_out.contains(&b64_secret), "base64 leaked: {scrubbed_out}");
-    assert!(!scrubbed_out.contains(&url_secret), "url leaked: {scrubbed_out}");
+    assert!(
+        !scrubbed_out.contains(raw_secret),
+        "raw leaked: {scrubbed_out}"
+    );
+    assert!(
+        !scrubbed_out.contains(&b64_secret),
+        "base64 leaked: {scrubbed_out}"
+    );
+    assert!(
+        !scrubbed_out.contains(&url_secret),
+        "url leaked: {scrubbed_out}"
+    );
     assert!(scrubbed_out.contains("<REDACTED:test_key>"));
     assert!(scrubbed_out.contains("<REDACTED:url_key>"));
 
@@ -762,9 +787,15 @@ async fn e2e_zero_secret_leak_across_gateway_scrubber_and_upstream_pr_diff() -> 
     assert!(!clean_diff.contains("sk-proj-"));
     assert!(!clean_diff.contains("/Users/alice/"));
     assert!(clean_diff.contains("$HOME/project/src/main.rs"));
-    assert!(findings.iter().any(|f| f.kind == RedactionKind::VaultSecret));
-    assert!(findings.iter().any(|f| f.kind == RedactionKind::ApiKeyOrToken));
-    assert!(findings.iter().any(|f| f.kind == RedactionKind::LocalHomePath));
+    assert!(findings
+        .iter()
+        .any(|f| f.kind == RedactionKind::VaultSecret));
+    assert!(findings
+        .iter()
+        .any(|f| f.kind == RedactionKind::ApiKeyOrToken));
+    assert!(findings
+        .iter()
+        .any(|f| f.kind == RedactionKind::LocalHomePath));
     Ok(())
 }
 
@@ -985,7 +1016,9 @@ interval_sec = 60
 action = { session_prompt = "check" }
 "#;
     tokio::fs::write(&bot_toml, valid_toml).await?;
-    assert!(!ConfigTrustVerifier::verify_file(&db, &bot_toml).await?.is_trusted());
+    assert!(!ConfigTrustVerifier::verify_file(&db, &bot_toml)
+        .await?
+        .is_trusted());
     assert!(
         !trig_sched
             .load_bot_manifest(None, BotId::new("bot_pinned"), &bot_toml)
@@ -1000,7 +1033,9 @@ action = { session_prompt = "check" }
     );
 
     tokio::fs::write(&bot_toml, format!("{valid_toml}\n# rogue edit\n")).await?;
-    assert!(!ConfigTrustVerifier::verify_file(&db, &bot_toml).await?.is_trusted());
+    assert!(!ConfigTrustVerifier::verify_file(&db, &bot_toml)
+        .await?
+        .is_trusted());
     assert!(
         !trig_sched
             .load_bot_manifest(None, BotId::new("bot_pinned"), &bot_toml)
@@ -1036,7 +1071,10 @@ action = { session_prompt = "check" }
             "(deny file-read* file-read-metadata file-write* (subpath \"{}\"))",
             canon.display()
         );
-        assert!(sbpl.contains(&expected_rule), "missing Seatbelt denial rule: {expected_rule}");
+        assert!(
+            sbpl.contains(&expected_rule),
+            "missing Seatbelt denial rule: {expected_rule}"
+        );
     }
 
     // Attempting to make ~/.bot-swarm/packages writable is rejected by SandboxSpec validation.
@@ -1155,7 +1193,10 @@ async fn e2e_ai_remix_deterministic_approval_hot_reload_and_rollback() -> Result
         let verif = run_package_verification(&pkg_dir, Duration::from_secs(2))
             .await
             .with_context(|| format!("QuickJS verification failed for bundled/{pkg_name}"))?;
-        assert!(verif.ran_tests, "expected test.ts to execute for {pkg_name}");
+        assert!(
+            verif.ran_tests,
+            "expected test.ts to execute for {pkg_name}"
+        );
     }
 
     // 2. Copy skin-iron-hud into isolated TempDir overlay and remix `eye_idle_color` via ApprovalGate.
@@ -1174,11 +1215,8 @@ async fn e2e_ai_remix_deterministic_approval_hot_reload_and_rollback() -> Result
 
     let orig_manifest_raw = std::fs::read_to_string(dst_iron.join("manifest.toml"))?;
     assert!(orig_manifest_raw.contains("default = \"#38bdf8\""));
-    let remixed_manifest_raw = orig_manifest_raw.replacen(
-        "default = \"#38bdf8\"",
-        "default = \"#22c55e\"",
-        1,
-    );
+    let remixed_manifest_raw =
+        orig_manifest_raw.replacen("default = \"#38bdf8\"", "default = \"#22c55e\"", 1);
     assert_ne!(orig_manifest_raw, remixed_manifest_raw);
 
     let approval_gate = ApprovalGate::new(db.clone(), Arc::clone(&hub), overlay.clone());
@@ -1251,7 +1289,10 @@ async fn e2e_ai_remix_deterministic_approval_hot_reload_and_rollback() -> Result
     assert_eq!(eye_default, Some("#22c55e"));
 
     // 1-click rollback restores exact original `#38bdf8`!
-    approval_gate.snapshot_manager().rollback_latest(pkg_id).await?;
+    approval_gate
+        .snapshot_manager()
+        .rollback_latest(pkg_id)
+        .await?;
     let restored_manifest =
         ExtensionManifest::from_file(&overlay.local_dir.join(pkg_id).join("manifest.toml"))?;
     let restored_default = restored_manifest

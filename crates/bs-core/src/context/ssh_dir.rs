@@ -123,7 +123,10 @@ pub fn resolve_contained_remote_path(base_path: &str, rel: &str) -> Result<Strin
     Ok(format!("{base}/{}", clean_segments.join("/")))
 }
 
-fn validate_safe_remote_component(input: &str, allow_leading_slash: bool) -> Result<(), ContextError> {
+fn validate_safe_remote_component(
+    input: &str,
+    allow_leading_slash: bool,
+) -> Result<(), ContextError> {
     if input.is_empty() || input.contains('\0') || input.contains('\\') {
         return Err(ContextError::PathTraversalDenied {
             path: input.to_owned(),
@@ -145,7 +148,22 @@ fn validate_safe_remote_component(input: &str, allow_leading_slash: bool) -> Res
 fn is_shell_metachar(ch: char) -> bool {
     matches!(
         ch,
-        '`' | '$' | ';' | '|' | '&' | '>' | '<' | '\n' | '\r' | '\'' | '"' | '(' | ')' | '{' | '}' | '*' | '?'
+        '`' | '$'
+            | ';'
+            | '|'
+            | '&'
+            | '>'
+            | '<'
+            | '\n'
+            | '\r'
+            | '\''
+            | '"'
+            | '('
+            | ')'
+            | '{'
+            | '}'
+            | '*'
+            | '?'
     )
 }
 
@@ -276,7 +294,10 @@ impl SshTransport for OpenSshCliTransport {
             let mut items = Vec::new();
             for line in stdout.lines() {
                 let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with("sftp>") || trimmed.starts_with("total ") {
+                if trimmed.is_empty()
+                    || trimmed.starts_with("sftp>")
+                    || trimmed.starts_with("total ")
+                {
                     continue;
                 }
                 let parts: Vec<&str> = trimmed.split_whitespace().collect();
@@ -407,10 +428,7 @@ impl MockSshTransport {
             if expected != &self.actual_host_key_sha256 {
                 return Err(ContextError::HostKeyMismatch {
                     host: target.host.clone(),
-                    reason: format!(
-                        "expected {expected}, got {}",
-                        self.actual_host_key_sha256
-                    ),
+                    reason: format!("expected {expected}, got {}", self.actual_host_key_sha256),
                 });
             }
         }
@@ -745,13 +763,21 @@ mod tests {
         let mut target = SshTarget::new("staging.internal", "/srv/billing", "{{BS_SECRET:ssh}}");
         target.expected_host_key_sha256 = Some("SHA256:trusted_host_key".to_owned());
 
-        let conn = SshDirConnector::new("staging", target.clone(), transport.clone(), scrubber.clone(), true);
+        let conn = SshDirConnector::new(
+            "staging",
+            target.clone(),
+            transport.clone(),
+            scrubber.clone(),
+            true,
+        );
 
         // List items inside /srv/billing.
         let items = conn.list_items(None).await?;
         assert_eq!(items.len(), 2);
         assert!(items.iter().any(|i| i.uri == "ssh://staging/README.md"));
-        assert!(items.iter().any(|i| i.uri == "ssh://staging/logs" && i.is_dir));
+        assert!(items
+            .iter()
+            .any(|i| i.uri == "ssh://staging/logs" && i.is_dir));
 
         // Read item scrubs secret cleanly.
         let readme = conn.read_item("ssh://staging/README.md").await?;

@@ -103,7 +103,8 @@ impl MdnsServiceAnnouncement {
 /// Pluggable LAN discovery backend (`_botswarm._tcp.local.`).
 pub trait LanDiscoveryBackend: Send + Sync {
     /// Registers or refreshes the local node's mDNS announcement.
-    fn announce(&self, announcement: MdnsServiceAnnouncement) -> DiscoveryBoxFuture<'_, Result<()>>;
+    fn announce(&self, announcement: MdnsServiceAnnouncement)
+        -> DiscoveryBoxFuture<'_, Result<()>>;
 
     /// Withdraws a previously announced `node_id`.
     fn withdraw(&self, node_id: &NodeId) -> DiscoveryBoxFuture<'_, Result<()>>;
@@ -126,7 +127,10 @@ impl InMemoryLanDiscoveryBackend {
 }
 
 impl LanDiscoveryBackend for InMemoryLanDiscoveryBackend {
-    fn announce(&self, announcement: MdnsServiceAnnouncement) -> DiscoveryBoxFuture<'_, Result<()>> {
+    fn announce(
+        &self,
+        announcement: MdnsServiceAnnouncement,
+    ) -> DiscoveryBoxFuture<'_, Result<()>> {
         let entries = Arc::clone(&self.entries);
         Box::pin(async move {
             if announcement.service_type != MDNS_SERVICE_TYPE {
@@ -351,9 +355,10 @@ fn extract_http_body(raw_response: &[u8]) -> Result<Vec<u8>> {
     }
 
     let body = &raw_response[pos + sep.len()..];
-    let is_chunked = header_str
-        .lines()
-        .any(|line| line.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+    let is_chunked = header_str.lines().any(|line| {
+        line.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
 
     if is_chunked {
         decode_chunked_body(body)
@@ -413,11 +418,8 @@ mod tests {
             ]
         );
 
-        let parsed = MdnsServiceAnnouncement::from_txt_records(
-            9443,
-            vec!["192.168.1.40".to_owned()],
-            &txt,
-        )?;
+        let parsed =
+            MdnsServiceAnnouncement::from_txt_records(9443, vec!["192.168.1.40".to_owned()], &txt)?;
         assert_eq!(parsed, ann);
 
         backend.announce(ann.clone()).await?;

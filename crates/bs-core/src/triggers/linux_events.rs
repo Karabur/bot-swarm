@@ -263,7 +263,9 @@ mod tests {
     use crate::triggers::scheduler::ManualTestClock;
     use crate::world_hub::WorldHub;
     use anyhow::Result;
-    use bs_proto::{BotId, BotManifest, EnvEventKind, NodeId, ProjectId, TriggerAction, TriggerSpec};
+    use bs_proto::{
+        BotId, BotManifest, EnvEventKind, NodeId, ProjectId, TriggerAction, TriggerSpec,
+    };
     use bs_sandbox::WorktreeManager;
     use bs_storage::StorageDb;
     use std::sync::atomic::AtomicBool;
@@ -301,11 +303,19 @@ mod tests {
 
     #[test]
     fn parses_logind_and_upower_dbus_lines_accurately() {
-        let lock_line = "/org/freedesktop/login1/session/_32: org.freedesktop.login1.Session.Lock ()";
-        assert_eq!(parse_logind_dbus_line(lock_line), Some(LinuxDbusSignal::SessionLock));
-        assert_eq!(map_logind_dbus_line(lock_line), Some(EnvEvent::ScreenLocked));
+        let lock_line =
+            "/org/freedesktop/login1/session/_32: org.freedesktop.login1.Session.Lock ()";
+        assert_eq!(
+            parse_logind_dbus_line(lock_line),
+            Some(LinuxDbusSignal::SessionLock)
+        );
+        assert_eq!(
+            map_logind_dbus_line(lock_line),
+            Some(EnvEvent::ScreenLocked)
+        );
 
-        let unlock_line = "/org/freedesktop/login1/session/_32: org.freedesktop.login1.Session.Unlock ()";
+        let unlock_line =
+            "/org/freedesktop/login1/session/_32: org.freedesktop.login1.Session.Unlock ()";
         assert_eq!(
             parse_logind_dbus_line(unlock_line),
             Some(LinuxDbusSignal::SessionUnlock)
@@ -315,7 +325,8 @@ mod tests {
             Some(EnvEvent::ScreenUnlocked)
         );
 
-        let sleep_enter = "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (true,)";
+        let sleep_enter =
+            "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (true,)";
         assert_eq!(
             parse_logind_dbus_line(sleep_enter),
             Some(LinuxDbusSignal::PrepareForSleep {
@@ -324,7 +335,8 @@ mod tests {
         );
         assert_eq!(map_logind_dbus_line(sleep_enter), None);
 
-        let sleep_wake = "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (false,)";
+        let sleep_wake =
+            "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (false,)";
         assert_eq!(
             parse_logind_dbus_line(sleep_wake),
             Some(LinuxDbusSignal::PrepareForSleep {

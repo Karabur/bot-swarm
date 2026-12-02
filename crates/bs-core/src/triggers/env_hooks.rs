@@ -388,7 +388,9 @@ impl EnvTriggerEngine {
 mod tests {
     use super::*;
     use crate::policy_gate::AllowAllV1PolicyGate;
-    use crate::scheduler::{BoxFuture, CancellationToken, SessionExecutor, SessionTurnContext, SessionTurnResult};
+    use crate::scheduler::{
+        BoxFuture, CancellationToken, SessionExecutor, SessionTurnContext, SessionTurnResult,
+    };
     use crate::triggers::scheduler::ManualTestClock;
     use crate::world_hub::WorldHub;
     use anyhow::Result;
@@ -443,14 +445,8 @@ mod tests {
 
         let clock = Arc::new(ManualTestClock::new(1_767_225_600_000));
         let paused = Arc::new(AtomicBool::new(false));
-        let engine = EnvTriggerEngine::new(
-            node_id,
-            db.clone(),
-            sess_sched,
-            gate,
-            clock.clone(),
-            paused,
-        );
+        let engine =
+            EnvTriggerEngine::new(node_id, db.clone(), sess_sched, gate, clock.clone(), paused);
 
         let proj_id = ProjectId::new("proj_demo");
         let bot_id = BotId::new("bot_watcher");

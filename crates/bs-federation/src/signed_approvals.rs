@@ -408,8 +408,7 @@ mod tests {
             bot_id: None,
             target_package_id: "sample-plugin".to_owned(),
             rationale: "Remote-approved greeting upgrade".to_owned(),
-            diff_text: "--- a/plugin.ts\n+++ b/plugin.ts\n@@ -1 +1 @@\n-hi\n+remote\n"
-                .to_owned(),
+            diff_text: "--- a/plugin.ts\n+++ b/plugin.ts\n@@ -1 +1 @@\n-hi\n+remote\n".to_owned(),
             permission_delta: serde_json::json!({
                 "added_net": ["docs.rs"],
                 "added_exec": []

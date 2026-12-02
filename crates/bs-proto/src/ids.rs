@@ -182,7 +182,11 @@ mod tests {
             assert!(id.starts_with(prefix), "{id} missing prefix {prefix}");
             let suffix = &id[prefix.len()..];
             assert_eq!(suffix.len(), 26, "ULID suffix should be 26 chars: {id}");
-            assert_eq!(suffix, suffix.to_lowercase(), "ULID must be lowercase: {id}");
+            assert_eq!(
+                suffix,
+                suffix.to_lowercase(),
+                "ULID must be lowercase: {id}"
+            );
             assert!(Ulid::from_string(suffix).is_ok(), "valid ULID suffix: {id}");
         }
     }

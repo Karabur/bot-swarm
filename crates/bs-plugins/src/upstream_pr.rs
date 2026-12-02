@@ -93,7 +93,9 @@ impl GitHubPrClient {
             "client_id": client_id,
             "scope": scope,
         });
-        let (status, json) = self.send_json(Method::POST, &url, None, Some(&payload)).await?;
+        let (status, json) = self
+            .send_json(Method::POST, &url, None, Some(&payload))
+            .await?;
         if !status.is_success() {
             return Err(PluginError::UpstreamPr(format!(
                 "device flow start returned HTTP {status}: {json}"
@@ -114,7 +116,9 @@ impl GitHubPrClient {
             "device_code": device_code,
             "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
         });
-        let (status, json) = self.send_json(Method::POST, &url, None, Some(&payload)).await?;
+        let (status, json) = self
+            .send_json(Method::POST, &url, None, Some(&payload))
+            .await?;
         if !status.is_success() {
             return Err(PluginError::UpstreamPr(format!(
                 "device token poll returned HTTP {status}: {json}"
@@ -490,7 +494,10 @@ mod tests {
             .route(
                 "/login/device/code",
                 post(|State(st): State<Arc<Mutex<MockGhState>>>| async move {
-                    st.lock().expect("lock").calls.push("device/code".to_owned());
+                    st.lock()
+                        .expect("lock")
+                        .calls
+                        .push("device/code".to_owned());
                     Json(serde_json::json!({
                         "device_code": "dev_123",
                         "user_code": "ABCD-1234",
@@ -523,7 +530,10 @@ mod tests {
             .route(
                 "/repos/bot-swarm/official/forks",
                 post(|State(st): State<Arc<Mutex<MockGhState>>>| async move {
-                    st.lock().expect("lock").calls.push("POST /forks".to_owned());
+                    st.lock()
+                        .expect("lock")
+                        .calls
+                        .push("POST /forks".to_owned());
                     (
                         StatusCode::ACCEPTED,
                         Json(serde_json::json!({ "full_name": "alice/official" })),
@@ -533,21 +543,30 @@ mod tests {
             .route(
                 "/repos/alice/official/git/ref/heads/main",
                 get(|State(st): State<Arc<Mutex<MockGhState>>>| async move {
-                    st.lock().expect("lock").calls.push("GET /git/ref".to_owned());
+                    st.lock()
+                        .expect("lock")
+                        .calls
+                        .push("GET /git/ref".to_owned());
                     Json(serde_json::json!({ "object": { "sha": "base_commit_sha_1" } }))
                 }),
             )
             .route(
                 "/repos/alice/official/git/commits/base_commit_sha_1",
                 get(|State(st): State<Arc<Mutex<MockGhState>>>| async move {
-                    st.lock().expect("lock").calls.push("GET /git/commits".to_owned());
+                    st.lock()
+                        .expect("lock")
+                        .calls
+                        .push("GET /git/commits".to_owned());
                     Json(serde_json::json!({ "tree": { "sha": "base_tree_sha_1" } }))
                 }),
             )
             .route(
                 "/repos/alice/official/git/blobs",
                 post(|State(st): State<Arc<Mutex<MockGhState>>>| async move {
-                    st.lock().expect("lock").calls.push("POST /git/blobs".to_owned());
+                    st.lock()
+                        .expect("lock")
+                        .calls
+                        .push("POST /git/blobs".to_owned());
                     (
                         StatusCode::CREATED,
                         Json(serde_json::json!({ "sha": "blob_sha_1" })),
@@ -557,7 +576,10 @@ mod tests {
             .route(
                 "/repos/alice/official/git/trees",
                 post(|State(st): State<Arc<Mutex<MockGhState>>>| async move {
-                    st.lock().expect("lock").calls.push("POST /git/trees".to_owned());
+                    st.lock()
+                        .expect("lock")
+                        .calls
+                        .push("POST /git/trees".to_owned());
                     (
                         StatusCode::CREATED,
                         Json(serde_json::json!({ "sha": "tree_sha_2" })),
@@ -567,7 +589,10 @@ mod tests {
             .route(
                 "/repos/alice/official/git/commits",
                 post(|State(st): State<Arc<Mutex<MockGhState>>>| async move {
-                    st.lock().expect("lock").calls.push("POST /git/commits".to_owned());
+                    st.lock()
+                        .expect("lock")
+                        .calls
+                        .push("POST /git/commits".to_owned());
                     (
                         StatusCode::CREATED,
                         Json(serde_json::json!({ "sha": "commit_sha_2" })),
@@ -577,7 +602,10 @@ mod tests {
             .route(
                 "/repos/alice/official/git/refs",
                 post(|State(st): State<Arc<Mutex<MockGhState>>>| async move {
-                    st.lock().expect("lock").calls.push("POST /git/refs".to_owned());
+                    st.lock()
+                        .expect("lock")
+                        .calls
+                        .push("POST /git/refs".to_owned());
                     (
                         StatusCode::CREATED,
                         Json(serde_json::json!({ "ref": "refs/heads/fix/hud" })),
@@ -587,7 +615,10 @@ mod tests {
             .route(
                 "/repos/bot-swarm/official/pulls",
                 post(|State(st): State<Arc<Mutex<MockGhState>>>| async move {
-                    st.lock().expect("lock").calls.push("POST /pulls".to_owned());
+                    st.lock()
+                        .expect("lock")
+                        .calls
+                        .push("POST /pulls".to_owned());
                     (
                         StatusCode::CREATED,
                         Json(serde_json::json!({

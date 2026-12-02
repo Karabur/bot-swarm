@@ -111,8 +111,7 @@ impl CancelNode {
                 .children
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let drained: Vec<Arc<CancelNode>> =
-                guard.iter().filter_map(Weak::upgrade).collect();
+            let drained: Vec<Arc<CancelNode>> = guard.iter().filter_map(Weak::upgrade).collect();
             guard.clear();
             drained
         };
@@ -465,8 +464,11 @@ impl SessionScheduler {
         };
 
         self.db.sessions().upsert_session(&record).await?;
-        self.world_hub
-            .upsert_session(session_record_to_world(&self.node_id, &record, ActivityKind::Idle));
+        self.world_hub.upsert_session(session_record_to_world(
+            &self.node_id,
+            &record,
+            ActivityKind::Idle,
+        ));
 
         Ok(session_id)
     }
@@ -1093,7 +1095,13 @@ impl SessionScheduler {
 
         let wt = self
             .worktree_manager
-            .create_task_worktree(&repo_root, &worktrees_base, &effective_bot, session_id, slug)
+            .create_task_worktree(
+                &repo_root,
+                &worktrees_base,
+                &effective_bot,
+                session_id,
+                slug,
+            )
             .await?;
         Ok(Some(wt))
     }
@@ -1150,8 +1158,10 @@ impl SessionScheduler {
                 guard.get(proj_id).cloned()
             };
             if let Some(proj) = proj {
-                let mut proj_summary =
-                    format!("## Project Context Manifest\nProject: {} ({})", proj.name, proj.project_id);
+                let mut proj_summary = format!(
+                    "## Project Context Manifest\nProject: {} ({})",
+                    proj.name, proj.project_id
+                );
                 if !proj.manifest.context.is_empty() {
                     proj_summary.push_str("\nMounts:");
                     for mount in &proj.manifest.context {
@@ -1442,13 +1452,12 @@ impl SessionScheduler {
                         let _ = turn.done_tx.send(Ok(result));
                     }
                     Err(err) => {
-                        let fail_state = if matches!(err, CoreError::Cancelled)
-                            || turn_cancel.is_cancelled()
-                        {
-                            SessionState::Cancelled
-                        } else {
-                            SessionState::Failed
-                        };
+                        let fail_state =
+                            if matches!(err, CoreError::Cancelled) || turn_cancel.is_cancelled() {
+                                SessionState::Cancelled
+                            } else {
+                                SessionState::Failed
+                            };
                         let fail_text = if fail_state == SessionState::Cancelled {
                             "Turn cancelled".to_owned()
                         } else {
@@ -1901,22 +1910,43 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let snap = hub.snapshot();
-            let s1 = snap.sessions.iter().find(|s| s.id == task_ids[0]).map(|s| s.state);
-            let s2 = snap.sessions.iter().find(|s| s.id == task_ids[1]).map(|s| s.state);
-            let s3 = snap.sessions.iter().find(|s| s.id == task_ids[2]).map(|s| s.state);
+            let s1 = snap
+                .sessions
+                .iter()
+                .find(|s| s.id == task_ids[0])
+                .map(|s| s.state);
+            let s2 = snap
+                .sessions
+                .iter()
+                .find(|s| s.id == task_ids[1])
+                .map(|s| s.state);
+            let s3 = snap
+                .sessions
+                .iter()
+                .find(|s| s.id == task_ids[2])
+                .map(|s| s.state);
             if s1 == Some(SessionState::Thinking)
                 && s2 == Some(SessionState::Thinking)
                 && s3 == Some(SessionState::Queued)
             {
                 break;
             }
-            assert!(Instant::now() < deadline, "timed out waiting for 2 Thinking + 1 Queued");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for 2 Thinking + 1 Queued"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
         // Interactive chat on the SAME bot must complete in < 50ms despite saturated background pool!
         let chat_id = scheduler
-            .start_chat_session(None, Some(bot_id.clone()), Some("dm:bot_worker".to_owned()), "DM".to_owned(), None)
+            .start_chat_session(
+                None,
+                Some(bot_id.clone()),
+                Some("dm:bot_worker".to_owned()),
+                "DM".to_owned(),
+                None,
+            )
             .await?;
 
         let started = Instant::now();
@@ -1935,11 +1965,18 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let snap = hub.snapshot();
-            let s3 = snap.sessions.iter().find(|s| s.id == task_ids[2]).map(|s| s.state);
+            let s3 = snap
+                .sessions
+                .iter()
+                .find(|s| s.id == task_ids[2])
+                .map(|s| s.state);
             if matches!(s3, Some(SessionState::Thinking | SessionState::Completed)) {
                 break;
             }
-            assert!(Instant::now() < deadline, "task 3 did not promote from Queued");
+            assert!(
+                Instant::now() < deadline,
+                "task 3 did not promote from Queued"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
@@ -1999,7 +2036,13 @@ mod tests {
             triggers: Vec::new(),
             allowed_secrets: Vec::new(),
         };
-        init_bot_workspace(&bot_dir, &bot_manifest, "# SOUL\nStay focused.", "# AGENTS\nWrite tests.").await?;
+        init_bot_workspace(
+            &bot_dir,
+            &bot_manifest,
+            "# SOUL\nStay focused.",
+            "# AGENTS\nWrite tests.",
+        )
+        .await?;
 
         scheduler.register_project(RegisteredProject {
             project_id: project_id.clone(),
@@ -2015,7 +2058,12 @@ mod tests {
             repo_root: Some(repo.path().to_path_buf()),
             worktrees_base_dir: Some(dir.path().join("worktrees")),
         });
-        scheduler.register_bot(Some(project_id.clone()), bot_id.clone(), bot_manifest, Some(bot_dir));
+        scheduler.register_bot(
+            Some(project_id.clone()),
+            bot_id.clone(),
+            bot_manifest,
+            Some(bot_dir),
+        );
 
         let mut callbacks_rx = scheduler.subscribe_task_callbacks();
 
@@ -2050,11 +2098,17 @@ mod tests {
         assert_eq!(cb_origin, chat_id);
         assert_eq!(cb_event.task_session_id, task_id);
         assert_eq!(cb_event.status, SessionState::Completed);
-        assert!(cb_event.worktree_branch.as_deref().is_some_and(|b| b.starts_with("bs/main/fix-tax-rounding-")));
+        assert!(cb_event
+            .worktree_branch
+            .as_deref()
+            .is_some_and(|b| b.starts_with("bs/main/fix-tax-rounding-")));
 
         // Verify task received distilled context + SOUL/AGENTS, NEVER raw noisy chat chatter.
         {
-            let contexts = exec.recorded_contexts.lock().unwrap_or_else(|p| p.into_inner());
+            let contexts = exec
+                .recorded_contexts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let task_ctx = contexts
                 .iter()
                 .find(|c| c.session_id == task_id)
@@ -2071,8 +2125,13 @@ mod tests {
         }
 
         // Verify callback persisted on origin session and FlowEdge emitted (task -> chat).
-        let origin_events = db.sessions().list_session_events(&chat_id, None, None).await?;
-        assert!(origin_events.iter().any(|e| e.role == "system_task_callback"));
+        let origin_events = db
+            .sessions()
+            .list_session_events(&chat_id, None, None)
+            .await?;
+        assert!(origin_events
+            .iter()
+            .any(|e| e.role == "system_task_callback"));
 
         let snap = hub.snapshot();
         assert!(snap.recent_flows.iter().any(|f| {
@@ -2163,7 +2222,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         {
-            let steers = exec.recorded_steers.lock().unwrap_or_else(|p| p.into_inner());
+            let steers = exec
+                .recorded_steers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             assert_eq!(steers.len(), 1);
             assert_eq!(steers[0].1, "Use approach B");
         }

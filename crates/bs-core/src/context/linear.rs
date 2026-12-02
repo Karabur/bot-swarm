@@ -584,8 +584,7 @@ mod tests {
         let stats2 = conn.sync_cache_mirror(cache_dir.path()).await?;
         assert_eq!(stats2.skipped_files, 1);
 
-        let cached =
-            tokio::fs::read_to_string(cache_dir.path().join("linear/ACME-123.md")).await?;
+        let cached = tokio::fs::read_to_string(cache_dir.path().join("linear/ACME-123.md")).await?;
         assert!(cached.contains("# ACME-123: Fix tax rounding"));
         assert!(!cached.contains(raw_api_key));
 

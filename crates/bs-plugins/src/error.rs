@@ -56,7 +56,10 @@ pub enum PluginError {
 
     /// Workflow `Loop` exceeded `max_iterations` without satisfying `until_expr`.
     #[error("workflow loop `{step_id}` exceeded max_iterations ({max_iterations})")]
-    LoopLimitExceeded { step_id: String, max_iterations: u32 },
+    LoopLimitExceeded {
+        step_id: String,
+        max_iterations: u32,
+    },
 
     /// Workflow step exceeded `step_timeout_sec`.
     #[error("workflow step `{step_id}` timed out after {timeout_sec}s")]

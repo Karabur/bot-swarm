@@ -173,7 +173,10 @@ mod tests {
         };
         let status_json = serde_json::to_string(&status)?;
         assert!(status_json.contains("\"locked\""));
-        assert_eq!(serde_json::from_str::<RemoteNodeStatus>(&status_json)?, status);
+        assert_eq!(
+            serde_json::from_str::<RemoteNodeStatus>(&status_json)?,
+            status
+        );
 
         let action = RemoteSessionControlAction::Steer {
             message: "focus on auth tests".to_owned(),

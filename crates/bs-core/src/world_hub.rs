@@ -311,7 +311,9 @@ impl WorldHub {
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.subagents.insert(subagent.id.clone(), subagent.clone());
+        guard
+            .subagents
+            .insert(subagent.id.clone(), subagent.clone());
         let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
             entity: WorldEntity::Subagent(subagent),
         });
@@ -898,7 +900,10 @@ mod tests {
         }
 
         // NeedsInput > Error > Working > Idle
-        assert_eq!(hub.compute_bot_aggregate_state(&bot_id), BotState::NeedsInput);
+        assert_eq!(
+            hub.compute_bot_aggregate_state(&bot_id),
+            BotState::NeedsInput
+        );
 
         hub.remove_session(&sessions["need"]);
         assert_eq!(hub.compute_bot_aggregate_state(&bot_id), BotState::Error);

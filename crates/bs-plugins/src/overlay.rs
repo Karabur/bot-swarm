@@ -204,11 +204,7 @@ pub fn collect_relative_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(out)
 }
 
-fn collect_recursive(
-    root: &Path,
-    cur: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<()> {
+fn collect_recursive(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
     if !cur.is_dir() {
         return Ok(());
     }

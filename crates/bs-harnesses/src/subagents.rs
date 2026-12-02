@@ -3,7 +3,9 @@
 use crate::error::{HarnessError, Result};
 use crate::runner::{BoxFuture, HarnessCancelToken, HarnessEvent};
 use bs_mcp::McpSessionPrincipal;
-use bs_proto::{ActivityKind, PolicyAction, PolicyDecision, PolicyGate, SessionState, SubagentId, WorldSubagent};
+use bs_proto::{
+    ActivityKind, PolicyAction, PolicyDecision, PolicyGate, SessionState, SubagentId, WorldSubagent,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -225,10 +227,9 @@ impl SubagentManager {
             )
             .await?;
         let id = spawned.subagent_id;
-        let output = spawned
-            .handle
-            .await
-            .map_err(|err| HarnessError::ToolExecution(format!("subagent task panicked: {err}")))??;
+        let output = spawned.handle.await.map_err(|err| {
+            HarnessError::ToolExecution(format!("subagent task panicked: {err}"))
+        })??;
         Ok((id, output))
     }
 
@@ -236,7 +237,10 @@ impl SubagentManager {
     pub fn status(&self, subagent_id: Option<&SubagentId>) -> Vec<WorldSubagent> {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         match subagent_id {
-            Some(id) => guard.get(id).map(|e| vec![e.world.clone()]).unwrap_or_default(),
+            Some(id) => guard
+                .get(id)
+                .map(|e| vec![e.world.clone()])
+                .unwrap_or_default(),
             None => guard.values().map(|e| e.world.clone()).collect(),
         }
     }

@@ -349,7 +349,8 @@ impl SecretStore for EncryptedFileVault {
         };
 
         let previous = secrets.insert(name.to_owned(), value);
-        if let Err(err) = write_encrypted_vault_atomic(&self.vault_file, master_key, salt, kdf, secrets)
+        if let Err(err) =
+            write_encrypted_vault_atomic(&self.vault_file, master_key, salt, kdf, secrets)
         {
             // Roll back RAM state so RAM and disk stay consistent if disk write fails.
             match previous {
@@ -397,7 +398,8 @@ impl SecretStore for EncryptedFileVault {
         let removed = secrets
             .remove(name)
             .ok_or_else(|| VaultError::SecretNotFound(name.to_owned()))?;
-        if let Err(err) = write_encrypted_vault_atomic(&self.vault_file, master_key, salt, kdf, secrets)
+        if let Err(err) =
+            write_encrypted_vault_atomic(&self.vault_file, master_key, salt, kdf, secrets)
         {
             secrets.insert(name.to_owned(), removed);
             return Err(err);
@@ -483,10 +485,10 @@ fn write_encrypted_vault_atomic(
         canary: VAULT_CANARY.to_owned(),
         secrets: secret_map,
     };
-    let plaintext = Zeroizing::new(
-        serde_json::to_vec(&payload)
-            .map_err(|err| VaultError::Backend(format!("failed to serialize vault payload: {err}")))?,
-    );
+    let plaintext =
+        Zeroizing::new(serde_json::to_vec(&payload).map_err(|err| {
+            VaultError::Backend(format!("failed to serialize vault payload: {err}"))
+        })?);
 
     let salt_b64 = BASE64_STANDARD.encode(salt);
     let nonce_b64 = BASE64_STANDARD.encode(nonce_bytes);
@@ -624,7 +626,10 @@ mod tests {
         let raw_disk_str = String::from_utf8_lossy(&raw_disk_bytes);
         assert!(!raw_disk_str.contains(passphrase));
         for (name, val) in &secrets {
-            assert!(!raw_disk_str.contains(name), "secret name leaked to disk: {name}");
+            assert!(
+                !raw_disk_str.contains(name),
+                "secret name leaked to disk: {name}"
+            );
             assert!(!raw_disk_str.contains(val), "secret value leaked to disk");
         }
 
@@ -735,10 +740,8 @@ mod tests {
 
         // Wrong credential file must fail with InvalidUnsealKey.
         fs::write(cred_dir.path().join(SYSTEMD_CRED_KEY_NAME), "wrong-cred")?;
-        let err = EncryptedFileVault::open_with_systemd_cred_dir(
-            vault_dir.path(),
-            Some(cred_dir.path()),
-        );
+        let err =
+            EncryptedFileVault::open_with_systemd_cred_dir(vault_dir.path(), Some(cred_dir.path()));
         assert!(matches!(err, Err(VaultError::InvalidUnsealKey)));
         Ok(())
     }

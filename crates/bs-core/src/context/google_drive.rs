@@ -87,13 +87,13 @@ impl GoogleDriveConnector {
     }
 
     async fn send_authed_get(&self, url: &str) -> Result<Vec<u8>, ContextError> {
-        let req = OutgoingHttpRequest::new(http::Method::GET, url).with_header(
-            "Authorization",
-            format!("Bearer {}", self.auth_placeholder),
-        );
+        let req = OutgoingHttpRequest::new(http::Method::GET, url)
+            .with_header("Authorization", format!("Bearer {}", self.auth_placeholder));
         let resp = self.http_client.send(&self.session_id, req).await?;
         if !resp.status.is_success() {
-            let body = self.scrubber.scrub_str(&String::from_utf8_lossy(&resp.body));
+            let body = self
+                .scrubber
+                .scrub_str(&String::from_utf8_lossy(&resp.body));
             return Err(ContextError::Http(format!(
                 "Google Drive API {} returned {}: {body}",
                 url, resp.status
@@ -102,7 +102,10 @@ impl GoogleDriveConnector {
         Ok(self.scrubber.scrub_bytes(&resp.body))
     }
 
-    async fn list_folder_files(&self, query_filter: Option<&str>) -> Result<Vec<DriveFileResource>, ContextError> {
+    async fn list_folder_files(
+        &self,
+        query_filter: Option<&str>,
+    ) -> Result<Vec<DriveFileResource>, ContextError> {
         let mut q = format!("'{}' in parents and trashed = false", self.folder_id);
         if let Some(search_q) = query_filter {
             let escaped = search_q.replace('\'', "\\'");
@@ -134,7 +137,10 @@ impl GoogleDriveConnector {
         let base = self.base_url.trim_end_matches('/');
         let (url, mime) = if file.mime_type == GOOGLE_DOC_MIME {
             (
-                format!("{base}/drive/v3/files/{}/export?mimeType=text/markdown", file.id),
+                format!(
+                    "{base}/drive/v3/files/{}/export?mimeType=text/markdown",
+                    file.id
+                ),
                 "text/markdown".to_owned(),
             )
         } else {
@@ -297,7 +303,10 @@ impl ContextConnector for GoogleDriveConnector {
                 }
                 let mod_stamp = file.modified_time.clone().unwrap_or_default();
                 let safe_name = sanitize_cache_filename(&file.name);
-                let out_path = mirror_dir.join(format!("{safe_name}-{}.md", sanitize_cache_filename(&file.id)));
+                let out_path = mirror_dir.join(format!(
+                    "{safe_name}-{}.md",
+                    sanitize_cache_filename(&file.id)
+                ));
 
                 if !mod_stamp.is_empty()
                     && state_map.get(&file.id) == Some(&mod_stamp)
@@ -489,7 +498,8 @@ mod tests {
         assert_eq!(stats3.synced_files, 1);
 
         let mirrored =
-            tokio::fs::read_to_string(cache_dir.path().join("gdrive/Billing-Spec-doc_1.md")).await?;
+            tokio::fs::read_to_string(cache_dir.path().join("gdrive/Billing-Spec-doc_1.md"))
+                .await?;
         assert!(!mirrored.contains(raw_oauth));
         Ok(())
     }

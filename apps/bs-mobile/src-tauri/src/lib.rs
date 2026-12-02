@@ -109,7 +109,9 @@ fn current_unix_ms() -> i64 {
 }
 
 #[tauri::command]
-async fn mobile_get_world_snapshot(state: State<'_, MobileAppState>) -> Result<WorldSnapshot, String> {
+async fn mobile_get_world_snapshot(
+    state: State<'_, MobileAppState>,
+) -> Result<WorldSnapshot, String> {
     Ok(state.client.world_snapshot())
 }
 

@@ -6,7 +6,9 @@ pub mod gemini;
 
 use crate::api_runner::builtin_tools::SecretScrubberAdapter;
 use crate::error::{HarnessError, Result};
-use crate::runner::{AgentRunner, BoxFuture, HarnessCancelToken, HarnessEvent, TurnOutcome, TurnRequest};
+use crate::runner::{
+    AgentRunner, BoxFuture, HarnessCancelToken, HarnessEvent, TurnOutcome, TurnRequest,
+};
 use bs_mcp::{ENV_MCP_SOCK, ENV_MCP_TOKEN};
 use bs_proto::{PolicyAction, PolicyDecision, PolicyGate, SessionState, SubagentId};
 use bs_sandbox::{SandboxRunner, SandboxSpec, TextScrubber};
@@ -226,10 +228,8 @@ impl AgentRunner for CliHarnessRunner {
             spec.env
                 .extend(req.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
             if let Some(ref sock) = req.mcp_sock_path {
-                spec.env.insert(
-                    ENV_MCP_SOCK.to_owned(),
-                    sock.to_string_lossy().into_owned(),
-                );
+                spec.env
+                    .insert(ENV_MCP_SOCK.to_owned(), sock.to_string_lossy().into_owned());
             }
             if let Some(ref tok) = req.mcp_token {
                 spec.env.insert(ENV_MCP_TOKEN.to_owned(), tok.clone());
@@ -333,10 +333,7 @@ impl AgentRunner for CliHarnessRunner {
             // Never claim completion for a failed CLI run: a non-zero exit or an error result
             // event is a failure even if some assistant text was streamed before it.
             if !status.success() || parse_state.result_error.is_some() {
-                let mut detail = parse_state
-                    .result_error
-                    .clone()
-                    .unwrap_or_default();
+                let mut detail = parse_state.result_error.clone().unwrap_or_default();
                 let stderr_trimmed = stderr_text.trim();
                 if !stderr_trimmed.is_empty() {
                     if !detail.is_empty() {

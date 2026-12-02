@@ -167,9 +167,11 @@ pub fn parse_response(body: &[u8]) -> Result<ApiProviderResponse> {
                         })?
                         .to_owned();
                     let arguments = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                    response
-                        .tool_calls
-                        .push(ApiToolCall { id, name, arguments });
+                    response.tool_calls.push(ApiToolCall {
+                        id,
+                        name,
+                        arguments,
+                    });
                 }
                 _ => {}
             }

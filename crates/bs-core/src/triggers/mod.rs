@@ -13,7 +13,9 @@ pub use linux_events::spawn_linux_dbus_monitor;
 pub use linux_events::{
     map_logind_dbus_line, parse_logind_dbus_line, process_dbus_lines, LinuxDbusSignal,
 };
-pub use scheduler::{Clock, ManualTestClock, SystemClock, TriggerScheduler, SLEEP_JUMP_THRESHOLD_MS};
+pub use scheduler::{
+    Clock, ManualTestClock, SystemClock, TriggerScheduler, SLEEP_JUMP_THRESHOLD_MS,
+};
 pub use slack_socket::{SlackFrameOutcome, SlackSocketClient};
 pub use webhooks::{webhook_router, WebhookHookConfig, WebhookState};
 
@@ -254,10 +256,7 @@ impl IntegrationDispatcher {
             } = spec
             {
                 let suffix = id.clone().unwrap_or_else(|| format!("int_{idx}"));
-                let scope = project_id
-                    .as_ref()
-                    .map(|p| p.as_str())
-                    .unwrap_or("global");
+                let scope = project_id.as_ref().map(|p| p.as_str()).unwrap_or("global");
                 let trigger_key = format!("int:{scope}:{bot_id}:{suffix}");
                 added.push(RegisteredIntegrationTrigger {
                     project_id: project_id.clone(),
@@ -363,9 +362,7 @@ impl IntegrationDispatcher {
 fn event_matches(configured: &str, actual: &str) -> bool {
     configured == "*"
         || configured.eq_ignore_ascii_case(actual)
-        || actual
-            .strip_prefix(&format!("{configured}."))
-            .is_some()
+        || actual.strip_prefix(&format!("{configured}.")).is_some()
 }
 
 /// Deep JSON subset match: every key in `filter` must match the corresponding value in `payload`.
@@ -379,9 +376,11 @@ pub(crate) fn json_subset_matches(filter: &serde_json::Value, payload: &serde_js
             })
         }
         (serde_json::Value::Array(f_arr), serde_json::Value::Array(p_arr)) => {
-            f_arr
-                .iter()
-                .all(|f_item| p_arr.iter().any(|p_item| json_subset_matches(f_item, p_item)))
+            f_arr.iter().all(|f_item| {
+                p_arr
+                    .iter()
+                    .any(|p_item| json_subset_matches(f_item, p_item))
+            })
         }
         _ => filter == payload,
     }

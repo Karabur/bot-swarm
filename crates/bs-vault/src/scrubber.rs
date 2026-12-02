@@ -86,10 +86,7 @@ impl SecretScrubber {
             .build(patterns.iter().map(|p| p.as_slice()))
             .map_err(|err| VaultError::Scrubber(err.to_string()))?;
 
-        let replacement_bytes = replacements
-            .iter()
-            .map(|r| r.as_bytes().to_vec())
-            .collect();
+        let replacement_bytes = replacements.iter().map(|r| r.as_bytes().to_vec()).collect();
 
         Ok(Self {
             ac: Some(ac),
@@ -384,9 +381,8 @@ mod tests {
             ("short", "12345"), // < 6 bytes: ignored
         ])?;
 
-        let input = format!(
-            "raw={raw_secret} b64={b64_secret} url={url_secret} short=12345 safe=ok"
-        );
+        let input =
+            format!("raw={raw_secret} b64={b64_secret} url={url_secret} short=12345 safe=ok");
         let scrubbed = scrubber.scrub_str(&input);
 
         assert!(!scrubbed.contains(raw_secret));
@@ -430,9 +426,18 @@ mod tests {
         }
 
         let out_str = String::from_utf8(output)?;
-        assert!(!out_str.contains(raw_secret), "raw secret leaked: {out_str}");
-        assert!(!out_str.contains(&b64_secret), "b64 secret leaked: {out_str}");
-        assert!(!out_str.contains(&url_secret), "url secret leaked: {out_str}");
+        assert!(
+            !out_str.contains(raw_secret),
+            "raw secret leaked: {out_str}"
+        );
+        assert!(
+            !out_str.contains(&b64_secret),
+            "b64 secret leaked: {out_str}"
+        );
+        assert!(
+            !out_str.contains(&url_secret),
+            "url secret leaked: {out_str}"
+        );
         assert_eq!(
             out_str,
             "prefix12<REDACTED:stripe_prod>--mid--<REDACTED:stripe_prod>--end--<REDACTED:oauth_tok>--tail\nsecond line\n"

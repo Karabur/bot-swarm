@@ -63,7 +63,8 @@ impl AskpassBroker {
     ) -> Result<Self, VaultError> {
         let mut sock_bytes = [0u8; 8];
         OsRng.fill_bytes(&mut sock_bytes);
-        let socket_path = PathBuf::from(format!("/tmp/bs-askpass-{}.sock", hex::encode(sock_bytes)));
+        let socket_path =
+            PathBuf::from(format!("/tmp/bs-askpass-{}.sock", hex::encode(sock_bytes)));
 
         let mut nonce_bytes = [0u8; 16];
         OsRng.fill_bytes(&mut nonce_bytes);
@@ -76,7 +77,9 @@ impl AskpassBroker {
         let listener = UnixListener::bind(&socket_path)
             .map_err(|err| VaultError::Askpass(format!("failed to bind askpass socket: {err}")))?;
 
-        if let Err(err) = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)) {
+        if let Err(err) =
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+        {
             let _ = std::fs::remove_file(&socket_path);
             return Err(VaultError::Askpass(format!(
                 "failed to set 0600 permissions on askpass socket: {err}"
@@ -223,20 +226,20 @@ async fn handle_client<S>(
         }
     };
 
-    let secret = match leases.resolve_for_sink(&lease_placeholder, &session_id, &SinkTarget::SudoAskpass)
-    {
-        Ok(secret) => secret,
-        Err(err) => {
-            tracing::warn!(
-                session_id = %session_id,
-                secret_name = %secret_name,
-                error = %err,
-                "askpass lease resolution denied"
-            );
-            let _ = write_err(&mut write_half, "policy denied").await;
-            return;
-        }
-    };
+    let secret =
+        match leases.resolve_for_sink(&lease_placeholder, &session_id, &SinkTarget::SudoAskpass) {
+            Ok(secret) => secret,
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    secret_name = %secret_name,
+                    error = %err,
+                    "askpass lease resolution denied"
+                );
+                let _ = write_err(&mut write_half, "policy denied").await;
+                return;
+            }
+        };
 
     match approver
         .approve(&session_id, secret_name, &prompt_reason)
@@ -323,8 +326,9 @@ pub fn run_askpass_client_with_params(
     nonce: &str,
     out: &mut impl Write,
 ) -> Result<(), VaultError> {
-    let mut stream = StdUnixStream::connect(socket_path)
-        .map_err(|err| VaultError::Askpass(format!("failed to connect to askpass socket: {err}")))?;
+    let mut stream = StdUnixStream::connect(socket_path).map_err(|err| {
+        VaultError::Askpass(format!("failed to connect to askpass socket: {err}"))
+    })?;
     let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
     exchange_askpass_blocking(&mut stream, nonce, out)
@@ -444,7 +448,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approved_askpass_delivers_secret_over_0600_socket_without_secret_in_env() -> Result<()> {
+    async fn approved_askpass_delivers_secret_over_0600_socket_without_secret_in_env() -> Result<()>
+    {
         let store = Arc::new(InMemorySecretStore::new());
         let raw_pw = "sudo_secret_hunter2!";
         store.put_secret("sudo_default", Zeroizing::new(raw_pw.to_owned()))?;
@@ -456,7 +461,8 @@ mod tests {
             allow_ssh_key: false,
             require_per_use_approval: true,
         };
-        let lease = leases.mint_lease(&session_id, "sudo_default", policy, Duration::from_secs(60))?;
+        let lease =
+            leases.mint_lease(&session_id, "sudo_default", policy, Duration::from_secs(60))?;
 
         let approver: Arc<dyn AskpassApprover> = Arc::new(StaticApprover { allow: true });
         let broker = AskpassBroker::start(
@@ -469,9 +475,15 @@ mod tests {
 
         let sock_str = broker.socket_path().display().to_string();
         assert!(sock_str.starts_with("/tmp/bs-askpass-"));
-        assert!(sock_str.len() < 104, "socket path exceeded SUN_LEN: {sock_str}");
+        assert!(
+            sock_str.len() < 104,
+            "socket path exceeded SUN_LEN: {sock_str}"
+        );
 
-        let mode = std::fs::metadata(broker.socket_path())?.permissions().mode() & 0o777;
+        let mode = std::fs::metadata(broker.socket_path())?
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
 
         let envs = broker.env_vars();
@@ -516,7 +528,9 @@ mod tests {
                 broker.nonce(),
             )
             .await;
-            assert!(matches!(replay.0, Err(VaultError::Askpass(ref m)) if m == "nonce already used"));
+            assert!(
+                matches!(replay.0, Err(VaultError::Askpass(ref m)) if m == "nonce already used")
+            );
             assert!(replay.1.is_empty());
             first
         } else {
@@ -554,7 +568,8 @@ mod tests {
             allow_ssh_key: false,
             require_per_use_approval: true,
         };
-        let lease = leases.mint_lease(&session_id, "sudo_default", policy, Duration::from_secs(60))?;
+        let lease =
+            leases.mint_lease(&session_id, "sudo_default", policy, Duration::from_secs(60))?;
 
         let approver: Arc<dyn AskpassApprover> = Arc::new(StaticApprover { allow: false });
         let broker = AskpassBroker::start(

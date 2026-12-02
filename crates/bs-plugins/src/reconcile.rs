@@ -264,7 +264,10 @@ mod tests {
         }
 
         // Overlapping conflict on the same line
-        fs::write(local.join("plugin.ts"), "line1-local\nline2\nline3\nline4\n")?;
+        fs::write(
+            local.join("plugin.ts"),
+            "line1-local\nline2\nline3\nline4\n",
+        )?;
         fs::write(
             bundled.join("plugin.ts"),
             "line1-upstream\nline2\nline3\nline4\n",

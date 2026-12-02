@@ -99,7 +99,9 @@ pub fn parse_ndjson_line(line: &str, state: &mut CliParseState) -> Result<Vec<Ha
                             .to_owned();
                         let activity = activity_kind_for_tool(&tool_name, item.get("arguments"));
                         state.tool_calls_executed += 1;
-                        state.active_tools.insert(item_id.clone(), tool_name.clone());
+                        state
+                            .active_tools
+                            .insert(item_id.clone(), tool_name.clone());
                         events.push(HarnessEvent::ToolStarted {
                             call_id: item_id,
                             tool_name: tool_name.clone(),

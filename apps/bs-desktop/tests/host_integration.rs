@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use bs_core::{ChangeSubmissionOutcome, ProposedFileChange};
+use bs_desktop::hit_test::Rect;
 use bs_desktop::hit_test::{point_in_polygon, should_ignore_cursor};
 use bs_desktop::ipc_commands::{
     approval_list_pending_impl, approval_resolve_impl, bot_read_workspace_impl,
@@ -25,7 +26,6 @@ use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
 use bs_desktop::window_manager::{
     clamp_window_to_monitors, compute_target_fps, MonitorWorkArea, MIN_VISIBLE_WINDOW_PX,
 };
-use bs_desktop::hit_test::Rect;
 use bs_desktop::DesktopError;
 use bs_proto::{BotManifest, ProjectId, ProjectManifest};
 use bs_storage::{AppPaths, ConfigTrustVerifier, TrustStatus};
@@ -78,7 +78,10 @@ async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Resul
     // 1. Mandatory SEC-S3 security check: main-skin MUST be rejected
     let caller_err = ensure_trusted_approval_caller("main-skin")
         .expect_err("main-skin must fail ensure_trusted_approval_caller");
-    assert!(matches!(caller_err, DesktopError::UntrustedWindowCaller { .. }));
+    assert!(matches!(
+        caller_err,
+        DesktopError::UntrustedWindowCaller { .. }
+    ));
     assert!(ensure_trusted_approval_caller("core-approval").is_ok());
 
     // 2. Submit a staged self-update change request via ApprovalGate
@@ -105,13 +108,18 @@ async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Resul
     let list_err = approval_list_pending_impl(&state, "main-skin")
         .await
         .expect_err("main-skin cannot list pending approvals");
-    assert!(matches!(list_err, DesktopError::UntrustedWindowCaller { .. }));
+    assert!(matches!(
+        list_err,
+        DesktopError::UntrustedWindowCaller { .. }
+    ));
 
-    let resolve_err =
-        approval_resolve_impl(&state, "main-skin", req_id.to_string(), true, None)
-            .await
-            .expect_err("main-skin cannot resolve approvals");
-    assert!(matches!(resolve_err, DesktopError::UntrustedWindowCaller { .. }));
+    let resolve_err = approval_resolve_impl(&state, "main-skin", req_id.to_string(), true, None)
+        .await
+        .expect_err("main-skin cannot resolve approvals");
+    assert!(matches!(
+        resolve_err,
+        DesktopError::UntrustedWindowCaller { .. }
+    ));
 
     // 4. Trusted "core-approval" window lists and approves the change
     let pending = approval_list_pending_impl(&state, "core-approval").await?;
@@ -131,12 +139,22 @@ async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Resul
 
     // Activate skin-iron-hud and verify skin://active/index.html serves updated local overlay
     skin_activate_impl(&state, "skin-iron-hud")?;
-    let active_resp = resolve_skin_uri("skin://active/index.html", &state.active_skin_dir(), &state.sdk_dist_dir)?;
-    assert_eq!(active_resp.body, b"<html><body>Updated HUD v2</body></html>");
+    let active_resp = resolve_skin_uri(
+        "skin://active/index.html",
+        &state.active_skin_dir(),
+        &state.sdk_dist_dir,
+    )?;
+    assert_eq!(
+        active_resp.body,
+        b"<html><body>Updated HUD v2</body></html>"
+    );
 
     // 5. Simulate breaking local skin + emergency tray rollback -> restores working skin & default dashboard
     fs::write(
-        paths.packages_local_dir().join("skin-iron-hud").join("index.html"),
+        paths
+            .packages_local_dir()
+            .join("skin-iron-hud")
+            .join("index.html"),
         "<<<SYNTAX GARBAGE>>>",
     )?;
     let rolled_back = emergency_rollback_last_local_change(&state).await?;
@@ -145,21 +163,30 @@ async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Resul
 
     // Also verify the rolled-back local iron-hud file was restored to its pre-edit baseline
     let restored_hud = fs::read_to_string(
-        paths.packages_local_dir().join("skin-iron-hud").join("index.html"),
+        paths
+            .packages_local_dir()
+            .join("skin-iron-hud")
+            .join("index.html"),
     )?;
     assert_eq!(restored_hud, "<html><body>Original HUD</body></html>");
 
     // 6. Test explicit package_rollback after another snapshot
     state.snapshots.create_snapshot("skin-iron-hud").await?;
     fs::write(
-        paths.packages_local_dir().join("skin-iron-hud").join("index.html"),
+        paths
+            .packages_local_dir()
+            .join("skin-iron-hud")
+            .join("index.html"),
         "BROKEN AGAIN",
     )?;
     let rb = package_rollback_impl(&state, "skin-iron-hud").await?;
     assert_eq!(rb.package_id, "skin-iron-hud");
     assert_eq!(
         fs::read_to_string(
-            paths.packages_local_dir().join("skin-iron-hud").join("index.html"),
+            paths
+                .packages_local_dir()
+                .join("skin-iron-hud")
+                .join("index.html"),
         )?,
         "<html><body>Original HUD</body></html>"
     );
@@ -245,9 +272,11 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
         },
     )
     .await?;
-    let proj_trust =
-        ConfigTrustVerifier::verify_file(&state.db, std::path::Path::new(&proj_resp.project_toml_path))
-            .await?;
+    let proj_trust = ConfigTrustVerifier::verify_file(
+        &state.db,
+        std::path::Path::new(&proj_resp.project_toml_path),
+    )
+    .await?;
     assert!(matches!(proj_trust, TrustStatus::Trusted { .. }));
 
     // Bot save auto-trusts bot.toml
@@ -275,7 +304,8 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
     ));
 
     let ws_view =
-        bot_read_workspace_impl(&state, "bot_main".to_owned(), Some("proj_demo".to_owned())).await?;
+        bot_read_workspace_impl(&state, "bot_main".to_owned(), Some("proj_demo".to_owned()))
+            .await?;
     assert_eq!(ws_view.soul_md, "# Soul");
 
     // Chat + spawn task + WorldSnapshot check.
@@ -348,7 +378,10 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
         Some(&serde_json::json!("#ff00aa"))
     );
 
-    skin_set_hit_regions_impl(&state, vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]])?;
+    skin_set_hit_regions_impl(
+        &state,
+        vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]],
+    )?;
     let skins = skin_list_available_impl(&state)?;
     assert!(skins.iter().any(|s| s.id == "custom-skin"));
 
@@ -412,7 +445,10 @@ fn t6_2_hit_test_clamping_and_fps_smoke() {
         [0.9, 0.9],
     ];
     assert!(point_in_polygon([0.2, 0.25], &helmet));
-    assert!(!should_ignore_cursor(Some([0.2, 0.25]), std::slice::from_ref(&helmet)));
+    assert!(!should_ignore_cursor(
+        Some([0.2, 0.25]),
+        std::slice::from_ref(&helmet)
+    ));
     assert!(should_ignore_cursor(Some([0.5, 0.25]), &[helmet]));
 
     let retina = MonitorWorkArea::from_physical(0, 0, 2880, 1800, 2.0, true);

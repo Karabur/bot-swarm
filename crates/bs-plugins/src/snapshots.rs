@@ -180,7 +180,10 @@ mod tests {
         mgr.rollback_latest("notes-plugin").await?;
 
         assert_eq!(fs::read(local_pkg.join("plugin.ts"))?, pre_edit_code);
-        assert_eq!(fs::read(local_pkg.join("manifest.toml"))?, pre_edit_manifest);
+        assert_eq!(
+            fs::read(local_pkg.join("manifest.toml"))?,
+            pre_edit_manifest
+        );
         assert!(!local_pkg.join("extra_garbage.ts").exists());
 
         let kv_after = db.packages().list_plugin_kv("notes-plugin").await?;

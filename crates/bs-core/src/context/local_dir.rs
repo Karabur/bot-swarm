@@ -58,9 +58,7 @@ impl LocalDirConnector {
 
     fn strip_uri_prefix<'a>(&self, item_uri: &'a str) -> &'a str {
         let expected_prefix = format!("local://{}/", self.mount_id);
-        item_uri
-            .strip_prefix(&expected_prefix)
-            .unwrap_or(item_uri)
+        item_uri.strip_prefix(&expected_prefix).unwrap_or(item_uri)
     }
 
     fn format_uri(&self, rel: &Path) -> String {
@@ -257,11 +255,11 @@ impl ContextConnector for LocalDirConnector {
                 let truncated = meta.len() as usize > MAX_CONTEXT_ITEM_BYTES;
                 let bytes = read_bounded_file(&target, MAX_CONTEXT_ITEM_BYTES)?;
                 let content = String::from_utf8_lossy(&bytes).into_owned();
-                let rel = target
-                    .strip_prefix(&this.canonical_root)
-                    .map_err(|_| ContextError::PathTraversalDenied {
+                let rel = target.strip_prefix(&this.canonical_root).map_err(|_| {
+                    ContextError::PathTraversalDenied {
                         path: rel_str.clone(),
-                    })?;
+                    }
+                })?;
 
                 Ok(ContextItemContent {
                     uri: this.format_uri(rel),
@@ -438,7 +436,14 @@ fn atomic_write_sync(path: &Path, bytes: &[u8]) -> Result<(), ContextError> {
 
 fn build_default_ignored_globs() -> Result<GlobSet, ContextError> {
     let mut builder = GlobSetBuilder::new();
-    for pat in [".git", ".git/**", "target", "target/**", "node_modules", "node_modules/**"] {
+    for pat in [
+        ".git",
+        ".git/**",
+        "target",
+        "target/**",
+        "node_modules",
+        "node_modules/**",
+    ] {
         let glob = Glob::new(pat).map_err(|e| ContextError::InvalidArgument(e.to_string()))?;
         builder.add(glob);
     }
@@ -501,7 +506,9 @@ mod tests {
         assert!(!content.truncated);
 
         // Write note works.
-        let note_uri = conn.write_note("notes/summary.md", "# Summary\nAll green.\n").await?;
+        let note_uri = conn
+            .write_note("notes/summary.md", "# Summary\nAll green.\n")
+            .await?;
         assert_eq!(note_uri, "local://repo/notes/summary.md");
         assert!(root_dir.path().join("notes/summary.md").exists());
 
@@ -510,13 +517,19 @@ mod tests {
             .read_item("../outside/secret.txt")
             .await
             .expect_err(".. traversal must be denied");
-        assert!(matches!(err_parent, ContextError::PathTraversalDenied { .. }));
+        assert!(matches!(
+            err_parent,
+            ContextError::PathTraversalDenied { .. }
+        ));
 
         let err_write = conn
             .write_note("../../pwn.md", "bad")
             .await
             .expect_err("write traversal must be denied");
-        assert!(matches!(err_write, ContextError::PathTraversalDenied { .. }));
+        assert!(matches!(
+            err_write,
+            ContextError::PathTraversalDenied { .. }
+        ));
 
         // Symlink escape outside mount root returns PathTraversalDenied.
         #[cfg(unix)]

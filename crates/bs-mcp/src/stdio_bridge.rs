@@ -5,9 +5,7 @@ use crate::protocol::{AuthenticateResult, JsonRpcRequest, JsonRpcResponse, METHO
 use crate::uds_server::{ENV_MCP_SOCK, ENV_MCP_TOKEN};
 use std::io::{BufRead, Write};
 use std::path::Path;
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 

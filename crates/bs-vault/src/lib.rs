@@ -9,13 +9,11 @@ pub mod scrubber;
 pub mod store;
 
 pub use askpass::{
-    run_askpass_client_from_env, run_askpass_client_with_params, AskpassApprover,
-    AskpassBoxFuture, AskpassBroker, ENV_ASKPASS_NONCE, ENV_ASKPASS_SOCK,
+    run_askpass_client_from_env, run_askpass_client_with_params, AskpassApprover, AskpassBoxFuture,
+    AskpassBroker, ENV_ASKPASS_NONCE, ENV_ASKPASS_SOCK,
 };
 pub use bs_proto::VaultLockState;
-pub use encrypted_file_vault::{
-    EncryptedFileVault, SYSTEMD_CRED_KEY_NAME, VAULT_FILE_NAME,
-};
+pub use encrypted_file_vault::{EncryptedFileVault, SYSTEMD_CRED_KEY_NAME, VAULT_FILE_NAME};
 pub use http_injector::{
     credential_gateway_router, header_map_has_secret_placeholder, CredentialGatewayServer,
     CredentialGatewayState, HttpBoxFuture, HttpExchangeTransport, OutgoingHttpRequest,
@@ -25,9 +23,7 @@ pub use http_injector::{
 #[cfg(target_os = "macos")]
 pub use keychain_macos::MacOsKeychainStore;
 pub use leases::SecretLeaseManager;
-pub use scrubber::{
-    ScrubbingLineReader, ScrubbingReader, SecretScrubber, MIN_SCRUB_SECRET_LEN,
-};
+pub use scrubber::{ScrubbingLineReader, ScrubbingReader, SecretScrubber, MIN_SCRUB_SECRET_LEN};
 pub use store::{
     InMemorySecretStore, SecretMetadata, SecretSinkPolicy, SecretStore, SinkTarget, VaultError,
 };
