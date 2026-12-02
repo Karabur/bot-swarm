@@ -54,6 +54,14 @@ impl ExtensionHost for SystemExtensionHost {
         path.is_file()
     }
 
+    fn path_exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn resolve_path(&self, path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
     fn host_env(&self, name: &str) -> Option<String> {
         std::env::var(name).ok()
     }

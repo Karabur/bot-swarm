@@ -8,6 +8,7 @@ pub mod keychain_macos;
 pub mod leases;
 pub mod scrubber;
 pub mod session_gateway;
+pub mod socket_filter;
 pub mod ssh_agent;
 pub mod ssh_agent_proxy;
 pub mod ssh_keys;
@@ -36,6 +37,7 @@ pub use session_gateway::{
     basic_authorization, bearer_authorization, token_authorization, EgressAuthorizer, EgressFuture,
     GatewayRoute, SessionGateway, SessionGatewayConfig,
 };
+pub use socket_filter::{DockerFilterPolicy, SocketFilter, DOCKER_SESSION_LABEL};
 pub use ssh_agent::SshAgentBroker;
 pub use ssh_agent_proxy::{
     ssh_fingerprint, SshAgentProxy, SshAgentProxyConfig, SshSignAttempt, SshSignAuthorizer,

@@ -24,6 +24,7 @@ pub use contract::{
     SocketFilterPolicy, UserNotice, SECRET_KIND_GITHUB_TOKEN, SECRET_KIND_GIT_HTTPS,
     SECRET_KIND_SSH_KEY,
 };
+pub use extensions::docker::{DockerExtension, DOCKER_EXTENSION_ID};
 pub use extensions::gh::{GhExtension, GH_EXTENSION_ID, GH_PLACEHOLDER_TOKEN};
 pub use extensions::git::{risky_git_config_keys, GitExtension, GIT_EXTENSION_ID};
 pub use extensions::ssh::{SshExtension, SSH_EXTENSION_ID};

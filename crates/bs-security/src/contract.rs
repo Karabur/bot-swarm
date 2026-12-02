@@ -148,6 +148,14 @@ pub trait ExtensionHost: Send + Sync {
     fn is_dir(&self, path: &Path) -> bool;
     /// Whether `path` is an existing regular file.
     fn is_file(&self, path: &Path) -> bool;
+    /// Whether anything exists at `path` (also a socket).
+    fn path_exists(&self, path: &Path) -> bool {
+        self.is_dir(path) || self.is_file(path)
+    }
+    /// `path` with its symlinks resolved. The same path when it cannot be resolved.
+    fn resolve_path(&self, path: &Path) -> PathBuf {
+        path.to_path_buf()
+    }
     /// Value of host environment variable `name`, if it is set.
     fn host_env(&self, name: &str) -> Option<String>;
     /// The common git directory of the repository at `workspace`: `<workspace>/.git` for a
@@ -431,6 +439,9 @@ pub enum PathScope {
     /// The common git directory of the workspace repository (see
     /// [`ExtensionHost::git_common_dir`]).
     GitCommonDir,
+    /// The directory that holds the host executable of this name, after symlinks are
+    /// resolved (for a tool that is installed outside the paths a sandbox can read).
+    HostBinaryDir(String),
     /// One fixed absolute path and everything below it.
     Absolute(PathBuf),
 }

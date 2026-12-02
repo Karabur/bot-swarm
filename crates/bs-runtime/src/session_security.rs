@@ -396,8 +396,26 @@ fn start_brokers(
                 upstream,
                 policy,
             } => {
-                let _ = (socket, upstream, policy);
-                return Err("The socket filter is not available on this node".to_owned());
+                if let Some(dir) = socket.parent() {
+                    create_private_dir(dir)?;
+                }
+                let bs_security::SocketFilterPolicy::Docker {
+                    session_label,
+                    writable_mounts,
+                    readable_mounts,
+                } = policy;
+                let filter = bs_vault::SocketFilter::start(
+                    runtime,
+                    socket,
+                    upstream,
+                    bs_vault::DockerFilterPolicy {
+                        session_label: session_label.clone(),
+                        writable_mounts: writable_mounts.clone(),
+                        readable_mounts: readable_mounts.clone(),
+                    },
+                )
+                .map_err(|e| format!("Could not start the Docker filter: {e}"))?;
+                guards.push(Box::new(filter));
             }
         }
     }

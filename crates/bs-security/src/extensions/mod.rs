@@ -1,6 +1,7 @@
 //! Built-in sandbox extensions. Each module is self-contained: it depends on the
 //! [`crate::contract`] only, never on another extension's code.
 
+pub mod docker;
 pub mod gh;
 pub mod git;
 pub mod ssh;
@@ -15,5 +16,11 @@ pub fn builtin() -> Vec<Arc<dyn SandboxExtension>> {
         Arc::new(git::GitExtension::new()),
         Arc::new(ssh::SshExtension::new()),
         Arc::new(gh::GhExtension::new()),
+        // Off by default. Per-user Docker installs keep their socket under the home directory.
+        Arc::new(docker::DockerExtension::new(
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .as_deref(),
+        )),
     ]
 }

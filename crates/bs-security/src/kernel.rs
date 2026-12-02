@@ -823,6 +823,12 @@ impl SecurityKernel {
             PathScope::ExtensionDir => Some(ctx.extension_dir(id)),
             PathScope::DeveloperDir => self.host.developer_dir(),
             PathScope::GitCommonDir => self.host.git_common_dir(&ctx.workspace_root),
+            PathScope::HostBinaryDir(name) => self.host.find_host_binary(name).and_then(|binary| {
+                self.host
+                    .resolve_path(&binary)
+                    .parent()
+                    .map(Path::to_path_buf)
+            }),
             PathScope::Absolute(path) => Some(path.clone()),
         }
     }

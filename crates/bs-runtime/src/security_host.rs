@@ -101,6 +101,14 @@ impl ExtensionHost for RuntimeExtensionHost {
         self.system.is_file(path)
     }
 
+    fn path_exists(&self, path: &Path) -> bool {
+        self.system.path_exists(path)
+    }
+
+    fn resolve_path(&self, path: &Path) -> PathBuf {
+        self.system.resolve_path(path)
+    }
+
     fn host_env(&self, name: &str) -> Option<String> {
         self.system.host_env(name)
     }
