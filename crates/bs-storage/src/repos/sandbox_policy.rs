@@ -382,6 +382,43 @@ impl SandboxPolicyRepo {
             .await?;
         Ok(previous)
     }
+
+    /// Reads one free-form `sandbox_settings` value (for example the security-layer settings
+    /// as JSON). `None` when the key was never written.
+    pub async fn setting(&self, key: &str) -> Result<Option<String>> {
+        self.db.ensure_migrated().await?;
+        let key = key.to_owned();
+        self.db
+            .read(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT value FROM sandbox_settings WHERE key = ?1",
+                        params![key],
+                        |row| row.get(0),
+                    )
+                    .optional()?)
+            })
+            .await
+    }
+
+    /// Writes one free-form `sandbox_settings` value and returns the previous one.
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<Option<String>> {
+        let previous = self.setting(key).await?;
+        let key = key.to_owned();
+        let value = value.to_owned();
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO sandbox_settings (key, value, updated_at_ms) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                                    updated_at_ms = excluded.updated_at_ms",
+                    params![key, value, Utc::now().timestamp_millis()],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(previous)
+    }
 }
 
 fn record_from_row(row: &Row<'_>) -> rusqlite::Result<SandboxDenyRecord> {

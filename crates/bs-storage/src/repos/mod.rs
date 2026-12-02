@@ -1,5 +1,6 @@
 //! Typed async CRUD repositories backed by [`crate::db::StorageDb`].
 
+pub mod access;
 pub mod audit;
 pub mod bots;
 pub mod group_chat;
@@ -9,6 +10,12 @@ pub mod sandbox_policy;
 pub mod sessions;
 pub mod workflows;
 
+pub use access::{
+    AccessGrantRecord, AccessRepo, AccessRequestRecord, NewAccessGrant, NewAccessRequest,
+    ACCESS_STATUS_APPROVED, ACCESS_STATUS_DENIED, ACCESS_STATUS_EXPIRED, ACCESS_STATUS_PENDING,
+    GRANT_SCOPE_BOT, GRANT_SCOPE_GLOBAL, GRANT_SCOPE_ONCE, GRANT_SCOPE_PROJECT,
+    GRANT_SCOPE_SESSION,
+};
 pub use audit::{AuditLogQuery, AuditLogRecord, AuditRepo, NewAuditLog, MAX_AUDIT_PAGE_SIZE};
 pub use bots::{BotRecord, BotsRepo};
 pub use group_chat::{GroupChatRepo, GroupMessageRecord, PeerSyncCursorRecord};

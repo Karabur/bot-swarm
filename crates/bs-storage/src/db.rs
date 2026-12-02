@@ -2,7 +2,7 @@
 
 use crate::error::{Result, StorageError};
 use crate::repos::{
-    AuditRepo, BotsRepo, GroupChatRepo, PackagesRepo, ProjectsRepo, SandboxPolicyRepo,
+    AccessRepo, AuditRepo, BotsRepo, GroupChatRepo, PackagesRepo, ProjectsRepo, SandboxPolicyRepo,
     SessionsRepo, WorkflowsRepo,
 };
 use chrono::Utc;
@@ -18,6 +18,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/001_initial.sql")),
     (2, include_str!("migrations/002_federation.sql")),
     (3, include_str!("migrations/003_sandbox_policy.sql")),
+    (4, include_str!("migrations/004_access_requests.sql")),
 ];
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -235,6 +236,11 @@ impl StorageDb {
     /// Returns a handle to the sandbox deny-list and sandbox-settings repository.
     pub fn sandbox_policy(&self) -> SandboxPolicyRepo {
         SandboxPolicyRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the access-request and access-grant repository.
+    pub fn access(&self) -> AccessRepo {
+        AccessRepo::new(self.clone())
     }
 }
 
