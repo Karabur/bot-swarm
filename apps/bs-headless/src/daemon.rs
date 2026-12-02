@@ -13,9 +13,7 @@ use bs_federation::{
     PairingTicketStore, PeerConnection, PeerHello, PeerRole, PeerRpcMessage,
     SignedApprovalVerifier, WsPeerConnection,
 };
-use bs_plugins::{
-    find_workflow_in_dirs, register_workflows_catalog, ExtensionRegistry, OverlayResolver,
-};
+use bs_plugins::{register_workflows_catalog, ExtensionRegistry, OverlayResolver};
 use bs_proto::{
     ActivityKind, BotId, FlowEdge, FlowKind, NodeId, PolicyCheckContext, PolicyGate, ProjectId,
     RemoteCatalogDescriptor, RemoteCatalogItem, RemoteCatalogWithItems, RemoteNodeStatus,
@@ -35,7 +33,6 @@ use bs_vault::{
     EncryptedFileVault, ReqwestTransport, ScrubberSource, SecretLeaseManager, SecretStore,
     TrackedSecretStore, VaultHttpClient,
 };
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -842,13 +839,16 @@ impl HeadlessNodeRuntime {
                 params,
             } => {
                 let now_u64 = now_ms.max(0) as u64;
-                let (title, dag_steps) = if catalog_id == "workflows" {
-                    let workflows_dir = self.paths.home_dir().join("workflows");
-                    let spec = find_workflow_in_dirs(&[workflows_dir], &item_id)
-                        .map_err(|err| anyhow::anyhow!("workflow `{item_id}` error: {err}"))?;
-                    let steps = spec.to_dag_steps(&BTreeMap::new());
-                    (format!("Workflow: {}", spec.name), steps)
-                } else {
+                if catalog_id == bs_runtime::workflows::WORKFLOWS_CATALOG_ID {
+                    let started = self
+                        .launch_workflow(item_id, project_id, bot_id, params)
+                        .await?;
+                    return Ok(Some(PeerRpcMessage::CatalogLaunchResp {
+                        session_id: started.session_id,
+                        workflow_run_id: Some(started.run_id),
+                    }));
+                }
+                let (title, dag_steps) = {
                     let items = self
                         .extension_registry
                         .list_catalog_items(&catalog_id)
@@ -883,7 +883,7 @@ impl HeadlessNodeRuntime {
                     .unwrap_or(false);
 
                 let session_id = SessionId::new_ulid();
-                let workflow_run_id = Some(WorkflowRunId::new_ulid());
+                let workflow_run_id: Option<WorkflowRunId> = None;
                 let worktree_branch = if use_worktree {
                     Some(format!("task/{}", session_id.as_str()))
                 } else {
@@ -978,6 +978,57 @@ impl HeadlessNodeRuntime {
                 Ok(None)
             }
         }
+    }
+
+    /// Starts a real workflow run (`T5.3`) for a remote catalog launch. The `workflows`
+    /// catalog's launch fields (`project_id`, `bot_id`, `isolate_worktree`) are taken out of
+    /// `params`; the rest are the workflow's inputs.
+    async fn launch_workflow(
+        &self,
+        workflow_id: String,
+        project_id: Option<ProjectId>,
+        bot_id: Option<BotId>,
+        params: serde_json::Value,
+    ) -> Result<bs_runtime::StartedWorkflowRun> {
+        let mut inputs = match params {
+            serde_json::Value::Null => serde_json::Map::new(),
+            serde_json::Value::Object(map) => map,
+            other => anyhow::bail!("workflow params must be a JSON object, got `{other}`"),
+        };
+        let isolate_worktree = inputs
+            .remove("isolate_worktree")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut take_id = |key: &str| {
+            inputs
+                .remove(key)
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .filter(|s| !s.is_empty())
+        };
+        let param_project = take_id("project_id").map(ProjectId::new);
+        let param_bot = take_id("bot_id").map(BotId::new);
+        let project_id = project_id.or(param_project);
+        let bot_id = bot_id.or(param_bot);
+        if isolate_worktree {
+            let pid = project_id
+                .as_ref()
+                .context("isolate_worktree requires a project_id")?;
+            self.register_project_for_worktrees(pid).await?;
+        }
+        let mut req = bs_runtime::WorkflowRunRequest::new(workflow_id);
+        req.project_id = project_id;
+        req.bot_id = bot_id;
+        req.inputs = serde_json::Value::Object(inputs);
+        req.isolate_worktree = isolate_worktree;
+        bs_runtime::start_workflow_run(
+            &self.session_scheduler,
+            &self.db,
+            &self.world_hub,
+            self.paths.home_dir(),
+            req,
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("workflow run did not start: {err}"))
     }
 
     /// Enqueues a remotely requested `task` session in the [`SessionScheduler`], so the node's

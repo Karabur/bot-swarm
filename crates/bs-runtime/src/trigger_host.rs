@@ -22,7 +22,8 @@ use bs_core::{
     TriggerScheduler, WorkflowTriggerEvent, WorldHub,
 };
 use bs_proto::{
-    BotId, BotState, NodeId, PolicyGate, ProjectId, WorldDelta, WorldEntity, WorldEntityKind,
+    BotId, BotState, FlowEdge, FlowKind, NodeId, PolicyGate, ProjectId, WorldDelta, WorldEntity,
+    WorldEntityKind,
 };
 use bs_storage::{StorageDb, StoredTrustStatus};
 use tokio::sync::broadcast;
@@ -37,6 +38,25 @@ pub const TIMER_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const FS_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 /// How often the wall clock is compared with the monotonic clock to find a system wake.
 const WAKE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Shows a workflow run that a trigger queued: a `TaskSpawned` flow edge from the Bot to the
+/// run's session.
+fn announce_triggered_workflow(world_hub: &WorldHub, event: &WorkflowTriggerEvent) {
+    info!(
+        bot_id = %event.bot_id,
+        session_id = %event.session_id,
+        workflow_id = %event.workflow_id,
+        "trigger queued a workflow run"
+    );
+    world_hub.emit_flow(FlowEdge {
+        id: format!("flow_{}", ulid::Ulid::new().to_string().to_lowercase()),
+        timestamp_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+        from_id: event.bot_id.to_string(),
+        to_id: event.session_id.to_string(),
+        kind: FlowKind::TaskSpawned,
+        summary: format!("Workflow `{}` (trigger)", event.workflow_id),
+    });
+}
 
 /// What [`TriggerHost::start`] runs.
 #[derive(Debug, Clone, Copy)]
@@ -338,6 +358,25 @@ impl TriggerHost {
                 }
             }
         }));
+
+        // A workflow trigger has already queued its run: the engine put the workflow id and the
+        // inputs (`params` + event payload) in the persisted session seed, and the workflow
+        // executor resumes or starts the run from it. Here the run only gets the same World
+        // Graph flow edge as runs started by `start_workflow_run`.
+        for mut rx in self.subscribe_workflows() {
+            let world_hub = Arc::clone(&self.world_hub);
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(event) => announce_triggered_workflow(&world_hub, &event),
+                        Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            warn!(missed, "missed workflow trigger notices");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }));
+        }
 
         if options.run_timer_loop {
             tasks.push(self.timers.spawn_loop(TIMER_POLL_INTERVAL));

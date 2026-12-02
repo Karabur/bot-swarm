@@ -4,6 +4,7 @@ use crate::config::RuntimeConfig;
 use crate::executor::HarnessSessionExecutor;
 use crate::mcp_backend::CoreRuntimeMcpBackend;
 use crate::providers::ProviderAuth;
+use crate::workflows::WorkflowSessionExecutor;
 use bs_core::{
     ApprovalGate, GroupChatRouter, RecoveryReport, SessionExecutor, SessionScheduler, WorldHub,
 };
@@ -175,7 +176,7 @@ impl RuntimeShared {
 ///    sessions interrupted by the previous shutdown.
 pub struct AgentRuntime {
     shared: Arc<RuntimeShared>,
-    executor: Arc<HarnessSessionExecutor>,
+    executor: Arc<WorkflowSessionExecutor>,
 }
 
 impl std::fmt::Debug for AgentRuntime {
@@ -278,7 +279,9 @@ impl AgentRuntime {
             mcp: Mutex::new(None),
             external_sessions: Mutex::new(HashMap::new()),
         });
-        let executor = Arc::new(HarnessSessionExecutor::new(Arc::clone(&shared)));
+        let harness = Arc::new(HarnessSessionExecutor::new(Arc::clone(&shared)));
+        // Sessions bound to a workflow run the workflow engine; all others one harness turn.
+        let executor = Arc::new(WorkflowSessionExecutor::new(Arc::clone(&shared), harness));
         Self { shared, executor }
     }
 
@@ -357,6 +360,28 @@ impl AgentRuntime {
     /// The security kernel of this node (registered sandbox extensions).
     pub fn security_kernel(&self) -> Arc<bs_security::SecurityKernel> {
         Arc::clone(&self.shared.security)
+    }
+
+    /// Starts a deterministic workflow run in a new `task` / `automation` session
+    /// ([`crate::workflows::start_workflow_run`]). Needs [`AgentRuntime::start`] first.
+    pub async fn start_workflow_run(
+        &self,
+        req: crate::workflows::WorkflowRunRequest,
+    ) -> std::result::Result<crate::workflows::StartedWorkflowRun, crate::workflows::WorkflowRunError>
+    {
+        let scheduler = self.shared.scheduler().ok_or_else(|| {
+            crate::workflows::WorkflowRunError::Invalid(
+                "the session scheduler is not running".to_owned(),
+            )
+        })?;
+        crate::workflows::start_workflow_run(
+            &scheduler,
+            &self.shared.db,
+            &self.shared.world_hub,
+            &self.shared.config.bot_swarm_home,
+            req,
+        )
+        .await
     }
 
     /// Socket path of the running Core MCP server, if bound.

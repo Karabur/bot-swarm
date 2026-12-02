@@ -44,6 +44,16 @@
 
 ## Task `T5.3`: Built-in Deterministic Workflows Engine & Bundled Package (`crates/bs-plugins`, `packages/bundled/plugin-workflows`)
 
+> **Status (2026-12-02).** The engine runs in the production runtime of both apps (`crates/bs-runtime/src/workflows.rs`), with these differences from the text below:
+> - **One entry point.** `start_workflow_run` checks the workflow and its inputs, writes the journal row, and queues a `task` (or `automation`) session on the Bot's lane. The desktop `workflows` catalog launch, the headless remote catalog launch, and `workflow.run` use it.
+> - **Executor.** `WorkflowSessionExecutor` wraps the harness executor. A session with a `workflow_id` runs the engine; any other session runs one harness turn. `agent_prompt` steps are harness turns of the same session (Bot checks, sandbox, security layer, streamed output). `harness_or_bot` may name a harness or the session's own Bot, never another Bot (`FR-U2`). `exec` steps run in the node's OS sandbox with the Bot's deny list, no network, and the policy gate. Without an OS sandbox they fail closed.
+> - **Restart.** Startup recovery requeues workflow sessions like other background sessions. The executor resumes the run from the journal, so completed steps do not run again. The `left_to_workflow_engine` report field is gone.
+> - **Approval.** A `human_approval` step ends the turn as `WaitingInput`. `resolve_workflow_approval` records the answer and puts the session back on its lane. No app UI calls it yet.
+> - **Triggers.** A `[[triggers]]` workflow action queues an `automation` session. Its seed prompt is the run's inputs as a JSON object (`params` plus `trigger_event`), so the inputs survive a restart. `TriggerHost` listens to `subscribe_workflows()` only to draw the Bot → session flow edge.
+> - **MCP tools.** `workflow.list` lists the workflows the session can see (Project first, then `~/.bot-swarm/workflows`) and the files that failed to load. `workflow.run` works only from a Bot's `chat` session, on that Bot, like `session.spawn_task`. `workflow.define` writes only to the caller's Project (`<project config root>/workflows/<id>.yaml`); agents cannot write global workflows.
+> - **World Graph.** `WorldSession::dag_steps` and `progress` follow every checkpoint. Branches that did not run show as skipped when the run completes. Scheduler state updates keep the DAG.
+> - **Tests.** `crates/bs-runtime/tests/workflow_runtime.rs` covers a condition branch end to end, resume after restart, approval, MCP list/run, and trigger seed inputs.
+
 - **Depends On:** `T2.5`, `T2.6`, `T3.2`, `T3.5`, `T5.2`
 - **Files to Create:**
   - `crates/bs-plugins/src/workflows/{schema.rs, engine.rs, journal.rs}`

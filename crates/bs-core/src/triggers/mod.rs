@@ -81,6 +81,34 @@ pub(crate) async fn load_trusted_bot_manifest(
     Ok(Some(manifest))
 }
 
+/// Inputs of a workflow run started by a trigger: the trigger's `params` (an object; any other
+/// value goes under `params`), the event payload under `trigger_event`, and a default `prompt`
+/// when `params` has none.
+pub(crate) fn workflow_trigger_inputs(
+    workflow: &str,
+    params: Option<&serde_json::Value>,
+    context_payload: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut inputs = match params {
+        Some(serde_json::Value::Object(map)) => map.clone(),
+        Some(serde_json::Value::Null) | None => serde_json::Map::new(),
+        Some(other) => {
+            let mut map = serde_json::Map::new();
+            map.insert("params".to_owned(), other.clone());
+            map
+        }
+    };
+    if let Some(payload) = context_payload {
+        inputs
+            .entry("trigger_event")
+            .or_insert_with(|| payload.clone());
+    }
+    inputs
+        .entry("prompt")
+        .or_insert_with(|| serde_json::Value::String(format!("Execute workflow `{workflow}`")));
+    serde_json::Value::Object(inputs)
+}
+
 /// Enforces `PolicyGate::check(TriggerFire)` and spawns a `SessionKind::Automation` session
 /// for a matched trigger action.
 #[allow(clippy::too_many_arguments)]
@@ -123,14 +151,14 @@ pub(crate) async fn dispatch_trigger_action(
             (prompt, None, None)
         }
         TriggerAction::Workflow { workflow, params } => {
-            let prompt = match context_payload {
-                Some(payload) => format!(
-                    "Execute workflow `{workflow}` for trigger event:\n```json\n{}\n```",
-                    serde_json::to_string_pretty(payload)?
-                ),
-                None => format!("Execute workflow `{workflow}`"),
-            };
-            (prompt, Some(workflow.clone()), params.clone())
+            // The seed prompt is the run's inputs as a JSON object. The seed is persisted, so
+            // the inputs survive a restart before the run's first step.
+            let inputs = workflow_trigger_inputs(workflow, params.as_ref(), context_payload);
+            (
+                serde_json::to_string_pretty(&inputs)?,
+                Some(workflow.clone()),
+                params.clone(),
+            )
         }
     };
 
@@ -387,5 +415,32 @@ pub(crate) fn json_subset_matches(filter: &serde_json::Value, payload: &serde_js
             })
         }
         _ => filter == payload,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workflow_trigger_inputs;
+    use serde_json::json;
+
+    #[test]
+    fn workflow_trigger_inputs_carry_params_and_event() {
+        let inputs = workflow_trigger_inputs(
+            "wf",
+            Some(&json!({ "level": "high" })),
+            Some(&json!({ "pr": 7 })),
+        );
+        assert_eq!(
+            inputs,
+            json!({
+                "level": "high",
+                "trigger_event": { "pr": 7 },
+                "prompt": "Execute workflow `wf`",
+            })
+        );
+        let inputs = workflow_trigger_inputs("wf", Some(&json!({ "prompt": "go" })), None);
+        assert_eq!(inputs, json!({ "prompt": "go" }));
+        let inputs = workflow_trigger_inputs("wf", Some(&json!([1, 2])), None);
+        assert_eq!(inputs["params"], json!([1, 2]));
     }
 }

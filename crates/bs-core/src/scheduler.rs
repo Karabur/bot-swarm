@@ -221,8 +221,6 @@ pub struct RecoveryReport {
     pub requeued: Vec<SessionId>,
     /// Sessions marked `Failed` with [`INTERRUPTED_BY_RESTART`].
     pub failed: Vec<SessionId>,
-    /// Workflow-bound sessions left to the workflow engine's own checkpoint recovery.
-    pub left_to_workflow_engine: Vec<SessionId>,
 }
 
 /// Persisted input of a background session (`task_seed` session event).
@@ -630,6 +628,72 @@ impl SessionScheduler {
         Ok(session_id)
     }
 
+    /// Like [`Self::start_background_session`], but with a caller-chosen `session_id` and an
+    /// optional origin session that receives the task callback.
+    ///
+    /// Callers that must persist state keyed by the session before its first turn can start
+    /// (for example a workflow run journal) use this entry point.
+    pub async fn start_background_session_with_id(
+        &self,
+        session_id: SessionId,
+        origin_session_id: Option<SessionId>,
+        req: BackgroundSessionRequest,
+    ) -> Result<()> {
+        if !matches!(req.kind, SessionKind::Task | SessionKind::Automation) {
+            return Err(CoreError::InvalidOperation(format!(
+                "start_background_session requires `task` or `automation`, got `{}`",
+                req.kind
+            )));
+        }
+        if self.db.sessions().get_session(&session_id).await?.is_some() {
+            return Err(CoreError::InvalidOperation(format!(
+                "session `{session_id}` already exists"
+            )));
+        }
+        self.enqueue_background_session(session_id, origin_session_id, req)
+            .await
+    }
+
+    /// Puts a `task` / `automation` session that is `WaitingInput` back on its Bot lane with its
+    /// persisted seed (for example after a workflow approval step was answered).
+    pub async fn resume_waiting_session(&self, session_id: &SessionId) -> Result<()> {
+        let record = self
+            .db
+            .sessions()
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))?;
+        if !matches!(record.kind, SessionKind::Task | SessionKind::Automation) {
+            return Err(CoreError::InvalidOperation(format!(
+                "only `task` and `automation` sessions can be resumed, got `{}`",
+                record.kind
+            )));
+        }
+        if record.state != SessionState::WaitingInput {
+            return Err(CoreError::InvalidOperation(format!(
+                "session `{session_id}` is `{}`, not waiting for input",
+                record.state
+            )));
+        }
+        let live = {
+            let active = self
+                .active_sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.contains_key(session_id)
+        };
+        if live {
+            return Err(CoreError::InvalidOperation(format!(
+                "session `{session_id}` is still finishing its last turn; try again"
+            )));
+        }
+        let seed = self.load_task_seed(session_id).await?.ok_or_else(|| {
+            CoreError::InvalidOperation(format!("session `{session_id}` has no persisted input"))
+        })?;
+        self.requeue_session(record, seed, "resumed_after_input")
+            .await
+    }
+
     /// Spawns an isolated `SessionKind::Task` from an active `SessionKind::Chat` session (`FR-U3`, `FR-S2`).
     ///
     /// Seeds the task **only** with `SOUL.md` + `AGENTS.md` + recent Bot `memory/` + Project Context
@@ -939,8 +1003,8 @@ impl SessionScheduler {
     ///
     /// - `task` / `automation` sessions whose seed input (`task_seed` event) is persisted are
     ///   requeued on their Bot lane with the same `SessionId`.
-    /// - Sessions bound to a deterministic workflow are left alone: the workflow engine owns
-    ///   their checkpoint recovery.
+    ///   Sessions bound to a deterministic workflow are requeued the same way; the executor
+    ///   resumes their run from the last workflow journal checkpoint.
     /// - Everything else (chat turns, sessions without persisted input) is marked `Failed`
     ///   with [`INTERRUPTED_BY_RESTART`]; tasks spawned from chat notify their origin session.
     ///
@@ -974,9 +1038,8 @@ impl SessionScheduler {
             };
 
             match seed {
-                Some(seed) if seed.workflow_id.is_some() => {
-                    report.left_to_workflow_engine.push(record.session_id);
-                }
+                // Workflow-bound sessions are requeued too: the executor resumes the run from
+                // its workflow journal checkpoint instead of starting over.
                 Some(seed) => {
                     let session_id = record.session_id.clone();
                     self.requeue_recovered_session(record, seed).await?;
@@ -994,7 +1057,6 @@ impl SessionScheduler {
             tracing::info!(
                 requeued = report.requeued.len(),
                 failed = report.failed.len(),
-                left_to_workflow_engine = report.left_to_workflow_engine.len(),
                 "recovered sessions interrupted by host restart"
             );
         }
@@ -1040,10 +1102,17 @@ impl SessionScheduler {
         }))
     }
 
-    async fn requeue_recovered_session(
+    async fn requeue_recovered_session(&self, record: SessionRecord, seed: TaskSeed) -> Result<()> {
+        self.requeue_session(record, seed, "requeued_after_restart")
+            .await
+    }
+
+    /// Puts a persisted background session back on its Bot lane with the same `SessionId`.
+    async fn requeue_session(
         &self,
         mut record: SessionRecord,
         seed: TaskSeed,
+        event: &str,
     ) -> Result<()> {
         let now = now_ms_i64();
         record.state = SessionState::Queued;
@@ -1058,7 +1127,7 @@ impl SessionScheduler {
                 session_id: record.session_id.clone(),
                 seq: None,
                 role: "system".to_owned(),
-                payload: serde_json::json!({ "event": "requeued_after_restart" }),
+                payload: serde_json::json!({ "event": event }),
                 created_at_ms: now,
             })
             .await?;

@@ -146,18 +146,12 @@ fn done(res: std::result::Result<CallToolResult, CallToolResult>) -> Result<Call
     Ok(res.unwrap_or_else(|err| err))
 }
 
-fn fail(msg: impl std::fmt::Display) -> CallToolResult {
+pub(crate) fn fail(msg: impl std::fmt::Display) -> CallToolResult {
     CallToolResult::error(msg.to_string())
 }
 
-fn json_result(value: &Value) -> std::result::Result<CallToolResult, CallToolResult> {
+pub(crate) fn json_result(value: &Value) -> std::result::Result<CallToolResult, CallToolResult> {
     CallToolResult::json(value).map_err(fail)
-}
-
-fn not_available(tool: &str) -> Result<CallToolResult> {
-    Ok(CallToolResult::error(format!(
-        "`{tool}` is not available on this node yet"
-    )))
 }
 
 /// Rejects channels that belong to another Project (`proj:<other>:<topic>`).
@@ -718,26 +712,44 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
 
     fn workflow_define<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: WorkflowDefineParams,
+        principal: &'a McpSessionPrincipal,
+        params: WorkflowDefineParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("workflow.define") })
+        Box::pin(async move {
+            done(
+                async { crate::workflow_tools::define(&self.shared()?, principal, params).await }
+                    .await,
+            )
+        })
     }
 
     fn workflow_list<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: WorkflowListParams,
+        principal: &'a McpSessionPrincipal,
+        params: WorkflowListParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("workflow.list") })
+        Box::pin(async move {
+            done(
+                async { crate::workflow_tools::list(&self.shared()?, principal, params).await }
+                    .await,
+            )
+        })
     }
 
     fn workflow_run<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: WorkflowRunParams,
+        principal: &'a McpSessionPrincipal,
+        params: WorkflowRunParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("workflow.run") })
+        Box::pin(async move {
+            done(
+                async {
+                    let scheduler = self.scheduler()?;
+                    crate::workflow_tools::run(&self.shared()?, &scheduler, principal, params).await
+                }
+                .await,
+            )
+        })
     }
 
     fn app_request_change<'a>(

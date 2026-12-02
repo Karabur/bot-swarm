@@ -54,7 +54,21 @@ impl SessionExecutor for HarnessSessionExecutor {
         ctx: SessionTurnContext,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, bs_core::Result<SessionTurnResult>> {
-        Box::pin(run_turn(Arc::clone(&self.shared), ctx, cancel))
+        Box::pin(run_turn(Arc::clone(&self.shared), ctx, cancel, None))
+    }
+}
+
+impl HarnessSessionExecutor {
+    /// Runs one turn like [`SessionExecutor::execute_turn`], with `harness` (for example
+    /// `cli:claude`) in place of the Bot's configured harness. Workflow `agent_prompt` steps
+    /// use it for their `harness_or_bot` field.
+    pub(crate) async fn execute_turn_with_harness(
+        &self,
+        ctx: SessionTurnContext,
+        cancel: CancellationToken,
+        harness: Option<String>,
+    ) -> bs_core::Result<SessionTurnResult> {
+        run_turn(Arc::clone(&self.shared), ctx, cancel, harness).await
     }
 }
 
@@ -194,12 +208,13 @@ fn show_notices(shared: &RuntimeShared, ctx: &SessionTurnContext, notices: &[Str
 }
 
 /// A user-visible reason the turn cannot run (becomes a `Failed` result, never an `Err`).
-struct Blocked(String);
+pub(crate) struct Blocked(pub(crate) String);
 
 async fn run_turn(
     shared: Arc<RuntimeShared>,
     ctx: SessionTurnContext,
     cancel: CancellationToken,
+    harness_override: Option<String>,
 ) -> bs_core::Result<SessionTurnResult> {
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
@@ -213,7 +228,7 @@ async fn run_turn(
         std::mem::replace(&mut ctx.steer_rx, closed_rx)
     };
 
-    let plan = match plan_turn(&shared, &ctx).await {
+    let plan = match plan_turn(&shared, &ctx, harness_override.as_deref()).await {
         Ok(plan) => plan,
         Err(Blocked(reason)) => {
             tracing::warn!(session_id = %ctx.session_id, %reason, "agent turn blocked");
@@ -342,7 +357,7 @@ async fn run_turn(
                 // again with the new grants, and resume the same CLI conversation.
                 tracing::info!(session_id = %ctx.session_id, "restarting turn with new access");
                 _broker_guards = Vec::new();
-                let replanned = match plan_turn(&shared, &ctx).await {
+                let replanned = match plan_turn(&shared, &ctx, harness_override.as_deref()).await {
                     Ok(plan) => plan,
                     Err(Blocked(reason)) => return Ok(SessionTurnResult::failed(reason)),
                 };
@@ -475,6 +490,7 @@ fn is_sandbox_apply_failure(text: &str) -> bool {
 async fn plan_turn(
     shared: &Arc<RuntimeShared>,
     ctx: &SessionTurnContext,
+    harness_override: Option<&str>,
 ) -> std::result::Result<TurnPlan, Blocked> {
     let session = shared
         .db
@@ -492,9 +508,9 @@ async fn plan_turn(
         None => None,
     };
 
-    let raw_harness = bot
-        .as_ref()
-        .map(|b| b.manifest.harness.clone())
+    let raw_harness = harness_override
+        .map(ToOwned::to_owned)
+        .or_else(|| bot.as_ref().map(|b| b.manifest.harness.clone()))
         .unwrap_or_else(|| shared.config.default_harness.clone());
     let harness = normalize_harness(&raw_harness)?;
 
@@ -576,7 +592,7 @@ async fn plan_turn(
     })
 }
 
-async fn load_bot(
+pub(crate) async fn load_bot(
     shared: &RuntimeShared,
     project_id: Option<&ProjectId>,
     bot_id: &BotId,
@@ -679,7 +695,7 @@ fn cli_name(kind: CliHarnessKind) -> &'static str {
 }
 
 /// Task worktree > project repo root > Bot workspace.
-async fn resolve_workspace_root(
+pub(crate) async fn resolve_workspace_root(
     shared: &RuntimeShared,
     ctx: &SessionTurnContext,
     bot_workspace: Option<&Path>,

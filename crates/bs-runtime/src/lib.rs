@@ -17,6 +17,8 @@
 //! - Startup recovery of sessions interrupted by a restart ([`AgentRuntime::start`]).
 //! - [`ProjectContext`]: the `[[context]]` mounts of trusted Projects behind the `context.*`
 //!   tools, with vault-backed credentials for remote mounts.
+//! - Deterministic workflow runs ([`workflows`]): the executor runs the workflow engine for
+//!   sessions bound to a workflow, and [`start_workflow_run`] starts one.
 //! - [`ConfigTrustMonitor`]: watches pinned `bot.toml` / `project.toml` files and moves a
 //!   Bot or Project to `PendingConfigTrust` when one changes outside Bot Swarm (`SEC-S2`).
 
@@ -37,6 +39,8 @@ mod session_security;
 pub mod ssh_broker;
 mod subagents;
 pub mod trigger_host;
+mod workflow_tools;
+pub mod workflows;
 
 pub use config::{default_search_path, find_executable, RuntimeConfig, DEFAULT_STANDALONE_HARNESS};
 pub use config_watch::{
@@ -52,3 +56,7 @@ pub use providers::{
     SignInEvent, SignInMethod, SignInStep, StepSink,
 };
 pub use runtime::{AgentRuntime, ApiHarnessDeps, RuntimeDeps, SandboxChoice, ScrubberProvider};
+pub use workflows::{
+    resolve_workflow_approval, start_workflow_run, StartedWorkflowRun, WorkflowRunError,
+    WorkflowRunRequest, WorkflowSessionExecutor,
+};

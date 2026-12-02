@@ -2,9 +2,9 @@
 
 use crate::error::Result;
 use bs_proto::{
-    ActivityKind, BotId, BotState, ChangeReqId, FlowEdge, NodeId, ProjectId, SessionId,
-    SessionKind, SessionOutputChannel, SessionState, SubagentId, TokenUsage, WorldBot, WorldDelta,
-    WorldEntity, WorldEntityKind, WorldNode, WorldProject, WorldSession, WorldSnapshot,
+    ActivityKind, BotId, BotState, ChangeReqId, DagStepView, FlowEdge, NodeId, ProjectId,
+    SessionId, SessionKind, SessionOutputChannel, SessionState, SubagentId, TokenUsage, WorldBot,
+    WorldDelta, WorldEntity, WorldEntityKind, WorldNode, WorldProject, WorldSession, WorldSnapshot,
     WorldSubagent,
 };
 use bs_storage::{StorageDb, StoredTrustStatus};
@@ -224,18 +224,24 @@ impl WorldHub {
     /// Inserts or updates a [`WorldSession`], updates the owning Bot's aggregate state if present,
     /// and broadcasts the corresponding [`WorldDelta`]s in linearizable order.
     ///
-    /// An incoming session without `token_usage` keeps the total already known for it, so
-    /// state updates built from storage records do not reset the live usage counter.
+    /// An incoming session keeps what is already known for it when it does not carry it: the
+    /// workflow DAG (`dag_steps` empty, `progress` unset) and `token_usage`. So state updates
+    /// built from storage records do not erase a workflow's DAG or reset the usage counter.
     pub fn upsert_session(&self, mut session: WorldSession) {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if session.token_usage.is_none() {
-            session.token_usage = guard
-                .sessions
-                .get(&session.id)
-                .and_then(|existing| existing.token_usage);
+        if let Some(existing) = guard.sessions.get(&session.id) {
+            if session.dag_steps.is_empty() && !existing.dag_steps.is_empty() {
+                session.dag_steps = existing.dag_steps.clone();
+            }
+            if session.progress.is_none() {
+                session.progress = existing.progress;
+            }
+            if session.token_usage.is_none() {
+                session.token_usage = existing.token_usage;
+            }
         }
         let bot_id = session.bot_id.clone();
         let project_id = session.project_id.clone();
@@ -475,6 +481,31 @@ impl WorldHub {
         }
         session.activity = activity;
         session.state = next_state;
+        session.updated_at_ms = now_ms_u64();
+        self.upsert_session(session);
+        true
+    }
+
+    /// Replaces the workflow DAG (`dag_steps`) and `progress` of an existing session and
+    /// broadcasts the upsert. Returns `false` when the session is unknown.
+    pub fn update_session_dag(
+        &self,
+        session_id: &SessionId,
+        dag_steps: Vec<DagStepView>,
+        progress: Option<f32>,
+    ) -> bool {
+        let current = {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.sessions.get(session_id).cloned()
+        };
+        let Some(mut session) = current else {
+            return false;
+        };
+        session.dag_steps = dag_steps;
+        session.progress = progress;
         session.updated_at_ms = now_ms_u64();
         self.upsert_session(session);
         true
