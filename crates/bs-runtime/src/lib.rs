@@ -57,6 +57,6 @@ pub use providers::{
 };
 pub use runtime::{AgentRuntime, ApiHarnessDeps, RuntimeDeps, SandboxChoice, ScrubberProvider};
 pub use workflows::{
-    resolve_workflow_approval, start_workflow_run, StartedWorkflowRun, WorkflowRunError,
-    WorkflowRunRequest, WorkflowSessionExecutor,
+    list_waiting_approvals, resolve_workflow_approval, start_workflow_run, StartedWorkflowRun,
+    WorkflowApprovalItem, WorkflowRunError, WorkflowRunRequest, WorkflowSessionExecutor,
 };

@@ -17,6 +17,7 @@ pub mod state;
 pub mod tray;
 pub mod trusted_ui;
 pub mod window_manager;
+pub mod workflow_approval_commands;
 
 pub use error::{DesktopError, Result};
 pub use state::{DesktopHostState, DEFAULT_SKIN_ID};
@@ -376,6 +377,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             integration_commands::integrations_hook_remove,
             integration_commands::integrations_set_slack,
             integration_commands::integrations_slack_token,
+            workflow_approval_commands::workflow_approvals_list,
+            workflow_approval_commands::workflow_approval_resolve,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main-skin" {
@@ -432,6 +435,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             live_update::start(&app_handle);
             // A new access request brings up the Access & Security window.
             trusted_ui::access_window::spawn_pending_request_watcher(&app_handle);
+            // A workflow that pauses for approval brings up the approval window.
+            workflow_approval_commands::spawn_waiting_approval_watcher(&app_handle);
 
             let _poller =
                 hit_test::spawn_cursor_hit_test_poller(app_handle.clone(), hit_test_state.clone());

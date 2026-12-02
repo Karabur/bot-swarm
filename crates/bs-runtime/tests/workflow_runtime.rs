@@ -683,6 +683,15 @@ steps:
     assert!(output.contains("Deploy now?"), "{output}");
     assert_eq!(env.run_status(&started.session_id).await?, "waiting_input");
 
+    // The trusted approval list shows the paused step with its question.
+    let waiting = bs_runtime::list_waiting_approvals(&env.db).await?;
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].session_id, started.session_id);
+    assert_eq!(waiting[0].step_id, "gate");
+    assert_eq!(waiting[0].workflow_id, "deploy");
+    assert_eq!(waiting[0].prompt, "Deploy now?");
+    assert_eq!(waiting[0].bot_id, Some(BotId::new(BOT)));
+
     // A wrong step id is refused.
     assert!(bs_runtime::resolve_workflow_approval(
         &env.scheduler,
@@ -706,6 +715,9 @@ steps:
     let (state, output) = finished(&mut rx, &started.session_id).await?;
     assert_eq!(state, SessionState::Completed, "{output}");
     assert_eq!(output, "done: Ship it");
+    assert!(bs_runtime::list_waiting_approvals(&env.db)
+        .await?
+        .is_empty());
     assert_eq!(
         runner.prompts(),
         vec!["Plan the deploy".to_owned(), "Ship it".to_owned()]

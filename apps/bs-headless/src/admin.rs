@@ -110,6 +110,14 @@ pub enum AdminRequest {
         #[serde(default)]
         token: Option<AdminSecret>,
     },
+    /// Workflow steps that wait for the user's approval.
+    WorkflowApprovals,
+    /// Answers a paused workflow step.
+    WorkflowApprovalResolve {
+        session_id: String,
+        step_id: String,
+        approved: bool,
+    },
 }
 
 /// Response returned by [`handle_admin_stream`].
@@ -144,6 +152,10 @@ pub enum AdminResponse {
     Integrations {
         view: IntegrationsView,
     },
+    WorkflowApprovals {
+        items: Vec<bs_runtime::WorkflowApprovalItem>,
+    },
+    WorkflowApprovalResolved,
     Error {
         message: String,
     },
@@ -406,6 +418,51 @@ pub async fn dispatch_admin_request(
                     .map(|_| ());
             integration_result(runtime, result).await
         }
+        AdminRequest::WorkflowApprovals => {
+            match bs_runtime::list_waiting_approvals(runtime.db()).await {
+                Ok(items) => AdminResponse::WorkflowApprovals { items },
+                Err(err) => AdminResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        AdminRequest::WorkflowApprovalResolve {
+            session_id,
+            step_id,
+            approved,
+        } => match session_id.parse::<bs_proto::SessionId>() {
+            Err(_) => AdminResponse::Error {
+                message: format!("`{session_id}` is not a session id"),
+            },
+            Ok(session) => match bs_runtime::resolve_workflow_approval(
+                runtime.session_scheduler(),
+                runtime.db(),
+                &session,
+                &step_id,
+                approved,
+            )
+            .await
+            {
+                Ok(run_id) => {
+                    let _ = runtime
+                        .db()
+                        .audit()
+                        .insert_audit_log(&bs_storage::NewAuditLog {
+                            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                            actor: HEADLESS_CLI_ACTOR.to_owned(),
+                            action_kind: "workflow.approval".to_owned(),
+                            target: format!("{run_id}/{step_id}"),
+                            decision: if approved { "allow" } else { "deny" }.to_owned(),
+                            details: serde_json::json!({ "session_id": session_id }),
+                        })
+                        .await;
+                    AdminResponse::WorkflowApprovalResolved
+                }
+                Err(err) => AdminResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+        },
         AdminRequest::IntegrationSlackToken { token } => {
             let store = std::sync::Arc::clone(runtime.providers().store());
             match integrations::set_slack_app_token(

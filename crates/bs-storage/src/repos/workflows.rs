@@ -207,6 +207,30 @@ impl WorkflowsRepo {
             .await
     }
 
+    /// Lists workflow runs with `status` (for example `waiting_input`), newest change first.
+    pub async fn list_workflow_runs_by_status(
+        &self,
+        status: &str,
+    ) -> Result<Vec<WorkflowRunRecord>> {
+        let status = status.to_owned();
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT run_id, session_id, workflow_id, status, current_step_id, state_json, updated_at_ms
+                     FROM workflow_runs
+                     WHERE status = ?1
+                     ORDER BY updated_at_ms DESC",
+                )?;
+                let rows = stmt.query_map(params![status], RawWorkflowRunRow::from_row)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?.into_record()?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
     /// Inserts or updates a workflow step record keyed by `(run_id, step_id, iteration)`.
     pub async fn upsert_workflow_step(&self, step: &WorkflowStepRecord) -> Result<()> {
         let run_id = step.run_id.as_str().to_owned();

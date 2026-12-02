@@ -11,6 +11,7 @@ pub mod sandbox_cmd;
 pub mod secret_cmd;
 pub mod security_cmd;
 pub mod systemd;
+pub mod workflow_cmd;
 
 pub use admin::{
     admin_socket_path, bind_admin_uds_listener, dispatch_admin_request, handle_admin_stream,

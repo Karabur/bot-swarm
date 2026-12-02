@@ -83,6 +83,9 @@ pub enum HeadlessCommand {
     /// webhooks <on|off> [--port N] | hook add <connector> <id> | hook remove <connector> <id> |
     /// slack <on|off> | slack-token`. Needs the running daemon with an unsealed vault.
     Integration(crate::integration_cmd::IntegrationArgs),
+    /// Answer workflow steps that wait for approval: `workflow approvals | approve <session>
+    /// <step> | deny <session> <step>`.
+    Workflow(crate::workflow_cmd::WorkflowArgs),
     /// Internal stdio-to-UDS MCP bridge spawned by CLI agent harnesses.
     InternalMcpStdio,
     /// Internal SUDO_ASKPASS client helper querying the ephemeral Core askpass socket.
@@ -418,6 +421,10 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
         HeadlessCommand::Sandbox(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
             crate::sandbox_cmd::run_sandbox_command(&home, args.command).await
+        }
+        HeadlessCommand::Workflow(args) => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            crate::workflow_cmd::run_workflow_command(&home, args.command).await
         }
         HeadlessCommand::Integration(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;

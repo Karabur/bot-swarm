@@ -342,6 +342,65 @@ pub async fn resolve_workflow_approval(
     Ok(run.run_id)
 }
 
+/// A workflow step that waits for the user's approval.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkflowApprovalItem {
+    pub session_id: SessionId,
+    pub run_id: String,
+    pub workflow_id: String,
+    pub step_id: String,
+    /// The step's question, from the workflow file.
+    pub prompt: String,
+    /// Title of the session, when it is known.
+    pub session_title: Option<String>,
+    pub bot_id: Option<BotId>,
+    pub project_id: Option<ProjectId>,
+    /// When the run paused (ms since the epoch).
+    pub waiting_since_ms: i64,
+}
+
+/// Every workflow step that waits for approval, newest first. Only the latest run of each
+/// session counts.
+pub async fn list_waiting_approvals(
+    db: &StorageDb,
+) -> Result<Vec<WorkflowApprovalItem>, bs_storage::StorageError> {
+    let runs = db
+        .workflows()
+        .list_workflow_runs_by_status(WorkflowRunStatus::WaitingInput.as_str())
+        .await?;
+    let mut items = Vec::new();
+    for run in runs {
+        let Some(step_id) = run.current_step_id.clone() else {
+            continue;
+        };
+        if latest_run(db, &run.session_id)
+            .await?
+            .is_some_and(|latest| latest.run_id != run.run_id)
+        {
+            continue;
+        }
+        let prompt = run
+            .state
+            .pointer(&format!("/eval/steps/{step_id}/output/prompt"))
+            .and_then(|p| p.as_str())
+            .unwrap_or("Approval needed")
+            .to_owned();
+        let session = db.sessions().get_session(&run.session_id).await?;
+        items.push(WorkflowApprovalItem {
+            session_id: run.session_id.clone(),
+            run_id: run.run_id.as_str().to_owned(),
+            workflow_id: run.workflow_id.clone(),
+            step_id,
+            prompt,
+            session_title: session.as_ref().map(|s| s.title.clone()),
+            bot_id: session.as_ref().and_then(|s| s.bot_id.clone()),
+            project_id: session.as_ref().and_then(|s| s.project_id.clone()),
+            waiting_since_ms: run.updated_at_ms,
+        });
+    }
+    Ok(items)
+}
+
 /// The newest workflow run bound to `session_id`.
 async fn latest_run(
     db: &StorageDb,
