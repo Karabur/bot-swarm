@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod logging;
 pub mod provider_cli;
 pub mod sandbox_cmd;
+pub mod secret_cmd;
 pub mod security_cmd;
 pub mod systemd;
 
@@ -351,6 +352,68 @@ net = ["api.example.com"]
             AdminResponse::Error { message } => assert!(message.contains("cursor")),
             other => anyhow::bail!("expected an error, got {other:?}"),
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bot_secret_admin_requests_store_values_in_the_vault_and_never_return_them(
+    ) -> Result<()> {
+        use crate::admin::AdminSecret;
+        use bs_vault::SecretStore;
+        let tmp = TempDir::new()?;
+        let runtime = HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?;
+        let value = "lin_api_HEADLESS_secret_0123456789";
+        let set = |value: Option<&str>| AdminRequest::BotSecretSet {
+            name: "linear".to_owned(),
+            hosts: vec!["api.linear.app".to_owned()],
+            note: String::new(),
+            value: value.map(|v| AdminSecret(v.to_owned())),
+        };
+        assert!(
+            !format!("{:?}", set(Some(value))).contains(value),
+            "Debug must redact"
+        );
+
+        // A sealed (uninitialized) vault cannot store the value.
+        match dispatch_admin_request(set(Some(value)), &runtime).await {
+            AdminResponse::Error { message } => assert!(message.contains("vault"), "{message}"),
+            other => anyhow::bail!("expected an error, got {other:?}"),
+        }
+
+        runtime
+            .vault()
+            .initialize_with_passphrase("secret-test-passphrase")?;
+        let AdminResponse::BotSecrets { secrets } =
+            dispatch_admin_request(set(Some(value)), &runtime).await
+        else {
+            anyhow::bail!("expected the saved secret");
+        };
+        assert_eq!(secrets.len(), 1);
+        assert!(secrets[0].stored);
+        assert_eq!(runtime.vault().get_secret("bot.linear")?.as_str(), value);
+
+        let AdminResponse::BotSecrets { secrets } =
+            dispatch_admin_request(AdminRequest::BotSecretList, &runtime).await
+        else {
+            anyhow::bail!("expected the list");
+        };
+        assert_eq!(
+            secrets[0].allowed_domains,
+            vec!["api.linear.app".to_owned()]
+        );
+        assert!(!serde_json::to_string(&secrets)?.contains(value));
+
+        assert_eq!(
+            dispatch_admin_request(
+                AdminRequest::BotSecretDelete {
+                    name: "linear".to_owned()
+                },
+                &runtime
+            )
+            .await,
+            AdminResponse::BotSecretDeleted { existed: true }
+        );
+        assert!(runtime.vault().get_secret("bot.linear").is_err());
         Ok(())
     }
 }

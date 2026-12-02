@@ -7,6 +7,7 @@
 use crate::leases::SecretLeaseManager;
 use crate::scrubber::SecretScrubber;
 use crate::store::{SinkTarget, VaultError};
+use crate::tracked::ScrubberSource;
 use axum::body::{to_bytes, Body};
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -206,7 +207,8 @@ impl Default for VaultHttpClientConfig {
 /// HTTP client that resolves `{{BS_SECRET:...}}` leases per destination domain and scrubs errors.
 pub struct VaultHttpClient {
     leases: Arc<SecretLeaseManager>,
-    scrubber: Arc<SecretScrubber>,
+    /// Read for every request, so secrets added after startup are scrubbed too.
+    scrubber: Arc<dyn ScrubberSource>,
     transport: Arc<dyn HttpExchangeTransport>,
     config: VaultHttpClientConfig,
 }
@@ -215,7 +217,7 @@ impl VaultHttpClient {
     /// Creates a [`VaultHttpClient`] with default production configuration (`HTTPS` required).
     pub fn new(
         leases: Arc<SecretLeaseManager>,
-        scrubber: Arc<SecretScrubber>,
+        scrubber: Arc<dyn ScrubberSource>,
         transport: Arc<dyn HttpExchangeTransport>,
     ) -> Self {
         Self::with_config(
@@ -229,7 +231,7 @@ impl VaultHttpClient {
     /// Creates a [`VaultHttpClient`] with explicit [`VaultHttpClientConfig`].
     pub fn with_config(
         leases: Arc<SecretLeaseManager>,
-        scrubber: Arc<SecretScrubber>,
+        scrubber: Arc<dyn ScrubberSource>,
         transport: Arc<dyn HttpExchangeTransport>,
         config: VaultHttpClientConfig,
     ) -> Self {
@@ -322,7 +324,7 @@ impl VaultHttpClient {
             Ok(resp) => resp,
             Err(err) => {
                 if self.config.scrub_response_errors {
-                    let scrubbed_msg = self.scrubber.scrub_str(&err.to_string());
+                    let scrubbed_msg = self.scrubber.current().scrub_str(&err.to_string());
                     return Err(VaultError::HttpTransport(scrubbed_msg));
                 }
                 return Err(err);
@@ -330,12 +332,13 @@ impl VaultHttpClient {
         };
 
         if self.config.scrub_response_errors && !raw_resp.status.is_success() {
+            let scrubber = self.scrubber.current();
             let scrubbed_headers = raw_resp
                 .headers
                 .into_iter()
-                .map(|(k, v)| (k, self.scrubber.scrub_str(&v)))
+                .map(|(k, v)| (k, scrubber.scrub_str(&v)))
                 .collect();
-            let scrubbed_body = self.scrubber.scrub_bytes(&raw_resp.body);
+            let scrubbed_body = scrubber.scrub_bytes(&raw_resp.body);
             return Ok(ScrubbedHttpResponse {
                 status: raw_resp.status,
                 headers: scrubbed_headers,
@@ -355,7 +358,7 @@ fn is_localhost_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
 }
 
-fn contains_placeholder(input: &str) -> bool {
+pub(crate) fn contains_placeholder(input: &str) -> bool {
     let mut rest = input;
     while let Some(idx) = rest.find(PLACEHOLDER_PREFIX) {
         let after_prefix = &rest[idx + PLACEHOLDER_PREFIX.len()..];
@@ -378,7 +381,7 @@ fn contains_placeholder_bytes(input: &[u8]) -> bool {
         .any(|w| w == PLACEHOLDER_PREFIX.as_bytes())
 }
 
-fn substitute_str(
+pub(crate) fn substitute_str(
     input: &str,
     session_id: &SessionId,
     sink: &SinkTarget,
@@ -793,7 +796,7 @@ mod tests {
         let transport = Arc::new(MockHttpTransport::new(echo_auth_in_body));
         let client = Arc::new(VaultHttpClient::new(
             leases,
-            Arc::clone(&scrubber),
+            scrubber.clone(),
             transport.clone(),
         ));
         let gateway_state = CredentialGatewayState::new(Arc::clone(&client), scrubber);

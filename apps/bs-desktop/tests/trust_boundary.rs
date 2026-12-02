@@ -22,7 +22,6 @@ use bs_proto::{
     TriggerSpec,
 };
 use bs_storage::{AppPaths, ConfigTrustVerifier, NewAuditLog, StoredTrustStatus, TrustStatus};
-use bs_vault::SecretScrubber;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -476,8 +475,11 @@ async fn skin_package_imports_become_change_requests_and_install_only_after_appr
 async fn audit_query_is_trusted_only_paged_filtered_and_scrubbed() -> Result<()> {
     let tmp = TempDir::new()?;
     let (state, _paths) = new_state(&tmp).await?;
-    *state.scrubber.write().expect("scrubber lock") =
-        SecretScrubber::from_secrets([("api_key", "sk-live-SUPERSECRET-1234567890")])?;
+    // A stored secret is scrubbed from the audit view (the scrubber follows the store).
+    state.providers.store().put_secret(
+        "api_key",
+        zeroize::Zeroizing::new("sk-live-SUPERSECRET-1234567890".to_owned()),
+    )?;
 
     for i in 0..7 {
         state

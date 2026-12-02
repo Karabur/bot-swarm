@@ -15,6 +15,12 @@
 //! the real one. The secret value lives only in this process. A host without a route is
 //! refused on the Unix door and the URL form.
 //!
+//! Bot secrets use placeholders instead: the agent writes `{{BS_SECRET:<name>:<token>}}` in a
+//! header or the query string, and the gateway puts in the real value when the secret's sink
+//! policy allows the target host (see [`GatewaySecretLeases`]). A placeholder for another host
+//! is refused with 403 and is never forwarded. The answer to such a request is scrubbed, so an
+//! upstream that echoes the secret does not show it to the agent.
+//!
 //! The proxy forms are open only when the session runs in proxy mode. Then every target is
 //! checked with an [`EgressAuthorizer`], which may hold the connection while the user decides.
 //!
@@ -31,7 +37,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, HOST, PROXY_AUTHENTICATE,
     PROXY_AUTHORIZATION, TRANSFER_ENCODING,
@@ -42,11 +48,16 @@ use http_body_util::{BodyDataStream, BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use std::collections::HashMap;
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
-use crate::store::VaultError;
+use crate::http_injector::{contains_placeholder, substitute_str};
+use crate::leases::SecretLeaseManager;
+use crate::scrubber::{ChunkScrubber, SecretScrubber};
+use crate::store::{SinkTarget, VaultError};
+use bs_proto::SessionId;
 
 /// Request bodies up to this size are read fully before they are forwarded, so that the
 /// upstream gets an exact `Content-Length`. Larger bodies are streamed.
@@ -140,6 +151,15 @@ fn host_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
+/// The secret leases of one session, for the placeholders in its requests.
+#[derive(Clone)]
+pub struct GatewaySecretLeases {
+    /// Lease manager that minted the session's placeholders.
+    pub leases: Arc<SecretLeaseManager>,
+    /// The session the leases belong to. A placeholder of another session is refused.
+    pub session_id: SessionId,
+}
+
 /// Everything a gateway needs to start.
 pub struct SessionGatewayConfig {
     /// Path of the Unix door. Its directory must exist and be private.
@@ -152,12 +172,15 @@ pub struct SessionGatewayConfig {
     pub routes: Vec<GatewayRoute>,
     /// `Some` in proxy mode: the proxy forms are open and every target is checked here.
     pub egress: Option<Arc<dyn EgressAuthorizer>>,
+    /// `Some` when the session holds placeholders for Bot secrets.
+    pub secret_leases: Option<GatewaySecretLeases>,
 }
 
 struct GatewayState {
     token: String,
     routes: Vec<GatewayRoute>,
     egress: Option<Arc<dyn EgressAuthorizer>>,
+    secret_leases: Option<GatewaySecretLeases>,
     client: reqwest::Client,
 }
 
@@ -203,6 +226,7 @@ impl SessionGateway {
             token: config.token,
             routes: config.routes,
             egress: config.egress,
+            secret_leases: config.secret_leases,
             client,
         });
 
@@ -430,19 +454,161 @@ async fn routed(
             ),
         );
     }
+    let mut request = request;
+    let resolved = match resolve_placeholders(state, &host, path_and_query, &mut request) {
+        Ok(resolved) => resolved,
+        Err(message) => return text(StatusCode::FORBIDDEN, message),
+    };
     let base = route
         .upstream_base
         .clone()
         .unwrap_or_else(|| format!("https://{host}"));
-    let url = format!("{}{path_and_query}", base.trim_end_matches('/'));
+    let url = format!(
+        "{}{}",
+        base.trim_end_matches('/'),
+        resolved.path_and_query.as_str()
+    );
+    // A route with its own credential always replaces the agent's `Authorization`. Without
+    // one, the header is removed unless it carried a resolved placeholder.
+    let swap_credential = route.authorization.is_some() || !resolved.authorization_resolved;
     forward(
         state,
         request,
         &url,
-        true,
+        swap_credential,
         route.authorization.as_ref().map(|value| value.as_str()),
+        resolved.scrubber,
     )
     .await
+}
+
+/// The request after its placeholders were replaced.
+struct ResolvedPlaceholders {
+    path_and_query: Zeroizing<String>,
+    /// The agent's `Authorization` header held a placeholder that was replaced.
+    authorization_resolved: bool,
+    /// Scrubs the secrets that were put in, from the answer. `None` when none were.
+    scrubber: Option<Arc<SecretScrubber>>,
+}
+
+/// Replaces the `{{BS_SECRET:…}}` placeholders in the headers and the query string of a request
+/// to `host`. Fails, with the text for the agent, when a placeholder is unknown, expired, of
+/// another session, or not allowed for `host`.
+fn resolve_placeholders(
+    state: &GatewayState,
+    host: &str,
+    path_and_query: &str,
+    request: &mut Request<Incoming>,
+) -> Result<ResolvedPlaceholders, String> {
+    let path_and_query = decode_placeholder_braces(path_and_query);
+    let header_has_placeholder = request
+        .headers()
+        .values()
+        .any(|v| v.to_str().is_ok_and(contains_placeholder));
+    if !header_has_placeholder && !contains_placeholder(&path_and_query) {
+        return Ok(ResolvedPlaceholders {
+            path_and_query: Zeroizing::new(path_and_query),
+            authorization_resolved: false,
+            scrubber: None,
+        });
+    }
+    let Some(secrets) = &state.secret_leases else {
+        return Err(
+            "Bot Swarm gateway: this session has no Bot secrets; the placeholder is not known"
+                .to_owned(),
+        );
+    };
+    let sink = SinkTarget::HttpsDomain(host.to_owned());
+    let mut used: HashMap<String, Zeroizing<String>> = HashMap::new();
+    let refuse = |err: VaultError| match err {
+        VaultError::DomainNotAllowed { secret_name, .. } => {
+            format!("Bot Swarm gateway: the secret `{secret_name}` may not be sent to {host}")
+        }
+        VaultError::LeaseExpired => {
+            "Bot Swarm gateway: the secret placeholder has expired".to_owned()
+        }
+        _ => "Bot Swarm gateway: the secret placeholder is not valid for this session".to_owned(),
+    };
+
+    let resolved_path = substitute_str(
+        &path_and_query,
+        &secrets.session_id,
+        &sink,
+        &secrets.leases,
+        &mut used,
+    )
+    .map_err(refuse)?;
+
+    let mut authorization_resolved = false;
+    let names: Vec<HeaderName> = request.headers().keys().cloned().collect();
+    for name in names {
+        let values: Vec<HeaderValue> = request.headers().get_all(&name).iter().cloned().collect();
+        if !values
+            .iter()
+            .any(|v| v.to_str().is_ok_and(contains_placeholder))
+        {
+            continue;
+        }
+        request.headers_mut().remove(&name);
+        for value in values {
+            let Ok(text) = value.to_str() else {
+                request.headers_mut().append(&name, value);
+                continue;
+            };
+            let replaced =
+                substitute_str(text, &secrets.session_id, &sink, &secrets.leases, &mut used)
+                    .map_err(refuse)?;
+            let mut value = HeaderValue::from_str(&replaced).map_err(|_| {
+                "Bot Swarm gateway: the secret is not a valid header value".to_owned()
+            })?;
+            value.set_sensitive(true);
+            request.headers_mut().append(&name, value);
+            if name == AUTHORIZATION {
+                authorization_resolved = true;
+            }
+        }
+    }
+
+    let scrubber = SecretScrubber::from_secrets(used.iter().map(|(placeholder, value)| {
+        let name = placeholder
+            .trim_start_matches("{{BS_SECRET:")
+            .split(':')
+            .next()
+            .unwrap_or("secret")
+            .to_owned();
+        (name, value.clone())
+    }))
+    .map_err(|_| "Bot Swarm gateway: could not prepare the answer scrubber".to_owned())?;
+    Ok(ResolvedPlaceholders {
+        path_and_query: resolved_path,
+        authorization_resolved,
+        scrubber: Some(Arc::new(scrubber)),
+    })
+}
+
+/// Tools percent-encode `{` and `}` in a URL. Decodes them where they form a placeholder.
+fn decode_placeholder_braces(path_and_query: &str) -> String {
+    const ENCODED_PREFIX: &str = "%7B%7BBS_SECRET:";
+    if !path_and_query.to_ascii_uppercase().contains(ENCODED_PREFIX) {
+        return path_and_query.to_owned();
+    }
+    let mut out = String::with_capacity(path_and_query.len());
+    let mut rest = path_and_query;
+    while let Some(idx) = rest.to_ascii_uppercase().find(ENCODED_PREFIX) {
+        out.push_str(&rest[..idx]);
+        out.push_str("{{BS_SECRET:");
+        let after = &rest[idx + ENCODED_PREFIX.len()..];
+        match after.to_ascii_uppercase().find("%7D%7D") {
+            Some(end) => {
+                out.push_str(&after[..end]);
+                out.push_str("}}");
+                rest = &after[end + "%7D%7D".len()..];
+            }
+            None => rest = after,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_hop_by_hop(name: &HeaderName) -> bool {
@@ -464,12 +630,15 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
 ///
 /// `swap_credential` removes the `Authorization` header the agent sent (a placeholder) and adds
 /// `authorization` when there is one.
+///
+/// With `scrubber`, the answer's headers and body are scrubbed of the secrets it holds.
 async fn forward(
     state: &GatewayState,
     request: Request<Incoming>,
     url: &str,
     swap_credential: bool,
     authorization: Option<&str>,
+    scrubber: Option<Arc<SecretScrubber>>,
 ) -> Response<GatewayBody> {
     let (parts, body) = request.into_parts();
     let mut headers = HeaderMap::new();
@@ -547,15 +716,54 @@ async fn forward(
     let mut response = Response::new(GatewayBody::default());
     *response.status_mut() = answer.status();
     for (name, value) in answer.headers() {
-        if !is_hop_by_hop(name) {
-            response.headers_mut().append(name.clone(), value.clone());
+        if is_hop_by_hop(name) {
+            continue;
+        }
+        match &scrubber {
+            // Scrubbing may change the length of the body.
+            Some(_) if name == CONTENT_LENGTH => {}
+            Some(scrubber) => {
+                let Ok(text) = value.to_str() else {
+                    continue;
+                };
+                if let Ok(clean) = HeaderValue::from_str(&scrubber.scrub_str(text)) {
+                    response.headers_mut().append(name.clone(), clean);
+                }
+            }
+            None => {
+                response.headers_mut().append(name.clone(), value.clone());
+            }
         }
     }
-    let stream = answer
-        .bytes_stream()
-        .map_ok(Frame::data)
-        .map_err(|e| Box::new(e.without_url()) as BoxError);
-    *response.body_mut() = BodyExt::boxed(StreamBody::new(stream));
+    match scrubber {
+        None => {
+            let stream = answer
+                .bytes_stream()
+                .map_ok(Frame::data)
+                .map_err(|e| Box::new(e.without_url()) as BoxError);
+            *response.body_mut() = BodyExt::boxed(StreamBody::new(stream));
+        }
+        Some(scrubber) => {
+            let chunks = Arc::new(std::sync::Mutex::new(ChunkScrubber::new(scrubber)));
+            let tail = Arc::clone(&chunks);
+            let body = answer
+                .bytes_stream()
+                .map_ok(move |bytes| {
+                    let clean = chunks
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(&bytes);
+                    Bytes::from(clean)
+                })
+                .chain(futures_util::stream::once(async move {
+                    let clean = tail.lock().unwrap_or_else(|p| p.into_inner()).finish();
+                    Ok::<Bytes, reqwest::Error>(Bytes::from(clean))
+                }))
+                .map_ok(Frame::data)
+                .map_err(|e| Box::new(e.without_url()) as BoxError);
+            *response.body_mut() = BodyExt::boxed(StreamBody::new(body));
+        }
+    }
     response
 }
 
@@ -713,7 +921,7 @@ async fn proxy_http(state: &GatewayState, request: Request<Incoming>) -> Respons
         return *refusal;
     }
     let url = request.uri().to_string();
-    forward(state, request, &url, false, None).await
+    forward(state, request, &url, false, None, None).await
 }
 
 #[cfg(test)]
@@ -802,6 +1010,7 @@ mod tests {
                 token: "sess-token".to_owned(),
                 routes: vec![api, limited],
                 egress,
+                secret_leases: None,
             },
         )?;
         Ok(Fixture {
@@ -836,6 +1045,150 @@ mod tests {
             .unwrap_or(0);
         let body = text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned();
         Ok((status, body))
+    }
+
+    /// An upstream that echoes the `Authorization` header and the query string it received.
+    async fn echo_upstream() -> Result<(String, Arc<Mutex<Vec<String>>>)> {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let recorder = Arc::clone(&seen);
+        let app = Router::new().fallback(any(move |request: axum::extract::Request| {
+            let recorder = Arc::clone(&recorder);
+            async move {
+                let auth = request
+                    .headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let query = request.uri().query().unwrap_or_default().to_owned();
+                let echoed = format!("auth=[{auth}] query=[{query}]");
+                recorder.lock().expect("lock").push(echoed.clone());
+                ([("x-echo", auth)], echoed)
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok((base, seen))
+    }
+
+    #[tokio::test]
+    async fn bot_secret_placeholders_resolve_only_for_allowed_hosts_and_are_scrubbed_back(
+    ) -> Result<()> {
+        use crate::store::{InMemorySecretStore, SecretSinkPolicy, SecretStore};
+        let (upstream_base, seen) = echo_upstream().await?;
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put_secret("stripe", Zeroizing::new("sk_live_REALVALUE77".to_owned()))?;
+        let leases = Arc::new(SecretLeaseManager::new(store));
+        let session = SessionId::new_ulid();
+        let policy = SecretSinkPolicy {
+            allowed_domains: vec!["pay.example.test".to_owned()],
+            ..SecretSinkPolicy::default()
+        };
+        let placeholder = leases
+            .mint_lease(&session, "stripe", policy, Duration::from_secs(60))?
+            .as_str()
+            .to_owned();
+        let other_session = SessionId::new_ulid();
+        let foreign = leases
+            .mint_lease(
+                &other_session,
+                "stripe",
+                SecretSinkPolicy {
+                    allowed_domains: vec!["pay.example.test".to_owned()],
+                    ..SecretSinkPolicy::default()
+                },
+                Duration::from_secs(60),
+            )?
+            .as_str()
+            .to_owned();
+
+        let dir = tempfile::tempdir()?;
+        let mut pay = GatewayRoute::new("pay.example.test", None);
+        pay.upstream_base = Some(upstream_base.clone());
+        let mut other = GatewayRoute::new("other.example.test", None);
+        other.upstream_base = Some(upstream_base.clone());
+        let gateway = SessionGateway::start(
+            &tokio::runtime::Handle::current(),
+            SessionGatewayConfig {
+                unix_socket: dir.path().join("gw.sock"),
+                tcp_listener: Some(std::net::TcpListener::bind("127.0.0.1:0")?),
+                token: "sess-token".to_owned(),
+                routes: vec![pay, other],
+                egress: None,
+                secret_leases: Some(GatewaySecretLeases {
+                    leases: Arc::clone(&leases),
+                    session_id: session.clone(),
+                }),
+            },
+        )?;
+        let addr = gateway.tcp_addr().expect("tcp door");
+        let client = reqwest::Client::builder().no_proxy().build()?;
+
+        // Allowed host: the header and the (percent-encoded) query get the real value, and the
+        // echoed answer comes back scrubbed.
+        let encoded = placeholder.replace('{', "%7B").replace('}', "%7D");
+        let answer = client
+            .get(format!(
+                "http://{addr}/sess-token/https/pay.example.test/v1/charges?key={encoded}"
+            ))
+            .header("Authorization", format!("Bearer {placeholder}"))
+            .send()
+            .await?;
+        assert_eq!(answer.status(), 200);
+        let echo_header = answer
+            .headers()
+            .get("x-echo")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let body = answer.text().await?;
+        assert!(!body.contains("sk_live_REALVALUE77"), "{body}");
+        assert!(body.contains("<REDACTED:stripe>"), "{body}");
+        assert!(
+            !echo_header.contains("sk_live_REALVALUE77"),
+            "{echo_header}"
+        );
+        {
+            let seen = seen.lock().expect("lock");
+            assert_eq!(seen.len(), 1);
+            assert_eq!(
+                seen[0],
+                "auth=[Bearer sk_live_REALVALUE77] query=[key=sk_live_REALVALUE77]"
+            );
+        }
+
+        // Another host, another session's placeholder, or an unknown one: 403, nothing sent.
+        for (host, value) in [
+            ("other.example.test", placeholder.clone()),
+            ("pay.example.test", foreign),
+            (
+                "pay.example.test",
+                "{{BS_SECRET:stripe:000000000000}}".to_owned(),
+            ),
+        ] {
+            let answer = client
+                .get(format!("http://{addr}/sess-token/https/{host}/v1"))
+                .header("Authorization", format!("Bearer {value}"))
+                .send()
+                .await?;
+            assert_eq!(answer.status(), 403, "{host} {value}");
+        }
+        assert_eq!(seen.lock().expect("lock").len(), 1);
+
+        // After the leases are revoked (end of the turn) the placeholder is refused.
+        leases.revoke_session_leases(&session);
+        let answer = client
+            .get(format!(
+                "http://{addr}/sess-token/https/pay.example.test/v1"
+            ))
+            .header("Authorization", format!("Bearer {placeholder}"))
+            .send()
+            .await?;
+        assert_eq!(answer.status(), 403);
+        Ok(())
     }
 
     #[tokio::test]

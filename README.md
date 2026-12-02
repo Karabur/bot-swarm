@@ -107,6 +107,28 @@ To review or edit the list:
 
 Changes apply to the next agent turn and are recorded in the audit log. See [architecture §5.2](./docs/architecture.md) for details.
 
+### Bot secrets
+
+A Bot secret is an API token or password that a Bot can use without seeing it.
+
+1. Store the secret with the hosts that may receive it:
+   - Desktop: tray menu → **Access & Security…** → **Bot secrets**.
+   - Headless (vault unsealed): `bot-swarm-daemon secret set stripe --host api.stripe.com`. The command asks for the value with echo off.
+2. Add the name to the Bot's `bot.toml`: `allowed_secrets = ["stripe"]`.
+
+In each CLI turn, the Bot gets a placeholder in `$BS_SECRET_STRIPE` and the gateway URL in `$BS_SECRET_GATEWAY`. The Bot sends the request through the gateway with the placeholder in a header or the query string:
+
+```sh
+curl -H "Authorization: Bearer $BS_SECRET_STRIPE" "$BS_SECRET_GATEWAY/api.stripe.com/v1/charges"
+```
+
+- Bot Swarm puts in the real value only for the hosts you stored. A request to another host gets HTTP 403, and the value is not sent.
+- If the answer contains the value, Bot Swarm replaces it with `<REDACTED:…>`.
+- The placeholder stops working when the turn ends.
+- A placeholder in the request body is not replaced.
+- Every stored secret is also removed from agent output, API error text, the audit view and upstream pull-request diffs.
+- `sudo` cannot run inside the kernel sandbox, so a Bot cannot use a secret as a `sudo` password.
+
 ## Rollout Roadmap (User-Specified)
 
 1. **Phase 1 — macOS Desktop + Core Foundation:** Native Rust GUI + background daemon, persistent Bots with user-editable workspaces (`SOUL.md`, `AGENTS.md`, `memory`), typed concurrent sessions (`chat` spawning parallel focused `task`s + event-driven `automation`s), recursive ad-hoc subagents, many-to-many group chat, composable Project Context connectors, Default Skin built 100% from the **Skin SDK**, built-in **Deterministic Workflows**, macOS Keychain + host secret placeholders, deterministic Core approval gate, and **`nono`** CLI sandbox spike (with separate-OS-user fallback).

@@ -1612,12 +1612,8 @@ pub async fn package_submit_upstream_pr_impl(
         })?;
 
     let sanitizer = {
-        let scrubber_guard = state
-            .scrubber
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        DiffSanitizer::new(scrubber_guard)?
+        let scrubber = state.scrubber.current();
+        DiffSanitizer::new(scrubber.as_ref().clone())?
     };
 
     let rel_files = collect_relative_files(&local_pkg.path)?;
@@ -1775,11 +1771,7 @@ pub async fn audit_log_query_impl(
         None
     };
 
-    let scrubber = state
-        .scrubber
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
+    let scrubber = state.scrubber.current();
     let entries = rows
         .into_iter()
         .map(|r| {

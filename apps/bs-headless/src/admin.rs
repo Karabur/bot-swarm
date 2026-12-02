@@ -1,7 +1,9 @@
 //! Local `0600` Unix-socket & generic-stream admin IPC (`status`, `pair`, `unseal`, `pause`/`resume`) (`T8.2`).
 
 use crate::daemon::{HeadlessNodeRuntime, NodeStatusReport};
+use crate::sandbox_cmd::HEADLESS_CLI_ACTOR;
 use anyhow::{Context, Result};
+use bs_runtime::secret_admin::{self, BotSecretInput, BotSecretView};
 use bs_runtime::{ProviderError, ProviderId, ProviderStatus, SignInMethod};
 use bs_storage::AppPaths;
 use bs_vault::VaultLockState;
@@ -61,6 +63,21 @@ pub enum AdminRequest {
         #[serde(default)]
         account: Option<String>,
     },
+    /// Lists the Bot secrets (names and hosts, never values).
+    BotSecretList,
+    /// Creates or changes a Bot secret. `value: None` keeps the stored value.
+    BotSecretSet {
+        name: String,
+        hosts: Vec<String>,
+        #[serde(default)]
+        note: String,
+        #[serde(default)]
+        value: Option<AdminSecret>,
+    },
+    /// Deletes a Bot secret.
+    BotSecretDelete {
+        name: String,
+    },
 }
 
 /// Response returned by [`handle_admin_stream`].
@@ -86,6 +103,12 @@ pub enum AdminResponse {
         providers: Vec<ProviderStatus>,
     },
     ProviderOk,
+    BotSecrets {
+        secrets: Vec<BotSecretView>,
+    },
+    BotSecretDeleted {
+        existed: bool,
+    },
     Error {
         message: String,
     },
@@ -243,6 +266,44 @@ pub async fn dispatch_admin_request(
                     .await
             })
             .await
+        }
+        AdminRequest::BotSecretList => {
+            let store = std::sync::Arc::clone(runtime.providers().store());
+            match secret_admin::list_bot_secrets(runtime.db(), store).await {
+                Ok(secrets) => AdminResponse::BotSecrets { secrets },
+                Err(message) => AdminResponse::Error { message },
+            }
+        }
+        AdminRequest::BotSecretSet {
+            name,
+            hosts,
+            note,
+            value,
+        } => {
+            let store = std::sync::Arc::clone(runtime.providers().store());
+            let input = BotSecretInput {
+                name,
+                allowed_domains: hosts,
+                require_per_use_approval: false,
+                note,
+                value: value.map(|v| zeroize::Zeroizing::new(v.0)),
+            };
+            match secret_admin::set_bot_secret(runtime.db(), store, input, HEADLESS_CLI_ACTOR).await
+            {
+                Ok(secret) => AdminResponse::BotSecrets {
+                    secrets: vec![secret],
+                },
+                Err(message) => AdminResponse::Error { message },
+            }
+        }
+        AdminRequest::BotSecretDelete { name } => {
+            let store = std::sync::Arc::clone(runtime.providers().store());
+            match secret_admin::delete_bot_secret(runtime.db(), store, &name, HEADLESS_CLI_ACTOR)
+                .await
+            {
+                Ok(existed) => AdminResponse::BotSecretDeleted { existed },
+                Err(message) => AdminResponse::Error { message },
+            }
         }
     }
 }

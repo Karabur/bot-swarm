@@ -13,6 +13,7 @@ pub mod ssh_agent;
 pub mod ssh_agent_proxy;
 pub mod ssh_keys;
 pub mod store;
+pub mod tracked;
 
 pub use askpass::{
     run_askpass_client_from_env, run_askpass_client_with_params, AskpassApprover, AskpassBoxFuture,
@@ -32,10 +33,12 @@ pub use http_injector::{
 #[cfg(target_os = "macos")]
 pub use keychain_macos::MacOsKeychainStore;
 pub use leases::SecretLeaseManager;
-pub use scrubber::{ScrubbingLineReader, ScrubbingReader, SecretScrubber, MIN_SCRUB_SECRET_LEN};
+pub use scrubber::{
+    ChunkScrubber, ScrubbingLineReader, ScrubbingReader, SecretScrubber, MIN_SCRUB_SECRET_LEN,
+};
 pub use session_gateway::{
     basic_authorization, bearer_authorization, token_authorization, EgressAuthorizer, EgressFuture,
-    GatewayRoute, SessionGateway, SessionGatewayConfig,
+    GatewayRoute, GatewaySecretLeases, SessionGateway, SessionGatewayConfig,
 };
 pub use socket_filter::{DockerFilterPolicy, SocketFilter, DOCKER_SESSION_LABEL};
 pub use ssh_agent::SshAgentBroker;
@@ -47,3 +50,4 @@ pub use ssh_keys::{SshKeyInfo, SshKeyScope, SshKeyStore};
 pub use store::{
     InMemorySecretStore, SecretMetadata, SecretSinkPolicy, SecretStore, SinkTarget, VaultError,
 };
+pub use tracked::{ScrubberSource, TrackedSecretStore};

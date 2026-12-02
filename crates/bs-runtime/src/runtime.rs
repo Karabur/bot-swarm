@@ -94,6 +94,9 @@ pub(crate) struct RuntimeShared {
     pub notices_shown: Mutex<std::collections::HashSet<String>>,
     /// The secret store, for secrets that the user stored for package sandbox extensions.
     pub secret_store: Option<Arc<dyn bs_vault::SecretStore>>,
+    /// Lease manager for `{{BS_SECRET:…}}` placeholders (API keys and Bot secrets). `None`
+    /// without a secret store.
+    pub leases: Option<Arc<SecretLeaseManager>>,
     /// Identifiers of the sandbox extensions that came from packages (not the built-in ones).
     pub package_extensions: Mutex<std::collections::BTreeSet<String>>,
     /// The user's own SSH keys that Bots may use (from the settings of the security layer).
@@ -207,6 +210,16 @@ impl AgentRuntime {
             .providers
             .as_ref()
             .map(|providers| Arc::clone(providers.store()));
+        // One lease manager for API keys and Bot secrets, so one revocation ends them all.
+        let leases = deps
+            .api
+            .as_ref()
+            .map(|api| Arc::clone(&api.leases))
+            .or_else(|| {
+                secret_store
+                    .as_ref()
+                    .map(|store| Arc::new(SecretLeaseManager::new(Arc::clone(store))))
+            });
         let linked_ssh_keys: Arc<RwLock<Vec<bs_security::LinkedSshKey>>> = Arc::default();
         let security = Arc::new(bs_security::SecurityKernel::with_builtin_extensions(
             Arc::new(crate::security_host::RuntimeExtensionHost::new(
@@ -228,6 +241,7 @@ impl AgentRuntime {
             notices_shown: Mutex::new(std::collections::HashSet::new()),
             linked_ssh_keys,
             secret_store,
+            leases,
             package_extensions: Mutex::new(std::collections::BTreeSet::new()),
             applied_path_grants: Mutex::new(HashMap::new()),
             gateway_upstream_override: Mutex::new(None),

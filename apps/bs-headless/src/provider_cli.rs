@@ -85,7 +85,7 @@ pub fn format_status(statuses: &[ProviderStatus]) -> String {
     out
 }
 
-async fn admin(home: &Path, req: &AdminRequest) -> Result<AdminResponse> {
+pub(crate) async fn admin(home: &Path, req: &AdminRequest) -> Result<AdminResponse> {
     let sock = admin_socket_path(&AppPaths::new(home));
     query_admin_uds(&sock, req).await.with_context(|| {
         format!(
@@ -227,7 +227,7 @@ pub async fn provider_login(home: &Path, provider: &str, method: Option<&str>) -
 }
 
 /// Reads one line from stdin; secrets are read with terminal echo off.
-fn read_input(prompt: &str, secret: bool) -> Result<Zeroizing<String>> {
+pub(crate) fn read_input(prompt: &str, secret: bool) -> Result<Zeroizing<String>> {
     use std::io::{BufRead, Write};
     eprint!("{prompt}: ");
     let _ = std::io::stderr().flush();

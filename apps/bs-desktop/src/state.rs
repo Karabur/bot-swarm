@@ -17,7 +17,7 @@ use bs_runtime::{
 };
 use bs_sandbox::{TaskWorktree, WorktreeManager};
 use bs_storage::{AppPaths, ConfigTrustVerifier, StorageDb, StoredTrustStatus};
-use bs_vault::SecretScrubber;
+use bs_vault::{ScrubberSource, TrackedSecretStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -101,7 +101,8 @@ pub struct DesktopHostState {
     pub worktree_manager: Arc<WorktreeManager>,
     pub worktrees: Arc<RwLock<HashMap<SessionId, TaskWorktree>>>,
     pub biometric_verifier: Arc<dyn BiometricVerifier>,
-    pub scrubber: Arc<RwLock<SecretScrubber>>,
+    /// Scrubs every secret in the app's secret store, including ones added while the app runs.
+    pub scrubber: Arc<dyn ScrubberSource>,
     /// Production agent runtime (`None` when an executor was injected for tests).
     pub agent_runtime: Option<Arc<AgentRuntime>>,
     /// App-owned provider credentials and sign-in flows (Providers & Sign-in window).
@@ -178,58 +179,65 @@ impl DesktopHostState {
 
         let policy_gate: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
         let worktree_manager = Arc::new(WorktreeManager::new());
-        let scrubber = Arc::new(RwLock::new(SecretScrubber::empty()));
 
         let runtime_config = RuntimeConfig::for_app_paths(&paths);
         let provider_config =
             ProviderAuthConfig::new(paths.home_dir(), runtime_config.search_path.clone());
-        let (executor, agent_runtime, providers, ssh_keys, github_tokens) = match executor_source {
-            ExecutorSource::Injected(executor) => {
-                // Tests never touch the real Keychain.
-                let store: Arc<dyn bs_vault::SecretStore> =
-                    Arc::new(bs_vault::InMemorySecretStore::new());
-                let ssh_keys = Arc::new(bs_vault::SshKeyStore::new(Arc::clone(&store)));
-                let github_tokens = Arc::new(bs_vault::GithubTokenStore::new(Arc::clone(&store)));
-                let providers =
-                    Arc::new(ProviderAuth::new(provider_config, store).with_audit(db.clone()));
-                (
-                    executor,
-                    None,
-                    providers,
-                    Some(ssh_keys),
-                    Some(github_tokens),
-                )
-            }
-            ExecutorSource::AgentRuntime => {
-                let providers = Arc::new(
-                    ProviderAuth::new(provider_config, desktop_secret_store())
-                        .with_audit(db.clone()),
-                );
-                if let Err(err) = providers.ensure_dirs() {
-                    tracing::warn!(error = %err, "could not create provider directories");
+        let (executor, agent_runtime, providers, ssh_keys, github_tokens, scrubber) =
+            match executor_source {
+                ExecutorSource::Injected(executor) => {
+                    // Tests never touch the real Keychain.
+                    let tracked = Arc::new(TrackedSecretStore::new(Arc::new(
+                        bs_vault::InMemorySecretStore::new(),
+                    )));
+                    let store: Arc<dyn bs_vault::SecretStore> = Arc::clone(&tracked) as _;
+                    let ssh_keys = Arc::new(bs_vault::SshKeyStore::new(Arc::clone(&store)));
+                    let github_tokens =
+                        Arc::new(bs_vault::GithubTokenStore::new(Arc::clone(&store)));
+                    let providers =
+                        Arc::new(ProviderAuth::new(provider_config, store).with_audit(db.clone()));
+                    (
+                        executor,
+                        None,
+                        providers,
+                        Some(ssh_keys),
+                        Some(github_tokens),
+                        tracked as Arc<dyn ScrubberSource>,
+                    )
                 }
-                let runtime = Arc::new(build_agent_runtime(
-                    runtime_config,
-                    &node_id,
-                    &db,
-                    &world_hub,
-                    &policy_gate,
-                    &scrubber,
-                    Arc::clone(&providers),
-                ));
-                // The same key store the runtime gives to sessions.
-                let ssh_keys = runtime.ssh_keys();
-                // The same token store the session gateway reads.
-                let github_tokens = runtime.github_tokens();
-                (
-                    runtime.executor(),
-                    Some(runtime),
-                    providers,
-                    ssh_keys,
-                    github_tokens,
-                )
-            }
-        };
+                ExecutorSource::AgentRuntime => {
+                    // One store for every writer, so the scrubber hears about every change.
+                    let tracked = desktop_secret_store();
+                    let providers = Arc::new(
+                        ProviderAuth::new(provider_config, Arc::clone(&tracked) as _)
+                            .with_audit(db.clone()),
+                    );
+                    if let Err(err) = providers.ensure_dirs() {
+                        tracing::warn!(error = %err, "could not create provider directories");
+                    }
+                    let runtime = Arc::new(build_agent_runtime(
+                        runtime_config,
+                        &node_id,
+                        &db,
+                        &world_hub,
+                        &policy_gate,
+                        &tracked,
+                        Arc::clone(&providers),
+                    ));
+                    // The same key store the runtime gives to sessions.
+                    let ssh_keys = runtime.ssh_keys();
+                    // The same token store the session gateway reads.
+                    let github_tokens = runtime.github_tokens();
+                    (
+                        runtime.executor(),
+                        Some(runtime),
+                        providers,
+                        ssh_keys,
+                        github_tokens,
+                        tracked as Arc<dyn ScrubberSource>,
+                    )
+                }
+            };
 
         let scheduler = Arc::new(SessionScheduler::new(
             node_id.clone(),
@@ -417,18 +425,12 @@ fn build_agent_runtime(
     db: &StorageDb,
     world_hub: &Arc<WorldHub>,
     policy_gate: &Arc<dyn PolicyGate>,
-    scrubber: &Arc<RwLock<SecretScrubber>>,
+    store: &Arc<TrackedSecretStore>,
     providers: Arc<ProviderAuth>,
 ) -> AgentRuntime {
-    let scrub_source = Arc::clone(scrubber);
-    let scrubber_provider: ScrubberProvider = Arc::new(move || {
-        Arc::new(
-            scrub_source
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone(),
-        )
-    });
+    // Rebuilt only after the store changed, so the Keychain is not read on every turn.
+    let scrub_source = Arc::clone(store);
+    let scrubber_provider: ScrubberProvider = Arc::new(move || scrub_source.scrubber());
     AgentRuntime::new(
         config,
         RuntimeDeps {
@@ -438,7 +440,7 @@ fn build_agent_runtime(
             policy_gate: Arc::clone(policy_gate),
             scrubber: Arc::clone(&scrubber_provider),
             sandbox: SandboxChoice::AutoDetect,
-            api: desktop_api_deps(&scrubber_provider),
+            api: desktop_api_deps(store),
             runner_override: None,
             providers: Some(providers),
         },
@@ -450,19 +452,24 @@ fn build_agent_runtime(
 /// Agents never reach the Keychain (the kernel sandbox blocks it); Core reads a provider
 /// credential here and hands only that value to the sandboxed CLI.
 #[cfg(target_os = "macos")]
-fn desktop_secret_store() -> Arc<dyn bs_vault::SecretStore> {
-    Arc::new(bs_vault::MacOsKeychainStore::new())
+fn desktop_secret_store() -> Arc<TrackedSecretStore> {
+    Arc::new(TrackedSecretStore::new(Arc::new(
+        bs_vault::MacOsKeychainStore::new(),
+    )))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn desktop_secret_store() -> Arc<dyn bs_vault::SecretStore> {
-    Arc::new(bs_vault::InMemorySecretStore::new())
+fn desktop_secret_store() -> Arc<TrackedSecretStore> {
+    Arc::new(TrackedSecretStore::new(Arc::new(
+        bs_vault::InMemorySecretStore::new(),
+    )))
 }
 
-#[cfg(target_os = "macos")]
-fn desktop_api_deps(scrubber: &ScrubberProvider) -> Option<ApiHarnessDeps> {
-    let store: Arc<dyn bs_vault::SecretStore> = Arc::new(bs_vault::MacOsKeychainStore::new());
-    let leases = Arc::new(bs_vault::SecretLeaseManager::new(store));
+/// API harness plumbing over the same store: key leases and the vault HTTP client.
+fn desktop_api_deps(store: &Arc<TrackedSecretStore>) -> Option<ApiHarnessDeps> {
+    let leases = Arc::new(bs_vault::SecretLeaseManager::new(
+        Arc::clone(store) as Arc<dyn bs_vault::SecretStore>
+    ));
     let transport = match bs_vault::ReqwestTransport::new() {
         Ok(t) => t,
         Err(err) => {
@@ -472,18 +479,13 @@ fn desktop_api_deps(scrubber: &ScrubberProvider) -> Option<ApiHarnessDeps> {
     };
     let http_client = Arc::new(bs_vault::VaultHttpClient::new(
         Arc::clone(&leases),
-        scrubber(),
+        Arc::clone(store) as Arc<dyn ScrubberSource>,
         Arc::new(transport),
     ));
     Some(ApiHarnessDeps {
         http_client,
         leases,
     })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn desktop_api_deps(_scrubber: &ScrubberProvider) -> Option<ApiHarnessDeps> {
-    None
 }
 
 fn load_or_create_node_id(node_json_path: &Path) -> Result<NodeId> {

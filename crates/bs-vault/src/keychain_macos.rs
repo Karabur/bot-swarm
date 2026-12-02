@@ -4,16 +4,18 @@
 mod inner {
     use crate::store::{validate_secret_name, SecretStore, VaultError};
     use keyring::Entry;
+    use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
     use std::collections::BTreeSet;
-    use std::sync::RwLock;
     use zeroize::Zeroizing;
 
     const KEYCHAIN_SERVICE: &str = "dev.botswarm.vault";
+    /// `errSecItemNotFound`: a search found nothing.
+    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
     /// macOS Keychain-backed [`SecretStore`] storing secrets under service `"dev.botswarm.vault"`.
     #[derive(Debug, Default)]
     pub struct MacOsKeychainStore {
-        known_names: RwLock<BTreeSet<String>>,
+        _private: (),
     }
 
     impl MacOsKeychainStore {
@@ -33,13 +35,7 @@ mod inner {
             let entry = Self::entry(name)?;
             entry
                 .set_password(value.as_str())
-                .map_err(|err| VaultError::Backend(err.to_string()))?;
-            let mut guard = self
-                .known_names
-                .write()
-                .map_err(|_| VaultError::LockPoisoned)?;
-            guard.insert(name.to_owned());
-            Ok(())
+                .map_err(|err| VaultError::Backend(err.to_string()))
         }
 
         fn get_secret(&self, name: &str) -> Result<Zeroizing<String>, VaultError> {
@@ -56,25 +52,35 @@ mod inner {
             validate_secret_name(name)?;
             let entry = Self::entry(name)?;
             match entry.delete_credential() {
-                Ok(()) => {
-                    let mut guard = self
-                        .known_names
-                        .write()
-                        .map_err(|_| VaultError::LockPoisoned)?;
-                    guard.remove(name);
-                    Ok(())
-                }
+                Ok(()) => Ok(()),
                 Err(keyring::Error::NoEntry) => Err(VaultError::SecretNotFound(name.to_owned())),
                 Err(err) => Err(VaultError::Backend(err.to_string())),
             }
         }
 
+        /// Lists the items of the Bot Swarm service in the Keychain.
+        ///
+        /// Only the item attributes are read, not the values. So the Keychain does not ask the
+        /// user, and names written by an earlier run of the app are listed too.
         fn list_secret_names(&self) -> Result<Vec<String>, VaultError> {
-            let guard = self
-                .known_names
-                .read()
-                .map_err(|_| VaultError::LockPoisoned)?;
-            Ok(guard.iter().cloned().collect())
+            let found = ItemSearchOptions::new()
+                .class(ItemClass::generic_password())
+                .service(KEYCHAIN_SERVICE)
+                .load_attributes(true)
+                .limit(Limit::All)
+                .search();
+            let results = match found {
+                Ok(results) => results,
+                Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => return Ok(Vec::new()),
+                Err(err) => return Err(VaultError::Backend(err.to_string())),
+            };
+            let names: BTreeSet<String> = results
+                .iter()
+                .filter_map(|result| result.simplify_dict())
+                .filter_map(|attributes| attributes.get("acct").cloned())
+                .filter(|name| validate_secret_name(name).is_ok())
+                .collect();
+            Ok(names.into_iter().collect())
         }
 
         fn is_locked(&self) -> bool {
@@ -95,8 +101,14 @@ mod inner {
             store.put_secret(key, Zeroizing::new("super_secret_test_value".to_owned()))?;
             let fetched = store.get_secret(key)?;
             assert_eq!(fetched.as_str(), "super_secret_test_value");
-            assert!(store.list_secret_names()?.contains(&key.to_owned()));
+            // A new handle (a new app run) lists the item too.
+            assert!(MacOsKeychainStore::new()
+                .list_secret_names()?
+                .contains(&key.to_owned()));
             store.delete_secret(key)?;
+            assert!(!MacOsKeychainStore::new()
+                .list_secret_names()?
+                .contains(&key.to_owned()));
             assert!(matches!(
                 store.get_secret(key),
                 Err(VaultError::SecretNotFound(_))

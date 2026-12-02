@@ -129,51 +129,43 @@ impl SecretScrubber {
     }
 }
 
-/// Streaming [`AsyncRead`] adapter that scrubs secrets even when split across read chunks.
+/// Scrubs a byte stream that arrives in chunks.
 ///
-/// Maintains a sliding overlap holdback buffer of `max_pattern_len` bytes across `poll_read`
-/// calls so patterns straddling chunk boundaries are always detected and redacted.
-pub struct ScrubbingReader<R> {
-    inner: R,
+/// Keeps back the last `max_pattern_len` bytes of each chunk, so a secret split across two
+/// chunks is still found. Call [`ChunkScrubber::finish`] at the end of the stream.
+pub struct ChunkScrubber {
     scrubber: Arc<SecretScrubber>,
     in_buf: Vec<u8>,
-    out_buf: VecDeque<u8>,
-    eof: bool,
 }
 
-impl<R> Drop for ScrubbingReader<R> {
+impl Drop for ChunkScrubber {
     fn drop(&mut self) {
         self.in_buf.zeroize();
     }
 }
 
-impl<R: AsyncRead + Unpin> ScrubbingReader<R> {
-    /// Wraps `inner` with streaming secret redaction using `scrubber`.
-    pub fn new(inner: R, scrubber: Arc<SecretScrubber>) -> Self {
+impl ChunkScrubber {
+    /// A scrubber for one stream.
+    pub fn new(scrubber: Arc<SecretScrubber>) -> Self {
         Self {
-            inner,
             scrubber,
             in_buf: Vec::new(),
-            out_buf: VecDeque::new(),
-            eof: false,
         }
     }
 
-    /// Converts this reader into a buffered [`ScrubbingLineReader`].
-    pub fn into_line_reader(self) -> ScrubbingLineReader<R> {
-        ScrubbingLineReader::from_scrubbing_reader(self)
-    }
-
-    fn process_in_buf(&mut self) {
+    /// Adds `chunk` and returns the scrubbed bytes that are safe to pass on now.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.in_buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
         let Some(ac) = self.scrubber.ac.as_ref() else {
-            self.out_buf.extend(self.in_buf.drain(..));
-            return;
+            out.append(&mut self.in_buf);
+            return out;
         };
 
         let len = self.in_buf.len();
         let holdback = self.scrubber.max_pattern_len;
         if len <= holdback {
-            return;
+            return out;
         }
         let safe_limit = len - holdback;
 
@@ -186,10 +178,9 @@ impl<R: AsyncRead + Unpin> ScrubbingReader<R> {
                 break;
             }
             if mat.start() > cursor {
-                self.out_buf.extend(&self.in_buf[cursor..mat.start()]);
+                out.extend_from_slice(&self.in_buf[cursor..mat.start()]);
             }
-            let rep = &self.scrubber.replacement_bytes[mat.pattern().as_usize()];
-            self.out_buf.extend(rep.iter().copied());
+            out.extend_from_slice(&self.scrubber.replacement_bytes[mat.pattern().as_usize()]);
             cursor = mat.end();
             if cursor >= safe_limit {
                 break;
@@ -197,11 +188,51 @@ impl<R: AsyncRead + Unpin> ScrubbingReader<R> {
         }
 
         if cursor < safe_limit {
-            self.out_buf.extend(&self.in_buf[cursor..safe_limit]);
+            out.extend_from_slice(&self.in_buf[cursor..safe_limit]);
             cursor = safe_limit;
         }
 
         self.in_buf.drain(..cursor);
+        out
+    }
+
+    /// Ends the stream and returns the scrubbed bytes that were held back.
+    pub fn finish(&mut self) -> Vec<u8> {
+        if self.in_buf.is_empty() {
+            return Vec::new();
+        }
+        let flushed = self.scrubber.scrub_bytes(&self.in_buf);
+        self.in_buf.zeroize();
+        self.in_buf.clear();
+        flushed
+    }
+}
+
+/// Streaming [`AsyncRead`] adapter that scrubs secrets even when split across read chunks.
+///
+/// Maintains a sliding overlap holdback buffer of `max_pattern_len` bytes across `poll_read`
+/// calls so patterns straddling chunk boundaries are always detected and redacted.
+pub struct ScrubbingReader<R> {
+    inner: R,
+    chunks: ChunkScrubber,
+    out_buf: VecDeque<u8>,
+    eof: bool,
+}
+
+impl<R: AsyncRead + Unpin> ScrubbingReader<R> {
+    /// Wraps `inner` with streaming secret redaction using `scrubber`.
+    pub fn new(inner: R, scrubber: Arc<SecretScrubber>) -> Self {
+        Self {
+            inner,
+            chunks: ChunkScrubber::new(scrubber),
+            out_buf: VecDeque::new(),
+            eof: false,
+        }
+    }
+
+    /// Converts this reader into a buffered [`ScrubbingLineReader`].
+    pub fn into_line_reader(self) -> ScrubbingLineReader<R> {
+        ScrubbingLineReader::from_scrubbing_reader(self)
     }
 
     fn flush_out_buf(&mut self, buf: &mut ReadBuf<'_>) {
@@ -251,18 +282,14 @@ impl<R: AsyncRead + Unpin> AsyncRead for ScrubbingReader<R> {
                     let filled = read_buf.filled();
                     if filled.is_empty() {
                         this.eof = true;
-                        if !this.in_buf.is_empty() {
-                            let flushed = this.scrubber.scrub_bytes(&this.in_buf);
-                            this.out_buf.extend(flushed);
-                            this.in_buf.zeroize();
-                            this.in_buf.clear();
-                        }
+                        let flushed = this.chunks.finish();
+                        this.out_buf.extend(flushed);
                         this.flush_out_buf(buf);
                         return Poll::Ready(Ok(()));
                     }
 
-                    this.in_buf.extend_from_slice(filled);
-                    this.process_in_buf();
+                    let out = this.chunks.push(filled);
+                    this.out_buf.extend(out);
                     if !this.out_buf.is_empty() {
                         this.flush_out_buf(buf);
                         return Poll::Ready(Ok(()));

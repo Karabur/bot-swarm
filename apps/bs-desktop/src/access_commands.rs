@@ -670,6 +670,84 @@ pub async fn extension_secret_delete_impl(
     extension_secret_delete_for(&state.db, secret_store_of(state), name).await
 }
 
+// --- Bot secrets ----------------------------------------------------------------------------
+
+/// Result of [`bot_secrets_list`]: names and hosts only, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotSecretsView {
+    /// `false` when no secret store is available.
+    pub available: bool,
+    pub secrets: Vec<bs_runtime::secret_admin::BotSecretView>,
+}
+
+/// A change from the Access window. `value: None` keeps the stored value.
+#[derive(Debug, Clone, Deserialize)]
+pub struct BotSecretSetInput {
+    pub name: String,
+    pub allowed_domains: Vec<String>,
+    #[serde(default)]
+    pub require_per_use_approval: bool,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+pub async fn bot_secrets_list_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+) -> Result<BotSecretsView> {
+    ensure_trusted_access_caller(caller_window_label)?;
+    let Some(store) = secret_store_of(state) else {
+        return Ok(BotSecretsView {
+            available: false,
+            secrets: Vec::new(),
+        });
+    };
+    let secrets = bs_runtime::secret_admin::list_bot_secrets(&state.db, store)
+        .await
+        .map_err(DesktopError::Access)?;
+    Ok(BotSecretsView {
+        available: true,
+        secrets,
+    })
+}
+
+pub async fn bot_secret_set_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    input: BotSecretSetInput,
+) -> Result<bs_runtime::secret_admin::BotSecretView> {
+    ensure_trusted_access_caller(caller_window_label)?;
+    let store = secret_store_of(state).ok_or(DesktopError::SecretStoreUnavailable)?;
+    bs_runtime::secret_admin::set_bot_secret(
+        &state.db,
+        store,
+        bs_runtime::secret_admin::BotSecretInput {
+            name: input.name,
+            allowed_domains: input.allowed_domains,
+            require_per_use_approval: input.require_per_use_approval,
+            note: input.note,
+            value: input.value.map(Zeroizing::new),
+        },
+        "user",
+    )
+    .await
+    .map_err(DesktopError::Access)
+}
+
+pub async fn bot_secret_delete_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    name: &str,
+) -> Result<bool> {
+    ensure_trusted_access_caller(caller_window_label)?;
+    let store = secret_store_of(state).ok_or(DesktopError::SecretStoreUnavailable)?;
+    bs_runtime::secret_admin::delete_bot_secret(&state.db, store, name, "user")
+        .await
+        .map_err(DesktopError::Access)
+}
+
 // --- Opening the window for a new request ---------------------------------------------------
 
 /// Decides when a waiting request must bring up the Access & Security window.
@@ -918,4 +996,30 @@ pub async fn extension_secret_delete(
     name: String,
 ) -> Result<bool> {
     extension_secret_delete_impl(state.inner(), window.label(), &name).await
+}
+
+#[tauri::command]
+pub async fn bot_secrets_list(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+) -> Result<BotSecretsView> {
+    bot_secrets_list_impl(state.inner(), window.label()).await
+}
+
+#[tauri::command]
+pub async fn bot_secret_set(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    input: BotSecretSetInput,
+) -> Result<bs_runtime::secret_admin::BotSecretView> {
+    bot_secret_set_impl(state.inner(), window.label(), input).await
+}
+
+#[tauri::command]
+pub async fn bot_secret_delete(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    name: String,
+) -> Result<bool> {
+    bot_secret_delete_impl(state.inner(), window.label(), &name).await
 }

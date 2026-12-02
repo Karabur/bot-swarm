@@ -17,12 +17,14 @@
 //! - Startup recovery of sessions interrupted by a restart ([`AgentRuntime::start`]).
 
 pub mod access;
+mod bot_secrets;
 pub mod config;
 pub mod executor;
 pub mod mcp_backend;
 pub mod providers;
 pub mod runtime;
 pub mod sandbox_policy;
+pub mod secret_admin;
 pub mod security_host;
 mod session_security;
 pub mod ssh_broker;

@@ -240,6 +240,10 @@ async fn run_turn(
         request.mcp_token = Some(guard.token.clone());
     }
     let (_restart_guard, mut restart_rx) = RestartGuard::register(&shared, &ctx.session_id);
+    // Every secret lease of this session (API key, Bot secrets) ends with the turn.
+    let _lease_revoker = shared.leases.as_ref().map(|leases| {
+        crate::bot_secrets::LeaseRevoker::new(Arc::clone(leases), ctx.session_id.clone())
+    });
 
     ctx.events.activity(ActivityKind::Thinking);
 
@@ -526,6 +530,9 @@ async fn plan_turn(
             shared,
             &mut request,
             bot.as_ref().map(|b| b.manifest.name.as_str()),
+            bot.as_ref()
+                .map(|b| b.manifest.allowed_secrets.as_slice())
+                .unwrap_or_default(),
         )
         .await
         .map_err(Blocked)?;
@@ -856,18 +863,29 @@ async fn plan_api(
                  Bot's `allowed_secrets`"
             )));
         }
+        crate::bot_secrets::check_secret_lease(shared, &request.principal, secret, "https")
+            .map_err(|reason| Blocked(format!("`{harness}` cannot run: {reason}")))?;
+        // Whatever hosts the user stored for it, an API key goes only to its provider.
         let policy = SecretSinkPolicy {
             allowed_domains: vec![domain.to_owned()],
             ..SecretSinkPolicy::default()
         };
-        let lease = api
-            .leases
-            .mint_lease(&request.principal.session_id, secret, policy, API_LEASE_TTL)
-            .map_err(|e| {
-                Blocked(format!(
-                    "Could not lease API key `{secret}` from the vault: {e}"
-                ))
-            })?;
+        let leases = Arc::clone(&api.leases);
+        let session_id = request.principal.session_id.clone();
+        // Provider sign-in stores API keys under the provider's own name.
+        let vault_name = secret.to_owned();
+        // Minting reads the store (the Keychain may block): keep it off the async workers.
+        let lease = tokio::task::spawn_blocking(move || {
+            leases.mint_lease(&session_id, &vault_name, policy, API_LEASE_TTL)
+        })
+        .await
+        .map_err(|e| Blocked(format!("Could not lease API key `{secret}`: {e}")))?
+        .map_err(|e| {
+            Blocked(format!(
+                "Could not lease API key `{secret}` from the vault: {e}. Sign in to `{secret}` \
+                 in {SIGN_IN_HINT}."
+            ))
+        })?;
         request.api_secret_lease = Some(lease.as_str().to_owned());
     }
 

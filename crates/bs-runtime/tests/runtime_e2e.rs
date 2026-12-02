@@ -1997,3 +1997,180 @@ scheme = "bearer"
         .contains(&"acme.sandbox.tracker".to_owned()));
     Ok(())
 }
+
+#[tokio::test]
+async fn bot_secrets_reach_the_cli_only_as_placeholders_resolved_by_the_gateway() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Every run blocks until it is cancelled, so the brokers of the turn stay up meanwhile.
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<TurnRequest>();
+    let runner = ScriptedRunner::new(Box::new(move |req, _tx, mut cancel| {
+        let seen = seen_tx.clone();
+        Box::pin(async move {
+            let _ = seen.send(req);
+            cancel.cancelled().await;
+            Err(HarnessError::Cancelled)
+        })
+    }));
+    let tmp = tempfile::tempdir()?;
+    let (paths, db, bot_workspace) = setup_db(tmp.path(), "cli:claude").await?;
+    // The Bot may use `tracker` (stored) and `missing` (never stored).
+    let mut bot = db
+        .bots()
+        .get_bot(None, &BotId::new(BOT))
+        .await?
+        .ok_or_else(|| anyhow!("no bot"))?;
+    bot.manifest.allowed_secrets = vec!["tracker".to_owned(), "missing".to_owned()];
+    db.bots().upsert_bot(&bot).await?;
+    let env = start_env_with_db(
+        tmp,
+        paths,
+        db,
+        bot_workspace,
+        EnvOptions {
+            runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+            ..EnvOptions::default()
+        },
+    )
+    .await?;
+    env.runtime.start(&env.scheduler, None, None).await?;
+
+    const VALUE: &str = "trk_live_REALSECRET_4242";
+    let store = env
+        .runtime
+        .providers()
+        .ok_or_else(|| anyhow!("no providers"))?
+        .store()
+        .clone();
+    store.put_secret("bot.tracker", Zeroizing::new(VALUE.to_owned()))?;
+    env.db
+        .vault_secrets()
+        .upsert(
+            &bs_storage::VaultSecretRecord {
+                name: "tracker".to_owned(),
+                allowed_domains: vec!["api.tracker.test".to_owned()],
+                ..bs_storage::VaultSecretRecord::default()
+            },
+            "user",
+        )
+        .await?;
+
+    // A fake tracker API that echoes the `Authorization` header it received.
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_addr = upstream.local_addr()?;
+    let (auth_tx, mut auth_rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = upstream.accept().await {
+            let mut raw = vec![0u8; 4096];
+            let n = stream.read(&mut raw).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&raw[..n]).into_owned();
+            let auth = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or_default()
+                .to_owned();
+            let _ = auth_tx.send(auth.clone());
+            let body = format!("you sent: {auth}");
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+    env.runtime
+        .set_gateway_upstream_for_tests(Some(format!("http://{upstream_addr}")));
+
+    let session = env
+        .scheduler
+        .start_background_session(BackgroundSessionRequest {
+            project_id: None,
+            bot_id: Some(BotId::new(BOT)),
+            kind: SessionKind::Task,
+            title: "secrets".to_owned(),
+            prompt: "call the tracker".to_owned(),
+            distilled_brief: None,
+            context_refs: Vec::new(),
+            workflow_id: None,
+            isolate_worktree: false,
+            trigger_provenance: None,
+        })
+        .await?;
+    let request = tokio::time::timeout(WAIT, seen_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow!("the runner did not start"))?;
+
+    // The agent gets a placeholder, the gateway base URL and a preamble; never the value.
+    let placeholder = request
+        .extra_env
+        .get("BS_SECRET_TRACKER")
+        .cloned()
+        .ok_or_else(|| anyhow!("BS_SECRET_TRACKER is not set"))?;
+    assert!(
+        placeholder.starts_with("{{BS_SECRET:bot.tracker:"),
+        "{placeholder}"
+    );
+    assert!(!request.extra_env.contains_key("BS_SECRET_MISSING"));
+    let gateway = request
+        .extra_env
+        .get("BS_SECRET_GATEWAY")
+        .cloned()
+        .ok_or_else(|| anyhow!("BS_SECRET_GATEWAY is not set"))?;
+    assert!(gateway.starts_with("http://127.0.0.1:") && gateway.ends_with("/https"));
+    assert!(request.system_preamble.contains("$BS_SECRET_TRACKER"));
+    assert!(!format!("{:?}", request.extra_env).contains(VALUE));
+    assert!(!request.system_preamble.contains(VALUE));
+
+    let address = gateway
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let base_path = gateway
+        .trim_start_matches("http://")
+        .trim_start_matches(&address)
+        .to_owned();
+    let send = |host: &'static str| {
+        let address = address.clone();
+        let base_path = base_path.clone();
+        let placeholder = placeholder.clone();
+        async move {
+            let mut stream = tokio::net::TcpStream::connect(&address).await?;
+            stream
+                .write_all(
+                    format!(
+                        "GET {base_path}/{host}/issues HTTP/1.1\r\nHost: {address}\r\n\
+                         Authorization: Bearer {placeholder}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            let mut answer = Vec::new();
+            let _ = tokio::time::timeout(WAIT, stream.read_to_end(&mut answer)).await?;
+            Ok::<String, anyhow::Error>(String::from_utf8_lossy(&answer).into_owned())
+        }
+    };
+
+    // The allowed host gets the real value; the echo comes back redacted.
+    let answer = send("api.tracker.test").await?;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(!answer.contains(VALUE), "{answer}");
+    assert!(answer.contains("<REDACTED:bot.tracker>"), "{answer}");
+    let auth = tokio::time::timeout(WAIT, auth_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow!("the upstream saw no request"))?;
+    assert_eq!(auth, format!("authorization: Bearer {VALUE}"));
+
+    // Any other host is refused before anything leaves the gateway.
+    let answer = send("evil.example.test").await?;
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert!(auth_rx.try_recv().is_err());
+
+    env.scheduler.cancel_session(&session).await?;
+    Ok(())
+}

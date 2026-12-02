@@ -16,9 +16,10 @@ use bs_sandbox::{canonicalize_best_effort, HostServices, SandboxSpec};
 use thiserror::Error;
 
 use crate::contract::{
-    host_pattern_within, AccessRequest, Applicability, BrokerSpec, Ceiling, Contribution, Decision,
-    ExtensionHost, ExtensionManifest, FsAccess, HttpRoute, NetRule, NetworkMode, PathScope,
-    SandboxExtension, SessionSecurityContext, SocketFilterPolicy, UserNotice,
+    host_matches, host_pattern_within, AccessRequest, Applicability, BrokerSpec, Ceiling,
+    Contribution, Decision, ExtensionHost, ExtensionManifest, FsAccess, HttpRoute, NetRule,
+    NetworkMode, PathScope, SandboxExtension, SessionSecurityContext, SocketFilterPolicy,
+    UserNotice,
 };
 use crate::grants::GrantSet;
 
@@ -84,6 +85,10 @@ pub struct BaseGrants {
     pub grants: GrantSet,
     /// Hosts from Settings that a session in [`NetworkMode::Proxy`] may reach without asking.
     pub egress_allowlist: Vec<String>,
+    /// Hosts that the Bot's own vault secrets may be sent to. The gateway serves each one
+    /// (with no credential of its own), so that a `{{BS_SECRET:…}}` placeholder can be
+    /// resolved there. A host that an extension already routes keeps that route.
+    pub secret_hosts: Vec<String>,
 }
 
 /// Why a rule is in the final plan: which extension (or the base) asked for it.
@@ -432,6 +437,30 @@ impl SecurityKernel {
             active.insert(id);
         }
         plan.active_extensions = active.into_iter().collect();
+
+        // --- Hosts of the Bot's own secrets ----------------------------------------------
+        for host in &base.secret_hosts {
+            if routes
+                .iter()
+                .any(|(_, route)| host_matches(&route.host, host))
+            {
+                continue;
+            }
+            note(
+                &mut plan,
+                PROVENANCE_BASE,
+                format!("gateway host {host} (Bot secret placeholders)"),
+            );
+            routes.push((
+                PROVENANCE_BASE.to_owned(),
+                HttpRoute {
+                    host: host.clone(),
+                    methods: Vec::new(),
+                    path_prefixes: Vec::new(),
+                    credential: None,
+                },
+            ));
+        }
 
         // --- The session gateway ---------------------------------------------------------
         let proxy = ctx.network == NetworkMode::Proxy;

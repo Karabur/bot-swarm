@@ -119,6 +119,8 @@
 
 ## Task `T1.5`: `direnv`-Style Config Hash-Pinning & File Watcher (`crates/bs-storage`)
 
+> **Status (2026-12-02).** Wired in both apps by `ConfigTrustMonitor` (`crates/bs-runtime/src/config_watch.rs`). It checks every Bot and Project at startup and watches their directories (not recursively). A changed `bot.toml` or `project.toml` moves the Bot or Project to `PendingConfigTrust` and unregisters it; the trusted hash restores it. The executor also checks `bot.toml` on disk before each turn. `SOUL.md` and `AGENTS.md` are not hash-pinned. `T1.6`: secret leases now call the policy gate (`SecretLeaseRequest`).
+
 - **Depends On:** `T1.4`
 - **Files to Create:**
   - `crates/bs-storage/src/config_trust.rs`

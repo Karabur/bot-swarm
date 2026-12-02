@@ -600,7 +600,7 @@ mod tests {
 
         let vault_http = Arc::new(VaultHttpClient::new(
             leases,
-            Arc::clone(&scrubber),
+            scrubber.clone(),
             transport.clone(),
         ));
         let mcp_backend = Arc::new(MockMcpBackend::default());
@@ -765,7 +765,7 @@ mod tests {
         let openai_runner = ApiAgentRunner::new(
             Arc::new(VaultHttpClient::new(
                 Arc::clone(&leases),
-                Arc::clone(&scrubber),
+                scrubber.clone(),
                 openai_transport.clone(),
             )),
             Arc::new(AllowAllPolicy),
@@ -813,7 +813,7 @@ mod tests {
         let gemini_runner = ApiAgentRunner::new(
             Arc::new(VaultHttpClient::new(
                 leases,
-                Arc::clone(&scrubber),
+                scrubber.clone(),
                 gemini_transport.clone(),
             )),
             Arc::new(AllowAllPolicy),

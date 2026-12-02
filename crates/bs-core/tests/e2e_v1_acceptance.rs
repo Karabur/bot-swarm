@@ -718,7 +718,7 @@ async fn e2e_zero_secret_leak_across_gateway_scrubber_and_upstream_pr_diff() -> 
     });
     let vault_http = Arc::new(VaultHttpClient::new(
         leases,
-        Arc::clone(&scrubber),
+        scrubber.clone(),
         transport.clone(),
     ));
     let gw_state = CredentialGatewayState::new(vault_http, Arc::clone(&scrubber));

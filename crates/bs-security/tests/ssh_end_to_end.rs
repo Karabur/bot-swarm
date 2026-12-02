@@ -428,6 +428,7 @@ async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
                 token: endpoint.token.clone(),
                 routes: Vec::new(),
                 egress: Some(Arc::clone(&egress) as Arc<dyn EgressAuthorizer>),
+                secret_leases: None,
             },
         )?;
         let mut proxy_spec = SandboxSpec::new(&workspace);

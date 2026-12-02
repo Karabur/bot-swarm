@@ -76,6 +76,9 @@ pub enum HeadlessCommand {
     /// Show or change the security layer: `security show | extension <id> <on|off|default> |
     /// network <open|proxy> | allow-host <host> | disallow-host <host>`.
     Security(crate::security_cmd::SecurityArgs),
+    /// Manage Bot secrets (API tokens a Bot may use without seeing them): `secret list | set
+    /// <name> --host <host> | delete <name>`. Needs the running daemon with an unsealed vault.
+    Secret(crate::secret_cmd::SecretArgs),
     /// Internal stdio-to-UDS MCP bridge spawned by CLI agent harnesses.
     InternalMcpStdio,
     /// Internal SUDO_ASKPASS client helper querying the ephemeral Core askpass socket.
@@ -411,6 +414,10 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
         HeadlessCommand::Sandbox(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
             crate::sandbox_cmd::run_sandbox_command(&home, args.command).await
+        }
+        HeadlessCommand::Secret(args) => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            crate::secret_cmd::run_secret_command(&home, args.command).await
         }
         HeadlessCommand::Access(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;

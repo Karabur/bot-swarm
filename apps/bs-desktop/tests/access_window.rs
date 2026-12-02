@@ -1064,3 +1064,79 @@ async fn extension_secrets_are_stored_under_their_own_prefix_and_never_returned(
         .all(|log| !log.details.to_string().contains(value) && !log.target.contains(value)));
     Ok(())
 }
+
+#[tokio::test]
+async fn bot_secrets_are_managed_only_from_the_access_window_and_never_returned() -> Result<()> {
+    use bs_desktop::access_commands::{
+        bot_secret_delete_impl, bot_secret_set_impl, bot_secrets_list_impl, BotSecretSetInput,
+    };
+    let tmp = TempDir::new()?;
+    let state = new_state(&tmp).await?;
+    let win = TRUSTED_WINDOW_ACCESS;
+    let value = "sk_live_bot_secret_0123456789";
+    let input = |value: Option<&str>, hosts: &[&str]| BotSecretSetInput {
+        name: "stripe".to_owned(),
+        allowed_domains: hosts.iter().map(|h| (*h).to_owned()).collect(),
+        require_per_use_approval: false,
+        note: String::new(),
+        value: value.map(ToOwned::to_owned),
+    };
+
+    for label in ["main-skin", TRUSTED_WINDOW_SETTINGS, "core-approval"] {
+        assert!(is_untrusted(
+            &bot_secrets_list_impl(&state, label).await.unwrap_err()
+        ));
+        assert!(is_untrusted(
+            &bot_secret_set_impl(&state, label, input(Some(value), &["api.stripe.com"]))
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_untrusted(
+            &bot_secret_delete_impl(&state, label, "stripe")
+                .await
+                .unwrap_err()
+        ));
+    }
+
+    // A new secret needs a value and a host.
+    assert!(
+        bot_secret_set_impl(&state, win, input(None, &["api.stripe.com"]))
+            .await
+            .is_err()
+    );
+    assert!(bot_secret_set_impl(&state, win, input(Some(value), &[]))
+        .await
+        .is_err());
+
+    let saved = bot_secret_set_impl(&state, win, input(Some(value), &["API.stripe.com"])).await?;
+    assert!(saved.stored);
+    assert_eq!(saved.allowed_domains, vec!["api.stripe.com".to_owned()]);
+    assert_eq!(
+        state.providers.store().get_secret("bot.stripe")?.as_str(),
+        value
+    );
+    // The stored value is scrubbed from what the app shows.
+    assert_eq!(
+        state.scrubber.current().scrub_str(&format!("echo {value}")),
+        "echo <REDACTED:bot.stripe>"
+    );
+
+    // New hosts without a value keep the value.
+    bot_secret_set_impl(
+        &state,
+        win,
+        input(None, &["api.stripe.com", "files.stripe.com"]),
+    )
+    .await?;
+    let view = bot_secrets_list_impl(&state, win).await?;
+    assert!(view.available);
+    assert_eq!(view.secrets.len(), 1);
+    assert_eq!(view.secrets[0].allowed_domains.len(), 2);
+    assert!(!serde_json::to_string(&view)?.contains(value));
+
+    assert!(bot_secret_delete_impl(&state, win, "stripe").await?);
+    assert!(!bot_secret_delete_impl(&state, win, "stripe").await?);
+    assert!(state.providers.store().get_secret("bot.stripe").is_err());
+    assert!(bot_secrets_list_impl(&state, win).await?.secrets.is_empty());
+    Ok(())
+}

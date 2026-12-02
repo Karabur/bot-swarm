@@ -346,6 +346,29 @@
     </form>
   </section>
 
+  <!-- 8. Bot secrets -->
+  <section>
+    <h2>Bot secrets</h2>
+    <div class="sub">An API token or password that a Bot may use without seeing it. A Bot can use a secret only
+      when its <span class="mono">bot.toml</span> lists the name in <span class="mono">allowed_secrets</span>. The
+      Bot gets a placeholder, and Bot Swarm puts in the real value only for requests to the hosts you list here.
+      To change the hosts, save the same name again with the value left empty.</div>
+    <div id="bot-secrets-unavailable" class="result deny" hidden>
+      No secret store is available on this computer.
+    </div>
+    <div id="bot-secrets"></div>
+    <form id="bot-secret-form" class="row" autocomplete="off">
+      <input id="bot-secret-name" type="text" placeholder="Name, for example stripe" spellcheck="false"
+        aria-label="Secret name">
+      <input id="bot-secret-hosts" type="text" placeholder="Hosts, for example api.stripe.com" spellcheck="false"
+        aria-label="Hosts that may receive the secret, separated by commas">
+      <input id="bot-secret-value" type="password" placeholder="Secret value" autocomplete="off" spellcheck="false"
+        aria-label="Secret value">
+      <button type="submit" class="primary">Save secret</button>
+      <span id="bot-secret-status" class="status"></span>
+    </form>
+  </section>
+
   <div id="status" class="status">Loading…</div>
 
   <script>
@@ -1171,6 +1194,72 @@
       }
     });
 
+    // ---- 8. Bot secrets ----------------------------------------------------------------------
+
+    async function loadBotSecrets() {
+      const view = await invoke("bot_secrets_list");
+      const list = $("bot-secrets");
+      list.replaceChildren();
+      $("bot-secrets-unavailable").hidden = view.available;
+      $("bot-secret-form").hidden = !view.available;
+      for (const secret of view.secrets || []) {
+        const box = el("div", null, "item");
+        const row = el("div", null, "row");
+        row.appendChild(el("span", secret.name, "name"));
+        row.appendChild(el("span", (secret.allowed_domains || []).join(", "), "mono"));
+        if (!secret.stored) {
+          row.appendChild(el("span", "No value stored. Save it again with a value.", "status error"));
+        }
+        const rowStatus = el("span", null, "status");
+        const remove = el("button", "Delete secret", "danger");
+        remove.type = "button";
+        confirmThenRun(
+          remove,
+          "Confirm: delete secret",
+          "Bots that use this secret can no longer use it.",
+          rowStatus,
+          async () => {
+            try {
+              await invoke("bot_secret_delete", { name: secret.name });
+              await loadBotSecrets();
+            } catch (err) {
+              setStatus(rowStatus, "Error: " + String(err), "error");
+            }
+          },
+        );
+        row.append(remove, rowStatus);
+        box.appendChild(row);
+        list.appendChild(box);
+      }
+    }
+
+    $("bot-secret-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const nameInput = $("bot-secret-name");
+      const hostsInput = $("bot-secret-hosts");
+      const valueInput = $("bot-secret-value");
+      const name = nameInput.value.trim();
+      const hosts = hostsInput.value.split(",").map((h) => h.trim()).filter((h) => h);
+      // The value leaves the page only in this call. The field is emptied at once.
+      const value = valueInput.value;
+      valueInput.value = "";
+      if (!name || hosts.length === 0) {
+        setStatus($("bot-secret-status"), "Type a name and at least one host.", "error");
+        return;
+      }
+      try {
+        await invoke("bot_secret_set", {
+          input: { name, allowed_domains: hosts, value: value ? value : null },
+        });
+        nameInput.value = "";
+        hostsInput.value = "";
+        setStatus($("bot-secret-status"), "Secret saved.");
+        await loadBotSecrets();
+      } catch (err) {
+        setStatus($("bot-secret-status"), "Error: " + String(err), "error");
+      }
+    });
+
     // ---- Start ---------------------------------------------------------------------------
 
     async function start() {
@@ -1186,6 +1275,7 @@
         loadSettings().then(loadAgentKeys),
         loadTokens(),
         loadExtensionSecrets(),
+        loadBotSecrets(),
       ]);
       const failed = results.find((result) => result.status === "rejected");
       if (failed) {

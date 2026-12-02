@@ -18,6 +18,10 @@ pub use config_trust::{
 pub use db::StorageDb;
 pub use error::{Result, StorageError};
 pub use repos::{
+    bot_secret_vault_name, normalize_secret_domain, validate_bot_secret_name, VaultSecretRecord,
+    VaultSecretsRepo, BOT_SECRET_NAME_PREFIX,
+};
+pub use repos::{
     default_user_deny_seed, normalize_deny_path, AuditLogQuery, AuditLogRecord, AuditRepo,
     BotRecord, BotsRepo, ChangeRequestRecord, ChangeRequestStatus, DefaultDenyEntry, DenyUpsert,
     GroupChatRepo, GroupMessageRecord, NewAuditLog, NewSessionEvent, PackageSnapshotRecord,

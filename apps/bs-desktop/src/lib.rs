@@ -337,6 +337,9 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             access_commands::extension_secrets_list,
             access_commands::extension_secret_set,
             access_commands::extension_secret_delete,
+            access_commands::bot_secrets_list,
+            access_commands::bot_secret_set,
+            access_commands::bot_secret_delete,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main-skin" {

@@ -33,8 +33,8 @@ use bs_storage::{
     StoredTrustStatus,
 };
 use bs_vault::{
-    EncryptedFileVault, ReqwestTransport, SecretLeaseManager, SecretScrubber, SecretStore,
-    VaultHttpClient,
+    EncryptedFileVault, ReqwestTransport, ScrubberSource, SecretLeaseManager, SecretStore,
+    TrackedSecretStore, VaultHttpClient,
 };
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -90,24 +90,20 @@ fn build_headless_agent_runtime(
     db: &StorageDb,
     world_hub: &Arc<WorldHub>,
     policy_gate: &Arc<dyn PolicyGate>,
-    vault: &Arc<EncryptedFileVault>,
+    store: &Arc<TrackedSecretStore>,
     providers: Arc<ProviderAuth>,
 ) -> AgentRuntime {
-    let scrub_vault = Arc::clone(vault);
-    let scrubber: ScrubberProvider = Arc::new(move || {
-        // Rebuilt per turn so newly unlocked/added secrets are scrubbed; empty while locked.
-        Arc::new(
-            SecretScrubber::from_store(scrub_vault.as_ref())
-                .unwrap_or_else(|_| SecretScrubber::empty()),
-        )
-    });
+    // Rebuilt after a change or an unseal; empty while the vault is sealed.
+    let scrub_store = Arc::clone(store);
+    let scrubber: ScrubberProvider = Arc::new(move || scrub_store.scrubber());
     let api = ReqwestTransport::new().ok().map(|transport| {
-        let store: Arc<dyn SecretStore> = Arc::clone(vault) as Arc<dyn SecretStore>;
-        let leases = Arc::new(SecretLeaseManager::new(store));
+        let leases = Arc::new(SecretLeaseManager::new(
+            Arc::clone(store) as Arc<dyn SecretStore>
+        ));
         ApiHarnessDeps {
             http_client: Arc::new(VaultHttpClient::new(
                 Arc::clone(&leases),
-                scrubber(),
+                Arc::clone(store) as Arc<dyn ScrubberSource>,
                 Arc::new(transport),
             )),
             leases,
@@ -133,12 +129,11 @@ fn build_headless_agent_runtime(
 fn build_headless_providers(
     config: &RuntimeConfig,
     db: &StorageDb,
-    vault: &Arc<EncryptedFileVault>,
+    store: &Arc<TrackedSecretStore>,
 ) -> Arc<ProviderAuth> {
-    let store: Arc<dyn SecretStore> = Arc::clone(vault) as Arc<dyn SecretStore>;
     let providers = ProviderAuth::new(
         ProviderAuthConfig::new(&config.bot_swarm_home, config.search_path.clone()),
-        store,
+        Arc::clone(store) as Arc<dyn SecretStore>,
     )
     .with_audit(db.clone());
     if let Err(err) = providers.ensure_dirs() {
@@ -245,14 +240,18 @@ impl HeadlessNodeRuntime {
 
         let policy_gate: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
         let runtime_config = RuntimeConfig::for_app_paths(&paths);
-        let providers = build_headless_providers(&runtime_config, &db, &vault);
+        // Every writer uses this one store, so the scrubber hears about every change.
+        let secret_store = Arc::new(TrackedSecretStore::new(
+            Arc::clone(&vault) as Arc<dyn SecretStore>
+        ));
+        let providers = build_headless_providers(&runtime_config, &db, &secret_store);
         let agent_runtime = build_headless_agent_runtime(
             runtime_config,
             &node_id,
             &db,
             &world_hub,
             &policy_gate,
-            &vault,
+            &secret_store,
             Arc::clone(&providers),
         );
         // Embedding hosts and integration tests may replace the production executor.

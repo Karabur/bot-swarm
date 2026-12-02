@@ -18,7 +18,7 @@ use bs_security::{
 use bs_storage::StorageDb;
 use bs_vault::{
     basic_authorization, bearer_authorization, token_authorization, EgressAuthorizer, EgressFuture,
-    GatewayRoute, SessionGateway, SessionGatewayConfig, USER_GH_LOGIN_SECRET,
+    GatewayRoute, GatewaySecretLeases, SessionGateway, SessionGatewayConfig, USER_GH_LOGIN_SECRET,
 };
 use zeroize::Zeroizing;
 
@@ -93,6 +93,7 @@ pub(crate) async fn apply_security_layer(
     shared: &Arc<RuntimeShared>,
     request: &mut TurnRequest,
     bot_name: Option<&str>,
+    allowed_secrets: &[String],
 ) -> Result<SecuredTurn, String> {
     let config = &shared.config;
     let session_id = request.principal.session_id.clone();
@@ -134,6 +135,10 @@ pub(crate) async fn apply_security_layer(
         .write()
         .unwrap_or_else(|p| p.into_inner()) = settings.linked_ssh_keys.clone();
 
+    // The Bot's own vault secrets: leases now, placeholders for the agent, hosts for the gateway.
+    let turn_secrets =
+        crate::bot_secrets::prepare_turn_secrets(shared, &request.principal, allowed_secrets).await;
+
     let socket_dir = session_socket_dir(&config.bot_swarm_home, session_id.as_str());
     // The gateway's TCP door. Core binds it now, so the port is known before the plan is made
     // and no other process can take it in between.
@@ -174,6 +179,7 @@ pub(crate) async fn apply_security_layer(
         core_sockets: config.mcp_socket_path.iter().cloned().collect(),
         grants,
         egress_allowlist: settings.egress_allowlist.clone(),
+        secret_hosts: turn_secrets.hosts.clone(),
     };
     let subject = AccessSubject::new(
         session_id.clone(),
@@ -186,6 +192,7 @@ pub(crate) async fn apply_security_layer(
     // off the async workers.
     let worker = Arc::clone(shared);
     let runtime = tokio::runtime::Handle::current();
+    let gateway_leases = turn_secrets.gateway_leases.clone();
     let (plan, guards) = tokio::task::spawn_blocking(move || {
         let plan = worker
             .security
@@ -198,6 +205,7 @@ pub(crate) async fn apply_security_layer(
             tcp_listener,
             &subject,
             ask_before_new_ssh_host,
+            gateway_leases,
         )?;
         Ok::<_, String>((plan, guards))
     })
@@ -223,8 +231,13 @@ pub(crate) async fn apply_security_layer(
         network,
         preamble,
         notices,
+        brokers,
         ..
     } = plan;
+    let gateway_endpoint = brokers.iter().find_map(|broker| match broker {
+        BrokerSpec::HttpGateway { endpoint, .. } => Some(endpoint.clone()),
+        _ => None,
+    });
     request.extra_readable_paths = dedup_paths(readable);
     request.extra_writable_paths = dedup_paths(writable);
     request.denied_paths = dedup_paths(denied);
@@ -232,12 +245,42 @@ pub(crate) async fn apply_security_layer(
     request.unix_socket_connect = dedup_paths(unix_socket_connect);
     request.unix_socket_dirs = dedup_paths(unix_socket_dirs);
     request.extra_env = env.into_iter().collect();
+    let mut notices: Vec<String> = notices.into_iter().map(|notice| notice.text).collect();
+    notices.extend(turn_secrets.notices.iter().cloned());
+    let mut secrets_text = None;
+    match gateway_endpoint {
+        Some(endpoint) if turn_secrets.gateway_leases.is_some() => {
+            // Placeholders are not secrets: the gateway resolves them only for allowed hosts.
+            for (name, placeholder) in &turn_secrets.env {
+                request.extra_env.insert(name.clone(), placeholder.clone());
+            }
+            request.extra_env.insert(
+                crate::bot_secrets::ENV_SECRET_GATEWAY.to_owned(),
+                format!(
+                    "http://127.0.0.1:{}/{}/https",
+                    endpoint.port, endpoint.token
+                ),
+            );
+            secrets_text = crate::bot_secrets::preamble(&turn_secrets);
+        }
+        _ if !turn_secrets.usable.is_empty() => notices.push(
+            "The Bot's secrets are not available in this session: no session gateway runs."
+                .to_owned(),
+        ),
+        _ => {}
+    }
     request.local_network_only = network == NetworkMode::Proxy;
     // The plan's environment is complete: nothing is inherited from the app's own environment.
     request.clear_env = true;
     request.env_remove.clear();
 
     let mut sandbox_text = preamble;
+    if let Some(text) = secrets_text {
+        if !sandbox_text.is_empty() {
+            sandbox_text.push_str("\n\n");
+        }
+        sandbox_text.push_str(&text);
+    }
     if shared.mcp_server().is_some() {
         if !sandbox_text.is_empty() {
             sandbox_text.push_str("\n\n");
@@ -256,10 +299,7 @@ pub(crate) async fn apply_security_layer(
         request.system_preamble.push_str("## Sandbox\n");
         request.system_preamble.push_str(&sandbox_text);
     }
-    Ok(SecuredTurn {
-        guards,
-        notices: notices.into_iter().map(|notice| notice.text).collect(),
-    })
+    Ok(SecuredTurn { guards, notices })
 }
 
 /// Reads the value of one secret reference for a broker.
@@ -347,6 +387,7 @@ fn start_brokers(
     tcp_listener: std::net::TcpListener,
     subject: &AccessSubject,
     ask_before_new_ssh_host: bool,
+    secret_leases: Option<GatewaySecretLeases>,
 ) -> Result<Vec<TurnGuard>, String> {
     let mut guards: Vec<TurnGuard> = Vec::new();
     let mut tcp_listener = Some(tcp_listener);
@@ -395,6 +436,7 @@ fn start_brokers(
                         token: endpoint.token.clone(),
                         routes,
                         egress,
+                        secret_leases: secret_leases.clone(),
                     },
                 )
                 .map_err(|e| format!("Could not start the session gateway: {e}"))?;

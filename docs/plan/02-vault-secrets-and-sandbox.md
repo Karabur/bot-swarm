@@ -4,6 +4,14 @@
 > **Milestone:** `v1.0-mac` (Security & Isolation Foundation)
 > **Satisfies:** `SEC-U2`, `SEC-U3`, `SEC-S1`, `SEC-S2`, `FR-S13` (worktrees), `RES-2` (`nono` spike).
 
+> **Status (2026-12-02).** All six tasks are wired into both apps, with these differences from the text below:
+> - **T2.1.** Bot secret metadata (sink policy) is in `state.db` (`vault_secrets`, migration 005). Bot secret values are in the store under `bot.<name>`; provider API keys keep their provider names. The Keychain store lists its items through the Security framework, so names written by an earlier app run are listed too. Leases end when the turn ends (`LeaseRevoker`).
+> - **T2.2.** Both apps use one `TrackedSecretStore`. Its scrubber is rebuilt after every write and after an unseal, so secrets added while the app runs are scrubbed too. `VaultHttpClient` reads the scrubber on every request.
+> - **T2.3.** There is no second gateway. Bot secrets go through the Phase 10 session gateway (`/<token>/https/<host>/…`). It replaces `{{BS_SECRET:…}}` in headers and the query string, refuses other hosts with 403, and scrubs the answer. `CredentialGatewayServer` stays a library part.
+> - **T2.4.** Not usable for sandboxed agents. Seatbelt refuses to start a setuid program (`sudo`) even with `(allow default)`, and Landlock sets `no_new_privs`. The askpass broker stays a library part. Secrets with `require_per_use_approval` are not given to CLI sessions yet.
+> - **T2.5.** `BOT_SWARM_SANDBOX_BACKEND=separate_user` selects the separate-user runner. It refuses every spec the security kernel builds today (deny list, network modes, socket rules), so it fails closed.
+> - **T2.6.** The desktop app rebuilds a task worktree from the saved session branch, like the headless daemon.
+
 ---
 
 ## Task `T2.1`: `SecretStore` Trait, macOS Keychain Backend, & Ephemeral Lease Manager (`crates/bs-vault`)

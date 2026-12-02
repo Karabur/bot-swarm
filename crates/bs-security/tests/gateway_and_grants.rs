@@ -638,6 +638,7 @@ async fn gh_git_and_the_proxy_work_under_seatbelt_through_the_gateway() -> Resul
             token: gateway_endpoint.token.clone(),
             routes,
             egress: Some(Arc::new(OnlyLocalhost)),
+            secret_leases: None,
         },
     )?;
 

@@ -547,7 +547,7 @@ mod tests {
 
         let client = Arc::new(VaultHttpClient::new(
             leases,
-            Arc::clone(&scrubber),
+            scrubber.clone(),
             Arc::new(MockLinearTransport {
                 expected_key: raw_api_key.to_owned(),
             }),

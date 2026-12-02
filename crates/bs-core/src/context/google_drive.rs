@@ -451,7 +451,7 @@ mod tests {
         let transport = Arc::new(MockGoogleDriveTransport::new(raw_oauth));
         let client = Arc::new(VaultHttpClient::new(
             leases,
-            Arc::clone(&scrubber),
+            scrubber.clone(),
             transport.clone(),
         ));
 
