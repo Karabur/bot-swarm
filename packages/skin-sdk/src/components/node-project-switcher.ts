@@ -38,7 +38,7 @@ const EXTRA_CSS = `
   transition: background 120ms ease, color 120ms ease;
 }
 .bs-icon-btn:hover {
-  background: rgba(255, 255, 255, 0.07);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.07);
   color: var(--bs-text, #eceff4);
 }
 .bs-proj-list {
@@ -66,11 +66,11 @@ const EXTRA_CSS = `
   transition: background 120ms ease, color 120ms ease;
 }
 .bs-proj-row:hover {
-  background: rgba(255, 255, 255, 0.04);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04);
   color: var(--bs-text, #eceff4);
 }
 .bs-proj-row[data-active="true"] {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.08);
   color: var(--bs-text, #eceff4);
 }
 .bs-proj-title {
@@ -86,7 +86,7 @@ const EXTRA_CSS = `
   width: 16px;
   height: 16px;
   border-radius: 4px;
-  background: rgba(94, 139, 255, 0.18);
+  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.18);
   color: var(--bs-accent, #5e8bff);
   font-size: 10px;
   font-weight: 700;
@@ -116,7 +116,7 @@ const EXTRA_CSS = `
   cursor: pointer;
 }
 .bs-node-chip[data-single="false"][data-active="true"] {
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.06);
   border-color: var(--bs-border, rgba(255, 255, 255, 0.07));
   color: var(--bs-text, #eceff4);
 }

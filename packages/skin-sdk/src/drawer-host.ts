@@ -14,7 +14,7 @@ const EXTRA_CSS = `
 .bs-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(5, 7, 11, 0.58);
+  background: var(--bs-overlay, rgba(5, 7, 11, 0.58));
   display: flex;
   justify-content: flex-end;
   z-index: 9999;

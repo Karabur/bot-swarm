@@ -39,11 +39,11 @@ const EXTRA_CSS = `
   transition: background 120ms ease, color 120ms ease;
 }
 .bs-nav-item:hover {
-  background: rgba(255, 255, 255, 0.04);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04);
   color: var(--bs-text, #eceff4);
 }
 .bs-nav-item[data-selected="true"] {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.08);
   color: var(--bs-text, #eceff4);
 }
 .bs-nav-left {
@@ -92,7 +92,7 @@ const EXTRA_CSS = `
   border-radius: 999px;
   font-size: 10.5px;
   font-weight: 600;
-  background: rgba(94, 139, 255, 0.18);
+  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.18);
   color: var(--bs-accent, #5e8bff);
 }
 .bs-count-pill[data-session-count="0"] {

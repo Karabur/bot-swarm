@@ -38,7 +38,7 @@ const EXTRA_CSS = `
   padding: 9px 10px;
   border-radius: 8px;
   border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.07));
-  background: rgba(255, 255, 255, 0.03);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.03);
   cursor: pointer;
   width: 100%;
   text-align: left;
@@ -47,7 +47,7 @@ const EXTRA_CSS = `
   transition: background 120ms ease, border-color 120ms ease;
 }
 .bs-session-card:hover {
-  background: rgba(255, 255, 255, 0.055);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.055);
 }
 .bs-session-card[data-selected="true"] {
   border-color: var(--bs-accent, #5e8bff);
@@ -79,7 +79,7 @@ const EXTRA_CSS = `
 }
 .bs-inline-btn {
   appearance: none;
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.06);
   border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
   color: var(--bs-text-muted, #8b95a7);
   border-radius: 5px;
@@ -92,14 +92,14 @@ const EXTRA_CSS = `
   color: var(--bs-text, #eceff4);
 }
 .bs-inline-merge {
-  background: rgba(62, 207, 142, 0.16);
-  border-color: rgba(62, 207, 142, 0.35);
+  background: rgba(var(--bs-success-rgb, 62, 207, 142), 0.16);
+  border-color: rgba(var(--bs-success-rgb, 62, 207, 142), 0.35);
   color: var(--bs-success, #3ecf8e);
 }
 .bs-progress-track {
   height: 3px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.07);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.07);
   overflow: hidden;
 }
 .bs-progress-fill {

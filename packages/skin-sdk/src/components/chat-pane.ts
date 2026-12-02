@@ -79,8 +79,8 @@ const EXTRA_CSS = `
   width: 40px;
   height: 40px;
   border-radius: 11px;
-  background: rgba(94, 139, 255, 0.14);
-  border: 1px solid rgba(94, 139, 255, 0.28);
+  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.14);
+  border: 1px solid rgba(var(--bs-accent-rgb, 94, 139, 255), 0.28);
   color: var(--bs-accent, #5e8bff);
   display: inline-flex;
   align-items: center;
@@ -109,7 +109,7 @@ const EXTRA_CSS = `
 }
 .bs-starter-chip {
   appearance: none;
-  background: rgba(255, 255, 255, 0.035);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.035);
   border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
   color: var(--bs-text, #eceff4);
   border-radius: 999px;
@@ -120,7 +120,7 @@ const EXTRA_CSS = `
   transition: background 120ms ease, border-color 120ms ease;
 }
 .bs-starter-chip:hover {
-  background: rgba(255, 255, 255, 0.07);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.07);
   border-color: var(--bs-border-strong, rgba(255, 255, 255, 0.16));
 }
 .bs-msg {
@@ -132,13 +132,13 @@ const EXTRA_CSS = `
   transition: background 120ms ease;
 }
 .bs-msg:hover {
-  background: rgba(255, 255, 255, 0.025);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.025);
 }
 .bs-msg[data-sender-kind="user"] {
   align-self: flex-end;
   max-width: 85%;
-  background: rgba(94, 139, 255, 0.13);
-  border-color: rgba(94, 139, 255, 0.24);
+  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.13);
+  border-color: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.24);
 }
 .bs-msg-head {
   display: flex;
@@ -172,7 +172,7 @@ const EXTRA_CSS = `
 }
 .bs-ghost-action {
   appearance: none;
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.05);
   border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
   color: var(--bs-text-muted, #8b95a7);
   border-radius: 6px;
@@ -190,7 +190,7 @@ const EXTRA_CSS = `
   padding: 10px 12px;
   border-radius: 8px;
   border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
-  background: rgba(255, 255, 255, 0.03);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.03);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -218,8 +218,8 @@ const EXTRA_CSS = `
   transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 .bs-composer-box:focus-within {
-  border-color: rgba(94, 139, 255, 0.55);
-  box-shadow: 0 0 0 3px rgba(94, 139, 255, 0.12);
+  border-color: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.55);
+  box-shadow: 0 0 0 3px rgba(var(--bs-accent-rgb, 94, 139, 255), 0.12);
 }
 .bs-composer-input {
   width: 100%;
@@ -252,7 +252,7 @@ const EXTRA_CSS = `
 }
 .bs-mention-pill {
   appearance: none;
-  background: rgba(255, 255, 255, 0.04);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04);
   border: 1px solid transparent;
   color: var(--bs-text-muted, #8b95a7);
   border-radius: 999px;
@@ -262,7 +262,7 @@ const EXTRA_CSS = `
   cursor: pointer;
 }
 .bs-mention-pill:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.08);
   color: var(--bs-text, #eceff4);
 }
 .bs-composer-actions {
@@ -284,7 +284,7 @@ const EXTRA_CSS = `
 }
 .bs-task-shortcut-btn:hover {
   color: var(--bs-text, #eceff4);
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.05);
   border-color: var(--bs-border-strong, rgba(255, 255, 255, 0.16));
 }
 .bs-send-btn {

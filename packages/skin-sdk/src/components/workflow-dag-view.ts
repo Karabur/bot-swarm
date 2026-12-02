@@ -231,6 +231,7 @@ export class BsWorkflowDagView extends BsElement {
           height: nodeH,
           rx: 8,
           fill: "#171a23",
+          style: "fill: var(--bs-surface, #171a23)",
           stroke,
           "stroke-width": step.status === "running" ? 2.2 : 1.5,
         }),

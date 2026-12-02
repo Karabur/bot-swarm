@@ -5,13 +5,23 @@
   <title>Bot Swarm — Command Palette</title>
   <style>
     :root {
-      color-scheme: dark;
-      --bg: #10141f;
-      --panel: #171d2c;
-      --border: #2a344a;
-      --text: #eef2fa;
-      --muted: #8f9db6;
-      --accent: #4f8cff;
+      color-scheme: light dark;
+      --bg: #f5f6f8;
+      --panel: #ffffff;
+      --border: #d9dee7;
+      --text: #1b2230;
+      --muted: #5d6b82;
+      --accent: #2f6fe4;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #10141f;
+        --panel: #171d2c;
+        --border: #2a344a;
+        --text: #eef2fa;
+        --muted: #8f9db6;
+        --accent: #4f8cff;
+      }
     }
     * { box-sizing: border-box; }
     body {

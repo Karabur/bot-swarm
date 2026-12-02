@@ -1,5 +1,70 @@
-:root,
+/*
+ * Bot Swarm Skin SDK theme tokens.
+ *
+ * Light is the default. Dark applies when the OS appearance is dark.
+ * A skin can pin one theme with <html data-bs-theme="light|dark">.
+ *
+ * Every selector here is wrapped in :where() (zero specificity), so a skin's
+ * own `:root { --bs-…: … }` palette always wins over these defaults.
+ *
+ * The *-rgb tokens are bare "r, g, b" triplets for translucent fills:
+ *   background: rgba(var(--bs-tint-rgb), 0.05);
+ * --bs-tint-rgb is the overlay color for hover and track fills (white on
+ * dark, near-black on light).
+ */
+:where(:root),
 :host {
+  color-scheme: light dark;
+  --bs-bg: #f3f4f7;
+  --bs-canvas: #fafbfc;
+  --bs-surface: #ffffff;
+  --bs-surface-elevated: #eef0f4;
+  --bs-border: rgba(15, 23, 42, 0.09);
+  --bs-border-strong: rgba(15, 23, 42, 0.16);
+  --bs-text: #1b1f27;
+  --bs-text-muted: #5f6b7d;
+  --bs-accent: #3d6ef5;
+  --bs-success: #1f9d63;
+  --bs-warning: #c27c0e;
+  --bs-danger: #d93c3c;
+  --bs-tint-rgb: 15, 23, 42;
+  --bs-accent-rgb: 61, 110, 245;
+  --bs-success-rgb: 31, 157, 99;
+  --bs-overlay: rgba(15, 23, 42, 0.32);
+  --bs-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  --bs-font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --bs-radius: 8px;
+  --bs-border-radius: var(--bs-radius);
+}
+
+@media (prefers-color-scheme: dark) {
+  :where(:root:not([data-bs-theme="light"])),
+  :host {
+    --bs-bg: #111318;
+    --bs-canvas: #151820;
+    --bs-surface: #1a1e28;
+    --bs-surface-elevated: #212633;
+    --bs-border: rgba(255, 255, 255, 0.07);
+    --bs-border-strong: rgba(255, 255, 255, 0.13);
+    --bs-text: #eceff4;
+    --bs-text-muted: #8b95a7;
+    --bs-accent: #5e8bff;
+    --bs-success: #3ecf8e;
+    --bs-warning: #f5a623;
+    --bs-danger: #f05a5a;
+    --bs-tint-rgb: 255, 255, 255;
+    --bs-accent-rgb: 94, 139, 255;
+    --bs-success-rgb: 62, 207, 142;
+    --bs-overlay: rgba(5, 7, 11, 0.58);
+  }
+}
+
+:where(:root[data-bs-theme="light"]) {
+  color-scheme: light;
+}
+
+:where(:root[data-bs-theme="dark"]) {
+  color-scheme: dark;
   --bs-bg: #111318;
   --bs-canvas: #151820;
   --bs-surface: #1a1e28;
@@ -12,8 +77,8 @@
   --bs-success: #3ecf8e;
   --bs-warning: #f5a623;
   --bs-danger: #f05a5a;
-  --bs-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
-  --bs-font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  --bs-radius: 8px;
-  --bs-border-radius: var(--bs-radius);
+  --bs-tint-rgb: 255, 255, 255;
+  --bs-accent-rgb: 94, 139, 255;
+  --bs-success-rgb: 62, 207, 142;
+  --bs-overlay: rgba(5, 7, 11, 0.58);
 }
