@@ -66,6 +66,7 @@ Bot Swarm assumes that every agent can be tricked, and it limits what a tricked 
 - We do not block prompt injection. We limit the damage. The policy hooks allow everything in v1.
 - Inside the box, the CLI agent has full access. The kernel sandbox is the only guard; that is the design.
 - "No data leaves" is true only in proxy network mode. Open mode exists.
+- The allowlist is per host. A Bot can still send what it knows to a host you already allowed (see the case above).
 - "Never uses your credentials" is not absolute: you can choose to link your own `gh` login or SSH keys (opt-in, audited).
 - Loopback stays open in proxy mode, so Bots can test their own servers.
 - Containers that a Bot starts have their own network path and skip the session's egress rules.
