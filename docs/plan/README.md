@@ -42,6 +42,7 @@ flowchart TD
 | [`07-skins-and-macos-v1-release.md`](./07-skins-and-macos-v1-release.md) | **`v1.0-mac`** | `T7.1`–`T7.5` | Default `skin-classic-dashboard` (100% SDK), `skin-iron-hud` (transparent polygon click-through), `skin-rpg-islands` (spatial heroes/monsters/islands + SDK drawers), E2E security/leak test suite, signed macOS `.app` & updater build. |
 | [`08-linux-headless-and-federation.md`](./08-linux-headless-and-federation.md) | **`v1.1-fed`** | `T8.1`–`T8.6` | Linux `WebKitGTK` + X11/Wayland + `logind` + `nono` Landlock, `bs-headless` syslog/`journald` daemon, remote-unseal encrypted vault + `systemd-creds`, mTLS/Tailscale pairing, HLC causal log gossip, remote World Graph & Ed25519 signed approvals. |
 | [`09-mobile-remote-client.md`](./09-mobile-remote-client.md) | **`v1.2-mob`** | `T9.1`–`T9.4` | Straightforward fixed-UI `bs-mobile` client, QR pairing + Keychain/Keystore Ed25519 signing, remote vault unseal + `ChangeRequest` approval UI, Projects/Group Chat/`task` monitor + schema-driven Workflow launcher sheet (`RES-3`). |
+| [`10-sandboxed-secret-access.md`](./10-sandboxed-secret-access.md) | Planned | `RES-4` | Research spike: let sandboxed full-access Bots use SSH keys, API tokens and CLI credentials without reading them. Records the current permission model (sandbox is the guard; deny list in Settings). |
 
 **Total Atomic Tasks:** **53 tasks** (`T1.1`–`T9.4`).
 
