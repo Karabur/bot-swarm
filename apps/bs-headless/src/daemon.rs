@@ -24,8 +24,8 @@ use bs_proto::{
     WorldSession,
 };
 use bs_runtime::{
-    AgentRuntime, ApiHarnessDeps, ProviderAuth, ProviderAuthConfig, RuntimeConfig, RuntimeDeps,
-    SandboxChoice, ScrubberProvider,
+    AgentRuntime, ApiHarnessDeps, ConfigTrustMonitor, ProjectRegistrar, ProviderAuth,
+    ProviderAuthConfig, RuntimeConfig, RuntimeDeps, SandboxChoice, ScrubberProvider,
 };
 use bs_sandbox::{MergeOutcome, WorktreeManager};
 use bs_storage::{
@@ -163,6 +163,9 @@ pub struct HeadlessNodeRuntime {
     worktree_manager: Arc<WorktreeManager>,
     federation_addr: watch::Sender<Option<SocketAddr>>,
     providers: Arc<ProviderAuth>,
+    /// Watches pinned `bot.toml` / `project.toml` files (`SEC-S2`). `None` if the file watcher
+    /// could not start (the executor still checks `bot.toml` before every turn).
+    config_monitor: Option<Arc<ConfigTrustMonitor>>,
 }
 
 impl std::fmt::Debug for HeadlessNodeRuntime {
@@ -269,6 +272,30 @@ impl HeadlessNodeRuntime {
         register_trusted_projects_and_bots(&db, &paths, &session_scheduler)
             .await
             .context("failed to register projects and bots with the session scheduler")?;
+        // Checks every pinned config now (it can change while the daemon is stopped), then
+        // follows edits made outside Bot Swarm (`SEC-S2`, `T1.5`).
+        let registrar_paths = paths.clone();
+        let register_project: ProjectRegistrar = Arc::new(move |project| {
+            let paths = registrar_paths.clone();
+            Box::pin(async move {
+                let repo_root = project_repo_root(&project).await;
+                registered_project(&paths, project, repo_root)
+            })
+        });
+        let config_monitor = match ConfigTrustMonitor::start(
+            db.clone(),
+            Arc::clone(&world_hub),
+            Arc::clone(&session_scheduler),
+            register_project,
+        )
+        .await
+        {
+            Ok(monitor) => Some(Arc::new(monitor)),
+            Err(err) => {
+                warn!(error = %err, "config file watcher did not start");
+                None
+            }
+        };
         // After registration, so requeued sessions find their bots: binds the Core MCP socket
         // and requeues/fails sessions interrupted by the last stop.
         agent_runtime
@@ -340,6 +367,7 @@ impl HeadlessNodeRuntime {
             worktree_manager: Arc::new(WorktreeManager::new()),
             federation_addr: watch::channel(None).0,
             providers,
+            config_monitor,
         })
     }
 
@@ -377,6 +405,11 @@ impl HeadlessNodeRuntime {
     /// Provider sign-in manager (credentials in the encrypted vault).
     pub fn providers(&self) -> &Arc<ProviderAuth> {
         &self.providers
+    }
+
+    /// Returns the pinned config file monitor, if its file watcher started.
+    pub fn config_monitor(&self) -> Option<&Arc<ConfigTrustMonitor>> {
+        self.config_monitor.as_ref()
     }
 
     /// Returns the encrypted disk vault handle.

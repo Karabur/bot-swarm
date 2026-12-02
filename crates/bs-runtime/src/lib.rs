@@ -15,10 +15,13 @@
 //! - [`CoreRuntimeMcpBackend`]: the Core MCP tools mapped onto Core services, served over the
 //!   embedded Unix-socket MCP server.
 //! - Startup recovery of sessions interrupted by a restart ([`AgentRuntime::start`]).
+//! - [`ConfigTrustMonitor`]: watches pinned `bot.toml` / `project.toml` files and moves a
+//!   Bot or Project to `PendingConfigTrust` when one changes outside Bot Swarm (`SEC-S2`).
 
 pub mod access;
 mod bot_secrets;
 pub mod config;
+pub mod config_watch;
 pub mod executor;
 pub mod mcp_backend;
 pub mod providers;
@@ -30,6 +33,9 @@ mod session_security;
 pub mod ssh_broker;
 
 pub use config::{default_search_path, find_executable, RuntimeConfig, DEFAULT_STANDALONE_HARNESS};
+pub use config_watch::{
+    check_config_file, ConfigFileTrust, ConfigTrustChange, ConfigTrustMonitor, ProjectRegistrar,
+};
 pub use executor::{HarnessSessionExecutor, HARNESS_SESSION_EVENT_ROLE};
 pub use mcp_backend::CoreRuntimeMcpBackend;
 pub use providers::{

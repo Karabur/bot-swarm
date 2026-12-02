@@ -413,6 +413,46 @@ impl SessionScheduler {
         guard.insert(project.project_id.clone(), project);
     }
 
+    /// Removes a Bot registration (for example when its `bot.toml` changed outside Bot Swarm and
+    /// waits for approval, `SEC-S2`). Returns `true` if the Bot was registered.
+    ///
+    /// Running sessions are not stopped. The executor checks trust again before every turn.
+    pub fn unregister_bot(&self, scope_project_id: Option<&ProjectId>, bot_id: &BotId) -> bool {
+        let mut guard = self
+            .bots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .remove(&(scope_project_id.cloned(), bot_id.clone()))
+            .is_some()
+    }
+
+    /// Returns `true` if the Bot is registered with this scheduler.
+    pub fn is_bot_registered(&self, scope_project_id: Option<&ProjectId>, bot_id: &BotId) -> bool {
+        self.bots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&(scope_project_id.cloned(), bot_id.clone()))
+    }
+
+    /// Removes a Project registration (see [`Self::unregister_bot`]). Returns `true` if the
+    /// Project was registered.
+    pub fn unregister_project(&self, project_id: &ProjectId) -> bool {
+        self.projects
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(project_id)
+            .is_some()
+    }
+
+    /// Returns `true` if the Project is registered with this scheduler.
+    pub fn is_project_registered(&self, project_id: &ProjectId) -> bool {
+        self.projects
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(project_id)
+    }
+
     /// Subscribes to [`TaskCallbackEvent`] notifications routed back to `origin_session_id`.
     pub fn subscribe_task_callbacks(&self) -> broadcast::Receiver<(SessionId, TaskCallbackEvent)> {
         self.callback_tx.subscribe()

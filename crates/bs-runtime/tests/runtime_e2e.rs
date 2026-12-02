@@ -24,7 +24,8 @@ use bs_runtime::{
 };
 use bs_sandbox::DirectUnsandboxedTestRunner;
 use bs_storage::{
-    AppPaths, BotRecord, NewSessionEvent, SessionRecord, StorageDb, StoredTrustStatus,
+    AppPaths, BotRecord, ConfigTrustVerifier, NewSessionEvent, SessionRecord, StorageDb,
+    StoredTrustStatus,
 };
 use bs_vault::{InMemorySecretStore, SecretScrubber, SecretStore};
 use std::os::unix::fs::PermissionsExt;
@@ -129,21 +130,26 @@ async fn setup_db(tmp: &Path, harness: &str) -> Result<(AppPaths, StorageDb, Pat
     let db = StorageDb::open_and_migrate(paths.state_db_path()).await?;
     let bot_workspace = paths.bots_dir().join("main");
     std::fs::create_dir_all(&bot_workspace)?;
+    let manifest = BotManifest {
+        id: Some(BotId::new(BOT)),
+        name: "Main".to_owned(),
+        role: Some("Coordinator".to_owned()),
+        harness: harness.to_owned(),
+        max_concurrent_sessions: 2,
+        triggers: Vec::new(),
+        allowed_secrets: Vec::new(),
+        cli_mode: None,
+    };
+    // The executor checks the pinned `bot.toml` on disk before every turn (`SEC-S2`).
+    let bot_toml = bot_workspace.join("bot.toml");
+    std::fs::write(&bot_toml, toml::to_string(&manifest)?)?;
+    ConfigTrustVerifier::trust_file(&db, &bot_toml, "user").await?;
     db.bots()
         .upsert_bot(&BotRecord {
             scope_project_id: None,
             bot_id: BotId::new(BOT),
             workspace_path: bot_workspace.to_string_lossy().into_owned(),
-            manifest: BotManifest {
-                id: Some(BotId::new(BOT)),
-                name: "Main".to_owned(),
-                role: Some("Coordinator".to_owned()),
-                harness: harness.to_owned(),
-                max_concurrent_sessions: 2,
-                triggers: Vec::new(),
-                allowed_secrets: Vec::new(),
-                cli_mode: None,
-            },
+            manifest,
             trust_status: StoredTrustStatus::Trusted,
             paused: false,
             updated_at_ms: 1,
@@ -2172,5 +2178,109 @@ async fn bot_secrets_reach_the_cli_only_as_placeholders_resolved_by_the_gateway(
     assert!(auth_rx.try_recv().is_err());
 
     env.scheduler.cancel_session(&session).await?;
+    Ok(())
+}
+
+/// An edit to a trusted `bot.toml` made outside Bot Swarm blocks the next turn, even when no
+/// watcher saw it, and moves the Bot to `PendingConfigTrust` (`SEC-S2`).
+#[tokio::test]
+async fn external_bot_toml_edit_blocks_the_next_turn_and_marks_the_bot_pending() -> Result<()> {
+    let runner = streaming_runner();
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let first = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(first.final_state, SessionState::Completed);
+
+    // Edit outside Bot Swarm: a new trigger appears in bot.toml.
+    let bot_toml = env.bot_workspace.join("bot.toml");
+    let mut text = std::fs::read_to_string(&bot_toml)?;
+    text.push_str("\n[[triggers]]\nkind = \"timer\"\ncron = \"* * * * *\"\n");
+    std::fs::write(&bot_toml, text)?;
+
+    let mut world_rx = env.world_hub.subscribe();
+    let second = env
+        .scheduler
+        .run_chat_turn(&chat, "again".to_owned())
+        .await?;
+    assert_eq!(second.final_state, SessionState::Failed);
+    assert!(
+        second.output_text.contains("not approved yet")
+            && second.output_text.contains("changed on disk"),
+        "{}",
+        second.output_text
+    );
+    assert_eq!(runner.requests().len(), 1, "the harness must not run again");
+
+    let bot_id = BotId::new(BOT);
+    let rec = env
+        .db
+        .bots()
+        .get_bot(None, &bot_id)
+        .await?
+        .ok_or_else(|| anyhow!("bot record missing"))?;
+    assert_eq!(rec.trust_status, StoredTrustStatus::PendingConfigTrust);
+    assert!(!env.scheduler.is_bot_registered(None, &bot_id));
+    let audit = env
+        .db
+        .audit()
+        .list_audit_logs(None, Some("config_trust.pending"))
+        .await?;
+    assert!(
+        audit
+            .iter()
+            .any(|a| a.target.ends_with("bot.toml") && a.details["reason"] == "changed_on_disk"),
+        "{audit:?}"
+    );
+    // The World Graph tells the UI that the Bot needs approval.
+    let mut pending_in_world = false;
+    while let Ok(delta) = world_rx.try_recv() {
+        if let WorldDelta::EntityUpserted {
+            entity: WorldEntity::Bot(b),
+        } = delta
+        {
+            pending_in_world |= b.id == bot_id && b.state == bs_proto::BotState::PendingConfigTrust;
+        }
+    }
+    assert!(pending_in_world, "no PendingConfigTrust delta for the Bot");
+    Ok(())
+}
+
+/// A trusted Bot whose `bot.toml` was deleted does not run. Its stored status stays as it was
+/// (there is nothing to review), but every turn is blocked until the file is back.
+#[tokio::test]
+async fn missing_bot_toml_blocks_the_turn() -> Result<()> {
+    let runner = streaming_runner();
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let bot_toml = env.bot_workspace.join("bot.toml");
+    let original = std::fs::read(&bot_toml)?;
+    std::fs::remove_file(&bot_toml)?;
+
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result.output_text.contains("is missing"),
+        "{}",
+        result.output_text
+    );
+    assert!(runner.requests().is_empty());
+
+    // Same bytes back: the Bot runs again.
+    std::fs::write(&bot_toml, original)?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(
+        result.final_state,
+        SessionState::Completed,
+        "{}",
+        result.output_text
+    );
     Ok(())
 }
