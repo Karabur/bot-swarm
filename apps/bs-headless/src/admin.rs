@@ -2,6 +2,7 @@
 
 use crate::daemon::{HeadlessNodeRuntime, NodeStatusReport};
 use anyhow::{Context, Result};
+use bs_runtime::{ProviderError, ProviderId, ProviderStatus, SignInMethod};
 use bs_storage::AppPaths;
 use bs_vault::VaultLockState;
 use serde::{Deserialize, Serialize};
@@ -13,15 +14,53 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
+/// A credential carried over the `0600` admin socket. Its `Debug` output is redacted.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AdminSecret(pub String);
+
+impl std::fmt::Debug for AdminSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// Request sent over `~/.bot-swarm/run/admin.sock` to the running `bot-swarm-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum AdminRequest {
     Status,
-    Pair { host: String, port: u16 },
-    Unseal { passphrase: String },
+    Pair {
+        host: String,
+        port: u16,
+    },
+    Unseal {
+        passphrase: String,
+    },
     Pause,
     Resume,
+    /// Sign-in status of every provider.
+    ProviderStatus,
+    /// Removes a provider's credential.
+    ProviderLogout {
+        provider: String,
+    },
+    /// Stores a credential captured by `bot-swarm-daemon provider login` in the vault.
+    ProviderImport {
+        provider: String,
+        method: String,
+        secret_name: String,
+        value: AdminSecret,
+        #[serde(default)]
+        account: Option<String>,
+    },
+    /// Records a sign-in whose credential the CLI wrote to the app-owned provider directory.
+    ProviderRecordSignIn {
+        provider: String,
+        method: String,
+        #[serde(default)]
+        account: Option<String>,
+    },
 }
 
 /// Response returned by [`handle_admin_stream`].
@@ -43,6 +82,10 @@ pub enum AdminResponse {
     Paused {
         paused: bool,
     },
+    Providers {
+        providers: Vec<ProviderStatus>,
+    },
+    ProviderOk,
     Error {
         message: String,
     },
@@ -153,6 +196,74 @@ pub async fn dispatch_admin_request(
             runtime.set_paused(false);
             AdminResponse::Paused { paused: false }
         }
+        AdminRequest::ProviderStatus => AdminResponse::Providers {
+            providers: runtime.providers().status_all().await,
+        },
+        AdminRequest::ProviderLogout { provider } => {
+            provider_result(async {
+                let provider = parse_provider(&provider)?;
+                runtime.providers().sign_out(provider).await
+            })
+            .await
+        }
+        AdminRequest::ProviderImport {
+            provider,
+            method,
+            secret_name,
+            value,
+            account,
+        } => {
+            provider_result(async {
+                let provider = parse_provider(&provider)?;
+                let method = parse_method(&method)?;
+                runtime
+                    .providers()
+                    .import_secret(
+                        provider,
+                        method,
+                        &secret_name,
+                        zeroize::Zeroizing::new(value.0),
+                        account,
+                    )
+                    .await
+            })
+            .await
+        }
+        AdminRequest::ProviderRecordSignIn {
+            provider,
+            method,
+            account,
+        } => {
+            provider_result(async {
+                let provider = parse_provider(&provider)?;
+                let method = parse_method(&method)?;
+                runtime
+                    .providers()
+                    .record_app_dir_sign_in(provider, method, account)
+                    .await
+            })
+            .await
+        }
+    }
+}
+
+fn parse_provider(raw: &str) -> std::result::Result<ProviderId, ProviderError> {
+    ProviderId::parse(raw).ok_or_else(|| ProviderError::UnknownProvider(raw.to_owned()))
+}
+
+fn parse_method(raw: &str) -> std::result::Result<SignInMethod, ProviderError> {
+    SignInMethod::parse(raw).ok_or_else(|| ProviderError::UnknownMethod(raw.to_owned()))
+}
+
+async fn provider_result<F>(fut: F) -> AdminResponse
+where
+    F: std::future::Future<Output = std::result::Result<(), ProviderError>>,
+{
+    match fut.await {
+        Ok(()) => AdminResponse::ProviderOk,
+        Err(err) => AdminResponse::Error {
+            message: err.to_string(),
+        },
     }
 }
 

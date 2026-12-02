@@ -5,6 +5,7 @@ use crate::admin::{
 };
 use crate::daemon::{read_offline_status, HeadlessNodeRuntime};
 use crate::logging::init_headless_logging;
+use crate::provider_cli;
 use crate::systemd::{default_systemd_unit_path, write_systemd_unit_file};
 use anyhow::{bail, Context, Result};
 use bs_federation::PeerRole;
@@ -63,10 +64,49 @@ pub enum HeadlessCommand {
     Resume(HomeArgs),
     /// Generate and install a hardened systemd unit file (`bot-swarm.service`).
     InstallService(InstallServiceArgs),
+    /// Sign agent CLIs (claude, codex, agy) and API harnesses in or out. Credentials are kept
+    /// in the encrypted vault (unseal it first) and given only to sandboxed agents.
+    #[command(subcommand)]
+    Provider(ProviderCommand),
     /// Internal stdio-to-UDS MCP bridge spawned by CLI agent harnesses.
     InternalMcpStdio,
     /// Internal SUDO_ASKPASS client helper querying the ephemeral Core askpass socket.
     InternalAskpass,
+}
+
+/// `bot-swarm-daemon provider …` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ProviderCommand {
+    /// Show sign-in status of every provider.
+    Status {
+        /// Override Bot Swarm home directory.
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Print status as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign in to a provider (claude, codex, agy, anthropic, openai, gemini).
+    Login {
+        /// Provider to sign in to.
+        provider: String,
+        /// Sign-in method: claude `setup-token` (default) | `paste-token` | `api-key`; codex
+        /// `browser` (default) | `device-code` | `api-key`; agy `google-oauth` (default) |
+        /// `api-key`; anthropic/openai/gemini `api-key`.
+        #[arg(long)]
+        method: Option<String>,
+        /// Override Bot Swarm home directory.
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+    /// Remove a provider's credential.
+    Logout {
+        /// Provider to sign out of.
+        provider: String,
+        /// Override Bot Swarm home directory.
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -342,6 +382,24 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
             );
             Ok(())
         }
+        HeadlessCommand::Provider(cmd) => match cmd {
+            ProviderCommand::Status { home, json } => {
+                let home = resolve_home_dir(home.as_deref())?;
+                provider_cli::provider_status(&home, json).await
+            }
+            ProviderCommand::Login {
+                provider,
+                method,
+                home,
+            } => {
+                let home = resolve_home_dir(home.as_deref())?;
+                provider_cli::provider_login(&home, &provider, method.as_deref()).await
+            }
+            ProviderCommand::Logout { provider, home } => {
+                let home = resolve_home_dir(home.as_deref())?;
+                provider_cli::provider_logout(&home, &provider).await
+            }
+        },
         HeadlessCommand::InternalMcpStdio => {
             bs_mcp::run_stdio_to_uds_bridge_from_env()
                 .await

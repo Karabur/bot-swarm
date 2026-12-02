@@ -24,7 +24,8 @@ use bs_proto::{
     WorldSession,
 };
 use bs_runtime::{
-    AgentRuntime, ApiHarnessDeps, RuntimeConfig, RuntimeDeps, SandboxChoice, ScrubberProvider,
+    AgentRuntime, ApiHarnessDeps, ProviderAuth, ProviderAuthConfig, RuntimeConfig, RuntimeDeps,
+    SandboxChoice, ScrubberProvider,
 };
 use bs_sandbox::{MergeOutcome, WorktreeManager};
 use bs_storage::{
@@ -84,12 +85,13 @@ impl std::fmt::Debug for HeadlessBootOptions {
 /// sandbox (Landlock / nono, fail closed if absent), API harnesses with vault-backed key leases,
 /// and the Core MCP server at `~/.bot-swarm/run/mcp.sock`.
 fn build_headless_agent_runtime(
-    paths: &AppPaths,
+    config: RuntimeConfig,
     node_id: &NodeId,
     db: &StorageDb,
     world_hub: &Arc<WorldHub>,
     policy_gate: &Arc<dyn PolicyGate>,
     vault: &Arc<EncryptedFileVault>,
+    providers: Arc<ProviderAuth>,
 ) -> AgentRuntime {
     let scrub_vault = Arc::clone(vault);
     let scrubber: ScrubberProvider = Arc::new(move || {
@@ -112,7 +114,7 @@ fn build_headless_agent_runtime(
         }
     });
     AgentRuntime::new(
-        RuntimeConfig::for_app_paths(paths),
+        config,
         RuntimeDeps {
             node_id: node_id.clone(),
             db: db.clone(),
@@ -122,8 +124,27 @@ fn build_headless_agent_runtime(
             sandbox: SandboxChoice::AutoDetect,
             api,
             runner_override: None,
+            providers: Some(providers),
         },
     )
+}
+
+/// Provider credentials for CLI harnesses live in the encrypted vault (unseal it first).
+fn build_headless_providers(
+    config: &RuntimeConfig,
+    db: &StorageDb,
+    vault: &Arc<EncryptedFileVault>,
+) -> Arc<ProviderAuth> {
+    let store: Arc<dyn SecretStore> = Arc::clone(vault) as Arc<dyn SecretStore>;
+    let providers = ProviderAuth::new(
+        ProviderAuthConfig::new(&config.bot_swarm_home, config.search_path.clone()),
+        store,
+    )
+    .with_audit(db.clone());
+    if let Err(err) = providers.ensure_dirs() {
+        warn!(error = %err, "could not create provider directories");
+    }
+    Arc::new(providers)
 }
 
 /// Complete in-process runtime for a headless Bot Swarm node.
@@ -146,6 +167,7 @@ pub struct HeadlessNodeRuntime {
     shutdown: CancellationToken,
     worktree_manager: Arc<WorktreeManager>,
     federation_addr: watch::Sender<Option<SocketAddr>>,
+    providers: Arc<ProviderAuth>,
 }
 
 impl std::fmt::Debug for HeadlessNodeRuntime {
@@ -222,8 +244,17 @@ impl HeadlessNodeRuntime {
             .context("failed to hydrate WorldHub from storage")?;
 
         let policy_gate: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
-        let agent_runtime =
-            build_headless_agent_runtime(&paths, &node_id, &db, &world_hub, &policy_gate, &vault);
+        let runtime_config = RuntimeConfig::for_app_paths(&paths);
+        let providers = build_headless_providers(&runtime_config, &db, &vault);
+        let agent_runtime = build_headless_agent_runtime(
+            runtime_config,
+            &node_id,
+            &db,
+            &world_hub,
+            &policy_gate,
+            &vault,
+            Arc::clone(&providers),
+        );
         // Embedding hosts and integration tests may replace the production executor.
         let executor = options
             .session_executor
@@ -309,6 +340,7 @@ impl HeadlessNodeRuntime {
             shutdown: CancellationToken::new(),
             worktree_manager: Arc::new(WorktreeManager::new()),
             federation_addr: watch::channel(None).0,
+            providers,
         })
     }
 
@@ -341,6 +373,11 @@ impl HeadlessNodeRuntime {
     /// Returns the node's cryptographic [`DeviceIdentity`].
     pub fn identity(&self) -> &DeviceIdentity {
         &self.identity
+    }
+
+    /// Provider sign-in manager (credentials in the encrypted vault).
+    pub fn providers(&self) -> &Arc<ProviderAuth> {
+        &self.providers
     }
 
     /// Returns the encrypted disk vault handle.

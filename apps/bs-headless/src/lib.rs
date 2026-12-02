@@ -4,6 +4,7 @@ pub mod admin;
 pub mod cli;
 pub mod daemon;
 pub mod logging;
+pub mod provider_cli;
 pub mod systemd;
 
 pub use admin::{
@@ -12,6 +13,7 @@ pub use admin::{
 };
 pub use cli::{
     parse_endpoint_host_port, resolve_home_dir, run_cli, CliPeerRole, HeadlessCli, HeadlessCommand,
+    ProviderCommand,
 };
 pub use daemon::{read_offline_status, HeadlessBootOptions, HeadlessNodeRuntime, NodeStatusReport};
 pub use logging::{init_headless_logging, LogBackend};
@@ -270,6 +272,82 @@ net = ["api.example.com"]
         runtime.shutdown_token().cancel();
         run_handle.await??;
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_admin_requests_store_credentials_in_the_vault() -> Result<()> {
+        use crate::admin::AdminSecret;
+        use bs_vault::SecretStore;
+        let tmp = TempDir::new()?;
+        let runtime = HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?;
+        let token = "sk-ant-oat01-HEADLESStest_0123456789abcdefghijkl";
+        let import = AdminRequest::ProviderImport {
+            provider: "claude".to_owned(),
+            method: "setup_token".to_owned(),
+            secret_name: bs_runtime::providers::SECRET_CLAUDE_OAUTH.to_owned(),
+            value: AdminSecret(token.to_owned()),
+            account: None,
+        };
+        assert!(!format!("{import:?}").contains(token), "Debug must redact");
+
+        // Uninitialized vault: the credential cannot be stored.
+        match dispatch_admin_request(import.clone(), &runtime).await {
+            AdminResponse::Error { message } => assert!(message.contains("vault"), "{message}"),
+            other => anyhow::bail!("expected an error, got {other:?}"),
+        }
+
+        runtime
+            .vault()
+            .initialize_with_passphrase("provider-test-passphrase")?;
+        assert_eq!(
+            dispatch_admin_request(import, &runtime).await,
+            AdminResponse::ProviderOk
+        );
+        let AdminResponse::Providers { providers } =
+            dispatch_admin_request(AdminRequest::ProviderStatus, &runtime).await
+        else {
+            anyhow::bail!("expected provider status");
+        };
+        let claude = providers
+            .iter()
+            .find(|p| p.provider == bs_runtime::ProviderId::Claude)
+            .ok_or_else(|| anyhow::anyhow!("claude"))?;
+        assert!(claude.signed_in);
+        assert!(!serde_json::to_string(&providers)?.contains(token));
+        assert_eq!(
+            runtime
+                .vault()
+                .get_secret(bs_runtime::providers::SECRET_CLAUDE_OAUTH)?
+                .as_str(),
+            token
+        );
+
+        assert_eq!(
+            dispatch_admin_request(
+                AdminRequest::ProviderLogout {
+                    provider: "claude".to_owned()
+                },
+                &runtime
+            )
+            .await,
+            AdminResponse::ProviderOk
+        );
+        assert!(runtime
+            .vault()
+            .get_secret(bs_runtime::providers::SECRET_CLAUDE_OAUTH)
+            .is_err());
+        match dispatch_admin_request(
+            AdminRequest::ProviderLogout {
+                provider: "cursor".to_owned(),
+            },
+            &runtime,
+        )
+        .await
+        {
+            AdminResponse::Error { message } => assert!(message.contains("cursor")),
+            other => anyhow::bail!("expected an error, got {other:?}"),
+        }
         Ok(())
     }
 }
