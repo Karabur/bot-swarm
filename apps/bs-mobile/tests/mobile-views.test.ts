@@ -14,8 +14,10 @@ import {
 } from "../src/views/nodes-view.js";
 import {
   createPairingDraft,
+  extractBsPairUri,
   parseBsPairUri,
   renderPairingView,
+  scanForBsPairUri,
 } from "../src/views/pairing-view.js";
 import {
   createProjectChatDraft,
@@ -219,14 +221,11 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
         ?.disabled,
     ).toBe(true);
 
-    // QR fallback message when BarcodeDetector is absent
-    container
-      .querySelector<HTMLButtonElement>('[data-action="scan-qr"]')
-      ?.click();
-    await flushMicrotasks();
+    // Without BarcodeDetector (WKWebView), no scan button; the paste path is offered instead.
+    expect(container.querySelector('[data-action="scan-qr"]')).toBeNull();
     expect(
-      container.querySelector('[data-role="pair-qr-status"]')?.textContent,
-    ).toContain("unavailable");
+      container.querySelector('[data-role="pair-paste-hint"]')?.textContent,
+    ).toContain("paste");
 
     // Valid URI enables submit and calls pairNode
     const validUri =
@@ -250,6 +249,85 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
     expect(
       store.getState().snapshot.nodes.some((n) => n.name === "100.64.0.8"),
     ).toBe(true);
+  });
+
+  it("T9.1: pairing works without BarcodeDetector via paste, and scans with it when present", async () => {
+    const uri =
+      "bspair://192.168.1.25:9443?fp=3f2a9c0d&secret=AbCdEfGh_-12&exp=1999999999999";
+    expect(extractBsPairUri(`URI: ${uri}\nFP : 3f2a9c0d`)).toBe(uri);
+    expect(extractBsPairUri(`(${uri}).`)).toBe(uri);
+    expect(extractBsPairUri("no ticket here")).toBeNull();
+
+    const rpc = new MockMobileRpcTransport({ snapshot: makeSeedSnapshot() });
+    const store = new MobileStore(rpc);
+    await store.bootstrap();
+
+    // Pasting the whole terminal banner line keeps only the URI.
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const draft = createPairingDraft();
+    renderPairingView(container, store, draft, {});
+    const input = container.querySelector<HTMLInputElement>('[data-role="pair-uri-input"]')!;
+    input.value = `URI: ${uri}`;
+    input.dispatchEvent(new Event("input"));
+    expect(draft.uriInput).toBe(uri);
+    expect(
+      container.querySelector<HTMLButtonElement>('[data-action="submit-pair"]')?.disabled,
+    ).toBe(false);
+
+    // The Paste button reads the clipboard when the WebView allows it.
+    const readText = vi.fn().mockResolvedValue(`Expected peer role: admin-client\nURI: ${uri}`);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { readText },
+    });
+    const pasteDraft = createPairingDraft();
+    const pasteContainer = document.createElement("div");
+    renderPairingView(pasteContainer, store, pasteDraft, {});
+    pasteContainer.querySelector<HTMLButtonElement>('[data-action="paste-uri"]')!.click();
+    await flushMicrotasks();
+    expect(readText).toHaveBeenCalled();
+    expect(pasteDraft.uriInput).toBe(uri);
+
+    // With BarcodeDetector, frames are scanned until a bspair:// code shows up, and the
+    // camera is released.
+    const stop = vi.fn();
+    let calls = 0;
+    class FakeDetector {
+      constructor(_opts: { formats: string[] }) {}
+      async detect(): Promise<Array<{ rawValue?: string }>> {
+        calls += 1;
+        if (calls < 3) {
+          return calls === 2 ? [{ rawValue: "https://example.com" }] : [];
+        }
+        return [{ rawValue: uri }];
+      }
+    }
+    const deps = {
+      BarcodeDetector: FakeDetector,
+      getUserMedia: async () => {
+        const stream = new MediaStream();
+        stream.getTracks = () => [{ stop }] as unknown as MediaStreamTrack[];
+        return stream;
+      },
+    };
+    await expect(scanForBsPairUri(deps, { intervalMs: 1, timeoutMs: 1_000 })).resolves.toBe(uri);
+    expect(calls).toBe(3);
+    expect(stop).toHaveBeenCalledTimes(1);
+
+    const scanDraft = createPairingDraft();
+    const scanContainer = document.createElement("div");
+    calls = 2;
+    renderPairingView(scanContainer, store, scanDraft, deps);
+    expect(scanContainer.querySelector('[data-role="pair-paste-hint"]')).toBeNull();
+    scanContainer.querySelector<HTMLButtonElement>('[data-action="scan-qr"]')!.click();
+    for (let i = 0; i < 20 && scanDraft.uriInput !== uri; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(scanDraft.uriInput).toBe(uri);
+    expect(scanDraft.qrMessage).toContain("Detected");
+
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
   });
 
   it("T9.2: nodes-view shows online/offline, locked vault unseal over mTLS, and Pause All Bots", async () => {

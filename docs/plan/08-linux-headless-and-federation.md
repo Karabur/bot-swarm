@@ -36,6 +36,8 @@
 - **Verification:**
   - Assert `cargo tree -p bs-headless | grep -E "tauri|wry|webkit"` returns empty, verify idle RSS `< 25 MB`, and test `run` + `status` + graceful `SIGTERM` shutdown in `TempDir`.
 
+> **Status (2026-12-02).** `pair` prints a real QR code of the `bspair://` URI (`qrcode` crate, Unicode half blocks, light modules inked for light-on-dark terminals, `crates/bs-federation/src/qr.rs`), then the plain URI to paste. A test decodes the rendered text back to the URI with `rqrr`. `run --listen` now also announces the listener on LAN mDNS (off with `--no-mdns`) and runs group chat gossip with paired peer nodes (see `T8.4`, `T8.5`).
+
 ---
 
 ## Task `T8.3`: Encrypted Headless Disk Vault (`Remote Unseal` + Optional `systemd-creds`) (`crates/bs-vault`)
@@ -73,6 +75,8 @@
   - Spin up two in-process nodes (`NodeA`, `NodeB`) on `127.0.0.1` ephemeral ports -> assert connection before pairing fails TLS -> complete `pairing.rs` token exchange -> assert mutual mTLS connection succeeds, `wire_version` negotiates cleanly, and a rogue 3rd cert is rejected at handshake.
   - `cargo test -p bs-federation`
 
+> **Status (2026-12-02).** LAN discovery is real: `MdnsSdLanDiscoveryBackend` (`crates/bs-federation/src/mdns.rs`, feature `mdns`, `mdns-sd` crate) advertises `_botswarm._tcp.local.` with TXT `node_id` + `wire_version` only, and browses for other nodes. The headless daemon turns it on with its listener. Tailscale LocalAPI (`/var/run/tailscale/tailscaled.sock`) is a second source when the socket exists; it matches a tailnet peer to a paired node by the host of `paired_peers.last_endpoint` (IP, MagicDNS name, or host name), because tailnet peers carry no `NodeId`. `select_dial_candidates` (`gossip.rs`) keeps only paired `PeerNode` records: discovery never pairs, admin clients and unpaired announcements are never dialed, and each dial pins the expected peer's certificate. A discovered endpoint that works is stored as `last_endpoint`. Tests: parsing/filtering unit tests; a real multicast advertise-and-browse round trip is `#[ignore]` (needs host multicast; passes on macOS outside the sandbox). Not done: the desktop app has no federation listener, so it neither announces nor gossips; the macOS Tailscale app's LocalAPI (no Unix socket) is not supported.
+
 ---
 
 ## Task `T8.5`: Leaderless HLC Causal Log Sync for Shared `Project ID`s & Group Chat (`crates/bs-federation`)
@@ -89,6 +93,8 @@
 - **Verification:**
   - Partition simulation test: `NodeA` and `NodeB` share `proj_acme` -> disconnect link -> post 5 messages on `NodeA` and 5 concurrent messages on `NodeB` -> reconnect link -> assert both nodes converge to the **exact same 10-message HLC-ordered transcript** with zero duplicates and `@bot_on_b` wakes up on `NodeB`!
   - `cargo test -p bs-federation`
+
+> **Status (2026-12-02).** Gossip runs: `FederationGossip` (`crates/bs-federation/src/gossip.rs`) pulls every round (default 15 s) from each discovered, paired peer node over framed mTLS, paging 500 messages per request, with exponential backoff per peer (15 s doubling to 15 min). The headless daemon starts it with the federation listener and pulls the `general` channel of every trusted Project, `global:general`, and every channel that already has messages. A synced message that `@mentions` a local Bot goes to `GroupChatRouter::route_synced_message`, which wakes the Bot through the scheduler without storing the message again; a remote Bot message counts as a bot-to-bot turn, so the anti-loop pause also holds across nodes. Test: `apps/bs-headless/tests/federation_gossip.rs` (two daemons on loopback TCP: discovery, pull, remote mention wakes the Bot, the Bot's answer flows back, a stranger on the LAN is not dialed). Not done: pull only (no live push stream), so latency is up to one interval; a channel that exists only on the remote node is not pulled until a local message or Project creates it; a paired node is trusted for every channel it asks for.
 
 ---
 

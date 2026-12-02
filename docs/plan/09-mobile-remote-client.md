@@ -21,6 +21,8 @@
 - **Verification:**
   - Rust unit/integration test of `peer_client.rs` pairing with an in-process `bs-headless` node, persisting pinned certs, and reconnecting over mTLS WebSocket.
 
+> **Status (2026-12-02).** Pairing works without `BarcodeDetector`, which WKWebView (iOS) lacks. The Scan button appears only when `BarcodeDetector` and the camera exist; otherwise a hint asks the user to paste the URI. A Paste button reads the clipboard where the WebView allows it, and the field keeps only the `bspair://` URI from pasted text (for example the whole `URI: …` line of `bot-swarm-daemon pair`). The scanner now checks frames for up to 15 s instead of one frame and always releases the camera. No JS QR decoder is bundled, so iOS has no in-app camera scan.
+
 ---
 
 ## Task `T9.2`: Node Switcher, Remote Headless Vault Unseal, & Signed Approval Inbox (`apps/bs-mobile`)

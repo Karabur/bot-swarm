@@ -7,11 +7,15 @@ use bs_core::{
     CancellationToken, CoreError, GroupChatPost, GroupChatRouter, PostOptions, RegisteredProject,
     SenderKind, SessionExecutor, SessionScheduler, SystemClock, TriggerScheduler, WorldHub,
 };
+use bs_federation::mdns::MdnsSdLanDiscoveryBackend;
 use bs_federation::{
-    accept_federation_stream, compute_change_request_payload_sha256, CausalSyncEngine,
-    DeviceIdentity, FederationIncoming, PairedPeersRegistry, PairedPeersStore, PairingTicket,
+    accept_federation_stream, compute_change_request_payload_sha256, BotMentionWakeup,
+    CausalSyncEngine, DeviceIdentity, FederationGossip, FederationIncoming, GossipChannel,
+    GossipChannelSource, GossipConfig, GossipRoundReport, LanDiscoveryBackend,
+    MdnsServiceAnnouncement, PairedPeersRegistry, PairedPeersStore, PairingTicket,
     PairingTicketStore, PeerConnection, PeerHello, PeerRole, PeerRpcMessage,
-    SignedApprovalVerifier, WsPeerConnection,
+    SignedApprovalVerifier, TailscaleLocalApiTransport, UnixSocketTailscaleTransport,
+    WsPeerConnection, DEFAULT_TAILSCALE_SOCKET_PATH,
 };
 use bs_plugins::{register_workflows_catalog, ExtensionRegistry, OverlayResolver};
 use bs_proto::{
@@ -36,7 +40,7 @@ use bs_vault::{
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -58,6 +62,57 @@ pub struct NodeStatusReport {
 /// Maximum time a new federation connection may take to finish its TLS (and WebSocket or
 /// pairing) handshake before the daemon drops it.
 const FEDERATION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// LAN discovery used next to the federation listener (`T8.4`).
+#[derive(Clone, Default)]
+pub enum LanDiscoveryMode {
+    /// No LAN advertisement or browsing.
+    #[default]
+    Off,
+    /// Real mDNS (`_botswarm._tcp.local.`) on UDP 5353.
+    Mdns,
+    /// A caller-supplied backend (tests share an in-memory one between nodes).
+    Custom(Arc<dyn LanDiscoveryBackend>),
+}
+
+impl std::fmt::Debug for LanDiscoveryMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "Off",
+            Self::Mdns => "Mdns",
+            Self::Custom(_) => "Custom",
+        })
+    }
+}
+
+/// Peer discovery and group chat gossip around the federation listener (`T8.4`, `T8.5`).
+///
+/// Discovery only finds addresses. The daemon dials only nodes that are already in
+/// `paired_peers` with role `PeerNode`, and every dial pins that peer's certificate.
+#[derive(Debug, Clone)]
+pub struct FederationServices {
+    /// LAN discovery. The library default is off so embedded nodes and tests stay quiet on the
+    /// network; `bot-swarm-daemon run` turns mDNS on unless `--no-mdns` is given.
+    pub lan: LanDiscoveryMode,
+    /// Tailscale LocalAPI socket, used as a discovery source when the socket exists.
+    pub tailscale_socket: Option<PathBuf>,
+    /// Gossip timing and backoff.
+    pub gossip: GossipConfig,
+    /// Run gossip rounds every `gossip.interval` while the listener is up. When `false`,
+    /// rounds run only through [`HeadlessNodeRuntime::run_gossip_round`].
+    pub gossip_loop: bool,
+}
+
+impl Default for FederationServices {
+    fn default() -> Self {
+        Self {
+            lan: LanDiscoveryMode::Off,
+            tailscale_socket: Some(PathBuf::from(DEFAULT_TAILSCALE_SOCKET_PATH)),
+            gossip: GossipConfig::default(),
+            gossip_loop: true,
+        }
+    }
+}
 
 /// Optional overrides for [`HeadlessNodeRuntime::boot_with_options`].
 #[derive(Default)]
@@ -169,6 +224,12 @@ pub struct HeadlessNodeRuntime {
     integrations: Arc<bs_runtime::integrations::IntegrationService>,
     /// `[[context]]` mounts of trusted Projects, for the paired-device context search.
     project_context: ProjectContext,
+    /// Discovery and gossip settings (`T8.4`, `T8.5`).
+    federation_services: Mutex<FederationServices>,
+    /// LAN backend in use, created on first need.
+    lan_backend: Mutex<Option<Arc<dyn LanDiscoveryBackend>>>,
+    /// Gossip driver, created on first need.
+    gossip: Mutex<Option<Arc<FederationGossip>>>,
 }
 
 impl std::fmt::Debug for HeadlessNodeRuntime {
@@ -375,6 +436,7 @@ impl HeadlessNodeRuntime {
         );
         let ticket_store = Arc::new(PairingTicketStore::new());
         let causal_sync = Arc::new(CausalSyncEngine::new(node_id, db.clone()));
+        wire_remote_mentions(&causal_sync, &group_chat, &db);
 
         let workflows_dir = paths.home_dir().join("workflows");
         tokio::fs::create_dir_all(&workflows_dir)
@@ -409,7 +471,112 @@ impl HeadlessNodeRuntime {
             triggers,
             integrations,
             project_context,
+            federation_services: Mutex::new(FederationServices::default()),
+            lan_backend: Mutex::new(None),
+            gossip: Mutex::new(None),
         })
+    }
+
+    /// Replaces the discovery and gossip settings. Call before [`Self::run_until_shutdown`];
+    /// a LAN backend or gossip driver already created is dropped and built again.
+    pub fn configure_federation(&self, services: FederationServices) {
+        *lock(&self.federation_services) = services;
+        *lock(&self.lan_backend) = None;
+        *lock(&self.gossip) = None;
+    }
+
+    /// Returns the LAN discovery backend, starting it on first use (`None` when off or when
+    /// mDNS cannot start).
+    fn lan_backend(&self) -> Option<Arc<dyn LanDiscoveryBackend>> {
+        let mut guard = lock(&self.lan_backend);
+        if let Some(existing) = guard.as_ref() {
+            return Some(Arc::clone(existing));
+        }
+        let mode = lock(&self.federation_services).lan.clone();
+        let backend: Arc<dyn LanDiscoveryBackend> = match mode {
+            LanDiscoveryMode::Off => return None,
+            LanDiscoveryMode::Custom(backend) => backend,
+            LanDiscoveryMode::Mdns => match MdnsSdLanDiscoveryBackend::new() {
+                Ok(backend) => Arc::new(backend),
+                Err(err) => {
+                    warn!(error = %err, "LAN mDNS discovery did not start");
+                    return None;
+                }
+            },
+        };
+        *guard = Some(Arc::clone(&backend));
+        Some(backend)
+    }
+
+    /// Returns the gossip driver, building it on first use.
+    fn gossip(&self) -> Arc<FederationGossip> {
+        if let Some(existing) = lock(&self.gossip).as_ref() {
+            return Arc::clone(existing);
+        }
+        let services = lock(&self.federation_services).clone();
+        let mut gossip = FederationGossip::new(
+            self.identity.clone(),
+            Arc::clone(&self.peers_registry),
+            Arc::clone(&self.causal_sync),
+            gossip_channel_source(self.db.clone()),
+            services.gossip,
+        );
+        if let Some(lan) = self.lan_backend() {
+            gossip = gossip.with_lan(lan);
+        }
+        if let Some(socket) = services.tailscale_socket.filter(|p| p.exists()) {
+            info!(socket = %socket.display(), "Tailscale LocalAPI discovery enabled");
+            let transport: Arc<dyn TailscaleLocalApiTransport> =
+                Arc::new(UnixSocketTailscaleTransport::new(socket));
+            gossip = gossip.with_tailscale(transport);
+        }
+        let gossip = Arc::new(gossip);
+        let mut guard = lock(&self.gossip);
+        Arc::clone(guard.get_or_insert(gossip))
+    }
+
+    /// Runs one gossip round now: discovers paired peer nodes and pulls their group chat
+    /// messages (`T8.5`). The daemon loop calls this every `gossip.interval`.
+    pub async fn run_gossip_round(&self) -> GossipRoundReport {
+        self.gossip().run_round().await
+    }
+
+    /// Announces the federation listener on the LAN and starts the gossip loop.
+    async fn start_federation_services(
+        &self,
+        listen: SocketAddr,
+    ) -> (
+        Option<Arc<dyn LanDiscoveryBackend>>,
+        Option<tokio::task::JoinHandle<()>>,
+    ) {
+        let lan = self.lan_backend();
+        if let Some(lan) = &lan {
+            // A wildcard bind advertises every host address (followed as they change).
+            let addresses = if listen.ip().is_unspecified() {
+                Vec::new()
+            } else {
+                vec![listen.ip().to_string()]
+            };
+            let announcement = MdnsServiceAnnouncement::new(
+                self.identity.peer_id().clone(),
+                listen.port(),
+                addresses,
+            );
+            match lan.announce(announcement).await {
+                Ok(()) => info!(
+                    port = listen.port(),
+                    "federation listener announced on the LAN"
+                ),
+                Err(err) => warn!(error = %err, "LAN announcement failed"),
+            }
+        }
+        let gossip_loop = lock(&self.federation_services).gossip_loop;
+        let handle = gossip_loop.then(|| {
+            let gossip = self.gossip();
+            let shutdown = self.shutdown.child_token();
+            tokio::spawn(gossip.run(shutdown))
+        });
+        (lan, handle)
     }
 
     /// Returns the bound address of the federation listener once [`Self::run_until_shutdown`] has
@@ -496,6 +663,11 @@ impl HeadlessNodeRuntime {
     /// Returns the single-use [`PairingTicketStore`].
     pub fn ticket_store(&self) -> &Arc<PairingTicketStore> {
         &self.ticket_store
+    }
+
+    /// Returns the group chat router shared by Core MCP, peer `SendChatReq`, and gossip.
+    pub fn group_chat(&self) -> &Arc<GroupChatRouter> {
+        &self.group_chat
     }
 
     /// Returns the [`CausalSyncEngine`].
@@ -1426,9 +1598,14 @@ impl HeadlessNodeRuntime {
                     .context("failed to read federation listener address")?;
                 info!(listen = %local, "federation listener bound (pairing, mTLS WebSocket, mTLS peer)");
                 self.federation_addr.send_replace(Some(local));
-                Some(listener)
+                Some((listener, local))
             }
             None => None,
+        };
+
+        let (lan, gossip_task) = match &peer_listener {
+            Some((_, local)) => self.start_federation_services(*local).await,
+            None => (None, None),
         };
 
         info!(
@@ -1475,7 +1652,7 @@ impl HeadlessNodeRuntime {
                 }
                 accept_peer = async {
                     match &peer_listener {
-                        Some(listener) => listener.accept().await,
+                        Some((listener, _)) => listener.accept().await,
                         None => std::future::pending().await,
                     }
                 } => {
@@ -1494,6 +1671,14 @@ impl HeadlessNodeRuntime {
             }
         }
 
+        if let Some(task) = gossip_task {
+            task.abort();
+        }
+        if let Some(lan) = lan {
+            if let Err(err) = lan.withdraw(self.identity.peer_id()).await {
+                debug!(error = %err, "LAN announcement withdraw failed");
+            }
+        }
         self.federation_addr.send_replace(None);
         if let Some(path) = admin_socket_path {
             let _ = std::fs::remove_file(path);
@@ -1623,6 +1808,106 @@ async fn register_trusted_projects_and_bots(
         );
     }
     Ok(())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Routes `@mentions` in group messages pulled from paired nodes to the local router (`T8.5`):
+/// the sync engine resolves mentions against the router's live Bots, and each hit wakes the
+/// Bot through [`GroupChatRouter::route_synced_message`] (the message is already stored).
+fn wire_remote_mentions(sync: &CausalSyncEngine, router: &Arc<GroupChatRouter>, db: &StorageDb) {
+    let source_router = Arc::downgrade(router);
+    sync.set_participant_source(Arc::new(move |project_id| {
+        source_router
+            .upgrade()
+            .map(|r| r.participants(project_id))
+            .unwrap_or_default()
+    }));
+
+    let wake_router = Arc::downgrade(router);
+    let db = db.clone();
+    sync.set_mention_callback(Arc::new(move |wakeup: BotMentionWakeup| {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            warn!(msg_id = %wakeup.msg_id, "no async runtime to route a remote mention");
+            return;
+        };
+        let router = wake_router.clone();
+        let db = db.clone();
+        handle.spawn(async move {
+            let Some(router) = router.upgrade() else {
+                return;
+            };
+            let record = match db.group_chat().get_group_message(&wakeup.msg_id).await {
+                Ok(Some(record)) => record,
+                Ok(None) => {
+                    warn!(msg_id = %wakeup.msg_id, "synced message missing for mention routing");
+                    return;
+                }
+                Err(err) => {
+                    warn!(msg_id = %wakeup.msg_id, error = %err, "cannot read synced message");
+                    return;
+                }
+            };
+            match router.route_synced_message(&record).await {
+                Ok(outcome) => info!(
+                    msg_id = %wakeup.msg_id,
+                    origin = %wakeup.origin_node_id,
+                    woken = ?outcome.woken_bots,
+                    "remote @mention routed to local bots"
+                ),
+                Err(err) => {
+                    warn!(msg_id = %wakeup.msg_id, error = %err, "remote @mention routing failed")
+                }
+            }
+        });
+    }));
+}
+
+/// Channels the gossip loop pulls: the `general` channel of every trusted Project,
+/// `global:general`, and every channel that already has messages here.
+fn gossip_channel_source(db: StorageDb) -> GossipChannelSource {
+    Arc::new(move || {
+        let db = db.clone();
+        Box::pin(async move {
+            let mut channels: Vec<GossipChannel> = Vec::new();
+            let mut push = |channel_id: String, project_id: Option<ProjectId>| {
+                if !channels.iter().any(|c| c.channel_id == channel_id) {
+                    channels.push(GossipChannel {
+                        channel_id,
+                        project_id,
+                    });
+                }
+            };
+            match db.projects().list_projects().await {
+                Ok(projects) => {
+                    for project in projects
+                        .into_iter()
+                        .filter(|p| p.trust_status == StoredTrustStatus::Trusted)
+                    {
+                        push(
+                            bs_core::project_channel_id(&project.project_id, "general"),
+                            Some(project.project_id),
+                        );
+                    }
+                }
+                Err(err) => warn!(error = %err, "cannot list projects for gossip"),
+            }
+            push(bs_core::global_channel_id("general"), None);
+            match db.group_chat().list_channels().await {
+                Ok(existing) => {
+                    for (channel_id, project_id) in existing {
+                        push(channel_id, project_id);
+                    }
+                }
+                Err(err) => warn!(error = %err, "cannot list group chat channels for gossip"),
+            }
+            channels
+        })
+    })
 }
 
 /// Inspects on-disk status when the daemon process is not currently running.
