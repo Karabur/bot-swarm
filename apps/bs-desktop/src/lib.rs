@@ -7,6 +7,7 @@
 pub mod error;
 pub mod hit_test;
 pub mod ipc_commands;
+pub mod live_update;
 pub mod skin_protocol;
 pub mod state;
 pub mod tray;
@@ -305,6 +306,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 let state = app_handle.state::<DesktopHostState>();
                 tray::setup_system_tray(&app_handle, state.inner())?;
             }
+            live_update::start(&app_handle);
 
             let _poller = hit_test::spawn_cursor_hit_test_poller(
                 app_handle.clone(),

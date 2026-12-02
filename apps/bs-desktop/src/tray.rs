@@ -2,6 +2,7 @@
 
 use crate::error::{DesktopError, Result};
 use crate::ipc_commands::skin_activate_impl;
+use crate::live_update::{self, LiveUpdateState, PendingUpdate};
 use crate::state::{DesktopHostState, DEFAULT_SKIN_ID};
 use crate::trusted_ui::palette_window::open_or_focus_palette_window;
 use crate::trusted_ui::TRUSTED_WINDOW_AUDIT;
@@ -11,7 +12,7 @@ use bs_proto::{BotState, WorldSnapshot};
 use std::fs;
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager, Wry, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
 
 const MENU_ID_SHOW: &str = "tray_show";
 const MENU_ID_PALETTE: &str = "tray_palette";
@@ -19,6 +20,9 @@ const MENU_ID_ROLLBACK: &str = "tray_emergency_rollback";
 const MENU_ID_PAUSE: &str = "tray_toggle_pause";
 const MENU_ID_AUDIT: &str = "tray_audit_log";
 const MENU_ID_QUIT: &str = "tray_quit";
+const MENU_ID_VERSION: &str = "tray_version";
+const MENU_ID_RESTART_UPDATE: &str = "tray_restart_to_update";
+const TRAY_ID: &str = "bot-swarm-tray";
 const SKIN_SWITCH_PREFIX: &str = "skin_switch:";
 
 /// Aggregate swarm status displayed in the native system tray tooltip/badge.
@@ -64,6 +68,25 @@ pub const fn tray_tooltip_for_status(status: TrayAggregateStatus) -> &'static st
         TrayAggregateStatus::NeedsAttention => "Bot Swarm — Needs Attention",
         TrayAggregateStatus::Paused => "Bot Swarm — Paused",
     }
+}
+
+/// Tray tooltip: the status text, plus a note when a newer build waits for a restart.
+pub fn tray_tooltip(status: TrayAggregateStatus, pending: Option<&PendingUpdate>) -> String {
+    let base = tray_tooltip_for_status(status);
+    match pending {
+        Some(update) => format!("{base} — Update ready: {}", update.label()),
+        None => base.to_owned(),
+    }
+}
+
+/// Label of the tray item that restarts into a newly installed build.
+pub fn restart_to_update_label(update: &PendingUpdate) -> String {
+    format!("Restart to Update ({})", update.label())
+}
+
+fn pending_update(app: &AppHandle) -> Option<PendingUpdate> {
+    app.try_state::<LiveUpdateState>()
+        .and_then(|state| state.pending())
 }
 
 /// Discovers skins for the native tray menu, always placing *Classic Dashboard (Safe Default)* first.
@@ -147,9 +170,26 @@ pub async fn emergency_rollback_last_local_change(
 
 /// Builds the native Tauri tray menu independently of any WebView JavaScript.
 pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu<Wry>> {
+    let version_item = MenuItemBuilder::with_id(
+        MENU_ID_VERSION,
+        format!(
+            "Bot Swarm {}",
+            live_update::build_label(live_update::BUILD_ID)
+        ),
+    )
+    .enabled(false)
+    .build(app)?;
+    let restart_item = pending_update(app)
+        .map(|update| {
+            MenuItemBuilder::with_id(MENU_ID_RESTART_UPDATE, restart_to_update_label(&update))
+                .build(app)
+        })
+        .transpose()?;
+
     let show_item = MenuItemBuilder::with_id(MENU_ID_SHOW, "Show Bot Swarm").build(app)?;
     let palette_item =
-        MenuItemBuilder::with_id(MENU_ID_PALETTE, "Command Palette (Cmd+Shift+Space)").build(app)?;
+        MenuItemBuilder::with_id(MENU_ID_PALETTE, "Command Palette (Cmd+Shift+Space)")
+            .build(app)?;
 
     let mut skin_sub = SubmenuBuilder::with_id(app, "tray_switch_skin", "Switch Skin");
     for entry in discover_available_skins(&state.overlay) {
@@ -159,11 +199,9 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
     }
     let skin_submenu = skin_sub.build()?;
 
-    let rollback_item = MenuItemBuilder::with_id(
-        MENU_ID_ROLLBACK,
-        "Emergency: Rollback Last Local Change",
-    )
-    .build(app)?;
+    let rollback_item =
+        MenuItemBuilder::with_id(MENU_ID_ROLLBACK, "Emergency: Rollback Last Local Change")
+            .build(app)?;
 
     let pause_label = if state.is_paused() {
         "Resume All Bots & Triggers"
@@ -174,7 +212,12 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
     let audit_item = MenuItemBuilder::with_id(MENU_ID_AUDIT, "View Audit Log").build(app)?;
     let quit_item = MenuItemBuilder::with_id(MENU_ID_QUIT, "Quit Bot Swarm").build(app)?;
 
-    let menu = MenuBuilder::new(app)
+    let mut menu = MenuBuilder::new(app).item(&version_item);
+    if let Some(restart_item) = &restart_item {
+        menu = menu.item(restart_item);
+    }
+    let menu = menu
+        .separator()
         .item(&show_item)
         .item(&palette_item)
         .separator()
@@ -196,9 +239,9 @@ pub fn setup_system_tray(app: &AppHandle, state: &DesktopHostState) -> Result<()
     let snapshot = state.world_hub.snapshot();
     let status = compute_tray_status(&snapshot, state.is_paused());
 
-    let mut builder = TrayIconBuilder::with_id("bot-swarm-tray")
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip(tray_tooltip_for_status(status))
+        .tooltip(tray_tooltip(status, pending_update(app).as_ref()))
         .on_menu_event(|app, event| {
             let id = event.id().as_ref().to_owned();
             handle_tray_menu_event(app, &id);
@@ -212,17 +255,36 @@ pub fn setup_system_tray(app: &AppHandle, state: &DesktopHostState) -> Result<()
     Ok(())
 }
 
+/// Rebuilds the tray menu and tooltip from current pause and live update state.
+pub fn refresh_tray(app: &AppHandle) {
+    let Some(state) = app.try_state::<DesktopHostState>() else {
+        return;
+    };
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    match build_tray_menu(app, state.inner()) {
+        Ok(menu) => {
+            let _ = tray.set_menu(Some(menu));
+        }
+        Err(err) => tracing::warn!(error = %err, "failed to rebuild tray menu"),
+    }
+    let status = compute_tray_status(&state.world_hub.snapshot(), state.is_paused());
+    let _ = tray.set_tooltip(Some(tray_tooltip(status, pending_update(app).as_ref())));
+}
+
 fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
+    if menu_id == MENU_ID_RESTART_UPDATE {
+        live_update::restart_to_update(app);
+        return;
+    }
+
     let state = app.state::<DesktopHostState>();
     if menu_id == MENU_ID_SHOW {
         let active_id = state.active_skin_id();
         let manifest = state.resolve_skin_manifest(&active_id).ok().flatten();
-        let _ = open_or_recreate_main_skin_window(
-            app,
-            manifest.as_ref(),
-            &state.hit_test_state,
-            None,
-        );
+        let _ =
+            open_or_recreate_main_skin_window(app, manifest.as_ref(), &state.hit_test_state, None);
         return;
     }
 
@@ -263,13 +325,7 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
 
     if menu_id == MENU_ID_PAUSE {
         let _paused = state.toggle_paused();
-        if let Ok(new_menu) = build_tray_menu(app, state.inner()) {
-            if let Some(tray) = app.tray_by_id("bot-swarm-tray") {
-                let _ = tray.set_menu(Some(new_menu));
-                let status = compute_tray_status(&state.world_hub.snapshot(), state.is_paused());
-                let _ = tray.set_tooltip(Some(tray_tooltip_for_status(status)));
-            }
-        }
+        refresh_tray(app);
         return;
     }
 
@@ -300,4 +356,30 @@ fn open_or_focus_audit_window(app: &AppHandle) -> Result<()> {
         .center()
         .build()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn tooltip_and_label_mention_pending_build() {
+        let update = PendingUpdate {
+            build_id: "0.1.0+abc1234-20261201T175100Z".to_owned(),
+            app_path: PathBuf::from("/x/Bot Swarm.app"),
+        };
+        assert_eq!(
+            tray_tooltip(TrayAggregateStatus::Idle, None),
+            "Bot Swarm — Idle"
+        );
+        assert_eq!(
+            tray_tooltip(TrayAggregateStatus::Working, Some(&update)),
+            "Bot Swarm — Working — Update ready: 0.1.0+abc1234, 2026-12-01 17:51 UTC"
+        );
+        assert_eq!(
+            restart_to_update_label(&update),
+            "Restart to Update (0.1.0+abc1234, 2026-12-01 17:51 UTC)"
+        );
+    }
 }
