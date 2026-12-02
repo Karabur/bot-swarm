@@ -14,7 +14,9 @@
    Complete functional (`FR-U1`–`U14`, `FR-S1`–`S13`), non-functional (`NFR-U1`–`U4`, `NFR-S1`–`S5`), and security requirements (`SEC-U1`–`U4`, `SEC-S1`–`S5`), plus postponed scope (`POST-1`–`6`) and targeted research spikes (`RES-1`–`3`).
 3. **[Suggested Architecture](./docs/architecture.md)**
    Rust-first architecture across macOS, Linux (GUI + Headless syslog daemon), and Mobile (straightforward fixed remote UI); dual API/CLI harness backends; typed session priority pools & `session.spawn_task` context handoffs; `bot.toml` triggers & `project.toml` multi-source context mounts; Semantic World Graph + dogfooded Skin SDK; `nono` sandboxing + `direnv`-style config hash-pinning; and sink-scoped secret substitution.
-4. **[Complete v1 Implementation Plan](./docs/plan/README.md)**
+4. **[Highlights](./docs/highlights.md)**
+   The benefits and design decisions worth talking about (zero-trust security, Bots with their own identity, bring your own agent, approved self-evolution, skins, local-first federation), each with a link to the details and an honest-limits list.
+5. **[Complete v1 Implementation Plan](./docs/plan/README.md)**
    Dependency-ordered 9-phase implementation plan (`53` atomic tasks across [`docs/plan/`](./docs/plan/)) with locked Cargo/JS workspace conventions, SQLite schemas, IPC/MCP contracts, security invariants, and per-task verification commands engineered for execution by smaller coding models.
 
 ## Build and run (macOS)
