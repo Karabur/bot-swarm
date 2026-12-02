@@ -172,7 +172,39 @@ export type WorldDelta =
       change_req_id: ChangeReqId;
       approved: boolean;
       reviewer_note?: string | null;
+    }
+  | {
+      /** Live chunk of agent output; append to the `(session_id, turn_id, channel)` buffer. */
+      type: "session_output_delta";
+      session_id: SessionId;
+      turn_id: string;
+      channel: SessionOutputChannel;
+      text: string;
+    }
+  | {
+      /** Turn ended; `output_text` is authoritative (error text when `failed`). */
+      type: "session_turn_finished";
+      session_id: SessionId;
+      turn_id: string;
+      final_state: SessionState;
+      output_text: string;
     };
+
+/** Stream a `session_output_delta` chunk belongs to. */
+export type SessionOutputChannel = "assistant" | "thinking";
+
+/** Client-side view of one agent turn assembled from streaming deltas. */
+export interface SessionTurnView {
+  session_id: SessionId;
+  turn_id: string;
+  /** Assistant text streamed so far (replaced by the final output when finished). */
+  assistant_text: string;
+  thinking_text: string;
+  finished: boolean;
+  final_state?: SessionState;
+  /** Local receive time of the first delta (for ordering). */
+  started_at_ms: number;
+}
 
 export interface PowerThrottleEvent {
   target_fps: number;

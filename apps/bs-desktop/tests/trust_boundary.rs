@@ -11,7 +11,7 @@ use bs_desktop::ipc_commands::{
     project_save_manifest_as, skin_activate_impl, AuditLogQueryInput, ConfigTrustDecisionInput,
     ConfigTrustKind, IpcCaller, PackageImportOutcome, PackageImportSource, WORKFLOWS_CATALOG_ID,
 };
-use bs_desktop::state::{DefaultDesktopExecutor, DesktopHostState, DEFAULT_SKIN_ID};
+use bs_desktop::state::{AckTestExecutor, DesktopHostState, DEFAULT_SKIN_ID};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
 use bs_desktop::{
     DesktopError, FIRST_RUN_SAMPLE_WORKFLOW_YAML, LEGACY_INVALID_SAMPLE_WORKFLOW_YAML,
@@ -57,7 +57,7 @@ async fn new_state(tmp: &TempDir) -> Result<(DesktopHostState, AppPaths)> {
     let state = DesktopHostState::init_with_deps(
         paths.clone(),
         sdk_dir,
-        Arc::new(DefaultDesktopExecutor),
+        Arc::new(AckTestExecutor),
         Arc::new(MockBiometricVerifier::allow()),
     )
     .await?;

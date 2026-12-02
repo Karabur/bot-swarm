@@ -195,4 +195,60 @@ describe("WorldStore", () => {
     });
     store.disconnect();
   });
+  it("assembles streamed agent turns from session_output_delta / session_turn_finished", () => {
+    const store = new WorldStore(new SkinSdkClient(new MockIpcTransport()));
+    const listener = vi.fn();
+    store.subscribe(listener);
+
+    store.applyDelta({
+      type: "session_output_delta",
+      session_id: "sess_chat_1",
+      turn_id: "turn_a",
+      channel: "thinking",
+      text: "Planning",
+    });
+    store.applyDelta({
+      type: "session_output_delta",
+      session_id: "sess_chat_1",
+      turn_id: "turn_a",
+      channel: "assistant",
+      text: "Reading files",
+    });
+    store.applyDelta({
+      type: "session_output_delta",
+      session_id: "sess_chat_1",
+      turn_id: "turn_a",
+      channel: "assistant",
+      text: "Done.",
+    });
+    let turn = store.getLatestTurn("sess_chat_1");
+    expect(turn?.finished).toBe(false);
+    expect(turn?.thinking_text).toBe("Planning");
+    expect(turn?.assistant_text).toBe("Reading files\n\nDone.");
+
+    store.applyDelta({
+      type: "session_turn_finished",
+      session_id: "sess_chat_1",
+      turn_id: "turn_a",
+      final_state: "completed",
+      output_text: "Done.",
+    });
+    turn = store.getLatestTurn("sess_chat_1");
+    expect(turn?.finished).toBe(true);
+    expect(turn?.final_state).toBe("completed");
+    expect(turn?.assistant_text).toBe("Done.");
+
+    store.applyDelta({
+      type: "session_turn_finished",
+      session_id: "sess_chat_1",
+      turn_id: "turn_b",
+      final_state: "failed",
+      output_text: "`cli:claude` failed: auth expired",
+    });
+    const turns = store.getSessionTurns("sess_chat_1");
+    expect(turns.map((t) => t.turn_id)).toEqual(["turn_a", "turn_b"]);
+    expect(turns[1].final_state).toBe("failed");
+    expect(store.getSessionTurns("sess_other")).toEqual([]);
+    expect(listener).toHaveBeenCalledTimes(5);
+  });
 });

@@ -27,6 +27,6 @@ pub use remote::{
 };
 pub use world::{
     ActivityKind, BotState, DagStepStatus, DagStepView, FlowEdge, FlowKind, SessionKind,
-    SessionState, WorldBot, WorldDelta, WorldEntity, WorldEntityKind, WorldNode, WorldProject,
+    SessionOutputChannel, SessionState, WorldBot, WorldDelta, WorldEntity, WorldEntityKind, WorldNode, WorldProject,
     WorldSession, WorldSnapshot, WorldSubagent,
 };

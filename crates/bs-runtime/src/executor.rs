@@ -1,0 +1,791 @@
+//! Production [`SessionExecutor`]: runs a Bot's configured harness (`cli:*` inside the kernel
+//! sandbox, or `api:*` through the vault HTTP client) and streams its activity into the
+//! World Graph.
+
+use crate::config::{
+    binary_readable_paths, dedup_paths, denied_paths_for_bot, find_executable, harness_state_paths,
+};
+use crate::runtime::RuntimeShared;
+use bs_core::{
+    BoxFuture, CancellationToken, CoreError, SessionEventSink, SessionExecutor, SessionTurnContext,
+    SessionTurnResult,
+};
+use bs_harnesses::{
+    parse_api_harness_spec, parse_cli_harness_spec, AgentRunner, ApiAgentRunner, ApiProviderKind,
+    ChatMessage, ChatRole, CliHarnessConfig, CliHarnessKind, CliHarnessRunner, HarnessCancelToken,
+    HarnessError, HarnessEvent, TurnOutcome, TurnRequest,
+};
+use bs_mcp::McpSessionPrincipal;
+use bs_proto::{
+    ActivityKind, BotId, ContextMountSpec, ProjectId, SessionId, SessionKind, TriggerProvenance,
+};
+use bs_storage::{BotRecord, NewSessionEvent, StoredTrustStatus};
+use bs_vault::SecretSinkPolicy;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// Maximum number of live steering restarts within one turn.
+const MAX_STEER_RESTARTS: usize = 8;
+/// Maximum prior messages replayed to API harnesses.
+const MAX_API_HISTORY: usize = 40;
+/// Lifetime of an API key lease minted for one turn.
+const API_LEASE_TTL: Duration = Duration::from_secs(60 * 60);
+/// Session event role used to persist external CLI session IDs (`--resume`).
+pub const HARNESS_SESSION_EVENT_ROLE: &str = "harness_session";
+
+/// Runs real agent harnesses for scheduler turns.
+pub struct HarnessSessionExecutor {
+    shared: Arc<RuntimeShared>,
+}
+
+impl HarnessSessionExecutor {
+    pub(crate) fn new(shared: Arc<RuntimeShared>) -> Self {
+        Self { shared }
+    }
+}
+
+impl SessionExecutor for HarnessSessionExecutor {
+    fn execute_turn(
+        &self,
+        ctx: SessionTurnContext,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, bs_core::Result<SessionTurnResult>> {
+        Box::pin(run_turn(Arc::clone(&self.shared), ctx, cancel))
+    }
+}
+
+/// Everything resolved before a harness runs.
+struct TurnPlan {
+    harness: String,
+    runner: Arc<dyn AgentRunner>,
+    request: TurnRequest,
+}
+
+/// A user-visible reason the turn cannot run (becomes a `Failed` result, never an `Err`).
+struct Blocked(String);
+
+async fn run_turn(
+    shared: Arc<RuntimeShared>,
+    ctx: SessionTurnContext,
+    cancel: CancellationToken,
+) -> bs_core::Result<SessionTurnResult> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+
+    let plan = match plan_turn(&shared, &ctx).await {
+        Ok(plan) => plan,
+        Err(Blocked(reason)) => {
+            tracing::warn!(session_id = %ctx.session_id, %reason, "agent turn blocked");
+            return Ok(SessionTurnResult::failed(reason));
+        }
+    };
+
+    // Per-turn Core MCP bearer token (revoked when the turn ends).
+    let _token_guard = McpTokenGuard::register(&shared, &plan.request);
+    let mut request = plan.request;
+    if let Some(guard) = &_token_guard {
+        request.mcp_sock_path = Some(guard.socket_path.clone());
+        request.mcp_token = Some(guard.token.clone());
+    }
+
+    ctx.events.activity(ActivityKind::Thinking);
+
+    let original_prompt = request.prompt.clone();
+    let mut steer_rx = ctx.steer_rx;
+    let mut steer_open = true;
+    let mut steering: Vec<String> = Vec::new();
+
+    for _attempt in 0..=MAX_STEER_RESTARTS {
+        let harness_cancel = HarnessCancelToken::new();
+        let (events_tx, events_rx) = mpsc::channel::<HarnessEvent>(256);
+        let forwarder = tokio::spawn(forward_events(
+            Arc::clone(&shared),
+            ctx.events.clone(),
+            plan.harness.clone(),
+            events_rx,
+        ));
+
+        let runner = Arc::clone(&plan.runner);
+        let run_req = request.clone();
+        let run_cancel = harness_cancel.clone();
+        let mut run_handle =
+            tokio::spawn(async move { runner.run_turn(run_req, events_tx, run_cancel).await });
+
+        let step = loop {
+            tokio::select! {
+                joined = &mut run_handle => {
+                    break Step::Finished(joined.unwrap_or_else(|join_err| {
+                        Err(HarnessError::ToolExecution(format!("harness task aborted: {join_err}")))
+                    }));
+                }
+                _ = cancel.cancelled() => {
+                    harness_cancel.cancel();
+                    let _ = (&mut run_handle).await;
+                    break Step::Cancelled;
+                }
+                steer = steer_rx.recv(), if steer_open => {
+                    match steer {
+                        Some(instruction) => {
+                            harness_cancel.cancel();
+                            let _ = (&mut run_handle).await;
+                            break Step::Steered(instruction);
+                        }
+                        None => steer_open = false,
+                    }
+                }
+            }
+        };
+
+        let captured_external_id = forwarder.await.unwrap_or(None);
+        if let Some(ext) = captured_external_id {
+            request.external_session_id = Some(ext);
+        }
+
+        match step {
+            Step::Cancelled => return Err(CoreError::Cancelled),
+            Step::Finished(Err(HarnessError::Cancelled)) if cancel.is_cancelled() => {
+                return Err(CoreError::Cancelled);
+            }
+            Step::Finished(Ok(outcome)) if outcome.cancelled => {
+                return Err(CoreError::Cancelled);
+            }
+            Step::Finished(Ok(outcome)) => {
+                return Ok(map_outcome(&plan.harness, outcome));
+            }
+            Step::Finished(Err(err)) => {
+                return Ok(SessionTurnResult::failed(describe_harness_error(
+                    &plan.harness,
+                    &err,
+                )));
+            }
+            Step::Steered(instruction) => {
+                tracing::info!(session_id = %ctx.session_id, "restarting turn with live steering");
+                ctx.events
+                    .assistant_text(&format!("↪ Steering applied: {instruction}"));
+                steering.push(instruction);
+                request.prompt = steered_prompt(
+                    &original_prompt,
+                    &steering,
+                    request.external_session_id.is_some(),
+                );
+            }
+        }
+    }
+
+    Ok(SessionTurnResult::failed(format!(
+        "Turn stopped after {MAX_STEER_RESTARTS} steering restarts"
+    )))
+}
+
+enum Step {
+    Finished(bs_harnesses::Result<TurnOutcome>),
+    Cancelled,
+    Steered(String),
+}
+
+fn steered_prompt(original: &str, steering: &[String], resuming: bool) -> String {
+    let guidance = steering
+        .iter()
+        .map(|s| format!("- {s}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if resuming {
+        // The CLI conversation already holds the original request; only add the guidance.
+        format!(
+            "The user interrupted you with new guidance. Take it into account and continue the \
+             original request.\n\n## Live steering from the user\n{guidance}"
+        )
+    } else {
+        format!("{original}\n\n## Live steering from the user\n{guidance}")
+    }
+}
+
+fn map_outcome(harness: &str, outcome: TurnOutcome) -> SessionTurnResult {
+    let text = outcome.final_message.trim();
+    if text.is_empty() {
+        if outcome.tool_calls_executed == 0 {
+            return SessionTurnResult::failed(format!(
+                "`{harness}` finished without producing any output"
+            ));
+        }
+        return SessionTurnResult::completed(format!(
+            "(Finished after {} tool call(s) without a final message.)",
+            outcome.tool_calls_executed
+        ));
+    }
+    SessionTurnResult::completed(outcome.final_message)
+}
+
+fn describe_harness_error(harness: &str, err: &HarnessError) -> String {
+    let text = err.to_string();
+    if is_sandbox_apply_failure(&text) {
+        return format!(
+            "Agent run blocked: the OS kernel sandbox could not be applied ({}). Bot Swarm \
+             fails closed and does not run agents unsandboxed.",
+            text.trim()
+        );
+    }
+    if let HarnessError::Sandbox(bs_sandbox::SandboxError::SpawnFailed { program, source }) = err {
+        return format!("Could not start `{harness}` (`{program}`): {source}");
+    }
+    if text.contains("exited with status signal") {
+        return format!(
+            "`{harness}` failed: {} (the process was killed by a signal; if this repeats with no \
+             output, the OS sandbox may be rejecting it)",
+            text.trim()
+        );
+    }
+    format!("`{harness}` failed: {}", text.trim())
+}
+
+fn is_sandbox_apply_failure(text: &str) -> bool {
+    text.contains("sandbox_apply")
+        || (text.contains("sandbox_init") && text.contains("Operation not permitted"))
+        || text.contains("sandbox-exec: ")
+}
+
+/// Resolves the Bot, harness, workspace, sandbox paths, and runner for a turn.
+async fn plan_turn(
+    shared: &Arc<RuntimeShared>,
+    ctx: &SessionTurnContext,
+) -> std::result::Result<TurnPlan, Blocked> {
+    let session = shared
+        .db
+        .sessions()
+        .get_session(&ctx.session_id)
+        .await
+        .map_err(|e| Blocked(format!("Could not load session: {e}")))?;
+    let provenance = session
+        .as_ref()
+        .and_then(|s| s.trigger_provenance.clone())
+        .unwrap_or(TriggerProvenance::UserInteractive);
+
+    let bot = match &ctx.bot_id {
+        Some(bot_id) => Some(load_bot(shared, ctx.project_id.as_ref(), bot_id).await?),
+        None => None,
+    };
+
+    let raw_harness = bot
+        .as_ref()
+        .map(|b| b.manifest.harness.clone())
+        .unwrap_or_else(|| shared.config.default_harness.clone());
+    let harness = normalize_harness(&raw_harness)?;
+
+    let bot_workspace = bot
+        .as_ref()
+        .map(|b| PathBuf::from(&b.workspace_path))
+        .filter(|p| p.is_dir());
+    let workspace_root = resolve_workspace_root(shared, ctx, bot_workspace.as_deref()).await?;
+
+    let principal = McpSessionPrincipal {
+        node_id: ctx.node_id.clone(),
+        project_id: ctx.project_id.clone(),
+        bot_id: ctx.bot_id.clone(),
+        session_id: ctx.session_id.clone(),
+        session_kind: ctx.kind,
+        trigger_provenance: provenance,
+    };
+
+    let mut request = TurnRequest::new(
+        principal,
+        harness.clone(),
+        workspace_root.clone(),
+        ctx.input_prompt.clone(),
+    );
+    request.system_preamble = ctx.system_context.clone();
+    request.external_session_id =
+        previous_external_session(shared, &ctx.session_id, &harness).await;
+
+    if harness.starts_with("cli:") {
+        let runner = plan_cli(
+            shared,
+            &mut request,
+            &harness,
+            bot_workspace.as_deref(),
+            &workspace_root,
+        )
+        .await?;
+        return Ok(TurnPlan {
+            harness,
+            runner,
+            request,
+        });
+    }
+
+    // api:<provider>/<model>
+    let runner = plan_api(shared, &mut request, &harness, bot.as_ref(), ctx).await?;
+    Ok(TurnPlan {
+        harness,
+        runner,
+        request,
+    })
+}
+
+async fn load_bot(
+    shared: &RuntimeShared,
+    project_id: Option<&ProjectId>,
+    bot_id: &BotId,
+) -> std::result::Result<BotRecord, Blocked> {
+    let bots = shared.db.bots();
+    let mut found = bots
+        .get_bot(project_id, bot_id)
+        .await
+        .map_err(|e| Blocked(format!("Could not load Bot `{bot_id}`: {e}")))?;
+    if found.is_none() && project_id.is_some() {
+        found = bots
+            .get_bot(None, bot_id)
+            .await
+            .map_err(|e| Blocked(format!("Could not load Bot `{bot_id}`: {e}")))?;
+    }
+    let Some(bot) = found else {
+        return Err(Blocked(format!(
+            "Bot `{bot_id}` is not registered on this node"
+        )));
+    };
+    if bot.trust_status != StoredTrustStatus::Trusted {
+        return Err(Blocked(format!(
+            "Bot `{bot_id}` has configuration changes that are not approved yet \
+             (`bot.toml` trust status: {:?}). Approve them before it can run.",
+            bot.trust_status
+        )));
+    }
+    if bot.paused {
+        return Err(Blocked(format!("Bot `{bot_id}` is paused")));
+    }
+    Ok(bot)
+}
+
+/// Accepts `claude`/`codex`/`gemini`, `cli:<name>`, and `api:<provider>/<model>`.
+fn normalize_harness(raw: &str) -> std::result::Result<String, Blocked> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("api:") {
+        parse_api_harness_spec(trimmed).map_err(|e| Blocked(format!("Invalid harness: {e}")))?;
+        return Ok(trimmed.to_owned());
+    }
+    let kind = parse_cli_harness_spec(trimmed).map_err(|_| {
+        Blocked(format!(
+            "Unsupported harness `{trimmed}` (expected cli:claude, cli:codex, cli:gemini, or \
+             api:<provider>/<model>)"
+        ))
+    })?;
+    Ok(format!("cli:{}", cli_name(kind)))
+}
+
+fn cli_name(kind: CliHarnessKind) -> &'static str {
+    match kind {
+        CliHarnessKind::Claude => "claude",
+        CliHarnessKind::Codex => "codex",
+        CliHarnessKind::Gemini => "gemini",
+    }
+}
+
+/// Task worktree > project repo root > Bot workspace.
+async fn resolve_workspace_root(
+    shared: &RuntimeShared,
+    ctx: &SessionTurnContext,
+    bot_workspace: Option<&Path>,
+) -> std::result::Result<PathBuf, Blocked> {
+    if let Some(wt) = ctx.worktree_path.as_ref().filter(|p| p.is_dir()) {
+        return Ok(wt.clone());
+    }
+    if let Some(project_id) = &ctx.project_id {
+        if let Ok(Some(project)) = shared.db.projects().get_project(project_id).await {
+            let repo = project.repo_path.as_ref().map(PathBuf::from).or_else(|| {
+                project.manifest.context.iter().find_map(|m| match m {
+                    ContextMountSpec::LocalDir { path, .. } => Some(path.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(repo) = repo.filter(|p| p.is_dir()) {
+                return Ok(repo);
+            }
+        }
+    }
+    if let Some(ws) = bot_workspace {
+        return Ok(ws.to_path_buf());
+    }
+    Err(Blocked(
+        "No workspace to run in: the session has no task worktree, project repository, or Bot \
+         workspace directory"
+            .to_owned(),
+    ))
+}
+
+async fn plan_cli(
+    shared: &Arc<RuntimeShared>,
+    request: &mut TurnRequest,
+    harness: &str,
+    bot_workspace: Option<&Path>,
+    workspace_root: &Path,
+) -> std::result::Result<Arc<dyn AgentRunner>, Blocked> {
+    let kind =
+        parse_cli_harness_spec(harness).map_err(|e| Blocked(format!("Invalid harness: {e}")))?;
+    let name = cli_name(kind);
+    let config = &shared.config;
+    let user_home = config.user_home.as_deref();
+
+    // Sandbox paths and environment (also applied with an injected runner so tests see them).
+    let all_bots: Vec<PathBuf> = shared
+        .db
+        .bots()
+        .list_all_bots()
+        .await
+        .map(|bots| {
+            bots.into_iter()
+                .map(|b| PathBuf::from(b.workspace_path))
+                .collect()
+        })
+        .unwrap_or_default();
+    request.denied_paths = denied_paths_for_bot(config, bot_workspace, workspace_root, &all_bots);
+    request.allow_network_in_sandbox = true; // hosted CLI agents must reach their provider API
+
+    let session_tmp = config
+        .session_tmp_root
+        .join(request.principal.session_id.as_str());
+    std::fs::create_dir_all(&session_tmp).map_err(|e| {
+        Blocked(format!(
+            "Could not create session temp dir `{}`: {e}",
+            session_tmp.display()
+        ))
+    })?;
+
+    let mut search_path = config.search_path.clone();
+    let mut readable = Vec::new();
+    if let Some(ws) = bot_workspace {
+        readable.push(ws.to_path_buf());
+    }
+    if let Some(dir) = config.bot_swarm_bin.parent() {
+        readable.push(dir.to_path_buf());
+    }
+    // The `internal-mcp-stdio` bridge (a child of the CLI) connects to the Core MCP socket.
+    if let Some(dir) = config.mcp_socket_path.as_ref().and_then(|p| p.parent()) {
+        readable.push(dir.to_path_buf());
+    }
+
+    let runner: Arc<dyn AgentRunner> = if let Some(runner) = &shared.runner_override {
+        Arc::clone(runner)
+    } else {
+        let sandbox = match &shared.sandbox {
+            Ok(sandbox) => Arc::clone(sandbox),
+            Err(reason) => {
+                return Err(Blocked(format!(
+                    "Agent run blocked: no OS kernel sandbox is available on this node \
+                     ({reason}). Bot Swarm fails closed and does not run CLI agents unsandboxed."
+                )));
+            }
+        };
+        let Some(binary) = find_executable(name, &config.search_path) else {
+            return Err(Blocked(format!(
+                "The `{name}` CLI was not found. Searched: {}. Install `{name}` or change \
+                 this Bot's harness in bot.toml.",
+                config
+                    .search_path
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(":")
+            )));
+        };
+        readable.extend(binary_readable_paths(&binary, user_home));
+        if let Some(dir) = binary.parent() {
+            search_path.insert(0, dir.to_path_buf());
+        }
+        let mut cli_config = CliHarnessConfig {
+            bot_swarm_bin: config.bot_swarm_bin.clone(),
+            mcp_config_dir: config.mcp_config_dir.clone(),
+            ..CliHarnessConfig::default()
+        };
+        match kind {
+            CliHarnessKind::Claude => cli_config.claude_bin = binary,
+            CliHarnessKind::Codex => cli_config.codex_bin = binary,
+            CliHarnessKind::Gemini => cli_config.gemini_bin = binary,
+        }
+        Arc::new(CliHarnessRunner::new(
+            cli_config,
+            Arc::clone(&shared.policy_gate),
+            sandbox,
+            (shared.scrubber)(),
+        ))
+    };
+
+    request.extra_readable_paths = dedup_paths(readable);
+    let mut writable = harness_state_paths(name, user_home);
+    writable.push(session_tmp.clone());
+    request.extra_writable_paths = dedup_paths(writable);
+
+    // Shell utilities must always resolve inside the CLI, whatever the configured search path.
+    search_path.extend(
+        ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            .into_iter()
+            .map(PathBuf::from),
+    );
+    let search_path = dedup_paths(search_path);
+    if let Ok(joined) = std::env::join_paths(&search_path) {
+        request
+            .extra_env
+            .insert("PATH".to_owned(), joined.to_string_lossy().into_owned());
+    }
+    request.extra_env.insert(
+        "TMPDIR".to_owned(),
+        session_tmp.to_string_lossy().into_owned(),
+    );
+    if let Some(home) = user_home {
+        request
+            .extra_env
+            .insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+    }
+    Ok(runner)
+}
+
+async fn plan_api(
+    shared: &Arc<RuntimeShared>,
+    request: &mut TurnRequest,
+    harness: &str,
+    bot: Option<&BotRecord>,
+    ctx: &SessionTurnContext,
+) -> std::result::Result<Arc<dyn AgentRunner>, Blocked> {
+    let provider =
+        parse_api_harness_spec(harness).map_err(|e| Blocked(format!("Invalid harness: {e}")))?;
+    request.history = load_chat_history(shared, ctx).await;
+    request.allow_network_in_sandbox = false;
+
+    if let Some(runner) = &shared.runner_override {
+        return Ok(Arc::clone(runner));
+    }
+    let Some(api) = &shared.api else {
+        return Err(Blocked(format!(
+            "`{harness}` needs the vault-backed API client, which is not configured on this node"
+        )));
+    };
+    let sandbox = match &shared.sandbox {
+        Ok(sandbox) => Arc::clone(sandbox),
+        Err(reason) => {
+            return Err(Blocked(format!(
+                "Agent run blocked: no OS kernel sandbox is available for built-in tools \
+                 ({reason}). Bot Swarm fails closed."
+            )));
+        }
+    };
+
+    if let Some((secret, domain)) = provider_secret(&provider) {
+        let allowed = bot.is_some_and(|b| b.manifest.allowed_secrets.iter().any(|s| s == secret));
+        if !allowed {
+            return Err(Blocked(format!(
+                "`{harness}` needs the vault secret `{secret}`, but it is not listed in this \
+                 Bot's `allowed_secrets`"
+            )));
+        }
+        let policy = SecretSinkPolicy {
+            allowed_domains: vec![domain.to_owned()],
+            ..SecretSinkPolicy::default()
+        };
+        let lease = api
+            .leases
+            .mint_lease(&request.principal.session_id, secret, policy, API_LEASE_TTL)
+            .map_err(|e| {
+                Blocked(format!(
+                    "Could not lease API key `{secret}` from the vault: {e}"
+                ))
+            })?;
+        request.api_secret_lease = Some(lease.as_str().to_owned());
+    }
+
+    let runner = ApiAgentRunner::new(
+        Arc::clone(&api.http_client),
+        Arc::clone(&shared.policy_gate),
+        sandbox,
+        (shared.scrubber)(),
+        shared.mcp_backend(),
+    );
+    Ok(Arc::new(runner))
+}
+
+fn provider_secret(provider: &ApiProviderKind) -> Option<(&'static str, &'static str)> {
+    match provider {
+        ApiProviderKind::Anthropic { .. } => Some(("anthropic", "api.anthropic.com")),
+        ApiProviderKind::OpenAi { .. } => Some(("openai", "api.openai.com")),
+        ApiProviderKind::Gemini { .. } => Some(("gemini", "generativelanguage.googleapis.com")),
+        ApiProviderKind::Ollama { .. } => None,
+    }
+}
+
+/// Prior user/assistant messages of a chat session (excluding the current prompt).
+async fn load_chat_history(shared: &RuntimeShared, ctx: &SessionTurnContext) -> Vec<ChatMessage> {
+    if ctx.kind != SessionKind::Chat {
+        return Vec::new();
+    }
+    let Ok(events) = shared
+        .db
+        .sessions()
+        .list_session_events(&ctx.session_id, None, None)
+        .await
+    else {
+        return Vec::new();
+    };
+    let mut history: Vec<ChatMessage> = events
+        .into_iter()
+        .filter_map(|ev| {
+            let text = ev.payload.get("text").and_then(|v| v.as_str())?.to_owned();
+            match ev.role.as_str() {
+                "user" => Some(ChatMessage {
+                    role: ChatRole::User,
+                    content: text,
+                }),
+                "assistant"
+                    if ev.payload.get("final_state").and_then(|v| v.as_str())
+                        == Some("completed") =>
+                {
+                    Some(ChatMessage {
+                        role: ChatRole::Assistant,
+                        content: text,
+                    })
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    // The scheduler persisted the current prompt before running the turn.
+    if history
+        .last()
+        .is_some_and(|m| m.role == ChatRole::User && m.content == ctx.input_prompt)
+    {
+        history.pop();
+    }
+    let skip = history.len().saturating_sub(MAX_API_HISTORY);
+    history.into_iter().skip(skip).collect()
+}
+
+async fn previous_external_session(
+    shared: &RuntimeShared,
+    session_id: &SessionId,
+    harness: &str,
+) -> Option<String> {
+    {
+        let cache = shared
+            .external_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((h, id)) = cache.get(session_id) {
+            return (h == harness).then(|| id.clone());
+        }
+    }
+    let events = shared
+        .db
+        .sessions()
+        .list_session_events(session_id, None, None)
+        .await
+        .ok()?;
+    events
+        .iter()
+        .rev()
+        .filter(|ev| ev.role == HARNESS_SESSION_EVENT_ROLE)
+        .find(|ev| ev.payload.get("harness").and_then(|v| v.as_str()) == Some(harness))
+        .and_then(|ev| {
+            ev.payload
+                .get("external_session_id")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+        })
+}
+
+/// Maps [`HarnessEvent`]s to World Graph deltas; returns the external session ID if one was
+/// announced (and persists it for `--resume` on the next turn).
+async fn forward_events(
+    shared: Arc<RuntimeShared>,
+    sink: SessionEventSink,
+    harness: String,
+    mut rx: mpsc::Receiver<HarnessEvent>,
+) -> Option<String> {
+    let mut external_id: Option<String> = None;
+    while let Some(event) = rx.recv().await {
+        match event {
+            HarnessEvent::AssistantMessage(text) => sink.assistant_text(&text),
+            HarnessEvent::ThinkingDelta(text) => sink.thinking(&text),
+            HarnessEvent::ToolStarted { activity_kind, .. } => sink.tool_started(activity_kind),
+            HarnessEvent::ToolFinished { .. } => sink.tool_finished(),
+            HarnessEvent::SubagentSpawned(sub) => sink.subagent_spawned(sub),
+            HarnessEvent::SubagentFinished {
+                subagent_id,
+                status,
+            } => sink.subagent_finished(&subagent_id, status),
+            HarnessEvent::PermissionPrompt { .. } => sink.activity(ActivityKind::WaitingHuman),
+            HarnessEvent::ExternalSessionId(id) => {
+                if external_id.as_deref() != Some(id.as_str()) {
+                    record_external_session(&shared, sink.session_id(), &harness, &id).await;
+                    external_id = Some(id);
+                }
+            }
+        }
+    }
+    external_id
+}
+
+async fn record_external_session(
+    shared: &RuntimeShared,
+    session_id: &SessionId,
+    harness: &str,
+    external_id: &str,
+) {
+    {
+        let mut cache = shared
+            .external_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if cache
+            .get(session_id)
+            .is_some_and(|(h, id)| h == harness && id == external_id)
+        {
+            return;
+        }
+        cache.insert(
+            session_id.clone(),
+            (harness.to_owned(), external_id.to_owned()),
+        );
+    }
+    let _ = shared
+        .db
+        .sessions()
+        .append_session_event(&NewSessionEvent {
+            session_id: session_id.clone(),
+            seq: None,
+            role: HARNESS_SESSION_EVENT_ROLE.to_owned(),
+            payload: serde_json::json!({
+                "harness": harness,
+                "external_session_id": external_id,
+            }),
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+        })
+        .await;
+}
+
+/// Registers a per-turn `BS_MCP_TOKEN` and revokes it on drop.
+struct McpTokenGuard {
+    shared: Arc<RuntimeShared>,
+    session_id: SessionId,
+    token: String,
+    socket_path: PathBuf,
+}
+
+impl McpTokenGuard {
+    fn register(shared: &Arc<RuntimeShared>, request: &TurnRequest) -> Option<Self> {
+        let (server, socket_path) = shared.mcp_server()?;
+        let token = server.register_session_token(request.principal.clone());
+        Some(Self {
+            shared: Arc::clone(shared),
+            session_id: request.principal.session_id.clone(),
+            token,
+            socket_path,
+        })
+    }
+}
+
+impl Drop for McpTokenGuard {
+    fn drop(&mut self) {
+        if let Some((server, _)) = self.shared.mcp_server() {
+            server.revoke_session_token(&self.session_id);
+        }
+    }
+}

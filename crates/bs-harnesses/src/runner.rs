@@ -161,6 +161,10 @@ pub struct TurnRequest {
     pub extra_env: HashMap<String, String>,
     /// Additional paths explicitly denied inside sandboxed executions.
     pub denied_paths: Vec<PathBuf>,
+    /// Extra read-only paths granted to sandboxed CLI harnesses (e.g. the CLI's install dir).
+    pub extra_readable_paths: Vec<PathBuf>,
+    /// Extra read/write paths granted to sandboxed CLI harnesses (e.g. `~/.claude` state).
+    pub extra_writable_paths: Vec<PathBuf>,
     /// Whether sandboxed subprocesses may access the network.
     pub allow_network_in_sandbox: bool,
     /// Safety cap on sequential tool-calling iterations in a single turn.
@@ -189,6 +193,8 @@ impl TurnRequest {
             mcp_token: None,
             extra_env: HashMap::new(),
             denied_paths: Vec::new(),
+            extra_readable_paths: Vec::new(),
+            extra_writable_paths: Vec::new(),
             allow_network_in_sandbox: false,
             max_tool_turns: 16,
         }

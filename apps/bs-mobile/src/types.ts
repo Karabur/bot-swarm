@@ -159,6 +159,20 @@ export type WorldDelta =
       change_req_id: string;
       approved: boolean;
       reviewer_note?: string | null;
+    }
+  | {
+      type: "session_output_delta";
+      session_id: string;
+      turn_id: string;
+      channel: "assistant" | "thinking";
+      text: string;
+    }
+  | {
+      type: "session_turn_finished";
+      session_id: string;
+      turn_id: string;
+      final_state: SessionState;
+      output_text: string;
     };
 
 export type VaultLockState = "uninitialized" | "locked" | "unlocked";

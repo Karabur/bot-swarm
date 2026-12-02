@@ -72,6 +72,8 @@ pub struct CliParseState {
     pub tool_calls_executed: usize,
     pub active_tools: HashMap<String, String>,
     pub active_subagents: HashMap<String, SubagentId>,
+    /// Error reported by the CLI's own final result event (e.g. claude `is_error: true`).
+    pub result_error: Option<String>,
 }
 
 /// Builds the ephemeral `mcp.json` configuration pointing at `bot-swarm internal-mcp-stdio`.
@@ -215,6 +217,10 @@ impl AgentRunner for CliHarnessRunner {
             spec.readable_paths.push(req.workspace_root.clone());
             spec.readable_paths.push(mcp_file.path().to_path_buf());
             spec.writable_paths.push(req.workspace_root.clone());
+            spec.readable_paths
+                .extend(req.extra_readable_paths.iter().cloned());
+            spec.writable_paths
+                .extend(req.extra_writable_paths.iter().cloned());
             spec.denied_paths.extend(req.denied_paths.iter().cloned());
             spec.allow_network = req.allow_network_in_sandbox;
             spec.env
@@ -324,12 +330,30 @@ impl AgentRunner for CliHarnessRunner {
                     .await;
             }
 
-            if !status.success() && parse_state.final_message.is_none() {
+            // Never claim completion for a failed CLI run: a non-zero exit or an error result
+            // event is a failure even if some assistant text was streamed before it.
+            if !status.success() || parse_state.result_error.is_some() {
+                let mut detail = parse_state
+                    .result_error
+                    .clone()
+                    .unwrap_or_default();
+                let stderr_trimmed = stderr_text.trim();
+                if !stderr_trimmed.is_empty() {
+                    if !detail.is_empty() {
+                        detail.push('\n');
+                    }
+                    detail.push_str(stderr_trimmed);
+                }
+                if detail.is_empty() {
+                    detail = "no error output".to_owned();
+                }
                 return Err(HarnessError::ToolExecution(format!(
-                    "CLI harness `{}` exited with status {:?}: {}",
+                    "CLI harness `{}` exited with status {}: {}",
                     binary.display(),
-                    status.code(),
-                    stderr_text.trim()
+                    status
+                        .code()
+                        .map_or_else(|| "signal".to_owned(), |c| c.to_string()),
+                    detail
                 )));
             }
 

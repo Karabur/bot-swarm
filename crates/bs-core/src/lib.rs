@@ -10,6 +10,7 @@ pub mod group_chat;
 pub mod policy_gate;
 pub mod prompt_builder;
 pub mod scheduler;
+pub mod session_events;
 pub mod triggers;
 pub mod world_hub;
 
@@ -37,8 +38,9 @@ pub use prompt_builder::{
 };
 pub use scheduler::{
     BackgroundSessionRequest, BoxFuture, CancellationToken, RegisteredProject, SessionExecutor,
-    SessionScheduler, SessionTurnContext, SessionTurnResult, TaskCallbackEvent,
+    RecoveryReport, SessionScheduler, INTERRUPTED_BY_RESTART, SessionTurnContext, SessionTurnResult, TaskCallbackEvent,
 };
+pub use session_events::SessionEventSink;
 #[cfg(target_os = "linux")]
 pub use triggers::spawn_linux_dbus_monitor;
 pub use triggers::{

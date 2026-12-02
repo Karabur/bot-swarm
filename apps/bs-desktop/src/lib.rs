@@ -353,7 +353,16 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             // Forward live WorldDelta events to the active skin & pop open core-approval:// on requests.
             let delta_app = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(delta) = delta_rx.recv().await {
+                loop {
+                    let delta = match delta_rx.recv().await {
+                        Ok(delta) => delta,
+                        // A burst of streaming deltas outran the skin: drop the backlog, keep going.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "world delta forwarder lagged");
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
                     if matches!(delta, WorldDelta::ApprovalRequested { .. }) {
                         let _ = open_or_focus_approval_window(&delta_app);
                     }

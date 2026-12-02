@@ -1,0 +1,28 @@
+[package]
+name = "bs-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared agent runtime composition root: production SessionExecutor, Core MCP backend, and restart recovery for bs-desktop and bs-headless."
+
+[lints]
+workspace = true
+
+[dependencies]
+bs-core.workspace = true
+bs-harnesses.workspace = true
+bs-mcp.workspace = true
+bs-proto.workspace = true
+bs-sandbox.workspace = true
+bs-storage.workspace = true
+bs-vault.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tempfile.workspace = true
