@@ -131,6 +131,28 @@ pub fn parse_ndjson_line(
                     events.push(HarnessEvent::ExternalSessionId(session_id.to_owned()));
                 }
             }
+            let is_error = val.get("is_error").and_then(|v| v.as_bool()) == Some(true)
+                || val
+                    .get("subtype")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.starts_with("error"));
+            if is_error {
+                let detail = val
+                    .get("result")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "claude reported `{}`",
+                            val.get("subtype")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("error")
+                        )
+                    });
+                state.result_error = Some(detail);
+                return Ok(events);
+            }
             if let Some(result_text) = val.get("result").and_then(|v| v.as_str()) {
                 state.final_message = Some(result_text.to_owned());
                 if !result_text.is_empty() && result_text != state.last_assistant_text {

@@ -186,7 +186,10 @@ impl FederatedWorldAggregator {
                 push_flow_dedup(&mut guard, flow.clone(), &self.deltas_tx);
                 return;
             }
-            WorldDelta::ApprovalRequested { .. } | WorldDelta::ApprovalResolved { .. } => {}
+            WorldDelta::ApprovalRequested { .. }
+            | WorldDelta::ApprovalResolved { .. }
+            | WorldDelta::SessionOutputDelta { .. }
+            | WorldDelta::SessionTurnFinished { .. } => {}
         }
 
         let _ = self.deltas_tx.send(delta);

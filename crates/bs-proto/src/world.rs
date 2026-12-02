@@ -284,10 +284,42 @@ pub enum WorldEntityKind {
     Subagent,
 }
 
+/// Which stream a [`WorldDelta::SessionOutputDelta`] chunk belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionOutputChannel {
+    /// User-visible assistant reply text.
+    Assistant,
+    /// Model reasoning / thinking text (skins may hide or collapse it).
+    Thinking,
+}
+
 /// Incremental mutation event streamed to live World Graph subscribers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorldDelta {
+    /// A chunk of live output produced by an agent turn.
+    ///
+    /// Clients append `text` to the buffer for `(session_id, turn_id, channel)`. Each chunk is
+    /// a complete harness message (CLI adapters emit whole text blocks), so clients should
+    /// separate consecutive assistant chunks with a blank line when rendering.
+    SessionOutputDelta {
+        session_id: SessionId,
+        /// Unique ID of the turn within the session (one per executor call).
+        turn_id: String,
+        channel: SessionOutputChannel,
+        text: String,
+    },
+    /// The agent turn identified by `turn_id` ended.
+    ///
+    /// `output_text` is the authoritative final reply (or the error text when
+    /// `final_state == failed`). Clients replace any streamed buffer with it.
+    SessionTurnFinished {
+        session_id: SessionId,
+        turn_id: String,
+        final_state: SessionState,
+        output_text: String,
+    },
     EntityUpserted {
         entity: WorldEntity,
     },
@@ -437,6 +469,18 @@ mod tests {
                 change_req_id: ChangeReqId::new("chg_01j9x9h7j8k9m0n1p2q3r4s5t6"),
                 approved: true,
                 reviewer_note: Some("Looks good".to_owned()),
+            },
+            WorldDelta::SessionOutputDelta {
+                session_id: chat_id.clone(),
+                turn_id: "turn_1".to_owned(),
+                channel: SessionOutputChannel::Assistant,
+                text: "Working on it".to_owned(),
+            },
+            WorldDelta::SessionTurnFinished {
+                session_id: chat_id,
+                turn_id: "turn_1".to_owned(),
+                final_state: SessionState::Completed,
+                output_text: "Done".to_owned(),
             },
         ];
 

@@ -3,6 +3,7 @@
 
 use crate::error::{CoreError, Result};
 use crate::policy_gate::enforce_policy;
+use crate::session_events::SessionEventSink;
 use crate::world_hub::WorldHub;
 use bs_proto::{
     ActivityKind, BotId, BotManifest, ContextMountSpec, FlowEdge, FlowKind, NodeId, PolicyAction,
@@ -139,6 +140,9 @@ pub struct SessionTurnContext {
     pub worktree_path: Option<PathBuf>,
     pub worktree_branch: Option<String>,
     pub steer_rx: mpsc::UnboundedReceiver<String>,
+    /// Live sink for streaming assistant text, thinking, tool activity, and subagents into the
+    /// World Graph while the turn runs. The scheduler emits `SessionTurnFinished` itself.
+    pub events: SessionEventSink,
 }
 
 /// Result returned by [`SessionExecutor::execute_turn`].
@@ -204,6 +208,29 @@ pub struct TaskCallbackEvent {
     pub summary: String,
     #[serde(default)]
     pub worktree_branch: Option<String>,
+}
+
+/// Failure text recorded for sessions whose turn was cut off by a host restart.
+pub const INTERRUPTED_BY_RESTART: &str = "interrupted by restart";
+
+/// Outcome of [`SessionScheduler::recover_interrupted_sessions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// `task` / `automation` sessions put back on their Bot lane.
+    pub requeued: Vec<SessionId>,
+    /// Sessions marked `Failed` with [`INTERRUPTED_BY_RESTART`].
+    pub failed: Vec<SessionId>,
+    /// Workflow-bound sessions left to the workflow engine's own checkpoint recovery.
+    pub left_to_workflow_engine: Vec<SessionId>,
+}
+
+/// Persisted input of a background session (`task_seed` session event).
+#[derive(Debug, Clone)]
+struct TaskSeed {
+    prompt: String,
+    distilled_brief: Option<String>,
+    context_refs: Vec<String>,
+    workflow_id: Option<String>,
 }
 
 /// Request parameters for launching a background `task` or `automation` session.
@@ -770,6 +797,29 @@ impl SessionScheduler {
             ActivityKind::Idle,
         ));
 
+        self.dispatch_to_background_lane(
+            record,
+            TaskSeed {
+                prompt: req.prompt,
+                distilled_brief: req.distilled_brief,
+                context_refs: req.context_refs,
+                workflow_id: req.workflow_id,
+            },
+            system_context,
+            worktree.map(|wt| wt.worktree_path),
+        )
+        .await
+    }
+
+    /// Registers the live steer/cancel handle for `record` and hands the job to its Bot lane.
+    async fn dispatch_to_background_lane(
+        &self,
+        record: SessionRecord,
+        seed: TaskSeed,
+        system_context: String,
+        worktree_path: Option<PathBuf>,
+    ) -> Result<()> {
+        let session_id = record.session_id.clone();
         let cancel = CancellationToken::new();
         let (steer_tx, steer_rx) = mpsc::unbounded_channel();
         {
@@ -780,7 +830,7 @@ impl SessionScheduler {
             active.insert(
                 session_id.clone(),
                 ActiveSessionHandle {
-                    kind: req.kind,
+                    kind: record.kind,
                     steer_tx: Arc::new(Mutex::new(steer_tx)),
                     cancel: Arc::new(Mutex::new(cancel.clone())),
                 },
@@ -788,23 +838,218 @@ impl SessionScheduler {
         }
 
         let lane_tx = self
-            .ensure_background_lane(req.project_id.as_ref(), req.bot_id.as_ref())
+            .ensure_background_lane(record.project_id.as_ref(), record.bot_id.as_ref())
             .await;
         lane_tx
             .send(QueuedBackgroundJob {
                 session_id,
                 record,
-                input_prompt: req.prompt,
-                distilled_brief: req.distilled_brief,
-                context_refs: req.context_refs,
-                workflow_id: req.workflow_id,
+                input_prompt: seed.prompt,
+                distilled_brief: seed.distilled_brief,
+                context_refs: seed.context_refs,
+                workflow_id: seed.workflow_id,
                 system_context,
-                worktree_path: worktree.map(|wt| wt.worktree_path),
+                worktree_path,
                 cancel,
                 steer_rx,
             })
             .map_err(|_| CoreError::ChannelClosed("bot background lane"))?;
 
+        Ok(())
+    }
+
+    /// Restart recovery: reconciles sessions persisted as `queued` / `thinking` / `acting`
+    /// that are not live in this process (the previous host process died mid-turn).
+    ///
+    /// - `task` / `automation` sessions whose seed input (`task_seed` event) is persisted are
+    ///   requeued on their Bot lane with the same `SessionId`.
+    /// - Sessions bound to a deterministic workflow are left alone: the workflow engine owns
+    ///   their checkpoint recovery.
+    /// - Everything else (chat turns, sessions without persisted input) is marked `Failed`
+    ///   with [`INTERRUPTED_BY_RESTART`]; tasks spawned from chat notify their origin session.
+    ///
+    /// Call once at host startup, after Bots and Projects are registered.
+    pub async fn recover_interrupted_sessions(&self) -> Result<RecoveryReport> {
+        let sessions = self.db.sessions().list_sessions(None, None).await?;
+        let mut report = RecoveryReport::default();
+
+        for record in sessions {
+            if !matches!(
+                record.state,
+                SessionState::Queued | SessionState::Thinking | SessionState::Acting
+            ) {
+                continue;
+            }
+            let already_live = {
+                let active = self
+                    .active_sessions
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                active.contains_key(&record.session_id)
+            };
+            if already_live {
+                continue;
+            }
+
+            let seed = if matches!(record.kind, SessionKind::Task | SessionKind::Automation) {
+                self.load_task_seed(&record.session_id).await?
+            } else {
+                None
+            };
+
+            match seed {
+                Some(seed) if seed.workflow_id.is_some() => {
+                    report.left_to_workflow_engine.push(record.session_id);
+                }
+                Some(seed) => {
+                    let session_id = record.session_id.clone();
+                    self.requeue_recovered_session(record, seed).await?;
+                    report.requeued.push(session_id);
+                }
+                None => {
+                    let session_id = record.session_id.clone();
+                    self.fail_interrupted_session(record).await?;
+                    report.failed.push(session_id);
+                }
+            }
+        }
+
+        if !report.requeued.is_empty() || !report.failed.is_empty() {
+            tracing::info!(
+                requeued = report.requeued.len(),
+                failed = report.failed.len(),
+                left_to_workflow_engine = report.left_to_workflow_engine.len(),
+                "recovered sessions interrupted by host restart"
+            );
+        }
+        Ok(report)
+    }
+
+    async fn load_task_seed(&self, session_id: &SessionId) -> Result<Option<TaskSeed>> {
+        let events = self
+            .db
+            .sessions()
+            .list_session_events(session_id, None, None)
+            .await?;
+        let Some(seed_event) = events.into_iter().find(|ev| ev.role == "task_seed") else {
+            return Ok(None);
+        };
+        let payload = seed_event.payload;
+        let Some(prompt) = payload.get("prompt").and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
+        let distilled_brief = payload
+            .get("distilled_brief")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let context_refs = payload
+            .get("context_refs")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let workflow_id = payload
+            .get("workflow_id")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        Ok(Some(TaskSeed {
+            prompt: prompt.to_owned(),
+            distilled_brief,
+            context_refs,
+            workflow_id,
+        }))
+    }
+
+    async fn requeue_recovered_session(
+        &self,
+        mut record: SessionRecord,
+        seed: TaskSeed,
+    ) -> Result<()> {
+        let now = now_ms_i64();
+        record.state = SessionState::Queued;
+        record.updated_at_ms = now;
+        self.db
+            .sessions()
+            .update_session_state(&record.session_id, SessionState::Queued, now)
+            .await?;
+        self.db
+            .sessions()
+            .append_session_event(&NewSessionEvent {
+                session_id: record.session_id.clone(),
+                seq: None,
+                role: "system".to_owned(),
+                payload: serde_json::json!({ "event": "requeued_after_restart" }),
+                created_at_ms: now,
+            })
+            .await?;
+        self.world_hub.upsert_session(session_record_to_world(
+            &self.node_id,
+            &record,
+            ActivityKind::Idle,
+        ));
+
+        let system_context = self
+            .build_distilled_task_system_context(
+                record.project_id.as_ref(),
+                record.bot_id.as_ref(),
+                seed.distilled_brief.as_deref(),
+                &seed.context_refs,
+            )
+            .await;
+        // Reuse the task worktree only if it survived the restart.
+        let worktree_path = record
+            .worktree_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+
+        self.dispatch_to_background_lane(record, seed, system_context, worktree_path)
+            .await
+    }
+
+    async fn fail_interrupted_session(&self, mut record: SessionRecord) -> Result<()> {
+        let now = now_ms_i64();
+        record.state = SessionState::Failed;
+        record.updated_at_ms = now;
+        self.db
+            .sessions()
+            .append_session_event(&NewSessionEvent {
+                session_id: record.session_id.clone(),
+                seq: None,
+                role: "assistant".to_owned(),
+                payload: serde_json::json!({
+                    "text": INTERRUPTED_BY_RESTART,
+                    "summary": INTERRUPTED_BY_RESTART,
+                    "final_state": SessionState::Failed,
+                }),
+                created_at_ms: now,
+            })
+            .await?;
+        self.db
+            .sessions()
+            .update_session_state(&record.session_id, SessionState::Failed, now)
+            .await?;
+        self.world_hub.upsert_session(session_record_to_world(
+            &self.node_id,
+            &record,
+            ActivityKind::Idle,
+        ));
+        SessionEventSink::new(Arc::clone(&self.world_hub), record.session_id.clone())
+            .turn_finished(SessionState::Failed, INTERRUPTED_BY_RESTART);
+        deliver_task_callback(
+            &self.db,
+            &self.world_hub,
+            &self.callback_tx,
+            &record,
+            SessionState::Failed,
+            INTERRUPTED_BY_RESTART.to_owned(),
+            now,
+        )
+        .await;
         Ok(())
     }
 
@@ -1142,7 +1387,12 @@ impl SessionScheduler {
                     worktree_path: None,
                     worktree_branch: None,
                     steer_rx: turn_steer_rx,
+                    events: SessionEventSink::new(
+                        Arc::clone(&world_hub),
+                        record.session_id.clone(),
+                    ),
                 };
+                let turn_events = ctx.events.clone();
 
                 let exec_res = executor.execute_turn(ctx, turn_cancel.clone()).await;
 
@@ -1188,6 +1438,7 @@ impl SessionScheduler {
                             &live_rec,
                             activity_for_final_state(result.final_state),
                         ));
+                        turn_events.turn_finished(result.final_state, &result.output_text);
                         let _ = turn.done_tx.send(Ok(result));
                     }
                     Err(err) => {
@@ -1198,6 +1449,25 @@ impl SessionScheduler {
                         } else {
                             SessionState::Failed
                         };
+                        let fail_text = if fail_state == SessionState::Cancelled {
+                            "Turn cancelled".to_owned()
+                        } else {
+                            err.to_string()
+                        };
+                        let _ = db
+                            .sessions()
+                            .append_session_event(&NewSessionEvent {
+                                session_id: record.session_id.clone(),
+                                seq: None,
+                                role: "assistant".to_owned(),
+                                payload: serde_json::json!({
+                                    "text": fail_text,
+                                    "summary": truncate_summary(&fail_text, 160),
+                                    "final_state": fail_state,
+                                }),
+                                created_at_ms: finish_now,
+                            })
+                            .await;
                         let _ = db
                             .sessions()
                             .update_session_state(&record.session_id, fail_state, finish_now)
@@ -1209,6 +1479,7 @@ impl SessionScheduler {
                             &live_rec,
                             ActivityKind::Idle,
                         ));
+                        turn_events.turn_finished(fail_state, &fail_text);
                         let _ = turn.done_tx.send(Err(err));
                     }
                 }
@@ -1268,7 +1539,9 @@ async fn execute_background_job(
         worktree_path: job.worktree_path,
         worktree_branch: job.record.worktree_branch.clone(),
         steer_rx: job.steer_rx,
+        events: SessionEventSink::new(Arc::clone(&world_hub), job.session_id.clone()),
     };
+    let turn_events = ctx.events.clone();
 
     let result = executor.execute_turn(ctx, job.cancel.clone()).await;
     let end_now = now_ms_i64();
@@ -1280,11 +1553,17 @@ async fn execute_background_job(
             "Task cancelled".to_owned(),
             String::new(),
         ),
+        Err(_) if job.cancel.is_cancelled() => (
+            SessionState::Cancelled,
+            "Task cancelled".to_owned(),
+            String::new(),
+        ),
         Err(err) => {
             let msg = err.to_string();
             (SessionState::Failed, truncate_summary(&msg, 160), msg)
         }
     };
+    turn_events.turn_finished(final_state, &output_text);
 
     let _ = db
         .sessions()
@@ -1314,44 +1593,69 @@ async fn execute_background_job(
         activity_for_final_state(final_state),
     ));
 
-    if matches!(
+    deliver_task_callback(
+        &db,
+        &world_hub,
+        &callback_tx,
+        &job.record,
+        final_state,
+        summary,
+        end_now,
+    )
+    .await;
+}
+
+/// Injects a [`TaskCallbackEvent`] into the origin chat session (if any) when a background
+/// session reached `Completed`, `Failed`, or `WaitingInput`.
+async fn deliver_task_callback(
+    db: &StorageDb,
+    world_hub: &WorldHub,
+    callback_tx: &broadcast::Sender<(SessionId, TaskCallbackEvent)>,
+    record: &SessionRecord,
+    final_state: SessionState,
+    summary: String,
+    now: i64,
+) {
+    if !matches!(
         final_state,
         SessionState::Completed | SessionState::Failed | SessionState::WaitingInput
     ) {
-        if let Some(origin_id) = job.record.origin_session_id.clone() {
-            let callback = TaskCallbackEvent {
-                task_session_id: job.session_id.clone(),
-                title: job.record.title.clone(),
-                status: final_state,
-                summary: summary.clone(),
-                worktree_branch: job.record.worktree_branch.clone(),
-            };
-
-            if let Ok(payload) = serde_json::to_value(&callback) {
-                let _ = db
-                    .sessions()
-                    .append_session_event(&NewSessionEvent {
-                        session_id: origin_id.clone(),
-                        seq: None,
-                        role: "system_task_callback".to_owned(),
-                        payload,
-                        created_at_ms: end_now,
-                    })
-                    .await;
-            }
-
-            let _ = callback_tx.send((origin_id.clone(), callback));
-
-            world_hub.emit_flow(FlowEdge {
-                id: format!("flow_{}", ulid::Ulid::new().to_string().to_lowercase()),
-                timestamp_ms: end_now.max(0) as u64,
-                from_id: job.session_id.to_string(),
-                to_id: origin_id.to_string(),
-                kind: FlowKind::TaskCallback,
-                summary,
-            });
-        }
+        return;
     }
+    let Some(origin_id) = record.origin_session_id.clone() else {
+        return;
+    };
+    let callback = TaskCallbackEvent {
+        task_session_id: record.session_id.clone(),
+        title: record.title.clone(),
+        status: final_state,
+        summary: summary.clone(),
+        worktree_branch: record.worktree_branch.clone(),
+    };
+
+    if let Ok(payload) = serde_json::to_value(&callback) {
+        let _ = db
+            .sessions()
+            .append_session_event(&NewSessionEvent {
+                session_id: origin_id.clone(),
+                seq: None,
+                role: "system_task_callback".to_owned(),
+                payload,
+                created_at_ms: now,
+            })
+            .await;
+    }
+
+    let _ = callback_tx.send((origin_id.clone(), callback));
+
+    world_hub.emit_flow(FlowEdge {
+        id: format!("flow_{}", ulid::Ulid::new().to_string().to_lowercase()),
+        timestamp_ms: now.max(0) as u64,
+        from_id: record.session_id.to_string(),
+        to_id: origin_id.to_string(),
+        kind: FlowKind::TaskCallback,
+        summary,
+    });
 }
 
 fn bot_lane_key(project_id: Option<&ProjectId>, bot_id: &BotId) -> String {

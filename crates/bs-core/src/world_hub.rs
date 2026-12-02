@@ -3,8 +3,8 @@
 use crate::error::Result;
 use bs_proto::{
     ActivityKind, BotId, BotState, ChangeReqId, FlowEdge, NodeId, ProjectId, SessionId,
-    SessionKind, SessionState, SubagentId, WorldBot, WorldDelta, WorldEntity, WorldEntityKind,
-    WorldNode, WorldProject, WorldSession, WorldSnapshot, WorldSubagent,
+    SessionKind, SessionOutputChannel, SessionState, SubagentId, WorldBot, WorldDelta, WorldEntity,
+    WorldEntityKind, WorldNode, WorldProject, WorldSession, WorldSnapshot, WorldSubagent,
 };
 use bs_storage::{StorageDb, StoredTrustStatus};
 use chrono::Utc;
@@ -379,6 +379,67 @@ impl WorldHub {
         });
     }
 
+    /// Broadcasts a transient [`WorldDelta::SessionOutputDelta`] chunk (not stored in snapshots).
+    pub fn emit_session_output(
+        &self,
+        session_id: &SessionId,
+        turn_id: &str,
+        channel: SessionOutputChannel,
+        text: String,
+    ) {
+        let _ = self.deltas_tx.send(WorldDelta::SessionOutputDelta {
+            session_id: session_id.clone(),
+            turn_id: turn_id.to_owned(),
+            channel,
+            text,
+        });
+    }
+
+    /// Broadcasts a transient [`WorldDelta::SessionTurnFinished`] event.
+    pub fn emit_session_turn_finished(
+        &self,
+        session_id: &SessionId,
+        turn_id: &str,
+        final_state: SessionState,
+        output_text: String,
+    ) {
+        let _ = self.deltas_tx.send(WorldDelta::SessionTurnFinished {
+            session_id: session_id.clone(),
+            turn_id: turn_id.to_owned(),
+            final_state,
+            output_text,
+        });
+    }
+
+    /// Updates the live `activity` (and optionally `state`) of an existing session and
+    /// broadcasts the upsert. Returns `false` when the session is unknown.
+    pub fn update_session_activity(
+        &self,
+        session_id: &SessionId,
+        activity: ActivityKind,
+        state: Option<SessionState>,
+    ) -> bool {
+        let updated = {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.sessions.get(session_id).cloned()
+        };
+        let Some(mut session) = updated else {
+            return false;
+        };
+        let next_state = state.unwrap_or(session.state);
+        if session.activity == activity && session.state == next_state {
+            return true;
+        }
+        session.activity = activity;
+        session.state = next_state;
+        session.updated_at_ms = now_ms_u64();
+        self.upsert_session(session);
+        true
+    }
+
     /// Computes a Bot's deterministic aggregate [`BotState`] across its sessions
     /// (`NeedsInput` > `Error` > `Working` > `Idle`).
     pub fn compute_bot_aggregate_state(&self, bot_id: &BotId) -> BotState {
@@ -614,7 +675,10 @@ mod tests {
                 }
                 snap.recent_flows.push(flow);
             }
-            WorldDelta::ApprovalRequested { .. } | WorldDelta::ApprovalResolved { .. } => {}
+            WorldDelta::ApprovalRequested { .. }
+            | WorldDelta::ApprovalResolved { .. }
+            | WorldDelta::SessionOutputDelta { .. }
+            | WorldDelta::SessionTurnFinished { .. } => {}
         }
     }
 
