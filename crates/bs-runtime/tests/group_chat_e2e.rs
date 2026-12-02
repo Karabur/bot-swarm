@@ -30,6 +30,8 @@ const WAIT: Duration = Duration::from_secs(10);
 const TEST_TOKEN: &str = "sk-ant-oat01-TESTtoken_0123456789abcdefghijklmnopqrstuv";
 
 type Reply = dyn Fn(&TurnRequest) -> String + Send + Sync;
+/// The Core MCP backend and policy gate a scripted turn uses, set once the runtime exists.
+type McpSlot = Arc<OnceLock<(Arc<dyn CoreMcpBackend>, Arc<dyn PolicyGate>)>>;
 
 /// Fake [`AgentRunner`]: records every request and answers with `reply(request)`.
 struct ScriptedRunner {
@@ -344,8 +346,7 @@ async fn mention_wakes_bot_reply_lands_in_channel_and_guard_stops_ping_pong() ->
 
 #[tokio::test]
 async fn bot_that_posts_or_declines_itself_gets_no_duplicate_reply() -> Result<()> {
-    let backend: Arc<OnceLock<(Arc<dyn CoreMcpBackend>, Arc<dyn PolicyGate>)>> =
-        Arc::new(OnceLock::new());
+    let backend: McpSlot = Arc::new(OnceLock::new());
     let backend_in_turn = Arc::clone(&backend);
     let runner = Arc::new(ScriptedRunner {
         requests: Mutex::new(Vec::new()),

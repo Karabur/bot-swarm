@@ -50,6 +50,21 @@
 
 ## Task `T3.3`: Many-to-Many Group Chat Router, Anti-Loop Guard, & Context Preamble (`crates/bs-core`)
 
+> **Status (built):**
+> - `GroupChatRouter::attach_scheduler` connects the router to the `SessionScheduler`. `AgentRuntime::start` and the desktop app call it. The headless daemon now owns one router and passes it to the runtime.
+> - Channel membership comes from the scheduler. Bots registered with a Project scope are participants of `proj:<project_id>:*`. Global Bots are participants of `global:*`. `register_bot` and `unregister_bot` change membership at once. The Main Bot is `bot_main`.
+> - Every post goes through one path, `post_message` / `post_message_with`. Desktop IPC, the MCP tool `group_chat.post`, and headless `SendChatReq` all use it. Headless no longer writes to `group_messages` directly.
+> - For each woken Bot, the router starts or continues the `chat` session `group:<channel_id>:<bot_id>` and queues a turn. The prompt is the last 20 channel messages up to the trigger. `PolicyGate` `SessionStart` runs when the session starts.
+> - The final answer of a completed turn is posted back to the channel as the Bot's message (`reply_to` = the trigger). This post goes through the anti-loop guard and the `GroupChatRoute` check like any Bot post.
+> - No post-back if the Bot called `group_chat.post` or `group_chat.ack_no_reply` during the turn, if it answered `NO_REPLY`, or if the turn did not complete.
+> - Chat and task turns get the `PromptBuilder` preamble: environment, `SOUL.md`, `AGENTS.md`, full recent memory entries, sibling Bots in the same scope, and the hygiene rule. Chat turns also get the Project manifest summary.
+>
+> **Differences from the plan:**
+> - The plan names a memory "index". The preamble keeps the full memory entries, as the earlier context did.
+> - A post without `project_id` on a `proj:*` channel takes the Project from the channel ID.
+> - User posts are not checked with `GroupChatRoute`. Only Bot posts are, as the plan says.
+> - The router and the federation `CausalSyncEngine` keep separate HLC clocks. Local posts do not observe remote HLCs yet.
+
 - **Depends On:** `T1.3`, `T1.6`, `T3.2`
 - **Files to Create:**
   - `crates/bs-core/src/group_chat.rs`
