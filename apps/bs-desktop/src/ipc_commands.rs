@@ -2,36 +2,41 @@
 
 use crate::error::{DesktopError, Result};
 use crate::state::DesktopHostState;
-use crate::trusted_ui::approval_window::{build_approval_queue_item, ApprovalQueueItem};
+use crate::trusted_ui::approval_window::{
+    build_approval_queue_item, open_or_focus_approval_window, ApprovalQueueItem,
+};
 use crate::trusted_ui::touchid_macos::{requires_biometric_confirmation, BiometricOutcome};
-use crate::trusted_ui::TRUSTED_WINDOW_APPROVAL;
+use crate::trusted_ui::{TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_AUDIT, TRUSTED_WINDOW_PALETTE};
 use crate::window_manager::open_or_recreate_main_skin_window;
+use base64::Engine as _;
 use bs_core::{
-    ApprovalResolution, BackgroundSessionRequest, GroupChatPost, GroupChatRouteOutcome,
-    RegisteredProject, SenderKind, UserApprovalDecision,
+    ApprovalResolution, BackgroundSessionRequest, ChangeSubmissionOutcome, GroupChatPost,
+    GroupChatRouteOutcome, RegisteredProject, SenderKind, UserApprovalDecision,
+    RESERVED_BUNDLED_PREFIX,
 };
 use bs_plugins::overlay::{collect_relative_files, compute_dir_tree_hash};
 use bs_plugins::{
-    check_upgrade_status, import_zip, retire_local_override, CatalogDescriptor, CatalogItem,
-    DiffSanitizer, ExtensionKind, ExtensionManifest, GitHubPrClient, PackageLayer,
-    PermissionDelta, RedactionFinding, SettingFieldSchema, UpgradeStatus, UpstreamPrRequest,
-    UpstreamPrResult,
+    check_upgrade_status, import_zip, retire_local_override, scan_workflows_in_dirs,
+    CatalogDescriptor, CatalogItem, DiffSanitizer, ExtensionKind, ExtensionManifest,
+    GitHubPrClient, PackageLayer, PermissionDelta, RedactionFinding, SettingFieldSchema,
+    UpgradeStatus, UpstreamPrRequest, UpstreamPrResult,
 };
 use bs_proto::{
-    BotId, BotManifest, ChangeReqId, ProjectId, ProjectManifest, SessionId, SessionKind,
+    BotId, BotManifest, BotState, ChangeReqId, ProjectId, ProjectManifest, SessionId, SessionKind,
     TriggerProvenance, WorldBot, WorldProject, WorldSnapshot,
 };
 use bs_sandbox::{MergeOutcome, TaskWorktree, WorktreeSummary};
 use bs_storage::{
-    init_bot_workspace, load_bot_context, BotRecord, ChangeRequestStatus, ConfigTrustVerifier,
-    NewAuditLog, PluginKvRecord, ProjectPaths, ProjectRecord, StoredTrustStatus,
+    init_bot_workspace, load_bot_context, AuditLogQuery, BotRecord, ChangeRequestStatus,
+    ConfigTrustVerifier, NewAuditLog, PluginKvRecord, ProjectPaths, ProjectRecord,
+    StoredTrustStatus, TrustStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 fn now_ms_i64() -> i64 {
     SystemTime::now()
@@ -52,6 +57,99 @@ pub fn ensure_trusted_approval_caller(window_label: &str) -> Result<()> {
     }
 }
 
+/// WebView label of the main skin window (`skin://active/...`).
+pub const MAIN_SKIN_WINDOW_LABEL: &str = "main-skin";
+
+/// Catalog id of the built-in Workflows catalog.
+pub const WORKFLOWS_CATALOG_ID: &str = "workflows";
+
+/// Largest `.zip` package accepted by `package_import_zip` (64 MiB).
+pub const MAX_PACKAGE_IMPORT_BYTES: usize = 64 * 1024 * 1024;
+
+/// **Mandatory Security Boundary (`SEC-S3`):** Only the Core-owned `"core-audit"` window may page
+/// the audit log.
+pub fn ensure_trusted_audit_caller(window_label: &str) -> Result<()> {
+    if window_label == TRUSTED_WINDOW_AUDIT {
+        Ok(())
+    } else {
+        Err(DesktopError::UntrustedWindowCaller {
+            label: window_label.to_owned(),
+        })
+    }
+}
+
+/// Who issued an IPC command (`SEC-U1`, `SEC-S3`).
+///
+/// Derived only from the Tauri WebView label plus Core-owned state (active skin id, overlay
+/// layer, session taint) — never from values supplied by skin JavaScript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcCaller {
+    /// Internal Rust Core code path (first-run bootstrap, tests); unreachable from any WebView.
+    Core,
+    /// A compiled-in Core trusted window (`core-approval`, `core-palette`, `core-audit`).
+    TrustedWindow { label: String },
+    /// `main-skin` running a first-party bundled skin (or a user-approved local override of one)
+    /// and never tainted by a third-party skin during this session.
+    FirstPartySkin { skin_id: String },
+    /// `main-skin` running any other skin, or tainted by one earlier this session.
+    ThirdPartySkin { skin_id: String },
+    /// Any other WebView label.
+    UnknownWindow { label: String },
+}
+
+impl IpcCaller {
+    /// Edits from Bot Swarm's own UI auto-update the trusted config hash (architecture §5.2).
+    pub fn may_auto_trust_config(&self) -> bool {
+        matches!(
+            self,
+            Self::Core | Self::TrustedWindow { .. } | Self::FirstPartySkin { .. }
+        )
+    }
+
+    /// Only Core code and Core trusted windows may install packages without an approval request.
+    pub fn may_install_packages_directly(&self) -> bool {
+        matches!(self, Self::Core | Self::TrustedWindow { .. })
+    }
+
+    /// Stable actor string recorded in `audit_logs` / `trusted_config_hashes`.
+    pub fn audit_actor(&self) -> String {
+        match self {
+            Self::Core => "core".to_owned(),
+            Self::TrustedWindow { label } => format!("trusted_window:{label}"),
+            Self::FirstPartySkin { skin_id } => format!("skin:{skin_id}"),
+            Self::ThirdPartySkin { skin_id } => format!("untrusted_skin:{skin_id}"),
+            Self::UnknownWindow { label } => format!("window:{label}"),
+        }
+    }
+}
+
+/// Classifies the caller of an IPC command from its WebView label (`SEC-U1`).
+pub fn classify_ipc_caller(state: &DesktopHostState, window_label: &str) -> IpcCaller {
+    match window_label {
+        TRUSTED_WINDOW_APPROVAL | TRUSTED_WINDOW_PALETTE | TRUSTED_WINDOW_AUDIT => {
+            IpcCaller::TrustedWindow {
+                label: window_label.to_owned(),
+            }
+        }
+        MAIN_SKIN_WINDOW_LABEL => {
+            let skin_id = state.active_skin_id();
+            if !state.main_skin_tainted() && state.is_first_party_skin(&skin_id) {
+                IpcCaller::FirstPartySkin { skin_id }
+            } else {
+                IpcCaller::ThirdPartySkin { skin_id }
+            }
+        }
+        other => IpcCaller::UnknownWindow {
+            label: other.to_owned(),
+        },
+    }
+}
+
+/// Directories scanned by the built-in Workflows catalog on this desktop node.
+pub fn desktop_workflow_dirs(state: &DesktopHostState) -> Vec<PathBuf> {
+    vec![state.paths.home_dir().join("workflows")]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSendResponse {
     pub session_id: SessionId,
@@ -69,10 +167,21 @@ pub struct GroupChatPostResponse {
     pub consecutive_bot_turns: u32,
 }
 
+/// A catalog source (e.g. one workflow file) that could not be loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogLoadError {
+    /// File name (relative to its catalog directory), or `None` for catalog-wide failures.
+    pub file: Option<String>,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogWithItems {
     pub descriptor: CatalogDescriptor,
     pub items: Vec<CatalogItem>,
+    /// Per-source failures shown next to the valid items (never hides them).
+    #[serde(default)]
+    pub load_errors: Vec<CatalogLoadError>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +207,10 @@ pub struct BotSaveResponse {
     pub bot_id: BotId,
     pub sha256: String,
     pub workspace_path: String,
+    /// `true` when the saved `bot.toml` is not trusted yet and waits for the user to confirm
+    /// it in the Core approval window.
+    #[serde(default)]
+    pub pending_config_trust: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,7 +218,128 @@ pub struct ProjectSaveResponse {
     pub project_id: ProjectId,
     pub sha256: String,
     pub project_toml_path: String,
+    /// `true` when the saved `project.toml` waits for user trust in the Core approval window.
+    #[serde(default)]
+    pub pending_config_trust: bool,
 }
+
+/// Kind of hash-pinned config awaiting trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigTrustKind {
+    Bot,
+    Project,
+}
+
+/// A `bot.toml` / `project.toml` saved on disk but not trusted yet (`SEC-S2`), rendered in
+/// `core-approval` with its exact content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingConfigTrustItem {
+    pub kind: ConfigTrustKind,
+    pub project_id: Option<ProjectId>,
+    pub bot_id: Option<BotId>,
+    pub name: String,
+    pub config_path: String,
+    /// Canonical SHA-256 of `content`; the approval must echo it back.
+    pub sha256: String,
+    /// `true` if an older version of this file was trusted before.
+    pub previously_trusted: bool,
+    pub content: String,
+    pub trigger_count: usize,
+    pub context_mount_count: usize,
+    /// Parse error, if the file cannot be activated as-is.
+    pub parse_error: Option<String>,
+}
+
+/// User decision from `core-approval` for one [`PendingConfigTrustItem`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigTrustDecisionInput {
+    pub kind: ConfigTrustKind,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    /// SHA-256 of the content the user reviewed.
+    pub sha256: String,
+    pub approved: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigTrustResolution {
+    pub kind: ConfigTrustKind,
+    pub project_id: Option<ProjectId>,
+    pub bot_id: Option<BotId>,
+    pub approved: bool,
+    pub sha256: String,
+}
+
+/// Where `package_import_zip` reads the archive from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageImportSource {
+    Path(PathBuf),
+    Bytes { filename: String, bytes: Vec<u8> },
+}
+
+/// Result of `package_import_zip`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PackageImportOutcome {
+    /// Installed immediately (Core / trusted windows only).
+    Installed {
+        package_id: String,
+        version: String,
+        kind: ExtensionKind,
+    },
+    /// Staged as a change request; the user must approve it in `core-approval`.
+    QueuedForApproval {
+        req_id: ChangeReqId,
+        package_id: String,
+        permission_delta: PermissionDelta,
+    },
+    /// The archive failed validation; nothing was installed or queued.
+    ValidationFailed { errors: Vec<String> },
+}
+
+/// Filters for the trusted audit log viewer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLogQueryInput {
+    #[serde(default)]
+    pub before_id: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub action_kind: Option<String>,
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditLogEntryView {
+    pub id: i64,
+    pub timestamp_ms: i64,
+    pub actor: String,
+    pub action_kind: String,
+    pub target: String,
+    pub decision: String,
+    pub details: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditLogPage {
+    pub entries: Vec<AuditLogEntryView>,
+    /// Cursor for the next (older) page, or `None` at the end.
+    pub next_before_id: Option<i64>,
+}
+
+/// Default and maximum page sizes for `audit_log_query`.
+pub const AUDIT_PAGE_DEFAULT: usize = 50;
+pub const AUDIT_PAGE_MAX: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginSettingsView {
@@ -318,7 +552,10 @@ async fn resolve_session_worktree(
     let wt_path = rec.worktree_path.as_ref().ok_or_else(|| {
         DesktopError::InvalidArgument(format!("session `{sid}` has no isolated worktree"))
     })?;
-    let wt_branch = rec.worktree_branch.clone().unwrap_or_else(|| "HEAD".to_owned());
+    let wt_branch = rec
+        .worktree_branch
+        .clone()
+        .unwrap_or_else(|| "HEAD".to_owned());
     let bot_id = rec.bot_id.clone().unwrap_or_else(|| BotId::new("bot_main"));
     let repo_root = resolve_repo_root_for_session(state, sid).await?;
 
@@ -382,17 +619,32 @@ pub async fn worktree_merge_impl(
 }
 
 pub async fn catalog_list_impl(state: &DesktopHostState) -> Result<Vec<CatalogWithItems>> {
-    let descriptors = state.registry.list_catalogs()?;
+    let mut descriptors = state.registry.list_catalogs()?;
+    descriptors.sort_by(|a, b| a.catalog_id.cmp(&b.catalog_id));
     let mut out = Vec::with_capacity(descriptors.len());
     for desc in descriptors {
-        let items = state
-            .registry
-            .list_catalog_items(&desc.catalog_id)
-            .await
-            .unwrap_or_default();
+        let (items, mut load_errors) =
+            match state.registry.list_catalog_items(&desc.catalog_id).await {
+                Ok(items) => (items, Vec::new()),
+                Err(err) => (
+                    Vec::new(),
+                    vec![CatalogLoadError {
+                        file: None,
+                        reason: err.to_string(),
+                    }],
+                ),
+            };
+        if desc.catalog_id == WORKFLOWS_CATALOG_ID {
+            let report = scan_workflows_in_dirs(&desktop_workflow_dirs(state));
+            load_errors.extend(report.errors.into_iter().map(|e| CatalogLoadError {
+                file: Some(e.file),
+                reason: e.reason,
+            }));
+        }
         out.push(CatalogWithItems {
             descriptor: desc,
             items,
+            load_errors,
         });
     }
     Ok(out)
@@ -479,8 +731,104 @@ pub async fn bot_read_workspace_impl(
     })
 }
 
+/// Saves a Bot workspace as Core (always auto-trusts `bot.toml`). Used by first-run bootstrap.
 pub async fn bot_save_workspace_impl(
     state: &DesktopHostState,
+    bot_id: String,
+    project_id: Option<String>,
+    manifest: BotManifest,
+    soul_md: String,
+    agents_md: String,
+) -> Result<BotSaveResponse> {
+    bot_save_workspace_as(
+        state,
+        &IpcCaller::Core,
+        bot_id,
+        project_id,
+        manifest,
+        soul_md,
+        agents_md,
+    )
+    .await
+}
+
+/// Resolves the on-disk config root for a (possibly unregistered) project.
+async fn project_paths_for(state: &DesktopHostState, proj_id: &ProjectId) -> Result<ProjectPaths> {
+    if let Some(proj) = state.db.projects().get_project(proj_id).await? {
+        if let Some(repo) = proj.repo_path {
+            return Ok(ProjectPaths::for_repo(repo));
+        }
+    }
+    Ok(ProjectPaths::for_cloud(&state.paths, proj_id)?)
+}
+
+/// Inserts a best-effort `audit_logs` row (failures are logged, never fatal).
+async fn audit_best_effort(
+    state: &DesktopHostState,
+    actor: String,
+    action_kind: &str,
+    target: String,
+    decision: &str,
+    details: serde_json::Value,
+) {
+    if let Err(err) = state
+        .db
+        .audit()
+        .insert_audit_log(&NewAuditLog {
+            timestamp_ms: now_ms_i64(),
+            actor,
+            action_kind: action_kind.to_owned(),
+            target,
+            decision: decision.to_owned(),
+            details,
+        })
+        .await
+    {
+        tracing::warn!(error = %err, action_kind, "failed to write audit log");
+    }
+}
+
+/// Decides trust for a just-written config file: auto-trusts it for trusted callers, otherwise
+/// keeps it untrusted unless its exact hash is already trusted. Returns `(sha256, trusted)`.
+async fn settle_config_trust(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    config_path: &Path,
+) -> Result<(String, bool)> {
+    if caller.may_auto_trust_config() {
+        // Auto-trust when saved via Bot Swarm's own UI (`SEC-S2`, architecture §5.2).
+        let sha =
+            ConfigTrustVerifier::trust_file(&state.db, config_path, &caller.audit_actor()).await?;
+        return Ok((sha, true));
+    }
+    match ConfigTrustVerifier::verify_file(&state.db, config_path).await? {
+        TrustStatus::Trusted { sha256 } => Ok((sha256, true)),
+        TrustStatus::UntrustedNew { sha256 }
+        | TrustStatus::UntrustedModified {
+            new_sha256: sha256, ..
+        } => {
+            audit_best_effort(
+                state,
+                caller.audit_actor(),
+                "config_trust.pending",
+                config_path.to_string_lossy().into_owned(),
+                "pending",
+                serde_json::json!({ "sha256": sha256 }),
+            )
+            .await;
+            Ok((sha256, false))
+        }
+    }
+}
+
+/// Saves a Bot workspace on behalf of `caller`.
+///
+/// Trusted callers (Core, Core windows, first-party skins) auto-trust the new `bot.toml` hash and
+/// activate it. Any other caller only writes the files: the Bot goes to `PendingConfigTrust` and
+/// its new manifest is not registered until the user confirms it in `core-approval` (`SEC-U1`).
+pub async fn bot_save_workspace_as(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
     bot_id: String,
     project_id: Option<String>,
     manifest: BotManifest,
@@ -496,19 +844,10 @@ pub async fn bot_save_workspace_impl(
 
     let bot_dir = match &pid {
         Some(proj_id) => {
-            if let Some(proj) = state.db.projects().get_project(proj_id).await? {
-                if let Some(repo) = proj.repo_path {
-                    ProjectPaths::for_repo(repo).bot_workspace(slug)?.root
-                } else {
-                    ProjectPaths::for_cloud(&state.paths, proj_id)?
-                        .bot_workspace(slug)?
-                        .root
-                }
-            } else {
-                ProjectPaths::for_cloud(&state.paths, proj_id)?
-                    .bot_workspace(slug)?
-                    .root
-            }
+            project_paths_for(state, proj_id)
+                .await?
+                .bot_workspace(slug)?
+                .root
         }
         None => state.paths.bot_dir(slug)?,
     };
@@ -519,8 +858,7 @@ pub async fn bot_save_workspace_impl(
     }
 
     let ws_paths = init_bot_workspace(&bot_dir, &normalized_manifest, &soul_md, &agents_md).await?;
-    // Auto-trust `bot.toml` SHA-256 hash when saved via desktop UI (`SEC-S2`).
-    let sha256 = ConfigTrustVerifier::trust_file(&state.db, &ws_paths.bot_toml(), "desktop_ui").await?;
+    let (sha256, trusted) = settle_config_trust(state, caller, &ws_paths.bot_toml()).await?;
 
     let now_ms = now_ms_i64();
     state
@@ -531,25 +869,35 @@ pub async fn bot_save_workspace_impl(
             bot_id: bid.clone(),
             workspace_path: ws_paths.root.to_string_lossy().into_owned(),
             manifest: normalized_manifest.clone(),
-            trust_status: StoredTrustStatus::Trusted,
+            trust_status: if trusted {
+                StoredTrustStatus::Trusted
+            } else {
+                StoredTrustStatus::PendingConfigTrust
+            },
             paused: false,
             updated_at_ms: now_ms,
         })
         .await?;
 
-    state.scheduler.register_bot(
-        pid.clone(),
-        bid.clone(),
-        normalized_manifest.clone(),
-        Some(ws_paths.root.clone()),
-    );
+    if trusted {
+        state.scheduler.register_bot(
+            pid.clone(),
+            bid.clone(),
+            normalized_manifest.clone(),
+            Some(ws_paths.root.clone()),
+        );
+    }
     state.world_hub.upsert_bot(WorldBot {
         id: bid.clone(),
         node_id: state.world_hub.local_node_id().clone(),
         project_id: pid,
         name: normalized_manifest.name,
         role: normalized_manifest.role,
-        state: bs_proto::BotState::Idle,
+        state: if trusted {
+            BotState::Idle
+        } else {
+            BotState::PendingConfigTrust
+        },
         activity: bs_proto::ActivityKind::Idle,
         paused: false,
     });
@@ -558,23 +906,49 @@ pub async fn bot_save_workspace_impl(
         bot_id: bid,
         sha256,
         workspace_path: ws_paths.root.to_string_lossy().into_owned(),
+        pending_config_trust: !trusted,
     })
 }
 
+/// Saves `project.toml` as Core (always auto-trusts). Used by first-run bootstrap.
 pub async fn project_save_manifest_impl(
     state: &DesktopHostState,
     repo_path: Option<String>,
     manifest: ProjectManifest,
 ) -> Result<ProjectSaveResponse> {
+    project_save_manifest_as(state, &IpcCaller::Core, repo_path, manifest).await
+}
+
+fn registered_project(
+    project_paths: &ProjectPaths,
+    repo_path: Option<String>,
+    manifest: &ProjectManifest,
+) -> RegisteredProject {
+    RegisteredProject {
+        project_id: manifest.project_id.clone(),
+        name: manifest.name.clone(),
+        manifest: manifest.clone(),
+        repo_root: repo_path.map(PathBuf::from),
+        worktrees_base_dir: Some(project_paths.worktrees_dir()),
+    }
+}
+
+/// Saves `project.toml` on behalf of `caller` (see [`bot_save_workspace_as`] for trust rules).
+pub async fn project_save_manifest_as(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    repo_path: Option<String>,
+    manifest: ProjectManifest,
+) -> Result<ProjectSaveResponse> {
+    let repo_path = repo_path.filter(|r| !r.trim().is_empty());
     let project_paths = match &repo_path {
-        Some(repo) if !repo.trim().is_empty() => ProjectPaths::for_repo(repo),
-        _ => ProjectPaths::for_cloud(&state.paths, &manifest.project_id)?,
+        Some(repo) => ProjectPaths::for_repo(repo),
+        None => ProjectPaths::for_cloud(&state.paths, &manifest.project_id)?,
     };
 
     project_paths.init_project_workspace(&manifest).await?;
     let project_toml = project_paths.project_toml();
-    // Auto-trust `project.toml` SHA-256 hash when saved via desktop UI (`SEC-S2`).
-    let sha256 = ConfigTrustVerifier::trust_file(&state.db, &project_toml, "desktop_ui").await?;
+    let (sha256, trusted) = settle_config_trust(state, caller, &project_toml).await?;
 
     let now_ms = now_ms_i64();
     let anchor_path = project_paths.config_root().to_string_lossy().into_owned();
@@ -587,34 +961,302 @@ pub async fn project_save_manifest_impl(
             anchor_path: anchor_path.clone(),
             repo_path: repo_path.clone(),
             manifest: manifest.clone(),
-            trust_status: StoredTrustStatus::Trusted,
+            trust_status: if trusted {
+                StoredTrustStatus::Trusted
+            } else {
+                StoredTrustStatus::PendingConfigTrust
+            },
             updated_at_ms: now_ms,
         })
         .await?;
 
-    let repo_root_buf = repo_path.map(PathBuf::from);
-    let worktrees_base_dir = Some(project_paths.worktrees_dir());
-    state.scheduler.register_project(RegisteredProject {
-        project_id: manifest.project_id.clone(),
-        name: manifest.name.clone(),
-        manifest: manifest.clone(),
-        repo_root: repo_root_buf,
-        worktrees_base_dir,
-    });
+    if trusted {
+        state
+            .scheduler
+            .register_project(registered_project(&project_paths, repo_path, &manifest));
+    }
 
     state.world_hub.upsert_project(WorldProject {
         id: manifest.project_id.clone(),
         name: manifest.name,
         node_id: state.world_hub.local_node_id().clone(),
         anchor_path: Some(anchor_path),
-        pending_config_trust: false,
+        pending_config_trust: !trusted,
     });
 
     Ok(ProjectSaveResponse {
         project_id: manifest.project_id,
         sha256,
         project_toml_path: project_toml.to_string_lossy().into_owned(),
+        pending_config_trust: !trusted,
     })
+}
+
+fn read_config_for_review(path: &Path) -> Result<(Vec<u8>, String)> {
+    let bytes = fs::read(path)?;
+    let sha = ConfigTrustVerifier::sha256_canonical_hex(&bytes);
+    Ok((bytes, sha))
+}
+
+/// Lists Bots and Projects whose config waits for user trust (`core-approval` only).
+pub async fn config_trust_list_pending_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+) -> Result<Vec<PendingConfigTrustItem>> {
+    ensure_trusted_approval_caller(caller_window_label)?;
+    let mut out = Vec::new();
+
+    for proj in state.db.projects().list_projects().await? {
+        if proj.trust_status == StoredTrustStatus::Trusted {
+            continue;
+        }
+        let path = PathBuf::from(&proj.anchor_path).join("project.toml");
+        let Ok((bytes, sha256)) = read_config_for_review(&path) else {
+            continue;
+        };
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let parsed = toml::from_str::<ProjectManifest>(&content);
+        let previously_trusted = ConfigTrustVerifier::get_trusted_hash(&state.db, &path)
+            .await?
+            .is_some();
+        out.push(PendingConfigTrustItem {
+            kind: ConfigTrustKind::Project,
+            project_id: Some(proj.project_id.clone()),
+            bot_id: None,
+            name: proj.name.clone(),
+            config_path: path.to_string_lossy().into_owned(),
+            sha256,
+            previously_trusted,
+            trigger_count: 0,
+            context_mount_count: parsed.as_ref().map(|m| m.context.len()).unwrap_or(0),
+            parse_error: parsed.err().map(|e| e.to_string()),
+            content,
+        });
+    }
+
+    for bot in state.db.bots().list_all_bots().await? {
+        if bot.trust_status == StoredTrustStatus::Trusted {
+            continue;
+        }
+        let path = PathBuf::from(&bot.workspace_path).join("bot.toml");
+        let Ok((bytes, sha256)) = read_config_for_review(&path) else {
+            continue;
+        };
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let parsed = toml::from_str::<BotManifest>(&content);
+        let previously_trusted = ConfigTrustVerifier::get_trusted_hash(&state.db, &path)
+            .await?
+            .is_some();
+        out.push(PendingConfigTrustItem {
+            kind: ConfigTrustKind::Bot,
+            project_id: bot.scope_project_id.clone(),
+            bot_id: Some(bot.bot_id.clone()),
+            name: parsed
+                .as_ref()
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|_| bot.manifest.name.clone()),
+            config_path: path.to_string_lossy().into_owned(),
+            sha256,
+            previously_trusted,
+            trigger_count: parsed.as_ref().map(|m| m.triggers.len()).unwrap_or(0),
+            context_mount_count: 0,
+            parse_error: parsed.err().map(|e| e.to_string()),
+            content,
+        });
+    }
+    Ok(out)
+}
+
+/// Approves or rejects one pending config from `core-approval` (`SEC-S2`, `SEC-S3`).
+///
+/// Approval pins exactly the reviewed hash: if the file changed after it was shown, the call
+/// fails and nothing is trusted.
+pub async fn config_trust_resolve_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    input: ConfigTrustDecisionInput,
+) -> Result<ConfigTrustResolution> {
+    ensure_trusted_approval_caller(caller_window_label)?;
+    let pid = input
+        .project_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::parse::<ProjectId>)
+        .transpose()?;
+    let actor = format!("trusted_window:{caller_window_label}");
+
+    match input.kind {
+        ConfigTrustKind::Bot => {
+            let bid = input
+                .bot_id
+                .as_deref()
+                .ok_or_else(|| DesktopError::InvalidArgument("bot_id is required".to_owned()))?
+                .parse::<BotId>()?;
+            let rec = state
+                .db
+                .bots()
+                .get_bot(pid.as_ref(), &bid)
+                .await?
+                .ok_or_else(|| DesktopError::NotFound(format!("bot `{bid}`")))?;
+            let path = PathBuf::from(&rec.workspace_path).join("bot.toml");
+            if !input.approved {
+                audit_best_effort(
+                    state,
+                    actor,
+                    "config_trust.reject",
+                    path.to_string_lossy().into_owned(),
+                    "deny",
+                    serde_json::json!({ "sha256": input.sha256, "note": input.note }),
+                )
+                .await;
+                return Ok(ConfigTrustResolution {
+                    kind: ConfigTrustKind::Bot,
+                    project_id: pid,
+                    bot_id: Some(bid),
+                    approved: false,
+                    sha256: input.sha256,
+                });
+            }
+
+            let (bytes, sha256) = read_config_for_review(&path)?;
+            if sha256 != input.sha256.to_ascii_lowercase() {
+                return Err(DesktopError::InvalidArgument(
+                    "bot.toml changed after it was reviewed; reload and review it again".to_owned(),
+                ));
+            }
+            let manifest: BotManifest = toml::from_str(&String::from_utf8_lossy(&bytes))
+                .map_err(|e| DesktopError::InvalidArgument(format!("invalid bot.toml: {e}")))?;
+            if manifest.id.as_ref().is_some_and(|id| id != &bid) {
+                return Err(DesktopError::InvalidArgument(format!(
+                    "bot.toml id does not match bot `{bid}`"
+                )));
+            }
+            ConfigTrustVerifier::trust_reviewed_hash(&state.db, &path, &sha256, &actor).await?;
+            state
+                .db
+                .bots()
+                .upsert_bot(&BotRecord {
+                    scope_project_id: pid.clone(),
+                    bot_id: bid.clone(),
+                    workspace_path: rec.workspace_path.clone(),
+                    manifest: manifest.clone(),
+                    trust_status: StoredTrustStatus::Trusted,
+                    paused: rec.paused,
+                    updated_at_ms: now_ms_i64(),
+                })
+                .await?;
+            state.scheduler.register_bot(
+                pid.clone(),
+                bid.clone(),
+                manifest.clone(),
+                Some(PathBuf::from(&rec.workspace_path)),
+            );
+            state.world_hub.upsert_bot(WorldBot {
+                id: bid.clone(),
+                node_id: state.world_hub.local_node_id().clone(),
+                project_id: pid.clone(),
+                name: manifest.name,
+                role: manifest.role,
+                state: if rec.paused {
+                    BotState::Paused
+                } else {
+                    BotState::Idle
+                },
+                activity: bs_proto::ActivityKind::Idle,
+                paused: rec.paused,
+            });
+            Ok(ConfigTrustResolution {
+                kind: ConfigTrustKind::Bot,
+                project_id: pid,
+                bot_id: Some(bid),
+                approved: true,
+                sha256,
+            })
+        }
+        ConfigTrustKind::Project => {
+            let proj_id = pid.ok_or_else(|| {
+                DesktopError::InvalidArgument("project_id is required".to_owned())
+            })?;
+            let rec = state
+                .db
+                .projects()
+                .get_project(&proj_id)
+                .await?
+                .ok_or_else(|| DesktopError::NotFound(format!("project `{proj_id}`")))?;
+            let path = PathBuf::from(&rec.anchor_path).join("project.toml");
+            if !input.approved {
+                audit_best_effort(
+                    state,
+                    actor,
+                    "config_trust.reject",
+                    path.to_string_lossy().into_owned(),
+                    "deny",
+                    serde_json::json!({ "sha256": input.sha256, "note": input.note }),
+                )
+                .await;
+                return Ok(ConfigTrustResolution {
+                    kind: ConfigTrustKind::Project,
+                    project_id: Some(proj_id),
+                    bot_id: None,
+                    approved: false,
+                    sha256: input.sha256,
+                });
+            }
+
+            let (bytes, sha256) = read_config_for_review(&path)?;
+            if sha256 != input.sha256.to_ascii_lowercase() {
+                return Err(DesktopError::InvalidArgument(
+                    "project.toml changed after it was reviewed; reload and review it again"
+                        .to_owned(),
+                ));
+            }
+            let manifest: ProjectManifest = toml::from_str(&String::from_utf8_lossy(&bytes))
+                .map_err(|e| DesktopError::InvalidArgument(format!("invalid project.toml: {e}")))?;
+            if manifest.project_id != proj_id {
+                return Err(DesktopError::InvalidArgument(format!(
+                    "project.toml project_id `{}` does not match `{proj_id}`",
+                    manifest.project_id
+                )));
+            }
+            ConfigTrustVerifier::trust_reviewed_hash(&state.db, &path, &sha256, &actor).await?;
+            state
+                .db
+                .projects()
+                .upsert_project(&ProjectRecord {
+                    project_id: proj_id.clone(),
+                    name: manifest.name.clone(),
+                    anchor_path: rec.anchor_path.clone(),
+                    repo_path: rec.repo_path.clone(),
+                    manifest: manifest.clone(),
+                    trust_status: StoredTrustStatus::Trusted,
+                    updated_at_ms: now_ms_i64(),
+                })
+                .await?;
+            let project_paths = match &rec.repo_path {
+                Some(repo) => ProjectPaths::for_repo(repo),
+                None => ProjectPaths::for_cloud(&state.paths, &proj_id)?,
+            };
+            state.scheduler.register_project(registered_project(
+                &project_paths,
+                rec.repo_path.clone(),
+                &manifest,
+            ));
+            state.world_hub.upsert_project(WorldProject {
+                id: proj_id.clone(),
+                name: manifest.name,
+                node_id: state.world_hub.local_node_id().clone(),
+                anchor_path: Some(rec.anchor_path),
+                pending_config_trust: false,
+            });
+            Ok(ConfigTrustResolution {
+                kind: ConfigTrustKind::Project,
+                project_id: Some(proj_id),
+                bot_id: None,
+                approved: true,
+                sha256,
+            })
+        }
+    }
 }
 
 pub async fn plugin_get_settings_impl(
@@ -746,7 +1388,12 @@ pub async fn package_list_all_impl(state: &DesktopHostState) -> Result<Vec<Packa
     let mut out = Vec::with_capacity(pkgs.len());
     for pkg in pkgs {
         let upgrade_status = check_upgrade_status(&state.overlay, &pkg.id, &[])?;
-        let has_snapshots = !state.db.packages().list_snapshots(&pkg.id).await?.is_empty();
+        let has_snapshots = !state
+            .db
+            .packages()
+            .list_snapshots(&pkg.id)
+            .await?
+            .is_empty();
         out.push(PackageInfoView {
             id: pkg.id,
             name: pkg.manifest.name,
@@ -760,12 +1407,159 @@ pub async fn package_list_all_impl(state: &DesktopHostState) -> Result<Vec<Packa
     Ok(out)
 }
 
-pub fn package_import_zip_impl(
+/// Imports a package as Core (installs directly).
+pub async fn package_import_zip_impl(
     state: &DesktopHostState,
     zip_path: &str,
-) -> Result<ExtensionManifest> {
-    let manifest = import_zip(&PathBuf::from(zip_path), &state.overlay.installed_dir)?;
-    Ok(manifest)
+) -> Result<PackageImportOutcome> {
+    package_import_zip_as(
+        state,
+        &IpcCaller::Core,
+        PackageImportSource::Path(PathBuf::from(zip_path)),
+    )
+    .await
+}
+
+fn installed_outcome(manifest: &ExtensionManifest) -> PackageImportOutcome {
+    PackageImportOutcome::Installed {
+        package_id: manifest.id.clone(),
+        version: manifest.version.to_string(),
+        kind: manifest.kind,
+    }
+}
+
+/// Imports a `.zip` package on behalf of `caller` (`FR-S11`, `SEC-U1`).
+///
+/// Core and Core trusted windows install directly. Every other caller (any skin) gets a
+/// `ChangeRequest` through [`bs_core::ApprovalGate`], rendered in `core-approval`; nothing is
+/// installed until the user approves it.
+pub async fn package_import_zip_as(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    source: PackageImportSource,
+) -> Result<PackageImportOutcome> {
+    if caller.may_install_packages_directly() {
+        let bytes = match source {
+            PackageImportSource::Path(path) => fs::read(&path)?,
+            PackageImportSource::Bytes { bytes, .. } => bytes,
+        };
+        return package_import_direct(state, caller, &bytes).await;
+    }
+
+    let (label, bytes) = match source {
+        PackageImportSource::Path(path) => {
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "package.zip".to_owned());
+            let meta = fs::metadata(&path)?;
+            if meta.len() > MAX_PACKAGE_IMPORT_BYTES as u64 {
+                return Ok(PackageImportOutcome::ValidationFailed {
+                    errors: vec![format!(
+                        "package archive exceeds {MAX_PACKAGE_IMPORT_BYTES} bytes"
+                    )],
+                });
+            }
+            (label, fs::read(&path)?)
+        }
+        PackageImportSource::Bytes { filename, bytes } => (filename, bytes),
+    };
+    if bytes.len() > MAX_PACKAGE_IMPORT_BYTES {
+        return Ok(PackageImportOutcome::ValidationFailed {
+            errors: vec![format!(
+                "package archive exceeds {MAX_PACKAGE_IMPORT_BYTES} bytes"
+            )],
+        });
+    }
+
+    let outcome = state
+        .approval_gate
+        .submit_package_import(&bytes, &label, &caller.audit_actor())
+        .await?;
+    match outcome {
+        ChangeSubmissionOutcome::ValidationFailed { errors } => {
+            Ok(PackageImportOutcome::ValidationFailed { errors })
+        }
+        ChangeSubmissionOutcome::QueuedForApproval {
+            req_id,
+            permission_delta,
+            ..
+        } => {
+            let package_id = state
+                .db
+                .packages()
+                .get_change_request(&req_id)
+                .await?
+                .map(|r| r.target_package_id)
+                .unwrap_or_default();
+            Ok(PackageImportOutcome::QueuedForApproval {
+                req_id,
+                package_id,
+                permission_delta,
+            })
+        }
+    }
+}
+
+async fn package_import_direct(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    bytes: &[u8],
+) -> Result<PackageImportOutcome> {
+    if bytes.len() > MAX_PACKAGE_IMPORT_BYTES {
+        return Ok(PackageImportOutcome::ValidationFailed {
+            errors: vec![format!(
+                "package archive exceeds {MAX_PACKAGE_IMPORT_BYTES} bytes"
+            )],
+        });
+    }
+    let tmp_zip = std::env::temp_dir().join(format!(
+        "bs-direct-import-{}.zip",
+        ulid::Ulid::new().to_string().to_lowercase()
+    ));
+    fs::write(&tmp_zip, bytes)?;
+    let staging_installed = std::env::temp_dir().join(format!(
+        "bs-direct-import-{}",
+        ulid::Ulid::new().to_string().to_lowercase()
+    ));
+    let result = import_zip(&tmp_zip, &staging_installed);
+    let _ = fs::remove_file(&tmp_zip);
+    let manifest = match result {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_installed);
+            return Ok(PackageImportOutcome::ValidationFailed {
+                errors: vec![err.to_string()],
+            });
+        }
+    };
+    if manifest.id.starts_with(RESERVED_BUNDLED_PREFIX) {
+        let _ = fs::remove_dir_all(&staging_installed);
+        return Ok(PackageImportOutcome::ValidationFailed {
+            errors: vec![format!(
+                "package id `{}` uses the reserved `{RESERVED_BUNDLED_PREFIX}` namespace",
+                manifest.id
+            )],
+        });
+    }
+    let staged_pkg = staging_installed.join(&manifest.id);
+    let target = state.overlay.installed_dir.join(&manifest.id);
+    fs::create_dir_all(&state.overlay.installed_dir)?;
+    if target.exists() {
+        fs::remove_dir_all(&target)?;
+    }
+    bs_plugins::overlay::copy_dir_recursive(&staged_pkg, &target)?;
+    let _ = fs::remove_dir_all(&staging_installed);
+    audit_best_effort(
+        state,
+        caller.audit_actor(),
+        "package.import_direct",
+        manifest.id.clone(),
+        "allow",
+        serde_json::json!({ "version": manifest.version.to_string() }),
+    )
+    .await;
+    Ok(installed_outcome(&manifest))
 }
 
 pub async fn package_rollback_impl(
@@ -839,7 +1633,11 @@ pub async fn package_submit_upstream_pr_impl(
     let pr_result = if !input.dry_run {
         if let Some(token) = input.github_access_token.filter(|t| !t.trim().is_empty()) {
             let client = GitHubPrClient::new()?;
-            Some(client.submit_pr_over_https(&token, &sanitized_request).await?)
+            Some(
+                client
+                    .submit_pr_over_https(&token, &sanitized_request)
+                    .await?,
+            )
         } else {
             None
         }
@@ -925,6 +1723,73 @@ pub async fn approval_resolve_impl(
     Ok(resolution)
 }
 
+/// Pages `audit_logs` newest-first for the trusted `core-audit` window only (`FR-U14`).
+///
+/// Details are already scrubbed at write time; they are passed through the live
+/// [`bs_vault::SecretScrubber`] once more as defense in depth.
+pub async fn audit_log_query_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    input: AuditLogQueryInput,
+) -> Result<AuditLogPage> {
+    ensure_trusted_audit_caller(caller_window_label)?;
+    let limit = input
+        .limit
+        .unwrap_or(AUDIT_PAGE_DEFAULT)
+        .clamp(1, AUDIT_PAGE_MAX);
+    let mut rows = state
+        .db
+        .audit()
+        .query_audit_logs(&AuditLogQuery {
+            before_id: input.before_id,
+            limit: limit + 1,
+            actor: input.actor,
+            action_kind: input.action_kind,
+            decision: input.decision,
+            text: input.text,
+        })
+        .await?;
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    let next_before_id = if has_more {
+        rows.last().map(|r| r.id)
+    } else {
+        None
+    };
+
+    let scrubber = state
+        .scrubber
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let entries = rows
+        .into_iter()
+        .map(|r| {
+            let details_raw = r.details.to_string();
+            let details_clean = scrubber.scrub_str(&details_raw);
+            let details = if details_clean == details_raw {
+                r.details
+            } else {
+                serde_json::from_str(&details_clean)
+                    .unwrap_or(serde_json::Value::String(details_clean))
+            };
+            AuditLogEntryView {
+                id: r.id,
+                timestamp_ms: r.timestamp_ms,
+                actor: scrubber.scrub_str(&r.actor),
+                action_kind: r.action_kind,
+                target: scrubber.scrub_str(&r.target),
+                decision: r.decision,
+                details,
+            }
+        })
+        .collect();
+    Ok(AuditLogPage {
+        entries,
+        next_before_id,
+    })
+}
+
 fn layer_name(layer: PackageLayer) -> &'static str {
     match layer {
         PackageLayer::Local => "local",
@@ -934,7 +1799,7 @@ fn layer_name(layer: PackageLayer) -> &'static str {
 }
 
 // ============================================================================
-// Tauri v2 #[tauri::command] wrappers (25 commands)
+// Tauri v2 #[tauri::command] wrappers
 // ============================================================================
 
 #[tauri::command]
@@ -1005,10 +1870,7 @@ pub async fn session_steer(
 }
 
 #[tauri::command]
-pub async fn session_cancel(
-    state: State<'_, DesktopHostState>,
-    session_id: String,
-) -> Result<()> {
+pub async fn session_cancel(state: State<'_, DesktopHostState>, session_id: String) -> Result<()> {
     session_cancel_impl(state.inner(), session_id).await
 }
 
@@ -1043,7 +1905,15 @@ pub async fn catalog_launch(
     bot_id: Option<String>,
     params: Option<serde_json::Value>,
 ) -> Result<SessionId> {
-    catalog_launch_impl(state.inner(), catalog_id, item_id, project_id, bot_id, params).await
+    catalog_launch_impl(
+        state.inner(),
+        catalog_id,
+        item_id,
+        project_id,
+        bot_id,
+        params,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1055,8 +1925,16 @@ pub async fn bot_read_workspace(
     bot_read_workspace_impl(state.inner(), bot_id, project_id).await
 }
 
+/// Brings the Core approval window forward so the user can confirm a pending config.
+fn surface_pending_config_trust(app: &AppHandle) {
+    if let Err(err) = open_or_focus_approval_window(app) {
+        tracing::warn!(error = %err, "failed to open core-approval window for pending config trust");
+    }
+}
+
 #[tauri::command]
 pub async fn bot_save_workspace(
+    window: WebviewWindow,
     state: State<'_, DesktopHostState>,
     bot_id: String,
     project_id: Option<String>,
@@ -1064,24 +1942,36 @@ pub async fn bot_save_workspace(
     soul_md: String,
     agents_md: String,
 ) -> Result<BotSaveResponse> {
-    bot_save_workspace_impl(
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    let resp = bot_save_workspace_as(
         state.inner(),
+        &caller,
         bot_id,
         project_id,
         manifest,
         soul_md,
         agents_md,
     )
-    .await
+    .await?;
+    if resp.pending_config_trust {
+        surface_pending_config_trust(window.app_handle());
+    }
+    Ok(resp)
 }
 
 #[tauri::command]
 pub async fn project_save_manifest(
+    window: WebviewWindow,
     state: State<'_, DesktopHostState>,
     repo_path: Option<String>,
     manifest: ProjectManifest,
 ) -> Result<ProjectSaveResponse> {
-    project_save_manifest_impl(state.inner(), repo_path, manifest).await
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    let resp = project_save_manifest_as(state.inner(), &caller, repo_path, manifest).await?;
+    if resp.pending_config_trust {
+        surface_pending_config_trust(window.app_handle());
+    }
+    Ok(resp)
 }
 
 #[tauri::command]
@@ -1110,7 +2000,9 @@ pub async fn skin_set_hit_regions(
 }
 
 #[tauri::command]
-pub async fn skin_list_available(state: State<'_, DesktopHostState>) -> Result<Vec<SkinDescriptor>> {
+pub async fn skin_list_available(
+    state: State<'_, DesktopHostState>,
+) -> Result<Vec<SkinDescriptor>> {
     skin_list_available_impl(state.inner())
 }
 
@@ -1137,12 +2029,41 @@ pub async fn package_list_all(state: State<'_, DesktopHostState>) -> Result<Vec<
     package_list_all_impl(state.inner()).await
 }
 
-#[tauri::command]
+/// Accepts either `zip_path` or the SDK's `{ filename, bytes_base64 }` upload (snake_case args).
+#[tauri::command(rename_all = "snake_case")]
 pub async fn package_import_zip(
+    window: WebviewWindow,
     state: State<'_, DesktopHostState>,
-    zip_path: String,
-) -> Result<ExtensionManifest> {
-    package_import_zip_impl(state.inner(), &zip_path)
+    zip_path: Option<String>,
+    filename: Option<String>,
+    bytes_base64: Option<String>,
+) -> Result<PackageImportOutcome> {
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    let source = match (zip_path.filter(|p| !p.trim().is_empty()), bytes_base64) {
+        (Some(path), _) => PackageImportSource::Path(PathBuf::from(path)),
+        (None, Some(b64)) => {
+            if b64.len() > MAX_PACKAGE_IMPORT_BYTES / 3 * 4 + 4 {
+                return Ok(PackageImportOutcome::ValidationFailed {
+                    errors: vec![format!(
+                        "package archive exceeds {MAX_PACKAGE_IMPORT_BYTES} bytes"
+                    )],
+                });
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|e| DesktopError::InvalidArgument(format!("invalid base64: {e}")))?;
+            PackageImportSource::Bytes {
+                filename: filename.unwrap_or_else(|| "package.zip".to_owned()),
+                bytes,
+            }
+        }
+        (None, None) => {
+            return Err(DesktopError::InvalidArgument(
+                "package_import_zip needs `zip_path` or `bytes_base64`".to_owned(),
+            ));
+        }
+    };
+    package_import_zip_as(state.inner(), &caller, source).await
 }
 
 #[tauri::command]
@@ -1154,12 +2075,8 @@ pub async fn package_rollback(
     let res = package_rollback_impl(state.inner(), &package_id).await?;
     if state.active_skin_id() == package_id {
         let manifest = state.resolve_skin_manifest(&package_id)?;
-        let _ = open_or_recreate_main_skin_window(
-            &app,
-            manifest.as_ref(),
-            &state.hit_test_state,
-            None,
-        );
+        let _ =
+            open_or_recreate_main_skin_window(&app, manifest.as_ref(), &state.hit_test_state, None);
     }
     Ok(res)
 }
@@ -1197,4 +2114,30 @@ pub async fn approval_resolve(
     note: Option<String>,
 ) -> Result<ApprovalResolution> {
     approval_resolve_impl(state.inner(), window.label(), req_id, approved, note).await
+}
+
+#[tauri::command]
+pub async fn config_trust_list_pending(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+) -> Result<Vec<PendingConfigTrustItem>> {
+    config_trust_list_pending_impl(state.inner(), window.label()).await
+}
+
+#[tauri::command]
+pub async fn config_trust_resolve(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    decision: ConfigTrustDecisionInput,
+) -> Result<ConfigTrustResolution> {
+    config_trust_resolve_impl(state.inner(), window.label(), decision).await
+}
+
+#[tauri::command]
+pub async fn audit_log_query(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    query: Option<AuditLogQueryInput>,
+) -> Result<AuditLogPage> {
+    audit_log_query_impl(state.inner(), window.label(), query.unwrap_or_default()).await
 }

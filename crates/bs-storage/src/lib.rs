@@ -18,11 +18,11 @@ pub use config_trust::{
 pub use db::StorageDb;
 pub use error::{Result, StorageError};
 pub use repos::{
-    AuditLogRecord, AuditRepo, BotRecord, BotsRepo, ChangeRequestRecord, ChangeRequestStatus,
-    GroupChatRepo, GroupMessageRecord, NewAuditLog, NewSessionEvent, PackageSnapshotRecord,
-    PackagesRepo, PeerSyncCursorRecord, PluginKvRecord, ProjectRecord, ProjectsRepo,
-    SessionEventRecord, SessionRecord, SessionsRepo, StoredTrustStatus, TimerCursorRecord,
-    WorkflowRunRecord, WorkflowStepRecord, WorkflowsRepo,
+    AuditLogQuery, AuditLogRecord, AuditRepo, BotRecord, BotsRepo, ChangeRequestRecord,
+    ChangeRequestStatus, GroupChatRepo, GroupMessageRecord, NewAuditLog, NewSessionEvent,
+    PackageSnapshotRecord, PackagesRepo, PeerSyncCursorRecord, PluginKvRecord, ProjectRecord,
+    ProjectsRepo, SessionEventRecord, SessionRecord, SessionsRepo, StoredTrustStatus,
+    TimerCursorRecord, WorkflowRunRecord, WorkflowStepRecord, WorkflowsRepo, MAX_AUDIT_PAGE_SIZE,
 };
 pub use workspace_layout::{
     init_bot_workspace, load_bot_context, AppPaths, BotContext, BotWorkspacePaths, ProjectBacking,

@@ -120,6 +120,20 @@
     button.reject { background: #6b222a; border-color: #b43947; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     .empty { color: var(--muted); text-align: center; padding: 48px 16px; }
+    h3.section { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 18px 0 8px; }
+    pre.config {
+      margin: 0;
+      padding: 12px;
+      border-radius: 8px;
+      background: #090c12;
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      overflow: auto;
+      max-height: 320px;
+      white-space: pre;
+    }
+    .cfg-error { color: var(--danger); font-size: 12px; margin-top: 8px; }
   </style>
 </head>
 <body>
@@ -132,6 +146,7 @@
   </header>
 
   <main id="queue"><div class="empty">Loading pending approvals...</div></main>
+  <section id="config-trust"></section>
 
   <script>
     const invoke = window.__TAURI__?.core?.invoke;
@@ -189,7 +204,7 @@
       try {
         const items = await invoke("approval_list_pending");
         if (!items || items.length === 0) {
-          root.innerHTML = `<div class="empty">No pending approvals. All packages &amp; configs are clean.</div>`;
+          root.innerHTML = `<div class="empty">No pending package changes.</div>`;
           return;
         }
         root.innerHTML = items.map((item) => `
@@ -215,8 +230,108 @@
       }
     }
 
+    function el(tag, className, textValue) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (textValue != null) node.textContent = String(textValue);
+      return node;
+    }
+
+    async function resolveConfig(item, approved, noteEl, errEl, buttons) {
+      buttons.forEach((b) => { b.disabled = true; });
+      errEl.textContent = "";
+      try {
+        await invoke("config_trust_resolve", {
+          decision: {
+            kind: item.kind,
+            project_id: item.project_id || null,
+            bot_id: item.bot_id || null,
+            sha256: item.sha256,
+            approved,
+            note: noteEl.value.trim() || null,
+          },
+        });
+        await loadConfigTrust();
+      } catch (err) {
+        errEl.textContent = "Error: " + String(err);
+        buttons.forEach((b) => { b.disabled = false; });
+      }
+    }
+
+    function renderConfigItem(item) {
+      const card = el("section", "card");
+      const meta = el("div", "meta");
+      const kindLabel = item.kind === "bot" ? "bot.toml" : "project.toml";
+      const fields = [
+        ["Config", kindLabel + (item.previously_trusted ? " (modified)" : " (new)")],
+        ["Name", item.name],
+        ["Project", item.project_id || "global"],
+      ];
+      if (item.bot_id) fields.push(["Bot", item.bot_id]);
+      for (const [k, v] of fields) {
+        const d = el("div");
+        d.appendChild(el("strong", null, k + ": "));
+        d.appendChild(document.createTextNode(String(v ?? "")));
+        meta.appendChild(d);
+      }
+      card.appendChild(meta);
+      const path = el("div", null, item.config_path);
+      path.style.cssText = "font-size:12px;color:var(--muted);margin-bottom:6px;word-break:break-all;";
+      card.appendChild(path);
+      const badges = el("div", "badges");
+      if (item.kind === "bot") {
+        badges.appendChild(el("span", item.trigger_count > 0 ? "badge exec" : "badge safe", "[[triggers]]: " + item.trigger_count));
+      } else {
+        badges.appendChild(el("span", item.context_mount_count > 0 ? "badge fs" : "badge safe", "[[context]] mounts: " + item.context_mount_count));
+      }
+      badges.appendChild(el("span", "badge", "sha256 " + String(item.sha256).slice(0, 12) + "…"));
+      card.appendChild(badges);
+      card.appendChild(el("pre", "config", item.content));
+      if (item.parse_error) {
+        card.appendChild(el("div", "cfg-error", "Cannot activate as-is: " + item.parse_error));
+      }
+      const note = el("textarea");
+      note.placeholder = "Optional reviewer note...";
+      card.appendChild(note);
+      const errEl = el("div", "cfg-error");
+      card.appendChild(errEl);
+      const actions = el("div", "actions");
+      const reject = el("button", "reject", "Keep untrusted");
+      const approve = el("button", "approve", "Trust this exact content");
+      if (item.parse_error) approve.disabled = true;
+      const buttons = [reject, approve];
+      reject.addEventListener("click", () => resolveConfig(item, false, note, errEl, buttons));
+      approve.addEventListener("click", () => resolveConfig(item, true, note, errEl, buttons));
+      actions.appendChild(reject);
+      actions.appendChild(approve);
+      card.appendChild(actions);
+      return card;
+    }
+
+    async function loadConfigTrust() {
+      const root = document.getElementById("config-trust");
+      if (!invoke) return;
+      try {
+        const items = await invoke("config_trust_list_pending");
+        root.replaceChildren();
+        if (!items || items.length === 0) return;
+        root.appendChild(el("h3", "section", "Config changes awaiting trust (SEC-S2)"));
+        const hint = el("div", null, "These files were saved by a skin or changed outside Bot Swarm. Their triggers and context mounts stay inactive until you trust the exact content shown.");
+        hint.style.cssText = "font-size:12px;color:var(--muted);margin-bottom:10px;";
+        root.appendChild(hint);
+        for (const item of items) root.appendChild(renderConfigItem(item));
+      } catch (err) {
+        root.replaceChildren(el("div", "cfg-error", "Error loading pending configs: " + String(err)));
+      }
+    }
+
+    async function loadAll() {
+      await Promise.all([loadQueue(), loadConfigTrust()]);
+    }
+
     window.resolveReq = resolveReq;
-    loadQueue();
+    window.addEventListener("focus", () => { loadAll(); });
+    loadAll();
   </script>
 </body>
 </html>

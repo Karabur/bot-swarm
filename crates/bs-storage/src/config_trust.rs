@@ -110,40 +110,33 @@ impl ConfigTrustVerifier {
     /// Pins `path`'s current canonical SHA-256 in `trusted_config_hashes` and writes an `audit_logs` record.
     pub async fn trust_file(db: &StorageDb, path: &Path, approved_by: &str) -> Result<String> {
         let (canonical_path, sha256) = hash_file_on_disk(path).await?;
-        let key = path_to_key(&canonical_path)?;
-        let actor = approved_by.to_owned();
-        let sha_for_db = sha256.clone();
-        let now_ms = Utc::now().timestamp_millis();
-
-        db.write(move |conn| {
-            let tx = conn.transaction()?;
-            tx.execute(
-                "INSERT INTO trusted_config_hashes (config_path, sha256_hex, approved_at_ms, approved_by)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(config_path) DO UPDATE SET
-                    sha256_hex = excluded.sha256_hex,
-                    approved_at_ms = excluded.approved_at_ms,
-                    approved_by = excluded.approved_by",
-                params![&key, &sha_for_db, now_ms, &actor],
-            )?;
-
-            let details_json = serde_json::json!({
-                "sha256": sha_for_db,
-            })
-            .to_string();
-
-            tx.execute(
-                "INSERT INTO audit_logs (timestamp_ms, actor, action_kind, target, decision, details_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![now_ms, actor, "config_trust", key, "allow", details_json],
-            )?;
-
-            tx.commit()?;
-            Ok(())
-        })
-        .await?;
-
+        pin_hash(db, &canonical_path, &sha256, approved_by).await?;
         Ok(sha256)
+    }
+
+    /// Pins an explicit, already-reviewed canonical SHA-256 for `path` without re-reading the file.
+    ///
+    /// Used by the Core approval UI: the user approves the exact bytes they were shown, so if
+    /// the file changes concurrently the new content stays untrusted (`SEC-S2`).
+    pub async fn trust_reviewed_hash(
+        db: &StorageDb,
+        path: &Path,
+        sha256: &str,
+        approved_by: &str,
+    ) -> Result<()> {
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StorageError::InvalidArgument(format!(
+                "invalid sha256 hex digest `{sha256}`"
+            )));
+        }
+        let canonical_path = canonicalize_existing_or_lexical(path).await?;
+        pin_hash(
+            db,
+            &canonical_path,
+            &sha256.to_ascii_lowercase(),
+            approved_by,
+        )
+        .await
     }
 
     /// Removes a trusted hash record for `path` and logs the revocation to `audit_logs`.
@@ -369,6 +362,46 @@ async fn debounce_loop(
             }
         }
     }
+}
+
+async fn pin_hash(
+    db: &StorageDb,
+    canonical_path: &Path,
+    sha256: &str,
+    approved_by: &str,
+) -> Result<()> {
+    let key = path_to_key(canonical_path)?;
+    let actor = approved_by.to_owned();
+    let sha_for_db = sha256.to_owned();
+    let now_ms = Utc::now().timestamp_millis();
+
+    db.write(move |conn| {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO trusted_config_hashes (config_path, sha256_hex, approved_at_ms, approved_by)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(config_path) DO UPDATE SET
+                sha256_hex = excluded.sha256_hex,
+                approved_at_ms = excluded.approved_at_ms,
+                approved_by = excluded.approved_by",
+            params![&key, &sha_for_db, now_ms, &actor],
+        )?;
+
+        let details_json = serde_json::json!({
+            "sha256": sha_for_db,
+        })
+        .to_string();
+
+        tx.execute(
+            "INSERT INTO audit_logs (timestamp_ms, actor, action_kind, target, decision, details_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![now_ms, actor, "config_trust", key, "allow", details_json],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    })
+    .await
 }
 
 async fn hash_file_on_disk(path: &Path) -> Result<(PathBuf, String)> {

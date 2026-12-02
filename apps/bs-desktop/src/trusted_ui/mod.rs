@@ -19,10 +19,8 @@ pub const APPROVAL_HTML: &str = include_str!("../../trusted-assets/approval.html
 /// Compiled-in command palette HTML (never overridable by `packages/local/`).
 pub const PALETTE_HTML: &str = include_str!("../../trusted-assets/palette.html");
 
-const AUDIT_HTML: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Bot Swarm — Audit Log</title>
-<style>body{margin:0;padding:20px;background:#0c0f16;color:#edf2f8;font-family:-apple-system,sans-serif;}</style>
-</head><body><h2>Bot Swarm Core Audit Inspector</h2><p>Read-only audit log view hosted from compiled Core assets.</p></body></html>"#;
+/// Compiled-in audit log viewer HTML (never overridable by `packages/local/`).
+pub const AUDIT_HTML: &str = include_str!("../../trusted-assets/audit.html");
 
 /// Serves compiled-in trusted HTML assets exclusively to matching Core window labels.
 ///
@@ -48,11 +46,9 @@ pub fn resolve_trusted_asset(rel_path: &str, window_label: &str) -> Result<SkinA
             csp: TRUSTED_CORE_CSP,
             body: AUDIT_HTML.as_bytes().to_vec(),
         }),
-        (TRUSTED_WINDOW_APPROVAL | TRUSTED_WINDOW_PALETTE | TRUSTED_WINDOW_AUDIT, other) => {
-            Err(DesktopError::NotFound(format!(
-                "trusted core asset `{other}` not found"
-            )))
-        }
+        (TRUSTED_WINDOW_APPROVAL | TRUSTED_WINDOW_PALETTE | TRUSTED_WINDOW_AUDIT, other) => Err(
+            DesktopError::NotFound(format!("trusted core asset `{other}` not found")),
+        ),
         _ => Err(DesktopError::UntrustedWindowCaller {
             label: window_label.to_owned(),
         }),
@@ -78,5 +74,20 @@ mod tests {
             .expect("core-palette must load embedded palette.html");
         assert_eq!(palette.status, 200);
         assert!(String::from_utf8_lossy(&palette.body).contains("Command Palette"));
+
+        let audit = resolve_trusted_asset("audit.html", TRUSTED_WINDOW_AUDIT)
+            .expect("core-audit must load embedded audit.html");
+        assert_eq!(audit.status, 200);
+        let audit_html = String::from_utf8_lossy(&audit.body);
+        assert!(audit_html.contains("audit_log_query"));
+        // Offline-only: no external scripts, styles, or fetches.
+        assert!(!audit_html.contains("http://") && !audit_html.contains("https://"));
+        let err = resolve_trusted_asset("audit.html", "main-skin")
+            .expect_err("main-skin must not read the audit viewer");
+        assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
+
+        let approval_html = String::from_utf8_lossy(&approval.body);
+        assert!(approval_html.contains("config_trust_list_pending"));
+        assert!(approval_html.contains("config_trust_resolve"));
     }
 }

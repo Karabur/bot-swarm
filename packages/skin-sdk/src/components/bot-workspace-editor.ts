@@ -1,4 +1,5 @@
 import { BsElement } from "../base-element.js";
+import { PENDING_CONFIG_TRUST_NOTICE } from "../ipc.js";
 import type { BotId, BotWorkspaceFiles, TriggerSpec } from "../types.js";
 import { clearElement, el } from "../utils/dom.js";
 
@@ -110,9 +111,12 @@ export class BsBotWorkspaceEditor extends BsElement {
         agents_md: this.agentsMd,
         bot_toml: this.botToml,
       });
-      this.statusMsg = res.config_hash
-        ? `Saved & trusted (${res.config_hash.slice(0, 12)})`
-        : "Workspace saved.";
+      const hash = res.config_hash ?? res.sha256;
+      this.statusMsg = res.pending_config_trust
+        ? PENDING_CONFIG_TRUST_NOTICE
+        : hash
+          ? `Saved & trusted (${hash.slice(0, 12)})`
+          : "Workspace saved.";
       this.emitEvent("bs-workspace-saved", { botId: this._botId });
     } catch (err) {
       this.errorMsg = err instanceof Error ? err.message : String(err);

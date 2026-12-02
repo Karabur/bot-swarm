@@ -4,8 +4,8 @@ use crate::error::{CoreError, Result};
 use crate::world_hub::WorldHub;
 use bs_plugins::overlay::{collect_relative_files, compute_dir_tree_hash, copy_dir_recursive};
 use bs_plugins::{
-    run_package_verification, validate_package_id, ExtensionKind, OverlayResolver, PackageLayer,
-    PackageSnapshotManager, PermissionDelta,
+    extract_zip_bytes_safely, run_package_verification, validate_package_id, ExtensionKind,
+    ExtensionPermissions, OverlayResolver, PackageLayer, PackageSnapshotManager, PermissionDelta,
 };
 use bs_proto::{BotId, ChangeReqId, SessionId};
 use bs_storage::{ChangeRequestRecord, ChangeRequestStatus, NewAuditLog, StorageDb};
@@ -23,6 +23,15 @@ use ulid::Ulid;
 pub const DEFAULT_VERIFICATION_TIMEOUT_MS: u64 = 2_000;
 
 const RELOAD_CHANNEL_CAPACITY: usize = 256;
+
+/// Package-id namespace reserved for first-party packages shipped in `bundled/`.
+///
+/// Imported packages may never claim it, so an import cannot shadow (or impersonate) a
+/// first-party skin or plugin through the higher-priority `installed/` layer.
+pub const RESERVED_BUNDLED_PREFIX: &str = "bundled.";
+
+/// Rationale prefix used for package-import change requests (rendered in `core-approval`).
+pub const PACKAGE_IMPORT_RATIONALE_PREFIX: &str = "Install imported package";
 
 /// Single file mutation proposed by an agent via `app.request_change`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,12 +115,25 @@ impl Drop for StagingDir {
     }
 }
 
+/// Where an approved staged package is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedApply {
+    /// Agent/self-update edit swapped into `packages/local/<id>/` (with snapshot).
+    LocalOverride,
+    /// `.zip` import installed into `packages/installed/<id>/`.
+    InstallImport,
+}
+
 #[derive(Debug)]
 struct StagedChangePackage {
     target_package_id: String,
     base_layer: PackageLayer,
-    staging_dir: StagingDir,
+    /// Keeps the temp directory alive (deleted on drop) until the request is resolved.
+    _staging_dir: StagingDir,
+    /// Directory holding the package files to apply (inside `staging_dir`).
+    content_dir: PathBuf,
     kind: ExtensionKind,
+    apply: StagedApply,
 }
 
 /// Core-owned deterministic `SEC-U1` self-update verification sandbox, approval queue,
@@ -205,10 +227,9 @@ impl ApprovalGate {
             validate_rel_package_path(&ch.rel_path)?;
         }
 
-        let base = self
-            .overlay
-            .resolve(target_package_id)?
-            .ok_or_else(|| bs_plugins::PluginError::PackageNotFound(target_package_id.to_owned()))?;
+        let base = self.overlay.resolve(target_package_id)?.ok_or_else(|| {
+            bs_plugins::PluginError::PackageNotFound(target_package_id.to_owned())
+        })?;
 
         let staging_dir = StagingDir::new("bs-verify")?;
         copy_dir_recursive(&base.path, staging_dir.path())?;
@@ -261,8 +282,10 @@ impl ApprovalGate {
         }
 
         let diff_text = compute_unified_dir_diff(&base.path, staging_dir.path())?;
-        let permission_delta =
-            PermissionDelta::diff(&base.manifest.permissions, &verification.manifest.permissions);
+        let permission_delta = PermissionDelta::diff(
+            &base.manifest.permissions,
+            &verification.manifest.permissions,
+        );
 
         let req_id = ChangeReqId::new_ulid();
         let record = ChangeRequestRecord {
@@ -291,8 +314,10 @@ impl ApprovalGate {
                 StagedChangePackage {
                     target_package_id: target_package_id.to_owned(),
                     base_layer: base.layer,
-                    staging_dir,
+                    content_dir: staging_dir.path().to_path_buf(),
+                    _staging_dir: staging_dir,
                     kind: verification.manifest.kind,
+                    apply: StagedApply::LocalOverride,
                 },
             );
         }
@@ -304,6 +329,123 @@ impl ApprovalGate {
             bot_id.cloned(),
             session_id.cloned(),
         );
+
+        Ok(ChangeSubmissionOutcome::QueuedForApproval {
+            req_id,
+            permission_delta,
+            diff_text,
+        })
+    }
+
+    /// Stages a `.zip` package import (`FR-S11`) as a [`ChangeRequestRecord`] instead of installing it.
+    ///
+    /// The archive is extracted with zip-slip protection into an isolated temp directory, run
+    /// through the same verification sandbox as agent edits, and queued for deterministic user
+    /// approval in the Core-owned UI (`SEC-U1`). Nothing is written to `packages/` until
+    /// [`Self::resolve_change_request`] approves it, which installs into `packages/installed/<id>/`.
+    pub async fn submit_package_import(
+        &self,
+        zip_bytes: &[u8],
+        source_label: &str,
+        requested_by: &str,
+    ) -> Result<ChangeSubmissionOutcome> {
+        let staging_dir = StagingDir::new("bs-import")?;
+        if let Err(err) = extract_zip_bytes_safely(zip_bytes, staging_dir.path()) {
+            return Ok(ChangeSubmissionOutcome::ValidationFailed {
+                errors: vec![format!("invalid package archive: {err}")],
+            });
+        }
+        let Some(content_dir) = locate_package_root(staging_dir.path())? else {
+            return Ok(ChangeSubmissionOutcome::ValidationFailed {
+                errors: vec!["package archive is missing `manifest.toml` at its root".to_owned()],
+            });
+        };
+
+        let verification =
+            match run_package_verification(&content_dir, self.verification_timeout).await {
+                Ok(res) => res,
+                Err(err) => {
+                    return Ok(ChangeSubmissionOutcome::ValidationFailed {
+                        errors: vec![err.to_string()],
+                    });
+                }
+            };
+        let manifest = verification.manifest;
+        if let Err(err) = validate_package_id(&manifest.id) {
+            return Ok(ChangeSubmissionOutcome::ValidationFailed {
+                errors: vec![err.to_string()],
+            });
+        }
+        if manifest.id.starts_with(RESERVED_BUNDLED_PREFIX) {
+            return Ok(ChangeSubmissionOutcome::ValidationFailed {
+                errors: vec![format!(
+                    "package id `{}` uses the reserved `{RESERVED_BUNDLED_PREFIX}` namespace",
+                    manifest.id
+                )],
+            });
+        }
+
+        // Diff and permission delta against the currently installed copy (if any).
+        let existing_installed = self
+            .overlay
+            .resolve_in_layer(PackageLayer::Installed, &manifest.id)?;
+        let empty_dir = StagingDir::new("bs-import-base")?;
+        let (base_path, base_permissions) = match &existing_installed {
+            Some(pkg) => (pkg.path.clone(), pkg.manifest.permissions.clone()),
+            None => (
+                empty_dir.path().to_path_buf(),
+                ExtensionPermissions::default(),
+            ),
+        };
+        let diff_text = compute_unified_dir_diff(&base_path, &content_dir)?;
+        let permission_delta = PermissionDelta::diff(&base_permissions, &manifest.permissions);
+
+        let action = if existing_installed.is_some() {
+            "replaces the installed copy"
+        } else {
+            "new package"
+        };
+        let rationale = format!(
+            "{PACKAGE_IMPORT_RATIONALE_PREFIX} `{}` v{} ({:?}) from `{source_label}` ({action}); requested by {requested_by}",
+            manifest.id, manifest.version, manifest.kind
+        );
+
+        let req_id = ChangeReqId::new_ulid();
+        let record = ChangeRequestRecord {
+            req_id: req_id.clone(),
+            session_id: None,
+            bot_id: None,
+            target_package_id: manifest.id.clone(),
+            rationale: rationale.clone(),
+            diff_text: diff_text.clone(),
+            permission_delta: serde_json::to_value(&permission_delta)?,
+            status: ChangeRequestStatus::Pending,
+            reviewer_note: None,
+            created_at_ms: Utc::now().timestamp_millis(),
+            resolved_at_ms: None,
+        };
+        self.db.packages().insert_change_request(&record).await?;
+
+        {
+            let mut guard = self
+                .staged
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(
+                req_id.clone(),
+                StagedChangePackage {
+                    target_package_id: manifest.id.clone(),
+                    base_layer: PackageLayer::Installed,
+                    _staging_dir: staging_dir,
+                    content_dir,
+                    kind: manifest.kind,
+                    apply: StagedApply::InstallImport,
+                },
+            );
+        }
+
+        self.world_hub
+            .emit_approval_requested(req_id.clone(), manifest.id, rationale, None, None);
 
         Ok(ChangeSubmissionOutcome::QueuedForApproval {
             req_id,
@@ -395,33 +537,30 @@ impl ApprovalGate {
                 })?;
 
                 let pkg_id = &staged_pkg.target_package_id;
-                let local_target = self.overlay.local_dir.join(pkg_id);
+                let (snapshot_id, applied_path) = match staged_pkg.apply {
+                    StagedApply::LocalOverride => {
+                        let local_target = self.overlay.local_dir.join(pkg_id);
 
-                // Ensure `packages/local/<id>/` holds the pre-change baseline before snapshotting.
-                if staged_pkg.base_layer != PackageLayer::Local && !local_target.exists() {
-                    self.overlay.fork_to_local(pkg_id)?;
-                }
-                let snapshot = self.snapshots.create_snapshot(pkg_id).await?;
+                        // Ensure `packages/local/<id>/` holds the pre-change baseline before snapshotting.
+                        if staged_pkg.base_layer != PackageLayer::Local && !local_target.exists() {
+                            self.overlay.fork_to_local(pkg_id)?;
+                        }
+                        let snapshot = self.snapshots.create_snapshot(pkg_id).await?;
 
-                // Atomically swap staged files into `packages/local/<id>/`.
-                fs::create_dir_all(&self.overlay.local_dir)?;
-                let swap_tmp = self.overlay.local_dir.join(format!(
-                    ".tmp-{pkg_id}-{}",
-                    Ulid::new().to_string().to_lowercase()
-                ));
-                let copy_res = copy_dir_recursive(staged_pkg.staging_dir.path(), &swap_tmp);
-                if let Err(err) = copy_res {
-                    let _ = fs::remove_dir_all(&swap_tmp);
-                    return Err(err.into());
-                }
-
-                if local_target.exists() {
-                    fs::remove_dir_all(&local_target)?;
-                }
-                if let Err(err) = fs::rename(&swap_tmp, &local_target) {
-                    let _ = fs::remove_dir_all(&swap_tmp);
-                    return Err(err.into());
-                }
+                        // Atomically swap staged files into `packages/local/<id>/`.
+                        swap_dir_into(&staged_pkg.content_dir, &self.overlay.local_dir, pkg_id)?;
+                        (Some(snapshot.snapshot_id), local_target)
+                    }
+                    StagedApply::InstallImport => {
+                        let installed_target = self.overlay.installed_dir.join(pkg_id);
+                        swap_dir_into(
+                            &staged_pkg.content_dir,
+                            &self.overlay.installed_dir,
+                            pkg_id,
+                        )?;
+                        (None, installed_target)
+                    }
+                };
 
                 self.db
                     .packages()
@@ -438,12 +577,16 @@ impl ApprovalGate {
                     .insert_audit_log(&NewAuditLog {
                         timestamp_ms: now_ms,
                         actor: approved_by.to_owned(),
-                        action_kind: "approval_gate.approve".to_owned(),
+                        action_kind: match staged_pkg.apply {
+                            StagedApply::LocalOverride => "approval_gate.approve",
+                            StagedApply::InstallImport => "approval_gate.approve_import",
+                        }
+                        .to_owned(),
                         target: pkg_id.clone(),
                         decision: "allow".to_owned(),
                         details: serde_json::json!({
                             "req_id": req_id,
-                            "snapshot_id": snapshot.snapshot_id,
+                            "snapshot_id": snapshot_id,
                             "note": note,
                         }),
                     })
@@ -457,7 +600,7 @@ impl ApprovalGate {
                 let _ = self.reload_tx.send(ReloadNotification::PackageHotReloaded {
                     package_id: pkg_id.clone(),
                     kind: staged_pkg.kind,
-                    version_snapshot_id: snapshot.snapshot_id.clone(),
+                    version_snapshot_id: snapshot_id.clone().unwrap_or_default(),
                     elapsed_ms,
                 });
 
@@ -465,13 +608,53 @@ impl ApprovalGate {
                     req_id: req_id.clone(),
                     target_package_id: pkg_id.clone(),
                     approved: true,
-                    snapshot_id: Some(snapshot.snapshot_id),
-                    applied_path: Some(local_target),
+                    snapshot_id,
+                    applied_path: Some(applied_path),
                     elapsed_ms,
                 })
             }
         }
     }
+}
+
+/// Atomically replaces `<parent_dir>/<pkg_id>/` with a copy of `content_dir`.
+fn swap_dir_into(content_dir: &Path, parent_dir: &Path, pkg_id: &str) -> Result<()> {
+    fs::create_dir_all(parent_dir)?;
+    let target = parent_dir.join(pkg_id);
+    let swap_tmp = parent_dir.join(format!(
+        ".tmp-{pkg_id}-{}",
+        Ulid::new().to_string().to_lowercase()
+    ));
+    if let Err(err) = copy_dir_recursive(content_dir, &swap_tmp) {
+        let _ = fs::remove_dir_all(&swap_tmp);
+        return Err(err.into());
+    }
+    if target.exists() {
+        fs::remove_dir_all(&target)?;
+    }
+    if let Err(err) = fs::rename(&swap_tmp, &target) {
+        let _ = fs::remove_dir_all(&swap_tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Finds the directory holding `manifest.toml` in an extracted archive (root or a single top dir).
+fn locate_package_root(extracted: &Path) -> Result<Option<PathBuf>> {
+    if extracted.join("manifest.toml").is_file() {
+        return Ok(Some(extracted.to_path_buf()));
+    }
+    let mut subdirs = Vec::new();
+    for entry in fs::read_dir(extracted)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    if subdirs.len() == 1 && subdirs[0].join("manifest.toml").is_file() {
+        return Ok(subdirs.pop());
+    }
+    Ok(None)
 }
 
 fn validate_rel_package_path(rel: &str) -> Result<PathBuf> {
@@ -507,8 +690,10 @@ fn validate_rel_package_path(rel: &str) -> Result<PathBuf> {
 }
 
 fn compute_unified_dir_diff(old_dir: &Path, new_dir: &Path) -> Result<String> {
-    let old_files: HashMap<String, PathBuf> = collect_relative_files(old_dir)?.into_iter().collect();
-    let new_files: HashMap<String, PathBuf> = collect_relative_files(new_dir)?.into_iter().collect();
+    let old_files: HashMap<String, PathBuf> =
+        collect_relative_files(old_dir)?.into_iter().collect();
+    let new_files: HashMap<String, PathBuf> =
+        collect_relative_files(new_dir)?.into_iter().collect();
 
     let mut all_paths = BTreeSet::new();
     all_paths.extend(old_files.keys().cloned());
@@ -775,8 +960,142 @@ net = ["api.example.com", "docs.rs"]
         assert!(restored.contains("return `hi ${name}`"));
 
         let audit_logs = db.audit().list_audit_logs(None, None).await?;
-        assert!(audit_logs.iter().any(|a| a.action_kind == "approval_gate.approve"));
-        assert!(audit_logs.iter().any(|a| a.action_kind == "approval_gate.reject"));
+        assert!(audit_logs
+            .iter()
+            .any(|a| a.action_kind == "approval_gate.approve"));
+        assert!(audit_logs
+            .iter()
+            .any(|a| a.action_kind == "approval_gate.reject"));
+        Ok(())
+    }
+
+    fn write_skin_pkg(dir: &Path, id: &str, html: &str) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        fs::write(
+            dir.join("manifest.toml"),
+            format!(
+                "id = \"{id}\"\nkind = \"skin\"\nversion = \"1.2.0\"\napi_version = 1\nentry = \"index.html\"\n\n[permissions]\nnet = [\"cdn.example.com\"]\n"
+            ),
+        )?;
+        fs::write(dir.join("index.html"), html)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn package_import_is_queued_and_installs_only_after_approval() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(tmp.path().join("state.db")).await?;
+        let hub = Arc::new(WorldHub::with_local_node_id(NodeId::new("node_local")));
+        let overlay = setup_bundled_plugin(tmp.path(), "sample-plugin")?;
+        let gate = ApprovalGate::new(db.clone(), Arc::clone(&hub), overlay.clone());
+        let mut world_rx = hub.subscribe();
+
+        // Garbage bytes -> ValidationFailed, nothing queued.
+        let garbage = gate
+            .submit_package_import(b"not a zip", "garbage.zip", "main-skin")
+            .await?;
+        assert!(matches!(
+            garbage,
+            ChangeSubmissionOutcome::ValidationFailed { .. }
+        ));
+
+        // Reserved `bundled.` namespace -> ValidationFailed.
+        let src = tmp.path().join("src-reserved");
+        write_skin_pkg(&src, "bundled.skin-classic-dashboard", "<html>fake</html>")?;
+        let reserved = gate
+            .submit_package_import(
+                &bs_plugins::zip_dir_to_bytes(&src)?,
+                "fake.zip",
+                "main-skin",
+            )
+            .await?;
+        match reserved {
+            ChangeSubmissionOutcome::ValidationFailed { errors } => {
+                assert!(errors[0].contains("reserved"), "{errors:?}");
+            }
+            other => anyhow::bail!("expected ValidationFailed, got {other:?}"),
+        }
+        assert!(db.packages().list_change_requests(None).await?.is_empty());
+
+        // Valid skin -> queued; installed/ untouched until approval.
+        let src = tmp.path().join("src-skin");
+        write_skin_pkg(&src, "acme.neon-skin", "<html>neon</html>")?;
+        let queued = gate
+            .submit_package_import(
+                &bs_plugins::zip_dir_to_bytes(&src)?,
+                "neon.zip",
+                "main-skin",
+            )
+            .await?;
+        let (req_id, delta, diff_text) = match queued {
+            ChangeSubmissionOutcome::QueuedForApproval {
+                req_id,
+                permission_delta,
+                diff_text,
+            } => (req_id, permission_delta, diff_text),
+            other => anyhow::bail!("expected QueuedForApproval, got {other:?}"),
+        };
+        assert_eq!(delta.added_net, vec!["cdn.example.com"]);
+        assert!(diff_text.contains("+<html>neon</html>"));
+        assert!(!overlay.installed_dir.join("acme.neon-skin").exists());
+        let rec = db
+            .packages()
+            .get_change_request(&req_id)
+            .await?
+            .expect("change request persisted");
+        assert_eq!(rec.status, ChangeRequestStatus::Pending);
+        assert!(rec.rationale.starts_with(PACKAGE_IMPORT_RATIONALE_PREFIX));
+        let mut saw_requested = false;
+        while let Ok(d) = world_rx.try_recv() {
+            if matches!(d, WorldDelta::ApprovalRequested { ref change_req_id, .. } if *change_req_id == req_id)
+            {
+                saw_requested = true;
+            }
+        }
+        assert!(saw_requested);
+
+        let res = gate
+            .resolve_change_request(
+                &req_id,
+                UserApprovalDecision::Approve { note: None },
+                "core-approval",
+            )
+            .await?;
+        assert!(res.approved);
+        assert_eq!(res.snapshot_id, None);
+        assert_eq!(
+            fs::read_to_string(overlay.installed_dir.join("acme.neon-skin/index.html"))?,
+            "<html>neon</html>"
+        );
+        assert!(!overlay.local_dir.join("acme.neon-skin").exists());
+        let audit = db
+            .audit()
+            .list_audit_logs(None, Some("approval_gate.approve_import"))
+            .await?;
+        assert_eq!(audit.len(), 1);
+
+        // Re-import rejected -> installed copy unchanged.
+        write_skin_pkg(&src, "acme.neon-skin", "<html>neon v2</html>")?;
+        let again = gate
+            .submit_package_import(
+                &bs_plugins::zip_dir_to_bytes(&src)?,
+                "neon.zip",
+                "main-skin",
+            )
+            .await?;
+        let ChangeSubmissionOutcome::QueuedForApproval { req_id: req2, .. } = again else {
+            anyhow::bail!("expected QueuedForApproval for re-import");
+        };
+        gate.resolve_change_request(
+            &req2,
+            UserApprovalDecision::Reject { note: None },
+            "core-approval",
+        )
+        .await?;
+        assert_eq!(
+            fs::read_to_string(overlay.installed_dir.join("acme.neon-skin/index.html"))?,
+            "<html>neon</html>"
+        );
         Ok(())
     }
 }

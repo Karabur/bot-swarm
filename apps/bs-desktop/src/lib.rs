@@ -104,17 +104,51 @@ fn sync_bundled_packages(src_bundled: &Path, dst_bundled: &Path) {
     }
 }
 
+/// File name of the first-run sample workflow in `~/.bot-swarm/workflows/`.
+pub const FIRST_RUN_SAMPLE_WORKFLOW_FILE: &str = "code-review.yaml";
+
+/// First-run sample workflow. Must parse with [`bs_plugins::WorkflowSpec::from_yaml`].
+pub const FIRST_RUN_SAMPLE_WORKFLOW_YAML: &str = r#"id: code-review
+name: Automated Branch Review
+description: Inspect diffs, run tests, and summarize findings.
+inputs:
+  - name: prompt
+    label: Focus
+    kind: prompt
+    required: false
+    description: Optional area to focus the review on.
+steps:
+  - type: agent_prompt
+    id: analyze
+    title: Analyze repository changes
+    harness_or_bot: bot_main
+    prompt_template: "Summarize the current changes and their risks. {{inputs.prompt}}"
+    output_var: analysis
+  - type: agent_prompt
+    id: verify
+    title: Run verification checks
+    harness_or_bot: bot_reviewer
+    prompt_template: "Verify test coverage and edge cases for these changes: {{vars.analysis}}"
+"#;
+
+/// The invalid sample written by earlier builds (top-level `title`, untyped steps). If a user
+/// still has this exact file, it is replaced with [`FIRST_RUN_SAMPLE_WORKFLOW_YAML`].
+pub const LEGACY_INVALID_SAMPLE_WORKFLOW_YAML: &str = "id: code-review\ntitle: Automated Branch Review\ndescription: Inspect diffs, run tests, and summarize findings.\nsteps:\n  - id: analyze\n    label: Analyze repository changes\n    bot: bot_main\n    prompt: Summarize current changes and risks.\n  - id: verify\n    label: Run verification checks\n    depends_on: [analyze]\n    bot: bot_reviewer\n    prompt: Verify test coverage and edge cases.\n";
+
 async fn bootstrap_first_run_workspace(state: &DesktopHostState) {
-    let workflows_dir = state.paths.home_dir().join("workflows");
-    let _ = fs::create_dir_all(&workflows_dir);
-    let sample_wf = workflows_dir.join("code-review.yaml");
-    if !sample_wf.exists() {
-        let _ = fs::write(
-            &sample_wf,
-            "id: code-review\ntitle: Automated Branch Review\ndescription: Inspect diffs, run tests, and summarize findings.\nsteps:\n  - id: analyze\n    label: Analyze repository changes\n    bot: bot_main\n    prompt: Summarize current changes and risks.\n  - id: verify\n    label: Run verification checks\n    depends_on: [analyze]\n    bot: bot_reviewer\n    prompt: Verify test coverage and edge cases.\n",
-        );
+    let workflow_dirs = ipc_commands::desktop_workflow_dirs(state);
+    if let Some(workflows_dir) = workflow_dirs.first() {
+        let _ = fs::create_dir_all(workflows_dir);
+        let sample_wf = workflows_dir.join(FIRST_RUN_SAMPLE_WORKFLOW_FILE);
+        let needs_write = match fs::read_to_string(&sample_wf) {
+            Ok(existing) => existing == LEGACY_INVALID_SAMPLE_WORKFLOW_YAML,
+            Err(_) => !sample_wf.exists(),
+        };
+        if needs_write {
+            let _ = fs::write(&sample_wf, FIRST_RUN_SAMPLE_WORKFLOW_YAML);
+        }
     }
-    let _ = register_workflows_catalog(&state.registry, vec![workflows_dir]);
+    let _ = register_workflows_catalog(&state.registry, workflow_dirs);
 
     let has_projects = state
         .db
@@ -263,6 +297,9 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::package_submit_upstream_pr,
             ipc_commands::approval_list_pending,
             ipc_commands::approval_resolve,
+            ipc_commands::config_trust_list_pending,
+            ipc_commands::config_trust_resolve,
+            ipc_commands::audit_log_query,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main-skin" {

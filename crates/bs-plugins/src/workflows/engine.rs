@@ -181,7 +181,10 @@ impl WorkflowEngine {
             let Some(spec) = specs_by_id.get(&run.workflow_id) else {
                 return Err(PluginError::WorkflowNotFound(run.workflow_id));
             };
-            outcomes.push(self.resume_workflow_run(spec, &run.run_id, exec_ctx).await?);
+            outcomes.push(
+                self.resume_workflow_run(spec, &run.run_id, exec_ctx)
+                    .await?,
+            );
         }
         Ok(outcomes)
     }
@@ -301,14 +304,7 @@ impl WorkflowEngine {
 
                 if let Some(paused) = self
                     .execute_single_step(
-                        spec,
-                        step,
-                        iteration,
-                        run_id,
-                        session_id,
-                        state,
-                        completed,
-                        exec_ctx,
+                        spec, step, iteration, run_id, session_id, state, completed, exec_ctx,
                     )
                     .await?
                 {
@@ -332,273 +328,228 @@ impl WorkflowEngine {
         exec_ctx: &'a WorkflowExecContext,
     ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
         Box::pin(async move {
-        let step_id = step.id().to_owned();
+            let step_id = step.id().to_owned();
 
-        // Skip leaf/control steps that already finished cleanly in SQLite checkpoints,
-        // except Loop/Condition which internally evaluate their nested checkpoints.
-        if !matches!(
-            step,
-            WorkflowStepSpec::Loop { .. } | WorkflowStepSpec::Condition { .. }
-        ) && completed.contains_key(&(step_id.clone(), iteration))
-        {
-            return Ok(None);
-        }
-
-        match step {
-            WorkflowStepSpec::AgentPrompt {
-                id,
-                harness_or_bot,
-                prompt_template,
-                output_var,
-                ..
-            } => {
-                self.journal
-                    .checkpoint_step_started(run_id, session_id, &spec.id, id, iteration, state)
-                    .await?;
-                self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                    .await;
-
-                let prompt = state.eval.render_template(prompt_template);
-                let harness = harness_or_bot
-                    .clone()
-                    .unwrap_or_else(|| exec_ctx.default_harness.clone());
-                let req = TurnRequest::new(
-                    exec_ctx.principal.clone(),
-                    harness,
-                    &exec_ctx.workspace_root,
-                    prompt,
-                );
-                let (ev_tx, mut ev_rx) = mpsc::channel::<HarnessEvent>(64);
-                let drain_handle = tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
-                let turn_res = exec_ctx
-                    .agent_runner
-                    .run_turn(req, ev_tx, exec_ctx.cancel.child_token())
-                    .await;
-                let _ = drain_handle.await;
-
-                match turn_res {
-                    Ok(outcome) => {
-                        let scrubbed_msg = exec_ctx.scrubber.scrub(&outcome.final_message);
-                        if let Some(var_name) = output_var {
-                            state.eval.vars.insert(
-                                var_name.clone(),
-                                serde_json::Value::String(scrubbed_msg.clone()),
-                            );
-                        }
-                        let step_out = StepExecutionOutput {
-                            exit_code: Some(0),
-                            stdout: Some(scrubbed_msg.clone()),
-                            stderr: None,
-                            output: serde_json::json!({
-                                "final_message": scrubbed_msg,
-                                "tool_calls_executed": outcome.tool_calls_executed,
-                            }),
-                            iteration,
-                            status: DagStepStatus::Completed,
-                        };
-                        self.journal
-                            .checkpoint_step_finished(
-                                run_id,
-                                session_id,
-                                &spec.id,
-                                id,
-                                iteration,
-                                DagStepStatus::Completed,
-                                &step_out,
-                                WorkflowRunStatus::Running,
-                                state,
-                            )
-                            .await?;
-                        self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                            .await;
-                    }
-                    Err(e) => {
-                        let step_out = StepExecutionOutput {
-                            exit_code: Some(1),
-                            stdout: None,
-                            stderr: Some(e.to_string()),
-                            output: serde_json::json!({ "error": e.to_string() }),
-                            iteration,
-                            status: DagStepStatus::Failed,
-                        };
-                        self.journal
-                            .checkpoint_step_finished(
-                                run_id,
-                                session_id,
-                                &spec.id,
-                                id,
-                                iteration,
-                                DagStepStatus::Failed,
-                                &step_out,
-                                WorkflowRunStatus::Failed,
-                                state,
-                            )
-                            .await?;
-                        return Err(PluginError::Harness(e));
-                    }
-                }
+            // Skip leaf/control steps that already finished cleanly in SQLite checkpoints,
+            // except Loop/Condition which internally evaluate their nested checkpoints.
+            if !matches!(
+                step,
+                WorkflowStepSpec::Loop { .. } | WorkflowStepSpec::Condition { .. }
+            ) && completed.contains_key(&(step_id.clone(), iteration))
+            {
+                return Ok(None);
             }
 
-            WorkflowStepSpec::Exec {
-                id,
-                program,
-                args,
-                output_var,
-                allow_nonzero,
-                ..
-            } => {
-                self.journal
-                    .checkpoint_step_started(run_id, session_id, &spec.id, id, iteration, state)
-                    .await?;
-                self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                    .await;
-
-                let rendered_args: Vec<String> =
-                    args.iter().map(|a| state.eval.render_template(a)).collect();
-                let mut sb_spec = SandboxSpec::new(&exec_ctx.workspace_root);
-                sb_spec.readable_paths.push(exec_ctx.workspace_root.clone());
-                sb_spec.writable_paths.push(exec_ctx.workspace_root.clone());
-
-                let output = exec_ctx
-                    .sandbox_runner
-                    .run_captured(
-                        &sb_spec,
-                        Path::new(program),
-                        &rendered_args,
-                        Arc::clone(&exec_ctx.scrubber),
-                    )
-                    .await?;
-
-                let succeeded = output.exit_code == Some(0);
-                let step_status = if succeeded || *allow_nonzero {
-                    DagStepStatus::Completed
-                } else {
-                    DagStepStatus::Failed
-                };
-
-                if let Some(var_name) = output_var {
-                    state.eval.vars.insert(
-                        var_name.clone(),
-                        serde_json::Value::String(output.stdout.clone()),
-                    );
-                }
-
-                let step_out = StepExecutionOutput {
-                    exit_code: output.exit_code,
-                    stdout: Some(output.stdout.clone()),
-                    stderr: Some(output.stderr.clone()),
-                    output: serde_json::json!({
-                        "exit_code": output.exit_code,
-                        "stdout": output.stdout,
-                        "stderr": output.stderr,
-                    }),
-                    iteration,
-                    status: step_status,
-                };
-
-                let next_run_status = if step_status == DagStepStatus::Failed {
-                    WorkflowRunStatus::Failed
-                } else {
-                    WorkflowRunStatus::Running
-                };
-
-                self.journal
-                    .checkpoint_step_finished(
-                        run_id,
-                        session_id,
-                        &spec.id,
-                        id,
-                        iteration,
-                        step_status,
-                        &step_out,
-                        next_run_status,
-                        state,
-                    )
-                    .await?;
-                self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                    .await;
-
-                if !succeeded && !allow_nonzero {
-                    return Err(PluginError::WorkflowSchema(format!(
-                        "exec step `{id}` failed with exit code {:?}",
-                        output.exit_code
-                    )));
-                }
-            }
-
-            WorkflowStepSpec::GitCommit {
-                id,
-                message_template,
-                add_all_tracked,
-                ..
-            } => {
-                self.journal
-                    .checkpoint_step_started(run_id, session_id, &spec.id, id, iteration, state)
-                    .await?;
-                self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                    .await;
-
-                let msg = state.eval.render_template(message_template);
-                if *add_all_tracked {
-                    run_git_cmd(&exec_ctx.workspace_root, &["add", "-u"]).await?;
-                }
-                run_git_cmd(&exec_ctx.workspace_root, &["commit", "-m", &msg]).await?;
-                let sha = run_git_cmd(&exec_ctx.workspace_root, &["rev-parse", "HEAD"])
-                    .await?
-                    .trim()
-                    .to_owned();
-
-                let step_out = StepExecutionOutput {
-                    exit_code: Some(0),
-                    stdout: Some(sha.clone()),
-                    stderr: None,
-                    output: serde_json::json!({ "commit_sha": sha, "message": msg }),
-                    iteration,
-                    status: DagStepStatus::Completed,
-                };
-                self.journal
-                    .checkpoint_step_finished(
-                        run_id,
-                        session_id,
-                        &spec.id,
-                        id,
-                        iteration,
-                        DagStepStatus::Completed,
-                        &step_out,
-                        WorkflowRunStatus::Running,
-                        state,
-                    )
-                    .await?;
-                self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                    .await;
-            }
-
-            WorkflowStepSpec::Condition {
-                id,
-                expr,
-                then_steps,
-                else_steps,
-                ..
-            } => {
-                let already_done = completed.contains_key(&(id.clone(), iteration));
-                let cond_result = if already_done {
-                    completed
-                        .get(&(id.clone(), iteration))
-                        .and_then(|r| r.output.as_ref())
-                        .and_then(|v| v.get("output"))
-                        .and_then(|v| v.get("matched"))
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or_else(|| expr.evaluate(&state.eval))
-                } else {
+            match step {
+                WorkflowStepSpec::AgentPrompt {
+                    id,
+                    harness_or_bot,
+                    prompt_template,
+                    output_var,
+                    ..
+                } => {
                     self.journal
                         .checkpoint_step_started(run_id, session_id, &spec.id, id, iteration, state)
                         .await?;
-                    let matched = expr.evaluate(&state.eval);
+                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
+                        .await;
+
+                    let prompt = state.eval.render_template(prompt_template);
+                    let harness = harness_or_bot
+                        .clone()
+                        .unwrap_or_else(|| exec_ctx.default_harness.clone());
+                    let req = TurnRequest::new(
+                        exec_ctx.principal.clone(),
+                        harness,
+                        &exec_ctx.workspace_root,
+                        prompt,
+                    );
+                    let (ev_tx, mut ev_rx) = mpsc::channel::<HarnessEvent>(64);
+                    let drain_handle =
+                        tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
+                    let turn_res = exec_ctx
+                        .agent_runner
+                        .run_turn(req, ev_tx, exec_ctx.cancel.child_token())
+                        .await;
+                    let _ = drain_handle.await;
+
+                    match turn_res {
+                        Ok(outcome) => {
+                            let scrubbed_msg = exec_ctx.scrubber.scrub(&outcome.final_message);
+                            if let Some(var_name) = output_var {
+                                state.eval.vars.insert(
+                                    var_name.clone(),
+                                    serde_json::Value::String(scrubbed_msg.clone()),
+                                );
+                            }
+                            let step_out = StepExecutionOutput {
+                                exit_code: Some(0),
+                                stdout: Some(scrubbed_msg.clone()),
+                                stderr: None,
+                                output: serde_json::json!({
+                                    "final_message": scrubbed_msg,
+                                    "tool_calls_executed": outcome.tool_calls_executed,
+                                }),
+                                iteration,
+                                status: DagStepStatus::Completed,
+                            };
+                            self.journal
+                                .checkpoint_step_finished(
+                                    run_id,
+                                    session_id,
+                                    &spec.id,
+                                    id,
+                                    iteration,
+                                    DagStepStatus::Completed,
+                                    &step_out,
+                                    WorkflowRunStatus::Running,
+                                    state,
+                                )
+                                .await?;
+                            self.emit_dag(spec, run_id, session_id, state, exec_ctx)
+                                .await;
+                        }
+                        Err(e) => {
+                            let step_out = StepExecutionOutput {
+                                exit_code: Some(1),
+                                stdout: None,
+                                stderr: Some(e.to_string()),
+                                output: serde_json::json!({ "error": e.to_string() }),
+                                iteration,
+                                status: DagStepStatus::Failed,
+                            };
+                            self.journal
+                                .checkpoint_step_finished(
+                                    run_id,
+                                    session_id,
+                                    &spec.id,
+                                    id,
+                                    iteration,
+                                    DagStepStatus::Failed,
+                                    &step_out,
+                                    WorkflowRunStatus::Failed,
+                                    state,
+                                )
+                                .await?;
+                            return Err(PluginError::Harness(e));
+                        }
+                    }
+                }
+
+                WorkflowStepSpec::Exec {
+                    id,
+                    program,
+                    args,
+                    output_var,
+                    allow_nonzero,
+                    ..
+                } => {
+                    self.journal
+                        .checkpoint_step_started(run_id, session_id, &spec.id, id, iteration, state)
+                        .await?;
+                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
+                        .await;
+
+                    let rendered_args: Vec<String> =
+                        args.iter().map(|a| state.eval.render_template(a)).collect();
+                    let mut sb_spec = SandboxSpec::new(&exec_ctx.workspace_root);
+                    sb_spec.readable_paths.push(exec_ctx.workspace_root.clone());
+                    sb_spec.writable_paths.push(exec_ctx.workspace_root.clone());
+
+                    let output = exec_ctx
+                        .sandbox_runner
+                        .run_captured(
+                            &sb_spec,
+                            Path::new(program),
+                            &rendered_args,
+                            Arc::clone(&exec_ctx.scrubber),
+                        )
+                        .await?;
+
+                    let succeeded = output.exit_code == Some(0);
+                    let step_status = if succeeded || *allow_nonzero {
+                        DagStepStatus::Completed
+                    } else {
+                        DagStepStatus::Failed
+                    };
+
+                    if let Some(var_name) = output_var {
+                        state.eval.vars.insert(
+                            var_name.clone(),
+                            serde_json::Value::String(output.stdout.clone()),
+                        );
+                    }
+
+                    let step_out = StepExecutionOutput {
+                        exit_code: output.exit_code,
+                        stdout: Some(output.stdout.clone()),
+                        stderr: Some(output.stderr.clone()),
+                        output: serde_json::json!({
+                            "exit_code": output.exit_code,
+                            "stdout": output.stdout,
+                            "stderr": output.stderr,
+                        }),
+                        iteration,
+                        status: step_status,
+                    };
+
+                    let next_run_status = if step_status == DagStepStatus::Failed {
+                        WorkflowRunStatus::Failed
+                    } else {
+                        WorkflowRunStatus::Running
+                    };
+
+                    self.journal
+                        .checkpoint_step_finished(
+                            run_id,
+                            session_id,
+                            &spec.id,
+                            id,
+                            iteration,
+                            step_status,
+                            &step_out,
+                            next_run_status,
+                            state,
+                        )
+                        .await?;
+                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
+                        .await;
+
+                    if !succeeded && !allow_nonzero {
+                        return Err(PluginError::WorkflowSchema(format!(
+                            "exec step `{id}` failed with exit code {:?}",
+                            output.exit_code
+                        )));
+                    }
+                }
+
+                WorkflowStepSpec::GitCommit {
+                    id,
+                    message_template,
+                    add_all_tracked,
+                    ..
+                } => {
+                    self.journal
+                        .checkpoint_step_started(run_id, session_id, &spec.id, id, iteration, state)
+                        .await?;
+                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
+                        .await;
+
+                    let msg = state.eval.render_template(message_template);
+                    if *add_all_tracked {
+                        run_git_cmd(&exec_ctx.workspace_root, &["add", "-u"]).await?;
+                    }
+                    run_git_cmd(&exec_ctx.workspace_root, &["commit", "-m", &msg]).await?;
+                    let sha = run_git_cmd(&exec_ctx.workspace_root, &["rev-parse", "HEAD"])
+                        .await?
+                        .trim()
+                        .to_owned();
+
                     let step_out = StepExecutionOutput {
                         exit_code: Some(0),
-                        stdout: None,
+                        stdout: Some(sha.clone()),
                         stderr: None,
-                        output: serde_json::json!({ "matched": matched }),
+                        output: serde_json::json!({ "commit_sha": sha, "message": msg }),
                         iteration,
                         status: DagStepStatus::Completed,
                     };
@@ -615,95 +566,168 @@ impl WorkflowEngine {
                             state,
                         )
                         .await?;
-                    matched
-                };
-
-                let branch = if cond_result { then_steps } else { else_steps };
-                let mut prev = Some(id.clone());
-                if let Some(paused) = self
-                    .run_step_list(
-                        spec, branch, iteration, &mut prev, run_id, session_id, state, completed,
-                        exec_ctx,
-                    )
-                    .await?
-                {
-                    return Ok(Some(paused));
-                }
-            }
-
-            WorkflowStepSpec::Loop {
-                id,
-                until_expr,
-                max_iterations,
-                step_timeout_sec,
-                body,
-                ..
-            } => {
-                if completed.contains_key(&(id.clone(), iteration)) {
-                    return Ok(None);
+                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
+                        .await;
                 }
 
-                let effective_max = (*max_iterations)
-                    .min(spec.max_loop_iterations)
-                    .min(HARD_MAX_LOOP_ITERATIONS);
-                self.journal
-                    .checkpoint_step_started(run_id, session_id, &spec.id, id, iteration, state)
-                    .await?;
-                self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                    .await;
+                WorkflowStepSpec::Condition {
+                    id,
+                    expr,
+                    then_steps,
+                    else_steps,
+                    ..
+                } => {
+                    let already_done = completed.contains_key(&(id.clone(), iteration));
+                    let cond_result = if already_done {
+                        completed
+                            .get(&(id.clone(), iteration))
+                            .and_then(|r| r.output.as_ref())
+                            .and_then(|v| v.get("output"))
+                            .and_then(|v| v.get("matched"))
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or_else(|| expr.evaluate(&state.eval))
+                    } else {
+                        self.journal
+                            .checkpoint_step_started(
+                                run_id, session_id, &spec.id, id, iteration, state,
+                            )
+                            .await?;
+                        let matched = expr.evaluate(&state.eval);
+                        let step_out = StepExecutionOutput {
+                            exit_code: Some(0),
+                            stdout: None,
+                            stderr: None,
+                            output: serde_json::json!({ "matched": matched }),
+                            iteration,
+                            status: DagStepStatus::Completed,
+                        };
+                        self.journal
+                            .checkpoint_step_finished(
+                                run_id,
+                                session_id,
+                                &spec.id,
+                                id,
+                                iteration,
+                                DagStepStatus::Completed,
+                                &step_out,
+                                WorkflowRunStatus::Running,
+                                state,
+                            )
+                            .await?;
+                        matched
+                    };
 
-                let mut satisfied = false;
-                let step_timeout = Duration::from_secs(*step_timeout_sec);
-
-                for loop_iter in 1..=effective_max {
-                    state.loop_iterations.insert(id.clone(), loop_iter);
+                    let branch = if cond_result { then_steps } else { else_steps };
                     let mut prev = Some(id.clone());
-
-                    for body_step in body {
-                        if let Some(p) = prev.as_deref() {
-                            self.emit_flow(session_id, p, body_step.id(), exec_ctx)
-                                .await;
-                        }
-                        prev = Some(body_step.id().to_owned());
-
-                        let fut = self.execute_single_step(
-                            spec,
-                            body_step,
-                            loop_iter,
-                            run_id,
-                            session_id,
-                            state,
-                            completed,
-                            exec_ctx,
-                        );
-                        let res = tokio::time::timeout(step_timeout, fut).await.map_err(|_| {
-                            PluginError::StepTimeout {
-                                step_id: body_step.id().to_owned(),
-                                timeout_sec: *step_timeout_sec,
-                            }
-                        })??;
-
-                        if let Some(paused) = res {
-                            return Ok(Some(paused));
-                        }
-                    }
-
-                    if until_expr.evaluate(&state.eval) {
-                        satisfied = true;
-                        break;
+                    if let Some(paused) = self
+                        .run_step_list(
+                            spec, branch, iteration, &mut prev, run_id, session_id, state,
+                            completed, exec_ctx,
+                        )
+                        .await?
+                    {
+                        return Ok(Some(paused));
                     }
                 }
 
-                if !satisfied {
+                WorkflowStepSpec::Loop {
+                    id,
+                    until_expr,
+                    max_iterations,
+                    step_timeout_sec,
+                    body,
+                    ..
+                } => {
+                    if completed.contains_key(&(id.clone(), iteration)) {
+                        return Ok(None);
+                    }
+
+                    let effective_max = (*max_iterations)
+                        .min(spec.max_loop_iterations)
+                        .min(HARD_MAX_LOOP_ITERATIONS);
+                    self.journal
+                        .checkpoint_step_started(run_id, session_id, &spec.id, id, iteration, state)
+                        .await?;
+                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
+                        .await;
+
+                    let mut satisfied = false;
+                    let step_timeout = Duration::from_secs(*step_timeout_sec);
+
+                    for loop_iter in 1..=effective_max {
+                        state.loop_iterations.insert(id.clone(), loop_iter);
+                        let mut prev = Some(id.clone());
+
+                        for body_step in body {
+                            if let Some(p) = prev.as_deref() {
+                                self.emit_flow(session_id, p, body_step.id(), exec_ctx)
+                                    .await;
+                            }
+                            prev = Some(body_step.id().to_owned());
+
+                            let fut = self.execute_single_step(
+                                spec, body_step, loop_iter, run_id, session_id, state, completed,
+                                exec_ctx,
+                            );
+                            let res =
+                                tokio::time::timeout(step_timeout, fut)
+                                    .await
+                                    .map_err(|_| PluginError::StepTimeout {
+                                        step_id: body_step.id().to_owned(),
+                                        timeout_sec: *step_timeout_sec,
+                                    })??;
+
+                            if let Some(paused) = res {
+                                return Ok(Some(paused));
+                            }
+                        }
+
+                        if until_expr.evaluate(&state.eval) {
+                            satisfied = true;
+                            break;
+                        }
+                    }
+
+                    if !satisfied {
+                        let step_out = StepExecutionOutput {
+                            exit_code: Some(1),
+                            stdout: None,
+                            stderr: Some(format!(
+                                "loop `{id}` exceeded max_iterations ({effective_max})"
+                            )),
+                            output: serde_json::json!({ "max_iterations": effective_max }),
+                            iteration: effective_max,
+                            status: DagStepStatus::Failed,
+                        };
+                        self.journal
+                            .checkpoint_step_finished(
+                                run_id,
+                                session_id,
+                                &spec.id,
+                                id,
+                                iteration,
+                                DagStepStatus::Failed,
+                                &step_out,
+                                WorkflowRunStatus::Failed,
+                                state,
+                            )
+                            .await?;
+                        self.emit_dag(spec, run_id, session_id, state, exec_ctx)
+                            .await;
+                        return Err(PluginError::LoopLimitExceeded {
+                            step_id: id.clone(),
+                            max_iterations: effective_max,
+                        });
+                    }
+
+                    let final_iter = state.loop_iterations.get(id).copied().unwrap_or(1);
                     let step_out = StepExecutionOutput {
-                        exit_code: Some(1),
+                        exit_code: Some(0),
                         stdout: None,
-                        stderr: Some(format!(
-                            "loop `{id}` exceeded max_iterations ({effective_max})"
-                        )),
-                        output: serde_json::json!({ "max_iterations": effective_max }),
-                        iteration: effective_max,
-                        status: DagStepStatus::Failed,
+                        stderr: None,
+                        output: serde_json::json!({ "iterations_completed": final_iter }),
+                        iteration: final_iter,
+                        status: DagStepStatus::Completed,
                     };
                     self.journal
                         .checkpoint_step_finished(
@@ -712,52 +736,21 @@ impl WorkflowEngine {
                             &spec.id,
                             id,
                             iteration,
-                            DagStepStatus::Failed,
+                            DagStepStatus::Completed,
                             &step_out,
-                            WorkflowRunStatus::Failed,
+                            WorkflowRunStatus::Running,
                             state,
                         )
                         .await?;
                     self.emit_dag(spec, run_id, session_id, state, exec_ctx)
                         .await;
-                    return Err(PluginError::LoopLimitExceeded {
-                        step_id: id.clone(),
-                        max_iterations: effective_max,
-                    });
                 }
 
-                let final_iter = state.loop_iterations.get(id).copied().unwrap_or(1);
-                let step_out = StepExecutionOutput {
-                    exit_code: Some(0),
-                    stdout: None,
-                    stderr: None,
-                    output: serde_json::json!({ "iterations_completed": final_iter }),
-                    iteration: final_iter,
-                    status: DagStepStatus::Completed,
-                };
-                self.journal
-                    .checkpoint_step_finished(
-                        run_id,
-                        session_id,
-                        &spec.id,
-                        id,
-                        iteration,
-                        DagStepStatus::Completed,
-                        &step_out,
-                        WorkflowRunStatus::Running,
-                        state,
-                    )
-                    .await?;
-                self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                    .await;
-            }
-
-            WorkflowStepSpec::HumanApproval {
-                id,
-                prompt_template,
-                ..
-            } => {
-                match state.approval_granted.get(id).copied() {
+                WorkflowStepSpec::HumanApproval {
+                    id,
+                    prompt_template,
+                    ..
+                } => match state.approval_granted.get(id).copied() {
                     Some(true) => {
                         let step_out = StepExecutionOutput {
                             exit_code: Some(0),
@@ -825,11 +818,10 @@ impl WorkflowEngine {
                         }
                         return Ok(Some(id.clone()));
                     }
-                }
+                },
             }
-        }
 
-        Ok(None)
+            Ok(None)
         })
     }
 
@@ -915,39 +907,133 @@ pub fn define_workflow_in_dir(
     Ok(spec)
 }
 
-/// Lists all valid workflow definitions across `search_dirs` (backing `workflow.list`).
-pub fn list_workflows_in_dirs(search_dirs: &[PathBuf]) -> Result<Vec<WorkflowSpec>> {
-    let mut by_id: HashMap<String, WorkflowSpec> = HashMap::new();
+/// A workflow definition file that could not be loaded during a directory scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowLoadError {
+    /// File name relative to its search directory (e.g. `code-review.yaml`).
+    pub file: String,
+    /// Absolute path of the offending file (or directory, when the directory is unreadable).
+    pub path: PathBuf,
+    /// Human-readable parse / validation failure.
+    pub reason: String,
+}
+
+/// Result of scanning workflow directories: every valid definition plus per-file failures.
+///
+/// One broken file never hides the valid ones (`FR-U8`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowScanReport {
+    pub workflows: Vec<WorkflowSpec>,
+    pub errors: Vec<WorkflowLoadError>,
+}
+
+fn is_workflow_spec_file(path: &Path) -> bool {
+    path.is_file()
+        && matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yaml") | Some("yml") | Some("toml")
+        )
+}
+
+fn display_file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Scans `search_dirs` (earlier directories win on duplicate ids), loading every valid
+/// workflow definition and collecting a [`WorkflowLoadError`] for each file that fails.
+pub fn scan_workflows_in_dirs(search_dirs: &[PathBuf]) -> WorkflowScanReport {
+    let mut by_id: HashMap<String, (WorkflowSpec, String)> = HashMap::new();
+    let mut errors = Vec::new();
     for dir in search_dirs {
         if !dir.is_dir() {
             continue;
         }
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
+        let read_dir = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(err) => {
+                errors.push(WorkflowLoadError {
+                    file: display_file_name(dir),
+                    path: dir.clone(),
+                    reason: format!("cannot read workflows directory: {err}"),
+                });
+                continue;
+            }
+        };
+        let mut entries: Vec<PathBuf> = read_dir
             .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| is_workflow_spec_file(p))
             .collect();
         entries.sort();
         for path in entries {
-            let is_spec = matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("yaml") | Some("yml") | Some("toml")
-            );
-            if path.is_file() && is_spec {
-                let spec = WorkflowSpec::from_file(&path)?;
-                by_id.entry(spec.id.clone()).or_insert(spec);
+            let file = display_file_name(&path);
+            match WorkflowSpec::from_file(&path) {
+                Ok(spec) => {
+                    if let Some((_, first_file)) = by_id.get(&spec.id) {
+                        errors.push(WorkflowLoadError {
+                            reason: format!(
+                                "duplicate workflow id `{}` (already defined in `{first_file}`)",
+                                spec.id
+                            ),
+                            file,
+                            path,
+                        });
+                    } else {
+                        by_id.insert(spec.id.clone(), (spec, file));
+                    }
+                }
+                Err(err) => errors.push(WorkflowLoadError {
+                    file,
+                    path,
+                    reason: err.to_string(),
+                }),
             }
         }
     }
-    let mut out: Vec<WorkflowSpec> = by_id.into_values().collect();
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(out)
+    let mut workflows: Vec<WorkflowSpec> = by_id.into_values().map(|(spec, _)| spec).collect();
+    workflows.sort_by(|a, b| a.id.cmp(&b.id));
+    WorkflowScanReport { workflows, errors }
+}
+
+/// Lists all valid workflow definitions across `search_dirs` (backing `workflow.list`).
+///
+/// Invalid files are skipped (and logged); use [`scan_workflows_in_dirs`] to get the
+/// per-file errors as well.
+pub fn list_workflows_in_dirs(search_dirs: &[PathBuf]) -> Result<Vec<WorkflowSpec>> {
+    let report = scan_workflows_in_dirs(search_dirs);
+    for err in &report.errors {
+        tracing::warn!(
+            file = %err.path.display(),
+            reason = %err.reason,
+            "skipping invalid workflow definition"
+        );
+    }
+    Ok(report.workflows)
 }
 
 /// Finds a specific workflow definition by ID across `search_dirs`.
+///
+/// When the workflow is missing but a file named after it failed to load, the load
+/// error is returned instead of a bare `WorkflowNotFound`.
 pub fn find_workflow_in_dirs(search_dirs: &[PathBuf], workflow_id: &str) -> Result<WorkflowSpec> {
-    list_workflows_in_dirs(search_dirs)?
-        .into_iter()
-        .find(|w| w.id == workflow_id)
-        .ok_or_else(|| PluginError::WorkflowNotFound(workflow_id.to_owned()))
+    let report = scan_workflows_in_dirs(search_dirs);
+    if let Some(spec) = report.workflows.into_iter().find(|w| w.id == workflow_id) {
+        return Ok(spec);
+    }
+    let broken = report.errors.into_iter().find(|e| {
+        e.path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem == workflow_id)
+    });
+    match broken {
+        Some(err) => Err(PluginError::WorkflowSchema(format!(
+            "workflow `{workflow_id}` failed to load from `{}`: {}",
+            err.file, err.reason
+        ))),
+        None => Err(PluginError::WorkflowNotFound(workflow_id.to_owned())),
+    }
 }
 
 /// Registers the built-in `"workflows"` [`CatalogSpec`] (`T5.3`) in [`ExtensionRegistry`].
@@ -1374,6 +1460,63 @@ steps:
                 .map(str::trim),
             Some("done-step1-ok")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catalog_scan_skips_invalid_files_and_reports_per_file_errors() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let wf_dir = tmp.path().join("workflows");
+        std::fs::create_dir_all(&wf_dir)?;
+        std::fs::write(
+            wf_dir.join("good.yaml"),
+            "id: good\nname: Good Flow\nsteps:\n  - type: agent_prompt\n    id: s1\n    title: Step one\n    prompt_template: Do the thing.\n",
+        )?;
+        // Old (pre-fix) first-run seed: top-level `title` and untyped steps.
+        std::fs::write(
+            wf_dir.join("code-review.yaml"),
+            "id: code-review\ntitle: Automated Branch Review\nsteps:\n  - id: analyze\n    label: Analyze\n    prompt: Summarize.\n",
+        )?;
+        std::fs::write(wf_dir.join("zz-dupe.toml"), "id = \"good\"\nname = \"Dupe\"\n\n[[steps]]\ntype = \"agent_prompt\"\nid = \"s1\"\ntitle = \"t\"\nprompt_template = \"p\"\n")?;
+        std::fs::write(wf_dir.join("notes.md"), "ignored")?;
+
+        let report = scan_workflows_in_dirs(std::slice::from_ref(&wf_dir));
+        assert_eq!(report.workflows.len(), 1);
+        assert_eq!(report.workflows[0].id, "good");
+        assert_eq!(report.errors.len(), 2, "errors: {:?}", report.errors);
+        let seed_err = report
+            .errors
+            .iter()
+            .find(|e| e.file == "code-review.yaml")
+            .expect("broken seed reported");
+        assert!(seed_err.reason.contains("name") || seed_err.reason.contains("type"));
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.file == "zz-dupe.toml" && e.reason.contains("duplicate")));
+
+        // `list_workflows_in_dirs` / catalog keep serving the valid items.
+        assert_eq!(
+            list_workflows_in_dirs(std::slice::from_ref(&wf_dir))?.len(),
+            1
+        );
+        let registry = ExtensionRegistry::new();
+        register_workflows_catalog(&registry, vec![wf_dir.clone()])?;
+        let items = registry.list_catalog_items("workflows").await?;
+        assert_eq!(items.len(), 1);
+
+        // `find_workflow_in_dirs` surfaces the load error for a broken file.
+        assert_eq!(
+            find_workflow_in_dirs(std::slice::from_ref(&wf_dir), "good")?.name,
+            "Good Flow"
+        );
+        let err = find_workflow_in_dirs(std::slice::from_ref(&wf_dir), "code-review")
+            .expect_err("broken workflow must not load");
+        assert!(err.to_string().contains("code-review.yaml"), "{err}");
+        assert!(matches!(
+            find_workflow_in_dirs(std::slice::from_ref(&wf_dir), "missing"),
+            Err(PluginError::WorkflowNotFound(_))
+        ));
         Ok(())
     }
 }

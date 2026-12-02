@@ -8,11 +8,11 @@ use bs_core::{
     SessionExecutor, SessionScheduler, SessionTurnContext, SessionTurnResult, WorldHub,
 };
 use bs_plugins::{
-    ExtensionManifest, ExtensionRegistry, OverlayResolver, PackageSnapshotManager,
+    ExtensionManifest, ExtensionRegistry, OverlayResolver, PackageLayer, PackageSnapshotManager,
 };
 use bs_proto::{NodeId, PolicyGate, SessionId, WorldNode};
 use bs_sandbox::{TaskWorktree, WorktreeManager};
-use bs_storage::{AppPaths, ConfigTrustVerifier, StorageDb};
+use bs_storage::{AppPaths, ConfigTrustVerifier, StorageDb, StoredTrustStatus};
 use bs_vault::SecretScrubber;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -76,6 +76,11 @@ pub struct DesktopHostState {
     pub config_trust: ConfigTrustVerifier,
     pub paused_flag: Arc<AtomicBool>,
     pub active_skin_id: Arc<RwLock<String>>,
+    /// Set once a non-first-party skin has been active in the `main-skin` WebView during this
+    /// process lifetime. Skin switches reuse the same WebView, so the old skin's document can
+    /// outlive the switch; once tainted, `main-skin` is never treated as first-party again
+    /// until restart (`SEC-U1`).
+    pub main_skin_tainted: Arc<AtomicBool>,
     pub sdk_dist_dir: PathBuf,
     pub hit_test_state: Arc<RwLock<HitTestState>>,
     pub window_positions: Arc<RwLock<HashMap<String, [f64; 2]>>>,
@@ -143,8 +148,12 @@ impl DesktopHostState {
             Arc::clone(&worktree_manager),
         ));
 
-        // Register hydrated bots & projects into SessionScheduler.
+        // Register hydrated bots & projects into SessionScheduler. Configs still awaiting
+        // user trust (`PendingConfigTrust`) stay unregistered until approved (`SEC-S2`).
         for proj in db.projects().list_projects().await? {
+            if proj.trust_status != StoredTrustStatus::Trusted {
+                continue;
+            }
             let repo_root = proj.repo_path.as_ref().map(PathBuf::from);
             let worktrees_base_dir = repo_root
                 .as_ref()
@@ -158,6 +167,9 @@ impl DesktopHostState {
             });
         }
         for bot in db.bots().list_all_bots().await? {
+            if bot.trust_status != StoredTrustStatus::Trusted {
+                continue;
+            }
             scheduler.register_bot(
                 bot.scope_project_id,
                 bot.bot_id,
@@ -196,6 +208,7 @@ impl DesktopHostState {
             config_trust: ConfigTrustVerifier,
             paused_flag: Arc::new(AtomicBool::new(false)),
             active_skin_id: Arc::new(RwLock::new(DEFAULT_SKIN_ID.to_owned())),
+            main_skin_tainted: Arc::new(AtomicBool::new(false)),
             sdk_dist_dir,
             hit_test_state: Arc::new(RwLock::new(HitTestState::default())),
             window_positions: Arc::new(RwLock::new(HashMap::new())),
@@ -215,12 +228,45 @@ impl DesktopHostState {
     }
 
     /// Updates the active skin package ID.
+    ///
+    /// Activating any skin that is not first-party taints the `main-skin` WebView for the rest
+    /// of this process lifetime (see [`Self::main_skin_tainted`]).
     pub fn set_active_skin_id(&self, skin_id: String) {
+        if !self.is_first_party_skin(&skin_id) {
+            self.main_skin_tainted.store(true, Ordering::SeqCst);
+        }
         let mut guard = self
             .active_skin_id
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = skin_id;
+    }
+
+    /// Returns `true` once a non-first-party skin has been active in `main-skin` this session.
+    pub fn main_skin_tainted(&self) -> bool {
+        self.main_skin_tainted.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` if `skin_id` resolves to a first-party skin: a `bundled.*` package served
+    /// from `bundled/`, or a user-approved `packages/local/` override of such a bundled package.
+    ///
+    /// An `installed/` package can never be first-party, even if it claims a `bundled.*` id.
+    pub fn is_first_party_skin(&self, skin_id: &str) -> bool {
+        if !skin_id.starts_with(bs_core::RESERVED_BUNDLED_PREFIX) {
+            return false;
+        }
+        let Ok(Some(pkg)) = self.overlay.resolve(skin_id) else {
+            return false;
+        };
+        match pkg.layer {
+            PackageLayer::Bundled => true,
+            PackageLayer::Local => matches!(
+                self.overlay
+                    .resolve_in_layer(PackageLayer::Bundled, skin_id),
+                Ok(Some(_))
+            ),
+            PackageLayer::Installed => false,
+        }
     }
 
     /// Resolves the filesystem directory of the active skin via 3-layer [`OverlayResolver`].
