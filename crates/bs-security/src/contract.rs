@@ -69,6 +69,10 @@ pub trait ExtensionHost: Send + Sync {
     fn is_file(&self, path: &Path) -> bool;
     /// Value of host environment variable `name`, if it is set.
     fn host_env(&self, name: &str) -> Option<String>;
+    /// The common git directory of the repository at `workspace`: `<workspace>/.git` for a
+    /// normal repository, the main repository's `.git` for a linked worktree. `None` when
+    /// `workspace` is not the root of a repository.
+    fn git_common_dir(&self, workspace: &Path) -> Option<PathBuf>;
 }
 
 /// A place that a [`Ceiling`] can name without knowing the concrete session paths.
@@ -81,6 +85,9 @@ pub enum PathScope {
     ExtensionDir,
     /// The active developer toolchain directory.
     DeveloperDir,
+    /// The common git directory of the workspace repository (see
+    /// [`ExtensionHost::git_common_dir`]).
+    GitCommonDir,
     /// One fixed absolute path and everything below it.
     Absolute(PathBuf),
 }
@@ -161,6 +168,14 @@ impl FsRule {
     pub fn read(path: impl Into<PathBuf>) -> Self {
         Self {
             access: FsAccess::Read,
+            path: path.into(),
+        }
+    }
+
+    /// Read and write access to `path`.
+    pub fn write(path: impl Into<PathBuf>) -> Self {
+        Self {
+            access: FsAccess::Write,
             path: path.into(),
         }
     }

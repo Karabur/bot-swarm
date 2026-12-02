@@ -19,7 +19,7 @@ pub use contract::{
     ExtensionManifest, FsAccess, FsRule, GeneratedFile, PathScope, SandboxExtension,
     SessionSecurityContext, UserNotice,
 };
-pub use extensions::git::{GitExtension, GIT_EXTENSION_ID};
+pub use extensions::git::{risky_git_config_keys, GitExtension, GIT_EXTENSION_ID};
 pub use host::SystemExtensionHost;
 pub use kernel::{
     BaseGrants, ProvenanceEntry, SecurityError, SecurityKernel, SessionPlan, SkippedExtension,

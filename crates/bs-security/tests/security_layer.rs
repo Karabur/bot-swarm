@@ -35,6 +35,9 @@ impl ExtensionHost for FakeHost {
     fn host_env(&self, name: &str) -> Option<String> {
         self.env.get(name).cloned()
     }
+    fn git_common_dir(&self, workspace: &Path) -> Option<PathBuf> {
+        bs_security::SystemExtensionHost::default().git_common_dir(workspace)
+    }
 }
 
 struct Fixture {
@@ -195,9 +198,12 @@ fn git_extension_gives_git_an_identity_and_protects_the_repository() -> Result<(
     );
     assert!(plan.readable.contains(&fx.developer_dir));
     assert!(plan.write_denied.contains(&fx.workspace.join(".git/hooks")));
-    assert!(plan
-        .write_denied
-        .contains(&fx.workspace.join(".git/config")));
+    assert!(
+        !plan
+            .write_denied
+            .contains(&fx.workspace.join(".git/config")),
+        "normal git work writes `.git/config`"
+    );
     assert_eq!(
         plan.env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
         Some("0")
@@ -226,7 +232,7 @@ fn git_extension_gives_git_an_identity_and_protects_the_repository() -> Result<(
         3
     );
 
-    assert!(plan.preamble.contains("read-only"));
+    assert!(plan.preamble.contains("add worktrees"));
     assert!(plan.provenance.iter().any(|p| p.source == GIT_EXTENSION_ID));
     Ok(())
 }
@@ -440,8 +446,20 @@ async fn git_runs_under_seatbelt_with_the_kernel_plan() -> Result<()> {
     );
     assert_eq!(commit.stdout.trim(), "Release Bot");
 
-    let config = sh("git config --local probe.key value").await?;
-    assert_ne!(config.exit_code, Some(0), "`.git/config` must be read-only");
+    // Normal branch and worktree work, which writes `.git/config` and `.git/worktrees`.
+    let work = sh(
+        "git checkout -q -b feature && git config --local branch.feature.remote origin \
+         && git worktree add -q wt-probe -b side && git -C wt-probe commit -q --allow-empty \
+         -m side && git merge -q side && git worktree list | wc -l",
+    )
+    .await?;
+    assert_eq!(
+        work.exit_code,
+        Some(0),
+        "branch, worktree and merge must work: {}",
+        work.stderr
+    );
+    assert_eq!(work.stdout.trim(), "2");
     let hook = sh("echo '#!/bin/sh' > .git/hooks/pre-commit").await?;
     assert_ne!(hook.exit_code, Some(0), "`.git/hooks` must be read-only");
     let tamper = sh("echo x >> \"$GIT_CONFIG_GLOBAL\"").await?;
@@ -449,6 +467,114 @@ async fn git_runs_under_seatbelt_with_the_kernel_plan() -> Result<()> {
         tamper.exit_code,
         Some(0),
         "generated files must be read-only"
+    );
+    Ok(())
+}
+
+/// A task session runs in a linked worktree: objects, refs and config live in the main
+/// repository's `.git`, outside the workspace. The git extension must open exactly that.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn session_in_a_linked_worktree_can_commit() -> Result<()> {
+    use bs_sandbox::{
+        is_nested_seatbelt_eperm, KernelSandboxRunner, NoopScrubber, SandboxRunner, SandboxSpec,
+        TextScrubber,
+    };
+    use bs_security::SystemExtensionHost;
+
+    let system_host = Arc::new(SystemExtensionHost::new(vec![
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ]));
+    if system_host.developer_dir().is_none() {
+        eprintln!("skipping: no developer toolchain is installed");
+        return Ok(());
+    }
+    let mut fx = fixture()?;
+    let main_repo = fx.workspace.clone();
+    std::fs::remove_dir_all(main_repo.join(".git"))?;
+    let worktree = main_repo.with_file_name("task-worktree");
+    let host_git = |args: &[&str]| -> Result<()> {
+        let status = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Host",
+                "-c",
+                "user.email=host@example.invalid",
+            ])
+            .args(args)
+            .current_dir(&main_repo)
+            .status()?;
+        anyhow::ensure!(status.success(), "host git {args:?} failed");
+        Ok(())
+    };
+    host_git(&["init", "-q"])?;
+    host_git(&["commit", "-q", "--allow-empty", "-m", "root"])?;
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    host_git(&["worktree", "add", "-q", &worktree_arg, "-b", "task"])?;
+    fx.workspace = worktree.clone();
+
+    let kernel = SecurityKernel::with_builtin_extensions(system_host);
+    let ctx = context(&fx, "Task Bot");
+    let mut grants = base(&fx);
+    grants
+        .env
+        .insert("HOME".to_owned(), fx.home.to_string_lossy().into_owned());
+    let plan = kernel.plan_session(&ctx, grants, &|_| true)?;
+    assert!(
+        plan.writable.contains(&main_repo.join(".git")),
+        "the main repository's git directory must be writable: {:?}",
+        plan.writable
+    );
+    assert!(plan.write_denied.contains(&main_repo.join(".git/hooks")));
+
+    let mut spec = SandboxSpec::new(&worktree);
+    spec.writable_paths.push(worktree.clone());
+    plan.apply_to_spec(&mut spec);
+    let runner = KernelSandboxRunner::macos_seatbelt()?;
+    let scrubber: Arc<dyn TextScrubber> = Arc::new(NoopScrubber);
+    let sh = |script: String| {
+        let (runner, spec, scrubber) = (runner.clone(), spec.clone(), Arc::clone(&scrubber));
+        async move {
+            runner
+                .run_captured(
+                    &spec,
+                    Path::new("/bin/sh"),
+                    &["-c".to_owned(), script],
+                    scrubber,
+                )
+                .await
+        }
+    };
+    let probe = sh("echo ok".to_owned()).await?;
+    if is_nested_seatbelt_eperm(&probe) {
+        eprintln!("skipping: running inside an outer Seatbelt sandbox");
+        return Ok(());
+    }
+    let commit =
+        sh("git commit -q --allow-empty -m task && git log -1 --format=%an".to_owned()).await?;
+    assert_eq!(
+        commit.exit_code,
+        Some(0),
+        "commit in a worktree: {}",
+        commit.stderr
+    );
+    assert_eq!(commit.stdout.trim(), "Task Bot");
+    let hook = sh(format!(
+        "echo x > '{}/.git/hooks/pre-commit'",
+        main_repo.display()
+    ))
+    .await?;
+    assert_ne!(
+        hook.exit_code,
+        Some(0),
+        "the main repository's hooks stay read-only"
+    );
+    let source = sh(format!("echo x > '{}/file.txt'", main_repo.display())).await?;
+    assert_ne!(
+        source.exit_code,
+        Some(0),
+        "the main repository's working files stay out of reach"
     );
     Ok(())
 }

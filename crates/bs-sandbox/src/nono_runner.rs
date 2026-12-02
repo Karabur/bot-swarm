@@ -568,7 +568,7 @@ pub fn is_nested_seatbelt_eperm(output: &SandboxedOutput) -> bool {
 /// - Default-denies all operations (`(deny default)`).
 /// - Grants read-only access to standard macOS system toolchains and libraries plus
 ///   `spec.readable_paths` and `spec.cwd`.
-/// - Restricts `file-write*` strictly to canonicalized `spec.writable_paths`, `/private/tmp`,
+/// - Restricts `file-write*` strictly to canonicalized `spec.writable_paths`
 ///   and `/dev/null` (plus standard tty/pty/zero devices needed by shells).
 /// - Denies `file-read*`, `file-read-metadata`, and `file-write*` on canonicalized
 ///   `spec.denied_paths` **after** all allow rules so denials always win.
@@ -724,9 +724,11 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxEr
     }
     lines.push(String::new());
 
-    lines.push(";; Restricted writable paths (+ /private/tmp and /dev/null)".to_owned());
+    // No blanket grant for `/private/tmp`: it is shared by every program of the user, so one
+    // agent could read another agent's temp files. Callers grant a private temp directory and
+    // point `TMPDIR` at it.
+    lines.push(";; Restricted writable paths (+ /dev/null)".to_owned());
     lines.push("(allow file-write* (literal \"/dev/null\"))".to_owned());
-    lines.push("(allow file-read* file-write* (subpath \"/private/tmp\"))".to_owned());
     let mut writable_set = BTreeSet::new();
     for p in canonical_writable {
         writable_set.insert(p);
@@ -1231,7 +1233,10 @@ mod tests {
         // dyld needs to list `/` itself; the grant must stay a literal, never a subpath.
         assert!(sbpl.contains("(allow file-read-data (literal \"/\"))"));
         assert!(!sbpl.contains("(subpath \"/\")"));
-        assert!(sbpl.contains("(allow file-read* file-write* (subpath \"/private/tmp\"))"));
+        assert!(
+            !sbpl.contains("(subpath \"/private/tmp\")"),
+            "the shared temp directory is never granted as a whole"
+        );
         assert!(sbpl.contains(&format!(
             "(allow file-read* file-write* (subpath \"{}\"))",
             canon_wt.display()

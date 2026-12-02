@@ -57,4 +57,19 @@ impl ExtensionHost for SystemExtensionHost {
     fn host_env(&self, name: &str) -> Option<String> {
         std::env::var(name).ok()
     }
+
+    fn git_common_dir(&self, workspace: &Path) -> Option<PathBuf> {
+        let dot_git = workspace.join(".git");
+        if dot_git.is_dir() {
+            return std::fs::canonicalize(&dot_git).ok();
+        }
+        // A linked worktree: `.git` is a file `gitdir: <main>/.git/worktrees/<name>`, and that
+        // directory's `commondir` file points back to the main repository's `.git`.
+        let pointer = std::fs::read_to_string(&dot_git).ok()?;
+        let git_dir = pointer.lines().next()?.strip_prefix("gitdir:")?.trim();
+        let git_dir = workspace.join(git_dir);
+        let common = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
+        let common = std::fs::canonicalize(git_dir.join(common.trim())).ok()?;
+        common.is_dir().then_some(common)
+    }
 }

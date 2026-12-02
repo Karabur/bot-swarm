@@ -507,6 +507,7 @@ impl SecurityKernel {
             PathScope::Workspace => Some(ctx.workspace_root.clone()),
             PathScope::ExtensionDir => Some(ctx.extension_dir(id)),
             PathScope::DeveloperDir => self.host.developer_dir(),
+            PathScope::GitCommonDir => self.host.git_common_dir(&ctx.workspace_root),
             PathScope::Absolute(path) => Some(path.clone()),
         }
     }

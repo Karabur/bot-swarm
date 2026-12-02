@@ -55,6 +55,67 @@ impl SessionExecutor for HarnessSessionExecutor {
     }
 }
 
+/// Watches the repository's git config across one turn.
+///
+/// The agent may write `.git/config` (branch tracking, remotes). Some config keys name a program
+/// that git runs, for example `core.fsmonitor` or a `!` alias. Such a key would run outside the
+/// sandbox the next time the user runs git there. The sandbox cannot filter by file content, so
+/// the guard compares the risky keys before and after the turn and tells the user about new ones.
+struct GitConfigGuard {
+    config_path: PathBuf,
+    before: Vec<String>,
+    events: SessionEventSink,
+}
+
+impl GitConfigGuard {
+    fn watch(workspace_root: &Path, events: SessionEventSink) -> Option<Self> {
+        use bs_security::ExtensionHost;
+        let common_dir =
+            bs_security::SystemExtensionHost::default().git_common_dir(workspace_root)?;
+        let config_path = common_dir.join("config");
+        let before = Self::risky_keys(&config_path);
+        Some(Self {
+            config_path,
+            before,
+            events,
+        })
+    }
+
+    fn risky_keys(config_path: &Path) -> Vec<String> {
+        std::fs::read_to_string(config_path)
+            .map(|text| bs_security::risky_git_config_keys(&text))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for GitConfigGuard {
+    fn drop(&mut self) {
+        let added: Vec<String> = Self::risky_keys(&self.config_path)
+            .into_iter()
+            .filter(|key| !self.before.contains(key))
+            .collect();
+        if added.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            config = %self.config_path.display(),
+            keys = %added.join(", "),
+            "agent turn added git config keys that run programs"
+        );
+        self.events.assistant_text(&format!(
+            "⚠ Security notice: this turn added git settings that run programs: {}. Git will \
+             run them outside the sandbox when you use this repository. Check `{}` before you \
+             run git there.",
+            added
+                .iter()
+                .map(|key| format!("`{key}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            self.config_path.display()
+        ));
+    }
+}
+
 /// Everything resolved before a harness runs.
 struct TurnPlan {
     harness: String,
@@ -81,6 +142,9 @@ async fn run_turn(
             return Ok(SessionTurnResult::failed(reason));
         }
     };
+
+    // Warn the user when this turn adds a git config key that runs a program (see the guard).
+    let _git_config_guard = GitConfigGuard::watch(&plan.request.workspace_root, ctx.events.clone());
 
     // Per-turn Core MCP bearer token (revoked when the turn ends).
     let _token_guard = McpTokenGuard::register(&shared, &plan.request);
@@ -570,6 +634,12 @@ async fn plan_cli(
     }
     request.extra_env.insert(
         "TMPDIR".to_owned(),
+        session_tmp.to_string_lossy().into_owned(),
+    );
+    // `claude` keeps internal temp files under `/tmp/claude-<uid>` unless this is set. The
+    // sandbox does not grant the shared `/tmp`, so every session gets its own directory.
+    request.extra_env.insert(
+        "CLAUDE_CODE_TMPDIR".to_owned(),
         session_tmp.to_string_lossy().into_owned(),
     );
     if let Some(home) = user_home {
