@@ -4,7 +4,8 @@
 //! the [`bs_core::ApprovalGate`] (installed and local packages) or ships with the app
 //! (bundled). [`LogicPluginHost`] runs the entry file of each one in its own QuickJS sandbox
 //! ([`bs_plugins::PluginRuntime`]: 32 MB heap, 5 s per call, `bs.kv` scoped to the plugin,
-//! `bs.fetch` limited to `permissions.net` and sent through the vault HTTP client).
+//! `bs.fetch` limited to `permissions.net` and sent through the vault HTTP client,
+//! `bs.secrets.lease` limited to `permissions.secrets`, real timers inside the budget).
 //!
 //! Tools that a plugin registers with `bs.registerTool` become Core MCP tools named
 //! `<plugin_id>.<name>`. Only agent sessions listed in the plugin's `permissions.agents` see
@@ -19,6 +20,7 @@ use bs_mcp::{CallToolResult, McpSessionPrincipal, McpToolDefinition};
 use bs_plugins::{
     compute_dir_tree_hash, plugin_entry_file, ExtensionKind, ExtensionManifest, ExtensionRegistry,
     OverlayResolver, PackageLayer, PluginError, PluginHostDeps, PluginRuntime, PluginRuntimeConfig,
+    PluginSecretLeaser,
 };
 use bs_proto::SessionId;
 use bs_storage::StorageDb;
@@ -54,6 +56,9 @@ pub struct LogicPluginInfo {
     pub tools: Vec<String>,
     /// Who may call the tools (`permissions.agents`).
     pub agents: Vec<String>,
+    /// Bot secrets the plugin may lease during a call (`permissions.secrets`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
 }
 
 struct PluginEntry {
@@ -78,6 +83,9 @@ pub struct LogicPluginHost {
     registry: ExtensionRegistry,
     db: StorageDb,
     vault_http: Option<Arc<VaultHttpClient>>,
+    /// Mints the leases of `bs.secrets.lease` (set by the runtime). `None`: plugins cannot
+    /// lease secrets.
+    secrets: Mutex<Option<Arc<dyn PluginSecretLeaser>>>,
     config: Mutex<PluginRuntimeConfig>,
     plugins: Mutex<BTreeMap<String, PluginEntry>>,
     /// One sync at a time (reload events can come in bursts).
@@ -112,6 +120,7 @@ impl LogicPluginHost {
             registry: ExtensionRegistry::new(),
             db,
             vault_http,
+            secrets: Mutex::new(None),
             config: Mutex::new(PluginRuntimeConfig::default()),
             plugins: Mutex::new(BTreeMap::new()),
             sync_lock: tokio::sync::Mutex::new(()),
@@ -122,6 +131,11 @@ impl LogicPluginHost {
     /// built-in catalogs the apps add, such as `workflows`).
     pub fn registry(&self) -> &ExtensionRegistry {
         &self.registry
+    }
+
+    /// Sets who mints the secret leases of `bs.secrets.lease`, for plugins loaded from now on.
+    pub fn set_secret_leaser(&self, leaser: Arc<dyn PluginSecretLeaser>) {
+        *self.secrets.lock().unwrap_or_else(|p| p.into_inner()) = Some(leaser);
     }
 
     /// Changes the memory and time budget for plugins loaded from now on.
@@ -141,6 +155,7 @@ impl LogicPluginHost {
                 state: entry.state.clone(),
                 tools: entry.tools.clone(),
                 agents: entry.manifest.permissions.agents.clone(),
+                secrets: entry.manifest.permissions.secrets.clone(),
             })
             .collect()
     }
@@ -230,6 +245,13 @@ impl LogicPluginHost {
                         // no secret placeholder.
                         session_id: SessionId::new(format!("plugin_{id}")),
                         registry: Some(self.registry.clone()),
+                        // Leases only during a tool call: the runtime sets the caller then.
+                        secrets: self
+                            .secrets
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone(),
+                        caller: None,
                     },
                     config,
                 );

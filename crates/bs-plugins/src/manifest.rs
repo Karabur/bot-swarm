@@ -92,12 +92,46 @@ pub struct ExtensionPermissions {
     /// (every session), `bot:<bot_id>` or `project:<project_id>`. Empty: no session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<String>,
+    /// Bot secrets (names under Bot secrets in Access & Security) that this logic plugin may
+    /// lease with `bs.secrets.lease(name)` during a tool call. The plugin gets a placeholder
+    /// only; `bs.fetch` puts in the value for the hosts the secret allows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
 }
 
 impl ExtensionPermissions {
-    /// Returns `true` if the extension requests no `exec`, `net`, `fs` or agent capabilities.
+    /// Returns `true` if the extension requests no `exec`, `net`, `fs`, agent or secret
+    /// capabilities.
     pub fn is_empty(&self) -> bool {
-        self.exec.is_empty() && self.net.is_empty() && self.fs.is_empty() && self.agents.is_empty()
+        self.exec.is_empty()
+            && self.net.is_empty()
+            && self.fs.is_empty()
+            && self.agents.is_empty()
+            && self.secrets.is_empty()
+    }
+
+    /// Returns `true` if `permissions.secrets` lists the Bot secret `name`.
+    pub fn allows_secret(&self, name: &str) -> bool {
+        self.secrets.iter().any(|s| s.trim() == name)
+    }
+
+    /// Checks the form of every `permissions.secrets` entry (a Bot secret name: letters,
+    /// digits, `_`, `-` and `.`, at most 64 characters).
+    fn validate_secrets(&self) -> Result<()> {
+        for name in &self.secrets {
+            let ok = !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+            if !ok {
+                return Err(PluginError::ManifestValidation(format!(
+                    "`permissions.secrets` entry `{name}` must be a Bot secret name (letters, \
+                     digits, `_`, `-` and `.`, at most 64 characters)"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Returns `true` if an agent session of `bot_id` (in `project_id`) may call the tools of
@@ -313,6 +347,12 @@ pub struct PermissionDelta {
     /// Agent sessions that may no longer call the plugin's tools.
     #[serde(default)]
     pub removed_agents: Vec<String>,
+    /// New Bot secrets the plugin may lease (`permissions.secrets`).
+    #[serde(default)]
+    pub added_secrets: Vec<String>,
+    /// Bot secrets the plugin may no longer lease.
+    #[serde(default)]
+    pub removed_secrets: Vec<String>,
 }
 
 impl PermissionDelta {
@@ -322,6 +362,7 @@ impl PermissionDelta {
         let (added_net, removed_net) = diff_lists(&old.net, &new.net);
         let (added_fs, removed_fs) = diff_lists(&old.fs, &new.fs);
         let (added_agents, removed_agents) = diff_lists(&old.agents, &new.agents);
+        let (added_secrets, removed_secrets) = diff_lists(&old.secrets, &new.secrets);
         Self {
             added_exec,
             removed_exec,
@@ -333,6 +374,8 @@ impl PermissionDelta {
             removed_sandbox: Vec::new(),
             added_agents,
             removed_agents,
+            added_secrets,
+            removed_secrets,
         }
     }
 
@@ -356,13 +399,15 @@ impl PermissionDelta {
         delta
     }
 
-    /// Returns `true` if any new `exec`, `net`, `fs`, sandbox or agent permission was added.
+    /// Returns `true` if any new `exec`, `net`, `fs`, sandbox, agent or secret permission was
+    /// added.
     pub fn has_additions(&self) -> bool {
         !self.added_exec.is_empty()
             || !self.added_net.is_empty()
             || !self.added_fs.is_empty()
             || !self.added_sandbox.is_empty()
             || !self.added_agents.is_empty()
+            || !self.added_secrets.is_empty()
     }
 
     /// Returns `true` if permissions are identical between `old` and `new`.
@@ -373,6 +418,7 @@ impl PermissionDelta {
             && self.removed_fs.is_empty()
             && self.removed_sandbox.is_empty()
             && self.removed_agents.is_empty()
+            && self.removed_secrets.is_empty()
     }
 }
 
@@ -464,6 +510,7 @@ impl ExtensionManifest {
             }
         }
         self.permissions.validate_agents()?;
+        self.permissions.validate_secrets()?;
         let sandbox_tables =
             self.ceiling.is_some() || self.contribute.is_some() || self.detect.is_some();
         if self.kind == ExtensionKind::SandboxExtension {
@@ -575,6 +622,7 @@ fs = ["./"]
             net: vec!["api.github.com".to_owned(), "api.openai.com".to_owned()],
             fs: vec![],
             agents: vec!["bot:bot_main".to_owned()],
+            secrets: vec!["linear".to_owned()],
         };
         let delta = PermissionDelta::diff(&manifest.permissions, &new_perms);
         assert!(delta.has_additions());
@@ -583,6 +631,11 @@ fs = ["./"]
         assert_eq!(delta.removed_net, vec!["*.linear.app"]);
         assert_eq!(delta.removed_fs, vec!["./"]);
         assert_eq!(delta.added_agents, vec!["bot:bot_main"]);
+        assert_eq!(delta.added_secrets, vec!["linear"]);
+        let back = PermissionDelta::diff(&new_perms, &manifest.permissions);
+        assert_eq!(back.removed_secrets, vec!["linear"]);
+        assert!(new_perms.allows_secret("linear"));
+        assert!(!new_perms.allows_secret("stripe"));
         assert!(new_perms.allows_agent(Some("bot_main"), None));
         assert!(!new_perms.allows_agent(Some("bot_other"), None));
         assert!(!manifest.permissions.allows_agent(Some("bot_main"), None));
@@ -607,6 +660,21 @@ fs = ["./"]
         };
         assert!(all.allows_agent(None, Some("proj_acme")));
         assert!(!all.allows_agent(Some("bot_main"), None));
+    }
+
+    #[test]
+    fn secrets_permission_entries_are_checked() {
+        let with = |secrets: &str| {
+            ExtensionManifest::parse_toml(&format!(
+                "id = \"p\"\nkind = \"plugin\"\nversion = \"0.1.0\"\napi_version = 1\n\
+                 [permissions]\nsecrets = [{secrets}]\n"
+            ))
+        };
+        let ok = with(r#""linear", "stripe_prod", "api-key.v2""#);
+        assert!(ok.is_ok_and(|m| m.permissions.allows_secret("stripe_prod")));
+        assert!(with(r#""""#).is_err());
+        assert!(with(r#""bot.linear/../x""#).is_err());
+        assert!(with(r#""has space""#).is_err());
     }
 
     #[test]

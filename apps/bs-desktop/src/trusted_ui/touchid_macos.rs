@@ -49,10 +49,11 @@ impl BiometricVerifier for MockBiometricVerifier {
 }
 
 /// Pure policy helper returning `true` when an approval adds `exec` permissions, widens the
-/// ceiling of a sandbox extension, or involves `sudo`.
+/// ceiling of a sandbox extension, gives a plugin a Bot secret, or involves `sudo`.
 pub fn requires_biometric_confirmation(delta: &PermissionDelta, rationale: &str) -> bool {
     !delta.added_exec.is_empty()
         || !delta.added_sandbox.is_empty()
+        || !delta.added_secrets.is_empty()
         || rationale.to_ascii_lowercase().contains("sudo")
 }
 
@@ -172,6 +173,15 @@ mod tests {
         assert!(requires_biometric_confirmation(
             &exec_delta,
             "Add build tool"
+        ));
+
+        let secret_delta = PermissionDelta {
+            added_secrets: vec!["linear".to_owned()],
+            ..Default::default()
+        };
+        assert!(requires_biometric_confirmation(
+            &secret_delta,
+            "Use the Linear key"
         ));
     }
 }

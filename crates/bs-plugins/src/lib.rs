@@ -34,7 +34,8 @@ pub use overlay::{
 pub use qjs_runtime::{
     namespaced_tool_name, plugin_entry_file, plugin_tool_prefix, run_package_verification,
     PackageVerificationResult, PluginHostDeps, PluginLoadReport, PluginRuntime,
-    PluginRuntimeConfig, DEFAULT_EXECUTION_BUDGET_MS, DEFAULT_MEMORY_LIMIT_BYTES,
+    PluginRuntimeConfig, PluginSecretLeaser, SecretLeaseFuture, DEFAULT_EXECUTION_BUDGET_MS,
+    DEFAULT_MEMORY_LIMIT_BYTES, MAX_PENDING_TIMERS,
 };
 pub use reconcile::{
     check_upgrade_status, preview_three_way_merge, retire_local_override, FileMergeResult,

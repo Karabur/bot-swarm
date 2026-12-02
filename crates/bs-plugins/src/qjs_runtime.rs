@@ -2,8 +2,15 @@
 //!
 //! Enforces a 32 MB memory cap and 5,000 ms execution wall-time budget per invocation,
 //! exposes scoped `bs_kv_{get,set,delete}` backed by `PackagesRepo`, enforces
-//! `manifest.permissions.net` on `bs_fetch` routed through `VaultHttpClient`, and
-//! provides `run_package_verification` for staging verification.
+//! `manifest.permissions.net` on `bs_fetch` routed through `VaultHttpClient`, lets a tool call
+//! lease the Bot secrets in `manifest.permissions.secrets` (`bs.secrets.lease`), runs real
+//! timers (`setTimeout`, `setInterval`) inside the budget, and provides
+//! `run_package_verification` for staging verification.
+//!
+//! **Event loop.** A script or tool handler may return a Promise. The runtime then runs the
+//! QuickJS job queue and the timers until that Promise settles, inside the same time budget.
+//! When the result is ready, the call ends: timers still pending are dropped and every secret
+//! lease of the call is revoked.
 
 use crate::error::{PluginError, Result};
 use crate::manifest::ExtensionManifest;
@@ -11,16 +18,22 @@ use crate::registry::{
     CatalogItem, CatalogSpec, ExtensionRegistry, LaunchParamField, PluginAgentToolSpec,
 };
 use crate::ts_strip::strip_typescript;
-use bs_mcp::CallToolResult;
+use bs_mcp::{CallToolResult, McpSessionPrincipal};
 use bs_proto::SessionId;
 use bs_storage::{PluginKvRecord, StorageDb};
 use bs_vault::{OutgoingHttpRequest, VaultHttpClient};
 use chrono::Utc;
 use reqwest::Method;
-use rquickjs::{CatchResultExt, Context, Ctx, Exception, Function, Module, Runtime, Value};
+use rquickjs::promise::PromiseState;
+use rquickjs::{
+    CatchResultExt, Context, Ctx, Exception, Function, Module, Persistent, Runtime, Value,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +42,34 @@ pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Default per-invocation execution timeout (5,000 ms).
 pub const DEFAULT_EXECUTION_BUDGET_MS: u64 = 5_000;
+
+/// Most timers one call may have pending at once.
+pub const MAX_PENDING_TIMERS: usize = 1_000;
+
+/// What [`PluginSecretLeaser::lease`] returns: the placeholder, or why the secret is not
+/// available.
+pub type SecretLeaseFuture<'a> =
+    Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + 'a>>;
+
+/// Mints the Bot secret leases of `bs.secrets.lease` (the runtime implements it: it owns the
+/// lease manager, the secret records and the policy gate).
+///
+/// The QuickJS runtime calls it only during a tool call and only for a secret that
+/// `manifest.permissions.secrets` lists. It revokes each lease when the call ends.
+pub trait PluginSecretLeaser: Send + Sync {
+    /// Mints a lease of the Bot secret `secret_name` for plugin `plugin_id`, bound to the
+    /// session of `caller`, with the secret's stored sink policy. Returns the placeholder
+    /// `{{BS_SECRET:…}}` (never the value).
+    fn lease<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        caller: &'a McpSessionPrincipal,
+        secret_name: &'a str,
+    ) -> SecretLeaseFuture<'a>;
+
+    /// Revokes a lease that [`Self::lease`] minted.
+    fn revoke(&self, placeholder: &str);
+}
 
 /// Host dependencies injected into a plugin's QuickJS sandbox.
 #[derive(Clone)]
@@ -41,6 +82,11 @@ pub struct PluginHostDeps {
     /// calling agent session instead, so the plugin can use only that session's leases.
     pub session_id: SessionId,
     pub registry: Option<ExtensionRegistry>,
+    /// Mints the leases of `bs.secrets.lease`. `None`: the call throws.
+    pub secrets: Option<Arc<dyn PluginSecretLeaser>>,
+    /// The agent session of the running tool call (set by the runtime for each call).
+    /// `bs.secrets.lease` works only when it is set.
+    pub caller: Option<McpSessionPrincipal>,
 }
 
 /// What a plugin registered when [`PluginRuntime::load`] ran its entry file.
@@ -210,6 +256,12 @@ const WINTERCG_SHIM_JS: &str = r#"
             delete: global.bs_kv_delete,
         },
         fetch: global.bs_fetch,
+        secrets: {
+            // Returns a placeholder `{{BS_SECRET:…}}` for a secret in
+            // `manifest.permissions.secrets`. Only `bs.fetch` can use it, only for the hosts
+            // the secret allows, and only until the tool call ends.
+            lease: function(name) { return __bs_secret_lease_raw(String(name)); },
+        },
         registerTool: global.bs_register_tool,
         registerCatalog: global.bs_register_catalog,
     };
@@ -261,13 +313,30 @@ const WINTERCG_SHIM_JS: &str = r#"
             });
         };
     }
-    if (typeof global.setTimeout === "undefined") {
-        global.setTimeout = function(fn, _ms, ...args) {
-            if (typeof fn === "function") fn(...args);
-            return 1;
-        };
-        global.clearTimeout = function() {};
-    }
+    // Timers: the host keeps the due times, this map keeps the callbacks. The host calls
+    // `__bs_timer_fire` from its event loop when a timer is due.
+    const timerFns = new Map();
+    const addTimer = (repeat) => function(fn, ms, ...args) {
+        const id = __bs_timer_add(Number(ms) || 0, repeat);
+        timerFns.set(id, { fn: fn, args: args });
+        return id;
+    };
+    const clearTimer = function(id) {
+        if (typeof id !== "number") return;
+        timerFns.delete(id);
+        __bs_timer_clear(id);
+    };
+    global.setTimeout = addTimer(false);
+    global.setInterval = addTimer(true);
+    global.clearTimeout = clearTimer;
+    global.clearInterval = clearTimer;
+    global.__bs_timer_fire = function(id, repeat) {
+        const timer = timerFns.get(id);
+        if (!timer) return;
+        if (!repeat) timerFns.delete(id);
+        // As in browsers, a string callback is not evaluated here.
+        if (typeof timer.fn === "function") timer.fn(...timer.args);
+    };
 })(globalThis);
 "#;
 
@@ -418,7 +487,7 @@ impl PluginRuntime {
                         let tname = handler_name.clone();
                         Box::pin(async move {
                             let value = rt
-                                .invoke_tool_handler(&tname, args, Some(principal.session_id))
+                                .invoke_tool_handler(&tname, args, Some(principal))
                                 .await?;
                             CallToolResult::json(&value).map_err(PluginError::from)
                         })
@@ -468,7 +537,7 @@ impl PluginRuntime {
         &self,
         tool_name: &str,
         args: serde_json::Value,
-        caller_session: Option<SessionId>,
+        caller: Option<McpSessionPrincipal>,
     ) -> Result<serde_json::Value> {
         let base_source = self
             .loaded_source
@@ -483,10 +552,12 @@ impl PluginRuntime {
         );
         let handle = tokio::runtime::Handle::current();
         let manifest = Arc::clone(&self.manifest);
-        // `bs.fetch` resolves only the leases of the agent session that called the tool.
+        // `bs.fetch` resolves only the leases of the agent session that called the tool, and
+        // `bs.secrets.lease` mints leases for that session only.
         let deps = self.deps.clone().map(|mut deps| {
-            if let Some(session_id) = caller_session {
-                deps.session_id = session_id;
+            if let Some(caller) = caller {
+                deps.session_id = caller.session_id.clone();
+                deps.caller = Some(caller);
             }
             deps
         });
@@ -540,6 +611,103 @@ impl PluginRuntime {
     }
 }
 
+/// The timers of one call: due times on the host side (the callbacks live in JS).
+#[derive(Debug, Default)]
+struct TimerQueue {
+    next_id: u32,
+    /// `id -> (due, interval)`; `interval` is `Some` for `setInterval`.
+    timers: BTreeMap<u32, (Instant, Option<Duration>)>,
+}
+
+impl TimerQueue {
+    /// Adds a timer that is due `delay_ms` from now. `None` when too many are pending.
+    fn add(&mut self, delay_ms: f64, repeat: bool) -> Option<u32> {
+        if self.timers.len() >= MAX_PENDING_TIMERS {
+            return None;
+        }
+        // NaN, negative and huge delays behave as in browsers: 0, 0, and "never in budget".
+        let ms = if delay_ms.is_finite() && delay_ms > 0.0 {
+            delay_ms.min(f64::from(u32::MAX))
+        } else {
+            0.0
+        };
+        let delay = Duration::from_micros((ms * 1000.0) as u64);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        // An interval of 0 would never let the loop sleep; use at least 1 ms.
+        let interval = repeat.then(|| delay.max(Duration::from_millis(1)));
+        self.timers.insert(id, (Instant::now() + delay, interval));
+        Some(id)
+    }
+
+    fn clear(&mut self, id: u32) {
+        self.timers.remove(&id);
+    }
+
+    /// The timer that is due first (the older one on a tie).
+    fn next_due(&self) -> Option<(u32, Instant)> {
+        self.timers
+            .iter()
+            .min_by_key(|(id, (due, _))| (*due, **id))
+            .map(|(id, (due, _))| (*id, *due))
+    }
+
+    /// Takes timer `id` to run it now: a timeout is removed, an interval is due again one
+    /// interval later. Returns whether it repeats, or `None` if it was cleared.
+    fn take(&mut self, id: u32) -> Option<bool> {
+        let (_, interval) = self.timers.get(&id).copied()?;
+        match interval {
+            Some(every) => {
+                if let Some(timer) = self.timers.get_mut(&id) {
+                    timer.0 = Instant::now() + every;
+                }
+                Some(true)
+            }
+            None => {
+                self.timers.remove(&id);
+                Some(false)
+            }
+        }
+    }
+}
+
+/// The secret leases one call minted: `(secret name, placeholder)`.
+type MintedLeases = Arc<Mutex<Vec<(String, String)>>>;
+
+/// Revokes every lease of a call when the call ends (also on an error or a panic).
+struct LeaseRevoker {
+    leaser: Option<Arc<dyn PluginSecretLeaser>>,
+    minted: MintedLeases,
+}
+
+impl Drop for LeaseRevoker {
+    fn drop(&mut self) {
+        let Some(leaser) = &self.leaser else {
+            return;
+        };
+        let minted = std::mem::take(&mut *self.minted.lock().unwrap_or_else(|p| p.into_inner()));
+        for (_, placeholder) in minted {
+            leaser.revoke(&placeholder);
+        }
+    }
+}
+
+/// Replaces the placeholders of `minted` in a call result: they are revoked anyway, and the
+/// agent has no use for them.
+fn redact_placeholders(value: serde_json::Value, minted: &MintedLeases) -> serde_json::Value {
+    let minted = minted.lock().unwrap_or_else(|p| p.into_inner());
+    if minted.is_empty() {
+        return value;
+    }
+    let Ok(mut text) = serde_json::to_string(&value) else {
+        return value;
+    };
+    for (name, placeholder) in minted.iter() {
+        text = text.replace(placeholder.as_str(), &format!("[lease of secret {name}]"));
+    }
+    serde_json::from_str(&text).unwrap_or(value)
+}
+
 fn execute_in_qjs(
     manifest: &ExtensionManifest,
     deps: Option<&PluginHostDeps>,
@@ -548,16 +716,23 @@ fn execute_in_qjs(
     js_source: &str,
     tokio_handle: &tokio::runtime::Handle,
 ) -> Result<(serde_json::Value, Vec<JsToolReg>, Vec<JsCatalogReg>)> {
+    let minted: MintedLeases = Arc::default();
+    // Declared first, so it is dropped last: after the JS runtime is gone.
+    let _revoker = LeaseRevoker {
+        leaser: deps.and_then(|d| d.secrets.clone()),
+        minted: Arc::clone(&minted),
+    };
+
     let rt = Runtime::new().map_err(|err| PluginError::QuickJs(err.to_string()))?;
     rt.set_memory_limit(config.memory_limit_bytes);
     rt.set_max_stack_size(512 * 1024);
 
     let deadline = Instant::now() + config.execution_budget;
-    let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
     let timed_out_flag = Arc::clone(&timed_out);
     rt.set_interrupt_handler(Some(Box::new(move || {
         if Instant::now() >= deadline {
-            timed_out_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            timed_out_flag.store(true, Ordering::Relaxed);
             true
         } else {
             false
@@ -567,54 +742,62 @@ fn execute_in_qjs(
     let ctx = Context::full(&rt).map_err(|err| PluginError::QuickJs(err.to_string()))?;
     let pending_tools: Arc<Mutex<Vec<JsToolReg>>> = Arc::new(Mutex::new(Vec::new()));
     let pending_catalogs: Arc<Mutex<Vec<JsCatalogReg>>> = Arc::new(Mutex::new(Vec::new()));
+    let timers: Arc<Mutex<TimerQueue>> = Arc::default();
+    let limits = ErrorLimits {
+        timed_out: &timed_out,
+        budget: config.execution_budget,
+        memory_limit_bytes: config.memory_limit_bytes,
+    };
+    let is_module = looks_like_es_module(js_source);
 
-    let eval_res: Result<serde_json::Value> = ctx.with(|ctx| {
+    // Run the source and keep its completion value (for a module: its evaluation Promise).
+    let completion: Result<Persistent<Value<'static>>> = ctx.with(|ctx| {
         install_host_bindings(
             &ctx,
             manifest,
             deps,
             tokio_handle,
-            &pending_tools,
-            &pending_catalogs,
+            &HostState {
+                pending_tools: &pending_tools,
+                pending_catalogs: &pending_catalogs,
+                timers: &timers,
+                minted: &minted,
+            },
         )?;
 
         ctx.eval::<(), _>(WINTERCG_SHIM_JS)
             .catch(&ctx)
             .map_err(|err| PluginError::QuickJs(format!("bootstrap failed: {err}")))?;
-        let limits = ErrorLimits {
-            timed_out: &timed_out,
-            budget: config.execution_budget,
-            memory_limit_bytes: config.memory_limit_bytes,
-        };
 
-        let is_module = looks_like_es_module(js_source);
-        let value = if is_module {
-            let _promise = Module::evaluate(ctx.clone(), filename, js_source)
+        let value: Value<'_> = if is_module {
+            Module::evaluate(ctx.clone(), filename, js_source)
                 .catch(&ctx)
-                .map_err(|err| limits.classify(err))?;
-            serde_json::Value::Null
+                .map_err(|err| limits.classify(err))?
+                .into_value()
         } else {
-            let val: Value<'_> = ctx
-                .eval(js_source)
+            ctx.eval(js_source)
                 .catch(&ctx)
-                .map_err(|err| limits.classify(err))?;
-            js_value_to_json(&ctx, val)?
+                .map_err(|err| limits.classify(err))?
         };
-
-        Ok(value)
+        Ok(Persistent::save(&ctx, value))
     });
 
-    if eval_res.is_ok() {
-        drain_jobs(&rt, &timed_out, config)?;
-    }
+    let result = completion.and_then(|completion| {
+        run_event_loop(&rt, &ctx, completion, &timers, deadline, &limits, config)
+    });
 
-    if timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+    if timed_out.load(Ordering::Relaxed) {
         return Err(PluginError::ExecutionTimeout {
             limit_ms: config.execution_budget.as_millis() as u64,
         });
     }
 
-    let value = eval_res?;
+    let value = result?;
+    let value = if is_module {
+        serde_json::Value::Null
+    } else {
+        redact_placeholders(value, &minted)
+    };
     let tools = pending_tools.lock().map(|g| g.clone()).unwrap_or_default();
     let catalogs = pending_catalogs
         .lock()
@@ -623,13 +806,91 @@ fn execute_in_qjs(
     Ok((value, tools, catalogs))
 }
 
-fn drain_jobs(
+/// Runs jobs and timers until `completion` is ready, and returns it as JSON.
+///
+/// A value that is not a Promise is ready at once. A Promise is ready when it settles; a
+/// rejected one is an error. Timers that are still pending then are dropped. A timer that is
+/// due after the deadline ends the call with `ExecutionTimeout` at once (without waiting).
+fn run_event_loop(
     rt: &Runtime,
-    timed_out: &std::sync::atomic::AtomicBool,
+    ctx: &Context,
+    completion: Persistent<Value<'static>>,
+    timers: &Mutex<TimerQueue>,
+    deadline: Instant,
+    limits: &ErrorLimits<'_>,
     config: &PluginRuntimeConfig,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
+    loop {
+        drain_jobs(rt, limits.timed_out, config)?;
+
+        let ready: Option<serde_json::Value> = ctx.with(|ctx| {
+            let value = completion
+                .clone()
+                .restore(&ctx)
+                .map_err(|err| PluginError::QuickJs(err.to_string()))?;
+            let Some(promise) = value.as_promise() else {
+                return js_value_to_json(&ctx, value).map(Some);
+            };
+            match promise.state() {
+                PromiseState::Pending => Ok(None),
+                PromiseState::Resolved => {
+                    let resolved: Value<'_> = promise
+                        .result()
+                        .unwrap_or_else(|| Ok(Value::new_undefined(ctx.clone())))
+                        .catch(&ctx)
+                        .map_err(|err| limits.classify(err))?;
+                    js_value_to_json(&ctx, resolved).map(Some)
+                }
+                PromiseState::Rejected => {
+                    let rejected: rquickjs::Result<Value<'_>> =
+                        promise.result().unwrap_or(Err(rquickjs::Error::Exception));
+                    match rejected.catch(&ctx) {
+                        Err(err) => Err(limits.classify(err)),
+                        Ok(_) => Err(PluginError::QuickJs("the Promise was rejected".to_owned())),
+                    }
+                }
+            }
+        })?;
+        if let Some(value) = ready {
+            return Ok(value);
+        }
+
+        let next = timers.lock().unwrap_or_else(|p| p.into_inner()).next_due();
+        let Some((id, due)) = next else {
+            return Err(PluginError::QuickJs(
+                "the Promise never settles: no timer or job is left that could settle it"
+                    .to_owned(),
+            ));
+        };
+        if due > deadline {
+            limits.timed_out.store(true, Ordering::Relaxed);
+            return Err(PluginError::ExecutionTimeout {
+                limit_ms: config.execution_budget.as_millis() as u64,
+            });
+        }
+        let now = Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        }
+        let repeat = timers.lock().unwrap_or_else(|p| p.into_inner()).take(id);
+        let Some(repeat) = repeat else {
+            continue;
+        };
+        ctx.with(|ctx| {
+            let fire: Function<'_> = ctx
+                .globals()
+                .get("__bs_timer_fire")
+                .map_err(|err| PluginError::QuickJs(err.to_string()))?;
+            fire.call::<_, ()>((id, repeat))
+                .catch(&ctx)
+                .map_err(|err| limits.classify(err))
+        })?;
+    }
+}
+
+fn drain_jobs(rt: &Runtime, timed_out: &AtomicBool, config: &PluginRuntimeConfig) -> Result<()> {
     while rt.is_job_pending() {
-        if timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+        if timed_out.load(Ordering::Relaxed) {
             return Err(PluginError::ExecutionTimeout {
                 limit_ms: config.execution_budget.as_millis() as u64,
             });
@@ -656,14 +917,14 @@ fn is_out_of_memory(msg: &str) -> bool {
 /// Turns a QuickJS failure into the matching [`PluginError`] (time budget, memory limit,
 /// permission, or a plain script error).
 struct ErrorLimits<'a> {
-    timed_out: &'a std::sync::atomic::AtomicBool,
+    timed_out: &'a AtomicBool,
     budget: Duration,
     memory_limit_bytes: usize,
 }
 
 impl ErrorLimits<'_> {
     fn classify(&self, err: rquickjs::CaughtError<'_>) -> PluginError {
-        if self.timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.timed_out.load(Ordering::Relaxed) {
             return PluginError::ExecutionTimeout {
                 limit_ms: self.budget.as_millis() as u64,
             };
@@ -681,14 +942,27 @@ impl ErrorLimits<'_> {
     }
 }
 
+/// Per-call state that the host functions share with [`execute_in_qjs`].
+struct HostState<'a> {
+    pending_tools: &'a Arc<Mutex<Vec<JsToolReg>>>,
+    pending_catalogs: &'a Arc<Mutex<Vec<JsCatalogReg>>>,
+    timers: &'a Arc<Mutex<TimerQueue>>,
+    minted: &'a MintedLeases,
+}
+
 fn install_host_bindings<'js>(
     ctx: &Ctx<'js>,
     manifest: &ExtensionManifest,
     deps: Option<&PluginHostDeps>,
     tokio_handle: &tokio::runtime::Handle,
-    pending_tools: &Arc<Mutex<Vec<JsToolReg>>>,
-    pending_catalogs: &Arc<Mutex<Vec<JsCatalogReg>>>,
+    state: &HostState<'_>,
 ) -> Result<()> {
+    let HostState {
+        pending_tools,
+        pending_catalogs,
+        timers,
+        minted,
+    } = state;
     let globals = ctx.globals();
     let plugin_id = manifest.id.clone();
 
@@ -868,9 +1142,16 @@ fn install_host_bindings<'js>(
                     .block_on(vault_http.send(&d.session_id, req))
                     .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
 
+                // An upstream may echo a secret back: the plugin gets the scrubbed answer only.
+                let scrubber = vault_http.current_scrubber();
                 let status_u16 = resp.status.as_u16();
-                let headers_map: HashMap<String, String> = resp.headers.into_iter().collect();
-                let body_text = String::from_utf8_lossy(&resp.body).into_owned();
+                let headers_map: HashMap<String, String> = resp
+                    .headers
+                    .into_iter()
+                    .map(|(k, v)| (k, scrubber.scrub_str(&v)))
+                    .collect();
+                let body_text =
+                    String::from_utf8_lossy(&scrubber.scrub_bytes(&resp.body)).into_owned();
                 let js_resp = JsFetchResponse {
                     status: status_u16,
                     ok: resp.status.is_success(),
@@ -884,6 +1165,104 @@ fn install_host_bindings<'js>(
         .map_err(|err| PluginError::QuickJs(err.to_string()))?;
         globals
             .set("__bs_fetch_raw", fetch_fn)
+            .map_err(|err| PluginError::QuickJs(err.to_string()))?;
+    }
+
+    // `bs.secrets.lease(name)`: a placeholder for a secret of `manifest.permissions.secrets`,
+    // during a tool call only. Revoked when the call ends (`LeaseRevoker`).
+    {
+        let perms = manifest.permissions.clone();
+        let plugin_id = plugin_id.clone();
+        let leaser = deps.and_then(|d| d.secrets.clone());
+        let caller = deps.and_then(|d| d.caller.clone());
+        let handle = tokio_handle.clone();
+        let minted = Arc::clone(minted);
+        let lease_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, name: String| -> rquickjs::Result<String> {
+                if !perms.allows_secret(&name) {
+                    return Err(Exception::throw_message(
+                        &ctx,
+                        &format!(
+                            "PermissionDenied: secret `{name}` is not listed in \
+                             manifest.permissions.secrets"
+                        ),
+                    ));
+                }
+                let Some(caller) = &caller else {
+                    return Err(Exception::throw_message(
+                        &ctx,
+                        "PermissionDenied: bs.secrets.lease works only during a tool call",
+                    ));
+                };
+                let Some(leaser) = &leaser else {
+                    return Err(Exception::throw_message(
+                        &ctx,
+                        "PermissionDenied: secret leases are not available on this node",
+                    ));
+                };
+                // One lease per secret and call.
+                let known = minted
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, placeholder)| placeholder.clone());
+                if let Some(placeholder) = known {
+                    return Ok(placeholder);
+                }
+                let placeholder = handle
+                    .block_on(leaser.lease(&plugin_id, caller, &name))
+                    .map_err(|reason| {
+                        Exception::throw_message(&ctx, &format!("PermissionDenied: {reason}"))
+                    })?;
+                minted
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((name, placeholder.clone()));
+                Ok(placeholder)
+            },
+        )
+        .map_err(|err| PluginError::QuickJs(err.to_string()))?;
+        globals
+            .set("__bs_secret_lease_raw", lease_fn)
+            .map_err(|err| PluginError::QuickJs(err.to_string()))?;
+    }
+
+    // Timers: the due times live here; `run_event_loop` fires them.
+    {
+        let queue = Arc::clone(timers);
+        let add_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, delay_ms: f64, repeat: bool| -> rquickjs::Result<u32> {
+                queue
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .add(delay_ms, repeat)
+                    .ok_or_else(|| {
+                        Exception::throw_message(
+                            &ctx,
+                            &format!("too many pending timers (at most {MAX_PENDING_TIMERS})"),
+                        )
+                    })
+            },
+        )
+        .map_err(|err| PluginError::QuickJs(err.to_string()))?;
+        globals
+            .set("__bs_timer_add", add_fn)
+            .map_err(|err| PluginError::QuickJs(err.to_string()))?;
+        let queue = Arc::clone(timers);
+        let clear_fn = Function::new(ctx.clone(), move |id: f64| {
+            if id.is_finite() && id >= 1.0 && id <= f64::from(u32::MAX) {
+                queue
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear(id as u32);
+            }
+        })
+        .map_err(|err| PluginError::QuickJs(err.to_string()))?;
+        globals
+            .set("__bs_timer_clear", clear_fn)
             .map_err(|err| PluginError::QuickJs(err.to_string()))?;
     }
 
@@ -1100,6 +1479,8 @@ mod tests {
             vault_http: Some(vault_http),
             session_id: SessionId::new("sess_01j9x9a1b2c3d4e5f6g7h8j9k0"),
             registry: reg,
+            secrets: None,
+            caller: None,
         })
     }
 
@@ -1339,6 +1720,359 @@ bs.registerTool("extra.ping", "extra", {}, () => ({ extra: true }));"#,
             matches!(clash, Err(PluginError::DuplicateRegistration(_))),
             "{clash:?}"
         );
+        Ok(())
+    }
+
+    fn test_principal(session: &str) -> bs_mcp::McpSessionPrincipal {
+        bs_mcp::McpSessionPrincipal {
+            node_id: bs_proto::NodeId::new("node_1"),
+            project_id: None,
+            bot_id: Some(bs_proto::BotId::new("bot_main")),
+            session_id: SessionId::new(session),
+            session_kind: bs_proto::SessionKind::Chat,
+            trigger_provenance: bs_proto::TriggerProvenance::UserInteractive,
+            subagent_id: None,
+        }
+    }
+
+    fn result_text(res: &CallToolResult) -> String {
+        match &res.content[0] {
+            bs_mcp::McpContent::Text { text } => text.clone(),
+        }
+    }
+
+    /// Loads `code` as plugin `sample-checks` with `budget` and returns its registry.
+    async fn load_with(
+        code: &str,
+        budget: Duration,
+        secrets: Option<Arc<dyn PluginSecretLeaser>>,
+        manifest: ExtensionManifest,
+    ) -> Result<(ExtensionRegistry, PluginHostDeps)> {
+        let reg = ExtensionRegistry::new();
+        let mut deps = test_deps(Some(reg.clone())).await?;
+        deps.secrets = secrets;
+        let rt = PluginRuntime::new(
+            manifest,
+            deps.clone(),
+            PluginRuntimeConfig {
+                memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+                execution_budget: budget,
+            },
+        );
+        rt.load("plugin.js", code).await?;
+        Ok((reg, deps))
+    }
+
+    const TIMER_PLUGIN: &str = r#"
+bs.registerTool("sleep", "", {}, async (a) => {
+    const started = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, a.ms));
+    return { slept: Date.now() - started };
+});
+bs.registerTool("cleared", "", {}, async () => {
+    let ran = false;
+    const id = setTimeout(() => { ran = true; }, 20);
+    clearTimeout(id);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    return { ran };
+});
+bs.registerTool("interval", "", {}, () => new Promise((resolve) => {
+    let ticks = 0;
+    const id = setInterval((step) => {
+        ticks += step;
+        if (ticks === 3) { clearInterval(id); resolve({ ticks }); }
+    }, 10, 1);
+}));
+bs.registerTool("order", "", {}, async () => {
+    const seen = [];
+    setTimeout(() => seen.push("b"), 30);
+    setTimeout(() => seen.push("a"), 10);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return seen;
+});
+bs.registerTool("dropped", "", {}, () => {
+    setTimeout(() => bs.kv.set("late", true), 10);
+    return { sync: true };
+});
+bs.registerTool("rejects", "", {}, async () => {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    throw new Error("broke after a timer");
+});
+bs.registerTool("forever", "", {}, () => new Promise(() => {}));
+"#;
+
+    #[tokio::test]
+    async fn timers_run_after_their_delay_inside_a_tool_call() -> Result<()> {
+        let (reg, deps) = load_with(
+            TIMER_PLUGIN,
+            Duration::from_millis(1_000),
+            None,
+            sample_manifest()?,
+        )
+        .await?;
+        let who = test_principal("sess_01jtimers000000000000000000");
+        let call = |name: &'static str, args: serde_json::Value| {
+            let reg = reg.clone();
+            let who = who.clone();
+            async move { reg.call_extra_tool(&who, name, args).await }
+        };
+
+        // Awaiting a Promise that a timer resolves works, and takes the delay.
+        let started = Instant::now();
+        let res = call("sample-checks.sleep", serde_json::json!({ "ms": 200 })).await?;
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+        let slept: serde_json::Value = serde_json::from_str(&result_text(&res))?;
+        assert!(
+            slept["slept"].as_i64().unwrap_or_default() >= 200,
+            "{slept}"
+        );
+
+        // clearTimeout prevents the callback.
+        let res = call("sample-checks.cleared", serde_json::json!({})).await?;
+        assert_eq!(result_text(&res), r#"{"ran":false}"#);
+
+        // setInterval repeats (with its extra arguments) until clearInterval.
+        let res = call("sample-checks.interval", serde_json::json!({})).await?;
+        assert_eq!(result_text(&res), r#"{"ticks":3}"#);
+
+        // Timers fire in order of their due time.
+        let res = call("sample-checks.order", serde_json::json!({})).await?;
+        assert_eq!(result_text(&res), r#"["a","b"]"#);
+
+        // A synchronous result ends the call: its pending timers are dropped.
+        let res = call("sample-checks.dropped", serde_json::json!({})).await?;
+        assert_eq!(result_text(&res), r#"{"sync":true}"#);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(deps
+            .db
+            .packages()
+            .get_plugin_kv("sample-checks", "late")
+            .await?
+            .is_none());
+
+        // A rejected Promise is an error of the call.
+        let err = call("sample-checks.rejects", serde_json::json!({})).await;
+        assert!(
+            matches!(&err, Err(PluginError::QuickJs(msg)) if msg.contains("broke after a timer")),
+            "{err:?}"
+        );
+
+        // A Promise that nothing can settle fails at once instead of waiting for the budget.
+        let started = Instant::now();
+        let err = call("sample-checks.forever", serde_json::json!({})).await;
+        assert!(
+            matches!(&err, Err(PluginError::QuickJs(msg)) if msg.contains("never settles")),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_timer_past_the_budget_is_cut_off_by_the_budget() -> Result<()> {
+        let (reg, _) = load_with(
+            TIMER_PLUGIN,
+            Duration::from_millis(300),
+            None,
+            sample_manifest()?,
+        )
+        .await?;
+        let who = test_principal("sess_01jtimers000000000000000000");
+        let started = Instant::now();
+        let err = reg
+            .call_extra_tool(
+                &who,
+                "sample-checks.sleep",
+                serde_json::json!({ "ms": 60_000 }),
+            )
+            .await;
+        assert!(
+            matches!(err, Err(PluginError::ExecutionTimeout { limit_ms: 300 })),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // An interval that never stops is cut off by the budget too.
+        let spin = load_with(
+            r#"bs.registerTool("spin", "", {}, () => new Promise(() => { setInterval(() => {}, 0); }));"#,
+            Duration::from_millis(200),
+            None,
+            sample_manifest()?,
+        )
+        .await?
+        .0;
+        let started = Instant::now();
+        let err = spin
+            .call_extra_tool(&who, "sample-checks.spin", serde_json::json!({}))
+            .await;
+        assert!(
+            matches!(err, Err(PluginError::ExecutionTimeout { .. })),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[test]
+    fn timer_queue_orders_clears_and_limits() {
+        let mut queue = TimerQueue::default();
+        let late = queue.add(50.0, false);
+        let soon = queue.add(f64::NAN, false);
+        let every = queue.add(-5.0, true);
+        assert_eq!(queue.next_due().map(|(id, _)| Some(id)), Some(soon));
+        if let Some(id) = soon {
+            assert_eq!(queue.take(id), Some(false));
+            assert_eq!(queue.take(id), None);
+        }
+        if let Some(id) = every {
+            // An interval stays, due again at least 1 ms later.
+            assert_eq!(queue.take(id), Some(true));
+            assert!(queue.timers.contains_key(&id));
+            queue.clear(id);
+        }
+        assert_eq!(queue.next_due().map(|(id, _)| Some(id)), Some(late));
+        for _ in 1..MAX_PENDING_TIMERS {
+            assert!(queue.add(1.0, false).is_some());
+        }
+        assert!(queue.add(1.0, false).is_none());
+    }
+
+    /// Leaser that hands out `{{BS_SECRET:<name>:<n>}}` and records revocations.
+    #[derive(Default)]
+    struct FakeLeaser {
+        minted: Mutex<Vec<(String, String)>>,
+        revoked: Mutex<Vec<String>>,
+    }
+
+    impl PluginSecretLeaser for FakeLeaser {
+        fn lease<'a>(
+            &'a self,
+            plugin_id: &'a str,
+            caller: &'a bs_mcp::McpSessionPrincipal,
+            secret_name: &'a str,
+        ) -> SecretLeaseFuture<'a> {
+            Box::pin(async move {
+                if secret_name == "unstored" {
+                    return Err(format!("the secret `{secret_name}` is not stored"));
+                }
+                let mut minted = self.minted.lock().unwrap_or_else(|p| p.into_inner());
+                let placeholder = format!("{{{{BS_SECRET:{secret_name}:{:04}}}}}", minted.len());
+                minted.push((
+                    format!("{plugin_id}/{}", caller.session_id),
+                    placeholder.clone(),
+                ));
+                Ok(placeholder)
+            })
+        }
+
+        fn revoke(&self, placeholder: &str) {
+            self.revoked
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(placeholder.to_owned());
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_leases_need_the_manifest_a_tool_call_and_end_with_it() -> Result<()> {
+        let manifest = ExtensionManifest::parse_toml(
+            r#"
+id = "sample-checks"
+kind = "plugin"
+version = "0.1.0"
+api_version = 1
+
+[permissions]
+net = ["api.example.com"]
+secrets = ["linear", "unstored"]
+"#,
+        )?;
+        let leaser = Arc::new(FakeLeaser::default());
+        let (reg, _) = load_with(
+            r#"
+bs.registerTool("lease", "", {}, (a) => {
+    const first = bs.secrets.lease(a.name);
+    const again = bs.secrets.lease(a.name);
+    return { same: first === again, placeholder: first };
+});
+"#,
+            Duration::from_secs(2),
+            Some(Arc::clone(&leaser) as Arc<dyn PluginSecretLeaser>),
+            manifest.clone(),
+        )
+        .await?;
+        let who = test_principal("sess_01jleaser00000000000000000");
+
+        // A declared secret: one lease per call, bound to the caller, revoked at the end, and
+        // the placeholder does not reach the agent.
+        let res = reg
+            .call_extra_tool(
+                &who,
+                "sample-checks.lease",
+                serde_json::json!({ "name": "linear" }),
+            )
+            .await?;
+        let text = result_text(&res);
+        assert_eq!(
+            text,
+            r#"{"placeholder":"[lease of secret linear]","same":true}"#
+        );
+        let minted = leaser
+            .minted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(minted.len(), 1);
+        assert_eq!(minted[0].0, "sample-checks/sess_01jleaser00000000000000000");
+        assert_eq!(
+            *leaser.revoked.lock().unwrap_or_else(|p| p.into_inner()),
+            vec![minted[0].1.clone()]
+        );
+
+        // Not in the manifest: refused before the leaser is asked.
+        let err = reg
+            .call_extra_tool(
+                &who,
+                "sample-checks.lease",
+                serde_json::json!({ "name": "stripe" }),
+            )
+            .await;
+        assert!(
+            matches!(&err, Err(PluginError::PermissionDenied(msg)) if msg.contains("permissions.secrets")),
+            "{err:?}"
+        );
+        // The leaser refuses: the plugin gets the reason.
+        let err = reg
+            .call_extra_tool(
+                &who,
+                "sample-checks.lease",
+                serde_json::json!({ "name": "unstored" }),
+            )
+            .await;
+        assert!(
+            matches!(&err, Err(PluginError::PermissionDenied(msg)) if msg.contains("not stored")),
+            "{err:?}"
+        );
+        assert_eq!(
+            leaser
+                .minted
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            1
+        );
+
+        // Outside a tool call (while the plugin loads) there is no lease.
+        let loading = load_with(
+            r#"bs.secrets.lease("linear");"#,
+            Duration::from_secs(2),
+            Some(Arc::clone(&leaser) as Arc<dyn PluginSecretLeaser>),
+            manifest,
+        )
+        .await;
+        let err = loading.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("only during a tool call"), "{err}");
         Ok(())
     }
 

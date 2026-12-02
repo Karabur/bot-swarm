@@ -5,11 +5,16 @@
 //! gives the agent only the placeholder `{{BS_SECRET:<name>:<token>}}` in an environment
 //! variable. The session gateway puts the real value in when a request goes to an allowed
 //! host. Every lease of a session is revoked when its turn ends.
+//!
+//! A logic plugin leases the Bot secrets of its `permissions.secrets` itself, during a tool
+//! call ([`PluginSecretBroker`]): same records, same sink policy, same policy check. Its lease
+//! is bound to the calling session and revoked when the call ends.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bs_mcp::McpSessionPrincipal;
+use bs_plugins::{PluginSecretLeaser, SecretLeaseFuture};
 use bs_proto::{PolicyAction, PolicyCheckContext, PolicyDecision, SessionId};
 use bs_storage::bot_secret_vault_name;
 use bs_vault::{GatewaySecretLeases, SecretLeaseManager, SecretSinkPolicy};
@@ -63,6 +68,95 @@ pub(crate) fn check_secret_lease_for(
             "the secret `{secret_name}` needs your approval ({prompt}), and secret leases cannot \
              ask for it yet"
         )),
+    }
+}
+
+/// Lifetime of a lease of a logic plugin. A call ends within its time budget (5 s) and the
+/// lease is revoked then; this is only the upper bound.
+pub(crate) const PLUGIN_SECRET_LEASE_TTL: Duration = Duration::from_secs(60);
+
+/// Mints Bot secret leases for logic plugins (`bs.secrets.lease`).
+///
+/// The QuickJS runtime asks only during a tool call and only for a secret in the plugin's
+/// `permissions.secrets` (which the user approved). The lease uses the secret's stored sink
+/// policy and is bound to the calling agent session.
+pub(crate) struct PluginSecretBroker {
+    shared: Weak<RuntimeShared>,
+}
+
+impl PluginSecretBroker {
+    pub(crate) fn new(shared: Weak<RuntimeShared>) -> Self {
+        Self { shared }
+    }
+}
+
+impl PluginSecretLeaser for PluginSecretBroker {
+    fn lease<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        caller: &'a McpSessionPrincipal,
+        secret_name: &'a str,
+    ) -> SecretLeaseFuture<'a> {
+        Box::pin(async move {
+            let shared = self
+                .shared
+                .upgrade()
+                .ok_or_else(|| "the runtime is stopping".to_owned())?;
+            let leases = shared
+                .leases
+                .clone()
+                .ok_or_else(|| "this node has no secret store".to_owned())?;
+            let record = match shared.db.vault_secrets().get(secret_name).await {
+                Ok(Some(record)) => record,
+                Ok(None) => {
+                    return Err(format!(
+                        "the secret `{secret_name}` is not stored (add it under Bot secrets in \
+                         Access & Security)"
+                    ))
+                }
+                Err(err) => {
+                    return Err(format!("could not read the secret `{secret_name}`: {err}"))
+                }
+            };
+            if record.allowed_domains.is_empty() {
+                return Err(format!(
+                    "the secret `{secret_name}` has no allowed host, so it cannot be sent anywhere"
+                ));
+            }
+            if record.require_per_use_approval {
+                return Err(format!(
+                    "the secret `{secret_name}` needs your approval for each use, and plugins \
+                     cannot ask for it yet"
+                ));
+            }
+            check_secret_lease(&shared, caller, secret_name, &format!("plugin:{plugin_id}"))?;
+            let policy = SecretSinkPolicy {
+                allowed_domains: record.allowed_domains.clone(),
+                ..SecretSinkPolicy::default()
+            };
+            let vault_name = bot_secret_vault_name(secret_name);
+            let session_id = caller.session_id.clone();
+            // Minting reads the store (the Keychain may block): keep it off the async workers.
+            let minted = tokio::task::spawn_blocking(move || {
+                leases.mint_lease(&session_id, &vault_name, policy, PLUGIN_SECRET_LEASE_TTL)
+            })
+            .await
+            .map_err(|err| format!("the secret `{secret_name}` is not available: {err}"))?
+            .map_err(|err| format!("the secret `{secret_name}` is not available: {err}"))?;
+            tracing::info!(
+                plugin = %plugin_id,
+                secret = %secret_name,
+                session_id = %caller.session_id,
+                "logic plugin leased a Bot secret for a tool call"
+            );
+            Ok(minted.as_str().to_owned())
+        })
+    }
+
+    fn revoke(&self, placeholder: &str) {
+        if let Some(leases) = self.shared.upgrade().and_then(|s| s.leases.clone()) {
+            leases.revoke_lease(placeholder);
+        }
     }
 }
 
