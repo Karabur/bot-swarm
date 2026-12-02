@@ -12,8 +12,10 @@ use crate::trusted_ui::ssh_keys_window::open_or_focus_ssh_keys_window;
 use crate::trusted_ui::TRUSTED_WINDOW_AUDIT;
 use crate::window_manager::open_or_recreate_main_skin_window;
 use bs_plugins::{ExtensionKind, OverlayResolver};
-use bs_proto::{BotState, WorldSnapshot};
+use bs_proto::{BotState, SessionId, SessionKind, SessionState, WorldSnapshot};
 use std::fs;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
@@ -32,6 +34,68 @@ const MENU_ID_VERSION: &str = "tray_version";
 const MENU_ID_RESTART_UPDATE: &str = "tray_restart_to_update";
 const TRAY_ID: &str = "bot-swarm-tray";
 const SKIN_SWITCH_PREFIX: &str = "skin_switch:";
+/// How long the second *Quit* click is accepted after the first one armed it.
+const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(15);
+/// How long Quit waits for running sessions to stop.
+const QUIT_CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Set by a first *Quit* click while tasks run; a second click before it passes quits.
+static QUIT_ARMED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn quit_armed() -> bool {
+    QUIT_ARMED_UNTIL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some_and(|until| Instant::now() < until)
+}
+
+/// Sessions that are still running (not finished).
+pub fn active_sessions(snapshot: &WorldSnapshot) -> Vec<(SessionId, SessionKind)> {
+    snapshot
+        .sessions
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.state,
+                SessionState::Queued
+                    | SessionState::Thinking
+                    | SessionState::Acting
+                    | SessionState::WaitingInput
+            )
+        })
+        .map(|s| (s.id.clone(), s.kind))
+        .collect()
+}
+
+/// Running `task` and `automation` sessions: Quit asks before it stops them.
+pub fn running_background_count(snapshot: &WorldSnapshot) -> usize {
+    active_sessions(snapshot)
+        .iter()
+        .filter(|(_, kind)| matches!(kind, SessionKind::Task | SessionKind::Automation))
+        .count()
+}
+
+/// Label of the *Quit* item.
+pub fn quit_label(running_background: usize, armed: bool) -> String {
+    if armed && running_background > 0 {
+        format!(
+            "Quit Bot Swarm — click again to stop {running_background} running task{}",
+            if running_background == 1 { "" } else { "s" }
+        )
+    } else {
+        "Quit Bot Swarm".to_owned()
+    }
+}
+
+/// Short text next to the tray icon (macOS): empty when idle.
+pub const fn tray_title_for_status(status: TrayAggregateStatus) -> &'static str {
+    match status {
+        TrayAggregateStatus::Idle => "",
+        TrayAggregateStatus::Working => "…",
+        TrayAggregateStatus::NeedsAttention => "!",
+        TrayAggregateStatus::Paused => "‖",
+    }
+}
 
 /// Aggregate swarm status displayed in the native system tray tooltip/badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +287,9 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
     let access_item = MenuItemBuilder::with_id(MENU_ID_ACCESS, "Access & Security…").build(app)?;
     let audit_item = MenuItemBuilder::with_id(MENU_ID_AUDIT, "View Audit Log").build(app)?;
     let settings_item = MenuItemBuilder::with_id(MENU_ID_SETTINGS, "Settings…").build(app)?;
-    let quit_item = MenuItemBuilder::with_id(MENU_ID_QUIT, "Quit Bot Swarm").build(app)?;
+    let running = running_background_count(&state.world_hub.snapshot());
+    let quit_item =
+        MenuItemBuilder::with_id(MENU_ID_QUIT, quit_label(running, quit_armed())).build(app)?;
 
     let mut menu = MenuBuilder::new(app).item(&version_item);
     if let Some(restart_item) = &restart_item {
@@ -268,8 +334,26 @@ pub fn setup_system_tray(app: &AppHandle, state: &DesktopHostState) -> Result<()
         builder = builder.icon(icon.clone());
     }
 
-    builder.build(app)?;
+    let tray = builder.build(app)?;
+    let _ = tray.set_title(Some(tray_title_for_status(status)));
     Ok(())
+}
+
+/// Updates the tray tooltip and title when the aggregate status changes. Called for World
+/// Graph changes; cheap when nothing changed.
+pub fn refresh_tray_status(app: &AppHandle, last: &mut Option<TrayAggregateStatus>) {
+    let Some(state) = app.try_state::<DesktopHostState>() else {
+        return;
+    };
+    let status = compute_tray_status(&state.world_hub.snapshot(), state.is_paused());
+    if *last == Some(status) {
+        return;
+    }
+    *last = Some(status);
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tray_tooltip(status, pending_update(app).as_ref())));
+        let _ = tray.set_title(Some(tray_title_for_status(status)));
+    }
 }
 
 /// Rebuilds the tray menu and tooltip from current pause and live update state.
@@ -288,6 +372,7 @@ pub fn refresh_tray(app: &AppHandle) {
     }
     let status = compute_tray_status(&state.world_hub.snapshot(), state.is_paused());
     let _ = tray.set_tooltip(Some(tray_tooltip(status, pending_update(app).as_ref())));
+    let _ = tray.set_title(Some(tray_title_for_status(status)));
 }
 
 fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
@@ -378,7 +463,32 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
     }
 
     if menu_id == MENU_ID_QUIT {
-        app.exit(0);
+        let snapshot = state.world_hub.snapshot();
+        if running_background_count(&snapshot) > 0 && !quit_armed() {
+            // Tasks are running: the first click only arms Quit and says what it would stop.
+            *QUIT_ARMED_UNTIL.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(Instant::now() + QUIT_CONFIRM_WINDOW);
+            refresh_tray(app);
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(QUIT_CONFIRM_WINDOW).await;
+                refresh_tray(&app_handle);
+            });
+            return;
+        }
+        // Stop every running session so it is recorded as cancelled, not interrupted.
+        let sessions = active_sessions(&snapshot);
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let host = app_handle.state::<DesktopHostState>();
+            let cancels = sessions
+                .iter()
+                .map(|(id, _)| host.scheduler.cancel_session(id));
+            let _ =
+                tokio::time::timeout(QUIT_CANCEL_TIMEOUT, futures_util::future::join_all(cancels))
+                    .await;
+            app_handle.exit(0);
+        });
     }
 }
 
@@ -405,6 +515,25 @@ fn open_or_focus_audit_window(app: &AppHandle) -> Result<()> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn quit_label_names_the_running_tasks_only_when_armed() {
+        assert_eq!(quit_label(0, true), "Quit Bot Swarm");
+        assert_eq!(quit_label(2, false), "Quit Bot Swarm");
+        assert_eq!(
+            quit_label(1, true),
+            "Quit Bot Swarm — click again to stop 1 running task"
+        );
+        assert_eq!(
+            quit_label(3, true),
+            "Quit Bot Swarm — click again to stop 3 running tasks"
+        );
+        assert_eq!(tray_title_for_status(TrayAggregateStatus::Idle), "");
+        assert_eq!(
+            tray_title_for_status(TrayAggregateStatus::NeedsAttention),
+            "!"
+        );
+    }
 
     #[test]
     fn tooltip_and_label_mention_pending_build() {

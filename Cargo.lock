@@ -461,6 +461,7 @@ dependencies = [
  "bs-security",
  "bs-storage",
  "bs-vault",
+ "futures-util",
  "http",
  "serde",
  "serde_json",

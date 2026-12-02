@@ -49,6 +49,8 @@
 
 ## Task `T6.3`: Native OS System Tray Safe-Mode Menu (`apps/bs-desktop`)
 
+> **Status (2026-12-02).** The tray tooltip and title (`…` working, `!` needs attention, `‖` paused) follow World Graph changes without the WebView. *Quit* asks first when `task` or `automation` sessions run: the first click changes its label to say how many would stop, and a second click within 15 s cancels every running session (3 s limit) and quits. There is no native dialog plugin, so the confirmation is in the menu. The broken-skin smoke test is not automated.
+
 - **Depends On:** `T5.4`, `T6.1`
 - **Files to Create:**
   - `apps/bs-desktop/src/tray.rs`
