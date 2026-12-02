@@ -181,6 +181,8 @@ pub struct SandboxedChild {
     child: Child,
     stdout: Option<ScrubbedReader<ChildStdout>>,
     stderr: Option<ScrubbedReader<ChildStderr>>,
+    /// Resources that must outlive the child (e.g. a per-run `nono` profile file).
+    keep_alive: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl SandboxedChild {
@@ -198,7 +200,13 @@ impl SandboxedChild {
             child,
             stdout,
             stderr,
+            keep_alive: Vec::new(),
         }
+    }
+
+    /// Keeps `resource` alive until this handle is dropped (after the child is waited on).
+    pub fn keep_alive(&mut self, resource: Box<dyn std::any::Any + Send + Sync>) {
+        self.keep_alive.push(resource);
     }
 
     /// Returns the OS process ID if the child has not yet been reaped.

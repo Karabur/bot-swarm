@@ -104,7 +104,29 @@ pub struct SandboxInvocation {
     pub generated_sbpl: Option<String>,
     /// Generated Linux Landlock ruleset spec when using [`KernelSandboxBackend::LinuxLandlock`].
     pub generated_landlock: Option<LandlockRulesetSpec>,
+    /// Per-run `nono` profile (written to disk at spawn time and passed via `--profile`).
+    pub nono_profile: Option<NonoRunProfile>,
 }
+
+/// Per-run `nono` profile carrying the [`SandboxSpec::denied_paths`] deny list.
+///
+/// `nono` CLI flags can only *grant* access, so a denied path inside a granted directory (for
+/// example a `.ssh` folder inside a task worktree) would stay readable. A profile's
+/// `filesystem.deny` list closes that gap: on macOS nono emits Seatbelt deny rules that win over
+/// every grant; on Linux nono refuses to start when a deny overlaps a grant (fail closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonoRunProfile {
+    /// Where [`KernelSandboxRunner`] writes the profile (mode `0600`) before spawning `nono`.
+    pub path: PathBuf,
+    /// Profile JSON: `extends: "default"` plus `filesystem.deny`.
+    pub json: serde_json::Value,
+}
+
+/// Name of the base `nono` profile every generated run profile extends.
+///
+/// `nono run` without `--profile` resolves the same `default` groups, so extending it keeps
+/// nono's built-in protections (credential, keychain, browser data, shell history denials).
+pub const NONO_BASE_PROFILE: &str = "default";
 
 /// OS-kernel sandbox runner implementing [`SandboxRunner`].
 ///
@@ -116,28 +138,48 @@ pub struct SandboxInvocation {
 #[derive(Debug, Clone)]
 pub struct KernelSandboxRunner {
     backend: KernelSandboxBackend,
+    /// Private directory for per-run `nono` profiles (always denied inside the sandbox).
+    nono_profile_dir: PathBuf,
+}
+
+/// Default directory for per-run `nono` profiles when the caller does not set one.
+pub fn default_nono_profile_dir() -> PathBuf {
+    std::env::temp_dir().join("bot-swarm-nono-profiles")
 }
 
 impl KernelSandboxRunner {
     /// Creates a runner backed by an explicit [`KernelSandboxBackend`].
     pub fn with_backend(backend: KernelSandboxBackend) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            nono_profile_dir: default_nono_profile_dir(),
+        }
+    }
+
+    /// Stores per-run `nono` profiles in `dir` (created `0700` on first spawn).
+    ///
+    /// Use a directory that no sandboxed agent can write, e.g. under `~/.bot-swarm`. The
+    /// directory is also added to every run's deny list.
+    pub fn with_nono_profile_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.nono_profile_dir = dir.into();
+        self
+    }
+
+    /// Directory that holds per-run `nono` profiles.
+    pub fn nono_profile_dir(&self) -> &Path {
+        &self.nono_profile_dir
     }
 
     /// Creates a runner wrapping an external `nono` binary path.
     pub fn nono_cli(binary_path: impl Into<PathBuf>) -> Self {
-        Self {
-            backend: KernelSandboxBackend::NonoCli {
-                binary_path: binary_path.into(),
-            },
-        }
+        Self::with_backend(KernelSandboxBackend::NonoCli {
+            binary_path: binary_path.into(),
+        })
     }
 
     /// Creates a Linux Landlock runner with an explicit [`LinuxLandlockDriver`].
     pub fn linux_landlock(driver: LinuxLandlockDriver) -> Self {
-        Self {
-            backend: KernelSandboxBackend::LinuxLandlock { driver },
-        }
+        Self::with_backend(KernelSandboxBackend::LinuxLandlock { driver })
     }
 
     /// Creates a Linux Landlock runner backed by `nono` CLI.
@@ -168,9 +210,9 @@ impl KernelSandboxRunner {
                 sandbox_exec_path.display().to_string(),
             ));
         }
-        Ok(Self {
-            backend: KernelSandboxBackend::MacOsSeatbelt { sandbox_exec_path },
-        })
+        Ok(Self::with_backend(KernelSandboxBackend::MacOsSeatbelt {
+            sandbox_exec_path,
+        }))
     }
 
     /// Auto-detects the best available kernel sandbox backend on the host.
@@ -202,11 +244,9 @@ impl KernelSandboxRunner {
             {
                 let seatbelt = PathBuf::from(MACOS_SANDBOX_EXEC_PATH);
                 if seatbelt.exists() {
-                    return Ok(Self {
-                        backend: KernelSandboxBackend::MacOsSeatbelt {
-                            sandbox_exec_path: seatbelt,
-                        },
-                    });
+                    return Ok(Self::with_backend(KernelSandboxBackend::MacOsSeatbelt {
+                        sandbox_exec_path: seatbelt,
+                    }));
                 }
             }
 
@@ -233,7 +273,9 @@ impl KernelSandboxRunner {
 
         match &self.backend {
             KernelSandboxBackend::NonoCli { binary_path } => {
-                let nono_args = build_nono_cli_args(spec, &canonical_cwd, program, args)?;
+                let profile = self.nono_run_profile(spec)?;
+                let nono_args =
+                    build_nono_cli_args(spec, &canonical_cwd, program, args, Some(&profile.path))?;
                 Ok(SandboxInvocation {
                     executable: binary_path.clone(),
                     args: nono_args,
@@ -241,6 +283,7 @@ impl KernelSandboxRunner {
                     env: spec.env.clone(),
                     generated_sbpl: None,
                     generated_landlock: None,
+                    nono_profile: Some(profile),
                 })
             }
             #[cfg(target_os = "macos")]
@@ -259,18 +302,27 @@ impl KernelSandboxRunner {
                     env: spec.env.clone(),
                     generated_sbpl: Some(sbpl),
                     generated_landlock: None,
+                    nono_profile: None,
                 })
             }
             KernelSandboxBackend::LinuxLandlock { driver } => {
                 let ruleset = generate_landlock_ruleset_spec(spec)?;
-                let (executable, exec_args) = match driver {
-                    LinuxLandlockDriver::NonoCli { binary_path } => (
-                        binary_path.clone(),
-                        build_nono_cli_args(spec, &canonical_cwd, program, args)?,
-                    ),
+                let (executable, exec_args, nono_profile) = match driver {
+                    LinuxLandlockDriver::NonoCli { binary_path } => {
+                        let profile = self.nono_run_profile(spec)?;
+                        let nono_args = build_nono_cli_args(
+                            spec,
+                            &canonical_cwd,
+                            program,
+                            args,
+                            Some(&profile.path),
+                        )?;
+                        (binary_path.clone(), nono_args, Some(profile))
+                    }
                     LinuxLandlockDriver::Bubblewrap { binary_path } => (
                         binary_path.clone(),
                         build_bwrap_args(&ruleset, &canonical_cwd, program, args),
+                        None,
                     ),
                 };
 
@@ -281,10 +333,71 @@ impl KernelSandboxRunner {
                     env: spec.env.clone(),
                     generated_sbpl: None,
                     generated_landlock: Some(ruleset),
+                    nono_profile,
                 })
             }
         }
     }
+
+    /// Builds the per-run `nono` profile for `spec` at a fresh path in the profile directory.
+    fn nono_run_profile(&self, spec: &SandboxSpec) -> Result<NonoRunProfile, SandboxError> {
+        let profile_dir = canonicalize_best_effort(&self.nono_profile_dir);
+        let json = build_nono_profile(spec, std::slice::from_ref(&profile_dir))?;
+        let name = format!("run-{}.json", ulid::Ulid::new().to_string().to_lowercase());
+        Ok(NonoRunProfile {
+            path: profile_dir.join(name),
+            json,
+        })
+    }
+}
+
+/// Deletes a written per-run `nono` profile when the sandboxed child is dropped.
+#[derive(Debug)]
+struct NonoProfileFile(PathBuf);
+
+impl Drop for NonoProfileFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Writes `profile` with mode `0600` (`O_EXCL`) inside a `0700` directory owned by this user.
+async fn write_nono_profile(profile: &NonoRunProfile) -> Result<NonoProfileFile, SandboxError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tokio::io::AsyncWriteExt;
+
+    let dir = profile.path.parent().ok_or_else(|| {
+        SandboxError::InvalidSpec(format!(
+            "nono profile path `{}` has no parent directory",
+            profile.path.display()
+        ))
+    })?;
+    tokio::fs::create_dir_all(dir).await?;
+    let bytes = serde_json::to_vec_pretty(&profile.json)
+        .map_err(|e| SandboxError::InvalidSpec(format!("cannot encode nono profile: {e}")))?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&profile.path)
+        .await?;
+    let guard = NonoProfileFile(profile.path.clone());
+
+    // The directory must belong to us: another user who owns it could swap the profile.
+    let dir_meta = tokio::fs::metadata(dir).await?;
+    let file_meta = file.metadata().await?;
+    if dir_meta.uid() != file_meta.uid() {
+        return Err(SandboxError::InvalidSpec(format!(
+            "nono profile directory `{}` is owned by another user",
+            dir.display()
+        )));
+    }
+    if dir_meta.permissions().mode() & 0o077 != 0 {
+        tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
+    }
+    file.write_all(&bytes).await?;
+    file.flush().await?;
+    Ok(guard)
 }
 
 impl SandboxRunner for KernelSandboxRunner {
@@ -306,6 +419,10 @@ impl SandboxRunner for KernelSandboxRunner {
     ) -> BoxFuture<'a, Result<SandboxedChild, SandboxError>> {
         Box::pin(async move {
             let invocation = self.build_invocation(spec, program, args)?;
+            let profile_guard = match &invocation.nono_profile {
+                Some(profile) => Some(write_nono_profile(profile).await?),
+                None => None,
+            };
             let mut cmd = Command::new(&invocation.executable);
             cmd.args(&invocation.args)
                 .current_dir(&invocation.cwd)
@@ -338,7 +455,11 @@ impl SandboxRunner for KernelSandboxRunner {
                 source,
             })?;
 
-            Ok(SandboxedChild::from_child(child, scrubber))
+            let mut sandboxed = SandboxedChild::from_child(child, scrubber);
+            if let Some(guard) = profile_guard {
+                sandboxed.keep_alive(Box::new(guard));
+            }
+            Ok(sandboxed)
         })
     }
 }
@@ -500,12 +621,48 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxEr
     Ok(lines.join("\n"))
 }
 
+/// Builds the per-run `nono` profile JSON that enforces `spec.denied_paths`.
+///
+/// The profile extends [`NONO_BASE_PROFILE`] and lists every canonicalized denied path (plus
+/// `extra_denied`) under `filesystem.deny`. Grants stay on the command line
+/// ([`build_nono_cli_args`]); nono applies the deny list on top of them, so a denied path inside a
+/// granted directory stays unreadable and unwritable.
+pub fn build_nono_profile(
+    spec: &SandboxSpec,
+    extra_denied: &[PathBuf],
+) -> Result<serde_json::Value, SandboxError> {
+    let mut denied = BTreeSet::new();
+    for p in spec.denied_paths.iter().chain(extra_denied) {
+        validate_path_no_nul(p)?;
+        let resolved = resolve_against_cwd(&spec.cwd, p);
+        let text = resolved.to_str().ok_or_else(|| {
+            SandboxError::InvalidSpec(format!("non-UTF-8 denied path: {}", resolved.display()))
+        })?;
+        denied.insert(text.to_owned());
+    }
+    Ok(serde_json::json!({
+        "meta": {
+            "name": "bot-swarm-run",
+            "description": "Generated by Bot Swarm for one sandboxed run: nono default base plus the Bot Swarm deny list",
+        },
+        "extends": NONO_BASE_PROFILE,
+        "filesystem": {
+            "deny": denied.into_iter().collect::<Vec<_>>(),
+        },
+    }))
+}
+
 /// Constructs explicit `nono run ...` CLI arguments for a [`SandboxSpec`].
+///
+/// `profile_path` is the per-run profile from [`build_nono_profile`] (`--profile`); it carries the
+/// deny list, which nono has no CLI flag for. Pass `None` only for diagnostics: without it,
+/// `spec.denied_paths` inside granted paths are **not** enforced.
 pub fn build_nono_cli_args(
     spec: &SandboxSpec,
     canonical_cwd: &Path,
     program: &Path,
     args: &[String],
+    profile_path: Option<&Path>,
 ) -> Result<Vec<String>, SandboxError> {
     let canonical_denied: Vec<PathBuf> = spec
         .denied_paths
@@ -519,10 +676,16 @@ pub fn build_nono_cli_args(
         "--no-diagnostics".to_owned(),
         "--no-audit".to_owned(),
         "--no-rollback".to_owned(),
+    ];
+    if let Some(profile) = profile_path {
+        nono_args.push("--profile".to_owned());
+        nono_args.push(profile.to_string_lossy().into_owned());
+    }
+    nono_args.extend([
         "--allow-cwd".to_owned(),
         "--workdir".to_owned(),
         canonical_cwd.to_string_lossy().into_owned(),
-    ];
+    ]);
 
     if !spec.allow_network {
         nono_args.push("--block-net".to_owned());
@@ -1000,6 +1163,39 @@ mod tests {
             .any(|w| w == ["--allow", &canon_wt.to_string_lossy()]));
         assert!(!inv.args.iter().any(|a| a == &canon_vault.to_string_lossy()));
 
+        // The deny list travels in a per-run profile passed with `--profile`.
+        let profile = inv
+            .nono_profile
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("nono invocation must carry a run profile"))?;
+        assert!(inv
+            .args
+            .windows(2)
+            .any(|w| w == ["--profile", &profile.path.to_string_lossy()]));
+        assert!(profile
+            .path
+            .starts_with(canonicalize_best_effort(runner.nono_profile_dir())));
+        assert_eq!(profile.json["extends"], NONO_BASE_PROFILE);
+        let deny: Vec<String> = profile.json["filesystem"]["deny"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("filesystem.deny must be an array"))?
+            .iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+        assert!(deny.contains(&canon_vault.to_string_lossy().into_owned()));
+        assert!(
+            deny.contains(
+                &canonicalize_best_effort(runner.nono_profile_dir())
+                    .to_string_lossy()
+                    .into_owned()
+            ),
+            "the profile directory itself must be denied: {deny:?}"
+        );
+        assert!(
+            inv.args.iter().position(|a| a == "--profile")
+                < inv.args.iter().position(|a| a == "--")
+        );
+
         let sep = inv
             .args
             .iter()
@@ -1124,6 +1320,126 @@ mod tests {
         );
         assert!(!fake_bs_home.join("packages/local/pwn").exists());
 
+        Ok(())
+    }
+
+    /// Runs `runner` against a worktree that contains a fake `.ssh/id_rsa` and an `.env`
+    /// file, both on the deny list while the worktree itself is granted read+write.
+    ///
+    /// Returns `Ok(false)` when the host cannot apply a nested sandbox (the test then skips).
+    #[cfg(target_os = "macos")]
+    async fn assert_denied_paths_inside_grant_are_blocked(
+        runner: &KernelSandboxRunner,
+    ) -> Result<bool> {
+        let tmp = TempDir::new()?;
+        let worktree = tmp.path().join("worktree");
+        let fake_ssh = worktree.join(".ssh");
+        std::fs::create_dir_all(&fake_ssh)?;
+        std::fs::write(fake_ssh.join("id_rsa"), "PRIVATE KEY")?;
+        std::fs::write(worktree.join(".env"), "TOKEN=hunter2")?;
+        std::fs::write(worktree.join("README.md"), "readable")?;
+
+        let mut spec = SandboxSpec::new(&worktree);
+        spec.readable_paths.push(worktree.clone());
+        spec.writable_paths.push(worktree.clone());
+        spec.denied_paths.push(fake_ssh.clone());
+        spec.denied_paths.push(worktree.join(".env"));
+        let scrubber: Arc<dyn TextScrubber> = Arc::new(NoopScrubber);
+        let sh = |cmd: String| vec!["-c".to_owned(), cmd];
+
+        // 1. Allowed: read a granted file and write inside the granted worktree.
+        let allowed = runner
+            .run_captured(
+                &spec,
+                Path::new("/bin/sh"),
+                &sh(format!(
+                    "cat {wt}/README.md && echo ok > {wt}/hello.txt",
+                    wt = worktree.display()
+                )),
+                Arc::clone(&scrubber),
+            )
+            .await?;
+        if is_nested_seatbelt_eperm(&allowed) {
+            eprintln!(
+                "skipping live deny-list assertions: nested sandbox_apply EPERM ({})",
+                allowed.stderr.trim()
+            );
+            return Ok(false);
+        }
+        assert_eq!(
+            allowed.exit_code,
+            Some(0),
+            "allowed read/write must succeed, stderr={}",
+            allowed.stderr
+        );
+        assert!(allowed.stdout.contains("readable"));
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("hello.txt"))?.trim(),
+            "ok"
+        );
+
+        // 2. Denied inside the grant: the key, the directory listing, and the .env file.
+        for cmd in [
+            format!("cat {}/id_rsa", fake_ssh.display()),
+            format!("ls {}", fake_ssh.display()),
+            format!("cat {}/.env", worktree.display()),
+            format!("echo pwn > {}/id_rsa", fake_ssh.display()),
+        ] {
+            let out = runner
+                .run_captured(
+                    &spec,
+                    Path::new("/bin/sh"),
+                    &sh(cmd.clone()),
+                    Arc::clone(&scrubber),
+                )
+                .await?;
+            assert_ne!(
+                out.exit_code,
+                Some(0),
+                "`{cmd}` must fail, stdout={}",
+                out.stdout
+            );
+            assert!(
+                out.stderr.contains("Operation not permitted"),
+                "`{cmd}` must fail with a sandbox EPERM, stderr={}",
+                out.stderr
+            );
+            assert!(!out.stdout.contains("PRIVATE KEY") && !out.stdout.contains("hunter2"));
+        }
+        assert_eq!(
+            std::fs::read_to_string(fake_ssh.join("id_rsa"))?,
+            "PRIVATE KEY"
+        );
+        Ok(true)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn nono_enforces_denied_paths_inside_granted_worktree() -> Result<()> {
+        let Some(nono) = find_binary_in_path("nono")
+            .or_else(|| Some(PathBuf::from("/opt/homebrew/bin/nono")).filter(|p| p.is_file()))
+        else {
+            eprintln!("skipping: `nono` is not installed");
+            return Ok(());
+        };
+        let profiles = TempDir::new()?;
+        let runner = KernelSandboxRunner::nono_cli(nono).with_nono_profile_dir(profiles.path());
+        if assert_denied_paths_inside_grant_are_blocked(&runner).await? {
+            // Per-run profiles are removed once the child finishes.
+            let leftover = std::fs::read_dir(profiles.path())?.count();
+            assert_eq!(
+                leftover, 0,
+                "per-run nono profiles must be deleted after the run"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_enforces_denied_paths_inside_granted_worktree() -> Result<()> {
+        let runner = KernelSandboxRunner::macos_seatbelt()?;
+        assert_denied_paths_inside_grant_are_blocked(&runner).await?;
         Ok(())
     }
 
