@@ -166,6 +166,8 @@ export type WorldDelta =
       turn_id: string;
       channel: "assistant" | "thinking";
       text: string;
+      /** `true` for a streamed token delta that continues the previous chunk. */
+      continuation?: boolean;
     }
   | {
       type: "session_turn_finished";

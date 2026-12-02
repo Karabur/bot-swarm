@@ -3,7 +3,7 @@
 use crate::cli_runner::CliParseState;
 use crate::error::Result;
 use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
-use bs_proto::ActivityKind;
+use bs_proto::{ActivityKind, TokenUsage};
 use serde_json::Value;
 use std::path::Path;
 
@@ -55,6 +55,27 @@ pub fn parse_ndjson_line(line: &str, state: &mut CliParseState) -> Result<Vec<Ha
 
     let mut events = Vec::new();
     match val.get("type").and_then(|v| v.as_str()) {
+        Some("turn.completed") => {
+            // `input_tokens` includes `cached_input_tokens`; see `TokenUsage` for the
+            // normalized form.
+            if let Some(u) = val.get("usage").filter(|u| u.is_object()) {
+                let field = |key: &str| u.get(key).and_then(Value::as_u64).unwrap_or(0);
+                let cached = field("cached_input_tokens");
+                let usage = TokenUsage {
+                    input_tokens: field("input_tokens").saturating_sub(cached),
+                    output_tokens: field("output_tokens"),
+                    cache_read_tokens: cached,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: field("reasoning_output_tokens"),
+                };
+                if !usage.is_empty() {
+                    events.push(HarnessEvent::TokenUsage {
+                        model: state.model.clone(),
+                        usage,
+                    });
+                }
+            }
+        }
         Some("thread.started") => {
             if let Some(thread_id) = val.get("thread_id").and_then(|v| v.as_str()) {
                 state.external_session_id = Some(thread_id.to_owned());

@@ -923,6 +923,7 @@ impl HeadlessNodeRuntime {
                     progress: Some(0.0),
                     complexity: None,
                     dag_steps,
+                    token_usage: None,
                     created_at_ms: now_u64,
                     updated_at_ms: now_u64,
                 });

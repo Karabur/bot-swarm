@@ -560,6 +560,7 @@ impl GroupChatRouter {
                             progress: None,
                             complexity: None,
                             dag_steps: Vec::new(),
+                            token_usage: None,
                             created_at_ms: sess.created_at_ms.max(0) as u64,
                             updated_at_ms: now_ms.max(0) as u64,
                         });

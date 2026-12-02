@@ -36,6 +36,9 @@ pub use repos::{
     GRANT_SCOPE_BOT, GRANT_SCOPE_GLOBAL, GRANT_SCOPE_ONCE, GRANT_SCOPE_PROJECT,
     GRANT_SCOPE_SESSION,
 };
+pub use repos::{
+    NewTokenUsage, TokenUsageQuery, TokenUsageRecord, TokenUsageRepo, TokenUsageTotal,
+};
 pub use workspace_layout::{
     init_bot_workspace, load_bot_context, AppPaths, BotContext, BotWorkspacePaths, ProjectBacking,
     ProjectPaths,

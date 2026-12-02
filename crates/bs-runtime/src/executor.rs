@@ -16,9 +16,10 @@ use bs_harnesses::{
 };
 use bs_mcp::McpSessionPrincipal;
 use bs_proto::{
-    ActivityKind, BotId, ContextMountSpec, ProjectId, SessionId, SessionKind, TriggerProvenance,
+    ActivityKind, BotId, ContextMountSpec, ProjectId, SessionId, SessionKind, TokenUsage,
+    TriggerProvenance,
 };
-use bs_storage::{BotRecord, NewSessionEvent, StoredTrustStatus};
+use bs_storage::{BotRecord, NewSessionEvent, NewTokenUsage, StoredTrustStatus};
 use bs_vault::{SecretScrubber, SecretSinkPolicy};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -257,7 +258,11 @@ async fn run_turn(
         let forwarder = tokio::spawn(forward_events(
             Arc::clone(&shared),
             ctx.events.clone(),
-            harness.clone(),
+            UsageScope {
+                harness: harness.clone(),
+                bot_id: request.principal.bot_id.clone(),
+                project_id: request.principal.project_id.clone(),
+            },
             events_rx,
         ));
 
@@ -1031,18 +1036,65 @@ async fn previous_external_session(
         })
 }
 
+/// Labels that token usage of one turn is stored under.
+struct UsageScope {
+    harness: String,
+    bot_id: Option<BotId>,
+    project_id: Option<ProjectId>,
+}
+
 /// Maps [`HarnessEvent`]s to World Graph deltas; returns the external session ID if one was
 /// announced (and persists it for `--resume` on the next turn).
+///
+/// Streamed text deltas go out as continuation chunks. The whole `AssistantMessage` that ends a
+/// streamed message repeats its text, so it is not sent again. Token usage updates the
+/// session's live total at once and is stored per model when the harness run ends.
 async fn forward_events(
     shared: Arc<RuntimeShared>,
     sink: SessionEventSink,
-    harness: String,
+    scope: UsageScope,
     mut rx: mpsc::Receiver<HarnessEvent>,
 ) -> Option<String> {
     let mut external_id: Option<String> = None;
+    // Assistant text streamed as deltas since the current streamed message began.
+    let mut streamed_text: Option<String> = None;
+    let mut thinking_open = false;
+    let mut usage_by_model: Vec<(Option<String>, TokenUsage)> = Vec::new();
     while let Some(event) = rx.recv().await {
         match event {
-            HarnessEvent::AssistantMessage(text) => sink.assistant_text(&text),
+            HarnessEvent::AssistantTextDelta(text) => {
+                sink.assistant_delta(&text, streamed_text.is_some());
+                streamed_text
+                    .get_or_insert_with(String::new)
+                    .push_str(&text);
+                continue;
+            }
+            HarnessEvent::ThinkingTextDelta(text) => {
+                sink.thinking_delta(&text, thinking_open);
+                thinking_open = true;
+                continue;
+            }
+            HarnessEvent::TokenUsage { model, usage } => {
+                sink.token_usage(usage);
+                match usage_by_model.iter_mut().find(|(m, _)| *m == model) {
+                    Some((_, total)) => *total += usage,
+                    None => usage_by_model.push((model, usage)),
+                }
+                continue;
+            }
+            HarnessEvent::ExternalSessionId(id) => {
+                if external_id.as_deref() != Some(id.as_str()) {
+                    record_external_session(&shared, sink.session_id(), &scope.harness, &id).await;
+                    external_id = Some(id);
+                }
+                continue;
+            }
+            HarnessEvent::AssistantMessage(text) => {
+                let repeats_stream = streamed_text.as_deref() == Some(text.as_str());
+                if !repeats_stream {
+                    sink.assistant_text(&text);
+                }
+            }
             HarnessEvent::ThinkingDelta(text) => sink.thinking(&text),
             HarnessEvent::ToolStarted { activity_kind, .. } => sink.tool_started(activity_kind),
             HarnessEvent::ToolFinished { .. } => sink.tool_finished(),
@@ -1052,15 +1104,41 @@ async fn forward_events(
                 status,
             } => sink.subagent_finished(&subagent_id, status),
             HarnessEvent::PermissionPrompt { .. } => sink.activity(ActivityKind::WaitingHuman),
-            HarnessEvent::ExternalSessionId(id) => {
-                if external_id.as_deref() != Some(id.as_str()) {
-                    record_external_session(&shared, sink.session_id(), &harness, &id).await;
-                    external_id = Some(id);
-                }
-            }
+        }
+        // Every other event ends the streamed message.
+        streamed_text = None;
+        thinking_open = false;
+    }
+    record_token_usage(&shared, &sink, &scope, usage_by_model).await;
+    external_id
+}
+
+async fn record_token_usage(
+    shared: &RuntimeShared,
+    sink: &SessionEventSink,
+    scope: &UsageScope,
+    usage_by_model: Vec<(Option<String>, TokenUsage)>,
+) {
+    let repo = shared.db.token_usage();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for (model, usage) in usage_by_model {
+        if usage.is_empty() {
+            continue;
+        }
+        let entry = NewTokenUsage {
+            session_id: sink.session_id().clone(),
+            turn_id: sink.turn_id().to_owned(),
+            bot_id: scope.bot_id.clone(),
+            project_id: scope.project_id.clone(),
+            harness: scope.harness.clone(),
+            model,
+            usage,
+            created_at_ms: now_ms,
+        };
+        if let Err(err) = repo.record(&entry).await {
+            tracing::warn!(session_id = %entry.session_id, %err, "failed to store token usage");
         }
     }
-    external_id
 }
 
 async fn record_external_session(

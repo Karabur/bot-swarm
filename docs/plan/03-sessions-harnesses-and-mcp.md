@@ -149,6 +149,11 @@
 - **Verification:**
   - Integration test against a local mock SSE LLM server executing a 3-turn tool loop (`fs_read` -> `fs_edit` -> `exec` -> final answer) inside a `TempDir` sandbox and verifying emitted `HarnessEvent`s + scrubbed output.
   - `cargo test -p bs-harnesses`
+- **Status (2026-12-02): streaming and token usage done.**
+  - All four providers stream (`stream: true`; Gemini uses `streamGenerateContent?alt=sse`; OpenAI/Ollama ask for `stream_options.include_usage`). HTTP goes through `VaultHttpClient::send_streaming`, which resolves `{{BS_SECRET:...}}` like `send` and scrubs error bodies, headers and stream errors. `api_runner/streaming.rs` decodes SSE split at any byte, assembles tool calls from fragments, and sends scrubbed `AssistantTextDelta` / `ThinkingTextDelta` events while the reply arrives (a hold-back window catches secrets split across deltas). A reply that is not `text/event-stream` falls back to the buffered parsers.
+  - The run still ends with `AssistantMessage(final)`. The executor forwards deltas as `SessionOutputDelta { continuation: true }` chunks and skips the final message when it repeats the streamed text. Skins join continuation chunks with no separator.
+  - Token usage: `bs_proto::TokenUsage` (input excludes cache reads/writes; output includes reasoning). `HarnessEvent::TokenUsage { model, usage }` comes from every API response and from claude `result` (`modelUsage` per model) and codex `turn.completed`. The executor stores one row per turn and model in `token_usage` (migration `006_token_usage.sql`; read API `StorageDb::token_usage()`: `list_for_session`, `totals`, `session_totals`) and keeps a live total in `WorldSession.token_usage` (hydrated from storage on start).
+  - Not done: `agy` reports no usage and still sends its text deltas as whole `AssistantMessage`s; no cost (USD) tracking; no UI for usage beyond the World Graph field.
 
 ---
 

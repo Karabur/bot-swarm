@@ -1840,6 +1840,7 @@ fn session_record_to_world(
         progress: None,
         complexity: None,
         dag_steps: Vec::new(),
+        token_usage: None,
         created_at_ms: rec.created_at_ms.max(0) as u64,
         updated_at_ms: rec.updated_at_ms.max(0) as u64,
     }
