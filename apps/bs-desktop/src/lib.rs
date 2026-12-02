@@ -455,19 +455,33 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                         == Some(bs_core::EnvEvent::PowerOnBattery);
                     #[cfg(not(target_os = "macos"))]
                     let mut on_battery = false;
-                    // The skin registers its listener after it loads; tell it the state then.
+                    // The skin registers its listener after it loads; the first value goes out
+                    // after a short wait, then on every change of the target rate.
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                    window_manager::emit_power_throttle(&throttle_app, on_battery, false, 0);
+                    let mut last_fps: Option<u8> = None;
+                    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
                     loop {
-                        match os_rx.recv().await {
-                            Ok(bs_core::EnvEvent::PowerOnBattery) => on_battery = true,
-                            Ok(bs_core::EnvEvent::PowerAcConnected) => on_battery = false,
-                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                continue
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        tokio::select! {
+                            event = os_rx.recv() => match event {
+                                Ok(bs_core::EnvEvent::PowerOnBattery) => on_battery = true,
+                                Ok(bs_core::EnvEvent::PowerAcConnected) => on_battery = false,
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            },
+                            _ = ticker.tick() => {}
                         }
-                        window_manager::emit_power_throttle(&throttle_app, on_battery, false, 0);
+                        let occluded = window_manager::main_skin_occluded(&throttle_app);
+                        let idle = window_manager::user_idle_secs();
+                        let fps = window_manager::compute_target_fps(on_battery, occluded, idle);
+                        if last_fps != Some(fps) {
+                            last_fps = Some(fps);
+                            window_manager::emit_power_throttle(
+                                &throttle_app,
+                                on_battery,
+                                occluded,
+                                idle,
+                            );
+                        }
                     }
                 });
             }

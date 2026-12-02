@@ -123,6 +123,37 @@ pub const fn compute_target_fps(on_battery: bool, occluded: bool, idle_secs: u64
     }
 }
 
+/// Seconds since the last keyboard or mouse input in this login session (macOS); `0` elsewhere.
+pub fn user_idle_secs() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+        }
+        // kCGEventSourceStateCombinedSessionState = 0, kCGAnyInputEventType = !0.
+        // SAFETY: a pure query with constant arguments.
+        let secs = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
+        if secs.is_finite() && secs > 0.0 {
+            return secs as u64;
+        }
+        0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+/// Whether the main skin window cannot be seen: hidden, minimized, or not open. (Being covered
+/// by other windows is not detected.)
+pub fn main_skin_occluded(app: &AppHandle) -> bool {
+    match app.get_webview_window("main-skin") {
+        Some(win) => !win.is_visible().unwrap_or(true) || win.is_minimized().unwrap_or(false),
+        None => true,
+    }
+}
+
 /// Emits `"bs://power-throttle"` to `"main-skin"` if open.
 pub fn emit_power_throttle(
     app: &AppHandle,
@@ -346,6 +377,17 @@ pub fn open_or_recreate_main_skin_window(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn idle_time_query_returns_a_sane_value() {
+        // Under a year: the query works and is not a garbage value.
+        assert!(user_idle_secs() < 365 * 24 * 3600);
+        assert_eq!(
+            compute_target_fps(false, false, user_idle_secs().min(29)),
+            60
+        );
+    }
+
     use super::*;
 
     #[test]
