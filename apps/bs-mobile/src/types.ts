@@ -205,6 +205,15 @@ export interface PermissionDelta {
   removed_net: string[];
   added_fs: string[];
   removed_fs: string[];
+  /** New items in the ceiling of a sandbox extension, one plain line each. */
+  added_sandbox?: string[];
+  removed_sandbox?: string[];
+  /** Agent sessions that may call a logic plugin's tools (`*`, `bot:<id>`, `project:<id>`). */
+  added_agents?: string[];
+  removed_agents?: string[];
+  /** Bot secrets a logic plugin may lease during a tool call. */
+  added_secrets?: string[];
+  removed_secrets?: string[];
 }
 
 export interface RemotePendingChangeRequest {
