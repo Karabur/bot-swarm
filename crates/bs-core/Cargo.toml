@@ -39,9 +39,18 @@ ulid.workspace = true
 url.workspace = true
 walkdir.workspace = true
 
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation.workspace = true
+core-foundation-sys.workspace = true
+
 [dev-dependencies]
 anyhow.workspace = true
 bs-harnesses.workspace = true
 bs-mcp.workspace = true
 tempfile.workspace = true
 tower.workspace = true
+
+[[test]]
+name = "macos_events_main_thread"
+harness = false

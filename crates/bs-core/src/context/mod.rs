@@ -87,6 +87,11 @@ pub enum ContextError {
     #[error("invalid context argument: {0}")]
     InvalidArgument(String),
 
+    /// The mount's credential or connection could not be prepared (for example the vault
+    /// secret is missing or may not be sent to this host). The text is for the user.
+    #[error("context mount unavailable: {0}")]
+    Unavailable(String),
+
     /// Blocking task join failure.
     #[error("blocking task join error: {0}")]
     TaskJoin(#[from] tokio::task::JoinError),
@@ -253,6 +258,25 @@ impl ProjectContextManager {
         Ok(())
     }
 
+    /// Removes every mount of `project_id` (for example when its `project.toml` is no longer
+    /// trusted). Returns `true` when the project was registered.
+    pub fn unregister_project(&self, project_id: &ProjectId) -> bool {
+        let mut guard = self
+            .projects
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(project_id).is_some()
+    }
+
+    /// Whether `project_id` has registered mounts.
+    pub fn is_registered(&self, project_id: &ProjectId) -> bool {
+        let guard = self
+            .projects
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.contains_key(project_id)
+    }
+
     /// Lists configured mount summaries for `project_id`.
     pub fn list_mounts(
         &self,
@@ -298,6 +322,20 @@ impl ProjectContextManager {
         all_hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.uri.cmp(&b.uri)));
         all_hits.truncate(limit);
         Ok(all_hits)
+    }
+
+    /// Searches one mount of `project_id` after verifying `PolicyGate`.
+    pub async fn search_mount(
+        &self,
+        ctx: &PolicyCheckContext,
+        project_id: &ProjectId,
+        mount_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ContextSearchHit>, ContextError> {
+        let conn = self.find_connector(project_id, mount_id)?;
+        self.enforce(ctx, conn.kind(), false, query)?;
+        conn.search(query, limit).await
     }
 
     /// Reads an item from `mount_id` after verifying `PolicyGate`.

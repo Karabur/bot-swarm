@@ -15,6 +15,8 @@
 //! - [`CoreRuntimeMcpBackend`]: the Core MCP tools mapped onto Core services, served over the
 //!   embedded Unix-socket MCP server.
 //! - Startup recovery of sessions interrupted by a restart ([`AgentRuntime::start`]).
+//! - [`ProjectContext`]: the `[[context]]` mounts of trusted Projects behind the `context.*`
+//!   tools, with vault-backed credentials for remote mounts.
 //! - Deterministic workflow runs ([`workflows`]): the executor runs the workflow engine for
 //!   sessions bound to a workflow, and [`start_workflow_run`] starts one.
 //! - [`ConfigTrustMonitor`]: watches pinned `bot.toml` / `project.toml` files and moves a
@@ -26,6 +28,7 @@ pub mod config;
 pub mod config_watch;
 pub mod executor;
 pub mod mcp_backend;
+pub mod project_context;
 pub mod providers;
 pub mod runtime;
 pub mod sandbox_policy;
@@ -33,6 +36,7 @@ pub mod secret_admin;
 pub mod security_host;
 mod session_security;
 pub mod ssh_broker;
+pub mod trigger_host;
 mod workflow_tools;
 pub mod workflows;
 
@@ -42,6 +46,9 @@ pub use config_watch::{
 };
 pub use executor::{HarnessSessionExecutor, HARNESS_SESSION_EVENT_ROLE};
 pub use mcp_backend::CoreRuntimeMcpBackend;
+pub use project_context::{
+    ContextHit, ContextMountsView, ContextReadOutcome, ContextSearchOutcome, ProjectContext,
+};
 pub use providers::{
     CliCredential, ProviderAuth, ProviderAuthConfig, ProviderError, ProviderId, ProviderStatus,
     SignInEvent, SignInMethod, SignInStep, StepSink,

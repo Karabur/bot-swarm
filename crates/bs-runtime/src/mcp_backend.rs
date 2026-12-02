@@ -631,34 +631,63 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
 
     fn context_list_mounts<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: ContextListMountsParams,
+        principal: &'a McpSessionPrincipal,
+        params: ContextListMountsParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("context.list_mounts") })
+        Box::pin(async move {
+            done(match self.shared() {
+                Ok(shared) => {
+                    Ok(crate::project_context::tool_list_mounts(shared, principal, params).await)
+                }
+                Err(err) => Err(err),
+            })
+        })
     }
 
     fn context_search<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: ContextSearchParams,
+        principal: &'a McpSessionPrincipal,
+        params: ContextSearchParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("context.search") })
+        Box::pin(async move {
+            done(match self.shared() {
+                Ok(shared) => {
+                    Ok(crate::project_context::tool_search(shared, principal, params).await)
+                }
+                Err(err) => Err(err),
+            })
+        })
     }
 
     fn context_read<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: ContextReadParams,
+        principal: &'a McpSessionPrincipal,
+        params: ContextReadParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("context.read") })
+        Box::pin(async move {
+            done(match self.shared() {
+                Ok(shared) => {
+                    Ok(crate::project_context::tool_read(shared, principal, params).await)
+                }
+                Err(err) => Err(err),
+            })
+        })
     }
 
     fn context_write_project_note<'a>(
         &'a self,
-        _principal: &'a McpSessionPrincipal,
-        _params: WriteProjectNoteParams,
+        principal: &'a McpSessionPrincipal,
+        params: WriteProjectNoteParams,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
-        Box::pin(async move { not_available("context.write_project_note") })
+        Box::pin(async move {
+            done(match self.shared() {
+                Ok(shared) => Ok(crate::project_context::tool_write_project_note(
+                    shared, principal, params,
+                )
+                .await),
+                Err(err) => Err(err),
+            })
+        })
     }
 
     fn workflow_define<'a>(

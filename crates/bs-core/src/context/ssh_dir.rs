@@ -188,6 +188,7 @@ pub struct OpenSshCliTransport {
     ssh_bin: PathBuf,
     sftp_bin: PathBuf,
     scrubber: Arc<SecretScrubber>,
+    identity_agent: Option<PathBuf>,
 }
 
 impl OpenSshCliTransport {
@@ -197,16 +198,40 @@ impl OpenSshCliTransport {
             ssh_bin: PathBuf::from("/usr/bin/ssh"),
             sftp_bin: PathBuf::from("/usr/bin/sftp"),
             scrubber,
+            identity_agent: None,
         }
     }
 
+    /// Authenticates only with the keys of the `ssh-agent` at `socket` (a Bot Swarm-owned
+    /// agent, see `bs_vault::SshAgentBroker`). The user's `ssh_config`, default key files and
+    /// own agent are not used. The private keys never touch the disk or the argument list.
+    pub fn with_identity_agent(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.identity_agent = Some(socket.into());
+        self
+    }
+
     fn base_ssh_args(&self, target: &SshTarget, for_sftp: bool) -> Vec<String> {
-        let mut args = vec![
+        let mut args = Vec::new();
+        if let Some(socket) = &self.identity_agent {
+            // No config files: no `IdentityFile`, `ProxyCommand` or agent of the user's.
+            args.push("-F".to_owned());
+            args.push("none".to_owned());
+            args.push("-o".to_owned());
+            args.push(format!("IdentityAgent={}", socket.display()));
+            // A named identity file stops ssh from adding the default `~/.ssh/id_*` keys.
+            // This one never exists, so only the agent's keys are offered.
+            args.push("-o".to_owned());
+            args.push(format!(
+                "IdentityFile={}",
+                socket.with_extension("no-identity").display()
+            ));
+        }
+        args.extend([
             "-o".to_owned(),
             "BatchMode=yes".to_owned(),
             "-o".to_owned(),
             "StrictHostKeyChecking=yes".to_owned(),
-        ];
+        ]);
         if let Some(kh) = &target.known_hosts_path {
             args.push("-o".to_owned());
             args.push(format!("UserKnownHostsFile={}", kh.display()));
@@ -741,6 +766,30 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use bs_vault::{InMemorySecretStore, SecretStore};
+
+    #[test]
+    fn identity_agent_replaces_the_users_ssh_config_and_keys() {
+        let target = SshTarget::new("staging.internal", "/srv", "ssh-key");
+        let plain = OpenSshCliTransport::new(Arc::new(SecretScrubber::empty()));
+        assert!(!plain
+            .base_ssh_args(&target, false)
+            .contains(&"-F".to_owned()));
+
+        let brokered = plain.with_identity_agent("/tmp/ctx-x/a.sock");
+        let args = brokered.base_ssh_args(&target, true);
+        let joined = args.join(" ");
+        assert!(joined.starts_with("-F none "), "{joined}");
+        assert!(
+            joined.contains("-o IdentityAgent=/tmp/ctx-x/a.sock"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("-o IdentityFile=/tmp/ctx-x/a.no-identity"),
+            "{joined}"
+        );
+        assert!(joined.contains("StrictHostKeyChecking=yes"), "{joined}");
+        assert!(joined.ends_with("-P 22"), "{joined}");
+    }
 
     #[tokio::test]
     async fn ssh_dir_list_read_search_scrubs_secrets_and_blocks_traversal_and_bad_host_keys(
