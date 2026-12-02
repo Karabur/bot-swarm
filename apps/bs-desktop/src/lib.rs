@@ -4,6 +4,7 @@
 //! `tray`, and `trusted_ui`) are cleanly decoupled so they can be thoroughly tested without
 //! opening an OS GUI window.
 
+pub mod access_commands;
 pub mod error;
 pub mod hit_test;
 pub mod ipc_commands;
@@ -323,6 +324,15 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ssh_keys_commands::ssh_keys_list,
             ssh_keys_commands::ssh_keys_generate,
             ssh_keys_commands::ssh_keys_delete,
+            access_commands::access_view,
+            access_commands::access_resolve,
+            access_commands::access_grant_add,
+            access_commands::access_grant_revoke,
+            access_commands::security_settings_get,
+            access_commands::security_settings_set,
+            access_commands::github_tokens_list,
+            access_commands::github_token_set,
+            access_commands::github_token_delete,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main-skin" {
@@ -367,6 +377,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 tray::setup_system_tray(&app_handle, state.inner())?;
             }
             live_update::start(&app_handle);
+            // A new access request brings up the Access & Security window.
+            trusted_ui::access_window::spawn_pending_request_watcher(&app_handle);
 
             let _poller =
                 hit_test::spawn_cursor_hit_test_poller(app_handle.clone(), hit_test_state.clone());

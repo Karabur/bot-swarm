@@ -4,6 +4,7 @@ use crate::error::{DesktopError, Result};
 use crate::ipc_commands::skin_activate_impl;
 use crate::live_update::{self, LiveUpdateState, PendingUpdate};
 use crate::state::{DesktopHostState, DEFAULT_SKIN_ID};
+use crate::trusted_ui::access_window::open_or_focus_access_window;
 use crate::trusted_ui::palette_window::open_or_focus_palette_window;
 use crate::trusted_ui::providers_window::open_or_focus_providers_window;
 use crate::trusted_ui::settings_window::open_or_focus_settings_window;
@@ -24,6 +25,7 @@ const MENU_ID_PAUSE: &str = "tray_toggle_pause";
 const MENU_ID_AUDIT: &str = "tray_audit_log";
 const MENU_ID_PROVIDERS: &str = "tray_providers";
 const MENU_ID_SSH_KEYS: &str = "tray_ssh_keys";
+const MENU_ID_ACCESS: &str = "tray_access";
 const MENU_ID_SETTINGS: &str = "tray_settings";
 const MENU_ID_QUIT: &str = "tray_quit";
 const MENU_ID_VERSION: &str = "tray_version";
@@ -218,6 +220,7 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
     let providers_item =
         MenuItemBuilder::with_id(MENU_ID_PROVIDERS, "Providers & Sign-in…").build(app)?;
     let ssh_keys_item = MenuItemBuilder::with_id(MENU_ID_SSH_KEYS, "SSH Keys…").build(app)?;
+    let access_item = MenuItemBuilder::with_id(MENU_ID_ACCESS, "Access & Security…").build(app)?;
     let audit_item = MenuItemBuilder::with_id(MENU_ID_AUDIT, "View Audit Log").build(app)?;
     let settings_item = MenuItemBuilder::with_id(MENU_ID_SETTINGS, "Settings…").build(app)?;
     let quit_item = MenuItemBuilder::with_id(MENU_ID_QUIT, "Quit Bot Swarm").build(app)?;
@@ -232,6 +235,7 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
         .item(&palette_item)
         .item(&providers_item)
         .item(&ssh_keys_item)
+        .item(&access_item)
         .separator()
         .item(&skin_submenu)
         .item(&rollback_item)
@@ -352,6 +356,13 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
     if menu_id == MENU_ID_SSH_KEYS {
         if let Err(err) = open_or_focus_ssh_keys_window(app) {
             tracing::warn!(error = %err, "could not open the SSH Keys window");
+        }
+        return;
+    }
+
+    if menu_id == MENU_ID_ACCESS {
+        if let Err(err) = open_or_focus_access_window(app) {
+            tracing::warn!(error = %err, "could not open the Access & Security window");
         }
         return;
     }

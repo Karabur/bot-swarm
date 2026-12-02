@@ -1,5 +1,6 @@
 //! Unspoofable Core-owned trusted UI windows (`core-approval`, `core-palette`, TouchID) (`T6.4`).
 
+pub mod access_window;
 pub mod approval_window;
 pub mod palette_window;
 pub mod providers_window;
@@ -25,6 +26,9 @@ pub const TRUSTED_WINDOW_PROVIDERS: &str = "core-providers";
 /// Trusted window label for the Core SSH Keys window.
 pub const TRUSTED_WINDOW_SSH_KEYS: &str = "core-ssh-keys";
 
+/// Trusted window label for the Core Access & Security window.
+pub const TRUSTED_WINDOW_ACCESS: &str = "core-access";
+
 /// Compiled-in approval UI HTML (never overridable by `packages/local/`).
 pub const APPROVAL_HTML: &str = include_str!("../../trusted-assets/approval.html");
 /// Compiled-in command palette HTML (never overridable by `packages/local/`).
@@ -42,6 +46,9 @@ pub const PROVIDERS_HTML: &str = include_str!("../../trusted-assets/providers.ht
 /// Compiled-in SSH Keys HTML (never overridable by `packages/local/`).
 pub const SSH_KEYS_HTML: &str = include_str!("../../trusted-assets/ssh-keys.html");
 
+/// Compiled-in Access & Security HTML (never overridable by `packages/local/`).
+pub const ACCESS_HTML: &str = include_str!("../../trusted-assets/access.html");
+
 /// `true` for every Core-owned trusted window label.
 pub fn is_trusted_window_label(label: &str) -> bool {
     matches!(
@@ -52,6 +59,7 @@ pub fn is_trusted_window_label(label: &str) -> bool {
             | TRUSTED_WINDOW_PROVIDERS
             | TRUSTED_WINDOW_SETTINGS
             | TRUSTED_WINDOW_SSH_KEYS
+            | TRUSTED_WINDOW_ACCESS
     )
 }
 
@@ -97,13 +105,20 @@ pub fn resolve_trusted_asset(rel_path: &str, window_label: &str) -> Result<SkinA
             csp: TRUSTED_CORE_CSP,
             body: SSH_KEYS_HTML.as_bytes().to_vec(),
         }),
+        (TRUSTED_WINDOW_ACCESS, "" | "index.html" | "access.html") => Ok(SkinAssetResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            csp: TRUSTED_CORE_CSP,
+            body: ACCESS_HTML.as_bytes().to_vec(),
+        }),
         (
             TRUSTED_WINDOW_APPROVAL
             | TRUSTED_WINDOW_PALETTE
             | TRUSTED_WINDOW_AUDIT
             | TRUSTED_WINDOW_PROVIDERS
             | TRUSTED_WINDOW_SETTINGS
-            | TRUSTED_WINDOW_SSH_KEYS,
+            | TRUSTED_WINDOW_SSH_KEYS
+            | TRUSTED_WINDOW_ACCESS,
             other,
         ) => Err(DesktopError::NotFound(format!(
             "trusted core asset `{other}` not found"
@@ -180,6 +195,33 @@ mod tests {
             .expect_err("main-skin must not load the SSH Keys window");
         assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
         let err = resolve_trusted_asset("ssh-keys.html", TRUSTED_WINDOW_SETTINGS)
+            .expect_err("each trusted window only loads its own page");
+        assert!(matches!(err, DesktopError::NotFound(_)));
+
+        let access = resolve_trusted_asset("access.html", TRUSTED_WINDOW_ACCESS)
+            .expect("core-access must load embedded access.html");
+        let access_html = String::from_utf8_lossy(&access.body);
+        for command in [
+            "access_view",
+            "access_resolve",
+            "access_grant_add",
+            "access_grant_revoke",
+            "security_settings_get",
+            "security_settings_set",
+            "github_tokens_list",
+            "github_token_set",
+            "github_token_delete",
+        ] {
+            assert!(access_html.contains(command), "{command}");
+        }
+        assert!(!access_html.contains("http://") && !access_html.contains("https://"));
+        assert!(!access_html.contains("<script src"));
+        // The Bot's reason is untrusted text. The page never builds HTML from data.
+        assert!(!access_html.contains("innerHTML"));
+        let err = resolve_trusted_asset("access.html", "main-skin")
+            .expect_err("main-skin must not load the Access & Security window");
+        assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
+        let err = resolve_trusted_asset("access.html", TRUSTED_WINDOW_SSH_KEYS)
             .expect_err("each trusted window only loads its own page");
         assert!(matches!(err, DesktopError::NotFound(_)));
 

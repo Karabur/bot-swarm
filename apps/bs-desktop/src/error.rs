@@ -67,6 +67,11 @@ pub enum DesktopError {
     #[error("no secret store is available on this computer")]
     SecretStoreUnavailable,
 
+    /// The access layer refused a request, a grant or a setting. The text is a full sentence
+    /// for the user.
+    #[error("{0}")]
+    Access(String),
+
     /// Tauri runtime or window management error.
     #[error("tauri error: {0}")]
     Tauri(String),

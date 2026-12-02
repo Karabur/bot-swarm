@@ -9,7 +9,7 @@ use crate::ipc_commands::{now_ms_i64, IpcCaller};
 use crate::state::DesktopHostState;
 use crate::trusted_ui::TRUSTED_WINDOW_SSH_KEYS;
 use bs_proto::ProjectId;
-use bs_storage::{BotRecord, NewAuditLog, ProjectRecord};
+use bs_storage::{BotRecord, NewAuditLog, ProjectRecord, StorageDb};
 use bs_vault::{SshKeyInfo, SshKeyScope, SshKeyStore};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -156,7 +156,7 @@ fn key_store(state: &DesktopHostState) -> Result<Arc<SshKeyStore>> {
 }
 
 /// Runs a blocking key store call off the async worker threads.
-async fn blocking<T, F>(call: F) -> Result<T>
+pub(crate) async fn blocking<T, F>(call: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
@@ -167,9 +167,9 @@ where
 }
 
 /// The label of `scope`, or `NotFound` when its project or Bot is unknown.
-async fn known_scope_label(state: &DesktopHostState, scope: &SshKeyScope) -> Result<String> {
-    let projects = state.db.projects().list_projects().await?;
-    let bots = state.db.bots().list_all_bots().await?;
+pub(crate) async fn known_scope_label(db: &StorageDb, scope: &SshKeyScope) -> Result<String> {
+    let projects = db.projects().list_projects().await?;
+    let bots = db.bots().list_all_bots().await?;
     ssh_key_scopes(&projects, &bots)
         .into_iter()
         .find(|(known, _)| known == scope)
@@ -236,7 +236,7 @@ pub async fn ssh_keys_generate_impl(
 ) -> Result<SshKeyRow> {
     ensure_trusted_ssh_keys_caller(caller_window_label)?;
     let keys = key_store(state)?;
-    let label = known_scope_label(state, &scope).await?;
+    let label = known_scope_label(&state.db, &scope).await?;
 
     let key_scope = scope.clone();
     let (previous, info) = blocking(move || {

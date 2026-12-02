@@ -1,0 +1,1010 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bot Swarm — Access &amp; Security</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f6f8;
+      --panel: #ffffff;
+      --border: #d9dee7;
+      --text: #1b2230;
+      --muted: #5d6b82;
+      --accent: #2f6fe4;
+      --danger: #d93545;
+      --warn: #b7791f;
+      --ok: #1f9d57;
+      --input-bg: #ffffff;
+      --control: #eef1f5;
+      --code-bg: #f3f5f8;
+      --chip: #eef1f5;
+      --primary-bg: #2f6fe4;
+      --accent-soft: rgba(47, 111, 228, 0.10);
+      --accent-line: rgba(47, 111, 228, 0.35);
+      --accent-text: #1f56c0;
+      --danger-text: #b4232f;
+      --danger-soft: rgba(217, 53, 69, 0.08);
+      --danger-line: rgba(217, 53, 69, 0.45);
+      --warn-text: #8a5a00;
+      --warn-soft: rgba(183, 121, 31, 0.10);
+      --ok-text: #157a43;
+      --ok-soft: rgba(31, 157, 87, 0.10);
+      --approve-bg: #1f9d57;
+      --approve-line: #187a44;
+      --reject-bg: #d93545;
+      --reject-line: #b4232f;
+      --armed-bg: #c62f3e;
+      --diff-add: #1a7f37;
+      --diff-del: #cf222e;
+      --diff-hunk: #0969da;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0f16;
+        --panel: #141925;
+        --border: #273043;
+        --text: #edf2f8;
+        --muted: #93a1b8;
+        --accent: #4f8cff;
+        --danger: #ff5c6c;
+        --warn: #f5a623;
+        --ok: #38c976;
+        --input-bg: #0c1018;
+        --control: #1d2536;
+        --code-bg: #090c12;
+        --chip: #1a2130;
+        --primary-bg: #1f3c78;
+        --accent-soft: rgba(79, 140, 255, 0.16);
+        --accent-line: rgba(79, 140, 255, 0.35);
+        --accent-text: #8bb4ff;
+        --danger-text: #ff9ba5;
+        --danger-soft: rgba(255, 92, 108, 0.14);
+        --danger-line: rgba(255, 92, 108, 0.5);
+        --warn-text: #ffd084;
+        --warn-soft: rgba(245, 166, 35, 0.14);
+        --ok-text: #8ae7b0;
+        --ok-soft: rgba(56, 201, 118, 0.12);
+        --approve-bg: #1e6b43;
+        --approve-line: #2ea064;
+        --reject-bg: #6b222a;
+        --reject-line: #b43947;
+        --armed-bg: #5a1d26;
+        --diff-add: #7ee787;
+        --diff-del: #ff7b72;
+        --diff-hunk: #79c0ff;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px 20px 28px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      font-size: 13px;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      margin-bottom: 14px;
+    }
+    h1 { margin: 0; font-size: 17px; }
+    h2 { margin: 0 0 4px; font-size: 14px; }
+    h3 { margin: 14px 0 2px; font-size: 13px; }
+    .sub { font-size: 12px; color: var(--muted); }
+    .trust-pill {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      border: 1px solid var(--accent-line);
+      white-space: nowrap;
+    }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 14px;
+    }
+    section.waiting { border-color: var(--accent-line); }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+    .item { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
+    .item.bot { margin-left: 18px; }
+    .name { font-weight: 600; }
+    .summary { margin-top: 6px; font-size: 14px; font-weight: 600; }
+    .quote {
+      margin-top: 8px;
+      padding: 6px 10px;
+      border-left: 3px solid var(--warn);
+      background: var(--warn-soft);
+      border-radius: 0 6px 6px 0;
+    }
+    .quote .sub { color: var(--warn-text); }
+    blockquote { margin: 2px 0 0; font-style: italic; overflow-wrap: anywhere; white-space: pre-wrap; }
+    input[type="text"], input[type="password"], select {
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--input-bg);
+      color: var(--text);
+      font: inherit;
+    }
+    input[type="text"], input[type="password"] { flex: 1 1 220px; min-width: 0; }
+    button {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      color: var(--text);
+      background: var(--control);
+    }
+    button.primary { background: var(--primary-bg); border-color: var(--accent); color: #fff; }
+    button.danger { color: var(--danger-text); border-color: var(--danger); }
+    button.armed { background: var(--armed-bg); color: #fff; border-color: var(--danger); }
+    button.small { padding: 3px 9px; }
+    button:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
+    label.mode { display: flex; gap: 8px; align-items: flex-start; margin-top: 6px; cursor: pointer; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    th, td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+    td.actions { white-space: nowrap; text-align: right; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .badge.ok { color: var(--ok-text); border-color: var(--ok); }
+    .badge.deny { color: var(--danger-text); border-color: var(--danger); }
+    .badge.warn { color: var(--warn-text); border-color: var(--warn); }
+    .result { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--input-bg); }
+    .result.deny { border-color: var(--danger); }
+    .status { color: var(--muted); }
+    .status.error { color: var(--danger); }
+    .status.warn { color: var(--warn-text); }
+    .empty { margin-top: 8px; color: var(--muted); }
+    details { margin-top: 10px; }
+    summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+    ul.hosts { list-style: none; margin: 8px 0 0; padding: 0; columns: 2; column-gap: 24px; }
+    ul.hosts li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 3px 0; break-inside: avoid; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Access &amp; Security</h1>
+      <div class="sub">Here you decide what a Bot can reach beyond its own workspace. Bot Swarm records every
+        change in the audit log.</div>
+    </div>
+    <span class="trust-pill">core-access isolated</span>
+  </header>
+
+  <!-- 1. Waiting requests -->
+  <section id="requests-section">
+    <h2>Waiting requests</h2>
+    <div class="sub">A Bot asks here when it needs a folder, a network host or an SSH host. A request can never open
+      a path on the deny list.</div>
+    <div id="requests-empty" class="empty">No request is waiting.</div>
+    <div id="requests"></div>
+    <div id="requests-status" class="status"></div>
+    <details id="recent-box" hidden>
+      <summary>Recent answers</summary>
+      <table>
+        <thead><tr><th>When</th><th>Who</th><th>Request</th><th>Answer</th></tr></thead>
+        <tbody id="recent-rows"></tbody>
+      </table>
+    </details>
+  </section>
+
+  <!-- 2. Grants -->
+  <section>
+    <h2>Grants</h2>
+    <div class="sub">A grant is a permission that stays. A folder grant applies from the next turn of the Bot.
+      A host grant applies at once.</div>
+    <div id="grants-empty" class="empty">No grant is stored.</div>
+    <table id="grants-table" hidden>
+      <thead><tr><th>Scope</th><th>For</th><th>Kind</th><th>What</th><th>Added</th><th></th></tr></thead>
+      <tbody id="grant-rows"></tbody>
+    </table>
+    <h3>Add a grant</h3>
+    <form id="grant-form" class="row" autocomplete="off">
+      <select id="grant-kind" aria-label="Kind of grant">
+        <option value="path_read">Folder: read</option>
+        <option value="path_write">Folder: read and change</option>
+        <option value="network_host">Network host</option>
+      </select>
+      <input id="grant-value" type="text" spellcheck="false" aria-label="Folder or host" />
+      <select id="grant-scope" aria-label="Scope of the grant">
+        <option value="bot">One Bot</option>
+        <option value="project">One project</option>
+        <option value="global">Every Bot</option>
+      </select>
+      <select id="grant-scope-id" aria-label="Bot or project"></select>
+      <button type="submit" class="primary">Add grant</button>
+    </form>
+    <div id="grant-status" class="status"></div>
+  </section>
+
+  <!-- 3. Sandbox extensions -->
+  <section>
+    <h2>Sandbox extensions</h2>
+    <div class="sub">An extension opens one tool for Bots, in a safe way. A tool stays closed while its extension
+      is off.</div>
+    <table>
+      <thead><tr><th>Extension</th><th>On this computer</th></tr></thead>
+      <tbody id="extension-rows"></tbody>
+    </table>
+    <div id="extension-status" class="status"></div>
+
+    <h3>For one Bot or one project</h3>
+    <div class="sub">A setting of a Bot wins over its project. A setting of a project wins over this computer.
+      "Follow" removes the setting.</div>
+    <div class="row">
+      <select id="override-target" aria-label="Bot or project"></select>
+      <span id="override-status" class="status"></span>
+    </div>
+    <table id="override-table" hidden>
+      <thead><tr><th>Setting</th><th>For this Bot or project</th></tr></thead>
+      <tbody id="override-rows"></tbody>
+    </table>
+  </section>
+
+  <!-- 4. Network -->
+  <section>
+    <h2>Network</h2>
+    <div class="sub">How Bots reach the internet on this computer. One Bot or one project can differ: set it in
+      the section above.</div>
+    <label class="mode"><input type="radio" name="network_mode" value="open" />
+      <span><strong>Open.</strong> A Bot connects to any host directly.</span></label>
+    <label class="mode"><input type="radio" name="network_mode" value="proxy" />
+      <span><strong>Through the gateway (proxy).</strong> A Bot reaches only the allowed hosts. A new host asks
+        you first.</span></label>
+    <div id="network-status" class="status"></div>
+
+    <h3>Allowed hosts</h3>
+    <div class="sub">A Bot behind the gateway reaches these hosts without a question.
+      <span class="mono">*.example.com</span> covers every name below <span class="mono">example.com</span>.</div>
+    <ul id="allowlist" class="hosts"></ul>
+    <form id="allow-form" class="row" autocomplete="off">
+      <input id="allow-host" type="text" spellcheck="false" placeholder="api.example.com" aria-label="Host to allow" />
+      <button type="submit" class="primary">Allow host</button>
+      <button type="button" id="allow-reset">Reset to defaults</button>
+    </form>
+    <div id="allow-status" class="status"></div>
+
+    <h3>SSH</h3>
+    <label class="mode"><input type="checkbox" id="ssh-approval" />
+      <span><strong>Ask before a Bot uses an SSH key on a new host.</strong> Without this, a key works on every
+        host that accepts it.</span></label>
+    <div id="ssh-status" class="status"></div>
+  </section>
+
+  <!-- 5. GitHub tokens -->
+  <section>
+    <h2>GitHub tokens for Bots</h2>
+    <div class="sub">Without a stored token, a Bot uses your own <span class="mono">gh</span> login and acts as you.
+      Create a token on GitHub with only the rights the Bot needs, and store it here. A Bot uses its own token
+      first, then the token of its project, then the global token. A Bot never sees a token.</div>
+    <div id="tokens-unavailable" class="result deny" hidden>
+      No secret store is available on this computer. Bot Swarm cannot keep GitHub tokens here.
+    </div>
+    <div id="tokens"></div>
+  </section>
+
+  <div id="status" class="status">Loading…</div>
+
+  <script>
+    const invoke = window.__TAURI__?.core?.invoke;
+    const $ = (id) => document.getElementById(id);
+    const statusEl = $("status");
+
+    const SCOPE_CHOICES = {
+      once: "This time only",
+      session: "This session",
+      bot: "This Bot",
+      project: "This project",
+      global: "Every Bot",
+    };
+    const GRANT_SCOPES = { session: "One session", bot: "One Bot", project: "One project", global: "Every Bot" };
+    const SOURCES = { bot: "Asked by the Bot", egress_proxy: "Network gateway", ssh_agent: "SSH agent" };
+    const KINDS = { path: "Folder", network_host: "Network host", ssh_host: "SSH host", extension: "Extension" };
+    const ANSWERS = { approved: "Allowed", denied: "Denied", expired: "No answer" };
+    const TOKEN_HINTS = {
+      global: "every Bot on this computer",
+      project: "every Bot of this project",
+      bot: "only this Bot",
+    };
+    const SAVED = "Saved. It applies from the next turn of a Bot.";
+
+    // Known Bots and projects: [{ id, label }].
+    let bots = [];
+    let projects = [];
+    // Result of security_settings_get: { settings, extensions, default_egress_allowlist }.
+    let security = null;
+    // What the lists showed last, as JSON. A list is drawn again only when its data changes.
+    const shown = { scopes: null, pending: null, recent: null, grants: null };
+    // The scope the user picked for a request that still waits (request id -> scope).
+    const pickedScope = new Map();
+    // Shown once on the token row that was just stored or deleted.
+    let tokenNotice = null;
+
+    function el(tag, value, className) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (value != null) node.textContent = String(value);
+      return node;
+    }
+
+    function setStatus(node, message, kind) {
+      node.textContent = message || "";
+      node.className = "status" + (kind ? " " + kind : "");
+    }
+
+    function option(value, label) {
+      const node = el("option", label);
+      node.value = value;
+      return node;
+    }
+
+    function labelOf(list, id) {
+      const found = list.find((entry) => entry.id === id);
+      return found ? found.label : id;
+    }
+
+    function timeText(ms) {
+      return ms ? new Date(ms).toLocaleString() : "";
+    }
+
+    function who(request) {
+      return request.bot_id ? "Bot " + labelOf(bots, request.bot_id) : "Session " + request.session_id;
+    }
+
+    // First click arms the button and shows the warning. Second click does the action.
+    // After the action the button is idle again, so the next use asks again.
+    function confirmThenRun(button, armedText, warning, rowStatus, action) {
+      const idleText = button.textContent;
+      const idleClass = button.className;
+      let armed = false;
+      let timer = null;
+      function disarm() {
+        armed = false;
+        button.textContent = idleText;
+        button.className = idleClass;
+      }
+      button.addEventListener("click", async () => {
+        if (!armed) {
+          armed = true;
+          button.textContent = armedText;
+          button.className = "armed";
+          setStatus(rowStatus, warning, "warn");
+          timer = setTimeout(() => {
+            disarm();
+            setStatus(rowStatus, "");
+          }, 8000);
+          return;
+        }
+        clearTimeout(timer);
+        button.disabled = true;
+        try {
+          await action();
+        } finally {
+          disarm();
+          button.disabled = false;
+        }
+      });
+    }
+
+    // ---- 1. Waiting requests -------------------------------------------------------------
+
+    function renderRequest(request) {
+      const box = el("div", null, "item");
+
+      const head = el("div", null, "row");
+      head.appendChild(el("span", who(request), "name"));
+      if (request.project_id) {
+        head.appendChild(el("span", "Project " + labelOf(projects, request.project_id), "sub"));
+      }
+      head.appendChild(el("span", SOURCES[request.source] || request.source, "badge"));
+      head.appendChild(el("span", timeText(request.created_at_ms), "sub"));
+      box.appendChild(head);
+
+      // Written by Bot Swarm.
+      box.appendChild(el("div", request.summary, "summary"));
+
+      // Written by the Bot. It is untrusted text, so it is shown as a marked quote, as plain text.
+      if (request.reason) {
+        const quote = el("div", null, "quote");
+        quote.appendChild(el("div", "Reason in the Bot's own words. Bot Swarm did not check it.", "sub"));
+        quote.appendChild(el("blockquote", request.reason));
+        box.appendChild(quote);
+      } else if (request.source === "bot") {
+        box.appendChild(el("div", "The Bot gave no reason.", "sub"));
+      }
+
+      const actions = el("div", null, "row");
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", "How far the permission reaches");
+      const scopes = request.scopes || [];
+      for (const scope of scopes) select.appendChild(option(scope, SCOPE_CHOICES[scope] || scope));
+      if (scopes.includes(pickedScope.get(request.id))) select.value = pickedScope.get(request.id);
+      select.addEventListener("change", () => pickedScope.set(request.id, select.value));
+
+      const allow = el("button", "Allow", "primary");
+      const deny = el("button", "Deny", "danger");
+      const rowStatus = el("span", null, "status");
+      allow.disabled = scopes.length === 0;
+
+      async function answer(approve) {
+        allow.disabled = true;
+        deny.disabled = true;
+        try {
+          await invoke("access_resolve", {
+            request_id: request.id,
+            approve,
+            scope: approve ? select.value : null,
+          });
+          pickedScope.delete(request.id);
+          await refresh();
+        } catch (err) {
+          setStatus(rowStatus, "Error: " + String(err), "error");
+          allow.disabled = scopes.length === 0;
+          deny.disabled = false;
+        }
+      }
+      allow.addEventListener("click", () => answer(true));
+      deny.addEventListener("click", () => answer(false));
+
+      actions.append(el("span", "Allow for", "sub"), select, allow, deny, rowStatus);
+      box.appendChild(actions);
+      return box;
+    }
+
+    function renderRequests(pending) {
+      const list = $("requests");
+      list.replaceChildren();
+      for (const request of pending) list.appendChild(renderRequest(request));
+      $("requests-empty").hidden = pending.length > 0;
+      $("requests-section").className = pending.length > 0 ? "waiting" : "";
+      for (const id of [...pickedScope.keys()]) {
+        if (!pending.some((request) => request.id === id)) pickedScope.delete(id);
+      }
+    }
+
+    function renderRecent(recent) {
+      const body = $("recent-rows");
+      body.replaceChildren();
+      for (const request of recent) {
+        const tr = document.createElement("tr");
+        tr.appendChild(el("td", timeText(request.resolved_at_ms || request.created_at_ms), "sub"));
+        tr.appendChild(el("td", who(request)));
+        tr.appendChild(el("td", request.summary));
+        const answer = el("td");
+        const kind = request.status === "approved" ? "ok" : request.status === "denied" ? "deny" : "";
+        answer.appendChild(el("span", ANSWERS[request.status] || request.status, "badge " + kind));
+        if (request.status === "approved" && request.grant_scope) {
+          answer.appendChild(el("div", SCOPE_CHOICES[request.grant_scope] || request.grant_scope, "sub"));
+        }
+        tr.appendChild(answer);
+        body.appendChild(tr);
+      }
+      $("recent-box").hidden = recent.length === 0;
+    }
+
+    // ---- 2. Grants -----------------------------------------------------------------------
+
+    function grantOwner(grant) {
+      if (grant.scope === "global") return "";
+      if (grant.scope === "bot") return labelOf(bots, grant.scope_id);
+      if (grant.scope === "project") return labelOf(projects, grant.scope_id);
+      return grant.scope_id;
+    }
+
+    function renderGrants(grants) {
+      const body = $("grant-rows");
+      body.replaceChildren();
+      for (const grant of grants) {
+        const tr = document.createElement("tr");
+        tr.appendChild(el("td", GRANT_SCOPES[grant.scope] || grant.scope));
+        tr.appendChild(el("td", grantOwner(grant), "mono"));
+        tr.appendChild(el("td", KINDS[grant.kind] || grant.kind));
+        tr.appendChild(el("td", grant.summary));
+        tr.appendChild(el("td", timeText(grant.created_at_ms), "sub"));
+        const actions = el("td", null, "actions");
+        const remove = el("button", "Remove", "danger small");
+        remove.addEventListener("click", async () => {
+          remove.disabled = true;
+          try {
+            await invoke("access_grant_revoke", { grant_id: grant.id });
+            setStatus($("grant-status"), "Removed.");
+            await refresh();
+          } catch (err) {
+            remove.disabled = false;
+            setStatus($("grant-status"), "Error: " + String(err), "error");
+          }
+        });
+        actions.appendChild(remove);
+        tr.appendChild(actions);
+        body.appendChild(tr);
+      }
+      $("grants-table").hidden = grants.length === 0;
+      $("grants-empty").hidden = grants.length > 0;
+    }
+
+    function renderGrantValueHint() {
+      $("grant-value").placeholder =
+        $("grant-kind").value === "network_host" ? "api.example.com" : "/Users/you/data or ~/data";
+    }
+
+    // Fills the "Bot or project" select of the form for the chosen scope.
+    function renderGrantScopeIds() {
+      const select = $("grant-scope-id");
+      const scope = $("grant-scope").value;
+      const before = select.value;
+      select.replaceChildren();
+      select.hidden = scope === "global";
+      if (scope === "global") return;
+      const list = scope === "bot" ? bots : projects;
+      for (const entry of list) select.appendChild(option(entry.id, entry.label));
+      if (list.length === 0) {
+        select.appendChild(option("", scope === "bot" ? "No Bot yet" : "No project yet"));
+      }
+      select.disabled = list.length === 0;
+      if (list.some((entry) => entry.id === before)) select.value = before;
+    }
+
+    $("grant-kind").addEventListener("change", renderGrantValueHint);
+    $("grant-scope").addEventListener("change", renderGrantScopeIds);
+    $("grant-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const status = $("grant-status");
+      const kind = $("grant-kind").value;
+      const scope = $("grant-scope").value;
+      const value = $("grant-value").value.trim();
+      if (!value) {
+        setStatus(status, kind === "network_host" ? "Type a host name." : "Type the full path of a folder.", "error");
+        return;
+      }
+      if (scope !== "global" && !$("grant-scope-id").value) {
+        setStatus(status, scope === "bot" ? "Choose a Bot." : "Choose a project.", "error");
+        return;
+      }
+      try {
+        const grant = await invoke("access_grant_add", {
+          kind: kind === "network_host" ? "network_host" : "path",
+          value,
+          write: kind === "path_write",
+          scope,
+          scope_id: scope === "global" ? null : $("grant-scope-id").value,
+        });
+        $("grant-value").value = "";
+        setStatus(status, "Added: " + grant.summary + ".");
+        await refresh();
+      } catch (err) {
+        setStatus(status, "Error: " + String(err), "error");
+      }
+    });
+
+    // ---- Refresh of requests and grants (every 2 seconds) ---------------------------------
+
+    function applyView(view) {
+      const scopesKey = JSON.stringify([view.bots, view.projects]);
+      const scopesChanged = scopesKey !== shown.scopes;
+      if (scopesChanged) {
+        shown.scopes = scopesKey;
+        bots = view.bots || [];
+        projects = view.projects || [];
+        renderGrantScopeIds();
+        renderOverrideTargets();
+      }
+      const lists = [
+        ["pending", renderRequests],
+        ["recent", renderRecent],
+        ["grants", renderGrants],
+      ];
+      for (const [name, render] of lists) {
+        const key = JSON.stringify(view[name] || []);
+        if (scopesChanged || key !== shown[name]) {
+          shown[name] = key;
+          render(view[name] || []);
+        }
+      }
+    }
+
+    let refreshRunning = false;
+    let refreshWanted = false;
+
+    // Reads requests and grants again. A call during a running read starts one more read after
+    // it, so the page always ends with data that is newer than the last change.
+    async function refresh() {
+      if (refreshRunning) {
+        refreshWanted = true;
+        return;
+      }
+      refreshRunning = true;
+      try {
+        do {
+          refreshWanted = false;
+          applyView(await invoke("access_view"));
+        } while (refreshWanted);
+        setStatus($("requests-status"), "");
+      } catch (err) {
+        setStatus($("requests-status"), "Error: " + String(err), "error");
+      } finally {
+        refreshRunning = false;
+      }
+    }
+
+    // ---- 3. Sandbox extensions and overrides ---------------------------------------------
+
+    function threeState(current, followLabel, onChange) {
+      const select = document.createElement("select");
+      select.appendChild(option("follow", followLabel));
+      select.appendChild(option("on", "On"));
+      select.appendChild(option("off", "Off"));
+      select.value = current === true ? "on" : current === false ? "off" : "follow";
+      select.addEventListener("change", () => {
+        onChange(select.value === "follow" ? null : select.value === "on");
+      });
+      return select;
+    }
+
+    function extensionCell(extension) {
+      const td = el("td");
+      td.appendChild(el("div", extension.id, "mono"));
+      td.appendChild(el("div", extension.description, "sub"));
+      return td;
+    }
+
+    function renderExtensions() {
+      const body = $("extension-rows");
+      body.replaceChildren();
+      const switches = security.settings.extensions;
+      for (const extension of security.extensions) {
+        const tr = document.createElement("tr");
+        tr.appendChild(extensionCell(extension));
+        const control = el("td");
+        const follow = "Default (" + (extension.default_enabled ? "on" : "off") + ")";
+        control.appendChild(threeState(switches[extension.id], follow, (value) => {
+          if (value === null) delete switches[extension.id];
+          else switches[extension.id] = value;
+          saveSettings($("extension-status"));
+        }));
+        tr.appendChild(control);
+        body.appendChild(tr);
+      }
+      if (security.extensions.length === 0) {
+        const tr = document.createElement("tr");
+        tr.appendChild(el("td", "No sandbox extension is registered.", "sub"));
+        tr.appendChild(el("td"));
+        body.appendChild(tr);
+      }
+    }
+
+    // The override editor works on one Bot or one project: "bot:<id>" or "project:<id>".
+    function overrideMap(kind) {
+      return kind === "bot" ? security.settings.bots : security.settings.projects;
+    }
+
+    function splitTarget(target) {
+      const cut = target.indexOf(":");
+      return [target.slice(0, cut), target.slice(cut + 1)];
+    }
+
+    function renderOverrideTargets() {
+      const select = $("override-target");
+      const before = select.value;
+      select.replaceChildren();
+      select.appendChild(option("", "Choose a Bot or a project…"));
+      const groups = [
+        ["bot", "Bots", bots],
+        ["project", "Projects", projects],
+      ];
+      for (const [kind, title, known] of groups) {
+        const stored = security ? Object.keys(overrideMap(kind)) : [];
+        // A Bot or project that is gone can still have settings. Show it, so they can be removed.
+        const entries = known.concat(
+          stored
+            .filter((id) => !known.some((entry) => entry.id === id))
+            .map((id) => ({ id, label: id + " (not found)" })),
+        );
+        if (entries.length === 0) continue;
+        const group = document.createElement("optgroup");
+        group.label = title;
+        for (const entry of entries) {
+          const mark = stored.includes(entry.id) ? " — has settings" : "";
+          group.appendChild(option(kind + ":" + entry.id, entry.label + mark));
+        }
+        select.appendChild(group);
+      }
+      if ([...select.options].some((entry) => entry.value === before)) select.value = before;
+      renderOverrideRows();
+    }
+
+    function renderOverrideRows() {
+      const target = $("override-target").value;
+      const body = $("override-rows");
+      body.replaceChildren();
+      $("override-table").hidden = !target || !security;
+      if (!target || !security) return;
+      const [kind, id] = splitTarget(target);
+      const stored = overrideMap(kind)[id] || { extensions: {}, network_mode: null };
+
+      // Changes the stored settings of the target, then saves all settings.
+      function change(apply) {
+        const map = overrideMap(kind);
+        if (!map[id]) map[id] = { extensions: {}, network_mode: null };
+        apply(map[id]);
+        saveSettings($("override-status"));
+      }
+
+      for (const extension of security.extensions) {
+        const tr = document.createElement("tr");
+        tr.appendChild(extensionCell(extension));
+        const control = el("td");
+        control.appendChild(threeState(stored.extensions[extension.id], "Follow", (value) => {
+          change((scope) => {
+            if (value === null) delete scope.extensions[extension.id];
+            else scope.extensions[extension.id] = value;
+          });
+        }));
+        tr.appendChild(control);
+        body.appendChild(tr);
+      }
+
+      const tr = document.createElement("tr");
+      const name = el("td");
+      name.appendChild(el("div", "Network"));
+      name.appendChild(el("div", "How this Bot or project reaches the internet.", "sub"));
+      tr.appendChild(name);
+      const control = el("td");
+      const network = document.createElement("select");
+      network.appendChild(option("", "Follow"));
+      network.appendChild(option("open", "Open"));
+      network.appendChild(option("proxy", "Through the gateway (proxy)"));
+      network.value = stored.network_mode || "";
+      network.addEventListener("change", () => {
+        change((scope) => { scope.network_mode = network.value || null; });
+      });
+      control.appendChild(network);
+      tr.appendChild(control);
+      body.appendChild(tr);
+    }
+
+    $("override-target").addEventListener("change", () => {
+      setStatus($("override-status"), "");
+      renderOverrideRows();
+    });
+
+    // ---- 4. Network ----------------------------------------------------------------------
+
+    function renderNetwork() {
+      const settings = security.settings;
+      for (const input of document.querySelectorAll('input[name="network_mode"]')) {
+        input.checked = input.value === settings.network_mode;
+      }
+      $("ssh-approval").checked = settings.ssh_host_approval;
+
+      const list = $("allowlist");
+      list.replaceChildren();
+      settings.egress_allowlist.forEach((host, index) => {
+        const li = document.createElement("li");
+        li.appendChild(el("span", host, "mono"));
+        const remove = el("button", "Remove", "small");
+        remove.setAttribute("aria-label", "Remove " + host);
+        remove.addEventListener("click", () => {
+          settings.egress_allowlist.splice(index, 1);
+          saveSettings($("allow-status"), "Removed " + host + ".");
+        });
+        li.appendChild(remove);
+        list.appendChild(li);
+      });
+      if (settings.egress_allowlist.length === 0) {
+        list.appendChild(el("li", "The list is empty. Every host asks you first.", "sub"));
+      }
+    }
+
+    for (const input of document.querySelectorAll('input[name="network_mode"]')) {
+      input.addEventListener("change", () => {
+        if (!security || !input.checked) return;
+        security.settings.network_mode = input.value;
+        saveSettings($("network-status"));
+      });
+    }
+
+    $("ssh-approval").addEventListener("change", () => {
+      if (!security) return;
+      security.settings.ssh_host_approval = $("ssh-approval").checked;
+      saveSettings($("ssh-status"));
+    });
+
+    $("allow-form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      if (!security) return;
+      const input = $("allow-host");
+      const host = input.value.trim().toLowerCase();
+      if (!host) return;
+      if (security.settings.egress_allowlist.includes(host)) {
+        setStatus($("allow-status"), host + " is already on the list.");
+        return;
+      }
+      security.settings.egress_allowlist.push(host);
+      saveSettings($("allow-status"), "Allowed " + host + ".").then((ok) => {
+        if (ok) input.value = "";
+      });
+    });
+
+    confirmThenRun(
+      $("allow-reset"),
+      "Confirm: reset the list",
+      "This replaces your list with the list of a new installation.",
+      $("allow-status"),
+      async () => {
+        if (!security) return;
+        security.settings.egress_allowlist = security.default_egress_allowlist.slice();
+        await saveSettings($("allow-status"), "The list is back to the defaults.");
+      },
+    );
+
+    // ---- Settings: load and save ----------------------------------------------------------
+
+    function renderSettings() {
+      renderExtensions();
+      renderOverrideTargets();
+      renderNetwork();
+    }
+
+    async function loadSettings() {
+      security = await invoke("security_settings_get");
+      renderSettings();
+    }
+
+    // Stores all settings. Returns true when they were stored. After an error the page shows
+    // the stored settings again, so it never shows a change that was not saved.
+    async function saveSettings(statusNode, message) {
+      try {
+        security = await invoke("security_settings_set", { settings: security.settings });
+        renderSettings();
+        setStatus(statusNode, message ? message + " " + SAVED : SAVED);
+        return true;
+      } catch (err) {
+        setStatus(statusNode, "Error: " + String(err), "error");
+        try {
+          await loadSettings();
+        } catch (_) {
+          // The first error stays visible.
+        }
+        return false;
+      }
+    }
+
+    // ---- 5. GitHub tokens ----------------------------------------------------------------
+
+    function scopeKey(scope) {
+      return JSON.stringify([scope.scope, scope.project_id ?? null, scope.bot_id ?? null]);
+    }
+
+    async function runToken(row, message, call) {
+      try {
+        await call();
+        tokenNotice = { key: scopeKey(row.scope), message };
+      } catch (err) {
+        tokenNotice = { key: scopeKey(row.scope), message: "Error: " + String(err), kind: "error" };
+      }
+      await loadTokens();
+    }
+
+    function renderToken(row) {
+      const kind = row.scope.scope;
+      const box = el("div", null, "item" + (kind === "bot" ? " bot" : ""));
+      const head = el("div", null, "row");
+      const title = kind === "project" ? "Project " + row.label : row.label;
+      head.appendChild(el("span", title, "name"));
+      head.appendChild(el("span", "Used by " + (TOKEN_HINTS[kind] || kind), "sub"));
+      head.appendChild(el("span", row.has_token ? "token stored" : "no token", "badge" + (row.has_token ? " ok" : "")));
+      box.appendChild(head);
+
+      const rowStatus = el("span", null, "status");
+      const form = el("form", null, "row");
+      form.autocomplete = "off";
+      const input = document.createElement("input");
+      input.type = "password";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.placeholder = row.has_token ? "New token (replaces the stored one)" : "Paste a GitHub token";
+      input.setAttribute("aria-label", "GitHub token for " + row.label);
+      const save = el("button", row.has_token ? "Replace token" : "Save token", "primary");
+      save.type = "submit";
+      form.append(input, save);
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        // The token leaves the page only in this call. The field is emptied at once.
+        const token = input.value.trim();
+        input.value = "";
+        if (!token) {
+          setStatus(rowStatus, "Paste a token first.", "error");
+          return;
+        }
+        save.disabled = true;
+        await runToken(row, "Token stored. Bots use it from their next turn.",
+          () => invoke("github_token_set", { scope: row.scope, token }));
+      });
+
+      if (row.has_token) {
+        const remove = el("button", "Delete token", "danger");
+        remove.type = "button";
+        confirmThenRun(
+          remove,
+          "Confirm: delete token",
+          "Bots that used this token then use a wider token, or your own gh login.",
+          rowStatus,
+          () => runToken(row, "Token deleted.", () => invoke("github_token_delete", { scope: row.scope })),
+        );
+        form.appendChild(remove);
+      }
+      form.appendChild(rowStatus);
+      box.appendChild(form);
+
+      if (tokenNotice && tokenNotice.key === scopeKey(row.scope)) {
+        setStatus(rowStatus, tokenNotice.message, tokenNotice.kind);
+        tokenNotice = null;
+      }
+      return box;
+    }
+
+    async function loadTokens() {
+      const view = await invoke("github_tokens_list");
+      const list = $("tokens");
+      list.replaceChildren();
+      $("tokens-unavailable").hidden = view.available;
+      if (!view.available) return;
+      for (const row of view.rows || []) list.appendChild(renderToken(row));
+    }
+
+    // ---- Start ---------------------------------------------------------------------------
+
+    async function start() {
+      if (!invoke) {
+        setStatus(statusEl, "Tauri IPC bridge unavailable.", "error");
+        return;
+      }
+      renderGrantValueHint();
+      renderGrantScopeIds();
+      renderOverrideTargets();
+      const results = await Promise.allSettled([refresh(), loadSettings(), loadTokens()]);
+      const failed = results.find((result) => result.status === "rejected");
+      if (failed) {
+        setStatus(statusEl, "Error: " + String(failed.reason), "error");
+      } else {
+        statusEl.hidden = true;
+      }
+      // New requests appear without a click.
+      setInterval(refresh, 2000);
+    }
+
+    start();
+  </script>
+</body>
+</html>
