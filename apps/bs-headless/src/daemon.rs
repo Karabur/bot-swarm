@@ -166,6 +166,8 @@ pub struct HeadlessNodeRuntime {
     /// Watches pinned `bot.toml` / `project.toml` files (`SEC-S2`). `None` if the file watcher
     /// could not start (the executor still checks `bot.toml` before every turn).
     config_monitor: Option<Arc<ConfigTrustMonitor>>,
+    /// Trigger engines of every trusted Bot (`T4.1`–`T4.3`).
+    triggers: Arc<bs_runtime::trigger_host::TriggerHost>,
 }
 
 impl std::fmt::Debug for HeadlessNodeRuntime {
@@ -312,6 +314,24 @@ impl HeadlessNodeRuntime {
             Arc::new(SystemClock::new()),
             Arc::clone(&paused),
         ));
+        // The daemon loop ticks the timers itself; the host loads every trusted Bot's triggers,
+        // follows Bot changes, and runs the OS-event engine.
+        let triggers = bs_runtime::trigger_host::TriggerHost::with_timer_scheduler(
+            node_id.clone(),
+            db.clone(),
+            Arc::clone(&world_hub),
+            Arc::clone(&session_scheduler),
+            Arc::clone(&policy_gate),
+            Arc::clone(&paused),
+            Arc::new(SystemClock::new()),
+            Arc::clone(&trigger_scheduler),
+        );
+        triggers
+            .start(bs_runtime::trigger_host::TriggerHostOptions {
+                run_timer_loop: false,
+                watch_os_events: true,
+            })
+            .await;
 
         let overlay = OverlayResolver::from_app_paths(&paths);
         let approval_gate = Arc::new(ApprovalGate::new(
@@ -368,6 +388,7 @@ impl HeadlessNodeRuntime {
             federation_addr: watch::channel(None).0,
             providers,
             config_monitor,
+            triggers,
         })
     }
 
@@ -405,6 +426,11 @@ impl HeadlessNodeRuntime {
     /// Provider sign-in manager (credentials in the encrypted vault).
     pub fn providers(&self) -> &Arc<ProviderAuth> {
         &self.providers
+    }
+
+    /// The trigger engines of this node.
+    pub fn triggers(&self) -> &Arc<bs_runtime::trigger_host::TriggerHost> {
+        &self.triggers
     }
 
     /// Returns the pinned config file monitor, if its file watcher started.

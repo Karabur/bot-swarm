@@ -80,6 +80,8 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 bytes = "1"
 keyring = { version = "3", features = ["apple-native"] }
 security-framework = "3"
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
 libc = "0.2"
 rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }

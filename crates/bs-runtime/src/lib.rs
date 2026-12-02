@@ -31,6 +31,7 @@ pub mod secret_admin;
 pub mod security_host;
 mod session_security;
 pub mod ssh_broker;
+pub mod trigger_host;
 
 pub use config::{default_search_path, find_executable, RuntimeConfig, DEFAULT_STANDALONE_HARNESS};
 pub use config_watch::{

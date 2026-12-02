@@ -8,6 +8,8 @@
 
 ## Task `T4.1`: Persistent Cron / Interval Scheduler & Sleep/Wake Catch-Up (`crates/bs-core`)
 
+> **Status (2026-12-02).** Wired in both apps by `TriggerHost` (`crates/bs-runtime/src/trigger_host.rs`). It loads the triggers of every trusted, unpaused Bot at start and loads a Bot again when its state or pause flag changes in the World Graph, so a Bot that goes to `PendingConfigTrust` loses its triggers at once. The three engines share the tray's pause flag. The desktop runs the timer loop; the headless daemon ticks the timers in its own loop.
+
 - **Depends On:** `T1.3`, `T1.5`, `T3.2`
 - **Files to Create:**
   - `crates/bs-core/src/triggers/scheduler.rs`
@@ -27,6 +29,8 @@
 ---
 
 ## Task `T4.2`: Native OS Environment Hooks & Cooldown Coalescer (`crates/bs-core`)
+
+> **Status (2026-12-02).** `macos_events.rs` listens to `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked` (CoreFoundation distributed notifications) and to IOKit power-source changes, on its own run-loop thread. macOS delivers distributed notifications only through the main thread's run loop, so screen events arrive in the desktop app but not in the headless daemon on macOS; power events arrive in both. System wake is found from a wall-clock jump and sent as `NodeOnline` (the Linux monitor sends the same on wake); there is no IOKit sleep registration, because a missed acknowledgement would delay the Mac's sleep. `fs.changed` events have no source yet. The desktop sends `bs://power-throttle` to the skin on start and on each power change (occlusion and idle are not measured yet).
 
 - **Depends On:** `T4.1`
 - **Files to Create:**
