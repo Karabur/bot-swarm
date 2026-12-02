@@ -32,6 +32,11 @@ pub fn build_agy_args(req: &TurnRequest, _mcp_config_path: &Path) -> Vec<String>
         "stream-json".to_owned(),
     ];
 
+    // Headless turns cannot answer permission prompts; the kernel sandbox is the boundary.
+    if req.skip_permission_prompts {
+        args.push("--dangerously-skip-permissions".to_owned());
+    }
+
     if let Some(ref ext_id) = req.external_session_id {
         if !ext_id.trim().is_empty() {
             args.push("--conversation".to_owned());

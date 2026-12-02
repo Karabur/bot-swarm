@@ -4,7 +4,6 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 
-use crate::api_runner::builtin_tools::SecretScrubberAdapter;
 use crate::error::{HarnessError, Result};
 use crate::runner::{
     AgentRunner, BoxFuture, HarnessCancelToken, HarnessEvent, TurnOutcome, TurnRequest,
@@ -140,6 +139,23 @@ pub struct CliHarnessRunner {
     policy_gate: Arc<dyn PolicyGate>,
     sandbox_runner: Arc<dyn SandboxRunner>,
     scrubber: Arc<SecretScrubber>,
+    extra_scrubber: Option<Arc<SecretScrubber>>,
+}
+
+/// Applies the vault scrubber and then the per-turn credential scrubber.
+struct ChainedScrubber {
+    base: Arc<SecretScrubber>,
+    extra: Option<Arc<SecretScrubber>>,
+}
+
+impl TextScrubber for ChainedScrubber {
+    fn scrub(&self, text: &str) -> String {
+        let once = self.base.scrub_str(text);
+        match &self.extra {
+            Some(extra) => extra.scrub_str(&once),
+            None => once,
+        }
+    }
 }
 
 impl CliHarnessRunner {
@@ -156,7 +172,15 @@ impl CliHarnessRunner {
             policy_gate,
             sandbox_runner,
             scrubber,
+            extra_scrubber: None,
         }
+    }
+
+    /// Also redacts the values in `extra` (for example the provider credential injected into
+    /// this turn's environment) from the CLI's stdout and stderr.
+    pub fn with_extra_scrubber(mut self, extra: Arc<SecretScrubber>) -> Self {
+        self.extra_scrubber = Some(extra);
+        self
     }
 
     fn binary_for(&self, kind: CliHarnessKind) -> &Path {
@@ -228,6 +252,7 @@ impl AgentRunner for CliHarnessRunner {
             spec.allow_network = req.allow_network_in_sandbox;
             spec.env
                 .extend(req.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+            spec.env_remove.extend(req.env_remove.iter().cloned());
             if let Some(ref sock) = req.mcp_sock_path {
                 spec.env
                     .insert(ENV_MCP_SOCK.to_owned(), sock.to_string_lossy().into_owned());
@@ -236,8 +261,10 @@ impl AgentRunner for CliHarnessRunner {
                 spec.env.insert(ENV_MCP_TOKEN.to_owned(), tok.clone());
             }
 
-            let scrubber: Arc<dyn TextScrubber> =
-                Arc::new(SecretScrubberAdapter(Arc::clone(&self.scrubber)));
+            let scrubber: Arc<dyn TextScrubber> = Arc::new(ChainedScrubber {
+                base: Arc::clone(&self.scrubber),
+                extra: self.extra_scrubber.clone(),
+            });
             let mut child = self
                 .sandbox_runner
                 .spawn(&spec, &binary, &args, scrubber)

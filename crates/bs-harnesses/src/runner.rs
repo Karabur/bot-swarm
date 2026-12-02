@@ -158,7 +158,18 @@ pub struct TurnRequest {
     /// Per-session bearer token for `BS_MCP_TOKEN` passed to external CLI harnesses.
     pub mcp_token: Option<String>,
     /// Extra environment variables passed into sandboxed command invocations.
+    ///
+    /// CLI harnesses receive their provider credential here (never in argv).
     pub extra_env: HashMap<String, String>,
+    /// Inherited environment variables removed from sandboxed CLI invocations (for example a
+    /// host shell's `ANTHROPIC_API_KEY`, so only the credential Bot Swarm injects is used).
+    pub env_remove: Vec<String>,
+    /// Run the CLI without interactive permission prompts (`claude --permission-mode
+    /// bypassPermissions`, `agy --dangerously-skip-permissions`).
+    ///
+    /// Turns are headless, so a prompt would hang or deny every tool call. Only set this when
+    /// the CLI runs inside the OS kernel sandbox, which is then the security boundary.
+    pub skip_permission_prompts: bool,
     /// Additional paths explicitly denied inside sandboxed executions.
     pub denied_paths: Vec<PathBuf>,
     /// Extra read-only paths granted to sandboxed CLI harnesses (e.g. the CLI's install dir).
@@ -192,6 +203,8 @@ impl TurnRequest {
             mcp_sock_path: None,
             mcp_token: None,
             extra_env: HashMap::new(),
+            env_remove: Vec::new(),
+            skip_permission_prompts: false,
             denied_paths: Vec::new(),
             extra_readable_paths: Vec::new(),
             extra_writable_paths: Vec::new(),

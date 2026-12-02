@@ -18,6 +18,12 @@ pub fn build_claude_args(req: &TurnRequest, mcp_config_path: &Path) -> Vec<Strin
         mcp_config_path.to_string_lossy().into_owned(),
     ];
 
+    // Headless turns cannot answer permission prompts; the kernel sandbox is the boundary.
+    if req.skip_permission_prompts {
+        args.push("--permission-mode".to_owned());
+        args.push("bypassPermissions".to_owned());
+    }
+
     if !req.system_preamble.trim().is_empty() {
         args.push("--append-system-prompt".to_owned());
         args.push(req.system_preamble.clone());
