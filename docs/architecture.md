@@ -255,6 +255,35 @@ sequenceDiagram
 1. **Vault Storage & Unlock:** Phase 1 macOS uses native **macOS Keychain** (`keyring`); Phase 2 headless Linux uses an encrypted vault defaulting to **Remote Unlock ("Unseal")** over Tailscale/LAN (key in server RAM only), with optional **`systemd-creds` / TPM2** auto-unlock.
 2. **Sink-Scoped Substitution (Never `ps`-Visible `argv`):** Sessions receive placeholders (`{{BS_SECRET:slack_token}}`); Core injects real secrets strictly into policy-approved sinks (domain-checked localhost credential proxy for `curl`/HTTP/OAuth, `SUDO_ASKPASS` PTY helper for `sudo`, Vault-managed SSH sockets) and scrubs subprocess `stdout`/`stderr`/logs with an **Aho-Corasick streaming redactor**.
 
+### 5.5 SSH Keys Window and Access & Security Window (implemented)
+
+Two Core-owned windows decide what a Bot can reach beyond its own workspace. Each page is compiled into the app and served only to its own window label (`skin://core-trusted/…`). A skin cannot load these pages and cannot call their commands. The design of the layer behind them is in [`res-4-sandbox-extensions-design.md`](./plan/spikes/res-4-sandbox-extensions-design.md).
+
+- **SSH Keys** (`core-ssh-keys`, tray → **SSH Keys…**). The user creates, replaces and deletes a Bot Swarm-owned SSH key for each scope (global, project, Bot), and copies its public key. Only the public key and the fingerprint reach the page. The private key stays in the vault.
+- **Access & Security** (`core-access`, tray → **Access & Security…**). The window has five parts:
+  1. **Waiting requests.** A Bot asks for a folder, a network host or an SSH host. The user denies the request, or allows it for one of the scopes that the request offers (this time, this session, this Bot, this project, every Bot). Core writes the summary. The Bot writes the reason, so the page shows it as a marked quote, as plain text. The window opens by itself when a new request arrives.
+  2. **Grants.** The user sees every stored grant and can remove it. The user can also add a grant by hand: a folder (read, or read and change) or a network host, for one Bot, one project or every Bot.
+  3. **Sandbox extensions.** Each extension is on, off or on its default. One Bot or one project can differ from the node.
+  4. **Network.** The node-wide mode is `open` or `proxy` (through the gateway). In proxy mode a Bot reaches only the allowed hosts, and a new host asks the user first. The window edits the list of allowed hosts, the mode of one Bot or project, and the switch "ask before a Bot uses an SSH key on a new host".
+  5. **GitHub tokens for Bots.** The user stores or deletes a token for each scope. The token goes from the page to the vault. No command returns a token. Without a stored token, a Bot uses the user's own `gh` login and acts as the user.
+- **Rules that no answer can change.** A request or a grant never opens an entry of the deny list. A session that an external trigger started gets no prompt.
+- **Headless.** The same actions work on `state.db` without a running daemon:
+  - `bot-swarm-daemon access list | approve <id> --scope <once|session|bot|project|global> | deny <id> | grant (--folder <path> [--write] | --host <host>) --scope <bot|project|global> [--id <id>] | revoke <id>`
+  - `bot-swarm-daemon security show | extension <id> <on|off|default> [--bot <id> | --project <id>] | network <open|proxy> [--bot <id> | --project <id>] | allow-host <host> | disallow-host <host>`
+- **Audit.** Every change writes an `audit_logs` row. The actor is `trusted_window:core-ssh-keys` for the SSH Keys window, `user` for the Access & Security window, and `headless_cli` for the commands. For `access.request` the actor is the Bot (or the session, when it has no Bot). No row holds a private key or a token.
+
+| `action_kind` | Written when |
+| :--- | :--- |
+| `ssh_key.generate` | The user creates or replaces an SSH key |
+| `ssh_key.delete` | The user deletes an SSH key |
+| `access.request` | A Bot, the network gateway or the SSH agent asks for access |
+| `access.approve` | The user allows a request, or adds a grant by hand |
+| `access.deny` | The user refuses a request |
+| `access.revoke` | The user removes a grant |
+| `security.settings` | The user changes an extension switch, the network mode, the allowed hosts or the SSH host switch |
+| `github_token.set` | The user stores or replaces a GitHub token |
+| `github_token.delete` | The user deletes a GitHub token |
+
 ---
 
 ## 6. Update-Safe Overlays & Upstream Contribution Flow (`FR-U12`, `FR-S11`, `FR-S12`, `SEC-S5`)

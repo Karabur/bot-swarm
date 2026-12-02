@@ -108,6 +108,9 @@ pub struct DesktopHostState {
     pub providers: Arc<ProviderAuth>,
     /// Bot Swarm-owned SSH keys (SSH Keys window). `None` when no secret store is available.
     pub ssh_keys: Option<Arc<bs_vault::SshKeyStore>>,
+    /// GitHub tokens stored for Bots (Access & Security window). `None` when no secret store
+    /// is available.
+    pub github_tokens: Option<Arc<bs_vault::GithubTokenStore>>,
 }
 
 impl std::fmt::Debug for DesktopHostState {
@@ -180,15 +183,22 @@ impl DesktopHostState {
         let runtime_config = RuntimeConfig::for_app_paths(&paths);
         let provider_config =
             ProviderAuthConfig::new(paths.home_dir(), runtime_config.search_path.clone());
-        let (executor, agent_runtime, providers, ssh_keys) = match executor_source {
+        let (executor, agent_runtime, providers, ssh_keys, github_tokens) = match executor_source {
             ExecutorSource::Injected(executor) => {
                 // Tests never touch the real Keychain.
                 let store: Arc<dyn bs_vault::SecretStore> =
                     Arc::new(bs_vault::InMemorySecretStore::new());
                 let ssh_keys = Arc::new(bs_vault::SshKeyStore::new(Arc::clone(&store)));
+                let github_tokens = Arc::new(bs_vault::GithubTokenStore::new(Arc::clone(&store)));
                 let providers =
                     Arc::new(ProviderAuth::new(provider_config, store).with_audit(db.clone()));
-                (executor, None, providers, Some(ssh_keys))
+                (
+                    executor,
+                    None,
+                    providers,
+                    Some(ssh_keys),
+                    Some(github_tokens),
+                )
             }
             ExecutorSource::AgentRuntime => {
                 let providers = Arc::new(
@@ -209,7 +219,15 @@ impl DesktopHostState {
                 ));
                 // The same key store the runtime gives to sessions.
                 let ssh_keys = runtime.ssh_keys();
-                (runtime.executor(), Some(runtime), providers, ssh_keys)
+                // The same token store the session gateway reads.
+                let github_tokens = runtime.github_tokens();
+                (
+                    runtime.executor(),
+                    Some(runtime),
+                    providers,
+                    ssh_keys,
+                    github_tokens,
+                )
             }
         };
 
@@ -308,6 +326,7 @@ impl DesktopHostState {
             agent_runtime,
             providers,
             ssh_keys,
+            github_tokens,
         })
     }
 

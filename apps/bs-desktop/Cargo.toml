@@ -28,6 +28,7 @@ bs-plugins.workspace = true
 bs-proto.workspace = true
 bs-runtime.workspace = true
 bs-sandbox.workspace = true
+bs-security.workspace = true
 bs-storage.workspace = true
 bs-vault.workspace = true
 http.workspace = true

@@ -1,11 +1,13 @@
 //! Library exports and integration tests for the UI-less `bot-swarm-daemon` (`T8.2`).
 
+pub mod access_cmd;
 pub mod admin;
 pub mod cli;
 pub mod daemon;
 pub mod logging;
 pub mod provider_cli;
 pub mod sandbox_cmd;
+pub mod security_cmd;
 pub mod systemd;
 
 pub use admin::{

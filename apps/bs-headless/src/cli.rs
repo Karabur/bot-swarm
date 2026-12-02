@@ -70,6 +70,12 @@ pub enum HeadlessCommand {
     Provider(ProviderCommand),
     /// Review or edit the sandbox deny list: `sandbox list | deny <path> | allow <path>`.
     Sandbox(crate::sandbox_cmd::SandboxArgs),
+    /// Answer access requests and manage grants: `access list | approve <id> --scope <scope> |
+    /// deny <id> | grant --folder <path> | grant --host <host> | revoke <id>`.
+    Access(crate::access_cmd::AccessArgs),
+    /// Show or change the security layer: `security show | extension <id> <on|off|default> |
+    /// network <open|proxy> | allow-host <host> | disallow-host <host>`.
+    Security(crate::security_cmd::SecurityArgs),
     /// Internal stdio-to-UDS MCP bridge spawned by CLI agent harnesses.
     InternalMcpStdio,
     /// Internal SUDO_ASKPASS client helper querying the ephemeral Core askpass socket.
@@ -405,6 +411,14 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
         HeadlessCommand::Sandbox(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
             crate::sandbox_cmd::run_sandbox_command(&home, args.command).await
+        }
+        HeadlessCommand::Access(args) => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            crate::access_cmd::run_access_command(&home, args.command).await
+        }
+        HeadlessCommand::Security(args) => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            crate::security_cmd::run_security_command(&home, args.command).await
         }
         HeadlessCommand::InternalMcpStdio => {
             bs_mcp::run_stdio_to_uds_bridge_from_env()
