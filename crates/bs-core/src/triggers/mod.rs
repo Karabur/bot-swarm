@@ -3,6 +3,8 @@
 
 pub mod env_hooks;
 pub mod linux_events;
+#[cfg(target_os = "macos")]
+pub mod macos_events;
 pub mod scheduler;
 pub mod slack_socket;
 pub mod webhooks;
@@ -13,6 +15,8 @@ pub use linux_events::spawn_linux_dbus_monitor;
 pub use linux_events::{
     map_logind_dbus_line, parse_logind_dbus_line, process_dbus_lines, LinuxDbusSignal,
 };
+#[cfg(target_os = "macos")]
+pub use macos_events::spawn_macos_event_monitor;
 pub use scheduler::{
     Clock, ManualTestClock, SystemClock, TriggerScheduler, SLEEP_JUMP_THRESHOLD_MS,
 };

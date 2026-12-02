@@ -80,6 +80,8 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 bytes = "1"
 keyring = { version = "3", features = ["apple-native"] }
 security-framework = "3"
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
 libc = "0.2"
 rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
@@ -102,6 +104,17 @@ urlencoding = "2"
 walkdir = "2"
 zeroize = { version = "1", features = ["derive"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Keep `target/` small: each worktree has its own, and a full debug build with every test
+# binary reached 40 GB (2026-12-02). Incremental caches were a third of that, and full debug
+# info for every dependency most of the rest. Backtraces keep file and line numbers.
+# `test` inherits these settings.
+[profile.dev]
+incremental = false
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = "thin"

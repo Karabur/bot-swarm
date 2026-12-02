@@ -121,6 +121,8 @@ pub(crate) struct RuntimeShared {
     pub subagents: Arc<SubagentManager>,
     /// The running turn attempt of each session, which its subagents run with.
     pub active_turns: Mutex<HashMap<SessionId, crate::subagents::ActiveTurn>>,
+    /// Project context mounts of trusted Projects (`context.*` tools).
+    pub context: crate::project_context::ProjectContextService,
 }
 
 impl RuntimeShared {
@@ -240,6 +242,10 @@ impl AgentRuntime {
             )),
         ));
 
+        let context = crate::project_context::ProjectContextService::new(
+            deps.db.clone(),
+            Arc::clone(&deps.policy_gate),
+        );
         let shared = Arc::new_cyclic(|weak: &Weak<RuntimeShared>| RuntimeShared {
             subagents: Arc::new(SubagentManager::new(
                 Arc::clone(&deps.policy_gate),
@@ -247,6 +253,7 @@ impl AgentRuntime {
             )),
             active_turns: Mutex::new(HashMap::new()),
             config,
+            context,
             security,
             ssh_keys,
             github_tokens,
@@ -319,6 +326,23 @@ impl AgentRuntime {
             .gateway_upstream_override
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = base;
+    }
+
+    /// Project context of trusted Projects, for callers outside the Core MCP server (the
+    /// paired-device context search).
+    pub fn project_context(&self) -> crate::project_context::ProjectContext {
+        crate::project_context::ProjectContext::new(Arc::clone(&self.shared))
+    }
+
+    /// Test hook: remote context mounts use these transports instead of HTTPS and the
+    /// system `ssh` (credentials are still resolved and checked as in production).
+    #[doc(hidden)]
+    pub fn set_context_transports_for_tests(
+        &self,
+        http: Option<Arc<dyn bs_vault::HttpExchangeTransport>>,
+        ssh: Option<Arc<dyn bs_core::SshTransport>>,
+    ) {
+        self.shared.context.set_test_transports(http, ssh);
     }
 
     /// The security kernel of this node (registered sandbox extensions).
