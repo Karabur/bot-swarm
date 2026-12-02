@@ -46,6 +46,8 @@ pub use scheduler::{
 pub use session_events::SessionEventSink;
 #[cfg(target_os = "linux")]
 pub use triggers::spawn_linux_dbus_monitor;
+#[cfg(target_os = "macos")]
+pub use triggers::spawn_macos_event_monitor;
 pub use triggers::{
     map_logind_dbus_line, parse_logind_dbus_line, process_dbus_lines, webhook_router, Clock,
     EnvEvent, EnvTriggerEngine, IntegrationDispatcher, IntegrationEvent, LinuxDbusSignal,

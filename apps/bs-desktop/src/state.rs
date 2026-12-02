@@ -108,6 +108,9 @@ pub struct DesktopHostState {
     /// watcher could not start (the executor still checks `bot.toml` before every turn).
     pub config_monitor: Option<Arc<ConfigTrustMonitor>>,
     pub paused_flag: Arc<AtomicBool>,
+    /// Timer, OS-event and integration triggers of every trusted Bot (`T4.1`–`T4.3`). They
+    /// share [`Self::paused_flag`].
+    pub triggers: Arc<bs_runtime::trigger_host::TriggerHost>,
     pub active_skin_id: Arc<RwLock<String>>,
     /// Set once a non-first-party skin has been active in the `main-skin` WebView during this
     /// process lifetime. Skin switches reuse the same WebView, so the old skin's document can
@@ -305,6 +308,17 @@ impl DesktopHostState {
             }
         };
 
+        // The tray's *Pause All Bots & Triggers* flag, shared with every trigger engine.
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let triggers = bs_runtime::trigger_host::TriggerHost::new(
+            node_id.clone(),
+            db.clone(),
+            Arc::clone(&world_hub),
+            Arc::clone(&scheduler),
+            Arc::clone(&policy_gate),
+            Arc::clone(&paused_flag),
+        );
+
         let group_chat = Arc::new(GroupChatRouter::new(
             node_id,
             db.clone(),
@@ -338,6 +352,14 @@ impl DesktopHostState {
                 scheduler.recover_interrupted_sessions().await?;
             }
         }
+        // After recovery: loads the triggers of every trusted Bot and starts the timer loop.
+        triggers
+            .start(bs_runtime::trigger_host::TriggerHostOptions {
+                run_timer_loop: true,
+                // Tests with an injected executor do not listen to the OS.
+                watch_os_events: agent_runtime.is_some(),
+            })
+            .await;
 
         Ok(Self {
             paths,
@@ -351,7 +373,8 @@ impl DesktopHostState {
             registry,
             config_trust: ConfigTrustVerifier,
             config_monitor,
-            paused_flag: Arc::new(AtomicBool::new(false)),
+            paused_flag,
+            triggers,
             active_skin_id: Arc::new(RwLock::new(DEFAULT_SKIN_ID.to_owned())),
             main_skin_tainted: Arc::new(AtomicBool::new(false)),
             sdk_dist_dir,

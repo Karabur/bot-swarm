@@ -8,6 +8,8 @@
 
 ## Task `T4.1`: Persistent Cron / Interval Scheduler & Sleep/Wake Catch-Up (`crates/bs-core`)
 
+> **Status (2026-12-02).** Wired in both apps by `TriggerHost` (`crates/bs-runtime/src/trigger_host.rs`). It loads the triggers of every trusted, unpaused Bot at start and loads a Bot again when its state or pause flag changes in the World Graph, so a Bot that goes to `PendingConfigTrust` loses its triggers at once. The three engines share the tray's pause flag. The desktop runs the timer loop; the headless daemon ticks the timers in its own loop.
+
 - **Depends On:** `T1.3`, `T1.5`, `T3.2`
 - **Files to Create:**
   - `crates/bs-core/src/triggers/scheduler.rs`
@@ -27,6 +29,8 @@
 ---
 
 ## Task `T4.2`: Native OS Environment Hooks & Cooldown Coalescer (`crates/bs-core`)
+
+> **Status (2026-12-02).** `macos_events.rs` listens to `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked` (CoreFoundation distributed notifications) and to IOKit power-source changes, on its own run-loop thread. macOS delivers distributed notifications only through the main thread's run loop, so screen events arrive in the desktop app but not in the headless daemon on macOS; power events arrive in both. System wake is found from a wall-clock jump and sent as `NodeOnline` (the Linux monitor sends the same on wake); there is no IOKit sleep registration, because a missed acknowledgement would delay the Mac's sleep. `fs.changed` events have no source yet. The desktop sends `bs://power-throttle` to the skin on start and on each power change (occlusion and idle are not measured yet).
 
 - **Depends On:** `T4.1`
 - **Files to Create:**
@@ -86,6 +90,8 @@
   - Unit tests verifying `LocalDirConnector` list/search/read/write_note and asserting symlink or `../` escape outside the mount directory returns `ContextError::PathTraversalDenied`.
   - `cargo test -p bs-core`
 
+> **Status (2026-12-02).** Wired into both apps by `crates/bs-runtime/src/project_context.rs`. One `ProjectContextManager` serves all Projects. A Project's `[[context]]` mounts are registered on first use, only when the Project is trusted and its `project.toml` on disk matches the pinned hash. Every call checks this again; a changed file removes the mounts. The four `context.*` MCP tools use the caller's own Project only, call `PolicyGate::check(ContextAccess)` through the manager, and scrub results and errors. Mount IDs: `project_context` (the notes folder `<anchor>/context/`), then `local_dir`, `ssh_dir`, `google_drive`, `linear` (`<kind>_2` for a second mount of a kind). A relative `local_dir` path starts at the folder that holds `.bot-swarm/`. Mounts are read-only through the tools; `context.write_project_note` (with `append`) writes only to `project_context`. A search over all mounts lists failing mounts in `errors` and keeps the other hits. The headless `ContextSearchReq` goes through the same code and returns hit URIs (it used to match file names under the anchor). The desktop app has no separate context search; its agents use the same MCP tools. Not done: `plugin` mounts (listed as a notice), the deny list of the sandbox for `local_dir` roots, `sync_all_caches` scheduling, and context mounts in the system preamble.
+
 ---
 
 ## Task `T4.5`: Vault-Backed `SshDir` Remote Context Connector (`crates/bs-core`)
@@ -101,6 +107,8 @@
 - **Verification:**
   - Spin up an in-process `russh::server::Server` test fixture in `cargo test` with an ephemeral Ed25519 host + client key stored in `InMemorySecretStore` -> verify `list_items`, `read_item`, `search`, path-containment enforcement, and host-key mismatch rejection.
   - `cargo test -p bs-core`
+
+> **Status (2026-12-02).** In use through the runtime. `credential` names a Bot secret (`{{BS_SECRET:<name>}}` or `<name>`, with "use as SSH key" allowed; the value is the private key) or a Bot Swarm-owned key (`ssh-key`, `ssh-key:bot`, `ssh-key:project`, `ssh-key:global`). For each call Core checks the policy (`SecretLeaseRequest`, sink `ssh`), loads the key into a private `ssh-agent` (`SshAgentBroker`, key passed on standard input), and runs `/usr/bin/ssh` / `sftp` with `-F none`, `IdentityAgent=<that agent>` and no default key files, so the user's own keys and `ssh_config` are not used. The agent stops when the call ends. Host keys are checked against `<user home>/.ssh/known_hosts` (`StrictHostKeyChecking=yes`). Still the `OpenSshCliTransport`, not `russh`: the pinned `host_key_sha256` is not enforced by the CLI transport (only the mock checks it), and there is no `host_key_sha256` field in `ContextMountSpec::SshDir` yet.
 
 ---
 
@@ -121,3 +129,5 @@
 - **Verification:**
   - Integration tests using `wiremock` (or local `axum` mock servers) mocking Google Drive REST v3 and Linear GraphQL endpoints -> verify search, markdown export, incremental `context-cache/` mirroring, and zero raw OAuth/API token leakage in returned `ContextItemContent`.
   - `cargo test -p bs-core`
+
+> **Status (2026-12-02).** In use through the runtime. `credential` names a Bot secret whose allowed hosts must include `www.googleapis.com` or `api.linear.app`. For each call Core checks the policy (`SecretLeaseRequest`, sink `https`), mints a lease for that one host bound to a one-call session, sends the requests through `VaultHttpClient`, and revokes the lease afterwards. A secret that needs per-use approval is refused. The secret's value is also added to the connector's scrubber, so an API answer that repeats it is redacted. Tests: `crates/bs-runtime/tests/project_context.rs` (mock Drive, Linear and SSH transports through the MCP backend). Not done: OAuth refresh for Google tokens, scheduled cache mirroring, and the Linear poller feeding `TriggerBus`.
