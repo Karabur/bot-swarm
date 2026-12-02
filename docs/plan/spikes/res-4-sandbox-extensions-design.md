@@ -153,11 +153,13 @@ Each extension is one module with its own settings, tests and probes. It depends
 | | |
 | :--- | :--- |
 | **Purpose** | Git works in the sandbox, for any git host, and cannot be turned into an escape. |
-| **Contributes** | The real `git` binary on `PATH` and read access to the developer directory. A Bot-owned git config through `GIT_CONFIG_GLOBAL` (author name of the Bot). Deny-write rules for `.git/hooks` and `.git/config` in the workspace. |
+| **Contributes** | The real `git` binary on `PATH` and read access to the developer directory. A Bot-owned git config through `GIT_CONFIG_GLOBAL` (author name of the Bot). Write access to the repository's git directory, also when the session runs in a linked worktree. A deny-write rule for the `hooks` directory. |
+| **Bot can** | Commit, branch, merge, pull, push, and add worktrees (inside the workspace or its temp directory). |
+| **Config guard** | `.git/config` stays writable, because normal work writes it. Before and after each turn the runtime lists the config keys that run programs (`core.fsmonitor`, `core.hooksPath`, `!` aliases, filters). A new one gives the user a security notice. |
 | **HTTPS remotes** | For each configured host: an `insteadOf` rule that sends git to an `http_injector`, which adds the token. |
 | **SSH remotes** | `uses = ["ssh"]`. It sets `core.sshCommand` to the config that the `ssh` extension generates. |
 | **Host side** | It also owns a helper that builds hardened git commands (`core.fsmonitor=false`, no hooks). All Core code that runs git on a Bot-writable repository must use it. |
-| **Limit** | With `.git/config` write-denied, the Bot cannot add a remote or change local config. It must ask (`decide` returns `AskUser`). |
+| **Limit** | The config guard warns after the fact; it does not prevent. Hook installers (`pre-commit install`) fail, because `hooks` is read-only. |
 
 ### 6.2 `ssh`
 
@@ -165,10 +167,11 @@ Each extension is one module with its own settings, tests and probes. It depends
 | :--- | :--- |
 | **Purpose** | `ssh`, `scp`, `rsync` and git over SSH work. The key never enters the sandbox. |
 | **Contributes** | An `ssh_agent` broker. `SSH_AUTH_SOCK`. A generated `ssh_config` and `known_hosts`. Port 22 for the allowed hosts. |
-| **Key source** | A Bot-owned or project-owned key from the vault. Linking a key from the user's own agent comes later, with the custom agent. |
+| **Key source** | Three scopes in the vault: a global key, one key per project, one key per Bot. A session gets its Bot's key, its project's key and the global key, and no other. Linking a key from the user's own agent comes later, with the custom agent. |
+| **Key management** | The trusted **SSH Keys** window: create, replace and delete a key per scope, and copy its public key. |
 | **Requests** | A new host returns `AskUser`. With the custom agent, the approval is live. |
 | **User notice** | "This Bot can open SSH sessions to: `<hosts>` with key `<fingerprint>`." |
-| **Limit** | The limit is per host, not per repository. |
+| **Limit** | No host limit yet: a key works on every host where the user registered its public key. Known hosts are trusted on first use and kept per session. |
 
 ### 6.3 `gh`
 
@@ -289,33 +292,38 @@ A purely declarative form (manifest only, with a static `[contribute]` table) co
 
 ## 11. Open Points
 
-1. **Write-deny on `.git/config`.** It blocks a known escape class, and it also blocks normal commands such as `git remote add`. Claude Code and Cursor made the same trade.
+1. **`.git/config` (decided 2026-12-02).** It stays writable so that Bots can push, branch, merge and use worktrees. A guard reports new config keys that run programs. Only `hooks` is read-only.
 2. **Reading the user's `gh` token.** `gh auth token` run by Core is simple. It means Core touches the user's Keychain entry at each session start.
 3. **Docker `filtered` mode** is a design only. It needs its own spike before `T10.7`.
 4. **Linux.** Landlock cannot deny a path inside a grant, and it filters Unix sockets only with extra work. The capability check will reject some specs there until the Linux backend grows.
 
 ---
 
-## 11a. Implementation Status (2026-12-01)
+## 11a. Implementation Status (2026-12-02)
 
 | Task | State | Notes |
 | :--- | :--- | :--- |
 | `T10.0` | Done, with one part left | New spec fields, capability report, fail-closed check, Seatbelt default. `allow_network` is still a boolean; the `ProxyOnly` mode comes with `T10.6`. |
-| `T10.1` | Done, with parts left | `bs-security` crate: kernel, contract, fixed rules, provenance, generated files. Wired into every CLI turn. |
-| `T10.2` | Done, with one part left | `git` extension and hardened host-side git (`HOST_GIT_HARDENING`: no hooks, no `core.fsmonitor`). The HTTPS token part comes with `T10.4`. |
-| `T10.3`–`T10.9` | Not started | |
+| `T10.1` | Done, with parts left | `bs-security` crate: kernel, contract, fixed rules, provenance, generated files, broker plan. Wired into every CLI turn. |
+| `T10.2` | Done, with one part left | `git` extension, config guard, hardened host-side git. The HTTPS token part comes with `T10.4`. |
+| `T10.3` | Done, with parts left | Key store with three scopes, `ssh_agent` broker (stock `ssh-agent`), `ssh` extension, trusted SSH Keys window. No host limits yet. |
+| `T10.4`–`T10.9` | Not started | |
 
 Choices made during implementation:
 
 - **Linux:** the backends there cannot filter Unix sockets or host services yet. On Linux the gap is logged on every run and does not block the run. On macOS a gap blocks the run.
 - **Backend setting:** the environment variable `BOT_SWARM_SANDBOX_BACKEND` (`seatbelt` or `nono`). A Settings entry can replace it later.
-- **`/private/tmp` stays writable.** `claude` writes to `/tmp/claude-<uid>` and fails without it. Finding 8 of the report stays open.
-- **`.git/config` and `.git/hooks` are read-only** for the Bot (open point 1 decided as designed). `git push -u` and `git remote add` fail for the Bot.
+- **Temp directory:** the shared `/private/tmp` is no longer granted. Each session has its own temp directory (`TMPDIR`), and `CLAUDE_CODE_TMPDIR` points `claude` at it. `codex` and `agy` were not tested without the shared directory.
 - **All built-in extensions are on** for every CLI session. Switches per Bot and per project are not built yet.
+- **Brokers live for one turn.** The runtime starts the agent before the CLI and stops it when the turn ends.
 - **Left in the runtime:** the workspace, CLI binary and provider paths are still computed in `executor.rs` and passed to the kernel as base grants.
-- **Brokers are not in the contract yet.** `Contribution` gets a `brokers` field with the first primitive (`T10.3`).
 
-Verified by tests on macOS: a real `git commit` under Seatbelt with the kernel plan, the real `claude` CLI reaching its API under the new profile, blocked unlisted sockets, read-only `.git/config`, and an empty inherited environment.
+Verified by tests on macOS:
+
+- The real `claude` CLI reaches its API under the new profile, with a private temp directory.
+- Real git under Seatbelt: commit, branch, merge, `git worktree add`, and a commit from a linked worktree.
+- A Bot pushes over SSH to a local test server with a key from the vault. It cannot read the key, and the push fails once the broker stops.
+- Unlisted sockets are blocked, `hooks` is read-only, and the inherited environment is empty.
 
 ---
 

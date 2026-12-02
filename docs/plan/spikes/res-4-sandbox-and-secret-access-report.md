@@ -54,8 +54,8 @@ Findings:
 | 5. Git does not run | **Closed** by the `git` extension. |
 | 6. Backend chosen by `PATH` | **Closed**: Seatbelt is the macOS default; `BOT_SWARM_SANDBOX_BACKEND=nono` selects nono. |
 | 7. nono ignores the deny list | **Was already fixed** on `main` during this spike (per-run nono profile). The finding described older code. |
-| 8. Shared `/private/tmp` | **Open.** `claude` needs `/tmp/claude-<uid>`, so the blanket grant stays for now. |
-| 9. Host-side git hardening | **Closed.** The `git` extension makes hooks and config read-only for the Bot, and every host-side git command runs with hooks and `core.fsmonitor` off (`HOST_GIT_HARDENING`). |
+| 8. Shared `/private/tmp` | **Closed.** The shared directory is no longer granted. Each session has its own temp directory, and `CLAUDE_CODE_TMPDIR` points `claude` at it. |
+| 9. Host-side git hardening | **Closed for Bot Swarm's own git:** every host-side git command runs with hooks and `core.fsmonitor` off (`HOST_GIT_HARDENING`), and `hooks` is read-only for the Bot. `.git/config` stays writable so that Bots can push and branch; a guard warns the user when a turn adds a config key that runs a program. |
 
 ### About `nono`
 
