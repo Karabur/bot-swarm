@@ -50,6 +50,23 @@ Prerequisites: Rust (rustup; the toolchain is pinned in `rust-toolchain.toml`) a
 
 This is a local developer flow. Distribution to other machines needs a signed remote updater (`tauri-plugin-updater` with Ed25519 keys and an update server) and Apple notarization. That is follow-up work for `T7.5`.
 
+## Sandbox and permissions
+
+Bot Swarm runs every CLI agent (`claude`, `codex`, `agy`) inside the OS kernel sandbox (`nono`, or the built-in macOS Seatbelt profile). The sandbox is the guard: inside it, the CLIs run with full access by default, because agent turns cannot answer permission prompts. If no kernel sandbox is available, agent runs fail instead of running unsandboxed.
+
+A deny list keeps paths away from every Bot, even inside a granted project folder or worktree:
+
+- **Built-in entries** (always on): `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, Bot Swarm's own state in `~/.bot-swarm`, and other Bots' workspaces.
+- **Your entries**: start with common personal-data locations (cloud credentials, registry tokens, shell history, keychains, browser profiles, Mail and Messages, `~/Documents`, `~/Desktop`, `~/Downloads`). A project inside a denied folder still works for its own Bot.
+
+To review or edit the list:
+
+- Desktop: tray menu → **Settings…** → Sandbox. You can add or remove entries, edit notes, test whether Bots can read a path, and change the default CLI run mode (`full_access` or `cli_default`).
+- Headless: `bot-swarm-daemon sandbox list`, `sandbox deny <path> --note "why"`, `sandbox allow <path>`, `sandbox check <path>`, `sandbox mode [full_access|cli_default]`.
+- Per Bot: set `cli_mode = "cli_default"` in `bot.toml` to keep that CLI's own permission prompts.
+
+Changes apply to the next agent turn and are recorded in the audit log. See [architecture §5.2](./docs/architecture.md) for details.
+
 ## Rollout Roadmap (User-Specified)
 
 1. **Phase 1 — macOS Desktop + Core Foundation:** Native Rust GUI + background daemon, persistent Bots with user-editable workspaces (`SOUL.md`, `AGENTS.md`, `memory`), typed concurrent sessions (`chat` spawning parallel focused `task`s + event-driven `automation`s), recursive ad-hoc subagents, many-to-many group chat, composable Project Context connectors, Default Skin built 100% from the **Skin SDK**, built-in **Deterministic Workflows**, macOS Keychain + host secret placeholders, deterministic Core approval gate, and **`nono`** CLI sandbox spike (with separate-OS-user fallback).
