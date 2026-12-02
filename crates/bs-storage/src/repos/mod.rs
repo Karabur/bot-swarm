@@ -8,7 +8,7 @@ pub mod projects;
 pub mod sessions;
 pub mod workflows;
 
-pub use audit::{AuditLogRecord, AuditRepo, NewAuditLog};
+pub use audit::{AuditLogQuery, AuditLogRecord, AuditRepo, NewAuditLog, MAX_AUDIT_PAGE_SIZE};
 pub use bots::{BotRecord, BotsRepo};
 pub use group_chat::{GroupChatRepo, GroupMessageRecord, PeerSyncCursorRecord};
 pub use packages::{
