@@ -129,6 +129,35 @@ curl -H "Authorization: Bearer $BS_SECRET_STRIPE" "$BS_SECRET_GATEWAY/api.stripe
 - Every stored secret is also removed from agent output, API error text, the audit view and upstream pull-request diffs.
 - `sudo` cannot run inside the kernel sandbox, so a Bot cannot use a secret as a `sudo` password.
 
+### Integrations (webhooks and Slack)
+
+An event from GitHub, Slack or Linear can start a Bot's automation. The Bot's `bot.toml` needs a matching trigger:
+
+```toml
+[[triggers]]
+kind = "integration"
+connector = "github"
+event = "pull_request.merged"
+action = { session_prompt = "Review what was merged" }
+```
+
+**Webhooks.** Bot Swarm listens on `127.0.0.1:8787` when you turn webhooks on. Each hook has its own URL, `/webhooks/<connector>/<hook_id>`, and its own signing secret. A request without a valid signature gets HTTP 401, and no Bot sees it. To receive webhooks from the internet, forward to the listener on purpose, for example with `tailscale funnel`.
+
+**Slack Socket Mode.** Bot Swarm connects to Slack itself, so no port must be open. It needs a Slack app-level token (`xapp-…`, scope `connections:write`). No Bot sees the token.
+
+To set them up:
+
+- Desktop: tray menu → **Access & Security…** → **Integrations**.
+- Headless (vault unsealed):
+
+  ```sh
+  bot-swarm-daemon integration hook add github main-repo   # asks for the signing secret
+  bot-swarm-daemon integration webhooks on --port 8787
+  bot-swarm-daemon integration slack-token                 # asks for the xapp- token
+  bot-swarm-daemon integration slack on
+  bot-swarm-daemon integration show
+  ```
+
 ### Sandbox backend
 
 To choose the sandbox backend, set the environment variable `BOT_SWARM_SANDBOX_BACKEND` before you start Bot Swarm:

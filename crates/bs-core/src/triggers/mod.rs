@@ -20,7 +20,7 @@ pub use macos_events::spawn_macos_event_monitor;
 pub use scheduler::{
     Clock, ManualTestClock, SystemClock, TriggerScheduler, SLEEP_JUMP_THRESHOLD_MS,
 };
-pub use slack_socket::{SlackFrameOutcome, SlackSocketClient};
+pub use slack_socket::{SlackFrameOutcome, SlackSocketClient, SLACK_API_BASE};
 pub use webhooks::{webhook_router, WebhookHookConfig, WebhookState};
 
 use crate::error::{CoreError, Result};

@@ -50,7 +50,7 @@ pub use triggers::{
     map_logind_dbus_line, parse_logind_dbus_line, process_dbus_lines, webhook_router, Clock,
     EnvEvent, EnvTriggerEngine, IntegrationDispatcher, IntegrationEvent, LinuxDbusSignal,
     ManualTestClock, SlackFrameOutcome, SlackSocketClient, SystemClock, TriggerScheduler,
-    WebhookHookConfig, WebhookState, WorkflowTriggerEvent, DEFAULT_FS_DEBOUNCE_MS,
+    WebhookHookConfig, WebhookState, WorkflowTriggerEvent, DEFAULT_FS_DEBOUNCE_MS, SLACK_API_BASE,
     SLEEP_JUMP_THRESHOLD_MS,
 };
 pub use world_hub::{WorldHub, MAX_RECENT_FLOWS, WORLD_DELTA_CHANNEL_CAPACITY};

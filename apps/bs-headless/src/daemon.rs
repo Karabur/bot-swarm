@@ -168,6 +168,8 @@ pub struct HeadlessNodeRuntime {
     config_monitor: Option<Arc<ConfigTrustMonitor>>,
     /// Trigger engines of every trusted Bot (`T4.1`–`T4.3`).
     triggers: Arc<bs_runtime::trigger_host::TriggerHost>,
+    /// Signed webhooks and Slack Socket Mode (`T4.3`).
+    integrations: Arc<bs_runtime::integrations::IntegrationService>,
     /// `[[context]]` mounts of trusted Projects, for the paired-device context search.
     project_context: ProjectContext,
 }
@@ -334,6 +336,13 @@ impl HeadlessNodeRuntime {
                 watch_os_events: true,
             })
             .await;
+        let integrations = bs_runtime::integrations::IntegrationService::new(
+            db.clone(),
+            Arc::clone(providers.store()),
+            Arc::clone(triggers.integrations()),
+            agent_runtime.vault_http(),
+        );
+        integrations.apply().await;
 
         let overlay = OverlayResolver::from_app_paths(&paths);
         let approval_gate = Arc::new(ApprovalGate::new(
@@ -392,6 +401,7 @@ impl HeadlessNodeRuntime {
             providers,
             config_monitor,
             triggers,
+            integrations,
             project_context,
         })
     }
@@ -430,6 +440,11 @@ impl HeadlessNodeRuntime {
     /// Provider sign-in manager (credentials in the encrypted vault).
     pub fn providers(&self) -> &Arc<ProviderAuth> {
         &self.providers
+    }
+
+    /// Signed webhooks and Slack Socket Mode of this node.
+    pub fn integrations(&self) -> &Arc<bs_runtime::integrations::IntegrationService> {
+        &self.integrations
     }
 
     /// The trigger engines of this node.

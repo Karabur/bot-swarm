@@ -1140,3 +1140,109 @@ async fn bot_secrets_are_managed_only_from_the_access_window_and_never_returned(
     assert!(bot_secrets_list_impl(&state, win).await?.secrets.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn integrations_are_managed_only_from_the_access_window_and_secrets_never_return(
+) -> Result<()> {
+    use bs_desktop::integration_commands::{
+        integrations_hook_add_impl, integrations_hook_remove_impl, integrations_set_slack_impl,
+        integrations_set_webhooks_impl, integrations_slack_token_impl, integrations_view_impl,
+    };
+    let tmp = TempDir::new()?;
+    let state = new_state(&tmp).await?;
+    let win = TRUSTED_WINDOW_ACCESS;
+    let secret = "whsec_desktop_0123456789";
+    let token = "xapp-1-DESKTOP-0123456789";
+
+    for label in ["main-skin", TRUSTED_WINDOW_SETTINGS, "core-approval"] {
+        assert!(is_untrusted(
+            &integrations_view_impl(&state, label).await.unwrap_err()
+        ));
+        assert!(is_untrusted(
+            &integrations_hook_add_impl(
+                &state,
+                label,
+                "github",
+                "repo",
+                Zeroizing::new(secret.to_owned())
+            )
+            .await
+            .unwrap_err()
+        ));
+        assert!(is_untrusted(
+            &integrations_set_webhooks_impl(&state, label, true, "127.0.0.1".to_owned(), 8787)
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_untrusted(
+            &integrations_slack_token_impl(&state, label, Some(Zeroizing::new(token.to_owned())))
+                .await
+                .unwrap_err()
+        ));
+    }
+
+    let view = integrations_hook_add_impl(
+        &state,
+        win,
+        "github",
+        "repo",
+        Zeroizing::new(secret.to_owned()),
+    )
+    .await?;
+    assert_eq!(view.settings.webhooks.hooks.len(), 1);
+    assert!(view.hooks_without_secret.is_empty());
+    assert_eq!(
+        state
+            .providers
+            .store()
+            .get_secret("integration.webhook.github.repo")?
+            .as_str(),
+        secret
+    );
+    // Bad input is refused.
+    assert!(integrations_hook_add_impl(
+        &state,
+        win,
+        "gitlab",
+        "x",
+        Zeroizing::new(secret.to_owned())
+    )
+    .await
+    .is_err());
+    assert!(
+        integrations_set_webhooks_impl(&state, win, false, "not-an-ip".to_owned(), 8787)
+            .await
+            .is_err()
+    );
+
+    // The listener starts on a free port and stops again.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let view =
+        integrations_set_webhooks_impl(&state, win, true, "127.0.0.1".to_owned(), port).await?;
+    assert_eq!(
+        view.status.webhook_listening.as_deref(),
+        Some(format!("http://127.0.0.1:{port}").as_str())
+    );
+    let view =
+        integrations_set_webhooks_impl(&state, win, false, "127.0.0.1".to_owned(), port).await?;
+    assert!(view.status.webhook_listening.is_none());
+
+    let view =
+        integrations_slack_token_impl(&state, win, Some(Zeroizing::new(token.to_owned()))).await?;
+    assert!(view.slack_token_stored);
+    let view = integrations_set_slack_impl(&state, win, false).await?;
+    assert_eq!(view.status.slack, "off");
+    let json = serde_json::to_string(&integrations_view_impl(&state, win).await?)?;
+    assert!(!json.contains(secret) && !json.contains(token));
+
+    let view = integrations_hook_remove_impl(&state, win, "github", "repo").await?;
+    assert!(view.settings.webhooks.hooks.is_empty());
+    assert!(state
+        .providers
+        .store()
+        .get_secret("integration.webhook.github.repo")
+        .is_err());
+    Ok(())
+}

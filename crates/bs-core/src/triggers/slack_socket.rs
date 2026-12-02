@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_tungstenite::tungstenite::Message;
 
+/// Base URL of the Slack Web API.
+pub const SLACK_API_BASE: &str = "https://slack.com";
+
 /// Result of processing a single Slack Socket Mode text frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlackFrameOutcome {
@@ -54,9 +57,28 @@ impl SlackSocketClient {
         session_id: &SessionId,
         app_token_placeholder: &str,
     ) -> Result<String> {
+        Self::open_connection_url_at(
+            http_client,
+            session_id,
+            app_token_placeholder,
+            SLACK_API_BASE,
+        )
+        .await
+    }
+
+    /// Like [`Self::open_connection_url`] against another API base (tests use a local server).
+    pub async fn open_connection_url_at(
+        http_client: &VaultHttpClient,
+        session_id: &SessionId,
+        app_token_placeholder: &str,
+        api_base: &str,
+    ) -> Result<String> {
         let req = OutgoingHttpRequest::new(
             http::Method::POST,
-            "https://slack.com/api/apps.connections.open",
+            format!(
+                "{}/api/apps.connections.open",
+                api_base.trim_end_matches('/')
+            ),
         )
         .with_header("Authorization", format!("Bearer {app_token_placeholder}"))
         .with_header("Content-Type", "application/x-www-form-urlencoded");
@@ -120,6 +142,16 @@ impl SlackSocketClient {
             spawned_sessions,
             disconnect_requested: false,
         })
+    }
+
+    /// Opens the Socket Mode WebSocket at `url` (from [`Self::open_connection_url`]) and runs
+    /// the message loop until Slack asks for a reconnect or the socket closes. Returns the
+    /// number of frames handled.
+    pub async fn run_url(&self, url: &str) -> Result<usize> {
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.map_err(|err| {
+            CoreError::InvalidOperation(format!("websocket connect failed: {err}"))
+        })?;
+        self.run_stream(socket).await
     }
 
     /// Runs the Socket Mode message loop over any WebSocket `Stream + Sink`

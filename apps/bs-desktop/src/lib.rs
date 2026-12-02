@@ -7,6 +7,7 @@
 pub mod access_commands;
 pub mod error;
 pub mod hit_test;
+pub mod integration_commands;
 pub mod ipc_commands;
 pub mod live_update;
 pub mod settings_commands;
@@ -340,6 +341,12 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             access_commands::bot_secrets_list,
             access_commands::bot_secret_set,
             access_commands::bot_secret_delete,
+            integration_commands::integrations_view,
+            integration_commands::integrations_set_webhooks,
+            integration_commands::integrations_hook_add,
+            integration_commands::integrations_hook_remove,
+            integration_commands::integrations_set_slack,
+            integration_commands::integrations_slack_token,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main-skin" {
