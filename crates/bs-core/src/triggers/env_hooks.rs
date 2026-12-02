@@ -201,6 +201,15 @@ impl EnvTriggerEngine {
         guard.retain(|t| !(t.project_id.as_ref() == project_id && &t.bot_id == bot_id));
     }
 
+    /// Whether any registered trigger listens for `kind`.
+    pub fn has_triggers_for(&self, kind: EnvEventKind) -> bool {
+        self.triggers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|t| t.event == kind)
+    }
+
     /// Subscribes to deterministic workflow trigger dispatches.
     pub fn subscribe_workflows(&self) -> broadcast::Receiver<WorkflowTriggerEvent> {
         self.workflow_tx.subscribe()

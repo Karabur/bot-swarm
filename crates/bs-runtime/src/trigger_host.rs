@@ -85,6 +85,8 @@ pub struct TriggerHost {
     integrations: Arc<IntegrationDispatcher>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     os_events: broadcast::Sender<EnvEvent>,
+    /// Source of `fs.changed` events; `None` until [`TriggerHost::start`] watches the OS.
+    fs_watcher: Mutex<Option<Arc<crate::fs_watch::ProjectFsWatcher>>>,
 }
 
 impl std::fmt::Debug for TriggerHost {
@@ -175,6 +177,7 @@ impl TriggerHost {
             integrations,
             tasks: Mutex::new(Vec::new()),
             os_events: broadcast::channel(64).0,
+            fs_watcher: Mutex::new(None),
         })
     }
 
@@ -276,6 +279,29 @@ impl TriggerHost {
         self.integrations.remove_bot_triggers(project_id, bot_id);
     }
 
+    /// Watches Project files while some Bot has an `fs.changed` trigger.
+    pub async fn refresh_fs_watches(&self) {
+        let watcher = self
+            .fs_watcher
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(watcher) = watcher {
+            let active = self.env.has_triggers_for(bs_proto::EnvEventKind::FsChanged);
+            watcher.refresh(&self.db, active).await;
+        }
+    }
+
+    /// The Project roots watched for `fs.changed` now.
+    pub fn watched_project_roots(&self) -> Vec<PathBuf> {
+        self.fs_watcher
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|w| w.roots())
+            .unwrap_or_default()
+    }
+
     /// Registers the triggers of every Bot in `state.db`. Returns how many Bots have them.
     pub async fn sync_all(&self) -> usize {
         let bots = match self.db.bots().list_all_bots().await {
@@ -333,7 +359,17 @@ impl TriggerHost {
                         let now = (bot.state, bot.paused);
                         if seen.insert(key, now) != Some(now) {
                             host.sync_bot(bot.project_id.as_ref(), &bot.id).await;
+                            host.refresh_fs_watches().await;
                         }
+                    }
+                    WorldDelta::EntityUpserted {
+                        entity: WorldEntity::Project(_),
+                    }
+                    | WorldDelta::EntityRemoved {
+                        entity_kind: WorldEntityKind::Project,
+                        ..
+                    } => {
+                        host.refresh_fs_watches().await;
                     }
                     WorldDelta::EntityRemoved {
                         entity_kind: WorldEntityKind::Bot,
@@ -342,6 +378,7 @@ impl TriggerHost {
                         // The id alone does not say which scope; load all Bots again.
                         seen.clear();
                         host.sync_all().await;
+                        host.refresh_fs_watches().await;
                     }
                     _ => {}
                 }
@@ -383,13 +420,39 @@ impl TriggerHost {
         }
         if options.watch_os_events {
             tasks.extend(self.watch_os_events());
+            tasks.push(self.watch_project_files());
         }
         self.tasks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .extend(tasks);
 
+        self.refresh_fs_watches().await;
         self.env_event(EnvEvent::AppStarted).await;
+    }
+
+    /// Starts the Project file watcher and forwards its changes as `fs.changed` events.
+    fn watch_project_files(self: &Arc<Self>) -> JoinHandle<()> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(ProjectId, PathBuf)>();
+        *self.fs_watcher.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(Arc::new(crate::fs_watch::ProjectFsWatcher::new(tx)));
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some((project_id, path)) = rx.recv().await {
+                let Some(host) = weak.upgrade() else { break };
+                // The engine batches a burst over its quiet window.
+                if let Err(err) = host
+                    .env
+                    .handle_event(EnvEvent::FsChanged {
+                        project_id: Some(project_id),
+                        paths: vec![path],
+                    })
+                    .await
+                {
+                    warn!(error = %err, "file-change trigger failed");
+                }
+            }
+        })
     }
 
     /// Starts the OS event sources and the wake detector. Each event goes to the environment

@@ -205,3 +205,119 @@ async fn trusted_bot_triggers_fire_and_are_dropped_when_the_bot_goes_pending() -
     assert!(timers.tick().await?.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn a_saved_file_in_a_trusted_project_starts_the_bots_fs_changed_automation() -> Result<()> {
+    use bs_proto::{ProjectId, ProjectManifest};
+    use bs_storage::ProjectRecord;
+
+    const FS_BOT_TOML: &str = r#"
+name = "Watcher"
+harness = "claude"
+
+[[triggers]]
+id = "on_save"
+kind = "environment"
+event = "fs.changed"
+action = { session_prompt = "Files changed in the project" }
+"#;
+    let dir = tempfile::tempdir()?;
+    let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+    let node_id = NodeId::new("node_fs");
+    let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+    let gate: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+    let exec = Arc::new(RecordingExecutor {
+        prompts: Mutex::new(Vec::new()),
+    });
+    let sessions = Arc::new(SessionScheduler::new(
+        node_id.clone(),
+        db.clone(),
+        Arc::clone(&hub),
+        Arc::clone(&gate),
+        Arc::clone(&exec) as Arc<dyn SessionExecutor>,
+        Arc::new(bs_sandbox::WorktreeManager::new()),
+    ));
+
+    // A trusted Project with a repository, and a Bot of that Project with an fs.changed trigger.
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src"))?;
+    std::fs::create_dir_all(repo.join("target"))?;
+    let project_id = ProjectId::new("proj_watch");
+    db.projects()
+        .upsert_project(&ProjectRecord {
+            project_id: project_id.clone(),
+            name: "Watch".to_owned(),
+            anchor_path: repo.join(".bot-swarm").to_string_lossy().into_owned(),
+            repo_path: Some(repo.to_string_lossy().into_owned()),
+            manifest: ProjectManifest {
+                project_id: project_id.clone(),
+                name: "Watch".to_owned(),
+                context: Vec::new(),
+            },
+            trust_status: StoredTrustStatus::Trusted,
+            updated_at_ms: 1,
+        })
+        .await?;
+    let workspace = dir.path().join("bots").join("watcher");
+    std::fs::create_dir_all(&workspace)?;
+    let bot_toml = workspace.join("bot.toml");
+    std::fs::write(&bot_toml, FS_BOT_TOML)?;
+    ConfigTrustVerifier::trust_file(&db, &bot_toml, "user").await?;
+    let manifest: BotManifest = toml::from_str(FS_BOT_TOML)?;
+    db.bots()
+        .upsert_bot(&BotRecord {
+            scope_project_id: Some(project_id.clone()),
+            bot_id: BotId::new("bot_watcher"),
+            workspace_path: workspace.to_string_lossy().into_owned(),
+            manifest: manifest.clone(),
+            trust_status: StoredTrustStatus::Trusted,
+            paused: false,
+            updated_at_ms: 1,
+        })
+        .await?;
+    sessions.register_bot(
+        Some(project_id.clone()),
+        BotId::new("bot_watcher"),
+        manifest,
+        Some(workspace),
+    );
+
+    let host = TriggerHost::new(
+        node_id,
+        db,
+        hub,
+        sessions,
+        gate,
+        Arc::new(AtomicBool::new(false)),
+    );
+    host.start(TriggerHostOptions {
+        run_timer_loop: false,
+        watch_os_events: true,
+    })
+    .await;
+    let root = std::fs::canonicalize(&repo)?;
+    assert_eq!(host.watched_project_roots(), vec![root]);
+    // Let FSEvents start before the edits.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // A build output change fires nothing; a source change fires once after the quiet window.
+    std::fs::write(repo.join("target").join("out.bin"), b"x")?;
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert!(exec.prompts().is_empty(), "{:?}", exec.prompts());
+    std::fs::write(repo.join("src").join("a.rs"), "fn main() {}")?;
+    std::fs::write(repo.join("src").join("b.rs"), "fn b() {}")?;
+    let mut prompts = Vec::new();
+    for _ in 0..100 {
+        prompts = exec.prompts();
+        if !prompts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(
+        prompts[0].contains("Files changed in the project"),
+        "{prompts:?}"
+    );
+    Ok(())
+}

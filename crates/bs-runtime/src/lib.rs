@@ -27,6 +27,7 @@ mod bot_secrets;
 pub mod config;
 pub mod config_watch;
 pub mod executor;
+pub mod fs_watch;
 pub mod integrations;
 pub mod mcp_backend;
 pub mod project_context;
