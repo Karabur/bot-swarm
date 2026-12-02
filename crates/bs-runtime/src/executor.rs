@@ -121,6 +121,8 @@ struct TurnPlan {
     harness: String,
     runner: Arc<dyn AgentRunner>,
     request: TurnRequest,
+    /// Brokers that must run until the turn ends.
+    _guards: Vec<TurnGuard>,
 }
 
 /// A user-visible reason the turn cannot run (becomes a `Failed` result, never an `Err`).
@@ -390,15 +392,17 @@ async fn plan_turn(
         .map_err(Blocked)?;
         // Last step: the security layer sees the complete deny list and closes everything that
         // no extension opened.
-        apply_security_layer(
+        let guards = apply_security_layer(
             shared,
             &mut request,
             bot.as_ref().map(|b| b.manifest.name.as_str()),
-        )?;
+        )
+        .await?;
         return Ok(TurnPlan {
             harness,
             runner,
             request,
+            _guards: guards,
         });
     }
 
@@ -408,6 +412,7 @@ async fn plan_turn(
         harness,
         runner,
         request,
+        _guards: Vec::new(),
     })
 }
 
@@ -655,28 +660,38 @@ async fn plan_cli(
     Ok(runner)
 }
 
-/// Runs the security kernel over a planned CLI turn.
+/// Something that must stay alive for the whole turn (a running broker).
+type TurnGuard = Box<dyn std::any::Any + Send>;
+
+/// Runs the security kernel over a planned CLI turn and starts the brokers it asks for.
 ///
 /// The kernel takes the grants the runtime computed, starts from a closed base profile (empty
 /// environment, no Unix socket except Core's own, no host service), lets the enabled sandbox
-/// extensions open what their tool needs, and writes the result back into the request.
-fn apply_security_layer(
-    shared: &RuntimeShared,
+/// extensions open what their tool needs, and writes the result back into the request. The
+/// returned guards hold the brokers; dropping them stops the brokers.
+async fn apply_security_layer(
+    shared: &Arc<RuntimeShared>,
     request: &mut TurnRequest,
     bot_name: Option<&str>,
-) -> std::result::Result<(), Blocked> {
+) -> std::result::Result<Vec<TurnGuard>, Blocked> {
     let config = &shared.config;
-    let session_tmp = config
-        .session_tmp_root
-        .join(request.principal.session_id.as_str());
+    let session_id = request.principal.session_id.clone();
+    let session_tmp = config.session_tmp_root.join(session_id.as_str());
     let ctx = bs_security::SessionSecurityContext {
-        session_id: request.principal.session_id.clone(),
+        session_id: session_id.clone(),
         session_kind: request.principal.session_kind,
         bot_id: request.principal.bot_id.clone(),
         bot_name: bot_name.map(ToOwned::to_owned),
         project_id: request.principal.project_id.clone(),
         workspace_root: request.workspace_root.clone(),
         session_dir: bs_security::SecurityKernel::session_dir(&session_tmp),
+        session_tmp: session_tmp.clone(),
+        // Short on purpose: a Unix socket path is limited to about 100 bytes.
+        socket_dir: config
+            .bot_swarm_home
+            .join("run")
+            .join("s")
+            .join(session_id.as_str()),
     };
     let base = bs_security::BaseGrants {
         readable: std::mem::take(&mut request.extra_readable_paths),
@@ -686,11 +701,22 @@ fn apply_security_layer(
         session_tmp,
         core_sockets: config.mcp_socket_path.iter().cloned().collect(),
     };
-    // Every built-in extension is on. Per-Bot and per-project switches come with Settings.
-    let plan = shared
-        .security
-        .plan_session(&ctx, base, &|_| true)
-        .map_err(|e| Blocked(format!("Agent run blocked by the security layer: {e}")))?;
+
+    // Planning reads the vault and writes small files; brokers start processes. Keep all of it
+    // off the async workers.
+    let worker = Arc::clone(shared);
+    let (plan, guards) = tokio::task::spawn_blocking(move || {
+        // Every built-in extension is on. Per-Bot and per-project switches come with Settings.
+        let plan = worker
+            .security
+            .plan_session(&ctx, base, &|_| true)
+            .map_err(|e| format!("Agent run blocked by the security layer: {e}"))?;
+        let guards = start_brokers(&worker, &plan.brokers)?;
+        Ok::<_, String>((plan, guards))
+    })
+    .await
+    .map_err(|e| Blocked(format!("The security layer stopped unexpectedly: {e}")))?
+    .map_err(Blocked)?;
     for skipped in &plan.skipped_extensions {
         tracing::debug!(extension = %skipped.id, reason = %skipped.reason, "sandbox extension skipped");
     }
@@ -712,7 +738,37 @@ fn apply_security_layer(
         request.system_preamble.push_str("## Sandbox\n");
         request.system_preamble.push_str(&plan.preamble);
     }
-    Ok(())
+    Ok(guards)
+}
+
+/// Starts the broker primitives of a session plan. This is the only place where secret values
+/// leave the vault for a CLI turn, and they go to a broker process, never to the agent.
+fn start_brokers(
+    shared: &RuntimeShared,
+    brokers: &[bs_security::BrokerSpec],
+) -> std::result::Result<Vec<TurnGuard>, String> {
+    let mut guards: Vec<TurnGuard> = Vec::new();
+    for broker in brokers {
+        match broker {
+            bs_security::BrokerSpec::SshAgent { socket, keys } => {
+                let Some(store) = &shared.ssh_keys else {
+                    return Err("SSH keys are not available on this node".to_owned());
+                };
+                let mut private_keys = Vec::with_capacity(keys.len());
+                for key in keys {
+                    private_keys.push(
+                        store
+                            .private_key(&key.name)
+                            .map_err(|e| format!("Could not read SSH key {}: {e}", key.label))?,
+                    );
+                }
+                let agent = bs_vault::SshAgentBroker::start(socket, &private_keys)
+                    .map_err(|e| format!("Could not start the SSH agent for this turn: {e}"))?;
+                guards.push(Box::new(agent));
+            }
+        }
+    }
+    Ok(guards)
 }
 
 /// The app-owned credential for a CLI turn, or the user-facing reason the turn cannot run.

@@ -704,6 +704,7 @@ dependencies = [
  "anyhow",
  "bs-proto",
  "bs-sandbox",
+ "bs-vault",
  "serde",
  "tempfile",
  "thiserror 2.0.21",

@@ -6,6 +6,8 @@ pub mod http_injector;
 pub mod keychain_macos;
 pub mod leases;
 pub mod scrubber;
+pub mod ssh_agent;
+pub mod ssh_keys;
 pub mod store;
 
 pub use askpass::{
@@ -24,6 +26,8 @@ pub use http_injector::{
 pub use keychain_macos::MacOsKeychainStore;
 pub use leases::SecretLeaseManager;
 pub use scrubber::{ScrubbingLineReader, ScrubbingReader, SecretScrubber, MIN_SCRUB_SECRET_LEN};
+pub use ssh_agent::SshAgentBroker;
+pub use ssh_keys::{SshKeyInfo, SshKeyScope, SshKeyStore};
 pub use store::{
     InMemorySecretStore, SecretMetadata, SecretSinkPolicy, SecretStore, SinkTarget, VaultError,
 };

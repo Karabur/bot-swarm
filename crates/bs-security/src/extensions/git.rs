@@ -69,6 +69,7 @@ impl GitExtension {
                     fs_write: vec![PathScope::GitCommonDir],
                     path_prepend: vec![PathScope::DeveloperDir],
                     external_unix_sockets: Vec::new(),
+                    brokers: Vec::new(),
                 },
             },
         }
@@ -140,6 +141,7 @@ impl SandboxExtension for GitExtension {
         contribution.files.push(GeneratedFile {
             name: GITCONFIG_FILE.to_owned(),
             contents: gitconfig,
+            executable: false,
         });
         contribution.env.insert(
             "GIT_CONFIG_GLOBAL".to_owned(),

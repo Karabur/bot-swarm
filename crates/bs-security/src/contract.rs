@@ -29,12 +29,22 @@ pub struct SessionSecurityContext {
     /// Kernel-owned directory for this session's generated files. The agent can read it but
     /// cannot write it.
     pub session_dir: PathBuf,
+    /// The session's private, writable temp directory.
+    pub session_tmp: PathBuf,
+    /// Kernel-owned directory for this session's broker sockets. It lies outside the sandbox
+    /// grants and has a short path (Unix socket paths are limited to about 100 bytes).
+    pub socket_dir: PathBuf,
 }
 
 impl SessionSecurityContext {
     /// Directory that holds the generated files of extension `extension_id`.
     pub fn extension_dir(&self, extension_id: &str) -> PathBuf {
         self.session_dir.join(sanitize_id(extension_id))
+    }
+
+    /// Path of broker socket `name` of extension `extension_id`.
+    pub fn socket_path(&self, name: &str) -> PathBuf {
+        self.socket_dir.join(name)
     }
 
     /// Absolute path of generated file `name` of extension `extension_id`.
@@ -73,6 +83,55 @@ pub trait ExtensionHost: Send + Sync {
     /// normal repository, the main repository's `.git` for a linked worktree. `None` when
     /// `workspace` is not the root of a repository.
     fn git_common_dir(&self, workspace: &Path) -> Option<PathBuf>;
+    /// References to the vault secrets of `kind` that this session may use (for example
+    /// `ssh-key`). A reference names a secret; it never carries the value.
+    fn secret_refs(&self, _kind: &str, _ctx: &SessionSecurityContext) -> Vec<SecretRef> {
+        Vec::new()
+    }
+}
+
+/// Secret kind of Bot Swarm-owned SSH keys, for [`ExtensionHost::secret_refs`].
+pub const SECRET_KIND_SSH_KEY: &str = "ssh-key";
+
+/// A reference to a vault secret. Extensions pass it to a broker; they never see the value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRef {
+    /// Vault name of the secret.
+    pub name: String,
+    /// Plain description for notices, for example `Bot bot_main (SHA256:…)`. Never the value.
+    pub label: String,
+}
+
+/// A broker primitive that Core must start outside the sandbox for this session.
+///
+/// Extensions choose and configure primitives; they cannot add one. A primitive is the only
+/// code that touches secret bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "broker", rename_all = "snake_case")]
+pub enum BrokerSpec {
+    /// A private `ssh-agent` that holds the referenced keys and listens on `socket`.
+    SshAgent {
+        /// Socket path, inside [`SessionSecurityContext::socket_dir`].
+        socket: PathBuf,
+        /// Keys to load.
+        keys: Vec<SecretRef>,
+    },
+}
+
+impl BrokerSpec {
+    /// Kind name used in a [`Ceiling`].
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::SshAgent { .. } => "ssh_agent",
+        }
+    }
+
+    /// The socket this broker listens on.
+    pub fn socket(&self) -> &Path {
+        match self {
+            Self::SshAgent { socket, .. } => socket,
+        }
+    }
 }
 
 /// A place that a [`Ceiling`] can name without knowing the concrete session paths.
@@ -112,6 +171,9 @@ pub struct Ceiling {
     /// a host socket, so each one needs the user's approval.
     #[serde(default)]
     pub external_unix_sockets: Vec<PathBuf>,
+    /// Kinds of broker primitive the extension may ask for ([`BrokerSpec::kind`]).
+    #[serde(default)]
+    pub brokers: Vec<String>,
 }
 
 /// Static description of an extension.
@@ -196,6 +258,9 @@ pub struct GeneratedFile {
     pub name: String,
     /// Full contents. Never a secret: the agent can read this file.
     pub contents: String,
+    /// Whether the agent may execute the file (a small wrapper script).
+    #[serde(default)]
+    pub executable: bool,
 }
 
 /// Something the user must know about what a Bot can do through an extension.
@@ -223,6 +288,9 @@ pub struct Contribution {
     /// Files the kernel writes into the extension's directory.
     #[serde(default)]
     pub files: Vec<GeneratedFile>,
+    /// Broker primitives that Core must start for this session.
+    #[serde(default)]
+    pub brokers: Vec<BrokerSpec>,
     /// Notices for the user.
     #[serde(default)]
     pub notices: Vec<UserNotice>,

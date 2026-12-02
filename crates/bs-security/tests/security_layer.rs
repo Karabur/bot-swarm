@@ -79,6 +79,8 @@ fn context(fx: &Fixture, bot_name: &str) -> SessionSecurityContext {
         project_id: None,
         workspace_root: fx.workspace.clone(),
         session_dir: SecurityKernel::session_dir(&fx.session_tmp),
+        session_tmp: fx.session_tmp.clone(),
+        socket_dir: fx.session_tmp.with_file_name("sockets"),
     }
 }
 

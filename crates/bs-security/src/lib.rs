@@ -15,11 +15,12 @@ pub mod host;
 pub mod kernel;
 
 pub use contract::{
-    AccessRequest, Applicability, Ceiling, Contribution, Decision, ExtensionError, ExtensionHost,
-    ExtensionManifest, FsAccess, FsRule, GeneratedFile, PathScope, SandboxExtension,
-    SessionSecurityContext, UserNotice,
+    AccessRequest, Applicability, BrokerSpec, Ceiling, Contribution, Decision, ExtensionError,
+    ExtensionHost, ExtensionManifest, FsAccess, FsRule, GeneratedFile, PathScope, SandboxExtension,
+    SecretRef, SessionSecurityContext, UserNotice, SECRET_KIND_SSH_KEY,
 };
 pub use extensions::git::{risky_git_config_keys, GitExtension, GIT_EXTENSION_ID};
+pub use extensions::ssh::{SshExtension, SSH_EXTENSION_ID};
 pub use host::SystemExtensionHost;
 pub use kernel::{
     BaseGrants, ProvenanceEntry, SecurityError, SecurityKernel, SessionPlan, SkippedExtension,

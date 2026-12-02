@@ -16,8 +16,8 @@ use bs_sandbox::{canonicalize_best_effort, HostServices, SandboxSpec};
 use thiserror::Error;
 
 use crate::contract::{
-    AccessRequest, Applicability, Ceiling, Contribution, Decision, ExtensionHost, FsAccess,
-    PathScope, SandboxExtension, SessionSecurityContext, UserNotice,
+    AccessRequest, Applicability, BrokerSpec, Ceiling, Contribution, Decision, ExtensionHost,
+    FsAccess, PathScope, SandboxExtension, SessionSecurityContext, UserNotice,
 };
 
 /// Name of the kernel-owned directory inside the session's temp directory.
@@ -108,6 +108,8 @@ pub struct SessionPlan {
     pub unix_socket_dirs: Vec<PathBuf>,
     /// Host services the agent may use.
     pub host_services: HostServices,
+    /// Broker primitives that Core must start before the agent runs, and keep until it ends.
+    pub brokers: Vec<BrokerSpec>,
     /// Text for the agent about what works in this sandbox.
     pub preamble: String,
     /// Notices for the user.
@@ -390,10 +392,10 @@ impl SecurityKernel {
                 )));
             }
         }
-        let extension_dir = canonicalize_best_effort(&ctx.extension_dir(id));
+        let socket_dir = canonicalize_best_effort(&ctx.socket_dir);
         for socket in &contribution.unix_sockets {
             let canonical = canonicalize_best_effort(socket);
-            let own = canonical.starts_with(&extension_dir);
+            let own = canonical.starts_with(&socket_dir);
             let approved = ceiling
                 .external_unix_sockets
                 .iter()
@@ -402,6 +404,20 @@ impl SecurityKernel {
                 return Err(violation(format!(
                     "Unix socket `{}` is outside the session and not in its ceiling",
                     socket.display()
+                )));
+            }
+        }
+        for broker in &contribution.brokers {
+            if !ceiling.brokers.iter().any(|kind| kind == broker.kind()) {
+                return Err(violation(format!(
+                    "broker `{}` is outside its ceiling",
+                    broker.kind()
+                )));
+            }
+            if !canonicalize_best_effort(broker.socket()).starts_with(&socket_dir) {
+                return Err(violation(format!(
+                    "broker socket `{}` is outside the session's socket directory",
+                    broker.socket().display()
                 )));
             }
         }
@@ -486,9 +502,13 @@ impl SecurityKernel {
             create_private_dir(&dir)?;
             for file in contribution.files {
                 let path = dir.join(&file.name);
-                write_private_file(&path, &file.contents)?;
+                write_private_file(&path, &file.contents, file.executable)?;
                 note(plan, id, format!("generated {}", path.display()));
             }
+        }
+        for broker in contribution.brokers {
+            note(plan, id, format!("broker {}", broker.kind()));
+            plan.brokers.push(broker);
         }
         plan.notices.extend(contribution.notices);
         if let Some(text) = contribution.preamble.filter(|t| !t.trim().is_empty()) {
@@ -537,7 +557,7 @@ fn create_private_dir(dir: &Path) -> Result<(), SecurityError> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io)
 }
 
-fn write_private_file(path: &Path, contents: &str) -> Result<(), SecurityError> {
+fn write_private_file(path: &Path, contents: &str, executable: bool) -> Result<(), SecurityError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let io = |source| SecurityError::Io {
@@ -548,8 +568,12 @@ fn write_private_file(path: &Path, contents: &str) -> Result<(), SecurityError> 
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o600)
+        .mode(if executable { 0o700 } else { 0o600 })
         .open(path)
         .map_err(io)?;
-    file.write_all(contents.as_bytes()).map_err(io)
+    file.write_all(contents.as_bytes()).map_err(io)?;
+    // `mode` applies only when the file is created; a file kept from an earlier turn may differ.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if executable { 0o700 } else { 0o600 };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(io)
 }

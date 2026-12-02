@@ -83,6 +83,8 @@ pub(crate) struct RuntimeShared {
     pub sandbox: std::result::Result<Arc<dyn SandboxRunner>, String>,
     /// The security layer: closed base profile plus sandbox extensions, applied to every CLI turn.
     pub security: Arc<bs_security::SecurityKernel>,
+    /// Bot Swarm-owned SSH keys (global, per project, per Bot). `None` without a secret store.
+    pub ssh_keys: Option<Arc<bs_vault::SshKeyStore>>,
     pub api: Option<ApiHarnessDeps>,
     pub runner_override: Option<Arc<dyn AgentRunner>>,
     pub providers: Option<Arc<ProviderAuth>>,
@@ -172,15 +174,22 @@ impl AgentRuntime {
             },
         };
 
+        // Bot Swarm-owned SSH keys live in the same secret store as the provider credentials.
+        let ssh_keys = deps
+            .providers
+            .as_ref()
+            .map(|providers| Arc::new(bs_vault::SshKeyStore::new(Arc::clone(providers.store()))));
         let security = Arc::new(bs_security::SecurityKernel::with_builtin_extensions(
-            Arc::new(bs_security::SystemExtensionHost::new(
+            Arc::new(crate::security_host::RuntimeExtensionHost::new(
                 config.search_path.clone(),
+                ssh_keys.clone(),
             )),
         ));
 
         let shared = Arc::new(RuntimeShared {
             config,
             security,
+            ssh_keys,
             node_id: deps.node_id,
             db: deps.db,
             world_hub: deps.world_hub,
@@ -219,6 +228,12 @@ impl AgentRuntime {
     /// Provider sign-in manager, if configured.
     pub fn providers(&self) -> Option<Arc<ProviderAuth>> {
         self.shared.providers.clone()
+    }
+
+    /// Bot Swarm-owned SSH keys (global, per project, per Bot), for the trusted SSH Keys window
+    /// and the headless commands. `None` when no secret store is configured.
+    pub fn ssh_keys(&self) -> Option<Arc<bs_vault::SshKeyStore>> {
+        self.shared.ssh_keys.clone()
     }
 
     /// Socket path of the running Core MCP server, if bound.
