@@ -431,6 +431,7 @@ mod tests {
                     progress: Some(0.4),
                     complexity: Some(4),
                     dag_steps: Vec::new(),
+                    token_usage: None,
                     created_at_ms: 100,
                     updated_at_ms: 120,
                 }],

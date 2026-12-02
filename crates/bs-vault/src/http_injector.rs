@@ -15,6 +15,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use bs_proto::SessionId;
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use std::collections::HashMap;
@@ -109,6 +111,61 @@ pub struct ScrubbedHttpResponse {
     pub body: Vec<u8>,
 }
 
+/// Response body delivered as a stream of byte chunks.
+pub type HttpByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, VaultError>> + Send>>;
+
+/// Raw HTTP response whose body arrives as a stream ([`HttpExchangeTransport::execute_streaming`]).
+pub struct RawHttpStreamResponse {
+    /// HTTP response status code.
+    pub status: StatusCode,
+    /// Response headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Response body chunks in arrival order.
+    pub body: HttpByteStream,
+}
+
+/// HTTP response returned from [`VaultHttpClient::send_streaming`].
+///
+/// For a non-2xx status the body is read in full (up to a limit), scrubbed, and delivered as one
+/// chunk. Stream errors are scrubbed. A 2xx body is passed through unchanged, as in
+/// [`VaultHttpClient::send`]; the caller scrubs what it shows.
+pub struct StreamingHttpResponse {
+    /// HTTP response status code.
+    pub status: StatusCode,
+    /// Response headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Response body chunks in arrival order.
+    pub body: HttpByteStream,
+}
+
+impl std::fmt::Debug for StreamingHttpResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingHttpResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamingHttpResponse {
+    /// Reads the whole body into memory.
+    pub async fn collect_body(mut self) -> Result<Vec<u8>, VaultError> {
+        let mut out = Vec::new();
+        while let Some(chunk) = self.body.next().await {
+            out.extend_from_slice(&chunk?);
+        }
+        Ok(out)
+    }
+
+    /// Returns the value of the first header named `name` (case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 /// Pluggable upstream HTTP transport used by [`VaultHttpClient`].
 pub trait HttpExchangeTransport: Send + Sync {
     /// Executes `req` against the upstream server and returns the raw response.
@@ -116,6 +173,27 @@ pub trait HttpExchangeTransport: Send + Sync {
         &'a self,
         req: ResolvedHttpRequest,
     ) -> HttpBoxFuture<'a, Result<RawHttpResponse, VaultError>>;
+
+    /// Executes `req` and returns the body as a stream of chunks as they arrive.
+    ///
+    /// The default implementation buffers the whole body with [`Self::execute`] and yields it as
+    /// one chunk. Transports that can stream override it.
+    fn execute_streaming<'a>(
+        &'a self,
+        req: ResolvedHttpRequest,
+    ) -> HttpBoxFuture<'a, Result<RawHttpStreamResponse, VaultError>> {
+        Box::pin(async move {
+            let raw = self.execute(req).await?;
+            let body: HttpByteStream = Box::pin(futures_util::stream::once(async move {
+                Ok(Bytes::from(raw.body))
+            }));
+            Ok(RawHttpStreamResponse {
+                status: raw.status,
+                headers: raw.headers,
+                body,
+            })
+        })
+    }
 }
 
 /// Production [`HttpExchangeTransport`] backed by `reqwest::Client`.
@@ -184,7 +262,51 @@ impl HttpExchangeTransport for ReqwestTransport {
             })
         })
     }
+
+    fn execute_streaming<'a>(
+        &'a self,
+        req: ResolvedHttpRequest,
+    ) -> HttpBoxFuture<'a, Result<RawHttpStreamResponse, VaultError>> {
+        Box::pin(async move {
+            let mut builder = self.client.request(req.method.clone(), req.url.as_str());
+            for (name, val) in &req.headers {
+                builder = builder.header(name.as_str(), val.as_str());
+            }
+            if let Some(body) = &req.body {
+                builder = builder.body(body.as_slice().to_vec());
+            }
+
+            let resp = builder
+                .send()
+                .await
+                .map_err(|err| VaultError::HttpTransport(err.to_string()))?;
+
+            let status = resp.status();
+            let headers = resp
+                .headers()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.as_str().to_owned(),
+                        v.to_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect();
+            let body: HttpByteStream = Box::pin(
+                resp.bytes_stream()
+                    .map(|chunk| chunk.map_err(|err| VaultError::HttpTransport(err.to_string()))),
+            );
+            Ok(RawHttpStreamResponse {
+                status,
+                headers,
+                body,
+            })
+        })
+    }
 }
+
+/// Largest error body [`VaultHttpClient::send_streaming`] reads before it scrubs and returns it.
+const MAX_STREAMING_ERROR_BODY_BYTES: usize = 1024 * 1024;
 
 /// Configuration knobs for [`VaultHttpClient`].
 #[derive(Debug, Clone)]
@@ -250,6 +372,117 @@ impl VaultHttpClient {
         session_id: &SessionId,
         req: OutgoingHttpRequest,
     ) -> Result<ScrubbedHttpResponse, VaultError> {
+        let resolved_req = self.resolve(session_id, req)?;
+
+        let raw_resp = match self.transport.execute(resolved_req).await {
+            Ok(resp) => resp,
+            Err(err) => return Err(self.scrub_error(err)),
+        };
+
+        if self.config.scrub_response_errors && !raw_resp.status.is_success() {
+            let scrubber = self.scrubber.current();
+            let scrubbed_headers = raw_resp
+                .headers
+                .into_iter()
+                .map(|(k, v)| (k, scrubber.scrub_str(&v)))
+                .collect();
+            let scrubbed_body = scrubber.scrub_bytes(&raw_resp.body);
+            return Ok(ScrubbedHttpResponse {
+                status: raw_resp.status,
+                headers: scrubbed_headers,
+                body: scrubbed_body,
+            });
+        }
+
+        Ok(ScrubbedHttpResponse {
+            status: raw_resp.status,
+            headers: raw_resp.headers,
+            body: raw_resp.body,
+        })
+    }
+
+    /// Like [`Self::send`], but returns the response body as a stream of chunks (for example
+    /// a provider's `text/event-stream` reply).
+    ///
+    /// Placeholders are resolved and the destination is checked exactly as in [`Self::send`].
+    /// Transport and stream errors are scrubbed. For a non-2xx status the body is read (up to
+    /// 1 MiB), scrubbed, and returned as one chunk.
+    pub async fn send_streaming(
+        &self,
+        session_id: &SessionId,
+        req: OutgoingHttpRequest,
+    ) -> Result<StreamingHttpResponse, VaultError> {
+        let resolved_req = self.resolve(session_id, req)?;
+
+        let raw_resp = match self.transport.execute_streaming(resolved_req).await {
+            Ok(resp) => resp,
+            Err(err) => return Err(self.scrub_error(err)),
+        };
+
+        if !self.config.scrub_response_errors {
+            return Ok(StreamingHttpResponse {
+                status: raw_resp.status,
+                headers: raw_resp.headers,
+                body: raw_resp.body,
+            });
+        }
+
+        if !raw_resp.status.is_success() {
+            let mut body = raw_resp.body;
+            let mut collected = Vec::new();
+            while let Some(chunk) = body.next().await {
+                match chunk {
+                    Ok(bytes) => collected.extend_from_slice(&bytes),
+                    Err(_) => break,
+                }
+                if collected.len() >= MAX_STREAMING_ERROR_BODY_BYTES {
+                    collected.truncate(MAX_STREAMING_ERROR_BODY_BYTES);
+                    break;
+                }
+            }
+            let scrubber = self.scrubber.current();
+            let headers = raw_resp
+                .headers
+                .into_iter()
+                .map(|(k, v)| (k, scrubber.scrub_str(&v)))
+                .collect();
+            let scrubbed = Bytes::from(scrubber.scrub_bytes(&collected));
+            let body: HttpByteStream =
+                Box::pin(futures_util::stream::once(async move { Ok(scrubbed) }));
+            return Ok(StreamingHttpResponse {
+                status: raw_resp.status,
+                headers,
+                body,
+            });
+        }
+
+        let scrubber_source = Arc::clone(&self.scrubber);
+        let body: HttpByteStream = Box::pin(raw_resp.body.map(move |chunk| {
+            chunk.map_err(|err| {
+                VaultError::HttpTransport(scrubber_source.current().scrub_str(&err.to_string()))
+            })
+        }));
+        Ok(StreamingHttpResponse {
+            status: raw_resp.status,
+            headers: raw_resp.headers,
+            body,
+        })
+    }
+
+    fn scrub_error(&self, err: VaultError) -> VaultError {
+        if self.config.scrub_response_errors {
+            VaultError::HttpTransport(self.scrubber.current().scrub_str(&err.to_string()))
+        } else {
+            err
+        }
+    }
+
+    /// Resolves placeholders in `req` for `session_id` after checking the destination policy.
+    fn resolve(
+        &self,
+        session_id: &SessionId,
+        req: OutgoingHttpRequest,
+    ) -> Result<ResolvedHttpRequest, VaultError> {
         let parsed =
             Url::parse(&req.url).map_err(|err| VaultError::InvalidHttpUrl(err.to_string()))?;
         let host = parsed
@@ -313,43 +546,11 @@ impl VaultHttpClient {
             None => None,
         };
 
-        let resolved_req = ResolvedHttpRequest {
+        Ok(ResolvedHttpRequest {
             method: req.method,
             url: resolved_url,
             headers: resolved_headers,
             body: resolved_body,
-        };
-
-        let raw_resp = match self.transport.execute(resolved_req).await {
-            Ok(resp) => resp,
-            Err(err) => {
-                if self.config.scrub_response_errors {
-                    let scrubbed_msg = self.scrubber.current().scrub_str(&err.to_string());
-                    return Err(VaultError::HttpTransport(scrubbed_msg));
-                }
-                return Err(err);
-            }
-        };
-
-        if self.config.scrub_response_errors && !raw_resp.status.is_success() {
-            let scrubber = self.scrubber.current();
-            let scrubbed_headers = raw_resp
-                .headers
-                .into_iter()
-                .map(|(k, v)| (k, scrubber.scrub_str(&v)))
-                .collect();
-            let scrubbed_body = scrubber.scrub_bytes(&raw_resp.body);
-            return Ok(ScrubbedHttpResponse {
-                status: raw_resp.status,
-                headers: scrubbed_headers,
-                body: scrubbed_body,
-            });
-        }
-
-        Ok(ScrubbedHttpResponse {
-            status: raw_resp.status,
-            headers: raw_resp.headers,
-            body: raw_resp.body,
         })
     }
 }
@@ -907,6 +1108,128 @@ mod tests {
         let wrong_resp = app.oneshot(wrong_req).await?;
         assert_eq!(wrong_resp.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(fx.transport.calls().len(), 0);
+        Ok(())
+    }
+
+    /// Streams the resolved `authorization` header back in small chunks, then fails mid-stream
+    /// with an error that names the secret.
+    struct ChunkedEchoTransport {
+        status: StatusCode,
+        seen_auth: Mutex<Vec<String>>,
+    }
+
+    impl HttpExchangeTransport for ChunkedEchoTransport {
+        fn execute<'a>(
+            &'a self,
+            _req: ResolvedHttpRequest,
+        ) -> HttpBoxFuture<'a, Result<RawHttpResponse, VaultError>> {
+            Box::pin(async { Err(VaultError::HttpTransport("buffered path unused".to_owned())) })
+        }
+
+        fn execute_streaming<'a>(
+            &'a self,
+            req: ResolvedHttpRequest,
+        ) -> HttpBoxFuture<'a, Result<RawHttpStreamResponse, VaultError>> {
+            Box::pin(async move {
+                let auth = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.as_str().to_owned())
+                    .unwrap_or_default();
+                if let Ok(mut guard) = self.seen_auth.lock() {
+                    guard.push(auth.clone());
+                }
+                let text = format!("data: {auth}\n\n");
+                let mut items: Vec<Result<Bytes, VaultError>> = text
+                    .as_bytes()
+                    .chunks(5)
+                    .map(|c| Ok(Bytes::copy_from_slice(c)))
+                    .collect();
+                items.push(Err(VaultError::HttpTransport(format!(
+                    "connection reset while sending {auth}"
+                ))));
+                let body: HttpByteStream = Box::pin(futures_util::stream::iter(items));
+                Ok(RawHttpStreamResponse {
+                    status: self.status,
+                    headers: vec![("x-echo".to_owned(), auth)],
+                    body,
+                })
+            })
+        }
+    }
+
+    fn streaming_client(status: StatusCode) -> Result<(SessionId, String, Arc<ChunkedEchoTransport>, VaultHttpClient)> {
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put_secret("stripe", Zeroizing::new("sk_live_test123456".to_owned()))?;
+        let leases = Arc::new(SecretLeaseManager::new(store.clone()));
+        let scrubber = Arc::new(SecretScrubber::from_store(store.as_ref())?);
+        let session_id = SessionId::new_ulid();
+        let policy = SecretSinkPolicy {
+            allowed_domains: vec!["api.stripe.com".to_owned()],
+            allow_sudo_askpass: false,
+            allow_ssh_key: false,
+            require_per_use_approval: false,
+        };
+        let lease = leases.mint_lease(&session_id, "stripe", policy, Duration::from_secs(60))?;
+        let transport = Arc::new(ChunkedEchoTransport {
+            status,
+            seen_auth: Mutex::new(Vec::new()),
+        });
+        let client = VaultHttpClient::new(leases, scrubber, transport.clone());
+        Ok((session_id, lease.into_inner(), transport, client))
+    }
+
+    #[tokio::test]
+    async fn send_streaming_resolves_placeholders_and_scrubs_errors() -> Result<()> {
+        let (session_id, placeholder, transport, client) = streaming_client(StatusCode::OK)?;
+        let req = OutgoingHttpRequest::new(Method::POST, "https://api.stripe.com/v1/stream")
+            .with_header("authorization", format!("Bearer {placeholder}"));
+        let mut resp = client.send_streaming(&session_id, req).await?;
+        assert_eq!(resp.status, StatusCode::OK);
+
+        let mut chunks = 0usize;
+        let mut body = Vec::new();
+        let mut stream_err = None;
+        while let Some(item) = resp.body.next().await {
+            match item {
+                Ok(bytes) => {
+                    chunks += 1;
+                    body.extend_from_slice(&bytes);
+                }
+                Err(err) => stream_err = Some(err.to_string()),
+            }
+        }
+        assert!(chunks > 3, "body must arrive in several chunks, got {chunks}");
+        // A 2xx body passes through unchanged (the caller scrubs what it shows).
+        assert_eq!(body, b"data: Bearer sk_live_test123456\n\n");
+        let err = stream_err.unwrap_or_default();
+        assert!(err.contains("<REDACTED:stripe>"), "{err}");
+        assert!(!err.contains("sk_live_test123456"), "{err}");
+        assert_eq!(
+            transport.seen_auth.lock().map(|g| g.clone()).unwrap_or_default(),
+            vec!["Bearer sk_live_test123456".to_owned()]
+        );
+
+        // Destination policy still applies.
+        let bad = OutgoingHttpRequest::new(Method::POST, "https://evil.example/v1")
+            .with_header("authorization", format!("Bearer {placeholder}"));
+        assert!(client.send_streaming(&session_id, bad).await.is_err());
+        assert_eq!(transport.seen_auth.lock().map(|g| g.len()).unwrap_or(0), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_streaming_scrubs_error_status_body_and_headers() -> Result<()> {
+        let (session_id, placeholder, _transport, client) =
+            streaming_client(StatusCode::UNAUTHORIZED)?;
+        let req = OutgoingHttpRequest::new(Method::POST, "https://api.stripe.com/v1/stream")
+            .with_header("authorization", format!("Bearer {placeholder}"));
+        let resp = client.send_streaming(&session_id, req).await?;
+        assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.header("x-echo"), Some("Bearer <REDACTED:stripe>"));
+        let body = String::from_utf8(resp.collect_body().await?)?;
+        assert_eq!(body, "data: Bearer <REDACTED:stripe>\n\n");
         Ok(())
     }
 

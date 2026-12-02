@@ -1,6 +1,10 @@
 //! Anthropic Messages API adapter (`api:anthropic/<model>`) (`T3.6`).
+//!
+//! Requests set `stream: true`; [`AnthropicStream`] decodes the event stream.
 
+use crate::api_runner::streaming::{parse_sse_text, u64_field, ProviderStream, StreamDelta};
 use crate::api_runner::{ApiProviderResponse, ApiToolCall, ApiTurnMessage};
+use bs_proto::TokenUsage;
 use crate::error::{HarnessError, Result};
 use bs_mcp::McpToolDefinition;
 use bs_vault::OutgoingHttpRequest;
@@ -102,6 +106,7 @@ pub fn build_request(
     let mut body_obj = serde_json::Map::new();
     body_obj.insert("model".to_owned(), json!(model));
     body_obj.insert("max_tokens".to_owned(), json!(4096));
+    body_obj.insert("stream".to_owned(), json!(true));
     if !system_preamble.is_empty() {
         body_obj.insert("system".to_owned(), json!(system_preamble));
     }
@@ -115,6 +120,7 @@ pub fn build_request(
     let mut req = OutgoingHttpRequest::new(Method::POST, url)
         .with_header("content-type", "application/json")
         .with_header("anthropic-version", ANTHROPIC_VERSION)
+        .with_header("accept", "text/event-stream")
         .with_body(body_bytes);
 
     if let Some(lease) = secret_lease {
@@ -138,6 +144,7 @@ pub fn parse_response(body: &[u8]) -> Result<ApiProviderResponse> {
         .map_err(|err| HarnessError::Http(format!("invalid Anthropic JSON response: {err}")))?;
 
     let mut response = ApiProviderResponse::default();
+    merge_usage(&mut response.usage, value.get("usage"));
     if let Some(blocks) = value.get("content").and_then(|c| c.as_array()) {
         for block in blocks {
             match block.get("type").and_then(|t| t.as_str()) {
@@ -182,41 +189,79 @@ pub fn parse_response(body: &[u8]) -> Result<ApiProviderResponse> {
 }
 
 fn parse_sse_response(sse: &str) -> Result<ApiProviderResponse> {
-    #[derive(Default)]
-    struct SseBlock {
-        kind: String,
-        id: String,
-        name: String,
-        text_buf: String,
-        json_buf: String,
+    parse_sse_text(sse, ProviderStream::Anthropic(AnthropicStream::default()))
+}
+
+/// Reads Anthropic `usage` (from `message_start.message.usage`, `message_delta.usage`, or a
+/// whole JSON reply) into `usage`. Anthropic reports cumulative counts, so present fields
+/// overwrite earlier values.
+fn merge_usage(usage: &mut Option<TokenUsage>, value: Option<&Value>) {
+    let Some(value) = value.filter(|v| v.is_object()) else {
+        return;
+    };
+    let current = usage.get_or_insert_with(TokenUsage::default);
+    if let Some(n) = u64_field(value, "input_tokens") {
+        current.input_tokens = n;
     }
+    if let Some(n) = u64_field(value, "output_tokens") {
+        current.output_tokens = n;
+    }
+    if let Some(n) = u64_field(value, "cache_read_input_tokens") {
+        current.cache_read_tokens = n;
+    }
+    if let Some(n) = u64_field(value, "cache_creation_input_tokens") {
+        current.cache_write_tokens = n;
+    }
+}
 
-    let mut blocks: Vec<SseBlock> = Vec::new();
-    let mut response = ApiProviderResponse::default();
+#[derive(Default)]
+struct SseBlock {
+    kind: String,
+    id: String,
+    name: String,
+    text_buf: String,
+    json_buf: String,
+}
 
-    for line in sse.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let payload = data.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
+/// Incremental state for an Anthropic `stream: true` Messages reply.
+#[derive(Default)]
+pub struct AnthropicStream {
+    blocks: Vec<SseBlock>,
+    usage: Option<TokenUsage>,
+}
+
+impl AnthropicStream {
+    pub(crate) fn on_event(&mut self, payload: &str, out: &mut Vec<StreamDelta>) -> Result<()> {
         let event: Value = serde_json::from_str(payload).map_err(|err| {
             HarnessError::Http(format!("invalid Anthropic SSE JSON chunk: {err}"))
         })?;
 
         match event.get("type").and_then(|t| t.as_str()) {
+            Some("message_start") => {
+                merge_usage(
+                    &mut self.usage,
+                    event.get("message").and_then(|m| m.get("usage")),
+                );
+            }
+            Some("message_delta") => merge_usage(&mut self.usage, event.get("usage")),
+            Some("error") => {
+                let err = event.get("error").unwrap_or(&Value::Null);
+                let kind = err.get("type").and_then(|v| v.as_str()).unwrap_or("error");
+                let message = err.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                return Err(HarnessError::Http(format!(
+                    "Anthropic stream error `{kind}`: {message}"
+                )));
+            }
             Some("content_block_start") => {
                 let idx = event
                     .get("index")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(blocks.len() as u64) as usize;
-                while blocks.len() <= idx {
-                    blocks.push(SseBlock::default());
+                    .unwrap_or(self.blocks.len() as u64) as usize;
+                while self.blocks.len() <= idx {
+                    self.blocks.push(SseBlock::default());
                 }
                 if let Some(cb) = event.get("content_block") {
-                    let block = &mut blocks[idx];
+                    let block = &mut self.blocks[idx];
                     block.kind = cb
                         .get("type")
                         .and_then(|v| v.as_str())
@@ -232,8 +277,18 @@ fn parse_sse_response(sse: &str) -> Result<ApiProviderResponse> {
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_owned();
-                    if let Some(txt) = cb.get("text").and_then(|v| v.as_str()) {
-                        block.text_buf.push_str(txt);
+                    let initial = cb
+                        .get("text")
+                        .or_else(|| cb.get("thinking"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if !initial.is_empty() {
+                        block.text_buf.push_str(initial);
+                        match block.kind.as_str() {
+                            "text" => out.push(StreamDelta::Text(initial.to_owned())),
+                            "thinking" => out.push(StreamDelta::Thinking(initial.to_owned())),
+                            _ => {}
+                        }
                     }
                     if let Some(input) = cb.get("input") {
                         if input.is_object() && !input.as_object().is_some_and(|o| o.is_empty()) {
@@ -244,16 +299,19 @@ fn parse_sse_response(sse: &str) -> Result<ApiProviderResponse> {
             }
             Some("content_block_delta") => {
                 let idx = event.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                if let (Some(block), Some(delta)) = (blocks.get_mut(idx), event.get("delta")) {
+                if let (Some(block), Some(delta)) = (self.blocks.get_mut(idx), event.get("delta"))
+                {
                     match delta.get("type").and_then(|t| t.as_str()) {
                         Some("text_delta") => {
                             if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
                                 block.text_buf.push_str(t);
+                                out.push(StreamDelta::Text(t.to_owned()));
                             }
                         }
                         Some("thinking_delta") => {
                             if let Some(t) = delta.get("thinking").and_then(|v| v.as_str()) {
                                 block.text_buf.push_str(t);
+                                out.push(StreamDelta::Thinking(t.to_owned()));
                             }
                         }
                         Some("input_json_delta") => {
@@ -267,31 +325,42 @@ fn parse_sse_response(sse: &str) -> Result<ApiProviderResponse> {
             }
             _ => {}
         }
+        Ok(())
     }
 
-    for block in blocks {
-        match block.kind.as_str() {
-            "thinking" if !block.text_buf.is_empty() => response.thinking.push(block.text_buf),
-            "text" => response.text.push_str(&block.text_buf),
-            "tool_use" => {
-                let arguments = if block.json_buf.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&block.json_buf)?
-                };
-                response.tool_calls.push(ApiToolCall {
-                    id: if block.id.is_empty() {
-                        "call_1".to_owned()
+    pub(crate) fn finish(self) -> Result<ApiProviderResponse> {
+        let mut response = ApiProviderResponse {
+            usage: self.usage,
+            ..ApiProviderResponse::default()
+        };
+        for block in self.blocks {
+            match block.kind.as_str() {
+                "thinking" if !block.text_buf.is_empty() => response.thinking.push(block.text_buf),
+                "text" => response.text.push_str(&block.text_buf),
+                "tool_use" => {
+                    let arguments = if block.json_buf.trim().is_empty() {
+                        json!({})
                     } else {
-                        block.id
-                    },
-                    name: block.name,
-                    arguments,
-                });
+                        serde_json::from_str(&block.json_buf).map_err(|err| {
+                            HarnessError::Http(format!(
+                                "invalid Anthropic tool input JSON for `{}`: {err}",
+                                block.name
+                            ))
+                        })?
+                    };
+                    response.tool_calls.push(ApiToolCall {
+                        id: if block.id.is_empty() {
+                            "call_1".to_owned()
+                        } else {
+                            block.id
+                        },
+                        name: block.name,
+                        arguments,
+                    });
+                }
+                _ => {}
             }
-            _ => {}
         }
+        Ok(response)
     }
-
-    Ok(response)
 }

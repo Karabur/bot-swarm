@@ -26,8 +26,9 @@ pub use github_tokens::{
 };
 pub use http_injector::{
     credential_gateway_router, header_map_has_secret_placeholder, CredentialGatewayServer,
-    CredentialGatewayState, HttpBoxFuture, HttpExchangeTransport, OutgoingHttpRequest,
-    RawHttpResponse, ReqwestTransport, ResolvedHttpRequest, ScrubbedHttpResponse, VaultHttpClient,
+    CredentialGatewayState, HttpBoxFuture, HttpByteStream, HttpExchangeTransport,
+    OutgoingHttpRequest, RawHttpResponse, RawHttpStreamResponse, ReqwestTransport,
+    ResolvedHttpRequest, ScrubbedHttpResponse, StreamingHttpResponse, VaultHttpClient,
     VaultHttpClientConfig, HEADER_SESSION_AUTH,
 };
 #[cfg(target_os = "macos")]

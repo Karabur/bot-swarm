@@ -5,6 +5,7 @@ pub mod hlc;
 pub mod ids;
 pub mod policy;
 pub mod remote;
+pub mod usage;
 pub mod world;
 
 pub use config::{
@@ -23,6 +24,7 @@ pub use remote::{
     RemotePendingApprovalsBundle, RemotePendingChangeRequest, RemoteSessionControlAction,
     RemoteUntrustedConfig, VaultLockState,
 };
+pub use usage::TokenUsage;
 pub use world::{
     ActivityKind, BotState, DagStepStatus, DagStepView, FlowEdge, FlowKind, SessionKind,
     SessionOutputChannel, SessionState, WorldBot, WorldDelta, WorldEntity, WorldEntityKind,

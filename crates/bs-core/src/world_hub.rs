@@ -3,7 +3,7 @@
 use crate::error::Result;
 use bs_proto::{
     ActivityKind, BotId, BotState, ChangeReqId, FlowEdge, NodeId, ProjectId, SessionId,
-    SessionKind, SessionOutputChannel, SessionState, SubagentId, WorldBot, WorldDelta, WorldEntity,
+    SessionKind, SessionOutputChannel, SessionState, SubagentId, TokenUsage, WorldBot, WorldDelta, WorldEntity,
     WorldEntityKind, WorldNode, WorldProject, WorldSession, WorldSnapshot, WorldSubagent,
 };
 use bs_storage::{StorageDb, StoredTrustStatus};
@@ -74,6 +74,7 @@ impl WorldHub {
         let projects = db.projects().list_projects().await?;
         let bots = db.bots().list_all_bots().await?;
         let sessions = db.sessions().list_sessions(None, None).await?;
+        let mut usage_totals = db.token_usage().session_totals().await?;
 
         let mut guard = self
             .state
@@ -131,6 +132,7 @@ impl WorldHub {
                 progress: None,
                 complexity: None,
                 dag_steps: Vec::new(),
+                token_usage: usage_totals.remove(&rec.session_id),
                 created_at_ms: rec.created_at_ms.max(0) as u64,
                 updated_at_ms: rec.updated_at_ms.max(0) as u64,
             };
@@ -220,11 +222,20 @@ impl WorldHub {
 
     /// Inserts or updates a [`WorldSession`], updates the owning Bot's aggregate state if present,
     /// and broadcasts the corresponding [`WorldDelta`]s in linearizable order.
-    pub fn upsert_session(&self, session: WorldSession) {
+    ///
+    /// An incoming session without `token_usage` keeps the total already known for it, so
+    /// state updates built from storage records do not reset the live usage counter.
+    pub fn upsert_session(&self, mut session: WorldSession) {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if session.token_usage.is_none() {
+            session.token_usage = guard
+                .sessions
+                .get(&session.id)
+                .and_then(|existing| existing.token_usage);
+        }
         let bot_id = session.bot_id.clone();
         let project_id = session.project_id.clone();
         guard.sessions.insert(session.id.clone(), session.clone());
@@ -388,13 +399,39 @@ impl WorldHub {
         turn_id: &str,
         channel: SessionOutputChannel,
         text: String,
+        continuation: bool,
     ) {
         let _ = self.deltas_tx.send(WorldDelta::SessionOutputDelta {
             session_id: session_id.clone(),
             turn_id: turn_id.to_owned(),
             channel,
             text,
+            continuation,
         });
+    }
+
+    /// Adds `usage` to the running token total of a session and broadcasts the upsert.
+    /// Returns `false` when the session is unknown.
+    pub fn add_session_token_usage(&self, session_id: &SessionId, usage: TokenUsage) -> bool {
+        if usage.is_empty() {
+            return true;
+        }
+        let current = {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.sessions.get(session_id).cloned()
+        };
+        let Some(mut session) = current else {
+            return false;
+        };
+        let mut total = session.token_usage.unwrap_or_default();
+        total += usage;
+        session.token_usage = Some(total);
+        session.updated_at_ms = now_ms_u64();
+        self.upsert_session(session);
+        true
     }
 
     /// Broadcasts a transient [`WorldDelta::SessionTurnFinished`] event.
@@ -791,6 +828,7 @@ mod tests {
                     progress: Some(0.5),
                     complexity: Some(2),
                     dag_steps: Vec::new(),
+                    token_usage: None,
                     created_at_ms: now,
                     updated_at_ms: now,
                 });
@@ -853,6 +891,7 @@ mod tests {
             progress: None,
             complexity: None,
             dag_steps: Vec::new(),
+            token_usage: None,
             created_at_ms: 100,
             updated_at_ms: 100,
         });
@@ -895,6 +934,7 @@ mod tests {
                 progress: None,
                 complexity: None,
                 dag_steps: Vec::new(),
+                token_usage: None,
                 created_at_ms: 10,
                 updated_at_ms: 10,
             });

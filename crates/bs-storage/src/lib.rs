@@ -31,6 +31,9 @@ pub use repos::{
     DENY_ORIGIN_SEED, DENY_ORIGIN_USER, MAX_AUDIT_PAGE_SIZE,
 };
 pub use repos::{
+    NewTokenUsage, TokenUsageQuery, TokenUsageRecord, TokenUsageRepo, TokenUsageTotal,
+};
+pub use repos::{
     AccessGrantRecord, AccessRepo, AccessRequestRecord, NewAccessGrant, NewAccessRequest,
     ACCESS_STATUS_APPROVED, ACCESS_STATUS_DENIED, ACCESS_STATUS_EXPIRED, ACCESS_STATUS_PENDING,
     GRANT_SCOPE_BOT, GRANT_SCOPE_GLOBAL, GRANT_SCOPE_ONCE, GRANT_SCOPE_PROJECT,
