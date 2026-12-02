@@ -205,6 +205,20 @@ impl GrantSet {
             .collect()
     }
 
+    /// Approved extension requests, as the `what` texts per extension identifier.
+    pub fn extension_requests(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut by_extension: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for grant in &self.grants {
+            if let AccessRequest::Extension { extension_id, what } = &grant.what {
+                by_extension
+                    .entry(extension_id.clone())
+                    .or_default()
+                    .push(what.clone());
+            }
+        }
+        by_extension
+    }
+
     /// Granted network hosts as `(host pattern, port)`.
     pub fn hosts(&self) -> Vec<(String, Option<u16>)> {
         self.grants

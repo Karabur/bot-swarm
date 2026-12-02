@@ -15,6 +15,10 @@ pub enum ExtensionKind {
     Skin,
     Plugin,
     Bundle,
+    /// A plugin for the security layer. It says what a tool needs inside the sandbox. It is the
+    /// most powerful package kind, so it is never switched on by import alone.
+    #[serde(rename = "sandbox-extension", alias = "sandbox_extension")]
+    SandboxExtension,
 }
 
 /// Optional desktop window behavior requested by a skin package.
@@ -115,6 +119,133 @@ impl ExtensionPermissions {
     }
 }
 
+/// The most a sandbox extension may ever ask for (`[ceiling]`). The user approves it; the
+/// security kernel refuses anything beyond it.
+///
+/// Path entries are an absolute path or one of `$WORKSPACE`, `$EXTENSION_DIR`,
+/// `$DEVELOPER_DIR`, `$GIT_DIR`, `$BIN:<program>` (the folder of that program).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxCeilingSpec {
+    /// Environment variables the extension may set.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Where it may grant read access.
+    #[serde(default)]
+    pub fs_read: Vec<String>,
+    /// Where it may grant write access.
+    #[serde(default)]
+    pub fs_write: Vec<String>,
+    /// Where it may add directories to `PATH`.
+    #[serde(default)]
+    pub path_prepend: Vec<String>,
+    /// Broker primitives it may use: `http_injector`, `ssh_agent`, `socket_filter`.
+    #[serde(default)]
+    pub brokers: Vec<String>,
+    /// Kinds of secret it may refer to, for example `vault:linear` (the extension secret
+    /// `linear`), `github-token`, `ssh-key`.
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    /// Hosts it may route through the session gateway (`host` or `*.suffix`).
+    #[serde(default)]
+    pub http_hosts: Vec<String>,
+    /// Hosts it may open in proxy network mode (`host`, `*.suffix` or `*`).
+    #[serde(default)]
+    pub net: Vec<String>,
+    /// Host Unix sockets (absolute paths) that a broker of the extension may connect to.
+    #[serde(default)]
+    pub unix_sockets: Vec<String>,
+}
+
+impl SandboxCeilingSpec {
+    /// One plain line per item of the ceiling, for the approval window.
+    pub fn describe(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut add = |what: &str, items: &[String]| {
+            for item in items {
+                lines.push(format!("{what}: {item}"));
+            }
+        };
+        add("broker", &self.brokers);
+        add("secret kind", &self.secrets);
+        add("gateway host", &self.http_hosts);
+        add("network host", &self.net);
+        add("host socket", &self.unix_sockets);
+        add("write files in", &self.fs_write);
+        add("read files in", &self.fs_read);
+        add("PATH entry in", &self.path_prepend);
+        add("environment variable", &self.env);
+        lines
+    }
+}
+
+/// One host that a declarative sandbox extension routes through the session gateway.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxHttpRouteSpec {
+    /// Host name or `*.suffix`.
+    pub host: String,
+    /// Secret kind whose credential the gateway adds (for example `vault:linear`). Without it
+    /// the request is forwarded with no credential.
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// `bearer` (default), `token`, or `basic:<username>`.
+    #[serde(default)]
+    pub scheme: Option<String>,
+    /// Accepted HTTP methods. Empty means every method.
+    #[serde(default)]
+    pub methods: Vec<String>,
+    /// Accepted path prefixes. Empty means every path.
+    #[serde(default)]
+    pub path_prefixes: Vec<String>,
+}
+
+/// One filesystem rule of a declarative sandbox extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxFsRuleSpec {
+    /// `read`, `write`, `deny_write` or `deny`.
+    pub access: String,
+    /// Absolute path. May start with `$WORKSPACE`, `$EXTENSION_DIR` or `$SESSION_TMP`.
+    pub path: String,
+}
+
+/// What a sandbox extension contributes without a script (`[contribute]`).
+///
+/// Text values may use `$WORKSPACE`, `$EXTENSION_DIR`, `$SESSION_TMP`, `$GATEWAY_SOCKET` and
+/// `${GATEWAY_URL:<host>}` (the URL that reaches `https://<host>/` through the gateway).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxContributeSpec {
+    /// Environment variables for the agent. Never a secret.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Filesystem rules.
+    #[serde(default)]
+    pub fs: Vec<SandboxFsRuleSpec>,
+    /// Hosts the session may reach in proxy network mode.
+    #[serde(default)]
+    pub net: Vec<String>,
+    /// Hosts routed through the session gateway.
+    #[serde(default)]
+    pub http: Vec<SandboxHttpRouteSpec>,
+    /// Text for the agent: what works and how.
+    #[serde(default)]
+    pub preamble: Option<String>,
+    /// Text for the user: what the Bot can do through this extension.
+    #[serde(default)]
+    pub notice: Option<String>,
+}
+
+/// When a sandbox extension applies to a session (`[detect]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxDetectSpec {
+    /// Programs that must be installed. Their paths are also given to the script.
+    #[serde(default)]
+    pub binaries: Vec<String>,
+}
+
 /// Diff between two [`ExtensionPermissions`] highlighting newly added or removed capabilities.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionDelta {
@@ -124,6 +255,12 @@ pub struct PermissionDelta {
     pub removed_net: Vec<String>,
     pub added_fs: Vec<String>,
     pub removed_fs: Vec<String>,
+    /// New items in the ceiling of a sandbox extension, one plain line each.
+    #[serde(default)]
+    pub added_sandbox: Vec<String>,
+    /// Items that left the ceiling of a sandbox extension.
+    #[serde(default)]
+    pub removed_sandbox: Vec<String>,
 }
 
 impl PermissionDelta {
@@ -139,12 +276,37 @@ impl PermissionDelta {
             removed_net,
             added_fs,
             removed_fs,
+            added_sandbox: Vec::new(),
+            removed_sandbox: Vec::new(),
         }
     }
 
-    /// Returns `true` if any new `exec`, `net`, or `fs` permission was added.
+    /// Computes the difference between two manifests: the permissions, and for a sandbox
+    /// extension also the ceiling. `old` is `None` for a new package.
+    pub fn between(old: Option<&ExtensionManifest>, new: &ExtensionManifest) -> Self {
+        let no_permissions = ExtensionPermissions::default();
+        let mut delta = Self::diff(
+            old.map(|m| &m.permissions).unwrap_or(&no_permissions),
+            &new.permissions,
+        );
+        let describe = |manifest: Option<&ExtensionManifest>| -> Vec<String> {
+            manifest
+                .and_then(|m| m.ceiling.as_ref())
+                .map(SandboxCeilingSpec::describe)
+                .unwrap_or_default()
+        };
+        let (added, removed) = diff_lists(&describe(old), &describe(Some(new)));
+        delta.added_sandbox = added;
+        delta.removed_sandbox = removed;
+        delta
+    }
+
+    /// Returns `true` if any new `exec`, `net`, `fs` or sandbox permission was added.
     pub fn has_additions(&self) -> bool {
-        !self.added_exec.is_empty() || !self.added_net.is_empty() || !self.added_fs.is_empty()
+        !self.added_exec.is_empty()
+            || !self.added_net.is_empty()
+            || !self.added_fs.is_empty()
+            || !self.added_sandbox.is_empty()
     }
 
     /// Returns `true` if permissions are identical between `old` and `new`.
@@ -153,6 +315,7 @@ impl PermissionDelta {
             && self.removed_exec.is_empty()
             && self.removed_net.is_empty()
             && self.removed_fs.is_empty()
+            && self.removed_sandbox.is_empty()
     }
 }
 
@@ -193,6 +356,18 @@ pub struct ExtensionManifest {
     pub settings: BTreeMap<String, SettingFieldSchema>,
     #[serde(default)]
     pub permissions: ExtensionPermissions,
+    /// Sandbox extensions that must be on for this one to work (`sandbox-extension` only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
+    /// The most this sandbox extension may ask for (`sandbox-extension` only, required there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceiling: Option<SandboxCeilingSpec>,
+    /// What this sandbox extension contributes without a script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contribute: Option<SandboxContributeSpec>,
+    /// When this sandbox extension applies to a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detect: Option<SandboxDetectSpec>,
 }
 
 impl ExtensionManifest {
@@ -230,6 +405,21 @@ impl ExtensionManifest {
                     "invalid entry path `{entry}`"
                 )));
             }
+        }
+        let sandbox_tables =
+            self.ceiling.is_some() || self.contribute.is_some() || self.detect.is_some();
+        if self.kind == ExtensionKind::SandboxExtension {
+            if self.ceiling.is_none() {
+                return Err(PluginError::ManifestValidation(
+                    "a sandbox extension must declare a `[ceiling]`".to_owned(),
+                ));
+            }
+        } else if sandbox_tables || !self.uses.is_empty() {
+            return Err(PluginError::ManifestValidation(
+                "`[ceiling]`, `[contribute]`, `[detect]` and `uses` are for packages of kind \
+                 `sandbox-extension` only"
+                    .to_owned(),
+            ));
         }
         for (key, schema) in &self.settings {
             if key.trim().is_empty() {

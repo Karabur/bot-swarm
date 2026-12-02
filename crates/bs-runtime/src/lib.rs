@@ -23,7 +23,7 @@ pub mod mcp_backend;
 pub mod providers;
 pub mod runtime;
 pub mod sandbox_policy;
-mod security_host;
+pub mod security_host;
 mod session_security;
 pub mod ssh_broker;
 

@@ -92,6 +92,10 @@ pub(crate) struct RuntimeShared {
     pub turn_restarts: Mutex<HashMap<SessionId, tokio::sync::mpsc::UnboundedSender<String>>>,
     /// Security notices already shown, so that each one is shown once per Bot and app run.
     pub notices_shown: Mutex<std::collections::HashSet<String>>,
+    /// The secret store, for secrets that the user stored for package sandbox extensions.
+    pub secret_store: Option<Arc<dyn bs_vault::SecretStore>>,
+    /// Identifiers of the sandbox extensions that came from packages (not the built-in ones).
+    pub package_extensions: Mutex<std::collections::BTreeSet<String>>,
     /// The user's own SSH keys that Bots may use (from the settings of the security layer).
     /// The extension host reads this; the executor refreshes it before each turn.
     pub linked_ssh_keys: Arc<RwLock<Vec<bs_security::LinkedSshKey>>>,
@@ -199,6 +203,10 @@ impl AgentRuntime {
                 providers.store(),
             )))
         });
+        let secret_store = deps
+            .providers
+            .as_ref()
+            .map(|providers| Arc::clone(providers.store()));
         let linked_ssh_keys: Arc<RwLock<Vec<bs_security::LinkedSshKey>>> = Arc::default();
         let security = Arc::new(bs_security::SecurityKernel::with_builtin_extensions(
             Arc::new(crate::security_host::RuntimeExtensionHost::new(
@@ -207,6 +215,7 @@ impl AgentRuntime {
                 github_tokens.clone(),
                 config.user_home.as_deref(),
                 Arc::clone(&linked_ssh_keys),
+                secret_store.clone(),
             )),
         ));
 
@@ -218,6 +227,8 @@ impl AgentRuntime {
             turn_restarts: Mutex::new(HashMap::new()),
             notices_shown: Mutex::new(std::collections::HashSet::new()),
             linked_ssh_keys,
+            secret_store,
+            package_extensions: Mutex::new(std::collections::BTreeSet::new()),
             applied_path_grants: Mutex::new(HashMap::new()),
             gateway_upstream_override: Mutex::new(None),
             node_id: deps.node_id,
@@ -318,8 +329,11 @@ impl AgentRuntime {
             services.scheduler = Some(Arc::downgrade(scheduler));
             services.group_chat = Some(group_chat);
             if approval_gate.is_some() {
-                services.approval_gate = approval_gate;
+                services.approval_gate = approval_gate.clone();
             }
+        }
+        if let Some(gate) = &approval_gate {
+            self.follow_package_extensions(gate);
         }
 
         if let Some(socket_path) = self.shared.config.mcp_socket_path.clone() {
@@ -335,12 +349,51 @@ impl AgentRuntime {
     /// Attaches the [`ApprovalGate`] used by `app.request_change` (if it is created after
     /// [`AgentRuntime::start`]).
     pub fn attach_approval_gate(&self, approval_gate: Arc<ApprovalGate>) {
+        self.follow_package_extensions(&approval_gate);
         let mut services = self
             .shared
             .services
             .write()
             .unwrap_or_else(|p| p.into_inner());
         services.approval_gate = Some(approval_gate);
+    }
+
+    /// Registers the installed packages of kind `sandbox-extension` with the security kernel.
+    /// A package extension stays off until the user switches it on. Returns the identifiers
+    /// that are registered now.
+    pub fn sync_package_extensions(&self, overlay: &bs_plugins::OverlayResolver) -> Vec<String> {
+        sync_package_extensions(&self.shared, overlay)
+    }
+
+    /// Loads the package sandbox extensions now, and again after every approved package
+    /// change.
+    fn follow_package_extensions(&self, gate: &Arc<ApprovalGate>) {
+        sync_package_extensions(&self.shared, gate.overlay());
+        // Without an async runtime (a plain setup thread) the packages are loaded once; the
+        // caller can load them again with `sync_package_extensions`.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut reloads = gate.subscribe_reloads();
+        let overlay = gate.overlay().clone();
+        let shared = Arc::downgrade(&self.shared);
+        runtime.spawn(async move {
+            loop {
+                match reloads.recv().await {
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+                let Some(shared) = shared.upgrade() else {
+                    break;
+                };
+                let overlay = overlay.clone();
+                // Loading reads package files: keep it off the async workers.
+                let _ = tokio::task::spawn_blocking(move || {
+                    sync_package_extensions(&shared, &overlay);
+                })
+                .await;
+            }
+        });
     }
 
     fn bind_mcp(&self, socket_path: PathBuf) -> std::result::Result<(), bs_mcp::McpError> {
@@ -359,4 +412,39 @@ impl AgentRuntime {
         });
         Ok(())
     }
+}
+
+/// Brings the kernel's package extensions in line with the installed packages.
+fn sync_package_extensions(
+    shared: &RuntimeShared,
+    overlay: &bs_plugins::OverlayResolver,
+) -> Vec<String> {
+    use bs_security::SandboxExtension;
+    let loaded = bs_plugins::load_sandbox_extensions(overlay);
+    let mut known = shared
+        .package_extensions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let builtin: std::collections::BTreeSet<String> = shared
+        .security
+        .extension_ids()
+        .into_iter()
+        .filter(|id| !known.contains(id))
+        .collect();
+    let mut now = std::collections::BTreeSet::new();
+    for extension in loaded {
+        let id = extension.manifest().id.clone();
+        // A package cannot take the place of a built-in extension.
+        if builtin.contains(&id) {
+            tracing::warn!(extension = %id, "a package uses the identifier of a built-in sandbox extension; it is not loaded");
+            continue;
+        }
+        shared.security.register(extension);
+        now.insert(id);
+    }
+    for removed in known.difference(&now) {
+        shared.security.unregister(removed);
+    }
+    *known = now.clone();
+    now.into_iter().collect()
 }

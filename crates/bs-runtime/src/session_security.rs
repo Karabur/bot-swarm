@@ -162,6 +162,7 @@ pub(crate) async fn apply_security_layer(
         network,
         gateway: Some(gateway),
         enabled_extensions: enabled.clone(),
+        extension_grants: grants.extension_requests(),
     };
     let applied_path_grants = grants.paths();
     let base = bs_security::BaseGrants {
@@ -281,6 +282,14 @@ fn resolve_secret(
             .as_ref()
             .ok_or_else(|| "the secret store is not available on this node".to_owned())?
             .token(name)
+            .map_err(|e| e.to_string())?
+    } else if name.starts_with(crate::security_host::EXTENSION_SECRET_NAME_PREFIX) {
+        // A secret the user stored for package extensions. Only this prefix is open to them.
+        shared
+            .secret_store
+            .as_ref()
+            .ok_or_else(|| "the secret store is not available on this node".to_owned())?
+            .get_secret(name)
             .map_err(|e| e.to_string())?
     } else {
         return Err(format!("no broker may read the secret `{label}`"));

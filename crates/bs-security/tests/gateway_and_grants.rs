@@ -139,6 +139,7 @@ fn context(
             .into_iter()
             .map(str::to_owned)
             .collect(),
+        extension_grants: Default::default(),
     }
 }
 

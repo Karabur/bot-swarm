@@ -91,6 +91,7 @@ fn context(fx: &Fixture) -> SessionSecurityContext {
         network: NetworkMode::Open,
         gateway: None,
         enabled_extensions: Default::default(),
+        extension_grants: Default::default(),
     }
 }
 

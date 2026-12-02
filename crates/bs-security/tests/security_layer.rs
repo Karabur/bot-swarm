@@ -84,6 +84,7 @@ fn context(fx: &Fixture, bot_name: &str) -> SessionSecurityContext {
         network: Default::default(),
         gateway: None,
         enabled_extensions: Default::default(),
+        extension_grants: Default::default(),
     }
 }
 

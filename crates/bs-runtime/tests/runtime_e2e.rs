@@ -1789,3 +1789,211 @@ async fn proxy_mode_asks_the_user_about_a_new_host() -> Result<()> {
     env.scheduler.cancel_session(&task).await?;
     Ok(())
 }
+
+/// A package of kind `sandbox-extension`: installed, it is off. Switched on by the user, its
+/// contribution reaches the turn, and its credential route is served by the session gateway
+/// with a secret from the extension namespace of the vault.
+#[tokio::test]
+async fn a_package_sandbox_extension_is_off_until_the_user_switches_it_on() -> Result<()> {
+    use bs_runtime::access::save_settings;
+    use bs_security::SecuritySettings;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Every run blocks until it is cancelled, so the brokers of the turn stay up meanwhile.
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<TurnRequest>();
+    let runner = ScriptedRunner::new(Box::new(move |req, _tx, mut cancel| {
+        let seen = seen_tx.clone();
+        Box::pin(async move {
+            let _ = seen.send(req);
+            cancel.cancelled().await;
+            Err(HarnessError::Cancelled)
+        })
+    }));
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+
+    // Install the package (a user-local package).
+    let packages = env.tmp.path().join("packages");
+    let package_dir = packages.join("local").join("acme.sandbox.tracker");
+    std::fs::create_dir_all(&package_dir)?;
+    std::fs::write(
+        package_dir.join("manifest.toml"),
+        r#"
+id = "acme.sandbox.tracker"
+name = "Tracker"
+kind = "sandbox-extension"
+version = "1.0.0"
+api_version = 1
+
+[ceiling]
+env = ["TRACKER_URL", "TRACKER_BOT"]
+brokers = ["http_injector"]
+secrets = ["vault:tracker"]
+http_hosts = ["api.tracker.test"]
+
+[contribute.env]
+TRACKER_URL = "${GATEWAY_URL:api.tracker.test}"
+
+[[contribute.http]]
+host = "api.tracker.test"
+secret = "vault:tracker"
+scheme = "bearer"
+"#,
+    )?;
+    std::fs::write(
+        package_dir.join("extension.js"),
+        "function prepare(input) { return { env: { TRACKER_BOT: input.session.bot_id } }; }",
+    )?;
+    let overlay = bs_plugins::OverlayResolver::new(
+        packages.join("local"),
+        packages.join("installed"),
+        packages.join("bundled"),
+    );
+    assert_eq!(
+        env.runtime.sync_package_extensions(&overlay),
+        vec!["acme.sandbox.tracker".to_owned()]
+    );
+    assert!(env
+        .runtime
+        .security_kernel()
+        .extension_ids()
+        .contains(&"acme.sandbox.tracker".to_owned()));
+
+    let start_task = |title: &str| {
+        env.scheduler
+            .start_background_session(BackgroundSessionRequest {
+                project_id: None,
+                bot_id: Some(BotId::new(BOT)),
+                kind: SessionKind::Task,
+                title: title.to_owned(),
+                prompt: "use the tracker".to_owned(),
+                distilled_brief: None,
+                context_refs: Vec::new(),
+                workflow_id: None,
+                isolate_worktree: false,
+                trigger_provenance: None,
+            })
+    };
+
+    // Installed but not switched on: nothing of it reaches the turn.
+    let first = start_task("off").await?;
+    let request = tokio::time::timeout(WAIT, seen_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow!("the runner did not start"))?;
+    assert!(!request.extra_env.contains_key("TRACKER_URL"));
+    env.scheduler.cancel_session(&first).await?;
+
+    // The user stores the secret and switches the extension on for this Bot.
+    let store = env
+        .runtime
+        .providers()
+        .ok_or_else(|| anyhow!("no providers"))?
+        .store()
+        .clone();
+    store.put_secret(
+        "ext.tracker",
+        Zeroizing::new("tracker-secret-value-0123456789".to_owned()),
+    )?;
+    let mut settings = SecuritySettings::default();
+    settings
+        .bots
+        .entry(BOT.to_owned())
+        .or_default()
+        .extensions
+        .insert("acme.sandbox.tracker".to_owned(), true);
+    save_settings(&env.db, "user", settings).await?;
+
+    // The gateway forwards to a local fake of the tracker API.
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_addr = upstream.local_addr()?;
+    let (auth_tx, mut auth_rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = upstream.accept().await {
+            let mut raw = vec![0u8; 4096];
+            let n = stream.read(&mut raw).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&raw[..n]).into_owned();
+            let auth = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or_default()
+                .to_owned();
+            let _ = auth_tx.send(auth);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+    env.runtime
+        .set_gateway_upstream_for_tests(Some(format!("http://{upstream_addr}")));
+
+    let second = start_task("on").await?;
+    // Skip requests of the cancelled first session, if any is still in the channel.
+    let request = loop {
+        let request = tokio::time::timeout(WAIT, seen_rx.recv())
+            .await?
+            .ok_or_else(|| anyhow!("the runner did not start"))?;
+        if request.principal.session_id == second {
+            break request;
+        }
+    };
+    assert_eq!(
+        request.extra_env.get("TRACKER_BOT").map(String::as_str),
+        Some(BOT)
+    );
+    let url = request
+        .extra_env
+        .get("TRACKER_URL")
+        .cloned()
+        .ok_or_else(|| anyhow!("TRACKER_URL is not set"))?;
+    assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/https/api.tracker.test/"));
+    // The secret value is nowhere in what the agent gets.
+    assert!(!format!("{:?}", request.extra_env).contains("tracker-secret-value"));
+    assert!(!request.system_preamble.contains("tracker-secret-value"));
+
+    // A request through the URL door gets the secret added outside the sandbox.
+    let address = url
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let path = url
+        .trim_start_matches("http://")
+        .trim_start_matches(&address)
+        .to_owned();
+    let mut stream = tokio::net::TcpStream::connect(&address).await?;
+    stream
+        .write_all(
+            format!(
+                "GET {path}issues HTTP/1.1\r\nHost: {address}\r\n\
+                 Authorization: Bearer placeholder\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(WAIT, stream.read_to_end(&mut answer)).await?;
+    assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"));
+    let auth = tokio::time::timeout(WAIT, auth_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow!("the upstream saw no request"))?;
+    assert_eq!(
+        auth,
+        "authorization: Bearer tracker-secret-value-0123456789"
+    );
+
+    env.scheduler.cancel_session(&second).await?;
+
+    // The package is removed: its extension leaves the kernel.
+    std::fs::remove_dir_all(&package_dir)?;
+    assert!(env.runtime.sync_package_extensions(&overlay).is_empty());
+    assert!(!env
+        .runtime
+        .security_kernel()
+        .extension_ids()
+        .contains(&"acme.sandbox.tracker".to_owned()));
+    Ok(())
+}

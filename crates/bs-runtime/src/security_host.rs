@@ -22,6 +22,23 @@ pub struct RuntimeExtensionHost {
     user_gh_config_dir: Option<PathBuf>,
     /// The user's own SSH keys that Bots may use. The executor refreshes it before each turn.
     linked_ssh_keys: Arc<RwLock<Vec<bs_security::LinkedSshKey>>>,
+    /// The secret store, for the secrets of package sandbox extensions.
+    secret_store: Option<Arc<dyn bs_vault::SecretStore>>,
+}
+
+/// Prefix of a secret kind that names one extension secret, for example `vault:linear`.
+pub const EXTENSION_SECRET_KIND_PREFIX: &str = "vault:";
+/// Prefix of the vault names of extension secrets. A package extension can refer only to
+/// secrets under this prefix, never to a provider credential or a key.
+pub const EXTENSION_SECRET_NAME_PREFIX: &str = "ext.";
+
+/// Vault name of the extension secret `name` (`None` when the name is not a plain word).
+pub fn extension_secret_name(name: &str) -> Option<String> {
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    plain.then(|| format!("{EXTENSION_SECRET_NAME_PREFIX}{name}"))
 }
 
 impl RuntimeExtensionHost {
@@ -33,9 +50,11 @@ impl RuntimeExtensionHost {
         github_tokens: Option<Arc<GithubTokenStore>>,
         user_home: Option<&Path>,
         linked_ssh_keys: Arc<RwLock<Vec<bs_security::LinkedSshKey>>>,
+        secret_store: Option<Arc<dyn bs_vault::SecretStore>>,
     ) -> Self {
         Self {
             linked_ssh_keys,
+            secret_store,
             system: SystemExtensionHost::new(search_path),
             ssh_keys,
             github_tokens,
@@ -176,7 +195,26 @@ impl ExtensionHost for RuntimeExtensionHost {
                 .map(|token| token.for_host(GITHUB_GIT_HOST))
                 .into_iter()
                 .collect(),
-            _ => Vec::new(),
+            // A secret that the user stored for package extensions (`vault:<name>`).
+            other => {
+                let Some(name) = other.strip_prefix(EXTENSION_SECRET_KIND_PREFIX) else {
+                    return Vec::new();
+                };
+                let (Some(store), Some(vault_name)) =
+                    (&self.secret_store, extension_secret_name(name))
+                else {
+                    return Vec::new();
+                };
+                match store.list_secret_names() {
+                    Ok(names) if names.contains(&vault_name) => {
+                        vec![SecretRef::new(
+                            vault_name,
+                            format!("extension secret {name}"),
+                        )]
+                    }
+                    _ => Vec::new(),
+                }
+            }
         }
     }
 }

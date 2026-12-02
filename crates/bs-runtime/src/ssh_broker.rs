@@ -104,6 +104,51 @@ fn host_name_for(fingerprint: &str, user_known_hosts: Option<&Path>) -> Option<S
     known_host_names(&text).remove(fingerprint)
 }
 
+/// One key of the user's own SSH agent: the public facts the user needs to link it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UserAgentKey {
+    /// Fingerprint (`SHA256:…`).
+    pub fingerprint: String,
+    /// Key type, for example `ssh-ed25519`.
+    pub key_type: String,
+    /// The key's comment.
+    pub comment: String,
+}
+
+/// Parses the output of `ssh-add -L` (one public key per line).
+pub fn parse_agent_keys(listing: &str) -> Vec<UserAgentKey> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let key_type = fields.next()?;
+            let blob = base64::engine::general_purpose::STANDARD
+                .decode(fields.next()?)
+                .ok()?;
+            Some(UserAgentKey {
+                fingerprint: ssh_fingerprint(&blob),
+                key_type: key_type.to_owned(),
+                comment: fields.collect::<Vec<_>>().join(" "),
+            })
+        })
+        .collect()
+}
+
+/// Lists the public keys in the user's own SSH agent, for the "link a key" setting. It reads
+/// public keys only. Blocking: call it off the async runtime.
+pub fn user_agent_keys() -> Result<Vec<UserAgentKey>, String> {
+    if std::env::var_os("SSH_AUTH_SOCK").is_none() {
+        return Err("No SSH agent is running for this user (SSH_AUTH_SOCK is not set).".to_owned());
+    }
+    let output = std::process::Command::new("/usr/bin/ssh-add")
+        .arg("-L")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run ssh-add: {e}"))?;
+    // Exit code 1 with "The agent has no identities." is an empty list, not an error.
+    Ok(parse_agent_keys(&String::from_utf8_lossy(&output.stdout)))
+}
+
 struct SessionSshAuthorizer {
     db: StorageDb,
     policy_paths: SandboxPolicyPaths,
@@ -336,6 +381,18 @@ mod tests {
         assert!(uses.iter().all(|log| log.decision == "allow"));
         assert_eq!(uses[2].target, "github.com");
         assert_eq!(uses[0].target, "SHA256:other");
+    }
+
+    #[test]
+    fn agent_listings_parse_to_fingerprints() {
+        let keys = parse_agent_keys(
+            "ssh-ed25519 AAAA work laptop\nThe agent has no identities.\nssh-rsa AAAA\n",
+        );
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].fingerprint, ssh_fingerprint(&[0, 0, 0]));
+        assert_eq!(keys[0].comment, "work laptop");
+        assert_eq!(keys[1].key_type, "ssh-rsa");
+        assert_eq!(keys[1].comment, "");
     }
 
     #[test]

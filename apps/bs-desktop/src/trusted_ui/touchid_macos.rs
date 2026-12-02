@@ -48,9 +48,12 @@ impl BiometricVerifier for MockBiometricVerifier {
     }
 }
 
-/// Pure policy helper returning `true` when an approval adds `exec` permissions or involves `sudo`.
+/// Pure policy helper returning `true` when an approval adds `exec` permissions, widens the
+/// ceiling of a sandbox extension, or involves `sudo`.
 pub fn requires_biometric_confirmation(delta: &PermissionDelta, rationale: &str) -> bool {
-    !delta.added_exec.is_empty() || rationale.to_ascii_lowercase().contains("sudo")
+    !delta.added_exec.is_empty()
+        || !delta.added_sandbox.is_empty()
+        || rationale.to_ascii_lowercase().contains("sudo")
 }
 
 /// Production macOS TouchID verifier backed by `LocalAuthentication` (`LAContext`).

@@ -8,6 +8,7 @@ pub mod overlay;
 pub mod qjs_runtime;
 pub mod reconcile;
 pub mod registry;
+pub mod sandbox_ext;
 pub mod sanitizer;
 pub mod snapshots;
 pub mod ts_strip;
@@ -20,7 +21,9 @@ pub use importer::{
 };
 pub use manifest::{
     validate_package_id, ExtensionKind, ExtensionManifest, ExtensionPermissions, PermissionDelta,
-    SettingFieldSchema, SettingFieldType, WindowConfig, SUPPORTED_API_VERSION,
+    SandboxCeilingSpec, SandboxContributeSpec, SandboxDetectSpec, SandboxFsRuleSpec,
+    SandboxHttpRouteSpec, SettingFieldSchema, SettingFieldType, WindowConfig,
+    SUPPORTED_API_VERSION,
 };
 pub use overlay::{
     compute_dir_tree_hash, compute_upstream_content_hash, OverlayResolver, PackageLayer,
@@ -38,6 +41,7 @@ pub use registry::{
     CatalogDescriptor, CatalogItem, CatalogSpec, ContextConnectorSpec, ExtensionRegistry,
     IntegrationTriggerSpec, LaunchParamField, LaunchParamFieldType, PluginAgentToolSpec,
 };
+pub use sandbox_ext::{load_sandbox_extensions, PackageSandboxExtension, SANDBOX_EXTENSION_SCRIPT};
 pub use sanitizer::{DiffSanitizer, RedactionFinding, RedactionKind};
 pub use snapshots::PackageSnapshotManager;
 pub use ts_strip::strip_typescript;

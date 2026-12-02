@@ -13,6 +13,7 @@ base64.workspace = true
 bs-core.workspace = true
 bs-harnesses.workspace = true
 bs-mcp.workspace = true
+bs-plugins.workspace = true
 bs-proto.workspace = true
 bs-sandbox.workspace = true
 bs-security.workspace = true

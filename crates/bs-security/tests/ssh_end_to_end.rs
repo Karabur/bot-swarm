@@ -205,6 +205,7 @@ async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
         network: Default::default(),
         gateway: None,
         enabled_extensions: Default::default(),
+        extension_grants: Default::default(),
     };
     let mut env = BTreeMap::new();
     env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());

@@ -5,7 +5,7 @@ use crate::world_hub::WorldHub;
 use bs_plugins::overlay::{collect_relative_files, compute_dir_tree_hash, copy_dir_recursive};
 use bs_plugins::{
     extract_zip_bytes_safely, run_package_verification, validate_package_id, ExtensionKind,
-    ExtensionPermissions, OverlayResolver, PackageLayer, PackageSnapshotManager, PermissionDelta,
+    OverlayResolver, PackageLayer, PackageSnapshotManager, PermissionDelta,
 };
 use bs_proto::{BotId, ChangeReqId, SessionId};
 use bs_storage::{ChangeRequestRecord, ChangeRequestStatus, NewAuditLog, StorageDb};
@@ -45,6 +45,8 @@ pub struct ProposedFileChange {
 /// Outcome returned immediately to an agent calling [`ApprovalGate::submit_change_request`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
+// One value exists per submission; boxing the larger variant would only complicate callers.
+#[allow(clippy::large_enum_variant)]
 pub enum ChangeSubmissionOutcome {
     /// Verification sandbox rejected the change (no files touched, zero user interruption).
     ValidationFailed { errors: Vec<String> },
@@ -193,6 +195,11 @@ impl ApprovalGate {
         self.reload_tx.subscribe()
     }
 
+    /// The package overlay this gate installs into (bundled, installed and local packages).
+    pub fn overlay(&self) -> &OverlayResolver {
+        &self.overlay
+    }
+
     /// Returns a reference to the underlying [`PackageSnapshotManager`].
     pub fn snapshot_manager(&self) -> &PackageSnapshotManager {
         &self.snapshots
@@ -282,10 +289,9 @@ impl ApprovalGate {
         }
 
         let diff_text = compute_unified_dir_diff(&base.path, staging_dir.path())?;
-        let permission_delta = PermissionDelta::diff(
-            &base.manifest.permissions,
-            &verification.manifest.permissions,
-        );
+        // Permissions, and for a sandbox extension also its ceiling.
+        let permission_delta =
+            PermissionDelta::between(Some(&base.manifest), &verification.manifest);
 
         let req_id = ChangeReqId::new_ulid();
         let record = ChangeRequestRecord {
@@ -390,15 +396,17 @@ impl ApprovalGate {
             .overlay
             .resolve_in_layer(PackageLayer::Installed, &manifest.id)?;
         let empty_dir = StagingDir::new("bs-import-base")?;
-        let (base_path, base_permissions) = match &existing_installed {
-            Some(pkg) => (pkg.path.clone(), pkg.manifest.permissions.clone()),
-            None => (
-                empty_dir.path().to_path_buf(),
-                ExtensionPermissions::default(),
-            ),
+        let base_path = match &existing_installed {
+            Some(pkg) => pkg.path.clone(),
+            None => empty_dir.path().to_path_buf(),
         };
         let diff_text = compute_unified_dir_diff(&base_path, &content_dir)?;
-        let permission_delta = PermissionDelta::diff(&base_permissions, &manifest.permissions);
+        // Permissions, and for a sandbox extension also its ceiling. For a new package the
+        // whole ceiling is new.
+        let permission_delta = PermissionDelta::between(
+            existing_installed.as_ref().map(|pkg| &pkg.manifest),
+            &manifest,
+        );
 
         let action = if existing_installed.is_some() {
             "replaces the installed copy"

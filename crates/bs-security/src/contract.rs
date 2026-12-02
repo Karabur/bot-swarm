@@ -40,6 +40,9 @@ pub struct SessionSecurityContext {
     pub gateway: Option<GatewayEndpoint>,
     /// Identifiers of the extensions that are switched on for this session.
     pub enabled_extensions: BTreeSet<String>,
+    /// Extension requests that the user approved for this session, by extension identifier
+    /// (the `what` text of each [`AccessRequest::Extension`] grant).
+    pub extension_grants: BTreeMap<String, Vec<String>>,
 }
 
 /// How a session reaches the network.
