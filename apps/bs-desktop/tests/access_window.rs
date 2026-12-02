@@ -702,12 +702,16 @@ async fn security_settings_are_read_and_stored_with_an_audit_row() -> Result<()>
     let ids: Vec<&str> = view.extensions.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(
         ids,
-        vec![GIT_EXTENSION_ID, SSH_EXTENSION_ID, GH_EXTENSION_ID]
+        vec![
+            GIT_EXTENSION_ID,
+            SSH_EXTENSION_ID,
+            GH_EXTENSION_ID,
+            bs_security::DOCKER_EXTENSION_ID
+        ]
     );
-    assert!(view
-        .extensions
-        .iter()
-        .all(|e| !e.description.is_empty() && e.default_enabled));
+    // Every built-in extension is on by default, except Docker: it can reach the whole machine.
+    assert!(view.extensions.iter().all(|e| !e.description.is_empty()
+        && e.default_enabled == (e.id != bs_security::DOCKER_EXTENSION_ID)));
     assert_eq!(view.default_egress_allowlist, DEFAULT_EGRESS_ALLOWLIST);
 
     // The page changes the settings it got and sends all of them back, as JSON.
@@ -970,4 +974,93 @@ fn the_window_opens_once_for_each_new_request() {
     assert!(!watcher.observe(Some((1_000, "req_old"))));
     assert!(!watcher.observe(Some((1_000, "req_old"))));
     assert!(watcher.observe(Some((2_000, "req_new"))));
+}
+
+/// Secrets for package extensions: only names come back, the vault name has the `ext.` prefix,
+/// and only the Access window may call the commands.
+#[tokio::test]
+async fn extension_secrets_are_stored_under_their_own_prefix_and_never_returned() -> Result<()> {
+    use bs_desktop::access_commands::{
+        extension_secret_delete_impl, extension_secret_set_impl, extension_secrets_list_impl,
+        user_ssh_keys_list_impl, AUDIT_EXTENSION_SECRET_DELETE, AUDIT_EXTENSION_SECRET_SET,
+    };
+    let tmp = TempDir::new()?;
+    let state = new_state(&tmp).await?;
+    let win = TRUSTED_WINDOW_ACCESS;
+    let value = "linear-secret-value-0123456789";
+
+    for label in ["main-skin", TRUSTED_WINDOW_SETTINGS, "core-approval"] {
+        assert!(is_untrusted(
+            &extension_secrets_list_impl(&state, label)
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_untrusted(
+            &extension_secret_set_impl(&state, label, "linear", Zeroizing::new(value.to_owned()))
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_untrusted(
+            &extension_secret_delete_impl(&state, label, "linear")
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_untrusted(
+            &user_ssh_keys_list_impl(&state, label).await.unwrap_err()
+        ));
+    }
+    assert!(extension_secrets_list_impl(&state, win)
+        .await?
+        .names
+        .is_empty());
+
+    extension_secret_set_impl(&state, win, " linear ", Zeroizing::new(value.to_owned())).await?;
+    let view = extension_secrets_list_impl(&state, win).await?;
+    assert!(view.available);
+    assert_eq!(view.names, vec!["linear"]);
+    assert!(!serde_json::to_string(&view)?.contains(value));
+    // The secret is in the vault under the prefix that package extensions may reach.
+    assert_eq!(
+        state.providers.store().get_secret("ext.linear")?.as_str(),
+        value
+    );
+    // A name cannot leave the prefix or name another kind of secret.
+    for bad in ["", "../provider", "a b", "x/y"] {
+        assert!(
+            extension_secret_set_impl(&state, win, bad, Zeroizing::new(value.to_owned()))
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+    assert!(
+        extension_secret_set_impl(&state, win, "empty", Zeroizing::new("  ".to_owned()))
+            .await
+            .is_err()
+    );
+
+    assert!(extension_secret_delete_impl(&state, win, "linear").await?);
+    assert!(!extension_secret_delete_impl(&state, win, "linear").await?);
+    assert!(extension_secrets_list_impl(&state, win)
+        .await?
+        .names
+        .is_empty());
+
+    assert_eq!(
+        audit_actors(&state.db, AUDIT_EXTENSION_SECRET_SET)
+            .await?
+            .len(),
+        1
+    );
+    assert_eq!(
+        audit_actors(&state.db, AUDIT_EXTENSION_SECRET_DELETE)
+            .await?
+            .len(),
+        1
+    );
+    let logs = state.db.audit().list_audit_logs(None, None).await?;
+    assert!(logs
+        .iter()
+        .all(|log| !log.details.to_string().contains(value) && !log.target.contains(value)));
+    Ok(())
 }

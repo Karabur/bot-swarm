@@ -103,6 +103,43 @@ pub enum SecurityCommand {
     AllowHost { host: String },
     /// Remove a host from that list.
     DisallowHost { host: String },
+    /// Ask the user before a Bot uses an SSH key on a new host: `ssh-host-approval <on|off>`.
+    SshHostApproval {
+        #[arg(value_enum)]
+        state: OnOffArg,
+    },
+    /// List the keys of your own SSH agent and the keys that are linked to Bots.
+    SshKeys,
+    /// Let Bots use a key of your own SSH agent: `link-ssh-key <fingerprint> [--bot | --project]`.
+    /// The key stays in your agent. On every host that you then allow, the Bot acts as you.
+    LinkSshKey {
+        /// Fingerprint of the key (`SHA256:…`), as `ssh-keys` prints it.
+        fingerprint: String,
+        #[command(flatten)]
+        target: ScopeTarget,
+    },
+    /// Remove such a link: `unlink-ssh-key <fingerprint> [--bot | --project]`.
+    UnlinkSshKey {
+        fingerprint: String,
+        #[command(flatten)]
+        target: ScopeTarget,
+    },
+}
+
+/// A plain on or off argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OnOffArg {
+    On,
+    Off,
+}
+
+/// `(scope, scope id)` of a linked key for a command target.
+fn link_scope(target: &ScopeTarget) -> (String, String) {
+    match (&target.bot, &target.project) {
+        (Some(bot), _) => ("bot".to_owned(), bot.clone()),
+        (None, Some(project)) => ("project".to_owned(), project.clone()),
+        (None, None) => ("global".to_owned(), String::new()),
+    }
 }
 
 /// The manifests of the built-in sandbox extensions, in the order they run.
@@ -292,6 +329,105 @@ pub async fn security_command_output(
             save_settings(db, HEADLESS_CLI_ACTOR, settings).await?;
             Ok(format!("Allowed {host} in proxy mode"))
         }
+        SecurityCommand::SshHostApproval { state } => {
+            settings.ssh_host_approval = state == OnOffArg::On;
+            let message = if settings.ssh_host_approval {
+                "Bot Swarm asks before a Bot uses an SSH key on a new host"
+            } else {
+                "A Bot can use its SSH keys on every host that accepts them (each use is logged)"
+            };
+            save_settings(db, HEADLESS_CLI_ACTOR, settings).await?;
+            Ok(message.to_owned())
+        }
+        SecurityCommand::SshKeys => {
+            let mut out = String::new();
+            match tokio::task::spawn_blocking(bs_runtime::ssh_broker::user_agent_keys).await? {
+                Ok(keys) if keys.is_empty() => out.push_str("Your SSH agent holds no key.\n"),
+                Ok(keys) => {
+                    out.push_str("Keys in your SSH agent:\n");
+                    for key in keys {
+                        let _ = writeln!(
+                            out,
+                            "  {}  {}  {}",
+                            key.fingerprint, key.key_type, key.comment
+                        );
+                    }
+                }
+                Err(note) => {
+                    let _ = writeln!(out, "{note}");
+                }
+            }
+            if settings.linked_ssh_keys.is_empty() {
+                out.push_str("No key is linked to Bots.");
+            } else {
+                out.push_str("Linked to Bots:\n");
+                for link in &settings.linked_ssh_keys {
+                    let owner = match link.scope.as_str() {
+                        "global" => "every Bot".to_owned(),
+                        scope => format!("{scope} {}", link.scope_id),
+                    };
+                    let _ = writeln!(out, "  {}  {}  for {owner}", link.fingerprint, link.label);
+                }
+            }
+            Ok(out.trim_end().to_owned())
+        }
+        SecurityCommand::LinkSshKey {
+            fingerprint,
+            target,
+        } => {
+            let (scope, scope_id) = link_scope(&target);
+            if !fingerprint.starts_with("SHA256:") {
+                bail!("a fingerprint starts with `SHA256:` (see `security ssh-keys`)");
+            }
+            // The comment is for the user only. The link works without it.
+            let label = tokio::task::spawn_blocking(bs_runtime::ssh_broker::user_agent_keys)
+                .await?
+                .unwrap_or_default()
+                .into_iter()
+                .find(|key| key.fingerprint == fingerprint)
+                .map(|key| key.comment)
+                .unwrap_or_default();
+            if settings.linked_ssh_keys.iter().any(|link| {
+                link.fingerprint == fingerprint && link.scope == scope && link.scope_id == scope_id
+            }) {
+                return Ok(format!(
+                    "{fingerprint} is already linked {}",
+                    target.describe()
+                ));
+            }
+            settings.linked_ssh_keys.push(bs_security::LinkedSshKey {
+                fingerprint: fingerprint.clone(),
+                label,
+                scope,
+                scope_id,
+            });
+            save_settings(db, HEADLESS_CLI_ACTOR, settings).await?;
+            Ok(format!(
+                "Linked {fingerprint} {}. The key stays in your agent; on the hosts you allow, \
+                 the Bot acts as you.",
+                target.describe()
+            ))
+        }
+        SecurityCommand::UnlinkSshKey {
+            fingerprint,
+            target,
+        } => {
+            let (scope, scope_id) = link_scope(&target);
+            let before = settings.linked_ssh_keys.len();
+            settings.linked_ssh_keys.retain(|link| {
+                !(link.fingerprint == fingerprint
+                    && link.scope == scope
+                    && link.scope_id == scope_id)
+            });
+            if settings.linked_ssh_keys.len() == before {
+                bail!("`{fingerprint}` is not linked {}", target.describe());
+            }
+            save_settings(db, HEADLESS_CLI_ACTOR, settings).await?;
+            Ok(format!(
+                "Removed the link of {fingerprint} {}",
+                target.describe()
+            ))
+        }
         SecurityCommand::DisallowHost { host } => {
             let host = clean_host_pattern(&host)?;
             let before = settings.egress_allowlist.len();
@@ -427,13 +563,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ssh_keys_are_linked_and_unlinked_per_scope() -> Result<()> {
+        let db = StorageDb::open_in_memory().await?;
+        let manifests = builtin_manifests();
+        let run = |command| security_command_output(&db, &manifests, command);
+        let key = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".to_owned();
+
+        assert!(run(SecurityCommand::LinkSshKey {
+            fingerprint: "not-a-fingerprint".to_owned(),
+            target: ScopeTarget::default(),
+        })
+        .await
+        .is_err());
+        let bot = ScopeTarget {
+            bot: Some("bot_main".to_owned()),
+            project: None,
+        };
+        let linked = run(SecurityCommand::LinkSshKey {
+            fingerprint: key.clone(),
+            target: bot.clone(),
+        })
+        .await?;
+        assert!(linked.contains("for Bot bot_main"), "{linked}");
+        let again = run(SecurityCommand::LinkSshKey {
+            fingerprint: key.clone(),
+            target: bot.clone(),
+        })
+        .await?;
+        assert!(again.contains("already linked"), "{again}");
+
+        let settings = load_settings(&db).await;
+        assert_eq!(settings.linked_ssh_keys.len(), 1);
+        assert_eq!(
+            settings.linked_ssh_keys_for(Some("bot_main"), None).len(),
+            1
+        );
+        assert!(settings
+            .linked_ssh_keys_for(Some("bot_other"), None)
+            .is_empty());
+
+        // The link of another scope is another link.
+        assert!(run(SecurityCommand::UnlinkSshKey {
+            fingerprint: key.clone(),
+            target: ScopeTarget::default(),
+        })
+        .await
+        .is_err());
+        run(SecurityCommand::UnlinkSshKey {
+            fingerprint: key,
+            target: bot,
+        })
+        .await?;
+        assert!(load_settings(&db).await.linked_ssh_keys.is_empty());
+
+        run(SecurityCommand::SshHostApproval {
+            state: OnOffArg::Off,
+        })
+        .await?;
+        assert!(!load_settings(&db).await.ssh_host_approval);
+        assert!(parse(&["ssh-host-approval", "on"]).is_ok());
+        assert!(parse(&["link-ssh-key", "SHA256:x", "--project", "proj_app"]).is_ok());
+        assert!(parse(&["ssh-keys"]).is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn settings_change_in_the_database_with_an_audit_row() -> Result<()> {
         let db = StorageDb::open_in_memory().await?;
         let manifests = builtin_manifests();
         let ids: Vec<&str> = manifests.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec![GIT_EXTENSION_ID, SSH_EXTENSION_ID, GH_EXTENSION_ID]
+            vec![
+                GIT_EXTENSION_ID,
+                SSH_EXTENSION_ID,
+                GH_EXTENSION_ID,
+                bs_security::DOCKER_EXTENSION_ID
+            ]
         );
         let run = |command| security_command_output(&db, &manifests, command);
 

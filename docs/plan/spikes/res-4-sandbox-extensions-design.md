@@ -354,7 +354,8 @@ A purely declarative form (manifest only, with a static `[contribute]` table) co
 - **GitHub itself.** No test talks to github.com. The token path (`gh auth token`, a stored token) and the TLS leg to `api.github.com` are not run by a test. Git **push** over HTTPS (a large streamed body to a real git server) is not tested; only the request head is.
 - **A real container run through the Docker filter.** No small image was on the test machine, and the test pulls none. The filter's handling of attach and exec streams is tested against a fake daemon only.
 - **`codex` and `agy`** in the closed profile, without the shared `/tmp`, and in proxy mode.
-- **The trusted windows** (SSH Keys, Access) were not opened in the running app. Their logic is tested.
+- **The trusted windows** (SSH Keys, Access & Security) were not opened in the running app. Their command logic is tested. The page script of the Access window was run in a scripted DOM for its first five parts; the two parts added last (your own SSH keys, secrets for package extensions) were only checked to parse.
+- **Headless:** secrets for package extensions cannot be stored from the command line yet. The settings and grants can.
 - **Linked user keys** with a real user agent. The proxy path for them has no end-to-end test.
 - **Host key names.** The built-in fingerprints for github.com and gitlab.com come from memory of the published values. A wrong one can only fail to match; check them before relying on the names.
 - **Linux.** Nothing was run there.

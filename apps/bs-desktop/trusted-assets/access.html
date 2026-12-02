@@ -314,6 +314,38 @@
     <div id="tokens"></div>
   </section>
 
+  <!-- 6. Your own SSH keys -->
+  <section>
+    <h2>Your own SSH keys for Bots</h2>
+    <div class="sub">A Bot normally uses a key that Bot Swarm made for it (see the SSH Keys window). Here you can
+      also let Bots use a key from your own SSH agent. The key stays in your agent. On every host that you then
+      allow, the Bot acts as you. Bot Swarm asks you before the key is used on a new host.</div>
+    <div id="links"></div>
+    <div id="agent-keys-note" class="sub" hidden></div>
+    <div id="agent-keys"></div>
+    <div id="links-status" class="status"></div>
+  </section>
+
+  <!-- 7. Secrets for package extensions -->
+  <section>
+    <h2>Secrets for package extensions</h2>
+    <div class="sub">A sandbox extension from a package can add a secret to requests for the hosts in its approved
+      ceiling. It refers to a secret by name, as <span class="mono">vault:&lt;name&gt;</span>. It can use only the
+      secrets on this list, never a provider sign-in or a key. A Bot never sees a secret.</div>
+    <div id="ext-secrets-unavailable" class="result deny" hidden>
+      No secret store is available on this computer.
+    </div>
+    <div id="ext-secrets"></div>
+    <form id="ext-secret-form" class="row" autocomplete="off">
+      <input id="ext-secret-name" type="text" placeholder="Name, for example linear" spellcheck="false"
+        aria-label="Secret name">
+      <input id="ext-secret-value" type="password" placeholder="Secret value" autocomplete="off" spellcheck="false"
+        aria-label="Secret value">
+      <button type="submit" class="primary">Save secret</button>
+      <span id="ext-secret-status" class="status"></span>
+    </form>
+  </section>
+
   <div id="status" class="status">Loading…</div>
 
   <script>
@@ -983,6 +1015,162 @@
       for (const row of view.rows || []) list.appendChild(renderToken(row));
     }
 
+    // ---- 6. Your own SSH keys --------------------------------------------------------------
+
+    const LINK_SCOPES = { global: "Every Bot", bot: "One Bot", project: "One project" };
+
+    function linkOwner(link) {
+      if (link.scope === "global") return "Every Bot";
+      if (link.scope === "bot") return "Bot " + labelOf(bots, link.scope_id);
+      return "Project " + labelOf(projects, link.scope_id);
+    }
+
+    function renderLinks() {
+      const list = $("links");
+      list.replaceChildren();
+      const links = security?.settings?.linked_ssh_keys || [];
+      for (const link of links) {
+        const box = el("div", null, "item");
+        const row = el("div", null, "row");
+        row.appendChild(el("span", link.label || "(no comment)", "name"));
+        row.appendChild(el("span", link.fingerprint, "mono"));
+        row.appendChild(el("span", "Linked for: " + linkOwner(link), "badge ok"));
+        const unlink = el("button", "Remove link", "danger");
+        unlink.type = "button";
+        unlink.addEventListener("click", async () => {
+          unlink.disabled = true;
+          security.settings.linked_ssh_keys = links.filter((other) => other !== link);
+          await saveSettings($("links-status"), "Link removed.");
+          renderLinks();
+        });
+        row.appendChild(unlink);
+        box.appendChild(row);
+        list.appendChild(box);
+      }
+    }
+
+    function renderAgentKey(key) {
+      const box = el("div", null, "item");
+      const row = el("div", null, "row");
+      row.appendChild(el("span", key.comment || "(no comment)", "name"));
+      row.appendChild(el("span", key.key_type, "sub"));
+      row.appendChild(el("span", key.fingerprint, "mono"));
+      const scope = document.createElement("select");
+      scope.setAttribute("aria-label", "Who may use this key");
+      for (const [value, label] of Object.entries(LINK_SCOPES)) scope.appendChild(option(value, label));
+      const target = document.createElement("select");
+      target.setAttribute("aria-label", "Which Bot or project");
+      function fillTargets() {
+        target.replaceChildren();
+        const list = scope.value === "bot" ? bots : scope.value === "project" ? projects : [];
+        for (const item of list) target.appendChild(option(item.id, item.label));
+        target.hidden = scope.value === "global";
+      }
+      scope.addEventListener("change", fillTargets);
+      fillTargets();
+      const link = el("button", "Let Bots use this key", "primary");
+      link.type = "button";
+      link.addEventListener("click", async () => {
+        if (scope.value !== "global" && !target.value) {
+          setStatus($("links-status"), "Pick a Bot or a project first.", "error");
+          return;
+        }
+        link.disabled = true;
+        const links = security.settings.linked_ssh_keys || [];
+        links.push({
+          fingerprint: key.fingerprint,
+          label: key.comment || "",
+          scope: scope.value,
+          scope_id: scope.value === "global" ? "" : target.value,
+        });
+        security.settings.linked_ssh_keys = links;
+        await saveSettings($("links-status"), "Key linked.");
+        renderLinks();
+        link.disabled = false;
+      });
+      row.append(scope, target, link);
+      box.appendChild(row);
+      return box;
+    }
+
+    async function loadAgentKeys() {
+      renderLinks();
+      const view = await invoke("user_ssh_keys_list");
+      const note = $("agent-keys-note");
+      const list = $("agent-keys");
+      list.replaceChildren();
+      note.hidden = true;
+      if (view.note) {
+        note.textContent = view.note;
+        note.hidden = false;
+        return;
+      }
+      if (!(view.keys || []).length) {
+        note.textContent = "Your SSH agent holds no key right now. Add one with ssh-add, then open this window again.";
+        note.hidden = false;
+        return;
+      }
+      for (const key of view.keys) list.appendChild(renderAgentKey(key));
+    }
+
+    // ---- 7. Secrets for package extensions ---------------------------------------------------
+
+    async function loadExtensionSecrets() {
+      const view = await invoke("extension_secrets_list");
+      const list = $("ext-secrets");
+      list.replaceChildren();
+      $("ext-secrets-unavailable").hidden = view.available;
+      $("ext-secret-form").hidden = !view.available;
+      for (const name of view.names || []) {
+        const box = el("div", null, "item");
+        const row = el("div", null, "row");
+        row.appendChild(el("span", name, "name"));
+        row.appendChild(el("span", "vault:" + name, "mono"));
+        const rowStatus = el("span", null, "status");
+        const remove = el("button", "Delete secret", "danger");
+        remove.type = "button";
+        confirmThenRun(
+          remove,
+          "Confirm: delete secret",
+          "An extension that uses this secret then stops working.",
+          rowStatus,
+          async () => {
+            try {
+              await invoke("extension_secret_delete", { name });
+              await loadExtensionSecrets();
+            } catch (err) {
+              setStatus(rowStatus, "Error: " + String(err), "error");
+            }
+          },
+        );
+        row.append(remove, rowStatus);
+        box.appendChild(row);
+        list.appendChild(box);
+      }
+    }
+
+    $("ext-secret-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const nameInput = $("ext-secret-name");
+      const valueInput = $("ext-secret-value");
+      const name = nameInput.value.trim();
+      // The value leaves the page only in this call. The field is emptied at once.
+      const value = valueInput.value;
+      valueInput.value = "";
+      if (!name || !value) {
+        setStatus($("ext-secret-status"), "Type a name and a value.", "error");
+        return;
+      }
+      try {
+        await invoke("extension_secret_set", { name, value });
+        nameInput.value = "";
+        setStatus($("ext-secret-status"), "Secret stored.");
+        await loadExtensionSecrets();
+      } catch (err) {
+        setStatus($("ext-secret-status"), "Error: " + String(err), "error");
+      }
+    });
+
     // ---- Start ---------------------------------------------------------------------------
 
     async function start() {
@@ -993,7 +1181,12 @@
       renderGrantValueHint();
       renderGrantScopeIds();
       renderOverrideTargets();
-      const results = await Promise.allSettled([refresh(), loadSettings(), loadTokens()]);
+      const results = await Promise.allSettled([
+        refresh(),
+        loadSettings().then(loadAgentKeys),
+        loadTokens(),
+        loadExtensionSecrets(),
+      ]);
       const failed = results.find((result) => result.status === "rejected");
       if (failed) {
         setStatus(statusEl, "Error: " + String(failed.reason), "error");

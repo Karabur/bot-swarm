@@ -20,11 +20,13 @@ use bs_runtime::access::{
     AccessGrantView, AccessRequestView, AccessView,
 };
 use bs_runtime::sandbox_policy::SandboxPolicyPaths;
+use bs_runtime::security_host::{extension_secret_name, EXTENSION_SECRET_NAME_PREFIX};
+use bs_runtime::ssh_broker::UserAgentKey;
 use bs_security::{
     AccessRequest, ExtensionManifest, GrantScope, SecuritySettings, DEFAULT_EGRESS_ALLOWLIST,
 };
 use bs_storage::{BotRecord, NewAuditLog, ProjectRecord, StorageDb};
-use bs_vault::{GithubTokenStore, SshKeyScope};
+use bs_vault::{GithubTokenStore, SecretStore, SshKeyScope};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -506,6 +508,168 @@ pub async fn github_token_delete_for(
     Ok(existed)
 }
 
+// --- The user's own SSH keys ---------------------------------------------------------------
+
+/// Result of [`user_ssh_keys_list`]: the public keys in the user's own SSH agent.
+///
+/// The window links one of them to Bots by adding it to `linked_ssh_keys` of the settings. The
+/// key itself stays in the user's agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSshKeysView {
+    /// Why no key can be listed, when that is the case.
+    pub note: Option<String>,
+    pub keys: Vec<UserAgentKey>,
+}
+
+/// Lists the public keys of the user's own SSH agent.
+pub async fn user_ssh_keys_list_impl(
+    _state: &DesktopHostState,
+    caller_window_label: &str,
+) -> Result<UserSshKeysView> {
+    ensure_trusted_access_caller(caller_window_label)?;
+    Ok(
+        match blocking(|| Ok(bs_runtime::ssh_broker::user_agent_keys())).await? {
+            Ok(keys) => UserSshKeysView { note: None, keys },
+            Err(note) => UserSshKeysView {
+                note: Some(note),
+                keys: Vec::new(),
+            },
+        },
+    )
+}
+
+// --- Secrets for package sandbox extensions --------------------------------------------------
+
+/// Audit `action_kind` for storing a secret for package extensions.
+pub const AUDIT_EXTENSION_SECRET_SET: &str = "extension_secret.set";
+/// Audit `action_kind` for deleting a secret for package extensions.
+pub const AUDIT_EXTENSION_SECRET_DELETE: &str = "extension_secret.delete";
+
+/// Result of [`extension_secrets_list`]: names only, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionSecretsView {
+    /// `false` when no secret store is available.
+    pub available: bool,
+    /// Names of the stored secrets. A package extension refers to one as `vault:<name>`.
+    pub names: Vec<String>,
+}
+
+fn extension_vault_name(name: &str) -> Result<String> {
+    extension_secret_name(name.trim()).ok_or_else(|| {
+        DesktopError::Access(
+            "A secret name is one word: letters, digits, `-`, `_` and `.` only.".to_owned(),
+        )
+    })
+}
+
+async fn audit_extension_secret(db: &StorageDb, action_kind: &str, name: &str) -> Result<()> {
+    db.audit()
+        .insert_audit_log(&NewAuditLog {
+            timestamp_ms: now_ms_i64(),
+            actor: ACCESS_ACTOR.to_owned(),
+            action_kind: action_kind.to_owned(),
+            target: format!("extension_secret:{name}"),
+            decision: "applied".to_owned(),
+            details: serde_json::json!({ "name": name }),
+        })
+        .await?;
+    Ok(())
+}
+
+/// Lists the names of the secrets stored for package extensions.
+pub async fn extension_secrets_list_for(
+    store: Option<Arc<dyn SecretStore>>,
+) -> Result<ExtensionSecretsView> {
+    let Some(store) = store else {
+        return Ok(ExtensionSecretsView {
+            available: false,
+            names: Vec::new(),
+        });
+    };
+    let mut names: Vec<String> = blocking(move || Ok(store.list_secret_names()?))
+        .await?
+        .into_iter()
+        .filter_map(|name| {
+            name.strip_prefix(EXTENSION_SECRET_NAME_PREFIX)
+                .map(ToOwned::to_owned)
+        })
+        .collect();
+    names.sort();
+    Ok(ExtensionSecretsView {
+        available: true,
+        names,
+    })
+}
+
+/// Stores `value` as the extension secret `name` and replaces any existing one. Audited.
+pub async fn extension_secret_set_for(
+    db: &StorageDb,
+    store: Option<Arc<dyn SecretStore>>,
+    name: &str,
+    value: Zeroizing<String>,
+) -> Result<()> {
+    let store = store.ok_or(DesktopError::SecretStoreUnavailable)?;
+    let vault_name = extension_vault_name(name)?;
+    if value.trim().is_empty() {
+        return Err(DesktopError::Access("The secret is empty.".to_owned()));
+    }
+    blocking(move || Ok(store.put_secret(&vault_name, value)?)).await?;
+    audit_extension_secret(db, AUDIT_EXTENSION_SECRET_SET, name.trim()).await
+}
+
+/// Deletes the extension secret `name`. Audited. Returns `false` if it did not exist.
+pub async fn extension_secret_delete_for(
+    db: &StorageDb,
+    store: Option<Arc<dyn SecretStore>>,
+    name: &str,
+) -> Result<bool> {
+    let store = store.ok_or(DesktopError::SecretStoreUnavailable)?;
+    let vault_name = extension_vault_name(name)?;
+    let existed = blocking(move || {
+        if !store.list_secret_names()?.contains(&vault_name) {
+            return Ok(false);
+        }
+        store.delete_secret(&vault_name)?;
+        Ok(true)
+    })
+    .await?;
+    if existed {
+        audit_extension_secret(db, AUDIT_EXTENSION_SECRET_DELETE, name.trim()).await?;
+    }
+    Ok(existed)
+}
+
+fn secret_store_of(state: &DesktopHostState) -> Option<Arc<dyn SecretStore>> {
+    Some(Arc::clone(state.providers.store()))
+}
+
+pub async fn extension_secrets_list_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+) -> Result<ExtensionSecretsView> {
+    ensure_trusted_access_caller(caller_window_label)?;
+    extension_secrets_list_for(secret_store_of(state)).await
+}
+
+pub async fn extension_secret_set_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    name: &str,
+    value: Zeroizing<String>,
+) -> Result<()> {
+    ensure_trusted_access_caller(caller_window_label)?;
+    extension_secret_set_for(&state.db, secret_store_of(state), name, value).await
+}
+
+pub async fn extension_secret_delete_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    name: &str,
+) -> Result<bool> {
+    ensure_trusted_access_caller(caller_window_label)?;
+    extension_secret_delete_for(&state.db, secret_store_of(state), name).await
+}
+
 // --- Opening the window for a new request ---------------------------------------------------
 
 /// Decides when a waiting request must bring up the Access & Security window.
@@ -719,4 +883,39 @@ pub async fn github_token_delete(
     scope: SshKeyScope,
 ) -> Result<bool> {
     github_token_delete_impl(state.inner(), window.label(), scope).await
+}
+
+#[tauri::command]
+pub async fn user_ssh_keys_list(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+) -> Result<UserSshKeysView> {
+    user_ssh_keys_list_impl(state.inner(), window.label()).await
+}
+
+#[tauri::command]
+pub async fn extension_secrets_list(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+) -> Result<ExtensionSecretsView> {
+    extension_secrets_list_impl(state.inner(), window.label()).await
+}
+
+#[tauri::command]
+pub async fn extension_secret_set(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    name: String,
+    value: String,
+) -> Result<()> {
+    extension_secret_set_impl(state.inner(), window.label(), &name, Zeroizing::new(value)).await
+}
+
+#[tauri::command]
+pub async fn extension_secret_delete(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    name: String,
+) -> Result<bool> {
+    extension_secret_delete_impl(state.inner(), window.label(), &name).await
 }

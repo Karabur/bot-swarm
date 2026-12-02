@@ -333,6 +333,10 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             access_commands::github_tokens_list,
             access_commands::github_token_set,
             access_commands::github_token_delete,
+            access_commands::user_ssh_keys_list,
+            access_commands::extension_secrets_list,
+            access_commands::extension_secret_set,
+            access_commands::extension_secret_delete,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main-skin" {
