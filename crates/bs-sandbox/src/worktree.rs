@@ -187,6 +187,41 @@ impl WorktreeManager {
         })
     }
 
+    /// Rebuilds a [`TaskWorktree`] handle for an existing worktree from persisted session metadata
+    /// (for example after a daemon restart). `base_commit` is resolved as
+    /// `git merge-base HEAD <branch_name>` in `repo_root`.
+    pub async fn reopen_task_worktree(
+        &self,
+        repo_root: &Path,
+        session_id: &SessionId,
+        bot_id: &BotId,
+        branch_name: &str,
+        worktree_path: &Path,
+    ) -> Result<TaskWorktree, WorktreeError> {
+        let is_dir = tokio::fs::metadata(worktree_path)
+            .await
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        if !is_dir {
+            return Err(WorktreeError::InvalidInput(format!(
+                "worktree directory `{}` does not exist",
+                worktree_path.display()
+            )));
+        }
+        let base_commit = self
+            .run_git_checked(repo_root, &["merge-base", "HEAD", branch_name])
+            .await?
+            .trim()
+            .to_owned();
+        Ok(TaskWorktree {
+            session_id: session_id.clone(),
+            bot_id: bot_id.clone(),
+            branch_name: branch_name.to_owned(),
+            worktree_path: worktree_path.to_path_buf(),
+            base_commit,
+        })
+    }
+
     /// Inspects committed and uncommitted changes in `wt` relative to `wt.base_commit`.
     pub async fn inspect_worktree_diff(
         &self,
@@ -289,7 +324,8 @@ impl WorktreeManager {
 
         if merge_head_exists || !conflicting_files.is_empty() {
             if merge_head_exists {
-                self.run_git_checked(repo_root, &["merge", "--abort"]).await?;
+                self.run_git_checked(repo_root, &["merge", "--abort"])
+                    .await?;
             }
             return Ok(MergeOutcome::ConflictDetected { conflicting_files });
         }
@@ -515,8 +551,12 @@ mod tests {
         );
 
         // Clean up both worktrees and delete their branches.
-        manager.cleanup_worktree(repo_dir.path(), &wt_a, true).await?;
-        manager.cleanup_worktree(repo_dir.path(), &wt_b, true).await?;
+        manager
+            .cleanup_worktree(repo_dir.path(), &wt_a, true)
+            .await?;
+        manager
+            .cleanup_worktree(repo_dir.path(), &wt_b, true)
+            .await?;
         assert!(!wt_a.worktree_path.exists());
         assert!(!wt_b.worktree_path.exists());
 
@@ -578,14 +618,21 @@ mod tests {
 
         // Main must remain clean with wt1's content and no lingering MERGE_HEAD.
         let status = git(repo_dir.path(), &["status", "--porcelain"]).await?;
-        assert!(status.trim().is_empty(), "expected clean main, got: {status}");
+        assert!(
+            status.trim().is_empty(),
+            "expected clean main, got: {status}"
+        );
         assert_eq!(
             tokio::fs::read_to_string(repo_dir.path().join("README.md")).await?,
             "# From WT1\n"
         );
 
-        manager.cleanup_worktree(repo_dir.path(), &wt1, true).await?;
-        manager.cleanup_worktree(repo_dir.path(), &wt2, true).await?;
+        manager
+            .cleanup_worktree(repo_dir.path(), &wt1, true)
+            .await?;
+        manager
+            .cleanup_worktree(repo_dir.path(), &wt2, true)
+            .await?;
         Ok(())
     }
 
@@ -618,6 +665,49 @@ mod tests {
         assert!(summary.unified_diff.contains("+# Edited"));
 
         manager.cleanup_worktree(repo_dir.path(), &wt, true).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reopen_task_worktree_restores_handle_from_persisted_metadata() -> Result<()> {
+        let repo_dir = init_temp_repo().await?;
+        let wt_base_dir = TempDir::new()?;
+        let manager = WorktreeManager::new();
+        let bot = BotId::new("bot_main");
+        let sess = SessionId::new_ulid();
+
+        let created = manager
+            .create_task_worktree(repo_dir.path(), wt_base_dir.path(), &bot, &sess, "reopen")
+            .await?;
+        tokio::fs::write(created.worktree_path.join("x.txt"), "x\n").await?;
+        git(&created.worktree_path, &["add", "x.txt"]).await?;
+        git(&created.worktree_path, &["commit", "-m", "add x"]).await?;
+
+        let reopened = manager
+            .reopen_task_worktree(
+                repo_dir.path(),
+                &sess,
+                &bot,
+                &created.branch_name,
+                &created.worktree_path,
+            )
+            .await?;
+        assert_eq!(reopened, created);
+
+        let missing = manager
+            .reopen_task_worktree(
+                repo_dir.path(),
+                &sess,
+                &bot,
+                &created.branch_name,
+                &wt_base_dir.path().join("does-not-exist"),
+            )
+            .await;
+        assert!(matches!(missing, Err(WorktreeError::InvalidInput(_))));
+
+        manager
+            .cleanup_worktree(repo_dir.path(), &created, true)
+            .await?;
         Ok(())
     }
 }

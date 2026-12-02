@@ -3,35 +3,41 @@
 use crate::admin::{bind_admin_uds_listener, handle_admin_stream};
 use anyhow::{Context, Result};
 use bs_core::{
-    parse_mentions, AllowAllV1PolicyGate, ApprovalGate, BoxFuture, CancellationToken,
-    SessionExecutor, SessionScheduler, SessionTurnContext, SessionTurnResult, SystemClock,
-    TriggerScheduler, WorldHub,
+    parse_mentions, AllowAllV1PolicyGate, ApprovalGate, BackgroundSessionRequest, BoxFuture,
+    CancellationToken, CoreError, RegisteredProject, SessionExecutor, SessionScheduler,
+    SessionTurnContext, SessionTurnResult, SystemClock, TriggerScheduler, WorldHub,
 };
 use bs_federation::{
-    accept_mtls_tcp, compute_change_request_payload_sha256, CausalSyncEngine, DeviceIdentity,
-    PairedPeersRegistry, PairedPeersStore, PairingTicket, PairingTicketStore, PeerConnection,
-    PeerHello, PeerRole, PeerRpcMessage, SignedApprovalVerifier, WsPeerConnection,
+    accept_federation_stream, compute_change_request_payload_sha256, CausalSyncEngine,
+    DeviceIdentity, FederationIncoming, PairedPeersRegistry, PairedPeersStore, PairingTicket,
+    PairingTicketStore, PeerConnection, PeerHello, PeerRole, PeerRpcMessage,
+    SignedApprovalVerifier, WsPeerConnection,
 };
-use bs_plugins::{find_workflow_in_dirs, register_workflows_catalog, ExtensionRegistry, OverlayResolver};
+use bs_plugins::{
+    find_workflow_in_dirs, register_workflows_catalog, ExtensionRegistry, OverlayResolver,
+};
 use bs_proto::{
     ActivityKind, BotId, FlowEdge, FlowKind, NodeId, PolicyGate, ProjectId,
     RemoteCatalogDescriptor, RemoteCatalogItem, RemoteCatalogWithItems, RemoteNodeStatus,
     RemotePendingApprovalsBundle, RemotePendingChangeRequest, RemoteSessionControlAction,
-    SessionId, SessionKind, SessionState, VaultLockState, WorkflowRunId, WorldSession,
+    SessionId, SessionKind, SessionState, TriggerProvenance, VaultLockState, WorkflowRunId,
+    WorldSession,
 };
-use bs_sandbox::WorktreeManager;
+use bs_sandbox::{MergeOutcome, WorktreeManager};
 use bs_storage::{
-    AppPaths, ChangeRequestStatus, GroupMessageRecord, NewSessionEvent, SessionRecord, StorageDb,
+    AppPaths, ChangeRequestStatus, GroupMessageRecord, ProjectRecord, SessionRecord, StorageDb,
+    StoredTrustStatus,
 };
 use bs_vault::{EncryptedFileVault, SecretStore};
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 use ulid::Ulid;
 
@@ -44,6 +50,28 @@ pub struct NodeStatusReport {
     pub active_session_count: usize,
     pub paused: bool,
     pub daemon_running: bool,
+}
+
+/// Maximum time a new federation connection may take to finish its TLS (and WebSocket or
+/// pairing) handshake before the daemon drops it.
+const FEDERATION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Optional overrides for [`HeadlessNodeRuntime::boot_with_options`].
+#[derive(Default)]
+pub struct HeadlessBootOptions {
+    /// Explicit `systemd-creds` credentials directory (`None` disables unattended unseal).
+    pub systemd_cred_dir: Option<PathBuf>,
+    /// Replaces the node's default [`SessionExecutor`] (for embedding hosts and integration tests).
+    pub session_executor: Option<Arc<dyn SessionExecutor>>,
+}
+
+impl std::fmt::Debug for HeadlessBootOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeadlessBootOptions")
+            .field("systemd_cred_dir", &self.systemd_cred_dir)
+            .field("session_executor", &self.session_executor.is_some())
+            .finish()
+    }
 }
 
 struct HeadlessNoopExecutor;
@@ -81,6 +109,8 @@ pub struct HeadlessNodeRuntime {
     extension_registry: Arc<ExtensionRegistry>,
     paused: Arc<AtomicBool>,
     shutdown: CancellationToken,
+    worktree_manager: Arc<WorktreeManager>,
+    federation_addr: watch::Sender<Option<SocketAddr>>,
 }
 
 impl std::fmt::Debug for HeadlessNodeRuntime {
@@ -105,6 +135,22 @@ impl HeadlessNodeRuntime {
         home_dir: impl Into<PathBuf>,
         systemd_cred_dir: Option<&Path>,
     ) -> Result<Self> {
+        Self::boot_with_options(
+            home_dir,
+            HeadlessBootOptions {
+                systemd_cred_dir: systemd_cred_dir.map(Path::to_path_buf),
+                session_executor: None,
+            },
+        )
+        .await
+    }
+
+    /// Boots the headless runtime at `home_dir` with explicit [`HeadlessBootOptions`].
+    pub async fn boot_with_options(
+        home_dir: impl Into<PathBuf>,
+        options: HeadlessBootOptions,
+    ) -> Result<Self> {
+        let systemd_cred_dir = options.systemd_cred_dir.as_deref();
         let paths = AppPaths::new(home_dir);
         paths
             .ensure_base_dirs()
@@ -149,6 +195,23 @@ impl HeadlessNodeRuntime {
             Arc::new(HeadlessNoopExecutor),
             Arc::new(WorktreeManager::new()),
         ));
+
+        // Optional executor override (embedding hosts and integration tests): rebuild the scheduler
+        // with the same collaborators so the default construction above stays the single source.
+        let session_scheduler = match options.session_executor {
+            Some(executor) => Arc::new(SessionScheduler::new(
+                node_id.clone(),
+                db.clone(),
+                Arc::clone(&world_hub),
+                Arc::clone(&policy_gate),
+                executor,
+                Arc::new(WorktreeManager::new()),
+            )),
+            None => session_scheduler,
+        };
+        register_trusted_projects_and_bots(&db, &paths, &session_scheduler)
+            .await
+            .context("failed to register projects and bots with the session scheduler")?;
 
         let paused = Arc::new(AtomicBool::new(false));
         let trigger_scheduler = Arc::new(TriggerScheduler::new(
@@ -210,7 +273,25 @@ impl HeadlessNodeRuntime {
             extension_registry,
             paused,
             shutdown: CancellationToken::new(),
+            worktree_manager: Arc::new(WorktreeManager::new()),
+            federation_addr: watch::channel(None).0,
         })
+    }
+
+    /// Returns the bound address of the federation listener once [`Self::run_until_shutdown`] has
+    /// bound it (`None` if the daemon runs without `--listen` or has not bound yet).
+    pub fn federation_listen_addr(&self) -> Option<SocketAddr> {
+        *self.federation_addr.borrow()
+    }
+
+    /// Waits until the federation listener is bound and returns its address (useful with port `0`).
+    pub async fn wait_for_federation_listen_addr(&self) -> Result<SocketAddr> {
+        let mut rx = self.federation_addr.subscribe();
+        let addr = rx
+            .wait_for(Option::is_some)
+            .await
+            .context("federation listener address channel closed")?;
+        (*addr).context("federation listener address missing")
     }
 
     /// Returns the resolved [`AppPaths`] for this runtime.
@@ -351,10 +432,7 @@ impl HeadlessNodeRuntime {
         match msg {
             PeerRpcMessage::VaultUnsealReq { passphrase } => {
                 let res = self.vault.unseal(&passphrase);
-                let lock_state = self
-                    .vault
-                    .lock_state()
-                    .unwrap_or(VaultLockState::Locked);
+                let lock_state = self.vault.lock_state().unwrap_or(VaultLockState::Locked);
                 match res {
                     Ok(()) => {
                         info!(node_id = %self.identity.peer_id(), "remote unseal succeeded");
@@ -533,145 +611,52 @@ impl HeadlessNodeRuntime {
                 prompt,
                 use_worktree,
             } => {
-                let session_id = SessionId::new_ulid();
-                let now_u64 = now_ms.max(0) as u64;
-                let worktree_branch = if use_worktree {
-                    Some(format!("task/{}", session_id.as_str()))
-                } else {
-                    None
-                };
-
-                self.db
-                    .sessions()
-                    .upsert_session(&SessionRecord {
-                        session_id: session_id.clone(),
-                        project_id: project_id.clone(),
-                        bot_id: Some(bot_id.clone()),
-                        kind: SessionKind::Task,
-                        channel_key: None,
-                        origin_session_id: origin_session_id.clone(),
-                        title: title.clone(),
-                        state: SessionState::Acting,
-                        worktree_path: None,
-                        worktree_branch: worktree_branch.clone(),
-                        trigger_provenance: None,
-                        created_at_ms: now_ms,
-                        updated_at_ms: now_ms,
-                    })
+                let session_id = self
+                    .spin_off_remote_task(
+                        project_id,
+                        bot_id,
+                        origin_session_id,
+                        title,
+                        prompt,
+                        use_worktree,
+                    )
                     .await?;
-
-                if !prompt.trim().is_empty() {
-                    self.db
-                        .sessions()
-                        .append_session_event(&NewSessionEvent {
-                            session_id: session_id.clone(),
-                            seq: Some(1),
-                            role: "user".to_owned(),
-                            payload: serde_json::json!({ "prompt": prompt }),
-                            created_at_ms: now_ms,
-                        })
-                        .await?;
-                }
-
-                self.world_hub.upsert_session(WorldSession {
-                    id: session_id.clone(),
-                    kind: SessionKind::Task,
-                    node_id: self.identity.peer_id().clone(),
-                    project_id,
-                    bot_id: Some(bot_id.clone()),
-                    origin_session_id,
-                    title: title.clone(),
-                    state: SessionState::Acting,
-                    activity: ActivityKind::Thinking,
-                    worktree_branch,
-                    progress: Some(0.0),
-                    complexity: None,
-                    dag_steps: Vec::new(),
-                    created_at_ms: now_u64,
-                    updated_at_ms: now_u64,
-                });
-
-                self.world_hub.emit_flow(FlowEdge {
-                    id: format!("flow_{}", Ulid::new().to_string().to_lowercase()),
-                    timestamp_ms: now_u64,
-                    from_id: self.identity.peer_id().as_str().to_owned(),
-                    to_id: bot_id.as_str().to_owned(),
-                    kind: FlowKind::TaskSpawned,
-                    summary: title,
-                });
-
                 Ok(Some(PeerRpcMessage::SpinOffTaskResp { session_id }))
             }
             PeerRpcMessage::SessionControlReq { session_id, action } => {
-                let now_u64 = now_ms.max(0) as u64;
-                let existing = self
-                    .world_hub
-                    .snapshot()
-                    .sessions
-                    .into_iter()
-                    .find(|s| s.id == session_id);
-                let Some(mut sess) = existing else {
-                    return Ok(Some(PeerRpcMessage::SessionControlResp {
-                        session_id,
-                        ok: false,
-                        detail: Some("session not found".to_owned()),
-                    }));
-                };
-
-                let detail = match action {
+                let (ok, detail) = match action {
                     RemoteSessionControlAction::Cancel => {
-                        sess.state = SessionState::Cancelled;
-                        sess.activity = ActivityKind::Idle;
-                        sess.updated_at_ms = now_u64;
-                        self.world_hub.upsert_session(sess);
-                        let _ = self
-                            .db
-                            .sessions()
-                            .update_session_state(&session_id, SessionState::Cancelled, now_ms)
-                            .await;
-                        Some("Session cancelled".to_owned())
+                        match self.session_scheduler.cancel_session(&session_id).await {
+                            Ok(()) => (true, "Session cancelled".to_owned()),
+                            Err(CoreError::SessionNotFound(_)) => {
+                                (false, "session not found".to_owned())
+                            }
+                            Err(err) => (false, format!("cancel failed: {err}")),
+                        }
                     }
                     RemoteSessionControlAction::Steer { message } => {
-                        sess.updated_at_ms = now_u64;
-                        self.world_hub.upsert_session(sess);
-                        self.world_hub.emit_flow(FlowEdge {
-                            id: format!("flow_{}", Ulid::new().to_string().to_lowercase()),
-                            timestamp_ms: now_u64,
-                            from_id: self.identity.peer_id().as_str().to_owned(),
-                            to_id: session_id.as_str().to_owned(),
-                            kind: FlowKind::TaskCallback,
-                            summary: format!("Steer: {message}"),
-                        });
-                        Some(format!("Steered: {message}"))
+                        match self
+                            .session_scheduler
+                            .steer_session(&session_id, message.clone())
+                            .await
+                        {
+                            Ok(()) => (true, format!("Steered: {message}")),
+                            Err(CoreError::SessionNotFound(_)) => (
+                                false,
+                                "session is not running (unknown or already finished)".to_owned(),
+                            ),
+                            Err(err) => (false, format!("steer failed: {err}")),
+                        }
                     }
                     RemoteSessionControlAction::MergeWorktree => {
-                        sess.worktree_branch = None;
-                        sess.state = SessionState::Completed;
-                        sess.activity = ActivityKind::Idle;
-                        sess.progress = Some(1.0);
-                        sess.updated_at_ms = now_u64;
-                        self.world_hub.upsert_session(sess);
-                        let _ = self
-                            .db
-                            .sessions()
-                            .update_session_state(&session_id, SessionState::Completed, now_ms)
-                            .await;
-                        self.world_hub.emit_flow(FlowEdge {
-                            id: format!("flow_{}", Ulid::new().to_string().to_lowercase()),
-                            timestamp_ms: now_u64,
-                            from_id: session_id.as_str().to_owned(),
-                            to_id: self.identity.peer_id().as_str().to_owned(),
-                            kind: FlowKind::TaskCallback,
-                            summary: "Merged worktree branch".to_owned(),
-                        });
-                        Some("Merged worktree branch".to_owned())
+                        self.merge_session_worktree(&session_id, now_ms).await
                     }
                 };
 
                 Ok(Some(PeerRpcMessage::SessionControlResp {
                     session_id,
-                    ok: true,
-                    detail,
+                    ok,
+                    detail: Some(detail),
                 }))
             }
             PeerRpcMessage::CatalogListReq { .. } => {
@@ -834,15 +819,280 @@ impl HeadlessNodeRuntime {
                             .join(project_id.as_str())
                     });
                 let cap = limit.unwrap_or(20).min(200);
-                let items =
-                    tokio::task::spawn_blocking(move || search_project_files(&base_dir, &query, cap))
-                        .await?;
+                let items = tokio::task::spawn_blocking(move || {
+                    search_project_files(&base_dir, &query, cap)
+                })
+                .await?;
                 Ok(Some(PeerRpcMessage::ContextSearchResp { items }))
             }
             PeerRpcMessage::Hello { .. } => Ok(None),
             other => {
                 debug!(msg = ?other, "ignoring non-request peer RPC message");
                 Ok(None)
+            }
+        }
+    }
+
+    /// Enqueues a remotely requested `task` session in the [`SessionScheduler`], so the node's
+    /// [`SessionExecutor`] runs it like any local task.
+    ///
+    /// With `use_worktree`, the task gets an isolated git worktree of its project's repository. If
+    /// that is impossible (no project, untrusted project, or no git repository) the request fails
+    /// and nothing is enqueued.
+    async fn spin_off_remote_task(
+        &self,
+        project_id: Option<ProjectId>,
+        bot_id: BotId,
+        origin_session_id: Option<SessionId>,
+        title: String,
+        prompt: String,
+        use_worktree: bool,
+    ) -> Result<SessionId> {
+        let effective_project = match &origin_session_id {
+            Some(origin_id) => {
+                let origin = self
+                    .db
+                    .sessions()
+                    .get_session(origin_id)
+                    .await?
+                    .with_context(|| format!("origin session `{origin_id}` not found"))?;
+                if origin.bot_id.as_ref() != Some(&bot_id) {
+                    anyhow::bail!("origin session `{origin_id}` does not belong to bot `{bot_id}`");
+                }
+                if project_id.is_some() && origin.project_id != project_id {
+                    anyhow::bail!("origin session `{origin_id}` belongs to a different project");
+                }
+                origin.project_id
+            }
+            None => project_id,
+        };
+
+        if use_worktree {
+            let pid = effective_project
+                .as_ref()
+                .context("use_worktree requires a project_id")?;
+            self.register_project_for_worktrees(pid).await?;
+        }
+
+        let session_id = match origin_session_id {
+            Some(origin_id) => {
+                self.session_scheduler
+                    .spawn_task_from_chat(&origin_id, title, prompt, Vec::new(), use_worktree, None)
+                    .await?
+            }
+            None => {
+                let session_id = self
+                    .session_scheduler
+                    .start_background_session(BackgroundSessionRequest {
+                        project_id: effective_project,
+                        bot_id: Some(bot_id.clone()),
+                        kind: SessionKind::Task,
+                        title: title.clone(),
+                        prompt,
+                        distilled_brief: None,
+                        context_refs: Vec::new(),
+                        workflow_id: None,
+                        isolate_worktree: use_worktree,
+                        trigger_provenance: Some(TriggerProvenance::UserInteractive),
+                    })
+                    .await?;
+                self.world_hub.emit_flow(FlowEdge {
+                    id: format!("flow_{}", Ulid::new().to_string().to_lowercase()),
+                    timestamp_ms: current_unix_ms().max(0) as u64,
+                    from_id: self.identity.peer_id().as_str().to_owned(),
+                    to_id: bot_id.as_str().to_owned(),
+                    kind: FlowKind::TaskSpawned,
+                    summary: title,
+                });
+                session_id
+            }
+        };
+
+        info!(session_id = %session_id, bot_id = %bot_id, use_worktree, "enqueued remote task session");
+        Ok(session_id)
+    }
+
+    /// Registers `project_id` with the [`SessionScheduler`] for worktree isolation, after checking
+    /// that it is a trusted project with a git repository on this node.
+    async fn register_project_for_worktrees(&self, project_id: &ProjectId) -> Result<()> {
+        let project = self
+            .db
+            .projects()
+            .get_project(project_id)
+            .await?
+            .with_context(|| format!("project `{project_id}` is not registered on this node"))?;
+        if project.trust_status != StoredTrustStatus::Trusted {
+            anyhow::bail!("project `{project_id}` config is pending trust approval");
+        }
+        let repo_root = project_repo_root(&project).await.with_context(|| {
+            format!("project `{project_id}` has no git repository for worktree isolation")
+        })?;
+        self.session_scheduler.register_project(registered_project(
+            &self.paths,
+            project,
+            Some(repo_root),
+        ));
+        Ok(())
+    }
+
+    /// Merges a finished task's worktree branch into the current `HEAD` of its project repository.
+    ///
+    /// Returns `(ok, detail)`. On conflict or any failure, the merge is aborted, the worktree and
+    /// branch stay intact, and `ok` is `false` with the reason in `detail`.
+    async fn merge_session_worktree(&self, session_id: &SessionId, now_ms: i64) -> (bool, String) {
+        match self.try_merge_session_worktree(session_id, now_ms).await {
+            Ok(result) => result,
+            Err(err) => {
+                warn!(session_id = %session_id, error = %format!("{err:#}"), "worktree merge failed");
+                self.emit_session_callback(session_id, format!("Merge failed: {err:#}"));
+                (false, format!("merge failed: {err:#}"))
+            }
+        }
+    }
+
+    async fn try_merge_session_worktree(
+        &self,
+        session_id: &SessionId,
+        now_ms: i64,
+    ) -> Result<(bool, String)> {
+        let Some(record) = self.db.sessions().get_session(session_id).await? else {
+            return Ok((false, "session not found".to_owned()));
+        };
+        let (Some(branch), Some(wt_path)) =
+            (record.worktree_branch.clone(), record.worktree_path.clone())
+        else {
+            return Ok((false, "session has no worktree to merge".to_owned()));
+        };
+        if matches!(
+            record.state,
+            SessionState::Queued | SessionState::Thinking | SessionState::Acting
+        ) {
+            return Ok((
+                false,
+                format!(
+                    "session is still {:?}; wait for it to finish or cancel it before merging",
+                    record.state
+                ),
+            ));
+        }
+
+        let project_id = record
+            .project_id
+            .clone()
+            .context("worktree session has no project")?;
+        let project = self
+            .db
+            .projects()
+            .get_project(&project_id)
+            .await?
+            .with_context(|| format!("project `{project_id}` is not registered on this node"))?;
+        let repo_root = project_repo_root(&project)
+            .await
+            .with_context(|| format!("project `{project_id}` has no git repository"))?;
+        let bot_id = record
+            .bot_id
+            .clone()
+            .unwrap_or_else(|| BotId::new("bot_contractor"));
+
+        let wt = self
+            .worktree_manager
+            .reopen_task_worktree(
+                &repo_root,
+                session_id,
+                &bot_id,
+                &branch,
+                Path::new(&wt_path),
+            )
+            .await?;
+        let summary = self.worktree_manager.inspect_worktree_diff(&wt).await?;
+        let dirty = summary.porcelain_status.lines().count();
+        if dirty > 0 {
+            let detail = format!(
+                "worktree has {dirty} uncommitted change(s); commit or discard them before merging"
+            );
+            self.emit_session_callback(session_id, format!("Merge refused: {detail}"));
+            return Ok((false, detail));
+        }
+
+        match self
+            .worktree_manager
+            .merge_worktree_fast_forward_or_check(&repo_root, &wt)
+            .await?
+        {
+            MergeOutcome::MergedCleanly { commit_sha } => {
+                let cleanup = self
+                    .worktree_manager
+                    .cleanup_worktree(&repo_root, &wt, true)
+                    .await;
+                let cleanup_note = match &cleanup {
+                    Ok(()) => String::new(),
+                    Err(err) => {
+                        warn!(session_id = %session_id, error = %err, "merged, but worktree cleanup failed");
+                        format!(" (worktree cleanup failed: {err})")
+                    }
+                };
+
+                let mut updated = record;
+                updated.updated_at_ms = now_ms;
+                updated.worktree_branch = None;
+                if cleanup.is_ok() {
+                    updated.worktree_path = None;
+                }
+                self.db.sessions().upsert_session(&updated).await?;
+                if let Some(mut sess) = self
+                    .world_hub
+                    .snapshot()
+                    .sessions
+                    .into_iter()
+                    .find(|s| &s.id == session_id)
+                {
+                    sess.worktree_branch = None;
+                    sess.updated_at_ms = now_ms.max(0) as u64;
+                    self.world_hub.upsert_session(sess);
+                }
+
+                let detail = format!("Merged {branch} into HEAD at {commit_sha}{cleanup_note}");
+                info!(session_id = %session_id, %branch, %commit_sha, "merged task worktree");
+                self.emit_session_callback(session_id, detail.clone());
+                Ok((true, detail))
+            }
+            MergeOutcome::NoChanges => {
+                let detail = format!("nothing to merge: {branch} has no commits ahead of HEAD");
+                self.emit_session_callback(session_id, detail.clone());
+                Ok((false, detail))
+            }
+            MergeOutcome::ConflictDetected { conflicting_files } => {
+                let detail = format!(
+                    "merge conflict in {}; merge aborted, worktree left intact at {wt_path}",
+                    conflicting_files.join(", ")
+                );
+                warn!(session_id = %session_id, %branch, "worktree merge conflict");
+                self.emit_session_callback(session_id, format!("Merge conflict: {detail}"));
+                Ok((false, detail))
+            }
+        }
+    }
+
+    fn emit_session_callback(&self, session_id: &SessionId, summary: String) {
+        self.world_hub.emit_flow(FlowEdge {
+            id: format!("flow_{}", Ulid::new().to_string().to_lowercase()),
+            timestamp_ms: current_unix_ms().max(0) as u64,
+            from_id: session_id.as_str().to_owned(),
+            to_id: self.identity.peer_id().as_str().to_owned(),
+            kind: FlowKind::TaskCallback,
+            summary,
+        });
+    }
+
+    /// Handles one request and always produces the response to send, turning handler failures
+    /// into [`PeerRpcMessage::RpcError`] so the caller is not left waiting on a dropped connection.
+    async fn rpc_response(&self, msg: PeerRpcMessage) -> Option<PeerRpcMessage> {
+        match self.handle_peer_rpc_message(msg, current_unix_ms()).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                let message = format!("{err:#}");
+                warn!(error = %message, "peer RPC request failed");
+                Some(PeerRpcMessage::RpcError { message })
             }
         }
     }
@@ -890,7 +1140,7 @@ impl HeadlessNodeRuntime {
                                 node_id: self.identity.peer_id().clone(),
                                 snapshot,
                             }).await?;
-                        } else if let Some(resp) = self.handle_peer_rpc_message(msg, current_unix_ms()).await? {
+                        } else if let Some(resp) = self.rpc_response(msg).await {
                             conn.send(&resp).await?;
                         }
                     }
@@ -927,7 +1177,7 @@ impl HeadlessNodeRuntime {
                                 node_id: self.identity.peer_id().clone(),
                                 snapshot,
                             }).await?;
-                        } else if let Some(resp) = self.handle_peer_rpc_message(msg, current_unix_ms()).await? {
+                        } else if let Some(resp) = self.rpc_response(msg).await {
                             conn.send(&resp).await?;
                         }
                     }
@@ -939,7 +1189,12 @@ impl HeadlessNodeRuntime {
     }
 
     /// Runs the headless daemon loop (trigger scheduler ticks, optional `0600` admin UDS listener,
-    /// and optional mTLS TCP peer listener) until `shutdown_token().cancel()` is triggered.
+    /// and optional federation TCP listener) until `shutdown_token().cancel()` is triggered.
+    ///
+    /// The federation listener (`peer_listen_addr`, e.g. `0.0.0.0:9443`) is one port that serves,
+    /// selected by TLS ALPN: the 1-time pairing ceremony for `bspair://` tickets, mTLS WebSocket
+    /// JSON-RPC for mobile clients, and framed mTLS JSON-RPC for peer nodes. See
+    /// [`accept_federation_stream`].
     pub async fn run_until_shutdown(
         self: &Arc<Self>,
         admin_socket_path: Option<&Path>,
@@ -951,11 +1206,17 @@ impl HeadlessNodeRuntime {
         };
 
         let peer_listener = match peer_listen_addr {
-            Some(addr) => Some(
-                TcpListener::bind(addr)
+            Some(addr) => {
+                let listener = TcpListener::bind(addr)
                     .await
-                    .with_context(|| format!("failed to bind peer mTLS listener on {addr}"))?,
-            ),
+                    .with_context(|| format!("failed to bind federation listener on {addr}"))?;
+                let local = listener
+                    .local_addr()
+                    .context("failed to read federation listener address")?;
+                info!(listen = %local, "federation listener bound (pairing, mTLS WebSocket, mTLS peer)");
+                self.federation_addr.send_replace(Some(local));
+                Some(listener)
+            }
             None => None,
         };
 
@@ -1003,34 +1264,154 @@ impl HeadlessNodeRuntime {
                 }
                 accept_peer = async {
                     match &peer_listener {
-                        Some(listener) => accept_mtls_tcp(listener, &self.identity, Arc::clone(&self.peers_registry)).await,
+                        Some(listener) => listener.accept().await,
                         None => std::future::pending().await,
                     }
                 } => {
                     match accept_peer {
-                        Ok((mut conn, addr)) => {
-                            debug!(peer_id = %conn.peer().peer_id, remote = %addr, "accepted mTLS peer");
+                        Ok((stream, addr)) => {
                             let rt = Arc::clone(self);
                             tokio::spawn(async move {
-                                if let Err(err) = rt.serve_peer_connection(&mut conn).await {
-                                    debug!(error = %err, "peer RPC session ended");
-                                }
+                                rt.handle_federation_stream(stream, addr).await;
                             });
                         }
                         Err(err) => {
-                            warn!(error = %err, "mTLS peer accept failed");
+                            warn!(error = %err, "federation TCP accept failed");
                         }
                     }
                 }
             }
         }
 
+        self.federation_addr.send_replace(None);
         if let Some(path) = admin_socket_path {
             let _ = std::fs::remove_file(path);
         }
 
         Ok(())
     }
+
+    /// Handles one TCP connection on the federation port: pairing (`bs-pair/1`), mTLS WebSocket
+    /// RPC (`bs-ws/1`), or framed mTLS peer RPC (`bs-peer/1` / no ALPN).
+    async fn handle_federation_stream(&self, stream: TcpStream, addr: SocketAddr) {
+        let accepted = tokio::time::timeout(
+            FEDERATION_HANDSHAKE_TIMEOUT,
+            accept_federation_stream(
+                stream,
+                &self.identity,
+                &self.peers_registry,
+                &self.ticket_store,
+                &self.peers_store,
+                Some(addr.to_string()),
+            ),
+        )
+        .await;
+
+        let incoming = match accepted {
+            Ok(Ok(incoming)) => incoming,
+            Ok(Err(err)) => {
+                warn!(remote = %addr, error = %err, "federation connection rejected");
+                return;
+            }
+            Err(_) => {
+                warn!(remote = %addr, "federation handshake timed out");
+                return;
+            }
+        };
+
+        match incoming {
+            FederationIncoming::Paired(record) => {
+                info!(
+                    peer_id = %record.peer_id,
+                    role = %record.role,
+                    remote = %addr,
+                    "paired new device with 1-time ticket"
+                );
+            }
+            FederationIncoming::Peer(mut conn) => {
+                debug!(peer_id = %conn.peer().peer_id, remote = %addr, "accepted framed mTLS peer");
+                if let Err(err) = self.serve_peer_connection(conn.as_mut()).await {
+                    debug!(error = %err, "peer RPC session ended");
+                }
+            }
+            FederationIncoming::WebSocket(mut conn) => {
+                debug!(peer_id = %conn.peer().peer_id, remote = %addr, "accepted mTLS WebSocket peer");
+                if let Err(err) = self.serve_peer_ws_connection(conn.as_mut()).await {
+                    debug!(error = %err, "WebSocket peer RPC session ended");
+                }
+            }
+        }
+    }
+}
+
+/// Returns the project's git repository root: `repo_path` if set and a git checkout, else the
+/// project anchor directory if it is one.
+async fn project_repo_root(project: &ProjectRecord) -> Option<PathBuf> {
+    for candidate in project
+        .repo_path
+        .iter()
+        .chain(std::iter::once(&project.anchor_path))
+    {
+        let root = PathBuf::from(candidate);
+        if tokio::fs::try_exists(root.join(".git"))
+            .await
+            .unwrap_or(false)
+        {
+            return Some(root);
+        }
+    }
+    None
+}
+
+/// Builds the scheduler registration for `project`, keeping task worktrees under
+/// `<home>/worktrees/<project_id>` so they never appear inside the user's repository.
+fn registered_project(
+    paths: &AppPaths,
+    project: ProjectRecord,
+    repo_root: Option<PathBuf>,
+) -> RegisteredProject {
+    let worktrees_base_dir = repo_root.as_ref().map(|_| {
+        paths
+            .home_dir()
+            .join("worktrees")
+            .join(project.project_id.as_str())
+    });
+    RegisteredProject {
+        project_id: project.project_id,
+        name: project.name,
+        manifest: project.manifest,
+        repo_root,
+        worktrees_base_dir,
+    }
+}
+
+/// Registers trusted projects and bots from `state.db` with the [`SessionScheduler`] (bot
+/// concurrency lanes, system context, and project repositories for worktree isolation).
+/// Untrusted configs stay unregistered until approved (`SEC-S2`).
+async fn register_trusted_projects_and_bots(
+    db: &StorageDb,
+    paths: &AppPaths,
+    scheduler: &SessionScheduler,
+) -> Result<()> {
+    for project in db.projects().list_projects().await? {
+        if project.trust_status != StoredTrustStatus::Trusted {
+            continue;
+        }
+        let repo_root = project_repo_root(&project).await;
+        scheduler.register_project(registered_project(paths, project, repo_root));
+    }
+    for bot in db.bots().list_all_bots().await? {
+        if bot.trust_status != StoredTrustStatus::Trusted {
+            continue;
+        }
+        scheduler.register_bot(
+            bot.scope_project_id,
+            bot.bot_id,
+            bot.manifest,
+            Some(PathBuf::from(bot.workspace_path)),
+        );
+    }
+    Ok(())
 }
 
 /// Inspects on-disk status when the daemon process is not currently running.
@@ -1103,7 +1484,9 @@ where
         local_id: &'a NodeId,
         local_role: PeerRole,
     ) -> BoxFuture<'a, bs_federation::Result<PeerHello>> {
-        Box::pin(WsPeerConnection::negotiate_hello(self, local_id, local_role))
+        Box::pin(WsPeerConnection::negotiate_hello(
+            self, local_id, local_role,
+        ))
     }
 
     fn recv(&mut self) -> BoxFuture<'_, bs_federation::Result<Option<PeerRpcMessage>>> {

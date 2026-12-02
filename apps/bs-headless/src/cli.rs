@@ -1,12 +1,13 @@
 //! `clap` CLI definition and subcommand execution for `bot-swarm-daemon` (`T8.2`).
 
-use crate::admin::{admin_socket_path, query_admin_uds, send_admin_request, AdminRequest, AdminResponse};
+use crate::admin::{
+    admin_socket_path, query_admin_uds, send_admin_request, AdminRequest, AdminResponse,
+};
 use crate::daemon::{read_offline_status, HeadlessNodeRuntime};
 use crate::logging::init_headless_logging;
 use crate::systemd::{default_systemd_unit_path, write_systemd_unit_file};
 use anyhow::{bail, Context, Result};
-use bs_federation::{DeviceIdentity, PeerRole};
-use bs_proto::NodeId;
+use bs_federation::PeerRole;
 use bs_storage::AppPaths;
 use bs_vault::EncryptedFileVault;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -33,7 +34,11 @@ impl From<CliPeerRole> for PeerRole {
 
 /// UI-less Bot Swarm daemon and administration CLI (`bot-swarm-daemon`).
 #[derive(Debug, Parser)]
-#[command(name = "bot-swarm-daemon", version, about = "UI-less Bot Swarm headless daemon")]
+#[command(
+    name = "bot-swarm-daemon",
+    version,
+    about = "UI-less Bot Swarm headless daemon"
+)]
 pub struct HeadlessCli {
     #[command(subcommand)]
     pub command: HeadlessCommand,
@@ -76,8 +81,12 @@ pub struct RunArgs {
     /// Override Bot Swarm home directory (defaults to `$BOT_SWARM_HOME` or `~/.bot-swarm`).
     #[arg(long)]
     pub home: Option<PathBuf>,
-    /// Optional TCP address (`host:port`) to accept mTLS federation peer connections.
-    #[arg(long)]
+    /// TCP address (`host:port`, e.g. `0.0.0.0:9443`) for the federation listener. This single
+    /// port serves, chosen per connection by TLS ALPN: `bs-pair/1` 1-time pairing with a ticket
+    /// from `bot-swarm-daemon pair`, `bs-ws/1` mTLS WebSocket JSON-RPC (mobile app), and
+    /// `bs-peer/1` (or no ALPN) framed mTLS JSON-RPC (peer nodes). RPC needs a paired, pinned
+    /// client certificate. Without this flag the node accepts no remote connections.
+    #[arg(long, verbatim_doc_comment)]
     pub listen: Option<String>,
     /// Emit structured JSON logs to stderr when journald is unavailable or bypassed.
     #[arg(long)]
@@ -99,7 +108,8 @@ pub struct PairArgs {
     /// Override Bot Swarm home directory.
     #[arg(long)]
     pub home: Option<PathBuf>,
-    /// Advertised `host:port` endpoint embedded in the `bspair://` ticket.
+    /// Advertised `host:port` embedded in the `bspair://` ticket. Must reach the running daemon's
+    /// `run --listen` port (the same port then carries the mTLS RPC connection).
     #[arg(long, default_value = "127.0.0.1:9443")]
     pub endpoint: String,
     /// Intended role of the peer being paired (`peer-node` or `admin-client`).
@@ -134,6 +144,13 @@ pub struct InstallServiceArgs {
     /// Override binary path placed in `ExecStart=`.
     #[arg(long)]
     pub bin_path: Option<PathBuf>,
+    /// Federation listener address passed to `run --listen` (pairing, mobile mTLS WebSocket,
+    /// and peer mTLS share this port).
+    #[arg(long, default_value = "0.0.0.0:9443", conflicts_with = "no_listen")]
+    pub listen: String,
+    /// Run the service without a federation listener (no pairing, no remote clients or peers).
+    #[arg(long)]
+    pub no_listen: bool,
 }
 
 /// Resolves the effective Bot Swarm home directory from `--home`, `BOT_SWARM_HOME`, or `~/.bot-swarm`.
@@ -223,36 +240,25 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
             let sock_path = admin_socket_path(&AppPaths::new(&home));
             let intended_role: PeerRole = args.role.into();
 
-            if let Ok(resp) =
-                query_admin_uds(&sock_path, &AdminRequest::Pair { host: host.clone(), port }).await
-            {
-                match resp {
-                    AdminResponse::Pair { banner, .. } => {
-                        println!("Expected peer role: {intended_role}");
-                        println!("{banner}");
-                        return Ok(());
-                    }
-                    AdminResponse::Error { message } => bail!("admin pair error: {message}"),
-                    other => bail!("unexpected admin pair response: {other:?}"),
+            // Tickets live in the running daemon's memory (single-use, 5 min TTL), so only the
+            // running daemon can mint one that its federation listener will accept.
+            let resp = query_admin_uds(&sock_path, &AdminRequest::Pair { host, port })
+                .await
+                .with_context(|| {
+                    format!(
+                        "cannot reach the running daemon at {}; start `bot-swarm-daemon run --listen <host:port>` first",
+                        sock_path.display()
+                    )
+                })?;
+            match resp {
+                AdminResponse::Pair { banner, .. } => {
+                    println!("Expected peer role: {intended_role}");
+                    println!("{banner}");
+                    Ok(())
                 }
+                AdminResponse::Error { message } => bail!("admin pair error: {message}"),
+                other => bail!("unexpected admin pair response: {other:?}"),
             }
-
-            // Daemon not running: mint directly from on-disk node identity.
-            let paths = AppPaths::new(&home);
-            paths.ensure_base_dirs().await?;
-            let identity = if paths.node_json_path().exists() {
-                DeviceIdentity::load_from_file(&paths.node_json_path())?
-            } else {
-                let id = DeviceIdentity::generate(NodeId::new_ulid(), PeerRole::PeerNode)?;
-                id.save_to_0600_file(&paths.node_json_path())?;
-                id
-            };
-            let runtime = HeadlessNodeRuntime::boot(&home).await?;
-            let _ = identity;
-            let ticket = runtime.issue_pairing_ticket(&host, port);
-            println!("Expected peer role: {intended_role}");
-            println!("{}", ticket.render_pairing_banner());
-            Ok(())
         }
         HeadlessCommand::InitVault(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
@@ -261,7 +267,10 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
             paths.ensure_base_dirs().await?;
             let vault = EncryptedFileVault::open_with_systemd_cred_dir(paths.vault_dir(), None)?;
             vault.initialize_with_passphrase(&passphrase)?;
-            println!("Initialized encrypted vault at {}", vault.vault_file_path().display());
+            println!(
+                "Initialized encrypted vault at {}",
+                vault.vault_file_path().display()
+            );
             Ok(())
         }
         HeadlessCommand::Unseal(args) => {
@@ -312,7 +321,9 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
             let home = resolve_home_dir(args.home.as_deref())?;
             let bin_path = match args.bin_path {
                 Some(p) => p,
-                None => std::env::current_exe().context("failed to determine current executable")?,
+                None => {
+                    std::env::current_exe().context("failed to determine current executable")?
+                }
             };
             let output_path = args
                 .output
@@ -323,8 +334,12 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
                 &home,
                 args.user,
                 args.systemd_creds,
+                (!args.no_listen).then_some(args.listen.as_str()),
             )?;
-            println!("Wrote systemd unit to {}:\n{written}", output_path.display());
+            println!(
+                "Wrote systemd unit to {}:\n{written}",
+                output_path.display()
+            );
             Ok(())
         }
         HeadlessCommand::InternalMcpStdio => {

@@ -11,11 +11,14 @@ use std::path::{Path, PathBuf};
 /// - When `user_mode` is `false`, targets `WantedBy=multi-user.target` for system-wide services.
 /// - When `enable_systemd_creds` is `true`, emits `LoadCredentialEncrypted=bs_vault_key:<home>/vault/bs_vault_key.cred`
 ///   so `EncryptedFileVault::open` auto-unseals unattended on boot (`T8.3`).
+/// - When `listen_addr` is set, `ExecStart` passes `--listen <addr>` so the service accepts
+///   pairing, mobile mTLS WebSocket, and peer mTLS connections on that port.
 pub fn generate_systemd_unit(
     bin_path: &Path,
     home_dir: &Path,
     user_mode: bool,
     enable_systemd_creds: bool,
+    listen_addr: Option<&str>,
 ) -> String {
     let bin = bin_path.display();
     let home = home_dir.display();
@@ -24,6 +27,10 @@ pub fn generate_systemd_unit(
     } else {
         "multi-user.target"
     };
+
+    let listen_arg = listen_addr
+        .map(|addr| format!(" --listen {addr}"))
+        .unwrap_or_default();
 
     let cred_line = if enable_systemd_creds {
         format!(
@@ -41,7 +48,7 @@ pub fn generate_systemd_unit(
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={bin} run --home {home}\n\
+         ExecStart={bin} run --home {home}{listen_arg}\n\
          Restart=on-failure\n\
          RestartSec=5\n\
          Environment=BOT_SWARM_HOME={home}\n\
@@ -82,15 +89,25 @@ pub fn write_systemd_unit_file(
     home_dir: &Path,
     user_mode: bool,
     enable_systemd_creds: bool,
+    listen_addr: Option<&str>,
 ) -> Result<String> {
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create systemd unit directory {}", parent.display())
+                format!(
+                    "failed to create systemd unit directory {}",
+                    parent.display()
+                )
             })?;
         }
     }
-    let content = generate_systemd_unit(bin_path, home_dir, user_mode, enable_systemd_creds);
+    let content = generate_systemd_unit(
+        bin_path,
+        home_dir,
+        user_mode,
+        enable_systemd_creds,
+        listen_addr,
+    );
     fs::write(output_path, content.as_bytes())
         .with_context(|| format!("failed to write systemd unit to {}", output_path.display()))?;
     Ok(content)
@@ -106,21 +123,27 @@ mod tests {
         let bin = Path::new("/usr/local/bin/bot-swarm-daemon");
         let home = Path::new("/var/lib/bot-swarm");
 
-        let standard_user = generate_systemd_unit(bin, home, true, false);
-        assert!(standard_user.contains("ExecStart=/usr/local/bin/bot-swarm-daemon run --home /var/lib/bot-swarm"));
+        let standard_user = generate_systemd_unit(bin, home, true, false, None);
+        assert!(standard_user
+            .contains("ExecStart=/usr/local/bin/bot-swarm-daemon run --home /var/lib/bot-swarm"));
         assert!(standard_user.contains("Restart=on-failure"));
         assert!(standard_user.contains("NoNewPrivileges=true"));
         assert!(standard_user.contains("WantedBy=default.target"));
         assert!(!standard_user.contains("LoadCredentialEncrypted="));
 
-        let system_creds = generate_systemd_unit(bin, home, false, true);
-        assert!(system_creds.contains("LoadCredentialEncrypted=bs_vault_key:/var/lib/bot-swarm/vault/bs_vault_key.cred"));
+        let system_creds = generate_systemd_unit(bin, home, false, true, Some("0.0.0.0:9443"));
+        assert!(system_creds.contains(
+            "LoadCredentialEncrypted=bs_vault_key:/var/lib/bot-swarm/vault/bs_vault_key.cred"
+        ));
+        assert!(system_creds.contains(
+            "ExecStart=/usr/local/bin/bot-swarm-daemon run --home /var/lib/bot-swarm --listen 0.0.0.0:9443\n"
+        ));
         assert!(system_creds.contains("WantedBy=multi-user.target"));
         assert!(system_creds.contains("ProtectSystem=strict"));
 
         let tmp = TempDir::new()?;
         let out_path = tmp.path().join("systemd/bot-swarm.service");
-        let written = write_systemd_unit_file(&out_path, bin, home, true, true)?;
+        let written = write_systemd_unit_file(&out_path, bin, home, true, true, None)?;
         assert_eq!(fs::read_to_string(&out_path)?, written);
         Ok(())
     }

@@ -1,0 +1,61 @@
+# bs-headless (`bot-swarm-daemon`)
+
+The UI-less Bot Swarm node. It runs bots, tasks and triggers, and logs to journald, syslog or JSON
+on stderr. Remote devices (the mobile app, desktop nodes, other headless nodes) connect to it
+over the network.
+
+## Run the daemon
+
+```sh
+bot-swarm-daemon run --listen 0.0.0.0:9443
+```
+
+Without `--listen`, the node accepts no remote connections. It still serves the local admin
+socket at `<home>/run/admin.sock` (mode `0600`).
+
+`bot-swarm-daemon install-service` writes a systemd unit that runs
+`run --listen 0.0.0.0:9443` by default. Use `--listen <host:port>` to change the address, or
+`--no-listen` to install a service without remote access. A headless node needs the listener for
+remote vault unseal, so keep it on unless you use `--systemd-creds`.
+
+## The federation port
+
+`--listen` opens one TCP port. Each connection selects its protocol with TLS ALPN:
+
+| ALPN id     | Protocol                                   | Used by                  | Authentication                          |
+| :---------- | :----------------------------------------- | :----------------------- | :-------------------------------------- |
+| `bs-pair/1` | 1-time pairing ceremony                    | any device, once         | valid ticket from `bot-swarm-daemon pair` |
+| `bs-ws/1`   | JSON-RPC over an mTLS WebSocket            | mobile app               | pinned client certificate (mTLS)        |
+| `bs-peer/1` | length-prefixed JSON-RPC over mTLS         | peer nodes               | pinned client certificate (mTLS)        |
+| (none)      | same as `bs-peer/1`                        | older peer clients       | pinned client certificate (mTLS)        |
+
+Pairing and RPC use the same port on purpose. A paired device stores the ticket's `host:port` and
+reconnects to that address for RPC.
+
+An unpaired device fails at the TLS handshake on `bs-ws/1` and `bs-peer/1`. On `bs-pair/1` it can
+only run the pairing ceremony. That ceremony fails without a ticket that the running daemon
+issued, that is less than 5 minutes old, and that was not used before.
+
+## Pair a device
+
+1. Start the daemon with `--listen` (see above).
+2. On the server, mint a ticket. Give the address that the device can reach:
+
+   ```sh
+   bot-swarm-daemon pair --endpoint 100.64.0.42:9443 --role admin-client
+   ```
+
+   The command asks the running daemon for the ticket over the admin socket. If the daemon is
+   not running, the command fails: only the running daemon can accept its tickets.
+3. Scan the printed `bspair://` URI in the mobile app, or paste it.
+
+## Remote tasks and merges
+
+- A task that a remote client spins off goes into the node's `SessionScheduler`. The node's
+  session executor runs it. With `use_worktree`, the task gets its own git worktree under
+  `<home>/worktrees/<project_id>/`. This needs a trusted project with a git repository on this
+  node. If that is not available, the request fails and nothing is enqueued.
+- A remote merge merges the task branch into the current `HEAD` of the project repository. The
+  task must be finished and its worktree must have no uncommitted changes. On success, the node
+  removes the worktree and deletes the branch. On a conflict or any other failure, the node
+  aborts the merge, keeps the worktree and branch, and returns the reason to the client.

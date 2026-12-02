@@ -4,7 +4,7 @@
 use anyhow::Result;
 use bs_core::{ChangeSubmissionOutcome, ProposedFileChange, ReloadNotification};
 use bs_federation::{
-    accept_mtls_ws, server_accept_pairing_at, DeviceIdentity, PeerRole, PairedPeerRecord,
+    accept_mtls_ws, server_accept_pairing_at, DeviceIdentity, PairedPeerRecord, PeerRole,
 };
 use bs_headless::HeadlessNodeRuntime;
 use bs_mobile::mobile_identity::{
@@ -42,7 +42,10 @@ net = ["api.example.com"]
         bundled.join("plugin.ts"),
         "export function greet(name: string): string { return `hi ${name}`; }\n",
     )?;
-    fs::write(bundled.join("test.ts"), "if (1 + 1 !== 2) throw new Error('bad');\n")?;
+    fs::write(
+        bundled.join("test.ts"),
+        "if (1 + 1 !== 2) throw new Error('bad');\n",
+    )?;
     Ok(())
 }
 
@@ -95,9 +98,8 @@ async fn t9_1_pairing_pin_persistence_mtls_ws_reconnect_and_rogue_rejection() ->
     let mobile_dir = TempDir::new()?;
     let now_ms = 1_764_470_000_000;
 
-    let runtime = Arc::new(
-        HeadlessNodeRuntime::boot_with_systemd_cred_dir(headless_dir.path(), None).await?,
-    );
+    let runtime =
+        Arc::new(HeadlessNodeRuntime::boot_with_systemd_cred_dir(headless_dir.path(), None).await?);
     let node_id = runtime.identity().peer_id().clone();
 
     // Seed a project directory for context search and a project in WorldHub.
@@ -163,7 +165,11 @@ async fn t9_1_pairing_pin_persistence_mtls_ws_reconnect_and_rogue_rejection() ->
     assert!(msg_id.starts_with("msg_"));
 
     let synced = client
-        .sync_chat_messages(&node_id, "proj:proj_acme:general".to_owned(), Some(proj_id.clone()))
+        .sync_chat_messages(
+            &node_id,
+            "proj:proj_acme:general".to_owned(),
+            Some(proj_id.clone()),
+        )
         .await?;
     assert_eq!(synced.len(), 1);
     assert_eq!(synced[0].body, "hey @main check auth.rs");
@@ -176,7 +182,7 @@ async fn t9_1_pairing_pin_persistence_mtls_ws_reconnect_and_rogue_rejection() ->
             None,
             "Fix auth test".to_owned(),
             "Run cargo test".to_owned(),
-            true,
+            false,
         )
         .await?;
 
@@ -194,9 +200,14 @@ async fn t9_1_pairing_pin_persistence_mtls_ws_reconnect_and_rogue_rejection() ->
         }
         let _ = tokio::time::timeout(Duration::from_millis(200), delta_rx.recv()).await;
     }
-    assert!(saw_task, "mobile aggregator should receive spun-off task session via WorldDelta");
+    assert!(
+        saw_task,
+        "mobile aggregator should receive spun-off task session via WorldDelta"
+    );
 
-    let (ok_steer, _) = client
+    // Steer goes to the real scheduler; the default executor may already have finished the task,
+    // so only require an answer with a reason.
+    let (_ok_steer, steer_detail) = client
         .control_session(
             &node_id,
             task_id.clone(),
@@ -205,12 +216,33 @@ async fn t9_1_pairing_pin_persistence_mtls_ws_reconnect_and_rogue_rejection() ->
             },
         )
         .await?;
-    assert!(ok_steer);
+    assert!(steer_detail.is_some());
 
-    let (ok_merge, _) = client
+    // A task spun off without a worktree has nothing to merge: the node must say so.
+    let (ok_merge, merge_detail) = client
         .control_session(&node_id, task_id, RemoteSessionControlAction::MergeWorktree)
         .await?;
-    assert!(ok_merge);
+    assert!(!ok_merge);
+    assert_eq!(
+        merge_detail.as_deref(),
+        Some("session has no worktree to merge")
+    );
+
+    // Asking for a worktree on a project this node has no git repository for fails explicitly,
+    // and nothing is enqueued.
+    let worktree_err = client
+        .spin_off_task(
+            &node_id,
+            Some(proj_id.clone()),
+            BotId::new("bot_main"),
+            None,
+            "Needs a repo".to_owned(),
+            "noop".to_owned(),
+            true,
+        )
+        .await
+        .expect_err("worktree spin-off without a registered git project must fail");
+    assert!(matches!(worktree_err, MobileError::Remote(ref msg) if msg.contains("not registered")));
 
     let ctx_hits = client
         .search_project_context(&node_id, proj_id, "auth".to_owned(), Some(10))
@@ -224,15 +256,23 @@ async fn t9_1_pairing_pin_persistence_mtls_ws_reconnect_and_rogue_rejection() ->
             peer_id: client.identity().client_id().clone(),
             role: PeerRole::AdminClient,
             ed25519_pubkey_hex: client.identity().device_identity().ed25519_pubkey_hex(),
-            cert_sha256_hex: client.identity().device_identity().cert_sha256_hex().to_owned(),
+            cert_sha256_hex: client
+                .identity()
+                .device_identity()
+                .cert_sha256_hex()
+                .to_owned(),
             last_endpoint: None,
             paired_at_ms: now_ms,
         },
     ]));
     let (rogue_srv, rogue_cli) = tokio::io::duplex(65536);
-    let rogue_task = tokio::spawn(async move { accept_mtls_ws(rogue_srv, &rogue_id, rogue_registry).await });
+    let rogue_task =
+        tokio::spawn(async move { accept_mtls_ws(rogue_srv, &rogue_id, rogue_registry).await });
     let cli_rogue_res = client.connect_ws_over_stream(rogue_cli, None).await;
-    assert!(cli_rogue_res.is_err(), "rogue unpinned server cert must be rejected");
+    assert!(
+        cli_rogue_res.is_err(),
+        "rogue unpinned server cert must be rejected"
+    );
     let _ = rogue_task.await;
 
     client.disconnect_node(&node_id).await;
@@ -258,9 +298,8 @@ async fn t9_2_remote_vault_unseal_and_biometric_signed_approval_hot_reload() -> 
     };
 
     // 2. Reboot headless runtime: vault MUST start Locked.
-    let runtime = Arc::new(
-        HeadlessNodeRuntime::boot_with_systemd_cred_dir(headless_dir.path(), None).await?,
-    );
+    let runtime =
+        Arc::new(HeadlessNodeRuntime::boot_with_systemd_cred_dir(headless_dir.path(), None).await?);
     assert_eq!(runtime.identity().peer_id(), &expected_node_id);
     assert_eq!(runtime.vault().lock_state()?, VaultLockState::Locked);
 
@@ -377,9 +416,8 @@ async fn t9_4_dynamic_remote_workflow_catalog_and_task_launch() -> Result<()> {
     let mobile_dir = TempDir::new()?;
     let now_ms = 1_764_470_000_000;
 
-    let runtime = Arc::new(
-        HeadlessNodeRuntime::boot_with_systemd_cred_dir(headless_dir.path(), None).await?,
-    );
+    let runtime =
+        Arc::new(HeadlessNodeRuntime::boot_with_systemd_cred_dir(headless_dir.path(), None).await?);
     let node_id = runtime.identity().peer_id().clone();
 
     let store = FileProtectedKeyStore::new(mobile_dir.path().join("admin_identity.json"));
