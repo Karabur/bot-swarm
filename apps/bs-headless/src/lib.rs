@@ -4,6 +4,7 @@ pub mod access_cmd;
 pub mod admin;
 pub mod cli;
 pub mod daemon;
+pub mod integration_cmd;
 pub mod logging;
 pub mod provider_cli;
 pub mod sandbox_cmd;
@@ -414,6 +415,82 @@ net = ["api.example.com"]
             AdminResponse::BotSecretDeleted { existed: true }
         );
         assert!(runtime.vault().get_secret("bot.linear").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn integration_admin_requests_store_secrets_and_start_the_listener() -> Result<()> {
+        use crate::admin::AdminSecret;
+        use bs_vault::SecretStore;
+        let tmp = TempDir::new()?;
+        let runtime = HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?;
+        let secret = "whsec_headless_0123456789";
+        let add = AdminRequest::IntegrationHookAdd {
+            connector: "linear".to_owned(),
+            hook_id: "issues".to_owned(),
+            secret: AdminSecret(secret.to_owned()),
+        };
+        assert!(!format!("{add:?}").contains(secret), "Debug must redact");
+
+        // A sealed vault cannot store the secret.
+        match dispatch_admin_request(add.clone(), &runtime).await {
+            AdminResponse::Error { message } => assert!(message.contains("vault"), "{message}"),
+            other => anyhow::bail!("expected an error, got {other:?}"),
+        }
+        runtime
+            .vault()
+            .initialize_with_passphrase("integration-test-passphrase")?;
+        let AdminResponse::Integrations { view } = dispatch_admin_request(add, &runtime).await
+        else {
+            anyhow::bail!("expected the integrations view");
+        };
+        assert_eq!(view.settings.webhooks.hooks.len(), 1);
+        assert_eq!(
+            runtime
+                .vault()
+                .get_secret("integration.webhook.linear.issues")?
+                .as_str(),
+            secret
+        );
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let AdminResponse::Integrations { view } = dispatch_admin_request(
+            AdminRequest::IntegrationSetWebhooks {
+                enabled: Some(true),
+                bind: None,
+                port: Some(port),
+            },
+            &runtime,
+        )
+        .await
+        else {
+            anyhow::bail!("expected the integrations view");
+        };
+        assert_eq!(
+            view.status.webhook_listening,
+            Some(format!("http://127.0.0.1:{port}"))
+        );
+        assert!(!serde_json::to_string(&view)?.contains(secret));
+        assert!(crate::integration_cmd::format_view(&view).contains("/webhooks/linear/issues"));
+
+        let AdminResponse::Integrations { view } = dispatch_admin_request(
+            AdminRequest::IntegrationHookRemove {
+                connector: "linear".to_owned(),
+                hook_id: "issues".to_owned(),
+            },
+            &runtime,
+        )
+        .await
+        else {
+            anyhow::bail!("expected the integrations view");
+        };
+        assert!(view.settings.webhooks.hooks.is_empty());
+        assert!(runtime
+            .vault()
+            .get_secret("integration.webhook.linear.issues")
+            .is_err());
         Ok(())
     }
 }

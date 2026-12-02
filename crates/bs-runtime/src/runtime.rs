@@ -300,6 +300,15 @@ impl AgentRuntime {
         self.shared.mcp_backend()
     }
 
+    /// The vault HTTP client and its lease manager (`None` when API harnesses are off), for
+    /// Core services that call outside APIs with vault secrets (Slack Socket Mode).
+    pub fn vault_http(&self) -> Option<(Arc<VaultHttpClient>, Arc<SecretLeaseManager>)> {
+        self.shared
+            .api
+            .as_ref()
+            .map(|api| (Arc::clone(&api.http_client), Arc::clone(&api.leases)))
+    }
+
     /// Provider sign-in manager, if configured.
     pub fn providers(&self) -> Option<Arc<ProviderAuth>> {
         self.shared.providers.clone()
@@ -371,6 +380,8 @@ impl AgentRuntime {
                 Arc::clone(&self.shared.policy_gate),
             ))
         });
+        // Registered Bots become channel participants, and woken Bots get chat turns (`T3.3`).
+        group_chat.attach_scheduler(scheduler);
         {
             let mut services = self
                 .shared

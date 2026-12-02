@@ -3,7 +3,7 @@
 use crate::error::{Result, StorageError};
 use crate::repos::{
     AccessRepo, AuditRepo, BotsRepo, GroupChatRepo, PackagesRepo, ProjectsRepo, SandboxPolicyRepo,
-    SessionsRepo, VaultSecretsRepo, WorkflowsRepo,
+    SessionsRepo, TokenUsageRepo, VaultSecretsRepo, WorkflowsRepo,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags};
@@ -20,6 +20,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, include_str!("migrations/003_sandbox_policy.sql")),
     (4, include_str!("migrations/004_access_requests.sql")),
     (5, include_str!("migrations/005_vault_secrets.sql")),
+    (6, include_str!("migrations/006_token_usage.sql")),
 ];
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -242,6 +243,11 @@ impl StorageDb {
     /// Returns a handle to the access-request and access-grant repository.
     pub fn access(&self) -> AccessRepo {
         AccessRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the per-turn `token_usage` repository.
+    pub fn token_usage(&self) -> TokenUsageRepo {
+        TokenUsageRepo::new(self.clone())
     }
 
     /// Returns a handle to the metadata of the vault secrets that Bots may use.

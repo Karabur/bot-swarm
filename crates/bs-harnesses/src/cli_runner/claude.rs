@@ -3,7 +3,7 @@
 use crate::cli_runner::CliParseState;
 use crate::error::Result;
 use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
-use bs_proto::{ActivityKind, SessionState, SubagentId, WorldSubagent};
+use bs_proto::{ActivityKind, SessionState, SubagentId, TokenUsage, WorldSubagent};
 use serde_json::Value;
 use std::path::Path;
 
@@ -59,6 +59,11 @@ pub fn parse_ndjson_line(
     let mut events = Vec::new();
     match val.get("type").and_then(|v| v.as_str()) {
         Some("system") => {
+            if let Some(model) = val.get("model").and_then(|v| v.as_str()) {
+                if !model.is_empty() {
+                    state.model = Some(model.to_owned());
+                }
+            }
             if let Some(session_id) = val.get("session_id").and_then(|v| v.as_str()) {
                 if state.external_session_id.as_deref() != Some(session_id) {
                     state.external_session_id = Some(session_id.to_owned());
@@ -137,6 +142,8 @@ pub fn parse_ndjson_line(
                     events.push(HarnessEvent::ExternalSessionId(session_id.to_owned()));
                 }
             }
+            // Tokens are used even when the run failed, so report them first.
+            events.extend(result_usage_events(&val, state));
             let is_error = val.get("is_error").and_then(|v| v.as_bool()) == Some(true)
                 || val
                     .get("subtype")
@@ -171,6 +178,53 @@ pub fn parse_ndjson_line(
     }
 
     Ok(events)
+}
+
+/// Token usage from a claude `result` event.
+///
+/// `modelUsage` gives one entry per model the run used (for example a small model for
+/// background work). Without it, the top-level `usage` is labeled with the model from the
+/// `system` init event.
+fn result_usage_events(val: &Value, state: &CliParseState) -> Vec<HarnessEvent> {
+    let field = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
+    if let Some(per_model) = val.get("modelUsage").and_then(Value::as_object) {
+        let mut models: Vec<(&String, &Value)> = per_model.iter().collect();
+        models.sort_by(|a, b| a.0.cmp(b.0));
+        let events: Vec<HarnessEvent> = models
+            .into_iter()
+            .map(|(model, u)| HarnessEvent::TokenUsage {
+                model: Some(model.clone()),
+                usage: TokenUsage {
+                    input_tokens: field(u, "inputTokens"),
+                    output_tokens: field(u, "outputTokens"),
+                    cache_read_tokens: field(u, "cacheReadInputTokens"),
+                    cache_write_tokens: field(u, "cacheCreationInputTokens"),
+                    reasoning_tokens: 0,
+                },
+            })
+            .filter(|ev| !matches!(ev, HarnessEvent::TokenUsage { usage, .. } if usage.is_empty()))
+            .collect();
+        if !events.is_empty() {
+            return events;
+        }
+    }
+    let Some(u) = val.get("usage").filter(|u| u.is_object()) else {
+        return Vec::new();
+    };
+    let usage = TokenUsage {
+        input_tokens: field(u, "input_tokens"),
+        output_tokens: field(u, "output_tokens"),
+        cache_read_tokens: field(u, "cache_read_input_tokens"),
+        cache_write_tokens: field(u, "cache_creation_input_tokens"),
+        reasoning_tokens: 0,
+    };
+    if usage.is_empty() {
+        return Vec::new();
+    }
+    vec![HarnessEvent::TokenUsage {
+        model: state.model.clone(),
+        usage,
+    }]
 }
 
 fn parse_assistant_block(

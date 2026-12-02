@@ -4,7 +4,7 @@
 use crate::world_hub::WorldHub;
 use bs_proto::{
     ActivityKind, FlowEdge, FlowKind, SessionId, SessionOutputChannel, SessionState, SubagentId,
-    WorldSubagent,
+    TokenUsage, WorldSubagent,
 };
 use chrono::Utc;
 use std::sync::Arc;
@@ -59,12 +59,42 @@ impl SessionEventSink {
         self.output(SessionOutputChannel::Thinking, text);
     }
 
+    /// Publishes a streamed token delta of assistant text.
+    ///
+    /// `continuation` is `false` for the first delta of a new message and `true` for the
+    /// deltas that continue it (see [`bs_proto::WorldDelta::SessionOutputDelta`]).
+    pub fn assistant_delta(&self, text: &str, continuation: bool) {
+        self.output_chunk(SessionOutputChannel::Assistant, text, continuation);
+    }
+
+    /// Publishes a streamed token delta of thinking text (see [`Self::assistant_delta`]).
+    pub fn thinking_delta(&self, text: &str, continuation: bool) {
+        self.output_chunk(SessionOutputChannel::Thinking, text, continuation);
+    }
+
+    /// Adds tokens used by this turn to the session's live usage total.
+    pub fn token_usage(&self, usage: TokenUsage) {
+        if let Some(hub) = &self.world_hub {
+            hub.add_session_token_usage(&self.session_id, usage);
+        }
+    }
+
     fn output(&self, channel: SessionOutputChannel, text: &str) {
+        self.output_chunk(channel, text, false);
+    }
+
+    fn output_chunk(&self, channel: SessionOutputChannel, text: &str, continuation: bool) {
         if text.is_empty() {
             return;
         }
         if let Some(hub) = &self.world_hub {
-            hub.emit_session_output(&self.session_id, &self.turn_id, channel, text.to_owned());
+            hub.emit_session_output(
+                &self.session_id,
+                &self.turn_id,
+                channel,
+                text.to_owned(),
+                continuation,
+            );
         }
     }
 

@@ -158,8 +158,8 @@ impl SubagentExecutor for RuntimeSubagentExecutor {
                 _ => None,
             };
 
-            // Only subagent lifecycle events reach the session's World Graph: the subagent's
-            // text, tools and CLI session id belong to the subagent, not to the session.
+            // Only subagent lifecycle and token-usage events reach the session: the subagent's
+            // text (streamed or final), tools and CLI session id belong to the subagent.
             let (inner_tx, mut inner_rx) = mpsc::channel::<HarnessEvent>(256);
             let own_id = subagent.id.clone();
             let relay = tokio::spawn(async move {
@@ -172,7 +172,10 @@ impl SubagentExecutor for RuntimeSubagentExecutor {
                             }
                             HarnessEvent::SubagentSpawned(child)
                         }
-                        event @ HarnessEvent::SubagentFinished { .. } => event,
+                        // Lifecycle and token spend only: never the child's text, which
+                        // would mix into the session's streamed reply.
+                        event @ (HarnessEvent::SubagentFinished { .. }
+                        | HarnessEvent::TokenUsage { .. }) => event,
                         _ => continue,
                     };
                     let _ = events_tx.send(event).await;

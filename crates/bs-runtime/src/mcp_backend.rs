@@ -6,7 +6,9 @@
 //! is restricted to sessions of the caller's own Bot.
 
 use crate::runtime::RuntimeShared;
-use bs_core::{slug_from_bot_id, GroupChatPost, ProposedFileChange, SenderKind, SessionScheduler};
+use bs_core::{
+    slug_from_bot_id, GroupChatPost, PostOptions, ProposedFileChange, SenderKind, SessionScheduler,
+};
 use bs_mcp::{
     AppRequestChangeParams, BoxFuture, CallToolResult, ContextListMountsParams, ContextReadParams,
     ContextSearchParams, CoreMcpBackend, GroupChatAckParams, GroupChatPostParams,
@@ -366,21 +368,29 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                         .shared()?
                         .group_chat()
                         .ok_or_else(|| fail("group chat is not running on this node"))?;
+                    // The shared router path wakes mentioned Bots (`T3.3`).
                     let outcome = router
-                        .post_message(GroupChatPost {
-                            channel_id: params.channel_id.clone(),
-                            project_id,
-                            sender_kind: SenderKind::Bot,
-                            sender_id: bot_id.to_string(),
-                            body: params.body,
-                            reply_to_msg_id: None,
-                        })
+                        .post_message_with(
+                            GroupChatPost {
+                                channel_id: params.channel_id.clone(),
+                                project_id,
+                                sender_kind: SenderKind::Bot,
+                                sender_id: bot_id.to_string(),
+                                body: params.body,
+                                reply_to_msg_id: None,
+                            },
+                            PostOptions {
+                                from_session: Some(principal.session_id.clone()),
+                                ..PostOptions::default()
+                            },
+                        )
                         .await
                         .map_err(fail)?;
                     json_result(&json!({
                         "message_id": outcome.message.msg_id,
                         "hlc": outcome.message.hlc.to_string(),
                         "woken_bots": outcome.woken_bots,
+                        "woken_sessions": outcome.woken_sessions,
                         "paused_for_turn_limit": outcome.paused_for_turn_limit,
                         "pause_banner": outcome.pause_banner,
                     }))
@@ -411,6 +421,7 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                         .ack_no_reply(&params.channel_id, &params.message_id, bot_id, &emoji)
                         .await
                         .map_err(fail)?;
+                    router.note_session_replied(&principal.session_id);
                     json_result(&json!({ "acknowledged": true }))
                 }
                 .await,

@@ -45,9 +45,10 @@ mod tests {
     use bs_sandbox::{DirectUnsandboxedTestRunner, SandboxRunner};
     use bs_vault::{
         HttpBoxFuture, HttpExchangeTransport, InMemorySecretStore, RawHttpResponse,
-        ResolvedHttpRequest, SecretLeaseManager, SecretScrubber, SecretSinkPolicy, SecretStore,
-        VaultError, VaultHttpClient,
+        RawHttpStreamResponse, ResolvedHttpRequest, SecretLeaseManager, SecretScrubber,
+        SecretSinkPolicy, SecretStore, VaultError, VaultHttpClient,
     };
+    use bytes::Bytes;
     use http::StatusCode;
     use serde_json::{json, Value};
     use std::collections::VecDeque;
@@ -837,7 +838,7 @@ mod tests {
         assert_eq!(out_gemini.final_message, "Read hello world via Gemini");
         assert_eq!(
             gemini_transport.calls()[0].url,
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
         );
         let mut saw_thought = false;
         while let Ok(ev) = rx2.try_recv() {
@@ -847,6 +848,716 @@ mod tests {
         }
         assert!(saw_thought);
 
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // T3.6 streaming: SSE bodies split at odd byte boundaries
+    // -----------------------------------------------------------------------
+
+    /// Serves scripted SSE bodies as streams cut into chunks of `chunk_size` bytes.
+    struct ChunkedSseTransport {
+        bodies: Mutex<VecDeque<String>>,
+        chunk_size: usize,
+        recorded: Mutex<Vec<Value>>,
+    }
+
+    impl ChunkedSseTransport {
+        fn new(bodies: Vec<String>, chunk_size: usize) -> Self {
+            Self {
+                bodies: Mutex::new(bodies.into()),
+                chunk_size,
+                recorded: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn request_bodies(&self) -> Vec<Value> {
+            self.recorded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    impl HttpExchangeTransport for ChunkedSseTransport {
+        fn execute<'a>(
+            &'a self,
+            _req: ResolvedHttpRequest,
+        ) -> HttpBoxFuture<'a, std::result::Result<RawHttpResponse, VaultError>> {
+            Box::pin(async {
+                Err(VaultError::HttpTransport(
+                    "API runner must use the streaming path".to_owned(),
+                ))
+            })
+        }
+
+        fn execute_streaming<'a>(
+            &'a self,
+            req: ResolvedHttpRequest,
+        ) -> HttpBoxFuture<'a, std::result::Result<RawHttpStreamResponse, VaultError>> {
+            Box::pin(async move {
+                let body_val = req
+                    .body
+                    .as_ref()
+                    .and_then(|b| serde_json::from_slice::<Value>(b.as_slice()).ok())
+                    .unwrap_or(Value::Null);
+                self.recorded
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(body_val);
+                let body = self
+                    .bodies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_front()
+                    .ok_or_else(|| VaultError::HttpTransport("no scripted body left".to_owned()))?;
+                let chunks: Vec<std::result::Result<Bytes, VaultError>> = body
+                    .as_bytes()
+                    .chunks(self.chunk_size)
+                    .map(|c| Ok(Bytes::copy_from_slice(c)))
+                    .collect();
+                Ok(RawHttpStreamResponse {
+                    status: StatusCode::OK,
+                    headers: vec![(
+                        "content-type".to_owned(),
+                        "text/event-stream; charset=utf-8".to_owned(),
+                    )],
+                    body: Box::pin(futures_util::stream::iter(chunks)),
+                })
+            })
+        }
+    }
+
+    fn sse(events: &[(&str, Value)]) -> String {
+        events
+            .iter()
+            .map(|(name, data)| {
+                if name.is_empty() {
+                    format!("data: {data}\n\n")
+                } else {
+                    format!("event: {name}\r\ndata: {data}\r\n\r\n")
+                }
+            })
+            .collect()
+    }
+
+    struct StreamFixture {
+        workspace: TempDir,
+        leases: Arc<SecretLeaseManager>,
+        scrubber: Arc<SecretScrubber>,
+        principal: McpSessionPrincipal,
+        lease: String,
+    }
+
+    const STREAM_SECRET: &str = "tok-stream-secret-0987654321";
+
+    fn stream_fixture(domain: &str) -> Result<StreamFixture> {
+        let workspace = TempDir::new()?;
+        std::fs::write(workspace.path().join("note.txt"), "hello world")?;
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put_secret("llm_key", STREAM_SECRET.to_owned().into())?;
+        let leases = Arc::new(SecretLeaseManager::new(store.clone()));
+        let scrubber = Arc::new(SecretScrubber::from_store(store.as_ref())?);
+        let principal = test_principal(SessionKind::Chat);
+        let lease = leases.mint_lease(
+            &principal.session_id,
+            "llm_key",
+            SecretSinkPolicy {
+                allowed_domains: vec![domain.to_owned()],
+                allow_sudo_askpass: false,
+                allow_ssh_key: false,
+                require_per_use_approval: false,
+            },
+            Duration::from_secs(60),
+        )?;
+        Ok(StreamFixture {
+            workspace,
+            leases,
+            scrubber,
+            principal,
+            lease: lease.into_inner(),
+        })
+    }
+
+    async fn run_streamed_turn(
+        fx: &StreamFixture,
+        harness: &str,
+        transport: Arc<dyn HttpExchangeTransport>,
+    ) -> Result<(TurnOutcome, Vec<HarnessEvent>)> {
+        let runner = ApiAgentRunner::new(
+            Arc::new(VaultHttpClient::new(
+                Arc::clone(&fx.leases),
+                fx.scrubber.clone(),
+                transport,
+            )),
+            Arc::new(AllowAllPolicy),
+            Arc::new(DirectUnsandboxedTestRunner::new_for_tests()),
+            Arc::clone(&fx.scrubber),
+            Arc::new(MockMcpBackend::default()),
+        );
+        let mut req = TurnRequest::new(
+            fx.principal.clone(),
+            harness,
+            fx.workspace.path(),
+            "Read note.txt",
+        );
+        req.api_secret_lease = Some(fx.lease.clone());
+        let (tx, mut rx) = mpsc::channel(4096);
+        let outcome = runner.run_turn(req, tx, HarnessCancelToken::new()).await?;
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        Ok((outcome, events))
+    }
+
+    /// Joins the text deltas that follow the last non-delta event before the final message.
+    fn deltas_since_last_tool(events: &[HarnessEvent]) -> (String, usize) {
+        let start = events
+            .iter()
+            .rposition(|e| matches!(e, HarnessEvent::ToolFinished { .. }))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let mut text = String::new();
+        let mut count = 0;
+        for ev in &events[start..] {
+            if let HarnessEvent::AssistantTextDelta(t) = ev {
+                text.push_str(t);
+                count += 1;
+            }
+        }
+        (text, count)
+    }
+
+    fn usage_events(events: &[HarnessEvent]) -> Vec<(Option<String>, bs_proto::TokenUsage)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                HarnessEvent::TokenUsage { model, usage } => Some((model.clone(), *usage)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn anthropic_stream_bodies() -> Vec<String> {
+        let turn1 = sse(&[
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"m1","model":"claude-x","usage":{"input_tokens":12,"cache_read_input_tokens":3,"cache_creation_input_tokens":2,"output_tokens":1}}}),
+            ),
+            ("ping", json!({"type":"ping"})),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Plan"}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"ning read"}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":0}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Let me "}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"read it."}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_1","name":"fs_read","input":{}}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"pa"}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"th\": \"note.txt\"}"}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":2}),
+            ),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ]);
+        let turn2 = sse(&[
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"usage":{"input_tokens":40,"output_tokens":1}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Héllo wörld — key tok-stream-"}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"secret-0987654321 "}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done ✅"}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":0}),
+            ),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":21}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ]);
+        vec![turn1, turn2]
+    }
+
+    #[tokio::test]
+    async fn api_runner_streams_anthropic_sse_split_at_odd_boundaries() -> Result<()> {
+        let fx = stream_fixture("api.anthropic.com")?;
+        for chunk_size in [1usize, 2, 3, 5, 7, 11, 64, 4096] {
+            let transport = Arc::new(ChunkedSseTransport::new(
+                anthropic_stream_bodies(),
+                chunk_size,
+            ));
+            let (outcome, events) =
+                run_streamed_turn(&fx, "api:anthropic/claude-x", transport.clone()).await?;
+
+            let expected_final = "Héllo wörld — key <REDACTED:llm_key> done ✅";
+            assert_eq!(outcome.final_message, expected_final, "chunk {chunk_size}");
+            assert_eq!(outcome.tool_calls_executed, 1);
+
+            for body in transport.request_bodies() {
+                assert_eq!(body["stream"], json!(true));
+            }
+
+            // Thinking streamed as deltas that join to the whole block.
+            let thinking: String = events
+                .iter()
+                .filter_map(|e| match e {
+                    HarnessEvent::ThinkingTextDelta(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(thinking, "Planning read", "chunk {chunk_size}");
+
+            // Intermediate text streamed before the tool call started.
+            let tool_idx = events
+                .iter()
+                .position(|e| matches!(e, HarnessEvent::ToolStarted { tool_name, summary, .. } if tool_name == "fs_read" && summary == "fs_read(note.txt)"))
+                .ok_or_else(|| anyhow::anyhow!("fs_read not started (chunk {chunk_size})"))?;
+            let before: String = events[..tool_idx]
+                .iter()
+                .filter_map(|e| match e {
+                    HarnessEvent::AssistantTextDelta(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(before, "Let me read it.");
+
+            // Final text: deltas join to the final message and come before it.
+            let (streamed, count) = deltas_since_last_tool(&events);
+            assert_eq!(streamed, expected_final, "chunk {chunk_size}");
+            assert!(count >= 1);
+            if chunk_size <= 7 {
+                assert!(count > 1, "small chunks must stream several deltas");
+            }
+            assert!(matches!(
+                events.last(),
+                Some(HarnessEvent::AssistantMessage(m)) if m == expected_final
+            ));
+            for ev in &events {
+                let text = format!("{ev:?}");
+                assert!(!text.contains(STREAM_SECRET), "secret leaked: {text}");
+            }
+
+            assert_eq!(
+                usage_events(&events),
+                vec![
+                    (
+                        Some("claude-x".to_owned()),
+                        bs_proto::TokenUsage {
+                            input_tokens: 12,
+                            output_tokens: 9,
+                            cache_read_tokens: 3,
+                            cache_write_tokens: 2,
+                            reasoning_tokens: 0,
+                        }
+                    ),
+                    (
+                        Some("claude-x".to_owned()),
+                        bs_proto::TokenUsage {
+                            input_tokens: 40,
+                            output_tokens: 21,
+                            ..Default::default()
+                        }
+                    ),
+                ],
+                "chunk {chunk_size}"
+            );
+        }
+        Ok(())
+    }
+
+    fn openai_stream_bodies() -> Vec<String> {
+        let turn1 = sse(&[
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Need "}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{"reasoning_content":"the file"}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"fs_read","arguments":""}}]}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\""}}]}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"glob","arguments":"{\"pattern\":"}}]}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":": \"note.txt\"}"}}]}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"*.txt\"}"}}]}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            ),
+            (
+                "",
+                json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130,"prompt_tokens_details":{"cached_tokens":60},"completion_tokens_details":{"reasoning_tokens":12}}}),
+            ),
+        ]) + "data: [DONE]\n\n";
+        let turn2 = sse(&[
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{"content":"Note says "}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{"content":"héllo wörld"}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            ),
+            (
+                "",
+                json!({"choices":[],"usage":{"prompt_tokens":150,"completion_tokens":5}}),
+            ),
+        ]) + "data: [DONE]\n\n";
+        vec![turn1, turn2]
+    }
+
+    #[tokio::test]
+    async fn api_runner_streams_openai_sse_split_at_odd_boundaries() -> Result<()> {
+        let fx = stream_fixture("api.openai.com")?;
+        for chunk_size in [1usize, 2, 3, 5, 7, 13, 4096] {
+            let transport = Arc::new(ChunkedSseTransport::new(openai_stream_bodies(), chunk_size));
+            let (outcome, events) =
+                run_streamed_turn(&fx, "api:openai/gpt-x", transport.clone()).await?;
+            assert_eq!(outcome.final_message, "Note says héllo wörld");
+            assert_eq!(outcome.tool_calls_executed, 2, "chunk {chunk_size}");
+
+            let bodies = transport.request_bodies();
+            assert_eq!(bodies[0]["stream"], json!(true));
+            assert_eq!(bodies[0]["stream_options"]["include_usage"], json!(true));
+            // The second request replays both assembled tool calls.
+            let replayed = &bodies[1]["messages"];
+            let calls = replayed
+                .as_array()
+                .and_then(|m| m.iter().find(|msg| msg["role"] == "assistant"))
+                .map(|msg| msg["tool_calls"].clone())
+                .unwrap_or(Value::Null);
+            assert_eq!(calls[0]["function"]["name"], "fs_read");
+            assert_eq!(
+                calls[0]["function"]["arguments"],
+                json!("{\"path\":\"note.txt\"}")
+            );
+            assert_eq!(calls[1]["function"]["name"], "glob");
+            assert_eq!(
+                calls[1]["function"]["arguments"],
+                json!("{\"pattern\":\"*.txt\"}")
+            );
+
+            let thinking: String = events
+                .iter()
+                .filter_map(|e| match e {
+                    HarnessEvent::ThinkingTextDelta(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(thinking, "Need the file");
+            let (streamed, _) = deltas_since_last_tool(&events);
+            assert_eq!(streamed, "Note says héllo wörld", "chunk {chunk_size}");
+
+            assert_eq!(
+                usage_events(&events),
+                vec![
+                    (
+                        Some("gpt-x".to_owned()),
+                        bs_proto::TokenUsage {
+                            input_tokens: 40,
+                            output_tokens: 30,
+                            cache_read_tokens: 60,
+                            cache_write_tokens: 0,
+                            reasoning_tokens: 12,
+                        }
+                    ),
+                    (
+                        Some("gpt-x".to_owned()),
+                        bs_proto::TokenUsage {
+                            input_tokens: 150,
+                            output_tokens: 5,
+                            ..Default::default()
+                        }
+                    ),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    /// Delivers body chunks only when the test pushes them, to prove deltas leave before the
+    /// reply ends.
+    struct GatedSseTransport {
+        rx: Mutex<Option<mpsc::UnboundedReceiver<Bytes>>>,
+    }
+
+    impl HttpExchangeTransport for GatedSseTransport {
+        fn execute<'a>(
+            &'a self,
+            _req: ResolvedHttpRequest,
+        ) -> HttpBoxFuture<'a, std::result::Result<RawHttpResponse, VaultError>> {
+            Box::pin(async { Err(VaultError::HttpTransport("unused".to_owned())) })
+        }
+
+        fn execute_streaming<'a>(
+            &'a self,
+            _req: ResolvedHttpRequest,
+        ) -> HttpBoxFuture<'a, std::result::Result<RawHttpStreamResponse, VaultError>> {
+            let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner()).take();
+            Box::pin(async move {
+                let rx = rx.ok_or_else(|| VaultError::HttpTransport("one call only".to_owned()))?;
+                let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|b| (Ok(b), rx))
+                });
+                Ok(RawHttpStreamResponse {
+                    status: StatusCode::OK,
+                    headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+                    body: Box::pin(stream),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn api_runner_emits_deltas_before_the_reply_ends() -> Result<()> {
+        let fx = stream_fixture("api.anthropic.com")?;
+        let (body_tx, body_rx) = mpsc::unbounded_channel::<Bytes>();
+        let transport = Arc::new(GatedSseTransport {
+            rx: Mutex::new(Some(body_rx)),
+        });
+        let runner = ApiAgentRunner::new(
+            Arc::new(VaultHttpClient::new(
+                Arc::clone(&fx.leases),
+                fx.scrubber.clone(),
+                transport,
+            )),
+            Arc::new(AllowAllPolicy),
+            Arc::new(DirectUnsandboxedTestRunner::new_for_tests()),
+            Arc::clone(&fx.scrubber),
+            Arc::new(MockMcpBackend::default()),
+        );
+        let mut req = TurnRequest::new(
+            fx.principal.clone(),
+            "api:anthropic/claude-x",
+            fx.workspace.path(),
+            "Say hi",
+        );
+        req.api_secret_lease = Some(fx.lease.clone());
+        let (tx, mut rx) = mpsc::channel(256);
+        let handle =
+            tokio::spawn(async move { runner.run_turn(req, tx, HarnessCancelToken::new()).await });
+
+        // A first text delta longer than the scrubber's hold-back window.
+        let first = sse(&[
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi there! This first sentence arrives well before the reply ends."}}),
+            ),
+        ]);
+        let (a, b) = first.split_at(first.len() / 2 + 3);
+        body_tx.send(Bytes::copy_from_slice(a.as_bytes()))?;
+        body_tx.send(Bytes::copy_from_slice(b.as_bytes()))?;
+
+        let early = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("channel closed"))?;
+        assert!(
+            matches!(&early, HarnessEvent::AssistantTextDelta(t) if t.starts_with("Hi there!")),
+            "got {early:?}"
+        );
+        assert!(!handle.is_finished(), "turn must still be running");
+
+        body_tx.send(Bytes::from(sse(&[
+            ("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" Bye."}})),
+            ("message_stop", json!({"type":"message_stop"})),
+        ])))?;
+        drop(body_tx);
+        let outcome = handle.await??;
+        assert_eq!(
+            outcome.final_message,
+            "Hi there! This first sentence arrives well before the reply ends. Bye."
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_runner_reports_scrubbed_stream_error_event() -> Result<()> {
+        let fx = stream_fixture("api.anthropic.com")?;
+        let body = sse(&[(
+            "error",
+            json!({"type":"error","error":{"type":"overloaded_error","message":format!("busy, key {STREAM_SECRET}")}}),
+        )]);
+        let transport = Arc::new(ChunkedSseTransport::new(vec![body], 3));
+        let err = run_streamed_turn(&fx, "api:anthropic/claude-x", transport)
+            .await
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("overloaded_error"), "{err}");
+        assert!(err.contains("<REDACTED:llm_key>"), "{err}");
+        assert!(!err.contains(STREAM_SECRET), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn cli_parsers_report_token_usage() -> Result<()> {
+        let req = TurnRequest::new(test_principal(SessionKind::Chat), "cli:claude", ".", "hi");
+
+        // claude: per-model `modelUsage` wins over the top-level `usage`.
+        let mut state = CliParseState::default();
+        cli_runner::claude::parse_ndjson_line(
+            r#"{"type":"system","subtype":"init","session_id":"s1","model":"claude-sonnet-x"}"#,
+            &req,
+            &mut state,
+        )?;
+        let events = cli_runner::claude::parse_ndjson_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1","usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{"claude-sonnet-x":{"inputTokens":10,"outputTokens":20,"cacheReadInputTokens":30,"cacheCreationInputTokens":40,"costUSD":0.1},"claude-haiku-x":{"inputTokens":5,"outputTokens":6,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}"#,
+            &req,
+            &mut state,
+        )?;
+        let usage = usage_events(&events);
+        assert_eq!(
+            usage,
+            vec![
+                (
+                    Some("claude-haiku-x".to_owned()),
+                    bs_proto::TokenUsage {
+                        input_tokens: 5,
+                        output_tokens: 6,
+                        ..Default::default()
+                    }
+                ),
+                (
+                    Some("claude-sonnet-x".to_owned()),
+                    bs_proto::TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 20,
+                        cache_read_tokens: 30,
+                        cache_write_tokens: 40,
+                        reasoning_tokens: 0,
+                    }
+                ),
+            ]
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, HarnessEvent::AssistantMessage(m) if m == "ok")));
+
+        // claude: only `usage` (and a failed run still reports its tokens).
+        let mut state = CliParseState::default();
+        cli_runner::claude::parse_ndjson_line(
+            r#"{"type":"system","subtype":"init","session_id":"s2","model":"claude-opus-x"}"#,
+            &req,
+            &mut state,
+        )?;
+        let events = cli_runner::claude::parse_ndjson_line(
+            r#"{"type":"result","subtype":"error_max_turns","is_error":true,"session_id":"s2","usage":{"input_tokens":7,"cache_read_input_tokens":8,"cache_creation_input_tokens":9,"output_tokens":10}}"#,
+            &req,
+            &mut state,
+        )?;
+        assert_eq!(
+            usage_events(&events),
+            vec![(
+                Some("claude-opus-x".to_owned()),
+                bs_proto::TokenUsage {
+                    input_tokens: 7,
+                    output_tokens: 10,
+                    cache_read_tokens: 8,
+                    cache_write_tokens: 9,
+                    reasoning_tokens: 0,
+                }
+            )]
+        );
+        assert!(state.result_error.is_some());
+
+        // codex: `turn.completed` usage; input includes cached tokens.
+        let mut state = CliParseState::default();
+        let events = cli_runner::codex::parse_ndjson_line(
+            r#"{"type":"turn.completed","usage":{"input_tokens":24763,"cached_input_tokens":24448,"output_tokens":122,"reasoning_output_tokens":64}}"#,
+            &mut state,
+        )?;
+        assert_eq!(
+            usage_events(&events),
+            vec![(
+                None,
+                bs_proto::TokenUsage {
+                    input_tokens: 315,
+                    output_tokens: 122,
+                    cache_read_tokens: 24448,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: 64,
+                }
+            )]
+        );
         Ok(())
     }
 

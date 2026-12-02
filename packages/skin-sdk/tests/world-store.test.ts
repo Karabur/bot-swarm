@@ -195,6 +195,34 @@ describe("WorldStore", () => {
     });
     store.disconnect();
   });
+  it("joins continuation deltas without a separator and starts new messages with one", () => {
+    const store = new WorldStore(new SkinSdkClient(new MockIpcTransport()));
+    const chunk = (
+      channel: "assistant" | "thinking",
+      text: string,
+      continuation?: boolean,
+    ) =>
+      store.applyDelta({
+        type: "session_output_delta",
+        session_id: "sess_stream",
+        turn_id: "turn_s",
+        channel,
+        text,
+        continuation,
+      });
+
+    chunk("thinking", "Plan");
+    chunk("thinking", "ning", true);
+    chunk("assistant", "Read");
+    chunk("assistant", "ing files", true);
+    chunk("assistant", "Done", false);
+    chunk("assistant", ".", true);
+
+    const turn = store.getLatestTurn("sess_stream");
+    expect(turn?.thinking_text).toBe("Planning");
+    expect(turn?.assistant_text).toBe("Reading files\n\nDone.");
+  });
+
   it("assembles streamed agent turns from session_output_delta / session_turn_finished", () => {
     const store = new WorldStore(new SkinSdkClient(new MockIpcTransport()));
     const listener = vi.fn();

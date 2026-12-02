@@ -369,6 +369,49 @@
     </form>
   </section>
 
+  <!-- 9. Integrations -->
+  <section>
+    <h2>Integrations</h2>
+    <div class="sub">Events from GitHub, Slack or Linear can start a Bot's automation, when its
+      <span class="mono">bot.toml</span> has a matching <span class="mono">kind = "integration"</span> trigger.
+      A webhook must be signed with the hook's secret, or it is refused before any Bot sees it.</div>
+    <h3>Webhooks</h3>
+    <form id="webhook-form" class="row" autocomplete="off">
+      <label class="mode"><input type="checkbox" id="webhook-enabled" /> Listen for webhooks</label>
+      <input id="webhook-bind" type="text" spellcheck="false" aria-label="IP address to listen on"
+        placeholder="127.0.0.1">
+      <input id="webhook-port" type="number" min="1" max="65535" aria-label="Port" placeholder="8787">
+      <button type="submit" class="primary">Save</button>
+      <span id="webhook-status" class="status"></span>
+    </form>
+    <div class="sub">127.0.0.1 keeps the listener on this computer. To receive webhooks from the internet,
+      forward to it on purpose (for example with <span class="mono">tailscale funnel</span>).</div>
+    <div id="webhook-hooks"></div>
+    <form id="hook-form" class="row" autocomplete="off">
+      <select id="hook-connector" aria-label="Service">
+        <option value="github">GitHub</option>
+        <option value="slack">Slack</option>
+        <option value="linear">Linear</option>
+      </select>
+      <input id="hook-id" type="text" placeholder="Hook id, for example main-repo" spellcheck="false"
+        aria-label="Hook id">
+      <input id="hook-secret" type="password" placeholder="Signing secret" autocomplete="off" spellcheck="false"
+        aria-label="Signing secret">
+      <button type="submit" class="primary">Add hook</button>
+      <span id="hook-status" class="status"></span>
+    </form>
+    <h3>Slack Socket Mode</h3>
+    <div class="sub">Slack events without an open port. Needs an app-level token
+      (<span class="mono">xapp-…</span>, scope <span class="mono">connections:write</span>).</div>
+    <form id="slack-form" class="row" autocomplete="off">
+      <label class="mode"><input type="checkbox" id="slack-enabled" /> Connect to Slack</label>
+      <input id="slack-token" type="password" placeholder="App-level token (leave empty to keep)"
+        autocomplete="off" spellcheck="false" aria-label="Slack app-level token">
+      <button type="submit" class="primary">Save</button>
+      <span id="slack-status" class="status"></span>
+    </form>
+  </section>
+
   <div id="status" class="status">Loading…</div>
 
   <script>
@@ -1260,6 +1303,109 @@
       }
     });
 
+    // ---- 9. Integrations ---------------------------------------------------------------------
+
+    function renderIntegrations(view) {
+      const webhooks = view.settings.webhooks;
+      $("webhook-enabled").checked = webhooks.enabled;
+      $("webhook-bind").value = webhooks.bind;
+      $("webhook-port").value = String(webhooks.port);
+      const status = view.status;
+      if (status.webhook_error) {
+        setStatus($("webhook-status"), "Not listening: " + status.webhook_error, "error");
+      } else if (status.webhook_listening) {
+        setStatus($("webhook-status"), "Listening on " + status.webhook_listening);
+      } else {
+        setStatus($("webhook-status"), "Off.");
+      }
+      const list = $("webhook-hooks");
+      list.replaceChildren();
+      // While off, show the configured address (this page holds no literal URL scheme).
+      const base = status.webhook_listening || (webhooks.bind + ":" + webhooks.port);
+      for (const hook of webhooks.hooks || []) {
+        const path = "/webhooks/" + hook.connector + "/" + hook.hook_id;
+        const box = el("div", null, "item");
+        const row = el("div", null, "row");
+        row.appendChild(el("span", hook.connector, "name"));
+        row.appendChild(el("span", base + path, "mono"));
+        if ((view.hooks_without_secret || []).includes(path)) {
+          row.appendChild(el("span", "No signing secret stored. Add the hook again.", "status error"));
+        }
+        const rowStatus = el("span", null, "status");
+        const remove = el("button", "Remove hook", "danger");
+        remove.type = "button";
+        confirmThenRun(remove, "Confirm: remove hook", "Requests to this URL are then refused.", rowStatus,
+          async () => {
+            try {
+              renderIntegrations(await invoke("integrations_hook_remove",
+                { connector: hook.connector, hook_id: hook.hook_id }));
+            } catch (err) {
+              setStatus(rowStatus, "Error: " + String(err), "error");
+            }
+          });
+        row.append(remove, rowStatus);
+        box.appendChild(row);
+        list.appendChild(box);
+      }
+      $("slack-enabled").checked = view.settings.slack.enabled;
+      const slackText = view.slack_token_stored ? "Token stored. " : "No token stored. ";
+      setStatus($("slack-status"), slackText + "Status: " + status.slack,
+        status.slack.startsWith("waiting") ? "warn" : null);
+    }
+
+    async function loadIntegrations() {
+      renderIntegrations(await invoke("integrations_view"));
+    }
+
+    $("webhook-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        renderIntegrations(await invoke("integrations_set_webhooks", {
+          enabled: $("webhook-enabled").checked,
+          bind: $("webhook-bind").value.trim() || "127.0.0.1",
+          port: Number($("webhook-port").value) || 8787,
+        }));
+      } catch (err) {
+        setStatus($("webhook-status"), "Error: " + String(err), "error");
+      }
+    });
+
+    $("hook-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const hookId = $("hook-id").value.trim();
+      // The secret leaves the page only in this call. The field is emptied at once.
+      const secret = $("hook-secret").value;
+      $("hook-secret").value = "";
+      if (!hookId || !secret) {
+        setStatus($("hook-status"), "Type a hook id and the signing secret.", "error");
+        return;
+      }
+      try {
+        renderIntegrations(await invoke("integrations_hook_add",
+          { connector: $("hook-connector").value, hook_id: hookId, secret }));
+        $("hook-id").value = "";
+        setStatus($("hook-status"), "Hook added.");
+      } catch (err) {
+        setStatus($("hook-status"), "Error: " + String(err), "error");
+      }
+    });
+
+    $("slack-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      // The token leaves the page only in this call. The field is emptied at once.
+      const token = $("slack-token").value.trim();
+      $("slack-token").value = "";
+      try {
+        if (token) {
+          await invoke("integrations_slack_token", { token });
+        }
+        renderIntegrations(await invoke("integrations_set_slack",
+          { enabled: $("slack-enabled").checked }));
+      } catch (err) {
+        setStatus($("slack-status"), "Error: " + String(err), "error");
+      }
+    });
+
     // ---- Start ---------------------------------------------------------------------------
 
     async function start() {
@@ -1276,6 +1422,7 @@
         loadTokens(),
         loadExtensionSecrets(),
         loadBotSecrets(),
+        loadIntegrations(),
       ]);
       const failed = results.find((result) => result.status === "rejected");
       if (failed) {

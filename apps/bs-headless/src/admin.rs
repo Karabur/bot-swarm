@@ -3,6 +3,7 @@
 use crate::daemon::{HeadlessNodeRuntime, NodeStatusReport};
 use crate::sandbox_cmd::HEADLESS_CLI_ACTOR;
 use anyhow::{Context, Result};
+use bs_runtime::integrations::{self, IntegrationsView};
 use bs_runtime::secret_admin::{self, BotSecretInput, BotSecretView};
 use bs_runtime::{ProviderError, ProviderId, ProviderStatus, SignInMethod};
 use bs_storage::AppPaths;
@@ -78,6 +79,37 @@ pub enum AdminRequest {
     BotSecretDelete {
         name: String,
     },
+    /// Integration settings, stored-secret flags and status.
+    IntegrationView,
+    /// Changes the webhook listener. `None` keeps a value.
+    IntegrationSetWebhooks {
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        bind: Option<String>,
+        #[serde(default)]
+        port: Option<u16>,
+    },
+    /// Adds a webhook hook with its signing secret.
+    IntegrationHookAdd {
+        connector: String,
+        hook_id: String,
+        secret: AdminSecret,
+    },
+    /// Removes a webhook hook and its secret.
+    IntegrationHookRemove {
+        connector: String,
+        hook_id: String,
+    },
+    /// Turns Slack Socket Mode on or off.
+    IntegrationSetSlack {
+        enabled: bool,
+    },
+    /// Stores the Slack app-level token, or deletes it with `None`.
+    IntegrationSlackToken {
+        #[serde(default)]
+        token: Option<AdminSecret>,
+    },
 }
 
 /// Response returned by [`handle_admin_stream`].
@@ -108,6 +140,9 @@ pub enum AdminResponse {
     },
     BotSecretDeleted {
         existed: bool,
+    },
+    Integrations {
+        view: IntegrationsView,
     },
     Error {
         message: String,
@@ -305,6 +340,107 @@ pub async fn dispatch_admin_request(
                 Err(message) => AdminResponse::Error { message },
             }
         }
+        AdminRequest::IntegrationView => AdminResponse::Integrations {
+            view: runtime.integrations().view().await,
+        },
+        AdminRequest::IntegrationSetWebhooks {
+            enabled,
+            bind,
+            port,
+        } => {
+            let mut settings = integrations::load_integration_settings(runtime.db()).await;
+            if let Some(enabled) = enabled {
+                settings.webhooks.enabled = enabled;
+            }
+            if let Some(bind) = bind {
+                settings.webhooks.bind = bind;
+            }
+            if let Some(port) = port {
+                settings.webhooks.port = port;
+            }
+            integration_result(
+                runtime,
+                integrations::save_integration_settings(runtime.db(), HEADLESS_CLI_ACTOR, settings)
+                    .await
+                    .map(|_| ()),
+            )
+            .await
+        }
+        AdminRequest::IntegrationHookAdd {
+            connector,
+            hook_id,
+            secret,
+        } => {
+            let store = std::sync::Arc::clone(runtime.providers().store());
+            let result = integrations::add_webhook_hook(
+                runtime.db(),
+                store,
+                HEADLESS_CLI_ACTOR,
+                &connector,
+                &hook_id,
+                zeroize::Zeroizing::new(secret.0),
+            )
+            .await
+            .map(|_| ());
+            integration_result(runtime, result).await
+        }
+        AdminRequest::IntegrationHookRemove { connector, hook_id } => {
+            let store = std::sync::Arc::clone(runtime.providers().store());
+            let result = integrations::remove_webhook_hook(
+                runtime.db(),
+                store,
+                HEADLESS_CLI_ACTOR,
+                &connector,
+                &hook_id,
+            )
+            .await
+            .map(|_| ());
+            integration_result(runtime, result).await
+        }
+        AdminRequest::IntegrationSetSlack { enabled } => {
+            let mut settings = integrations::load_integration_settings(runtime.db()).await;
+            settings.slack.enabled = enabled;
+            let result =
+                integrations::save_integration_settings(runtime.db(), HEADLESS_CLI_ACTOR, settings)
+                    .await
+                    .map(|_| ());
+            integration_result(runtime, result).await
+        }
+        AdminRequest::IntegrationSlackToken { token } => {
+            let store = std::sync::Arc::clone(runtime.providers().store());
+            match integrations::set_slack_app_token(
+                runtime.db(),
+                store,
+                HEADLESS_CLI_ACTOR,
+                token.map(|t| zeroize::Zeroizing::new(t.0)),
+            )
+            .await
+            {
+                Ok(()) => {
+                    runtime.integrations().reconnect_slack().await;
+                    AdminResponse::Integrations {
+                        view: runtime.integrations().view().await,
+                    }
+                }
+                Err(message) => AdminResponse::Error { message },
+            }
+        }
+    }
+}
+
+/// Applies the stored integration settings after a change and returns the new view.
+async fn integration_result(
+    runtime: &HeadlessNodeRuntime,
+    result: std::result::Result<(), String>,
+) -> AdminResponse {
+    match result {
+        Ok(()) => {
+            runtime.integrations().apply().await;
+            AdminResponse::Integrations {
+                view: runtime.integrations().view().await,
+            }
+        }
+        Err(message) => AdminResponse::Error { message },
     }
 }
 

@@ -19,6 +19,7 @@ bs-sandbox.workspace = true
 bs-security.workspace = true
 bs-storage.workspace = true
 bs-vault.workspace = true
+axum.workspace = true
 chrono.workspace = true
 libc.workspace = true
 regex.workspace = true
@@ -30,8 +31,15 @@ toml.workspace = true
 tracing.workspace = true
 ulid.workspace = true
 zeroize.workspace = true
+url.workspace = true
 
 [dev-dependencies]
+reqwest.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+tokio-tungstenite.workspace = true
 anyhow.workspace = true
 http.workspace = true
 tempfile.workspace = true

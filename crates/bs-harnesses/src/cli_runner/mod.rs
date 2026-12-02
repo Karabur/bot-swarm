@@ -81,6 +81,8 @@ pub struct CliParseState {
     pub active_subagents: HashMap<String, SubagentId>,
     /// Error reported by the CLI's own final result event (e.g. claude `is_error: true`).
     pub result_error: Option<String>,
+    /// Model the CLI announced (claude `system` init event), used to label token usage.
+    pub model: Option<String>,
 }
 
 /// Builds the ephemeral `mcp.json` configuration pointing at `bot-swarm internal-mcp-stdio`.
