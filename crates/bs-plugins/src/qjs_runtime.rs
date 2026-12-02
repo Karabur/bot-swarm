@@ -34,9 +34,55 @@ pub const DEFAULT_EXECUTION_BUDGET_MS: u64 = 5_000;
 #[derive(Clone)]
 pub struct PluginHostDeps {
     pub db: StorageDb,
-    pub vault_http: Arc<VaultHttpClient>,
+    /// HTTP client for `bs.fetch`. It resolves `{{BS_SECRET:…}}` placeholders leased to
+    /// `session_id` and scrubs errors. `None`: `bs.fetch` fails (no network on this node).
+    pub vault_http: Option<Arc<VaultHttpClient>>,
+    /// Session that `bs.fetch` runs for while the plugin loads. A tool call runs for the
+    /// calling agent session instead, so the plugin can use only that session's leases.
     pub session_id: SessionId,
     pub registry: Option<ExtensionRegistry>,
+}
+
+/// What a plugin registered when [`PluginRuntime::load`] ran its entry file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginLoadReport {
+    /// Registered MCP tool names (namespaced `<plugin_id>.<name>`).
+    pub tools: Vec<String>,
+    /// Registered catalog identifiers.
+    pub catalogs: Vec<String>,
+}
+
+/// Prefix of the MCP tool names of plugin `plugin_id`.
+pub fn plugin_tool_prefix(plugin_id: &str) -> String {
+    format!("{plugin_id}.")
+}
+
+/// MCP name of the tool `name` that plugin `plugin_id` registered: `<plugin_id>.<name>`
+/// (unchanged when the plugin already used that prefix).
+pub fn namespaced_tool_name(plugin_id: &str, name: &str) -> String {
+    let prefix = plugin_tool_prefix(plugin_id);
+    if name.starts_with(&prefix) {
+        name.to_owned()
+    } else {
+        format!("{prefix}{name}")
+    }
+}
+
+/// The entry file of a logic plugin package: `entry` from the manifest, else the first of
+/// `plugin.ts`, `plugin.js`, `index.ts`, `index.js` that exists.
+pub fn plugin_entry_file(pkg_dir: &Path, manifest: &ExtensionManifest) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(entry) = &manifest.entry {
+        if entry.ends_with(".ts") || entry.ends_with(".js") || entry.ends_with(".mjs") {
+            candidates.push(entry.clone());
+        }
+    }
+    for default_entry in ["plugin.ts", "plugin.js", "index.ts", "index.js"] {
+        candidates.push(default_entry.to_owned());
+    }
+    candidates
+        .into_iter()
+        .find(|rel| pkg_dir.join(rel).is_file())
 }
 
 /// Configuration for a [`PluginRuntime`].
@@ -300,48 +346,121 @@ impl PluginRuntime {
         Ok(result)
     }
 
+    /// Loads the plugin: runs its entry source (TypeScript is stripped) once, then replaces
+    /// every tool and catalog this plugin had in the registry with the ones it registered
+    /// now, in one step. Tool names are namespaced `<plugin_id>.<name>`.
+    ///
+    /// When the source fails (syntax error, exception, time or memory budget), the registry
+    /// keeps the previous registrations and the error is returned.
+    pub async fn load(&self, filename: &str, source: &str) -> Result<PluginLoadReport> {
+        let js_source = if filename.ends_with(".ts") || filename.ends_with(".tsx") {
+            strip_typescript(source)?
+        } else {
+            source.to_owned()
+        };
+        let handle = tokio::runtime::Handle::current();
+        let manifest = Arc::clone(&self.manifest);
+        let deps = self.deps.clone();
+        let config = self.config.clone();
+        let code = js_source.clone();
+        let fname = filename.to_owned();
+        let (_, pending_tools, pending_catalogs) = tokio::task::spawn_blocking(move || {
+            execute_in_qjs(&manifest, deps.as_ref(), &config, &fname, &code, &handle)
+        })
+        .await
+        .map_err(|err| PluginError::QuickJs(format!("sandbox thread panicked: {err}")))??;
+
+        // From here on, handlers of this runtime run the new source.
+        if let Ok(mut guard) = self.loaded_source.lock() {
+            *guard = Some(js_source);
+        }
+        let plugin_id = self.manifest.id.clone();
+        let (tools, catalogs) = self.build_specs(pending_tools, pending_catalogs, true);
+        let report = PluginLoadReport {
+            tools: tools.iter().map(|t| t.tool_name.clone()).collect(),
+            catalogs: catalogs.iter().map(|c| c.catalog_id.clone()).collect(),
+        };
+        if let Some(registry) = self.deps.as_ref().and_then(|d| d.registry.as_ref()) {
+            registry.replace_plugin(&plugin_id, tools, catalogs)?;
+        }
+        Ok(report)
+    }
+
+    /// The manifest this runtime was built for.
+    pub fn manifest(&self) -> &ExtensionManifest {
+        &self.manifest
+    }
+
+    fn build_specs(
+        &self,
+        tools: Vec<JsToolReg>,
+        catalogs: Vec<JsCatalogReg>,
+        namespaced: bool,
+    ) -> (Vec<PluginAgentToolSpec>, Vec<CatalogSpec>) {
+        let plugin_id = self.manifest.id.clone();
+        let tool_specs = tools
+            .into_iter()
+            .map(|tool| {
+                let runtime = self.clone();
+                let handler_name = tool.tool_name.clone();
+                let tool_name = if namespaced {
+                    namespaced_tool_name(&plugin_id, &tool.tool_name)
+                } else {
+                    tool.tool_name
+                };
+                PluginAgentToolSpec {
+                    tool_name,
+                    plugin_id: plugin_id.clone(),
+                    description: tool.description,
+                    input_schema: tool.input_schema,
+                    handler: Arc::new(move |principal: bs_mcp::McpSessionPrincipal, args| {
+                        let rt = runtime.clone();
+                        let tname = handler_name.clone();
+                        Box::pin(async move {
+                            let value = rt
+                                .invoke_tool_handler(&tname, args, Some(principal.session_id))
+                                .await?;
+                            CallToolResult::json(&value).map_err(PluginError::from)
+                        })
+                    }),
+                }
+            })
+            .collect();
+        let catalog_specs = catalogs
+            .into_iter()
+            .map(|cat| {
+                let runtime = self.clone();
+                let cat_id = cat.catalog_id.clone();
+                CatalogSpec {
+                    catalog_id: cat.catalog_id,
+                    plugin_id: plugin_id.clone(),
+                    title: cat.title,
+                    icon: cat.icon,
+                    launch_schema: cat.launch_schema,
+                    list_items_fn: Arc::new(move || {
+                        let rt = runtime.clone();
+                        let cid = cat_id.clone();
+                        Box::pin(async move { rt.invoke_catalog_handler(&cid).await })
+                    }),
+                }
+            })
+            .collect();
+        (tool_specs, catalog_specs)
+    }
+
     fn commit_registrations(
         &self,
         registry: &ExtensionRegistry,
         tools: Vec<JsToolReg>,
         catalogs: Vec<JsCatalogReg>,
     ) -> Result<()> {
+        let (tools, catalogs) = self.build_specs(tools, catalogs, false);
         for tool in tools {
-            let runtime = self.clone();
-            let tool_name = tool.tool_name.clone();
-            registry.register_tool(PluginAgentToolSpec {
-                tool_name: tool.tool_name,
-                plugin_id: self.manifest.id.clone(),
-                description: tool.description,
-                input_schema: tool.input_schema,
-                handler: Arc::new(move |_principal, args| {
-                    let rt = runtime.clone();
-                    let tname = tool_name.clone();
-                    Box::pin(async move {
-                        let value = rt.invoke_tool_handler(&tname, args).await?;
-                        CallToolResult::json(&value).map_err(PluginError::from)
-                    })
-                }),
-            })?;
+            registry.register_tool(tool)?;
         }
-
         for cat in catalogs {
-            let runtime = self.clone();
-            let cat_id = cat.catalog_id.clone();
-            registry.register_catalog(CatalogSpec {
-                catalog_id: cat.catalog_id,
-                plugin_id: self.manifest.id.clone(),
-                title: cat.title,
-                icon: cat.icon,
-                launch_schema: cat.launch_schema,
-                list_items_fn: Arc::new(move || {
-                    let rt = runtime.clone();
-                    let cid = cat_id.clone();
-                    Box::pin(async move { rt.invoke_catalog_handler(&cid).await })
-                }),
-            })?;
+            registry.register_catalog(cat)?;
         }
-
         Ok(())
     }
 
@@ -349,6 +468,7 @@ impl PluginRuntime {
         &self,
         tool_name: &str,
         args: serde_json::Value,
+        caller_session: Option<SessionId>,
     ) -> Result<serde_json::Value> {
         let base_source = self
             .loaded_source
@@ -363,7 +483,13 @@ impl PluginRuntime {
         );
         let handle = tokio::runtime::Handle::current();
         let manifest = Arc::clone(&self.manifest);
-        let deps = self.deps.clone();
+        // `bs.fetch` resolves only the leases of the agent session that called the tool.
+        let deps = self.deps.clone().map(|mut deps| {
+            if let Some(session_id) = caller_session {
+                deps.session_id = session_id;
+            }
+            deps
+        });
         let config = self.config.clone();
 
         let (val, _, _) = tokio::task::spawn_blocking(move || {
@@ -424,6 +550,7 @@ fn execute_in_qjs(
 ) -> Result<(serde_json::Value, Vec<JsToolReg>, Vec<JsCatalogReg>)> {
     let rt = Runtime::new().map_err(|err| PluginError::QuickJs(err.to_string()))?;
     rt.set_memory_limit(config.memory_limit_bytes);
+    rt.set_max_stack_size(512 * 1024);
 
     let deadline = Instant::now() + config.execution_budget;
     let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -454,18 +581,23 @@ fn execute_in_qjs(
         ctx.eval::<(), _>(WINTERCG_SHIM_JS)
             .catch(&ctx)
             .map_err(|err| PluginError::QuickJs(format!("bootstrap failed: {err}")))?;
+        let limits = ErrorLimits {
+            timed_out: &timed_out,
+            budget: config.execution_budget,
+            memory_limit_bytes: config.memory_limit_bytes,
+        };
 
         let is_module = looks_like_es_module(js_source);
         let value = if is_module {
             let _promise = Module::evaluate(ctx.clone(), filename, js_source)
                 .catch(&ctx)
-                .map_err(|err| format_qjs_error(&timed_out, config.execution_budget, err))?;
+                .map_err(|err| limits.classify(err))?;
             serde_json::Value::Null
         } else {
             let val: Value<'_> = ctx
                 .eval(js_source)
                 .catch(&ctx)
-                .map_err(|err| format_qjs_error(&timed_out, config.execution_budget, err))?;
+                .map_err(|err| limits.classify(err))?;
             js_value_to_json(&ctx, val)?
         };
 
@@ -473,7 +605,7 @@ fn execute_in_qjs(
     });
 
     if eval_res.is_ok() {
-        drain_jobs(&rt, &timed_out, config.execution_budget)?;
+        drain_jobs(&rt, &timed_out, config)?;
     }
 
     if timed_out.load(std::sync::atomic::Ordering::Relaxed) {
@@ -494,35 +626,58 @@ fn execute_in_qjs(
 fn drain_jobs(
     rt: &Runtime,
     timed_out: &std::sync::atomic::AtomicBool,
-    budget: Duration,
+    config: &PluginRuntimeConfig,
 ) -> Result<()> {
     while rt.is_job_pending() {
         if timed_out.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(PluginError::ExecutionTimeout {
-                limit_ms: budget.as_millis() as u64,
+                limit_ms: config.execution_budget.as_millis() as u64,
             });
         }
-        rt.execute_pending_job()
-            .map_err(|err| PluginError::QuickJs(format!("pending job failed: {err:?}")))?;
+        rt.execute_pending_job().map_err(|err| {
+            let msg = format!("{err:?}");
+            if is_out_of_memory(&msg) {
+                PluginError::MemoryLimitExceeded {
+                    limit_bytes: config.memory_limit_bytes,
+                }
+            } else {
+                PluginError::QuickJs(format!("pending job failed: {msg}"))
+            }
+        })?;
     }
     Ok(())
 }
 
-fn format_qjs_error(
-    timed_out: &std::sync::atomic::AtomicBool,
+fn is_out_of_memory(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("out of memory") || lower.contains("allocation failed")
+}
+
+/// Turns a QuickJS failure into the matching [`PluginError`] (time budget, memory limit,
+/// permission, or a plain script error).
+struct ErrorLimits<'a> {
+    timed_out: &'a std::sync::atomic::AtomicBool,
     budget: Duration,
-    err: rquickjs::CaughtError<'_>,
-) -> PluginError {
-    if timed_out.load(std::sync::atomic::Ordering::Relaxed) {
-        return PluginError::ExecutionTimeout {
-            limit_ms: budget.as_millis() as u64,
-        };
-    }
-    let msg = err.to_string();
-    if msg.contains("PermissionDenied:") {
-        PluginError::PermissionDenied(msg)
-    } else {
-        PluginError::QuickJs(msg)
+    memory_limit_bytes: usize,
+}
+
+impl ErrorLimits<'_> {
+    fn classify(&self, err: rquickjs::CaughtError<'_>) -> PluginError {
+        if self.timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+            return PluginError::ExecutionTimeout {
+                limit_ms: self.budget.as_millis() as u64,
+            };
+        }
+        let msg = err.to_string();
+        if is_out_of_memory(&msg) {
+            PluginError::MemoryLimitExceeded {
+                limit_bytes: self.memory_limit_bytes,
+            }
+        } else if msg.contains("PermissionDenied:") {
+            PluginError::PermissionDenied(msg)
+        } else {
+            PluginError::QuickJs(msg)
+        }
     }
 }
 
@@ -685,6 +840,12 @@ fn install_host_bindings<'js>(
                         "PermissionDenied: network access disabled during offline verification",
                     ));
                 };
+                let Some(vault_http) = &d.vault_http else {
+                    return Err(Exception::throw_message(
+                        &ctx,
+                        "PermissionDenied: network access is not available on this node",
+                    ));
+                };
 
                 let init: JsFetchInit = serde_json::from_str(&opts_json)
                     .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
@@ -704,7 +865,7 @@ fn install_host_bindings<'js>(
                 }
 
                 let resp = handle
-                    .block_on(d.vault_http.send(&d.session_id, req))
+                    .block_on(vault_http.send(&d.session_id, req))
                     .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
 
                 let status_u16 = resp.status.as_u16();
@@ -936,7 +1097,7 @@ mod tests {
         ));
         Ok(PluginHostDeps {
             db,
-            vault_http,
+            vault_http: Some(vault_http),
             session_id: SessionId::new("sess_01j9x9a1b2c3d4e5f6g7h8j9k0"),
             registry: reg,
         })
@@ -1086,6 +1247,122 @@ bs_register_tool(
         let items = reg.list_catalog_items("custom_checks").await?;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "chk_1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn load_namespaces_tools_and_replaces_them_atomically() -> Result<()> {
+        let reg = ExtensionRegistry::new();
+        let deps = test_deps(Some(reg.clone())).await?;
+        let rt = PluginRuntime::new(
+            sample_manifest()?,
+            deps.clone(),
+            PluginRuntimeConfig::default(),
+        );
+        let report = rt
+            .load(
+                "plugin.ts",
+                r#"
+bs.registerTool("ping", "v1", { type: "object" }, (a: { n?: number }) => ({ v: 1, n: a.n }));
+bs.registerTool("old", "only in v1", { type: "object" }, () => ({}));
+"#,
+            )
+            .await?;
+        assert_eq!(
+            report.tools,
+            vec!["sample-checks.ping", "sample-checks.old"]
+        );
+        let principal = bs_mcp::McpSessionPrincipal {
+            node_id: bs_proto::NodeId::new("node_1"),
+            project_id: None,
+            bot_id: Some(bs_proto::BotId::new("bot_main")),
+            session_id: SessionId::new("sess_01j9x9a1b2c3d4e5f6g7h8j9k0"),
+            session_kind: bs_proto::SessionKind::Chat,
+            trigger_provenance: bs_proto::TriggerProvenance::UserInteractive,
+            subagent_id: None,
+        };
+        let text_of = |res: &CallToolResult| match &res.content[0] {
+            bs_mcp::McpContent::Text { text } => text.clone(),
+        };
+        let res = reg
+            .call_extra_tool(
+                &principal,
+                "sample-checks.ping",
+                serde_json::json!({ "n": 4 }),
+            )
+            .await?;
+        assert_eq!(text_of(&res), r#"{"n":4,"v":1}"#);
+
+        // A broken update keeps the loaded version.
+        let broken = rt.load("plugin.ts", "bs.registerTool(\"ping\", ").await;
+        assert!(broken.is_err());
+        let still = reg
+            .call_extra_tool(&principal, "sample-checks.ping", serde_json::json!({}))
+            .await?;
+        assert!(text_of(&still).contains("\"v\":1"));
+
+        // A good update replaces every tool of the plugin in one step.
+        let rt2 = PluginRuntime::new(sample_manifest()?, deps, PluginRuntimeConfig::default());
+        rt2.load(
+            "plugin.js",
+            r#"bs.registerTool("sample-checks.ping", "v2", {}, () => ({ v: 2 }));
+bs.registerTool("extra.ping", "extra", {}, () => ({ extra: true }));"#,
+        )
+        .await?;
+        let names: Vec<String> = reg.extra_tools().into_iter().map(|t| t.name).collect();
+        assert_eq!(
+            names,
+            vec!["sample-checks.extra.ping", "sample-checks.ping"]
+        );
+        let res = reg
+            .call_extra_tool(&principal, "sample-checks.ping", serde_json::json!({}))
+            .await?;
+        assert_eq!(text_of(&res), r#"{"v":2}"#);
+        assert_eq!(
+            reg.tool_plugin_id("sample-checks.ping").as_deref(),
+            Some("sample-checks")
+        );
+
+        // Another plugin cannot take over a tool name (`sample-checks.extra` + `ping`).
+        let other = ExtensionManifest::parse_toml(
+            "id = \"sample-checks.extra\"\nkind = \"plugin\"\nversion = \"0.1.0\"\napi_version = 1\n",
+        )?;
+        let rt3 = PluginRuntime::new(
+            other,
+            test_deps(Some(reg.clone())).await?,
+            PluginRuntimeConfig::default(),
+        );
+        let clash = rt3
+            .load("plugin.js", r#"bs.registerTool("ping", "x", {}, () => 1);"#)
+            .await;
+        assert!(
+            matches!(clash, Err(PluginError::DuplicateRegistration(_))),
+            "{clash:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_limit_is_reported_as_such() -> Result<()> {
+        let deps = test_deps(None).await?;
+        let rt = PluginRuntime::new(
+            sample_manifest()?,
+            deps,
+            PluginRuntimeConfig {
+                memory_limit_bytes: 4 * 1024 * 1024,
+                execution_budget: Duration::from_secs(5),
+            },
+        );
+        let err = rt
+            .eval_js(
+                "hog.js",
+                "const keep = []; while (true) { keep.push(new Array(100000).fill(1)); }",
+            )
+            .await;
+        assert!(
+            matches!(err, Err(PluginError::MemoryLimitExceeded { .. })),
+            "{err:?}"
+        );
         Ok(())
     }
 

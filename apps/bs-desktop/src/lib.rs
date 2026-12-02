@@ -331,6 +331,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::skin_activate,
             ipc_commands::package_list_all,
             ipc_commands::package_import_zip,
+            ipc_commands::package_import_git,
+            ipc_commands::package_export_zip,
             ipc_commands::package_rollback,
             ipc_commands::package_graduate_override,
             ipc_commands::package_submit_upstream_pr,
@@ -468,6 +470,26 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                         window_manager::emit_power_throttle(&throttle_app, on_battery, false, 0);
+                    }
+                });
+            }
+
+            // After an approved package change: reload the skin window when its skin changed,
+            // and tell the skin about every changed skin package (`T5.5`).
+            {
+                let mut reload_rx = app_handle
+                    .state::<DesktopHostState>()
+                    .approval_gate
+                    .subscribe_reloads();
+                let reload_app = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        let notification = match reload_rx.recv().await {
+                            Ok(notification) => notification,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        };
+                        window_manager::handle_package_reload(&reload_app, &notification);
                     }
                 });
             }

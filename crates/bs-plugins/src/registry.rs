@@ -386,6 +386,85 @@ impl ExtensionRegistry {
         handler(event.to_owned(), payload).await
     }
 
+    /// Replaces every tool and catalog of `plugin_id` with `tools` and `catalogs` in one step
+    /// (hot reload): a call never sees a half-loaded plugin. Nothing changes when a tool name
+    /// is forbidden or belongs to another plugin, or a catalog belongs to another plugin.
+    pub fn replace_plugin(
+        &self,
+        plugin_id: &str,
+        tools: Vec<PluginAgentToolSpec>,
+        catalogs: Vec<CatalogSpec>,
+    ) -> Result<()> {
+        for tool in &tools {
+            let name = tool.tool_name.trim();
+            if name.is_empty()
+                || is_forbidden_tool_name(name)
+                || CANONICAL_CORE_TOOL_NAMES.contains(&name)
+            {
+                return Err(PluginError::ForbiddenToolName(tool.tool_name.clone()));
+            }
+        }
+        for cat in &catalogs {
+            if cat.catalog_id.trim().is_empty() {
+                return Err(PluginError::ManifestValidation(
+                    "catalog_id cannot be empty".to_owned(),
+                ));
+            }
+        }
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| PluginError::QuickJs("extension registry lock poisoned".to_owned()))?;
+        for tool in &tools {
+            if let Some(existing) = guard.tools.get(tool.tool_name.trim()) {
+                if existing.plugin_id != plugin_id {
+                    return Err(PluginError::DuplicateRegistration(format!(
+                        "tool `{}` belongs to plugin `{}`",
+                        tool.tool_name, existing.plugin_id
+                    )));
+                }
+            }
+        }
+        for cat in &catalogs {
+            if let Some(existing) = guard.catalogs.get(&cat.catalog_id) {
+                if existing.plugin_id != plugin_id {
+                    return Err(PluginError::DuplicateRegistration(format!(
+                        "catalog `{}` belongs to plugin `{}`",
+                        cat.catalog_id, existing.plugin_id
+                    )));
+                }
+            }
+        }
+        guard.tools.retain(|_, v| v.plugin_id != plugin_id);
+        guard.catalogs.retain(|_, v| v.plugin_id != plugin_id);
+        for tool in tools {
+            guard.tools.insert(tool.tool_name.trim().to_owned(), tool);
+        }
+        for cat in catalogs {
+            guard.catalogs.insert(cat.catalog_id.clone(), cat);
+        }
+        Ok(())
+    }
+
+    /// The plugin that registered the tool `name`, if any.
+    pub fn tool_plugin_id(&self, name: &str) -> Option<String> {
+        let guard = self.inner.read().ok()?;
+        guard.tools.get(name).map(|t| t.plugin_id.clone())
+    }
+
+    /// MCP definitions of the tools of plugins for which `include(plugin_id)` is true.
+    pub fn tools_where(&self, include: impl Fn(&str) -> bool) -> Vec<McpToolDefinition> {
+        let Ok(guard) = self.inner.read() else {
+            return Vec::new();
+        };
+        guard
+            .tools
+            .values()
+            .filter(|t| !is_forbidden_tool_name(&t.tool_name) && include(&t.plugin_id))
+            .map(PluginAgentToolSpec::to_mcp_definition)
+            .collect()
+    }
+
     /// Removes all catalogs, tools, and hooks belonging to `plugin_id` (used on hot-reload).
     pub fn unregister_plugin(&self, plugin_id: &str) -> Result<()> {
         let mut guard = self

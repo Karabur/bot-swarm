@@ -1026,6 +1026,16 @@ async fn load_chat_history(shared: &RuntimeShared, ctx: &SessionTurnContext) -> 
                         content: text,
                     })
                 }
+                // The user approved or rejected a change this session asked for.
+                "system"
+                    if ev.payload.get("event").and_then(|v| v.as_str())
+                        == Some(bs_core::CHANGE_RESOLVED_SESSION_EVENT) =>
+                {
+                    Some(ChatMessage {
+                        role: ChatRole::User,
+                        content: text,
+                    })
+                }
                 _ => None,
             }
         })
@@ -1037,6 +1047,20 @@ async fn load_chat_history(shared: &RuntimeShared, ctx: &SessionTurnContext) -> 
     {
         history.pop();
     }
+    // Providers expect user and assistant turns to alternate (a change request notice is a
+    // user message).
+    let history = history
+        .into_iter()
+        .fold(Vec::new(), |mut merged: Vec<ChatMessage>, message| {
+            match merged.last_mut() {
+                Some(last) if last.role == message.role => {
+                    last.content.push_str("\n\n");
+                    last.content.push_str(&message.content);
+                }
+                _ => merged.push(message),
+            }
+            merged
+        });
     let skip = history.len().saturating_sub(MAX_API_HISTORY);
     history.into_iter().skip(skip).collect()
 }

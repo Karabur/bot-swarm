@@ -181,6 +181,209 @@ fn locate_manifest_root(staging_dir: &Path) -> Result<PathBuf> {
     ))
 }
 
+/// Longest time a Git package fetch may take.
+pub const GIT_IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Most bytes a fetched Git package may hold (files of the checked-out tree).
+pub const MAX_GIT_PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Global `git` options for a package fetch, on top of
+/// [`bs_sandbox::HOST_GIT_HARDENING`] (no `core.fsmonitor`, no hooks):
+/// no `ext::`/`fd::` transports (they run commands), no submodules, no credential prompt
+/// on a terminal, and no LFS or other filters from the fetched tree.
+const GIT_IMPORT_HARDENING: &[&str] = &[
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "protocol.fd.allow=never",
+    "-c",
+    "protocol.file.allow=always",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "core.symlinks=false",
+    "-c",
+    "core.autocrlf=false",
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.required=false",
+    "-c",
+    "advice.detachedHead=false",
+];
+
+/// Checks that `url` names a Git repository Bot Swarm may fetch a package from:
+/// `https://`, `http://`, `ssh://`, `git://`, `file://`, `user@host:path`, or an absolute
+/// local path. Anything that could be read as a `git` option or a command transport is
+/// rejected.
+pub fn validate_git_source(url: &str) -> Result<()> {
+    let url = url.trim();
+    let bad = |why: &str| Err(PluginError::GitImport(format!("`{url}`: {why}")));
+    if url.is_empty() || url.len() > 2048 {
+        return bad("the repository URL is empty or too long");
+    }
+    if url.starts_with('-') {
+        return bad("a repository URL cannot start with `-`");
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return bad("the repository URL contains spaces or control characters");
+    }
+    if url.contains("::") {
+        return bad("transport helpers (`<transport>::<address>`) are not allowed");
+    }
+    let allowed_scheme = ["https://", "http://", "ssh://", "git://", "file://"]
+        .iter()
+        .any(|scheme| url.to_ascii_lowercase().starts_with(scheme));
+    let scp_like = !url.contains("://")
+        && url
+            .split_once(':')
+            .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'));
+    let local = url.starts_with('/');
+    if !(allowed_scheme || scp_like || local) {
+        return bad(
+            "use an https://, ssh://, git://, file:// or user@host:path URL, or an absolute path",
+        );
+    }
+    Ok(())
+}
+
+/// Checks a Git ref (tag, branch or commit) given for a package import.
+pub fn validate_git_ref(git_ref: &str) -> Result<()> {
+    let ok = !git_ref.is_empty()
+        && git_ref.len() <= 255
+        && !git_ref.starts_with('-')
+        && !git_ref.starts_with('/')
+        && !git_ref.contains("..")
+        && !git_ref.ends_with('/')
+        && !git_ref.ends_with(".lock")
+        && git_ref
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+    if ok {
+        Ok(())
+    } else {
+        Err(PluginError::GitImport(format!(
+            "`{git_ref}` is not a valid tag, branch or commit"
+        )))
+    }
+}
+
+/// Fetches `git_ref` (a tag, branch or commit) of the repository at `url` into `dest`, a new
+/// empty directory, and returns the commit that was checked out.
+///
+/// Runs `git` on the host (not in an agent sandbox) with hardened options
+/// ([`bs_sandbox::HOST_GIT_HARDENING`] plus no command transports, no submodules, no
+/// filters), no terminal prompts, and no system or global git config, so neither the fetched
+/// repository nor the user's config can run code. After the checkout the `.git` directory is
+/// removed. A tree with symbolic links, or over [`MAX_GIT_PACKAGE_BYTES`], is rejected.
+pub async fn clone_git_package(url: &str, git_ref: &str, dest: &Path) -> Result<String> {
+    validate_git_source(url)?;
+    validate_git_ref(git_ref)?;
+    fs::create_dir_all(dest)?;
+    if fs::read_dir(dest)?.next().is_some() {
+        return Err(PluginError::GitImport(
+            "the destination directory is not empty".to_owned(),
+        ));
+    }
+    let git = |args: &[&str]| {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.args(bs_sandbox::HOST_GIT_HARDENING)
+            .args(GIT_IMPORT_HARDENING)
+            .arg("-C")
+            .arg(dest)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ASKPASS", "/bin/false")
+            .env("SSH_ASKPASS", "/bin/false")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_EXEC_PATH")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    };
+    let run = |mut cmd: tokio::process::Command, what: &'static str| async move {
+        let output = tokio::time::timeout(GIT_IMPORT_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| PluginError::GitImport(format!("`git {what}` took too long")))?
+            .map_err(|err| PluginError::GitImport(format!("cannot run git: {err}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail: String = stderr.trim().chars().take(600).collect();
+            return Err(PluginError::GitImport(format!(
+                "`git {what}` failed: {detail}"
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+
+    run(git(&["init", "--quiet"]), "init").await?;
+    let url_arg = url.trim();
+    run(
+        git(&[
+            "fetch",
+            "--quiet",
+            "--depth=1",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--",
+            url_arg,
+            git_ref,
+        ]),
+        "fetch",
+    )
+    .await?;
+    run(
+        git(&["checkout", "--quiet", "--detach", "FETCH_HEAD"]),
+        "checkout",
+    )
+    .await?;
+    let commit = run(git(&["rev-parse", "HEAD"]), "rev-parse").await?;
+    fs::remove_dir_all(dest.join(".git"))?;
+    check_fetched_tree(dest)?;
+    Ok(commit)
+}
+
+/// Rejects symbolic links and trees over [`MAX_GIT_PACKAGE_BYTES`].
+fn check_fetched_tree(root: &Path) -> Result<()> {
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let meta = fs::symlink_metadata(entry.path())?;
+            if meta.file_type().is_symlink() {
+                return Err(PluginError::GitImport(format!(
+                    "the package contains a symbolic link (`{}`)",
+                    entry
+                        .path()
+                        .strip_prefix(root)
+                        .unwrap_or(&entry.path())
+                        .display()
+                )));
+            }
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+                if total > MAX_GIT_PACKAGE_BYTES {
+                    return Err(PluginError::GitImport(format!(
+                        "the package is larger than {MAX_GIT_PACKAGE_BYTES} bytes"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +449,34 @@ mod tests {
             "<h1>Hi</h1>"
         );
         Ok(())
+    }
+
+    #[test]
+    fn git_sources_and_refs_are_checked() {
+        for ok in [
+            "https://github.com/acme/skin.git",
+            "ssh://git@example.com/acme/skin.git",
+            "git@github.com:acme/skin.git",
+            "file:///srv/git/skin.git",
+            "/srv/git/skin.git",
+        ] {
+            assert!(validate_git_source(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "--upload-pack=touch /tmp/x",
+            "ext::sh -c touch% /tmp/pwned",
+            "fd::17",
+            "relative/path",
+            "https://example.com/a b",
+        ] {
+            assert!(validate_git_source(bad).is_err(), "{bad}");
+        }
+        for ok in ["v1.0.0", "main", "release/2", "0123abcd"] {
+            assert!(validate_git_ref(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "-x", "a..b", "/abs", "v1 0", "x.lock", "a;b"] {
+            assert!(validate_git_ref(bad).is_err(), "{bad}");
+        }
     }
 }

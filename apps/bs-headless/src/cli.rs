@@ -86,6 +86,8 @@ pub enum HeadlessCommand {
     /// Answer workflow steps that wait for approval: `workflow approvals | approve <session>
     /// <step> | deny <session> <step>`.
     Workflow(crate::workflow_cmd::WorkflowArgs),
+    /// Packages: `package export <id> <out.zip> | import-git <url> --ref <tag> | plugins`.
+    Package(crate::package_cmd::PackageArgs),
     /// Internal stdio-to-UDS MCP bridge spawned by CLI agent harnesses.
     InternalMcpStdio,
     /// Internal SUDO_ASKPASS client helper querying the ephemeral Core askpass socket.
@@ -425,6 +427,10 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
         HeadlessCommand::Workflow(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
             crate::workflow_cmd::run_workflow_command(&home, args.command).await
+        }
+        HeadlessCommand::Package(args) => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            crate::package_cmd::run_package_command(&home, args.command).await
         }
         HeadlessCommand::Integration(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;

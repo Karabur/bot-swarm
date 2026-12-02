@@ -454,6 +454,12 @@ pub trait CoreMcpBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Dynamic tools that `principal` may see and call (`T5.2`). Plugin tools are limited to
+    /// the sessions their manifest allows. Defaults to [`CoreMcpBackend::extra_tools`].
+    fn extra_tools_for(&self, _principal: &McpSessionPrincipal) -> Vec<McpToolDefinition> {
+        self.extra_tools()
+    }
+
     /// Dispatches a dynamic plugin tool registered via [`CoreMcpBackend::extra_tools`] (`T5.2`).
     fn call_extra_tool<'a>(
         &'a self,
@@ -777,7 +783,7 @@ pub fn list_tools_for_principal(
         .map(|name| (*name).to_owned())
         .collect();
 
-    for extra in backend.extra_tools() {
+    for extra in backend.extra_tools_for(principal) {
         if is_forbidden_tool_name(&extra.name) {
             tracing::warn!(tool = %extra.name, "filtered forbidden bot-spawning plugin tool");
             continue;
@@ -927,7 +933,10 @@ pub async fn dispatch_tool_call(
             backend.app_request_change(principal, args).await
         }
         other => {
-            let registered = backend.extra_tools().into_iter().any(|t| t.name == other);
+            let registered = backend
+                .extra_tools_for(principal)
+                .into_iter()
+                .any(|t| t.name == other);
             if !registered {
                 return Err(McpError::MethodNotFound(format!("unknown tool `{other}`")));
             }

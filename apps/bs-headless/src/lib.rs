@@ -6,6 +6,7 @@ pub mod cli;
 pub mod daemon;
 pub mod integration_cmd;
 pub mod logging;
+pub mod package_cmd;
 pub mod provider_cli;
 pub mod sandbox_cmd;
 pub mod secret_cmd;

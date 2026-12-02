@@ -303,6 +303,8 @@ pub enum PackageImportSource {
 /// Result of `package_import_zip`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
+// One value per import; boxing the larger variant would only complicate callers.
+#[allow(clippy::large_enum_variant)]
 pub enum PackageImportOutcome {
     /// Installed immediately (Core / trusted windows only).
     Installed {
@@ -318,6 +320,22 @@ pub enum PackageImportOutcome {
     },
     /// The archive failed validation; nothing was installed or queued.
     ValidationFailed { errors: Vec<String> },
+}
+
+/// Result of `package_export_zip`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageExportView {
+    pub package_id: String,
+    pub version: String,
+    /// Layer the exported copy came from (`local`, `installed` or `bundled`).
+    pub layer: String,
+    /// File written (trusted callers that passed `out_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_path: Option<String>,
+    /// The archive, base64 (callers that did not pass `out_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_base64: Option<String>,
+    pub size_bytes: u64,
 }
 
 /// Filters for the trusted audit log viewer.
@@ -1650,6 +1668,121 @@ async fn package_import_direct(
     Ok(installed_outcome(&manifest))
 }
 
+/// Imports a package from a Git repository (`FR-S11`): `git_ref` (tag, branch or commit) of
+/// `url` is fetched with hardened host `git` into a temp directory and queued as a
+/// `ChangeRequest` through [`bs_core::ApprovalGate::submit_git_import`]. Every caller, Core
+/// included, goes through the approval window: nothing is installed until the user approves.
+pub async fn package_import_git_as(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    url: &str,
+    git_ref: &str,
+) -> Result<PackageImportOutcome> {
+    let outcome = state
+        .approval_gate
+        .submit_git_import(url, git_ref, &caller.audit_actor())
+        .await?;
+    match outcome {
+        ChangeSubmissionOutcome::ValidationFailed { errors } => {
+            Ok(PackageImportOutcome::ValidationFailed { errors })
+        }
+        ChangeSubmissionOutcome::QueuedForApproval {
+            req_id,
+            permission_delta,
+            ..
+        } => {
+            let package_id = state
+                .db
+                .packages()
+                .get_change_request(&req_id)
+                .await?
+                .map(|r| r.target_package_id)
+                .unwrap_or_default();
+            Ok(PackageImportOutcome::QueuedForApproval {
+                req_id,
+                package_id,
+                permission_delta,
+            })
+        }
+    }
+}
+
+/// Exports the active copy of `package_id` (highest overlay layer) as a `.zip` that
+/// `package_import_zip` accepts (`FR-S11`).
+///
+/// Only Core and trusted windows may write a file (`out_path`, must end in `.zip`); other
+/// callers get the archive back as base64.
+pub async fn package_export_zip_as(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    package_id: &str,
+    out_path: Option<&Path>,
+) -> Result<PackageExportView> {
+    bs_plugins::validate_package_id(package_id)?;
+    let pkg = state.overlay.resolve(package_id)?.ok_or_else(|| {
+        DesktopError::NotFound(format!("package `{package_id}` is not installed"))
+    })?;
+    let layer = match pkg.layer {
+        PackageLayer::Local => "local",
+        PackageLayer::Installed => "installed",
+        PackageLayer::Bundled => "bundled",
+    }
+    .to_owned();
+    let view = |out_path: Option<String>, bytes_base64: Option<String>, size_bytes: u64| {
+        PackageExportView {
+            package_id: pkg.id.clone(),
+            version: pkg.manifest.version.to_string(),
+            layer: layer.clone(),
+            out_path,
+            bytes_base64,
+            size_bytes,
+        }
+    };
+    match out_path {
+        Some(out) => {
+            if !caller.may_install_packages_directly() {
+                // Only Bot Swarm's own windows may write an export file.
+                return Err(DesktopError::UntrustedWindowCaller {
+                    label: caller.audit_actor(),
+                });
+            }
+            if out.extension().and_then(|e| e.to_str()) != Some("zip") {
+                return Err(DesktopError::InvalidArgument(
+                    "the export file name must end in `.zip`".to_owned(),
+                ));
+            }
+            let src = pkg.path.clone();
+            let dst = out.to_path_buf();
+            tokio::task::spawn_blocking(move || bs_plugins::export_zip(&src, &dst))
+                .await
+                .map_err(|e| DesktopError::InvalidArgument(format!("export failed: {e}")))??;
+            let size = fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+            audit_best_effort(
+                state,
+                caller.audit_actor(),
+                "package.export",
+                package_id.to_owned(),
+                "allow",
+                serde_json::json!({ "out_path": out.display().to_string() }),
+            )
+            .await;
+            Ok(view(Some(out.display().to_string()), None, size))
+        }
+        None => {
+            let src = pkg.path.clone();
+            let bytes = tokio::task::spawn_blocking(move || bs_plugins::zip_dir_to_bytes(&src))
+                .await
+                .map_err(|e| DesktopError::InvalidArgument(format!("export failed: {e}")))??;
+            let size = bytes.len() as u64;
+            Ok(view(
+                None,
+                Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                size,
+            ))
+        }
+    }
+}
+
 pub async fn package_rollback_impl(
     state: &DesktopHostState,
     package_id: &str,
@@ -2148,6 +2281,31 @@ pub async fn package_import_zip(
         }
     };
     package_import_zip_as(state.inner(), &caller, source).await
+}
+
+/// Queues a Git package import for approval (`url`, `git_ref`: tag, branch or commit).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn package_import_git(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    url: String,
+    git_ref: String,
+) -> Result<PackageImportOutcome> {
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    package_import_git_as(state.inner(), &caller, &url, &git_ref).await
+}
+
+/// Exports a package as `.zip` (to `out_path` for trusted windows, else as base64).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn package_export_zip(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    package_id: String,
+    out_path: Option<String>,
+) -> Result<PackageExportView> {
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    let out = out_path.filter(|p| !p.trim().is_empty()).map(PathBuf::from);
+    package_export_zip_as(state.inner(), &caller, &package_id, out.as_deref()).await
 }
 
 #[tauri::command]

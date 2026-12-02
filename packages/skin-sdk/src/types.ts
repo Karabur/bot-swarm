@@ -413,6 +413,19 @@ export type PackageImportOutcome =
     }
   | { outcome: "validation_failed"; errors: string[] };
 
+/** Result of `package_export_zip`. */
+export interface PackageExportResult {
+  package_id: string;
+  version: string;
+  /** `local`, `installed` or `bundled`. */
+  layer: string;
+  /** Written file (trusted windows only). */
+  out_path?: string;
+  /** The `.zip` archive, base64. */
+  bytes_base64?: string;
+  size_bytes: number;
+}
+
 export type SettingFieldType =
   | "string"
   | "boolean"

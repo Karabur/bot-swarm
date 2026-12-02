@@ -339,7 +339,13 @@ impl DesktopHostState {
             Arc::clone(&world_hub),
             overlay.clone(),
         ));
-        let registry = Arc::new(ExtensionRegistry::new());
+        // The runtime's registry also holds the tools and catalogs of logic plugins.
+        let registry = Arc::new(
+            agent_runtime
+                .as_ref()
+                .map(|runtime| runtime.extension_registry())
+                .unwrap_or_else(ExtensionRegistry::new),
+        );
 
         // Restart recovery: requeue / fail sessions interrupted by the previous shutdown.
         match &agent_runtime {

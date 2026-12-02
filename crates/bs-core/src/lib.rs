@@ -16,8 +16,8 @@ pub mod world_hub;
 
 pub use approval_gate::{
     ApprovalGate, ApprovalResolution, ChangeSubmissionOutcome, ProposedFileChange,
-    ReloadNotification, UserApprovalDecision, DEFAULT_VERIFICATION_TIMEOUT_MS,
-    PACKAGE_IMPORT_RATIONALE_PREFIX, RESERVED_BUNDLED_PREFIX,
+    ReloadNotification, UserApprovalDecision, CHANGE_RESOLVED_SESSION_EVENT,
+    DEFAULT_VERIFICATION_TIMEOUT_MS, PACKAGE_IMPORT_RATIONALE_PREFIX, RESERVED_BUNDLED_PREFIX,
 };
 
 pub use context::{

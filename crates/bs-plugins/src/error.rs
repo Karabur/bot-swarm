@@ -26,6 +26,14 @@ pub enum PluginError {
     #[error("plugin execution timed out after {limit_ms} ms")]
     ExecutionTimeout { limit_ms: u64 },
 
+    /// QuickJS execution went over its configured heap limit.
+    #[error("plugin went over its memory limit of {limit_bytes} bytes")]
+    MemoryLimitExceeded { limit_bytes: usize },
+
+    /// A Git package source could not be fetched.
+    #[error("git import failed: {0}")]
+    GitImport(String),
+
     /// QuickJS runtime or evaluation failure.
     #[error("QuickJS error: {0}")]
     QuickJs(String),
