@@ -14,7 +14,7 @@ import type {
   SkinInfo,
   SkinReloadEvent,
   UpstreamPrRequest,
-  UpstreamPrResult,
+  UpstreamPrStatus,
   WorldDelta,
   WorldSession,
   WorldSnapshot,
@@ -355,13 +355,23 @@ export class SkinSdkClient {
     );
   }
 
+  /**
+   * Queues a PR of a local override for the user's approval. Core sanitizes it and opens the
+   * trusted approval window; nothing is sent until the user presses *Submit* there.
+   */
   package_submit_upstream_pr(
     args: UpstreamPrRequest,
-  ): Promise<UpstreamPrResult> {
-    return this.transport.invoke<UpstreamPrResult>(
-      "package_submit_upstream_pr",
-      { ...args },
-    );
+  ): Promise<UpstreamPrStatus> {
+    return this.transport.invoke<UpstreamPrStatus>("package_submit_upstream_pr", {
+      input: { ...args },
+    });
+  }
+
+  /** State of a queued PR (no content, no token). */
+  package_upstream_pr_status(requestId: string): Promise<UpstreamPrStatus> {
+    return this.transport.invoke<UpstreamPrStatus>("package_upstream_pr_status", {
+      requestId,
+    });
   }
 
   /**

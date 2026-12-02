@@ -16,6 +16,7 @@ pub mod ssh_keys_commands;
 pub mod state;
 pub mod tray;
 pub mod trusted_ui;
+pub mod upstream_pr_commands;
 pub mod window_manager;
 pub mod workflow_approval_commands;
 
@@ -335,7 +336,10 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::package_export_zip,
             ipc_commands::package_rollback,
             ipc_commands::package_graduate_override,
-            ipc_commands::package_submit_upstream_pr,
+            upstream_pr_commands::package_submit_upstream_pr,
+            upstream_pr_commands::package_upstream_pr_status,
+            upstream_pr_commands::upstream_prs_pending,
+            upstream_pr_commands::upstream_pr_resolve,
             ipc_commands::approval_list_pending,
             ipc_commands::approval_resolve,
             ipc_commands::config_trust_list_pending,

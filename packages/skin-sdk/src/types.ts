@@ -483,13 +483,22 @@ export interface UpstreamPrRequest {
   body: string;
 }
 
-export interface UpstreamPrResult {
-  fork_owner: string;
-  branch_name: string;
-  commit_sha: string;
-  pr_number: number;
-  pr_url: string;
-}
+/**
+ * State of an upstream PR request. A skin can only queue a PR; the user submits or discards it
+ * in the trusted approval window, and Core uses the stored GitHub token. A skin never sees the
+ * token or the content sent.
+ */
+export type UpstreamPrStatus = {
+  request_id: string;
+  package_id: string;
+  file_count: number;
+  redaction_count: number;
+} & (
+  | { state: "awaiting_approval" }
+  | { state: "submitted"; pr_number: number; pr_url: string }
+  | { state: "failed"; error: string }
+  | { state: "discarded" }
+);
 
 export interface SkinInfo {
   id: string;

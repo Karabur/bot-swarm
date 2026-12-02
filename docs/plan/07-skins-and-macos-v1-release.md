@@ -78,6 +78,8 @@
 
 ## Task `T7.5`: macOS `.app` Packaging, Signing Entitlements, & Updater Config (`apps/bs-desktop`)
 
+> **Decision (2026-12-02).** Builds stay ad-hoc signed (`codesign --sign -`) with the local live update for now. Developer ID signing, notarization and `tauri-plugin-updater` wait until there is an Apple Developer ID.
+
 - **Depends On:** `T7.4`
 - **Files to Create:**
   - `apps/bs-desktop/entitlements.plist`

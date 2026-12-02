@@ -18,12 +18,11 @@ use bs_core::{
     GroupChatRouteOutcome, RegisteredProject, SenderKind, UserApprovalDecision,
     RESERVED_BUNDLED_PREFIX,
 };
-use bs_plugins::overlay::{collect_relative_files, compute_dir_tree_hash};
+use bs_plugins::overlay::collect_relative_files;
 use bs_plugins::{
     check_upgrade_status, import_zip, retire_local_override, scan_workflows_in_dirs,
-    CatalogDescriptor, CatalogItem, DiffSanitizer, ExtensionKind, ExtensionManifest,
-    GitHubPrClient, PackageLayer, PermissionDelta, RedactionFinding, SettingFieldSchema,
-    UpgradeStatus, UpstreamPrRequest, UpstreamPrResult,
+    CatalogDescriptor, CatalogItem, DiffSanitizer, ExtensionKind, ExtensionManifest, PackageLayer,
+    PermissionDelta, RedactionFinding, SettingFieldSchema, UpgradeStatus, UpstreamPrRequest,
 };
 use bs_proto::{
     BotId, BotManifest, BotState, ChangeReqId, ContextMountSpec, ProjectId, ProjectManifest,
@@ -421,17 +420,13 @@ pub struct UpstreamPrSubmitInput {
     pub branch_name: String,
     pub title: String,
     pub body: String,
-    #[serde(default)]
-    pub github_access_token: Option<String>,
-    #[serde(default)]
-    pub dry_run: bool,
 }
 
+/// A sanitized PR, ready for the user's review. Never sent from here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UpstreamPrSubmitOutput {
+pub struct PreparedUpstreamPr {
     pub sanitized_request: UpstreamPrRequest,
     pub redactions: Vec<RedactionFinding>,
-    pub pr_result: Option<UpstreamPrResult>,
 }
 
 // ============================================================================
@@ -1800,10 +1795,12 @@ pub fn package_graduate_override_impl(state: &DesktopHostState, package_id: &str
     Ok(())
 }
 
-pub async fn package_submit_upstream_pr_impl(
+/// Sanitizes a local override into a PR request (secrets, keys, e-mail addresses and home
+/// paths removed). Sends nothing: only the trusted approval window may submit it.
+pub async fn prepare_upstream_pr(
     state: &DesktopHostState,
     input: UpstreamPrSubmitInput,
-) -> Result<UpstreamPrSubmitOutput> {
+) -> Result<PreparedUpstreamPr> {
     let local_pkg = state
         .overlay
         .resolve_in_layer(PackageLayer::Local, &input.package_id)?
@@ -1847,27 +1844,9 @@ pub async fn package_submit_upstream_pr_impl(
         files: sanitized_files,
     };
 
-    let pr_result = if !input.dry_run {
-        if let Some(token) = input.github_access_token.filter(|t| !t.trim().is_empty()) {
-            let client = GitHubPrClient::new()?;
-            Some(
-                client
-                    .submit_pr_over_https(&token, &sanitized_request)
-                    .await?,
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let _ = compute_dir_tree_hash(&local_pkg.path);
-
-    Ok(UpstreamPrSubmitOutput {
+    Ok(PreparedUpstreamPr {
         sanitized_request,
         redactions: all_redactions,
-        pr_result,
     })
 }
 
@@ -2329,14 +2308,6 @@ pub async fn package_graduate_override(
     package_id: String,
 ) -> Result<()> {
     package_graduate_override_impl(state.inner(), &package_id)
-}
-
-#[tauri::command]
-pub async fn package_submit_upstream_pr(
-    state: State<'_, DesktopHostState>,
-    input: UpstreamPrSubmitInput,
-) -> Result<UpstreamPrSubmitOutput> {
-    package_submit_upstream_pr_impl(state.inner(), input).await
 }
 
 #[tauri::command]

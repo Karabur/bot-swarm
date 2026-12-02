@@ -53,4 +53,5 @@ objc2-local-authentication.workspace = true
 block2.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 tempfile.workspace = true

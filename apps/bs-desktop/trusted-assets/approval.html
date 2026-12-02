@@ -206,6 +206,7 @@
 
   <main id="queue"><div class="empty">Loading pending approvals...</div></main>
   <section id="workflow-approvals"></section>
+  <section id="upstream-prs"></section>
   <section id="config-trust"></section>
 
   <script>
@@ -454,8 +455,82 @@
       }
     }
 
+    async function resolvePr(item, submit, errEl, buttons) {
+      buttons.forEach((b) => { b.disabled = true; });
+      errEl.textContent = submit ? "Submitting…" : "";
+      try {
+        const status = await invoke("upstream_pr_resolve", { requestId: item.request_id, submit });
+        if (status.state === "failed") {
+          errEl.textContent = "Not submitted: " + status.error;
+          return;
+        }
+        await loadUpstreamPrs();
+      } catch (err) {
+        errEl.textContent = "Error: " + String(err);
+        buttons.forEach((b) => { b.disabled = false; });
+      }
+    }
+
+    function renderPrItem(item) {
+      const req = item.request;
+      const card = el("section", "card");
+      const meta = el("div", "meta");
+      const fields = [
+        ["Package", item.package_id],
+        ["Upstream", req.upstream_owner + "/" + req.upstream_repo + " (" + req.base_branch + ")"],
+        ["Branch", req.branch_name],
+        ["Title", req.title],
+        ["Files", String(req.files.length)],
+        ["Redacted", String(item.redactions.length)],
+      ];
+      for (const [k, v] of fields) {
+        const d = el("div");
+        d.appendChild(el("strong", null, k + ": "));
+        d.appendChild(document.createTextNode(String(v ?? "")));
+        meta.appendChild(d);
+      }
+      card.appendChild(meta);
+      const hint = el("div", null, "This is published on GitHub under your account. Everything below is "
+        + "exactly what is sent; secrets, keys, e-mail addresses and home paths were replaced.");
+      hint.style.cssText = "font-size:12px;color:var(--muted);margin-bottom:6px;";
+      card.appendChild(hint);
+      card.appendChild(el("pre", "config", req.body));
+      for (const [path, content] of req.files) {
+        const details = el("details");
+        details.appendChild(el("summary", null, path));
+        details.appendChild(el("pre", "config", content));
+        card.appendChild(details);
+      }
+      const errEl = el("div", "cfg-error");
+      card.appendChild(errEl);
+      const actions = el("div", "actions");
+      const discard = el("button", "reject", "Discard");
+      const submit = el("button", "approve", "Submit pull request");
+      const buttons = [discard, submit];
+      discard.addEventListener("click", () => resolvePr(item, false, errEl, buttons));
+      submit.addEventListener("click", () => resolvePr(item, true, errEl, buttons));
+      actions.appendChild(discard);
+      actions.appendChild(submit);
+      card.appendChild(actions);
+      return card;
+    }
+
+    async function loadUpstreamPrs() {
+      const root = document.getElementById("upstream-prs");
+      if (!invoke) return;
+      try {
+        const items = await invoke("upstream_prs_pending");
+        root.replaceChildren();
+        if (!items || items.length === 0) return;
+        root.appendChild(el("h3", "section", "Pull requests waiting for your approval"));
+        for (const item of items) root.appendChild(renderPrItem(item));
+      } catch (err) {
+        root.replaceChildren(el("div", "cfg-error", "Error loading pull requests: " + String(err)));
+      }
+    }
+
     async function loadAll() {
-      await Promise.all([loadQueue(), loadWorkflowApprovals(), loadConfigTrust()]);
+      await Promise.all([loadQueue(), loadWorkflowApprovals(), loadUpstreamPrs(), loadConfigTrust()]);
     }
 
     window.resolveReq = resolveReq;

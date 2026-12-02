@@ -150,6 +150,8 @@
 
 ## Task `T5.6`: Non-Blocking `diffy` 3-Way Merge, Override Graduation, Secret Sanitizer, & Zero-Git Upstream PRs (`crates/bs-plugins`)
 
+> **Status (2026-12-02).** Upstream PRs need the user's approval (decided 2026-12-02). A skin calls `package_submit_upstream_pr` without any token: Core sanitizes the local override (`DiffSanitizer`: stored secrets, API keys, PEM keys, e-mail addresses, home paths) and queues the request in memory. The trusted approval window opens and shows the target, title, body, every sanitized file and the redaction count, with *Submit pull request* / *Discard*. Only *Submit* reads a token: the GitHub token stored for all Bots (`github.token.global`), else the user's `gh` login. The skin follows the state with `package_upstream_pr_status` (no content, no token). Each decision writes a `package.upstream_pr` audit row. Queued requests do not survive a restart. The GitHub device flow is not used. `preview_three_way_merge` and the graduation event are still not wired.
+
 - **Depends On:** `T2.2`, `T5.4`
 - **Files to Create:**
   - `crates/bs-plugins/src/reconcile.rs`

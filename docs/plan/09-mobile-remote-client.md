@@ -5,6 +5,8 @@
 > **Satisfies:** `FR-U1` (Mobile remote UI only, no custom skins), `SEC-S3`, `SEC-S4`, `RES-3` (Mobile custom-logic reflection).
 > **Explicit Non-Goals (Per `POST-4`, `POST-5`):** Do **not** build a custom skin loader/engine or background APNs/FCM push notification infrastructure in Mobile v1. Keep the mobile app maximally straightforward and low-effort to ship and maintain.
 
+> **Decision (2026-12-02).** Native mobile work is postponed: no iOS/Android project, no hardware-backed keys, no Face ID / BiometricPrompt gate yet. The TypeScript client and its tests stay maintained.
+
 ---
 
 ## Task `T9.1`: Minimal Mobile App Scaffold, Hardware-Backed Identity, & QR Pairing (`apps/bs-mobile`)

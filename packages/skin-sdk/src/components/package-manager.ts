@@ -1,5 +1,5 @@
 import { BsElement } from "../base-element.js";
-import type { PackageSummary, UpstreamPrResult } from "../types.js";
+import type { PackageSummary, UpstreamPrStatus } from "../types.js";
 import { clearElement, el } from "../utils/dom.js";
 
 const EXTRA_CSS = `
@@ -36,7 +36,8 @@ export class BsPackageManager extends BsElement {
     title: "",
     body: "",
   };
-  private prResult: UpstreamPrResult | null = null;
+  private prStatus: UpstreamPrStatus | null = null;
+  private prPoll: ReturnType<typeof setTimeout> | null = null;
   private statusMsg: string | null = null;
   private errorMsg: string | null = null;
 
@@ -134,17 +135,54 @@ export class BsPackageManager extends BsElement {
     this.errorMsg = null;
     this.statusMsg = null;
     try {
-      const result = await this.client.package_submit_upstream_pr({
+      const status = await this.client.package_submit_upstream_pr({
         package_id: this.prTargetId,
         ...this.prFields,
       });
-      this.prResult = result;
-      this.statusMsg = `Opened PR #${result.pr_number}: ${result.pr_url}`;
       this.prTargetId = null;
+      this.showPrStatus(status);
     } catch (err) {
       this.errorMsg = err instanceof Error ? err.message : String(err);
     }
     this.render();
+  }
+
+  /** Shows the state of the queued PR and follows it until the user decides. */
+  private showPrStatus(status: UpstreamPrStatus): void {
+    this.prStatus = status;
+    switch (status.state) {
+      case "awaiting_approval":
+        this.statusMsg =
+          `Pull request for ${status.package_id} waits for your approval in the approval ` +
+          `window (${status.file_count} files, ${status.redaction_count} redactions).`;
+        this.schedulePrPoll(status.request_id);
+        break;
+      case "submitted":
+        this.statusMsg = `Opened PR #${status.pr_number}: ${status.pr_url}`;
+        break;
+      case "failed":
+        this.errorMsg = `The pull request was not submitted: ${status.error}`;
+        break;
+      case "discarded":
+        this.statusMsg = `The pull request for ${status.package_id} was discarded.`;
+        break;
+    }
+  }
+
+  private schedulePrPoll(requestId: string): void {
+    if (this.prPoll) clearTimeout(this.prPoll);
+    this.prPoll = setTimeout(() => {
+      this.prPoll = null;
+      void this.client
+        .package_upstream_pr_status(requestId)
+        .then((status) => {
+          this.showPrStatus(status);
+          this.render();
+        })
+        .catch(() => {
+          // The request is gone (the app restarted); stop following it.
+        });
+    }, 3000);
   }
 
   protected render(): void {

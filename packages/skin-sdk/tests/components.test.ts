@@ -629,9 +629,18 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
       package_id: "skin-classic-dashboard",
     }));
     transport.onInvoke("package_submit_upstream_pr", () => ({
-      fork_owner: "alice",
-      branch_name: "contrib/skin-classic-dashboard",
-      commit_sha: "deadbeef",
+      request_id: "req_1",
+      package_id: "skin-classic-dashboard",
+      file_count: 3,
+      redaction_count: 1,
+      state: "awaiting_approval",
+    }));
+    transport.onInvoke("package_upstream_pr_status", () => ({
+      request_id: "req_1",
+      package_id: "skin-classic-dashboard",
+      file_count: 3,
+      redaction_count: 1,
+      state: "submitted",
       pr_number: 17,
       pr_url: "https://github.com/bot-swarm/packages/pull/17",
     }));
@@ -708,6 +717,21 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
         transport.calls.some((c) => c.cmd === "package_submit_upstream_pr"),
       ).toBe(true);
     });
+    // The skin sends the request under `input` and never a token.
+    const submit = transport.calls.find((c) => c.cmd === "package_submit_upstream_pr");
+    const sent = JSON.stringify(submit?.args ?? {});
+    expect(sent).toContain('"input"');
+    expect(sent).not.toContain("token");
+    await vi.waitFor(() => {
+      expect(pkgMgr.shadowRoot?.textContent ?? "").toContain("waits for your approval");
+    });
+    // After the user submits in the approval window, the skin shows the PR.
+    await vi.waitFor(
+      () => {
+        expect(pkgMgr.shadowRoot?.textContent ?? "").toContain("Opened PR #17");
+      },
+      { timeout: 5000 },
+    );
   });
 
   it("supports <bs-active-sessions-rail>, group chat mode, and remaining SkinSdkClient IPC methods", async () => {

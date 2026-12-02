@@ -9,10 +9,10 @@ use bs_desktop::hit_test::{point_in_polygon, should_ignore_cursor};
 use bs_desktop::ipc_commands::{
     approval_list_pending_impl, approval_resolve_impl, bot_read_workspace_impl,
     bot_save_workspace_impl, chat_send_message_impl, ensure_trusted_approval_caller,
-    package_rollback_impl, package_submit_upstream_pr_impl, plugin_get_settings_impl,
-    plugin_save_settings_impl, project_save_manifest_impl, session_spawn_task_impl,
-    skin_activate_impl, skin_list_available_impl, skin_set_hit_regions_impl,
-    world_get_snapshot_impl, UpstreamPrSubmitInput,
+    package_rollback_impl, plugin_get_settings_impl, plugin_save_settings_impl,
+    prepare_upstream_pr, project_save_manifest_impl, session_spawn_task_impl, skin_activate_impl,
+    skin_list_available_impl, skin_set_hit_regions_impl, world_get_snapshot_impl,
+    UpstreamPrSubmitInput,
 };
 use bs_desktop::skin_protocol::{
     error_to_http_response, resolve_skin_request_for_window, resolve_skin_uri,
@@ -386,7 +386,8 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
     let skins = skin_list_available_impl(&state)?;
     assert!(skins.iter().any(|s| s.id == "custom-skin"));
 
-    let pr_out = package_submit_upstream_pr_impl(
+    // Sanitizing sends nothing; only the approval window submits (see tests/upstream_pr.rs).
+    let pr_out = prepare_upstream_pr(
         &state,
         UpstreamPrSubmitInput {
             package_id: "custom-skin".to_owned(),
@@ -396,8 +397,6 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
             branch_name: "fix/custom-skin".to_owned(),
             title: "Update by alice@example.com".to_owned(),
             body: "Local path /Users/alice/dev/".to_owned(),
-            github_access_token: None,
-            dry_run: true,
         },
     )
     .await?;
