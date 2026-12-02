@@ -68,6 +68,8 @@ pub enum HeadlessCommand {
     /// in the encrypted vault (unseal it first) and given only to sandboxed agents.
     #[command(subcommand)]
     Provider(ProviderCommand),
+    /// Review or edit the sandbox deny list: `sandbox list | deny <path> | allow <path>`.
+    Sandbox(crate::sandbox_cmd::SandboxArgs),
     /// Internal stdio-to-UDS MCP bridge spawned by CLI agent harnesses.
     InternalMcpStdio,
     /// Internal SUDO_ASKPASS client helper querying the ephemeral Core askpass socket.
@@ -400,6 +402,10 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
                 provider_cli::provider_logout(&home, &provider).await
             }
         },
+        HeadlessCommand::Sandbox(args) => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            crate::sandbox_cmd::run_sandbox_command(&home, args.command).await
+        }
         HeadlessCommand::InternalMcpStdio => {
             bs_mcp::run_stdio_to_uds_bridge_from_env()
                 .await

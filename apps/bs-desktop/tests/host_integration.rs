@@ -292,6 +292,7 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
             max_concurrent_sessions: 4,
             triggers: Vec::new(),
             allowed_secrets: Vec::new(),
+            cli_mode: None,
         },
         "# Soul".to_owned(),
         "# Agents".to_owned(),

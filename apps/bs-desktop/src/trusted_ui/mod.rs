@@ -3,6 +3,7 @@
 pub mod approval_window;
 pub mod palette_window;
 pub mod providers_window;
+pub mod settings_window;
 pub mod touchid_macos;
 
 use crate::error::{DesktopError, Result};
@@ -14,6 +15,8 @@ pub const TRUSTED_WINDOW_APPROVAL: &str = "core-approval";
 pub const TRUSTED_WINDOW_PALETTE: &str = "core-palette";
 /// Trusted window label for the Core Audit Log viewer.
 pub const TRUSTED_WINDOW_AUDIT: &str = "core-audit";
+/// Trusted window label for Core Settings (sandbox deny list, CLI run mode).
+pub const TRUSTED_WINDOW_SETTINGS: &str = "core-settings";
 
 /// Trusted window label for the Core Providers & Sign-in window.
 pub const TRUSTED_WINDOW_PROVIDERS: &str = "core-providers";
@@ -26,6 +29,9 @@ pub const PALETTE_HTML: &str = include_str!("../../trusted-assets/palette.html")
 /// Compiled-in audit log viewer HTML (never overridable by `packages/local/`).
 pub const AUDIT_HTML: &str = include_str!("../../trusted-assets/audit.html");
 
+/// Compiled-in Settings HTML (never overridable by `packages/local/`).
+pub const SETTINGS_HTML: &str = include_str!("../../trusted-assets/settings.html");
+
 /// Compiled-in Providers & Sign-in HTML (never overridable by `packages/local/`).
 pub const PROVIDERS_HTML: &str = include_str!("../../trusted-assets/providers.html");
 
@@ -37,6 +43,7 @@ pub fn is_trusted_window_label(label: &str) -> bool {
             | TRUSTED_WINDOW_PALETTE
             | TRUSTED_WINDOW_AUDIT
             | TRUSTED_WINDOW_PROVIDERS
+            | TRUSTED_WINDOW_SETTINGS
     )
 }
 
@@ -70,11 +77,18 @@ pub fn resolve_trusted_asset(rel_path: &str, window_label: &str) -> Result<SkinA
             csp: TRUSTED_CORE_CSP,
             body: PROVIDERS_HTML.as_bytes().to_vec(),
         }),
+        (TRUSTED_WINDOW_SETTINGS, "" | "index.html" | "settings.html") => Ok(SkinAssetResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            csp: TRUSTED_CORE_CSP,
+            body: SETTINGS_HTML.as_bytes().to_vec(),
+        }),
         (
             TRUSTED_WINDOW_APPROVAL
             | TRUSTED_WINDOW_PALETTE
             | TRUSTED_WINDOW_AUDIT
-            | TRUSTED_WINDOW_PROVIDERS,
+            | TRUSTED_WINDOW_PROVIDERS
+            | TRUSTED_WINDOW_SETTINGS,
             other,
         ) => Err(DesktopError::NotFound(format!(
             "trusted core asset `{other}` not found"
@@ -128,6 +142,16 @@ mod tests {
         let err = resolve_trusted_asset("providers.html", TRUSTED_WINDOW_AUDIT)
             .expect_err("each trusted window only loads its own page");
         assert!(matches!(err, DesktopError::NotFound(_)));
+        let settings = resolve_trusted_asset("settings.html", TRUSTED_WINDOW_SETTINGS)
+            .expect("core-settings must load embedded settings.html");
+        let settings_html = String::from_utf8_lossy(&settings.body);
+        assert!(settings_html.contains("sandbox_settings_get"));
+        assert!(!settings_html.contains("http://") && !settings_html.contains("https://"));
+        for label in ["main-skin", TRUSTED_WINDOW_AUDIT, TRUSTED_WINDOW_APPROVAL] {
+            assert!(resolve_trusted_asset("settings.html", label)
+                .map(|a| a.body != settings.body)
+                .unwrap_or(true));
+        }
 
         let approval_html = String::from_utf8_lossy(&approval.body);
         assert!(approval_html.contains("config_trust_list_pending"));

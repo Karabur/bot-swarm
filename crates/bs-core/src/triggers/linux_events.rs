@@ -432,6 +432,7 @@ mod tests {
                 },
             ],
             allowed_secrets: Vec::new(),
+            cli_mode: None,
         };
         engine.register_trusted_manifest(Some(proj_id), bot_id, &manifest);
 

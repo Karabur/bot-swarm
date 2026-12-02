@@ -8,6 +8,7 @@ pub mod error;
 pub mod hit_test;
 pub mod ipc_commands;
 pub mod live_update;
+pub mod settings_commands;
 pub mod skin_protocol;
 pub mod state;
 pub mod tray;
@@ -191,6 +192,7 @@ async fn bootstrap_first_run_workspace(state: &DesktopHostState) {
             max_concurrent_sessions: 4,
             triggers: Vec::new(),
             allowed_secrets: Vec::new(),
+            cli_mode: None,
         },
         "# Main Coordinator\n\nKeep interactive chat responsive and spin off focused parallel tasks when needed.\n".to_owned(),
         "# Operating Guidelines\n\n1. Distill crisp task briefs.\n2. Keep project state in the project workspace.\n".to_owned(),
@@ -209,6 +211,7 @@ async fn bootstrap_first_run_workspace(state: &DesktopHostState) {
             max_concurrent_sessions: 2,
             triggers: Vec::new(),
             allowed_secrets: Vec::new(),
+            cli_mode: None,
         },
         "# Code Reviewer\n\nVerify invariants, sandboxing, and test coverage.\n".to_owned(),
         "# Operating Guidelines\n\nCheck diffs carefully before recommending merge.\n".to_owned(),
@@ -310,6 +313,12 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::providers_sign_out,
             ipc_commands::providers_open_url,
             ipc_commands::providers_open_window,
+            settings_commands::settings_open_window,
+            settings_commands::sandbox_settings_get,
+            settings_commands::sandbox_deny_add,
+            settings_commands::sandbox_deny_remove,
+            settings_commands::sandbox_check_path,
+            settings_commands::sandbox_set_cli_mode,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main-skin" {

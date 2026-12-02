@@ -183,3 +183,40 @@ pub fn parse_ndjson_line(line: &str, state: &mut CliParseState) -> Result<Vec<Ha
 
     Ok(events)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bs_mcp::McpSessionPrincipal;
+    use bs_proto::{NodeId, SessionId, SessionKind, TriggerProvenance};
+
+    fn request(skip_permission_prompts: bool, resume: Option<&str>) -> TurnRequest {
+        let principal = McpSessionPrincipal {
+            node_id: NodeId::new("node_test"),
+            project_id: None,
+            bot_id: None,
+            session_id: SessionId::new_ulid(),
+            session_kind: SessionKind::Chat,
+            trigger_provenance: TriggerProvenance::UserInteractive,
+        };
+        let mut req = TurnRequest::new(principal, "cli:agy", "/tmp/ws", "hello");
+        req.skip_permission_prompts = skip_permission_prompts;
+        req.external_session_id = resume.map(ToOwned::to_owned);
+        req
+    }
+
+    #[test]
+    fn full_access_skips_agy_permission_prompts_only_when_requested() {
+        let mcp = Path::new("/tmp/m.json");
+        let full = build_agy_args(&request(true, Some("conv_1")), mcp);
+        assert!(full.iter().any(|a| a == "--dangerously-skip-permissions"));
+        // agy's own terminal sandbox would nest inside the kernel sandbox; never enable it.
+        assert!(!full.iter().any(|a| a == "--sandbox"));
+        assert!(full.windows(2).any(|w| w == ["--conversation", "conv_1"]));
+
+        let default_mode = build_agy_args(&request(false, None), mcp);
+        assert!(!default_mode
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions" || a == "--sandbox"));
+    }
+}

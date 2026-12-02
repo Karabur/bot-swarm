@@ -44,6 +44,7 @@ fn sample_bot_manifest(name: &str) -> BotManifest {
             },
         }],
         allowed_secrets: vec!["github_token".to_owned()],
+        cli_mode: None,
     }
 }
 
@@ -83,7 +84,7 @@ async fn migrations_are_idempotent_and_configure_wal_and_foreign_keys() -> Resul
 
     assert_eq!(journal_mode.to_lowercase(), "wal");
     assert_eq!(foreign_keys, 1);
-    assert_eq!(migration_versions, vec![1, 2]);
+    assert_eq!(migration_versions, vec![1, 2, 3]);
 
     for expected in [
         "schema_migrations",
@@ -103,6 +104,8 @@ async fn migrations_are_idempotent_and_configure_wal_and_foreign_keys() -> Resul
         "audit_logs",
         "paired_peers",
         "consumed_signed_approvals",
+        "sandbox_deny_paths",
+        "sandbox_settings",
     ] {
         assert!(tables.contains(expected), "missing table {expected}");
     }
@@ -177,7 +180,7 @@ async fn legacy_ensure_table_database_migrates_to_version_2() -> Result<()> {
         })
         .await?;
 
-    assert_eq!(versions, vec![1, 2]);
+    assert_eq!(versions, vec![1, 2, 3]);
     assert_eq!(peers, 1, "existing paired peer must survive the upgrade");
     assert_eq!(approvals, 1, "existing consumed approval must survive");
     assert_eq!(index_count, 1);
@@ -207,7 +210,7 @@ async fn ensure_migrated_creates_federation_tables_on_unmigrated_handle() -> Res
             Ok(versions)
         })
         .await?;
-    assert_eq!(versions, vec![1, 2]);
+    assert_eq!(versions, vec![1, 2, 3]);
     Ok(())
 }
 

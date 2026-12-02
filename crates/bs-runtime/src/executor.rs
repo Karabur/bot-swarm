@@ -313,6 +313,17 @@ async fn plan_turn(
             &workspace_root,
         )
         .await?;
+        // User deny list (read fresh every turn) and the CLI run mode (full access by default,
+        // only inside the kernel sandbox).
+        crate::sandbox_policy::apply_to_cli_turn(
+            shared,
+            &mut request,
+            bot.as_ref().map(|b| &b.manifest),
+            bot_workspace.as_deref(),
+            &workspace_root,
+        )
+        .await
+        .map_err(Blocked)?;
         return Ok(TurnPlan {
             harness,
             runner,
@@ -522,9 +533,6 @@ async fn plan_cli(
                 .map_err(|e| Blocked(format!("Could not prepare output scrubbing: {e}")))?;
             runner = runner.with_extra_scrubber(Arc::new(extra));
         }
-        // The CLI runs inside the kernel sandbox (fail closed above), which is the security
-        // boundary for headless turns that cannot answer permission prompts.
-        request.skip_permission_prompts = true;
         Arc::new(runner)
     };
 

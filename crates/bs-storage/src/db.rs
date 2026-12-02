@@ -2,7 +2,8 @@
 
 use crate::error::{Result, StorageError};
 use crate::repos::{
-    AuditRepo, BotsRepo, GroupChatRepo, PackagesRepo, ProjectsRepo, SessionsRepo, WorkflowsRepo,
+    AuditRepo, BotsRepo, GroupChatRepo, PackagesRepo, ProjectsRepo, SandboxPolicyRepo,
+    SessionsRepo, WorkflowsRepo,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags};
@@ -16,6 +17,7 @@ use tracing::debug;
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/001_initial.sql")),
     (2, include_str!("migrations/002_federation.sql")),
+    (3, include_str!("migrations/003_sandbox_policy.sql")),
 ];
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -228,6 +230,11 @@ impl StorageDb {
     /// Returns a handle to the `audit_logs` repository.
     pub fn audit(&self) -> AuditRepo {
         AuditRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the sandbox deny-list and sandbox-settings repository.
+    pub fn sandbox_policy(&self) -> SandboxPolicyRepo {
+        SandboxPolicyRepo::new(self.clone())
     }
 }
 

@@ -775,8 +775,11 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     await client.package_import_zip({ filename: "custom.zip", bytes_base64: "UEs=" });
     await client.package_rollback({ package_id: "skin-classic-dashboard" });
     await client.providers_open_window();
+    await client.settings_open_window();
+    expect(transport.calls.find((c) => c.cmd === "settings_open_window")?.args).toBeUndefined();
     expect(transport.calls.map((c) => c.cmd)).toEqual(
       expect.arrayContaining([
+        "settings_open_window",
         "skin_set_hit_regions",
         "skin_list_available",
         "skin_activate",

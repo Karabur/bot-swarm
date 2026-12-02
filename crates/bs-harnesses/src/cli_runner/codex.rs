@@ -16,6 +16,15 @@ pub fn build_codex_args(req: &TurnRequest, _mcp_config_path: &Path) -> Vec<Strin
         req.workspace_root.to_string_lossy().into_owned(),
     ];
 
+    // Full access inside the kernel sandbox. `codex exec` never asks for approval, but its own
+    // sandbox (`sandbox-exec` on macOS, Landlock on Linux) cannot nest inside nono/Seatbelt, so
+    // every shell command would fail; the outer kernel sandbox is the boundary instead. This
+    // flag disables both codex's approvals and its inner sandbox ("intended solely for running
+    // in environments that are externally sandboxed").
+    if req.skip_permission_prompts {
+        args.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
+    }
+
     if let Some(ref ext_id) = req.external_session_id {
         if !ext_id.trim().is_empty() {
             args.push("resume".to_owned());
@@ -160,4 +169,48 @@ pub fn parse_ndjson_line(line: &str, state: &mut CliParseState) -> Result<Vec<Ha
     }
 
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bs_mcp::McpSessionPrincipal;
+    use bs_proto::{NodeId, SessionId, SessionKind, TriggerProvenance};
+
+    fn request(skip_permission_prompts: bool, resume: Option<&str>) -> TurnRequest {
+        let principal = McpSessionPrincipal {
+            node_id: NodeId::new("node_test"),
+            project_id: None,
+            bot_id: None,
+            session_id: SessionId::new_ulid(),
+            session_kind: SessionKind::Chat,
+            trigger_provenance: TriggerProvenance::UserInteractive,
+        };
+        let mut req = TurnRequest::new(principal, "cli:codex", "/tmp/ws", "hello");
+        req.skip_permission_prompts = skip_permission_prompts;
+        req.external_session_id = resume.map(ToOwned::to_owned);
+        req
+    }
+
+    #[test]
+    fn full_access_bypasses_codex_approvals_and_inner_sandbox_only_when_requested() {
+        const FLAG: &str = "--dangerously-bypass-approvals-and-sandbox";
+        let mcp = Path::new("/tmp/m.json");
+
+        let full = build_codex_args(&request(true, None), mcp);
+        assert_eq!(&full[..2], ["exec", "--json"]);
+        assert!(full.iter().any(|a| a == FLAG));
+        // Never combined with codex's own sandbox selection.
+        assert!(!full.iter().any(|a| a == "--sandbox" || a == "-s"));
+        assert_eq!(full.last().map(String::as_str), Some("hello"));
+
+        // Exec-level flags must come before the `resume` subcommand.
+        let resumed = build_codex_args(&request(true, Some("thread_1")), mcp);
+        let flag_pos = resumed.iter().position(|a| a == FLAG);
+        let resume_pos = resumed.iter().position(|a| a == "resume");
+        assert!(flag_pos.is_some() && flag_pos < resume_pos);
+
+        let default_mode = build_codex_args(&request(false, None), mcp);
+        assert!(!default_mode.iter().any(|a| a == FLAG));
+    }
 }

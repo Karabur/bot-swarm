@@ -13,7 +13,7 @@ use bs_harnesses::{
 };
 use bs_mcp::{dispatch_tool_call, CallToolParams, McpSessionPrincipal};
 use bs_proto::{
-    ActivityKind, BotId, BotManifest, NodeId, PolicyGate, SessionId, SessionKind,
+    ActivityKind, BotId, BotManifest, CliMode, NodeId, PolicyGate, SessionId, SessionKind,
     SessionOutputChannel, SessionState, SubagentId, TriggerProvenance, WorldDelta, WorldEntity,
     WorldSubagent,
 };
@@ -142,6 +142,7 @@ async fn setup_db(tmp: &Path, harness: &str) -> Result<(AppPaths, StorageDb, Pat
                 max_concurrent_sessions: 2,
                 triggers: Vec::new(),
                 allowed_secrets: Vec::new(),
+                cli_mode: None,
             },
             trust_status: StoredTrustStatus::Trusted,
             paused: false,
@@ -409,6 +410,68 @@ async fn harness_events_stream_as_world_deltas_and_resume_next_turn() -> Result<
         .await?;
     let second = runner.requests().remove(1);
     assert_eq!(second.external_session_id.as_deref(), Some("ext_123"));
+    Ok(())
+}
+
+/// The user deny list and the CLI run mode are read from `state.db` for every CLI turn.
+#[tokio::test]
+async fn user_deny_list_and_cli_mode_apply_to_every_cli_turn() -> Result<()> {
+    let runner = streaming_runner();
+    // Looks like a kernel sandbox to the planner; never spawned because the runner is injected.
+    let kernel = bs_sandbox::KernelSandboxRunner::nono_cli("/nonexistent/nono");
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        sandbox: SandboxChoice::Runner(Arc::new(kernel)),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let home = env.tmp.path().join("home");
+    bs_runtime::sandbox_policy::add_user_deny(&env.db, "test", "~/work/secret", "client keys")
+        .await?;
+    // An entry that contains the Bot's own workspace must not lock the Bot out of it.
+    let tmp_root = env.tmp.path().to_string_lossy().into_owned();
+    bs_runtime::sandbox_policy::add_user_deny(&env.db, "test", &tmp_root, "too broad").await?;
+
+    let chat = new_chat(&env).await?;
+    env.scheduler.run_chat_turn(&chat, "one".to_owned()).await?;
+    let first = runner.requests().remove(0);
+    let canon = bs_sandbox::canonicalize_best_effort;
+    assert!(first
+        .denied_paths
+        .contains(&canon(&home.join("work/secret"))));
+    assert!(
+        first.denied_paths.contains(&canon(&home.join(".kube"))),
+        "seeded personal-data entries are enforced: {:?}",
+        first.denied_paths
+    );
+    assert!(!first.denied_paths.contains(&canon(env.tmp.path())));
+    assert!(first.denied_paths.iter().any(|p| p.ends_with(".ssh")));
+    assert!(first.skip_permission_prompts, "full access is the default");
+
+    // Changes apply to the next turn without a restart.
+    bs_runtime::sandbox_policy::remove_user_deny(&env.db, "test", "~/work/secret").await?;
+    bs_runtime::sandbox_policy::set_cli_mode_default(&env.db, "test", CliMode::CliDefault).await?;
+    env.scheduler.run_chat_turn(&chat, "two".to_owned()).await?;
+    let second = runner.requests().remove(1);
+    assert!(!second
+        .denied_paths
+        .contains(&canon(&home.join("work/secret"))));
+    assert!(!second.skip_permission_prompts);
+    Ok(())
+}
+
+/// Without an OS kernel sandbox the CLI never gets full access, whatever the mode says.
+#[tokio::test]
+async fn cli_full_access_requires_a_kernel_sandbox() -> Result<()> {
+    let runner = streaming_runner();
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert!(!runner.requests().remove(0).skip_permission_prompts);
     Ok(())
 }
 
@@ -782,7 +845,7 @@ exit 0
 }
 
 #[tokio::test]
-async fn claude_turn_gets_app_credential_in_env_and_bypasses_prompts() -> Result<()> {
+async fn claude_turn_gets_app_credential_in_env() -> Result<()> {
     let tmp_bin = tempfile::tempdir()?;
     let log = tmp_bin.path().join("env.log");
     // Records argv and the auth environment, then echoes the token to prove scrubbing.
@@ -832,9 +895,11 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"s1"
         logged.contains(&format!("CONFIG={}", config_dir.display())),
         "{logged}"
     );
+    // Full access needs a real kernel sandbox (see `cli_full_access_requires_a_kernel_sandbox`);
+    // this test runs the fake CLI under the unsandboxed test runner, so prompts stay on.
     assert!(
-        logged.contains("--permission-mode bypassPermissions"),
-        "sandboxed headless turns skip permission prompts: {logged}"
+        !logged.contains("bypassPermissions"),
+        "no full access without a kernel sandbox: {logged}"
     );
     assert!(!logged.contains(TEST_TOKEN), "token must never be in argv");
     Ok(())
