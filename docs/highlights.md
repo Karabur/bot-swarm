@@ -45,6 +45,8 @@ What a Bot in Bot Swarm would give such a payload (be exact in posts):
 
 So Bot Swarm would not stop this reconnaissance step. It makes the step worth little: what leaks is a Bot's identity and context, not your identity, your keys or your secrets.
 
+Ideas to close the remaining gaps (not planned now) are in [security hardening ideas](./security-hardening-ideas.md).
+
 ### The answer: zero trust by design
 
 Bot Swarm assumes that every agent can be tricked, and it limits what a tricked agent can do. It does not try to make the agent trustworthy; it builds the box around it.
@@ -71,6 +73,8 @@ Bot Swarm assumes that every agent can be tricked, and it limits what a tricked 
 - Loopback stays open in proxy mode, so Bots can test their own servers.
 - Containers that a Bot starts have their own network path and skip the session's egress rules.
 - Linked user SSH keys have no end-to-end test with a real user agent yet.
+
+Ideas that would close some of these gaps: [security hardening ideas](./security-hardening-ideas.md) (backlog, not planned now).
 
 ---
 
