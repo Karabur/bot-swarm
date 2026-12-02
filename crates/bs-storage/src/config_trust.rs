@@ -287,6 +287,16 @@ impl ConfigWatcher {
         Ok(())
     }
 
+    /// Registers only the files directly inside `dir` (not its subdirectories).
+    ///
+    /// Use it for a Bot workspace or a project `.bot-swarm/` directory: the pinned files sit at
+    /// the top level, and a recursive watch would also follow task worktrees and memory files.
+    pub fn watch_dir_non_recursive(&mut self, dir: &Path) -> Result<()> {
+        debug!(path = %dir.display(), "watching directory (non-recursive) for config changes");
+        self.watcher.watch(dir, RecursiveMode::NonRecursive)?;
+        Ok(())
+    }
+
     /// Stops watching a previously registered directory.
     pub fn unwatch_dir(&mut self, dir: &Path) -> Result<()> {
         self.watcher.unwatch(dir)?;

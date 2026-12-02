@@ -610,3 +610,64 @@ async fn catalog_list_returns_valid_workflows_with_per_file_load_errors() -> Res
     assert!(json["load_errors"][0]["reason"].is_string());
     Ok(())
 }
+
+/// The desktop host watches pinned configs: a trusted `bot.toml` edited outside Bot Swarm moves
+/// the Bot to `PendingConfigTrust` and into the `core-approval` list (`SEC-S2`, `T1.5`).
+#[tokio::test]
+async fn external_bot_toml_edit_is_noticed_and_waits_for_approval() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (state, _paths) = new_state(&tmp).await?;
+    assert!(state.config_monitor.is_some(), "config watcher started");
+
+    let mut manifest = bot_manifest_with_timer("Watched");
+    manifest.triggers.clear();
+    let saved = bot_save_workspace_as(
+        &state,
+        &IpcCaller::Core,
+        "bot_watched".to_owned(),
+        None,
+        manifest,
+        "# Soul".to_owned(),
+        "# Agents".to_owned(),
+    )
+    .await?;
+    assert!(!saved.pending_config_trust);
+    let bot_id = BotId::new("bot_watched");
+    let bot_toml = PathBuf::from(&saved.workspace_path).join("bot.toml");
+
+    // Wait until the new workspace is watched, then edit it like `git pull` would.
+    let canonical_ws = fs::canonicalize(&saved.workspace_path)?;
+    let monitor = state.config_monitor.clone().expect("monitor");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !monitor.watched_dirs().contains(&canonical_ws) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "workspace never watched"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut text = fs::read_to_string(&bot_toml)?;
+    text.push_str("\n[[triggers]]\nkind = \"timer\"\ncron = \"* * * * *\"\n");
+    fs::write(&bot_toml, text)?;
+
+    loop {
+        let rec = state.db.bots().get_bot(None, &bot_id).await?.expect("bot");
+        if rec.trust_status == StoredTrustStatus::PendingConfigTrust {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "edit never noticed");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        world_bot_state(&state, "bot_watched"),
+        Some(BotState::PendingConfigTrust)
+    );
+    let pending = config_trust_list_pending_impl(&state, "core-approval").await?;
+    let item = pending
+        .iter()
+        .find(|p| p.bot_id.as_ref() == Some(&bot_id))
+        .expect("edited bot is listed for approval");
+    assert!(item.previously_trusted);
+    Ok(())
+}

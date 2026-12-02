@@ -577,10 +577,54 @@ async fn load_bot(
             bot.trust_status
         )));
     }
+    check_bot_toml_on_disk(shared, &bot).await?;
     if bot.paused {
         return Err(Blocked(format!("Bot `{bot_id}` is paused")));
     }
     Ok(bot)
+}
+
+/// Checks the Bot's `bot.toml` on disk against its pinned hash before every turn (`SEC-S2`).
+///
+/// The config watcher can miss events (for example while the app was not running), so the stored
+/// trust status alone is not enough. A changed file moves the Bot to `PendingConfigTrust`; a
+/// missing or unreadable file only blocks the turn.
+async fn check_bot_toml_on_disk(
+    shared: &RuntimeShared,
+    bot: &BotRecord,
+) -> std::result::Result<(), Blocked> {
+    let trust = crate::config_watch::check_config_file(
+        &shared.db,
+        &crate::config_watch::bot_toml_path(bot),
+    )
+    .await;
+    if trust.is_trusted() {
+        return Ok(());
+    }
+    if matches!(
+        trust,
+        crate::config_watch::ConfigFileTrust::New { .. }
+            | crate::config_watch::ConfigFileTrust::Modified { .. }
+    ) {
+        let scheduler = shared.scheduler();
+        if let Err(err) = crate::config_watch::mark_bot_pending(
+            &shared.db,
+            &shared.world_hub,
+            scheduler.as_deref(),
+            bot,
+            &trust,
+        )
+        .await
+        {
+            tracing::warn!(bot_id = %bot.bot_id, error = %err, "could not mark Bot pending config trust");
+        }
+    }
+    Err(Blocked(format!(
+        "Bot `{}` has configuration changes that are not approved yet (`bot.toml` {}). \
+         Approve them before it can run.",
+        bot.bot_id,
+        trust.describe()
+    )))
 }
 
 /// Accepts `claude`/`codex`/`agy`, `cli:<name>`, and `api:<provider>/<model>`.

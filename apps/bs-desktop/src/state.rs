@@ -12,11 +12,11 @@ use bs_plugins::{
 };
 use bs_proto::{NodeId, PolicyGate, SessionId, WorldNode};
 use bs_runtime::{
-    AgentRuntime, ApiHarnessDeps, ProviderAuth, ProviderAuthConfig, RuntimeConfig, RuntimeDeps,
-    SandboxChoice, ScrubberProvider,
+    AgentRuntime, ApiHarnessDeps, ConfigTrustMonitor, ProjectRegistrar, ProviderAuth,
+    ProviderAuthConfig, RuntimeConfig, RuntimeDeps, SandboxChoice, ScrubberProvider,
 };
 use bs_sandbox::{TaskWorktree, WorktreeManager};
-use bs_storage::{AppPaths, ConfigTrustVerifier, StorageDb, StoredTrustStatus};
+use bs_storage::{AppPaths, ConfigTrustVerifier, ProjectRecord, StorageDb, StoredTrustStatus};
 use bs_vault::SecretScrubber;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -31,6 +31,21 @@ fn now_ms_u64() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Scheduler registration of a trusted Project loaded from `state.db`.
+fn hydrated_project_registration(proj: ProjectRecord) -> bs_core::RegisteredProject {
+    let repo_root = proj.repo_path.as_ref().map(PathBuf::from);
+    let worktrees_base_dir = repo_root
+        .as_ref()
+        .map(|r| r.join(".bot-swarm").join("worktrees"));
+    bs_core::RegisteredProject {
+        project_id: proj.project_id,
+        name: proj.name,
+        manifest: proj.manifest,
+        repo_root,
+        worktrees_base_dir,
+    }
 }
 
 /// Default bundled safe-mode skin package ID (`FR-U14`).
@@ -88,6 +103,10 @@ pub struct DesktopHostState {
     pub snapshots: PackageSnapshotManager,
     pub registry: Arc<ExtensionRegistry>,
     pub config_trust: ConfigTrustVerifier,
+    /// Watches pinned `bot.toml` / `project.toml` files and moves a Bot or Project to
+    /// `PendingConfigTrust` when one changes outside Bot Swarm (`SEC-S2`). `None` if the file
+    /// watcher could not start (the executor still checks `bot.toml` before every turn).
+    pub config_monitor: Option<Arc<ConfigTrustMonitor>>,
     pub paused_flag: Arc<AtomicBool>,
     pub active_skin_id: Arc<RwLock<String>>,
     /// Set once a non-first-party skin has been active in the `main-skin` WebView during this
@@ -246,17 +265,7 @@ impl DesktopHostState {
             if proj.trust_status != StoredTrustStatus::Trusted {
                 continue;
             }
-            let repo_root = proj.repo_path.as_ref().map(PathBuf::from);
-            let worktrees_base_dir = repo_root
-                .as_ref()
-                .map(|r| r.join(".bot-swarm").join("worktrees"));
-            scheduler.register_project(bs_core::RegisteredProject {
-                project_id: proj.project_id,
-                name: proj.name,
-                manifest: proj.manifest,
-                repo_root,
-                worktrees_base_dir,
-            });
+            scheduler.register_project(hydrated_project_registration(proj));
         }
         for bot in db.bots().list_all_bots().await? {
             if bot.trust_status != StoredTrustStatus::Trusted {
@@ -269,6 +278,25 @@ impl DesktopHostState {
                 Some(PathBuf::from(bot.workspace_path)),
             );
         }
+
+        // Checks every pinned config now (it can change while the app is closed), then follows
+        // edits made outside Bot Swarm (`SEC-S2`, `T1.5`).
+        let register_project: ProjectRegistrar =
+            Arc::new(|proj| Box::pin(async move { hydrated_project_registration(proj) }));
+        let config_monitor = match ConfigTrustMonitor::start(
+            db.clone(),
+            Arc::clone(&world_hub),
+            Arc::clone(&scheduler),
+            register_project,
+        )
+        .await
+        {
+            Ok(monitor) => Some(Arc::new(monitor)),
+            Err(err) => {
+                tracing::warn!(error = %err, "config file watcher did not start");
+                None
+            }
+        };
 
         let group_chat = Arc::new(GroupChatRouter::new(
             node_id,
@@ -313,6 +341,7 @@ impl DesktopHostState {
             snapshots,
             registry,
             config_trust: ConfigTrustVerifier,
+            config_monitor,
             paused_flag: Arc::new(AtomicBool::new(false)),
             active_skin_id: Arc::new(RwLock::new(DEFAULT_SKIN_ID.to_owned())),
             main_skin_tainted: Arc::new(AtomicBool::new(false)),
