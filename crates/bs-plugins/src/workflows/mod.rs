@@ -6,8 +6,8 @@ pub mod schema;
 
 pub use engine::{
     define_workflow_in_dir, find_workflow_in_dirs, list_workflows_in_dirs,
-    register_workflows_catalog, WorkflowEngine, WorkflowEvent, WorkflowExecContext,
-    WorkflowRunOutcome,
+    register_workflows_catalog, scan_workflows_in_dirs, WorkflowEngine, WorkflowEvent,
+    WorkflowExecContext, WorkflowLoadError, WorkflowRunOutcome, WorkflowScanReport,
 };
 pub use journal::{WorkflowJournal, WorkflowRunState, WorkflowRunStatus};
 pub use schema::{

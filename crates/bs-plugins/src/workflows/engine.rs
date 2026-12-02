@@ -907,39 +907,133 @@ pub fn define_workflow_in_dir(
     Ok(spec)
 }
 
-/// Lists all valid workflow definitions across `search_dirs` (backing `workflow.list`).
-pub fn list_workflows_in_dirs(search_dirs: &[PathBuf]) -> Result<Vec<WorkflowSpec>> {
-    let mut by_id: HashMap<String, WorkflowSpec> = HashMap::new();
+/// A workflow definition file that could not be loaded during a directory scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowLoadError {
+    /// File name relative to its search directory (e.g. `code-review.yaml`).
+    pub file: String,
+    /// Absolute path of the offending file (or directory, when the directory is unreadable).
+    pub path: PathBuf,
+    /// Human-readable parse / validation failure.
+    pub reason: String,
+}
+
+/// Result of scanning workflow directories: every valid definition plus per-file failures.
+///
+/// One broken file never hides the valid ones (`FR-U8`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowScanReport {
+    pub workflows: Vec<WorkflowSpec>,
+    pub errors: Vec<WorkflowLoadError>,
+}
+
+fn is_workflow_spec_file(path: &Path) -> bool {
+    path.is_file()
+        && matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yaml") | Some("yml") | Some("toml")
+        )
+}
+
+fn display_file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Scans `search_dirs` (earlier directories win on duplicate ids), loading every valid
+/// workflow definition and collecting a [`WorkflowLoadError`] for each file that fails.
+pub fn scan_workflows_in_dirs(search_dirs: &[PathBuf]) -> WorkflowScanReport {
+    let mut by_id: HashMap<String, (WorkflowSpec, String)> = HashMap::new();
+    let mut errors = Vec::new();
     for dir in search_dirs {
         if !dir.is_dir() {
             continue;
         }
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
+        let read_dir = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(err) => {
+                errors.push(WorkflowLoadError {
+                    file: display_file_name(dir),
+                    path: dir.clone(),
+                    reason: format!("cannot read workflows directory: {err}"),
+                });
+                continue;
+            }
+        };
+        let mut entries: Vec<PathBuf> = read_dir
             .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| is_workflow_spec_file(p))
             .collect();
         entries.sort();
         for path in entries {
-            let is_spec = matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("yaml") | Some("yml") | Some("toml")
-            );
-            if path.is_file() && is_spec {
-                let spec = WorkflowSpec::from_file(&path)?;
-                by_id.entry(spec.id.clone()).or_insert(spec);
+            let file = display_file_name(&path);
+            match WorkflowSpec::from_file(&path) {
+                Ok(spec) => {
+                    if let Some((_, first_file)) = by_id.get(&spec.id) {
+                        errors.push(WorkflowLoadError {
+                            reason: format!(
+                                "duplicate workflow id `{}` (already defined in `{first_file}`)",
+                                spec.id
+                            ),
+                            file,
+                            path,
+                        });
+                    } else {
+                        by_id.insert(spec.id.clone(), (spec, file));
+                    }
+                }
+                Err(err) => errors.push(WorkflowLoadError {
+                    file,
+                    path,
+                    reason: err.to_string(),
+                }),
             }
         }
     }
-    let mut out: Vec<WorkflowSpec> = by_id.into_values().collect();
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(out)
+    let mut workflows: Vec<WorkflowSpec> = by_id.into_values().map(|(spec, _)| spec).collect();
+    workflows.sort_by(|a, b| a.id.cmp(&b.id));
+    WorkflowScanReport { workflows, errors }
+}
+
+/// Lists all valid workflow definitions across `search_dirs` (backing `workflow.list`).
+///
+/// Invalid files are skipped (and logged); use [`scan_workflows_in_dirs`] to get the
+/// per-file errors as well.
+pub fn list_workflows_in_dirs(search_dirs: &[PathBuf]) -> Result<Vec<WorkflowSpec>> {
+    let report = scan_workflows_in_dirs(search_dirs);
+    for err in &report.errors {
+        tracing::warn!(
+            file = %err.path.display(),
+            reason = %err.reason,
+            "skipping invalid workflow definition"
+        );
+    }
+    Ok(report.workflows)
 }
 
 /// Finds a specific workflow definition by ID across `search_dirs`.
+///
+/// When the workflow is missing but a file named after it failed to load, the load
+/// error is returned instead of a bare `WorkflowNotFound`.
 pub fn find_workflow_in_dirs(search_dirs: &[PathBuf], workflow_id: &str) -> Result<WorkflowSpec> {
-    list_workflows_in_dirs(search_dirs)?
-        .into_iter()
-        .find(|w| w.id == workflow_id)
-        .ok_or_else(|| PluginError::WorkflowNotFound(workflow_id.to_owned()))
+    let report = scan_workflows_in_dirs(search_dirs);
+    if let Some(spec) = report.workflows.into_iter().find(|w| w.id == workflow_id) {
+        return Ok(spec);
+    }
+    let broken = report.errors.into_iter().find(|e| {
+        e.path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem == workflow_id)
+    });
+    match broken {
+        Some(err) => Err(PluginError::WorkflowSchema(format!(
+            "workflow `{workflow_id}` failed to load from `{}`: {}",
+            err.file, err.reason
+        ))),
+        None => Err(PluginError::WorkflowNotFound(workflow_id.to_owned())),
+    }
 }
 
 /// Registers the built-in `"workflows"` [`CatalogSpec`] (`T5.3`) in [`ExtensionRegistry`].
@@ -1366,6 +1460,63 @@ steps:
                 .map(str::trim),
             Some("done-step1-ok")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catalog_scan_skips_invalid_files_and_reports_per_file_errors() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let wf_dir = tmp.path().join("workflows");
+        std::fs::create_dir_all(&wf_dir)?;
+        std::fs::write(
+            wf_dir.join("good.yaml"),
+            "id: good\nname: Good Flow\nsteps:\n  - type: agent_prompt\n    id: s1\n    title: Step one\n    prompt_template: Do the thing.\n",
+        )?;
+        // Old (pre-fix) first-run seed: top-level `title` and untyped steps.
+        std::fs::write(
+            wf_dir.join("code-review.yaml"),
+            "id: code-review\ntitle: Automated Branch Review\nsteps:\n  - id: analyze\n    label: Analyze\n    prompt: Summarize.\n",
+        )?;
+        std::fs::write(wf_dir.join("zz-dupe.toml"), "id = \"good\"\nname = \"Dupe\"\n\n[[steps]]\ntype = \"agent_prompt\"\nid = \"s1\"\ntitle = \"t\"\nprompt_template = \"p\"\n")?;
+        std::fs::write(wf_dir.join("notes.md"), "ignored")?;
+
+        let report = scan_workflows_in_dirs(std::slice::from_ref(&wf_dir));
+        assert_eq!(report.workflows.len(), 1);
+        assert_eq!(report.workflows[0].id, "good");
+        assert_eq!(report.errors.len(), 2, "errors: {:?}", report.errors);
+        let seed_err = report
+            .errors
+            .iter()
+            .find(|e| e.file == "code-review.yaml")
+            .expect("broken seed reported");
+        assert!(seed_err.reason.contains("name") || seed_err.reason.contains("type"));
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.file == "zz-dupe.toml" && e.reason.contains("duplicate")));
+
+        // `list_workflows_in_dirs` / catalog keep serving the valid items.
+        assert_eq!(
+            list_workflows_in_dirs(std::slice::from_ref(&wf_dir))?.len(),
+            1
+        );
+        let registry = ExtensionRegistry::new();
+        register_workflows_catalog(&registry, vec![wf_dir.clone()])?;
+        let items = registry.list_catalog_items("workflows").await?;
+        assert_eq!(items.len(), 1);
+
+        // `find_workflow_in_dirs` surfaces the load error for a broken file.
+        assert_eq!(
+            find_workflow_in_dirs(std::slice::from_ref(&wf_dir), "good")?.name,
+            "Good Flow"
+        );
+        let err = find_workflow_in_dirs(std::slice::from_ref(&wf_dir), "code-review")
+            .expect_err("broken workflow must not load");
+        assert!(err.to_string().contains("code-review.yaml"), "{err}");
+        assert!(matches!(
+            find_workflow_in_dirs(std::slice::from_ref(&wf_dir), "missing"),
+            Err(PluginError::WorkflowNotFound(_))
+        ));
         Ok(())
     }
 }
