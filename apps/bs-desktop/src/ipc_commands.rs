@@ -680,6 +680,9 @@ pub async fn catalog_launch_impl(
         .map(str::parse::<ProjectId>)
         .transpose()?;
     let parsed_bot = bot_id.as_deref().map(str::parse::<BotId>).transpose()?;
+    if catalog_id == WORKFLOWS_CATALOG_ID {
+        return launch_workflow(state, item_id, parsed_proj, parsed_bot, params).await;
+    }
     let prompt_text = params
         .as_ref()
         .and_then(|v| v.get("prompt"))
@@ -697,17 +700,81 @@ pub async fn catalog_launch_impl(
             prompt: prompt_text,
             distilled_brief: params.map(|p| p.to_string()),
             context_refs: Vec::new(),
-            workflow_id: if catalog_id == "workflows" {
-                Some(item_id)
-            } else {
-                None
-            },
+            workflow_id: None,
             isolate_worktree: false,
             trigger_provenance: Some(TriggerProvenance::UserInteractive),
         })
         .await?;
 
     Ok(session_id)
+}
+
+/// Starts a real workflow run (`T5.3`). The launch fields of the `workflows` catalog
+/// (`project_id`, `bot_id`, `isolate_worktree`) are taken out; the other params are the
+/// workflow's inputs.
+async fn launch_workflow(
+    state: &DesktopHostState,
+    workflow_id: String,
+    project_id: Option<ProjectId>,
+    bot_id: Option<BotId>,
+    params: Option<serde_json::Value>,
+) -> Result<SessionId> {
+    let mut inputs = match params {
+        None | Some(serde_json::Value::Null) => serde_json::Map::new(),
+        Some(serde_json::Value::Object(map)) => map,
+        Some(other) => {
+            return Err(DesktopError::InvalidArgument(format!(
+                "workflow params must be a JSON object, got `{other}`"
+            )))
+        }
+    };
+    let isolate_worktree = inputs
+        .remove("isolate_worktree")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let take_id = |inputs: &mut serde_json::Map<String, serde_json::Value>, key: &str| {
+        inputs
+            .remove(key)
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .filter(|s| !s.is_empty())
+    };
+    let project_id = match project_id {
+        Some(pid) => {
+            inputs.remove("project_id");
+            Some(pid)
+        }
+        None => take_id(&mut inputs, "project_id")
+            .map(|s| s.parse::<ProjectId>())
+            .transpose()?,
+    };
+    let bot_id = match bot_id {
+        Some(bid) => {
+            inputs.remove("bot_id");
+            Some(bid)
+        }
+        None => take_id(&mut inputs, "bot_id")
+            .map(|s| s.parse::<BotId>())
+            .transpose()?,
+    };
+    let mut req = bs_runtime::WorkflowRunRequest::new(workflow_id);
+    req.project_id = project_id;
+    req.bot_id = bot_id;
+    req.inputs = serde_json::Value::Object(inputs);
+    req.isolate_worktree = isolate_worktree;
+    let started = bs_runtime::start_workflow_run(
+        &state.scheduler,
+        &state.db,
+        &state.world_hub,
+        state.paths.home_dir(),
+        req,
+    )
+    .await
+    .map_err(|e| match e {
+        bs_runtime::WorkflowRunError::Core(err) => DesktopError::Core(err),
+        bs_runtime::WorkflowRunError::Workflow(err) => DesktopError::Plugin(err),
+        other => DesktopError::InvalidArgument(other.to_string()),
+    })?;
+    Ok(started.session_id)
 }
 
 pub async fn bot_read_workspace_impl(

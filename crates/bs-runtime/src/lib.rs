@@ -15,6 +15,8 @@
 //! - [`CoreRuntimeMcpBackend`]: the Core MCP tools mapped onto Core services, served over the
 //!   embedded Unix-socket MCP server.
 //! - Startup recovery of sessions interrupted by a restart ([`AgentRuntime::start`]).
+//! - Deterministic workflow runs ([`workflows`]): the executor runs the workflow engine for
+//!   sessions bound to a workflow, and [`start_workflow_run`] starts one.
 //! - [`ConfigTrustMonitor`]: watches pinned `bot.toml` / `project.toml` files and moves a
 //!   Bot or Project to `PendingConfigTrust` when one changes outside Bot Swarm (`SEC-S2`).
 
@@ -31,6 +33,8 @@ pub mod secret_admin;
 pub mod security_host;
 mod session_security;
 pub mod ssh_broker;
+mod workflow_tools;
+pub mod workflows;
 
 pub use config::{default_search_path, find_executable, RuntimeConfig, DEFAULT_STANDALONE_HARNESS};
 pub use config_watch::{
@@ -43,3 +47,7 @@ pub use providers::{
     SignInEvent, SignInMethod, SignInStep, StepSink,
 };
 pub use runtime::{AgentRuntime, ApiHarnessDeps, RuntimeDeps, SandboxChoice, ScrubberProvider};
+pub use workflows::{
+    resolve_workflow_approval, start_workflow_run, StartedWorkflowRun, WorkflowRunError,
+    WorkflowRunRequest, WorkflowSessionExecutor,
+};

@@ -2,7 +2,7 @@
 
 use crate::error::Result;
 use bs_proto::{
-    ActivityKind, BotId, BotState, ChangeReqId, FlowEdge, NodeId, ProjectId, SessionId,
+    ActivityKind, BotId, BotState, ChangeReqId, DagStepView, FlowEdge, NodeId, ProjectId, SessionId,
     SessionKind, SessionOutputChannel, SessionState, SubagentId, WorldBot, WorldDelta, WorldEntity,
     WorldEntityKind, WorldNode, WorldProject, WorldSession, WorldSnapshot, WorldSubagent,
 };
@@ -220,11 +220,23 @@ impl WorldHub {
 
     /// Inserts or updates a [`WorldSession`], updates the owning Bot's aggregate state if present,
     /// and broadcasts the corresponding [`WorldDelta`]s in linearizable order.
-    pub fn upsert_session(&self, session: WorldSession) {
+    ///
+    /// An update without workflow progress (`dag_steps` empty, `progress` unset) keeps the
+    /// progress already known for the session, so state changes made by the scheduler do not
+    /// erase a workflow's DAG.
+    pub fn upsert_session(&self, mut session: WorldSession) {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.sessions.get(&session.id) {
+            if session.dag_steps.is_empty() && !existing.dag_steps.is_empty() {
+                session.dag_steps = existing.dag_steps.clone();
+            }
+            if session.progress.is_none() {
+                session.progress = existing.progress;
+            }
+        }
         let bot_id = session.bot_id.clone();
         let project_id = session.project_id.clone();
         guard.sessions.insert(session.id.clone(), session.clone());
@@ -437,6 +449,31 @@ impl WorldHub {
         }
         session.activity = activity;
         session.state = next_state;
+        session.updated_at_ms = now_ms_u64();
+        self.upsert_session(session);
+        true
+    }
+
+    /// Replaces the workflow DAG (`dag_steps`) and `progress` of an existing session and
+    /// broadcasts the upsert. Returns `false` when the session is unknown.
+    pub fn update_session_dag(
+        &self,
+        session_id: &SessionId,
+        dag_steps: Vec<DagStepView>,
+        progress: Option<f32>,
+    ) -> bool {
+        let current = {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.sessions.get(session_id).cloned()
+        };
+        let Some(mut session) = current else {
+            return false;
+        };
+        session.dag_steps = dag_steps;
+        session.progress = progress;
         session.updated_at_ms = now_ms_u64();
         self.upsert_session(session);
         true
