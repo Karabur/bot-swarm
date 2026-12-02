@@ -25,6 +25,8 @@
 
 ## Task `T9.2`: Node Switcher, Remote Headless Vault Unseal, & Signed Approval Inbox (`apps/bs-mobile`)
 
+> **Status (2026-12-02).** The headless node now fills `untrusted_configs` with every Bot and Project config that waits for trust (path, kind, hash on disk now). The device only shows them; trust stays on the node. `askpass_prompts` stays empty on purpose: `sudo` cannot run inside the kernel sandbox (see Phase 2, T2.4). Approval is not biometric-gated on the device yet.
+
 - **Depends On:** `T8.3`, `T8.6`, `T9.1`
 - **Files to Create:**
   - `apps/bs-mobile/src/views/{nodes-view.ts, approval-inbox-view.ts}`

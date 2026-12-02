@@ -256,6 +256,16 @@ async fn watcher_marks_an_externally_edited_bot_pending_and_restores_it() -> Res
     })
     .await?;
     assert!(!env.scheduler.is_bot_registered(None, &env.bot_id));
+    // The edited file is offered for review with the hash now on disk.
+    let untrusted = bs_runtime::list_untrusted_config_files(&env.db).await?;
+    let entry = untrusted
+        .iter()
+        .find(|f| f.kind == "bot.toml")
+        .ok_or_else(|| anyhow::anyhow!("bot.toml is not listed: {untrusted:?}"))?;
+    assert_eq!(
+        entry.sha256,
+        bs_storage::ConfigTrustVerifier::sha256_canonical_hex(&std::fs::read(&bot_toml)?)
+    );
     assert_eq!(
         world_bot(&env, &env.bot_id).map(|b| b.state),
         Some(BotState::PendingConfigTrust)

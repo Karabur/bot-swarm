@@ -44,7 +44,8 @@ pub mod workflows;
 
 pub use config::{default_search_path, find_executable, RuntimeConfig, DEFAULT_STANDALONE_HARNESS};
 pub use config_watch::{
-    check_config_file, ConfigFileTrust, ConfigTrustChange, ConfigTrustMonitor, ProjectRegistrar,
+    check_config_file, list_untrusted_config_files, ConfigFileTrust, ConfigTrustChange,
+    ConfigTrustMonitor, ProjectRegistrar, UntrustedConfigFile,
 };
 pub use executor::{HarnessSessionExecutor, HARNESS_SESSION_EVENT_ROLE};
 pub use mcp_backend::CoreRuntimeMcpBackend;

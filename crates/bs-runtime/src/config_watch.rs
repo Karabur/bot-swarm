@@ -106,6 +106,45 @@ impl ConfigFileTrust {
     }
 }
 
+/// A `bot.toml` or `project.toml` that waits for the user's trust.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntrustedConfigFile {
+    pub path: PathBuf,
+    /// `bot.toml` or `project.toml`.
+    pub kind: &'static str,
+    /// Hash of the file on disk now (what the user would trust).
+    pub sha256: String,
+}
+
+/// Every Bot and Project config that is not trusted and can be reviewed (it exists and can be
+/// read). A missing file is left out: there is nothing to approve.
+pub async fn list_untrusted_config_files(
+    db: &StorageDb,
+) -> bs_storage::Result<Vec<UntrustedConfigFile>> {
+    let mut files = Vec::new();
+    let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
+    for bot in db.bots().list_all_bots().await? {
+        if bot.trust_status != StoredTrustStatus::Trusted {
+            candidates.push((bot_toml_path(&bot), "bot.toml"));
+        }
+    }
+    for project in db.projects().list_projects().await? {
+        if project.trust_status != StoredTrustStatus::Trusted {
+            candidates.push((project_toml_path(&project), "project.toml"));
+        }
+    }
+    for (path, kind) in candidates {
+        let sha256 = match check_config_file(db, &path).await {
+            ConfigFileTrust::New { sha256 } => sha256,
+            ConfigFileTrust::Modified { new_sha256, .. } => new_sha256,
+            // Trusted on disk again (the monitor restores it shortly), missing, or unreadable.
+            _ => continue,
+        };
+        files.push(UntrustedConfigFile { path, kind, sha256 });
+    }
+    Ok(files)
+}
+
 /// Checks `path` against `trusted_config_hashes` with [`ConfigTrustVerifier::verify_file`].
 pub async fn check_config_file(db: &StorageDb, path: &Path) -> ConfigFileTrust {
     match ConfigTrustVerifier::verify_file(db, path).await {

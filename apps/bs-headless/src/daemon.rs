@@ -700,11 +700,24 @@ impl HeadlessNodeRuntime {
                         created_at_ms: req.created_at_ms,
                     });
                 }
+                // Configs waiting for trust are shown on the paired device; trusting them stays
+                // on this node (the trusted window or a signed approval of the exact hash).
+                let untrusted_configs = bs_runtime::list_untrusted_config_files(&self.db)
+                    .await?
+                    .into_iter()
+                    .map(|file| bs_proto::RemoteUntrustedConfig {
+                        config_path: file.path.to_string_lossy().into_owned(),
+                        sha256_hex: file.sha256,
+                        kind: file.kind.to_owned(),
+                    })
+                    .collect();
                 Ok(Some(PeerRpcMessage::PendingApprovalsResp(
                     RemotePendingApprovalsBundle {
                         node_id: self.identity.peer_id().clone(),
                         change_requests,
-                        untrusted_configs: Vec::new(),
+                        untrusted_configs,
+                        // `sudo` cannot run inside the kernel sandbox, so no askpass prompt
+                        // is ever raised (see docs/plan/02, T2.4).
                         askpass_prompts: Vec::new(),
                     },
                 )))
