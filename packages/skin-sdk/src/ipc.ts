@@ -7,6 +7,7 @@ import type {
   PowerThrottleEvent,
   ProjectId,
   ProjectManifest,
+  PackageImportOutcome,
   PackageSummary,
   SessionId,
   SkinInfo,
@@ -146,6 +147,22 @@ export interface CatalogLaunchResult {
   status: string;
 }
 
+/** Result of saving `bot.toml` / `project.toml`. */
+export interface ConfigSaveResult {
+  saved?: boolean;
+  config_hash?: string;
+  sha256?: string;
+  /**
+   * `true` when the host saved the file but did not trust it: the user must confirm it in the
+   * Core approval window before its triggers / context mounts activate (`SEC-S2`).
+   */
+  pending_config_trust?: boolean;
+}
+
+/** User-facing notice for a config save that waits for Core approval. */
+export const PENDING_CONFIG_TRUST_NOTICE =
+  "Saved. Confirm this change in the Bot Swarm approval window to activate it.";
+
 export interface BotSaveWorkspaceArgs {
   bot_id: BotId;
   soul_md: string;
@@ -236,17 +253,16 @@ export class SkinSdkClient {
 
   bot_save_workspace(
     args: BotSaveWorkspaceArgs,
-  ): Promise<{ saved: boolean; config_hash?: string }> {
-    return this.transport.invoke<{ saved: boolean; config_hash?: string }>(
-      "bot_save_workspace",
-      { ...args },
-    );
+  ): Promise<ConfigSaveResult> {
+    return this.transport.invoke<ConfigSaveResult>("bot_save_workspace", {
+      ...args,
+    });
   }
 
   project_save_manifest(args: {
     manifest: ProjectManifest;
-  }): Promise<{ saved: boolean; project_id: ProjectId }> {
-    return this.transport.invoke<{ saved: boolean; project_id: ProjectId }>(
+  }): Promise<ConfigSaveResult & { project_id?: ProjectId }> {
+    return this.transport.invoke<ConfigSaveResult & { project_id?: ProjectId }>(
       "project_save_manifest",
       args,
     );
@@ -289,11 +305,12 @@ export class SkinSdkClient {
     return this.transport.invoke<PackageSummary[]>("package_list_all");
   }
 
+  /** Submits a `.zip` package. From a skin this queues a Core approval request (`SEC-U1`). */
   package_import_zip(args: {
     filename: string;
     bytes_base64: string;
-  }): Promise<PackageSummary> {
-    return this.transport.invoke<PackageSummary>("package_import_zip", args);
+  }): Promise<PackageImportOutcome> {
+    return this.transport.invoke<PackageImportOutcome>("package_import_zip", args);
   }
 
   package_rollback(args: {

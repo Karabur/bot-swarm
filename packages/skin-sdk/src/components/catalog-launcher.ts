@@ -2,6 +2,7 @@ import { BsElement } from "../base-element.js";
 import type {
   CatalogItem,
   CatalogListEntry,
+  CatalogLoadError,
   LaunchParamField,
   ProjectId,
 } from "../types.js";
@@ -25,7 +26,40 @@ const EXTRA_CSS = `
 }
 .bs-field { display: flex; flex-direction: column; gap: 4px; }
 .bs-field-label { font-size: 12px; font-weight: 500; }
+.bs-load-errors {
+  border: 1px solid var(--bs-warning, #f5a623);
+  border-radius: 6px;
+  padding: 8px;
+  font-size: 12px;
+}
+.bs-load-errors ul { margin: 6px 0 0; padding-left: 18px; }
+.bs-load-errors code { font-family: var(--bs-font-mono, ui-monospace, monospace); }
 `;
+
+/** Normalizes host payloads (`descriptor` vs `catalog`, missing arrays). */
+export function normalizeCatalogEntries(raw: unknown): CatalogListEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CatalogListEntry[] = [];
+  for (const entry of raw as Array<Partial<CatalogListEntry>>) {
+    const catalog = entry?.catalog ?? entry?.descriptor;
+    if (!catalog) continue;
+    out.push({
+      catalog: { ...catalog, launch_schema: catalog.launch_schema ?? [] },
+      items: (entry.items ?? []).map((i) => ({ ...i, inputs: i.inputs ?? [] })),
+      load_errors: entry.load_errors ?? [],
+    });
+  }
+  return out;
+}
+
+/** Heading for a catalog's load errors, e.g. "2 workflow files could not be loaded". */
+export function describeLoadErrors(entry: CatalogListEntry): string {
+  const n = entry.load_errors?.length ?? 0;
+  if (entry.catalog.catalog_id === "workflows") {
+    return `${n} workflow ${n === 1 ? "file" : "files"} could not be loaded`;
+  }
+  return `${n} ${n === 1 ? "source" : "sources"} in ${entry.catalog.title} could not be loaded`;
+}
 
 /** `<bs-catalog-launcher>` — lists Workflows & plugin catalogs and renders `launch_schema` forms. */
 export class BsCatalogLauncher extends BsElement {
@@ -66,7 +100,7 @@ export class BsCatalogLauncher extends BsElement {
   }
 
   set catalogs(val: CatalogListEntry[]) {
-    this._catalogs = [...val];
+    this._catalogs = normalizeCatalogEntries(val);
     this.ensureSelection();
     this.render();
   }
@@ -85,7 +119,7 @@ export class BsCatalogLauncher extends BsElement {
       const result = await this.client.catalog_list(
         this._projectId ? { project_id: this._projectId } : undefined,
       );
-      this._catalogs = Array.isArray(result) ? result : [];
+      this._catalogs = normalizeCatalogEntries(result);
       this.ensureSelection();
     } catch (err) {
       this.errorMsg = err instanceof Error ? err.message : String(err);
@@ -369,6 +403,28 @@ export class BsCatalogLauncher extends BsElement {
     return wrap;
   }
 
+  private renderLoadErrors(entry: CatalogListEntry): HTMLElement | null {
+    const errors: CatalogLoadError[] = entry.load_errors ?? [];
+    if (errors.length === 0) return null;
+    const list = el("ul");
+    for (const err of errors) {
+      list.appendChild(
+        el("li", { attrs: { "data-load-error-file": err.file ?? "" } }, [
+          err.file ? el("code", { text: err.file }) : null,
+          el("span", { text: err.file ? `: ${err.reason}` : err.reason }),
+        ]),
+      );
+    }
+    return el(
+      "div",
+      {
+        className: "bs-load-errors",
+        attrs: { role: "alert", "data-catalog-errors": entry.catalog.catalog_id },
+      },
+      [el("strong", { text: describeLoadErrors(entry) }), list],
+    );
+  }
+
   protected render(): void {
     clearElement(this.bodyEl);
     const panel = el("div", { className: "bs-panel bs-col" });
@@ -388,6 +444,11 @@ export class BsCatalogLauncher extends BsElement {
       panel.appendChild(el("div", { className: "bs-muted", text: "Loading catalogs..." }));
       this.bodyEl.appendChild(panel);
       return;
+    }
+
+    for (const entry of this._catalogs) {
+      const errorsEl = this.renderLoadErrors(entry);
+      if (errorsEl) panel.appendChild(errorsEl);
     }
 
     if (this._catalogs.length === 0) {

@@ -226,6 +226,98 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     });
   });
 
+  it("shows workflow files that failed to load next to valid items (desktop `descriptor` wire shape)", async () => {
+    transport.onInvoke("catalog_list", () => [
+      {
+        descriptor: {
+          catalog_id: "workflows",
+          plugin_id: "plugin-workflows",
+          title: "Workflows",
+          launch_schema: [],
+        },
+        items: [{ id: "code-review", title: "Automated Branch Review", inputs: [] }],
+        load_errors: [
+          { file: "broken.yaml", reason: "missing field `name`" },
+          { file: "<img src=x onerror=alert(1)>.yaml", reason: "unknown variant" },
+        ],
+      },
+    ]);
+
+    const launcher = new BsCatalogLauncher();
+    launcher.store = store;
+    launcher.client = client;
+    document.body.appendChild(launcher);
+
+    await vi.waitFor(() => {
+      expect(
+        launcher.shadowRoot?.querySelector('[data-catalog-errors="workflows"]'),
+      ).toBeTruthy();
+    });
+    const box = launcher.shadowRoot!.querySelector('[data-catalog-errors="workflows"]')!;
+    expect(box.textContent).toContain("2 workflow files could not be loaded");
+    expect(box.textContent).toContain("broken.yaml");
+    expect(box.textContent).toContain("missing field `name`");
+    // File names are rendered as text, never as HTML.
+    expect(box.querySelector("img")).toBeNull();
+    // The valid workflow is still listed and selectable.
+    expect(
+      launcher.shadowRoot?.querySelector('[data-item-id="code-review"]'),
+    ).toBeTruthy();
+  });
+
+  it("<bs-package-manager> reports queued approvals and validation failures for .zip imports", async () => {
+    transport.onInvoke("package_list_all", () => []);
+    const pm = new BsPackageManager();
+    pm.store = store;
+    pm.client = client;
+    document.body.appendChild(pm);
+
+    transport.onInvoke("package_import_zip", () => ({
+      outcome: "queued_for_approval",
+      req_id: "chg_1",
+      package_id: "acme.neon",
+      permission_delta: {},
+    }));
+    await pm.importZip("neon.zip", "UEs=");
+    expect(pm.shadowRoot?.textContent).toContain(
+      "Import of acme.neon is waiting for your approval",
+    );
+
+    transport.onInvoke("package_import_zip", () => ({
+      outcome: "validation_failed",
+      errors: ["reserved namespace"],
+    }));
+    await pm.importZip("fake.zip", "UEs=");
+    expect(pm.shadowRoot?.textContent).toContain("Import rejected: reserved namespace");
+  });
+
+  it("<bs-bot-workspace-editor> tells the user when a save waits for Core approval", async () => {
+    transport.onInvoke("bot_read_workspace", () => ({
+      bot_id: "bot_main",
+      soul_md: "# Soul",
+      agents_md: "# Agents",
+      bot_toml: 'name = "Main"\nharness = "claude"\n',
+      memory_entries: [],
+    }));
+    transport.onInvoke("bot_save_workspace", () => ({
+      bot_id: "bot_main",
+      sha256: "abc",
+      pending_config_trust: true,
+    }));
+    const editor = new BsBotWorkspaceEditor();
+    editor.store = store;
+    editor.client = client;
+    document.body.appendChild(editor);
+    editor.botId = "bot_main";
+    await vi.waitFor(() => {
+      expect(transport.calls.some((c) => c.cmd === "bot_read_workspace")).toBe(true);
+    });
+    await editor.saveWorkspace();
+    expect(editor.shadowRoot?.textContent).toContain(
+      "Confirm this change in the Bot Swarm approval window",
+    );
+  });
+
   it("renders <bs-catalog-launcher> for all LaunchParamField types and calls catalog_launch", async () => {
     transport.onInvoke("catalog_list", () => [
       {

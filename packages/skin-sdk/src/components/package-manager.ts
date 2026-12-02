@@ -78,11 +78,19 @@ export class BsPackageManager extends BsElement {
     this.errorMsg = null;
     this.statusMsg = null;
     try {
-      const pkg = await this.client.package_import_zip({
+      const res = await this.client.package_import_zip({
         filename,
         bytes_base64: bytesBase64,
       });
-      this.statusMsg = `Imported ${pkg.id} (${pkg.version})`;
+      if (res.outcome === "validation_failed") {
+        this.errorMsg = `Import rejected: ${res.errors.join("; ")}`;
+        this.render();
+        return;
+      }
+      this.statusMsg =
+        res.outcome === "queued_for_approval"
+          ? `Import of ${res.package_id} is waiting for your approval in the Bot Swarm approval window.`
+          : `Imported ${res.package_id} (${res.version})`;
       await this.loadPackages();
     } catch (err) {
       this.errorMsg = err instanceof Error ? err.message : String(err);

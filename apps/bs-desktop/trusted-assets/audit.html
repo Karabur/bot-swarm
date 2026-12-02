@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bot Swarm — Audit Log</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c0f16;
+      --panel: #141925;
+      --border: #273043;
+      --text: #edf2f8;
+      --muted: #93a1b8;
+      --accent: #4f8cff;
+      --danger: #ff5c6c;
+      --warn: #f5a623;
+      --ok: #38c976;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px 20px 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      font-size: 13px;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.4;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      margin-bottom: 12px;
+    }
+    h1 { margin: 0; font-size: 17px; }
+    .sub { font-size: 12px; color: var(--muted); }
+    .trust-pill {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(79, 140, 255, 0.16);
+      color: #8bb4ff;
+      border: 1px solid rgba(79, 140, 255, 0.35);
+    }
+    form {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 8px;
+      align-items: end;
+      margin-bottom: 12px;
+    }
+    label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
+    input, select {
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0c1018;
+      color: var(--text);
+      font: inherit;
+    }
+    button {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 14px;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      color: var(--text);
+      background: #1d2536;
+    }
+    button.primary { background: #1f3c78; border-color: var(--accent); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .actions { display: flex; gap: 8px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+    td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    td.target { word-break: break-all; max-width: 280px; }
+    .decision {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+    }
+    .decision.allow { color: #8ae7b0; border-color: var(--ok); }
+    .decision.deny { color: #ff9ba5; border-color: var(--danger); }
+    .decision.other { color: #ffd084; border-color: var(--warn); }
+    details summary { cursor: pointer; color: var(--muted); }
+    details pre {
+      margin: 6px 0 0;
+      padding: 8px;
+      border-radius: 6px;
+      background: #090c12;
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 220px;
+      overflow: auto;
+    }
+    .status { color: var(--muted); padding: 16px 0; text-align: center; }
+    .status.error { color: var(--danger); }
+    footer { display: flex; justify-content: center; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Core Audit Log</h1>
+      <div class="sub">Read-only view of policy gate, approval and config-trust decisions (newest first).</div>
+    </div>
+    <span class="trust-pill">core-audit isolated</span>
+  </header>
+
+  <form id="filters" autocomplete="off">
+    <label>Actor<input name="actor" placeholder="contains…" /></label>
+    <label>Action kind<input name="action_kind" placeholder="contains…" /></label>
+    <label>Decision
+      <select name="decision">
+        <option value="">Any</option>
+        <option value="allow">allow</option>
+        <option value="deny">deny</option>
+        <option value="pending">pending</option>
+        <option value="fallback_core_window">fallback_core_window</option>
+      </select>
+    </label>
+    <label>Text<input name="text" placeholder="search all fields…" /></label>
+    <div class="actions">
+      <button type="submit" class="primary">Apply</button>
+      <button type="button" id="reset">Reset</button>
+    </div>
+  </form>
+
+  <table>
+    <thead>
+      <tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Decision</th><th>Details</th></tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div id="status" class="status">Loading audit log…</div>
+  <footer><button type="button" id="more" hidden>Load older entries</button></footer>
+
+  <script>
+    const invoke = window.__TAURI__?.core?.invoke;
+    const PAGE_SIZE = 100;
+    const rowsEl = document.getElementById("rows");
+    const statusEl = document.getElementById("status");
+    const moreBtn = document.getElementById("more");
+    const form = document.getElementById("filters");
+    let nextBeforeId = null;
+    let loading = false;
+
+    function text(tag, value, className) {
+      const el = document.createElement(tag);
+      if (className) el.className = className;
+      el.textContent = value == null ? "" : String(value);
+      return el;
+    }
+
+    function formatTime(ms) {
+      const d = new Date(Number(ms));
+      return Number.isNaN(d.getTime()) ? String(ms) : d.toLocaleString();
+    }
+
+    function currentFilters() {
+      const data = new FormData(form);
+      const q = {};
+      for (const key of ["actor", "action_kind", "decision", "text"]) {
+        const v = String(data.get(key) || "").trim();
+        if (v) q[key] = v;
+      }
+      return q;
+    }
+
+    function renderEntry(entry) {
+      const tr = document.createElement("tr");
+      tr.appendChild(text("td", formatTime(entry.timestamp_ms), "mono"));
+      tr.appendChild(text("td", entry.actor, "mono"));
+      tr.appendChild(text("td", entry.action_kind, "mono"));
+      tr.appendChild(text("td", entry.target, "mono target"));
+      const decisionTd = document.createElement("td");
+      const kind = entry.decision === "allow" ? "allow" : entry.decision === "deny" ? "deny" : "other";
+      decisionTd.appendChild(text("span", entry.decision, "decision " + kind));
+      tr.appendChild(decisionTd);
+      const detailsTd = document.createElement("td");
+      const details = entry.details;
+      const isEmpty = details == null || (typeof details === "object" && Object.keys(details).length === 0);
+      if (isEmpty) {
+        detailsTd.appendChild(text("span", "—", "sub"));
+      } else {
+        const box = document.createElement("details");
+        box.appendChild(text("summary", "show"));
+        box.appendChild(text("pre", typeof details === "string" ? details : JSON.stringify(details, null, 2), "mono"));
+        detailsTd.appendChild(box);
+      }
+      tr.appendChild(detailsTd);
+      return tr;
+    }
+
+    async function load(reset) {
+      if (loading) return;
+      if (!invoke) {
+        statusEl.textContent = "Tauri IPC bridge unavailable.";
+        statusEl.className = "status error";
+        return;
+      }
+      loading = true;
+      moreBtn.disabled = true;
+      if (reset) {
+        nextBeforeId = null;
+        rowsEl.replaceChildren();
+      }
+      statusEl.className = "status";
+      statusEl.textContent = "Loading audit log…";
+      statusEl.hidden = false;
+      try {
+        const query = { ...currentFilters(), limit: PAGE_SIZE };
+        if (!reset && nextBeforeId != null) query.before_id = nextBeforeId;
+        const page = await invoke("audit_log_query", { query });
+        for (const entry of page.entries || []) rowsEl.appendChild(renderEntry(entry));
+        nextBeforeId = page.next_before_id ?? null;
+        moreBtn.hidden = nextBeforeId == null;
+        if (rowsEl.children.length === 0) {
+          statusEl.textContent = "No audit entries match these filters.";
+        } else {
+          statusEl.hidden = true;
+        }
+      } catch (err) {
+        statusEl.className = "status error";
+        statusEl.textContent = "Error: " + String(err);
+      } finally {
+        loading = false;
+        moreBtn.disabled = false;
+      }
+    }
+
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      load(true);
+    });
+    document.getElementById("reset").addEventListener("click", () => {
+      form.reset();
+      load(true);
+    });
+    moreBtn.addEventListener("click", () => load(false));
+    load(true);
+  </script>
+</body>
+</html>

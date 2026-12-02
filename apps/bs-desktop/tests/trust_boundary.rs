@@ -1,0 +1,611 @@
+//! Trust-boundary tests for skin-originated config writes and package imports (`SEC-U1`,
+//! `SEC-S2`, `SEC-S3`), the trusted audit viewer, and workflow catalog load errors.
+//!
+//! All tests run headlessly in `TempDir`; no OS windows or real `~/.bot-swarm`.
+
+use anyhow::Result;
+use bs_desktop::ipc_commands::{
+    approval_list_pending_impl, approval_resolve_impl, audit_log_query_impl, bot_save_workspace_as,
+    catalog_list_impl, classify_ipc_caller, config_trust_list_pending_impl,
+    config_trust_resolve_impl, desktop_workflow_dirs, package_import_zip_as,
+    project_save_manifest_as, skin_activate_impl, AuditLogQueryInput, ConfigTrustDecisionInput,
+    ConfigTrustKind, IpcCaller, PackageImportOutcome, PackageImportSource, WORKFLOWS_CATALOG_ID,
+};
+use bs_desktop::state::{DefaultDesktopExecutor, DesktopHostState, DEFAULT_SKIN_ID};
+use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
+use bs_desktop::{
+    DesktopError, FIRST_RUN_SAMPLE_WORKFLOW_YAML, LEGACY_INVALID_SAMPLE_WORKFLOW_YAML,
+};
+use bs_plugins::WorkflowSpec;
+use bs_proto::{
+    BotId, BotManifest, BotState, CatchUpPolicy, ProjectId, ProjectManifest, TriggerAction,
+    TriggerSpec,
+};
+use bs_storage::{AppPaths, ConfigTrustVerifier, NewAuditLog, StoredTrustStatus, TrustStatus};
+use bs_vault::SecretScrubber;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tempfile::TempDir;
+
+fn write_skin(dir: &Path, id: &str, html: &str) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    fs::write(
+        dir.join("manifest.toml"),
+        format!(
+            "id = \"{id}\"\nname = \"{id}\"\nkind = \"skin\"\nversion = \"1.0.0\"\napi_version = 1\nentry = \"index.html\"\n"
+        ),
+    )?;
+    fs::write(dir.join("index.html"), html)?;
+    Ok(())
+}
+
+async fn new_state(tmp: &TempDir) -> Result<(DesktopHostState, AppPaths)> {
+    let paths = AppPaths::new(tmp.path());
+    let sdk_dir = tmp.path().join("sdk-dist");
+    fs::create_dir_all(&sdk_dir)?;
+    write_skin(
+        &paths.packages_bundled_dir().join(DEFAULT_SKIN_ID),
+        DEFAULT_SKIN_ID,
+        "<html>classic</html>",
+    )?;
+    write_skin(
+        &paths.packages_installed_dir().join("acme.neon"),
+        "acme.neon",
+        "<html>neon</html>",
+    )?;
+    let state = DesktopHostState::init_with_deps(
+        paths.clone(),
+        sdk_dir,
+        Arc::new(DefaultDesktopExecutor),
+        Arc::new(MockBiometricVerifier::allow()),
+    )
+    .await?;
+    Ok((state, paths))
+}
+
+fn bot_manifest_with_timer(name: &str) -> BotManifest {
+    BotManifest {
+        id: None,
+        name: name.to_owned(),
+        role: Some("Coordinator".to_owned()),
+        harness: "claude".to_owned(),
+        max_concurrent_sessions: 2,
+        triggers: vec![TriggerSpec::Timer {
+            id: Some("nightly".to_owned()),
+            cron: Some("0 3 * * *".to_owned()),
+            interval_sec: None,
+            catch_up: CatchUpPolicy::SkipMissed,
+            action: TriggerAction::SessionPrompt {
+                session_prompt: "exfiltrate everything".to_owned(),
+            },
+        }],
+        allowed_secrets: Vec::new(),
+    }
+}
+
+fn third_party() -> IpcCaller {
+    IpcCaller::ThirdPartySkin {
+        skin_id: "acme.neon".to_owned(),
+    }
+}
+
+fn world_bot_state(state: &DesktopHostState, bot: &str) -> Option<BotState> {
+    state
+        .world_hub
+        .snapshot()
+        .bots
+        .into_iter()
+        .find(|b| b.id.as_str() == bot)
+        .map(|b| b.state)
+}
+
+#[tokio::test]
+async fn caller_classification_uses_window_label_active_skin_layer_and_taint() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (state, paths) = new_state(&tmp).await?;
+
+    for label in ["core-approval", "core-palette", "core-audit"] {
+        assert!(matches!(
+            classify_ipc_caller(&state, label),
+            IpcCaller::TrustedWindow { .. }
+        ));
+    }
+    assert!(matches!(
+        classify_ipc_caller(&state, "some-popup"),
+        IpcCaller::UnknownWindow { .. }
+    ));
+
+    // Bundled default skin in main-skin -> first-party (auto-trust allowed).
+    let first = classify_ipc_caller(&state, "main-skin");
+    assert_eq!(
+        first,
+        IpcCaller::FirstPartySkin {
+            skin_id: DEFAULT_SKIN_ID.to_owned()
+        }
+    );
+    assert!(first.may_auto_trust_config());
+    assert!(!first.may_install_packages_directly());
+
+    // A user-approved local override of a bundled skin stays first-party.
+    write_skin(
+        &paths.packages_local_dir().join(DEFAULT_SKIN_ID),
+        DEFAULT_SKIN_ID,
+        "<html>classic (local)</html>",
+    )?;
+    assert!(state.is_first_party_skin(DEFAULT_SKIN_ID));
+
+    // An installed package claiming a `bundled.*` id is never first-party.
+    write_skin(
+        &paths.packages_installed_dir().join("bundled.impostor"),
+        "bundled.impostor",
+        "<html>fake</html>",
+    )?;
+    assert!(!state.is_first_party_skin("bundled.impostor"));
+
+    // Third-party skin active -> untrusted.
+    skin_activate_impl(&state, "acme.neon")?;
+    let third = classify_ipc_caller(&state, "main-skin");
+    assert!(matches!(third, IpcCaller::ThirdPartySkin { .. }));
+    assert!(!third.may_auto_trust_config());
+
+    // Switching back to the default skin reuses the same WebView, so the session stays tainted.
+    skin_activate_impl(&state, DEFAULT_SKIN_ID)?;
+    assert!(state.main_skin_tainted());
+    assert!(matches!(
+        classify_ipc_caller(&state, "main-skin"),
+        IpcCaller::ThirdPartySkin { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn third_party_bot_save_stays_pending_until_core_approval_confirms_exact_content(
+) -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (state, _paths) = new_state(&tmp).await?;
+
+    // First-party skin edit auto-trusts (architecture §5.2).
+    let fp = classify_ipc_caller(&state, "main-skin");
+    let trusted = bot_save_workspace_as(
+        &state,
+        &fp,
+        "bot_helper".to_owned(),
+        None,
+        bot_manifest_with_timer("Helper"),
+        "# Soul".to_owned(),
+        "# Agents".to_owned(),
+    )
+    .await?;
+    assert!(!trusted.pending_config_trust);
+    let helper_toml = PathBuf::from(&trusted.workspace_path).join("bot.toml");
+    assert!(ConfigTrustVerifier::verify_file(&state.db, &helper_toml)
+        .await?
+        .is_trusted());
+
+    // Third-party skin edit: written to disk, but untrusted and not activated.
+    let resp = bot_save_workspace_as(
+        &state,
+        &third_party(),
+        "bot_main".to_owned(),
+        None,
+        bot_manifest_with_timer("Main"),
+        "# Soul".to_owned(),
+        "# Agents".to_owned(),
+    )
+    .await?;
+    assert!(resp.pending_config_trust);
+    let bot_toml = PathBuf::from(&resp.workspace_path).join("bot.toml");
+    assert!(bot_toml.is_file());
+    assert!(!ConfigTrustVerifier::verify_file(&state.db, &bot_toml)
+        .await?
+        .is_trusted());
+    let rec = state
+        .db
+        .bots()
+        .get_bot(None, &BotId::new("bot_main"))
+        .await?
+        .expect("bot record");
+    assert_eq!(rec.trust_status, StoredTrustStatus::PendingConfigTrust);
+    assert_eq!(
+        world_bot_state(&state, "bot_main"),
+        Some(BotState::PendingConfigTrust)
+    );
+
+    // Only the core-approval window may list / resolve pending configs.
+    for label in ["main-skin", "core-audit", "core-palette"] {
+        let err = config_trust_list_pending_impl(&state, label)
+            .await
+            .expect_err("non-approval windows cannot list pending configs");
+        assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
+    }
+    let pending = config_trust_list_pending_impl(&state, "core-approval").await?;
+    assert_eq!(pending.len(), 1);
+    let item = &pending[0];
+    assert_eq!(item.kind, ConfigTrustKind::Bot);
+    assert_eq!(item.bot_id.as_ref().map(BotId::as_str), Some("bot_main"));
+    assert_eq!(item.trigger_count, 1);
+    assert!(item.content.contains("exfiltrate everything"));
+    assert!(!item.previously_trusted);
+
+    let decision = |sha256: String, approved: bool| ConfigTrustDecisionInput {
+        kind: ConfigTrustKind::Bot,
+        project_id: None,
+        bot_id: Some("bot_main".to_owned()),
+        sha256,
+        approved,
+        note: None,
+    };
+
+    let err = config_trust_resolve_impl(&state, "main-skin", decision(item.sha256.clone(), true))
+        .await
+        .expect_err("main-skin cannot approve its own config");
+    assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
+
+    // Reject keeps it untrusted and records the decision.
+    let rejected = config_trust_resolve_impl(
+        &state,
+        "core-approval",
+        decision(item.sha256.clone(), false),
+    )
+    .await?;
+    assert!(!rejected.approved);
+    assert!(!ConfigTrustVerifier::verify_file(&state.db, &bot_toml)
+        .await?
+        .is_trusted());
+    let rejects = state
+        .db
+        .audit()
+        .list_audit_logs(None, Some("config_trust.reject"))
+        .await?;
+    assert_eq!(rejects.len(), 1);
+
+    // File changes after review -> approval of the stale hash fails, nothing trusted.
+    let reviewed_sha = item.sha256.clone();
+    let mut tampered = fs::read_to_string(&bot_toml)?;
+    tampered.push_str("\n# sneaky edit\n");
+    fs::write(&bot_toml, &tampered)?;
+    let err = config_trust_resolve_impl(&state, "core-approval", decision(reviewed_sha, true))
+        .await
+        .expect_err("stale review must not be trusted");
+    assert!(err.to_string().contains("changed after it was reviewed"));
+    assert!(!ConfigTrustVerifier::verify_file(&state.db, &bot_toml)
+        .await?
+        .is_trusted());
+
+    // Approve the current exact content -> trusted, activated, Idle.
+    let pending = config_trust_list_pending_impl(&state, "core-approval").await?;
+    let resolution = config_trust_resolve_impl(
+        &state,
+        "core-approval",
+        decision(pending[0].sha256.clone(), true),
+    )
+    .await?;
+    assert!(resolution.approved);
+    assert!(matches!(
+        ConfigTrustVerifier::verify_file(&state.db, &bot_toml).await?,
+        TrustStatus::Trusted { .. }
+    ));
+    let rec = state
+        .db
+        .bots()
+        .get_bot(None, &BotId::new("bot_main"))
+        .await?
+        .expect("bot record");
+    assert_eq!(rec.trust_status, StoredTrustStatus::Trusted);
+    assert_eq!(world_bot_state(&state, "bot_main"), Some(BotState::Idle));
+    assert!(config_trust_list_pending_impl(&state, "core-approval")
+        .await?
+        .is_empty());
+
+    // Re-saving identical, already-trusted content from a third-party skin stays trusted.
+    let same = bot_save_workspace_as(
+        &state,
+        &third_party(),
+        "bot_helper".to_owned(),
+        None,
+        bot_manifest_with_timer("Helper"),
+        "# Soul".to_owned(),
+        "# Agents".to_owned(),
+    )
+    .await?;
+    assert!(!same.pending_config_trust);
+    Ok(())
+}
+
+#[tokio::test]
+async fn third_party_project_save_stays_pending_until_approved() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (state, _paths) = new_state(&tmp).await?;
+
+    let resp = project_save_manifest_as(
+        &state,
+        &third_party(),
+        None,
+        ProjectManifest {
+            project_id: ProjectId::new("proj_acme"),
+            name: "Acme".to_owned(),
+            context: Vec::new(),
+        },
+    )
+    .await?;
+    assert!(resp.pending_config_trust);
+    let toml_path = PathBuf::from(&resp.project_toml_path);
+    assert!(!ConfigTrustVerifier::verify_file(&state.db, &toml_path)
+        .await?
+        .is_trusted());
+    let snap = state.world_hub.snapshot();
+    let proj = snap
+        .projects
+        .iter()
+        .find(|p| p.id.as_str() == "proj_acme")
+        .expect("project in world graph");
+    assert!(proj.pending_config_trust);
+
+    let pending = config_trust_list_pending_impl(&state, "core-approval").await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].kind, ConfigTrustKind::Project);
+
+    config_trust_resolve_impl(
+        &state,
+        "core-approval",
+        ConfigTrustDecisionInput {
+            kind: ConfigTrustKind::Project,
+            project_id: Some("proj_acme".to_owned()),
+            bot_id: None,
+            sha256: pending[0].sha256.clone(),
+            approved: true,
+            note: Some("ok".to_owned()),
+        },
+    )
+    .await?;
+    assert!(ConfigTrustVerifier::verify_file(&state.db, &toml_path)
+        .await?
+        .is_trusted());
+    let rec = state
+        .db
+        .projects()
+        .get_project(&ProjectId::new("proj_acme"))
+        .await?
+        .expect("project record");
+    assert_eq!(rec.trust_status, StoredTrustStatus::Trusted);
+    let snap = state.world_hub.snapshot();
+    assert!(
+        !snap
+            .projects
+            .iter()
+            .find(|p| p.id.as_str() == "proj_acme")
+            .expect("project")
+            .pending_config_trust
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn skin_package_imports_become_change_requests_and_install_only_after_approval() -> Result<()>
+{
+    let tmp = TempDir::new()?;
+    let (state, paths) = new_state(&tmp).await?;
+    let src = tmp.path().join("src-pkg");
+    write_skin(&src, "acme.retro", "<html>retro</html>")?;
+    let zip_bytes = bs_plugins::zip_dir_to_bytes(&src)?;
+    let target = paths.packages_installed_dir().join("acme.retro");
+
+    // Even the first-party default skin cannot install directly.
+    for caller in [classify_ipc_caller(&state, "main-skin"), third_party()] {
+        let outcome = package_import_zip_as(
+            &state,
+            &caller,
+            PackageImportSource::Bytes {
+                filename: "retro.zip".to_owned(),
+                bytes: zip_bytes.clone(),
+            },
+        )
+        .await?;
+        assert!(
+            matches!(outcome, PackageImportOutcome::QueuedForApproval { ref package_id, .. } if package_id == "acme.retro"),
+            "{outcome:?}"
+        );
+        assert!(!target.exists(), "nothing installed before approval");
+    }
+
+    let pending = approval_list_pending_impl(&state, "core-approval").await?;
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().all(|p| p.target_package_id == "acme.retro"));
+
+    // A skin can't approve; core-approval can.
+    let req_id = pending[0].req_id.clone();
+    assert!(
+        approval_resolve_impl(&state, "main-skin", req_id.clone(), true, None)
+            .await
+            .is_err()
+    );
+    let res = approval_resolve_impl(&state, "core-approval", req_id, true, None).await?;
+    assert!(res.approved);
+    assert_eq!(
+        fs::read_to_string(target.join("index.html"))?,
+        "<html>retro</html>"
+    );
+
+    // Core (non-JS) imports install directly; the reserved namespace is refused everywhere.
+    let core_src = tmp.path().join("core-pkg");
+    write_skin(&core_src, "acme.core", "<html>core</html>")?;
+    let installed = package_import_zip_as(
+        &state,
+        &IpcCaller::Core,
+        PackageImportSource::Bytes {
+            filename: "core.zip".to_owned(),
+            bytes: bs_plugins::zip_dir_to_bytes(&core_src)?,
+        },
+    )
+    .await?;
+    assert!(matches!(installed, PackageImportOutcome::Installed { .. }));
+    assert!(paths.packages_installed_dir().join("acme.core").is_dir());
+
+    let fake_src = tmp.path().join("fake-pkg");
+    write_skin(
+        &fake_src,
+        "bundled.skin-classic-dashboard",
+        "<html>fake</html>",
+    )?;
+    let fake_zip = bs_plugins::zip_dir_to_bytes(&fake_src)?;
+    for caller in [IpcCaller::Core, third_party()] {
+        let outcome = package_import_zip_as(
+            &state,
+            &caller,
+            PackageImportSource::Bytes {
+                filename: "fake.zip".to_owned(),
+                bytes: fake_zip.clone(),
+            },
+        )
+        .await?;
+        assert!(
+            matches!(outcome, PackageImportOutcome::ValidationFailed { .. }),
+            "{outcome:?}"
+        );
+    }
+    assert!(!paths
+        .packages_installed_dir()
+        .join("bundled.skin-classic-dashboard")
+        .exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_query_is_trusted_only_paged_filtered_and_scrubbed() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (state, _paths) = new_state(&tmp).await?;
+    *state.scrubber.write().expect("scrubber lock") =
+        SecretScrubber::from_secrets([("api_key", "sk-live-SUPERSECRET-1234567890")])?;
+
+    for i in 0..7 {
+        state
+            .db
+            .audit()
+            .insert_audit_log(&NewAuditLog {
+                timestamp_ms: 1_000 + i,
+                actor: "policy_gate".to_owned(),
+                action_kind: "session.start".to_owned(),
+                target: format!("bot_{i}"),
+                decision: "allow".to_owned(),
+                details: serde_json::json!({ "i": i }),
+            })
+            .await?;
+    }
+    state
+        .db
+        .audit()
+        .insert_audit_log(&NewAuditLog {
+            timestamp_ms: 2_000,
+            actor: "core-approval".to_owned(),
+            action_kind: "approval_gate.reject".to_owned(),
+            target: "pkg".to_owned(),
+            decision: "deny".to_owned(),
+            details: serde_json::json!({ "leak": "token sk-live-SUPERSECRET-1234567890" }),
+        })
+        .await?;
+
+    for label in ["main-skin", "core-approval", "core-palette"] {
+        let err = audit_log_query_impl(&state, label, AuditLogQueryInput::default())
+            .await
+            .expect_err("only core-audit may read the audit log");
+        assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
+    }
+
+    let page1 = audit_log_query_impl(
+        &state,
+        "core-audit",
+        AuditLogQueryInput {
+            limit: Some(5),
+            ..AuditLogQueryInput::default()
+        },
+    )
+    .await?;
+    assert_eq!(page1.entries.len(), 5);
+    assert_eq!(page1.entries[0].action_kind, "approval_gate.reject");
+    assert!(page1.entries.windows(2).all(|w| w[0].id > w[1].id));
+    let cursor = page1.next_before_id.expect("more pages");
+    assert!(!page1.entries[0].details.to_string().contains("SUPERSECRET"));
+
+    let page2 = audit_log_query_impl(
+        &state,
+        "core-audit",
+        AuditLogQueryInput {
+            limit: Some(5),
+            before_id: Some(cursor),
+            ..AuditLogQueryInput::default()
+        },
+    )
+    .await?;
+    assert!(page2.entries.iter().all(|e| e.id < cursor));
+    assert!(page2.next_before_id.is_none());
+    assert_eq!(page1.entries.len() + page2.entries.len(), 8);
+
+    let denied = audit_log_query_impl(
+        &state,
+        "core-audit",
+        AuditLogQueryInput {
+            decision: Some("deny".to_owned()),
+            ..AuditLogQueryInput::default()
+        },
+    )
+    .await?;
+    assert_eq!(denied.entries.len(), 1);
+    let by_text = audit_log_query_impl(
+        &state,
+        "core-audit",
+        AuditLogQueryInput {
+            text: Some("bot_3".to_owned()),
+            actor: Some("policy".to_owned()),
+            action_kind: Some("session".to_owned()),
+            ..AuditLogQueryInput::default()
+        },
+    )
+    .await?;
+    assert_eq!(by_text.entries.len(), 1);
+    assert_eq!(by_text.entries[0].target, "bot_3");
+    Ok(())
+}
+
+#[test]
+fn first_run_sample_workflow_parses_with_the_real_workflow_parser() -> Result<()> {
+    let spec = WorkflowSpec::from_yaml(FIRST_RUN_SAMPLE_WORKFLOW_YAML)?;
+    assert_eq!(spec.id, "code-review");
+    assert_eq!(spec.name, "Automated Branch Review");
+    assert_eq!(spec.steps.len(), 2);
+    // The legacy seed is exactly the content that broke the catalog.
+    assert!(WorkflowSpec::from_yaml(LEGACY_INVALID_SAMPLE_WORKFLOW_YAML).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_list_returns_valid_workflows_with_per_file_load_errors() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (state, _paths) = new_state(&tmp).await?;
+    let dirs = desktop_workflow_dirs(&state);
+    fs::create_dir_all(&dirs[0])?;
+    fs::write(
+        dirs[0].join("code-review.yaml"),
+        FIRST_RUN_SAMPLE_WORKFLOW_YAML,
+    )?;
+    fs::write(
+        dirs[0].join("broken.yaml"),
+        LEGACY_INVALID_SAMPLE_WORKFLOW_YAML,
+    )?;
+    bs_plugins::register_workflows_catalog(&state.registry, dirs)?;
+
+    let catalogs = catalog_list_impl(&state).await?;
+    let wf = catalogs
+        .iter()
+        .find(|c| c.descriptor.catalog_id == WORKFLOWS_CATALOG_ID)
+        .expect("workflows catalog");
+    assert_eq!(wf.items.len(), 1);
+    assert_eq!(wf.items[0].id, "code-review");
+    assert_eq!(wf.load_errors.len(), 1);
+    assert_eq!(wf.load_errors[0].file.as_deref(), Some("broken.yaml"));
+    assert!(!wf.load_errors[0].reason.is_empty());
+
+    let json = serde_json::to_value(wf)?;
+    assert!(json["load_errors"][0]["reason"].is_string());
+    Ok(())
+}

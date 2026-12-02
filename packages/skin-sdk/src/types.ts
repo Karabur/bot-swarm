@@ -338,10 +338,32 @@ export interface CatalogDescriptor {
   launch_schema: LaunchParamField[];
 }
 
+/** A catalog source (e.g. one workflow file) that failed to load (`catalog_list`). */
+export interface CatalogLoadError {
+  /** File name relative to the catalog directory, or `null` for catalog-wide failures. */
+  file?: string | null;
+  reason: string;
+}
+
 export interface CatalogListEntry {
   catalog: CatalogDescriptor;
+  /** Desktop host wire name for `catalog`; normalized away by `<bs-catalog-launcher>`. */
+  descriptor?: CatalogDescriptor;
   items: CatalogItem[];
+  /** Sources that could not be loaded; valid `items` are still listed. */
+  load_errors?: CatalogLoadError[];
 }
+
+/** Result of `package_import_zip`: skins never install directly (`SEC-U1`). */
+export type PackageImportOutcome =
+  | { outcome: "installed"; package_id: string; version: string; kind: ExtensionKind }
+  | {
+      outcome: "queued_for_approval";
+      req_id: string;
+      package_id: string;
+      permission_delta?: Record<string, unknown>;
+    }
+  | { outcome: "validation_failed"; errors: string[] };
 
 export type SettingFieldType =
   | "string"
