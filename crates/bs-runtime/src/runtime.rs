@@ -337,6 +337,8 @@ impl AgentRuntime {
                 Arc::clone(&self.shared.policy_gate),
             ))
         });
+        // Registered Bots become channel participants, and woken Bots get chat turns (`T3.3`).
+        group_chat.attach_scheduler(scheduler);
         {
             let mut services = self
                 .shared

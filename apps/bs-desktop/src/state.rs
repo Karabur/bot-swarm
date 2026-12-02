@@ -311,6 +311,8 @@ impl DesktopHostState {
             Arc::clone(&world_hub),
             policy_gate,
         ));
+        // Registered Bots join their scope's channels; woken Bots get chat turns (`T3.3`).
+        group_chat.attach_scheduler(&scheduler);
 
         let overlay = OverlayResolver::from_app_paths(&paths);
         let snapshots = PackageSnapshotManager::new(db.clone(), &overlay.local_dir);

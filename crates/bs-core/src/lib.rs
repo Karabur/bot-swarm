@@ -28,18 +28,20 @@ pub use context::{
 };
 pub use error::{CoreError, Result};
 pub use group_chat::{
-    global_channel_id, parse_mentions, project_channel_id, slug_from_bot_id, GroupChatParticipant,
-    GroupChatPauseBanner, GroupChatPost, GroupChatRouteOutcome, GroupChatRouter, SenderKind,
-    DEFAULT_MAX_AUTONOMOUS_TURNS,
+    global_channel_id, group_session_channel_key, parse_mentions, project_channel_id,
+    project_from_channel_id, slug_from_bot_id, wake_prompt, GroupChatParticipant,
+    GroupChatPauseBanner, GroupChatPost, GroupChatRouteOutcome, GroupChatRouter, PostOptions,
+    SenderKind, DEFAULT_MAX_AUTONOMOUS_TURNS, MAIN_BOT_ID, NO_REPLY_SENTINEL,
+    WAKE_CONTEXT_MESSAGES,
 };
 pub use policy_gate::{enforce_policy, AllowAllV1PolicyGate, RuleMockPolicyGate};
 pub use prompt_builder::{
     PromptBuilder, PromptContext, SiblingBotInfo, PROJECT_STATE_HYGIENE_RULE,
 };
 pub use scheduler::{
-    BackgroundSessionRequest, BoxFuture, CancellationToken, RecoveryReport, RegisteredProject,
-    SessionExecutor, SessionScheduler, SessionTurnContext, SessionTurnResult, TaskCallbackEvent,
-    INTERRUPTED_BY_RESTART,
+    BackgroundSessionRequest, BoxFuture, CancellationToken, RecoveryReport, RegisteredBotInfo,
+    RegisteredProject, SessionExecutor, SessionScheduler, SessionTurnContext, SessionTurnResult,
+    TaskCallbackEvent, INTERRUPTED_BY_RESTART,
 };
 pub use session_events::SessionEventSink;
 #[cfg(target_os = "linux")]
