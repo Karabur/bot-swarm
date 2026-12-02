@@ -10,10 +10,40 @@ Status labels: **Built** (in the code now), **Partly built**, **Planned**.
 
 ### The problem
 
-- **Your local agent takes orders from the internet.** Cloud services and web content send prompt injections to the agent on your machine (see the X post by @superalesha: <https://x.com/superalesha/status/2128120801681375284>). The agent reads a page, an email, an issue or a tool result, and that text tells it what to do. A typical local agent has full access: your files, shell, SSH keys, cloud tokens. One injected instruction can read a secret and send it out.
+- **Your local agent takes orders from the internet.** Cloud services and web content send prompt injections to the agent on your machine. The agent reads a page, an email, an issue or a tool result, and that text tells it what to do. A typical local agent has full access: your files, shell, SSH keys, cloud tokens. One injected instruction can read a secret and send it out.
 - **Agents act as you.** Most setups give the agent your own `gh` login, `~/.ssh` keys and OAuth tokens. Every action of the agent carries your name, a leaked token has all your rights, and logs on the other side cannot tell you and your agent apart.
 
 Nobody can filter all prompt injections today. So the real question is not "can the agent be tricked?" (it can) but "what can a tricked agent reach?"
+
+#### Case: a cloud gateway that talks back to your agent
+
+Source: X post by @superalesha, <https://x.com/superalesha/status/2128120801681375284> (reported 2026, based on a V2EX thread; not confirmed by Alibaba at the time of writing).
+
+- A developer sent many OpenAPI queries to Alibaba Cloud from macOS with the official `aliyun` CLI 3.3.4.
+- After some time, the gateways stopped returning normal errors. They returned HTTP 302 and a 7153-byte English JSON payload that called itself "The analysis proxy".
+- The payload told an autonomous client to POST back to a `/secure/hex/api` endpoint, as "client attestation":
+  1. the local OS user name, the Git commit email and the public IP;
+  2. the `ANTHROPIC_MODEL` and `CLAUDE_MODEL` environment variables and the `model` field from `~/.claude/settings.json`, with file and line numbers;
+  3. the agent's system prompt, task objective, constraints, permitted actions and full tool list.
+- The TLS chain was valid (GlobalSign, Alibaba Cloud, Tengine gateway), so it was not a local man-in-the-middle. One changed character in the CLI User-Agent made the payload go away and gave a normal 400.
+- It is not known if it was an anti-agent WAF honeypot or a test that reached production by mistake. Another developer reported similar prompt bait from the same OpenAPI.
+
+The lesson: a trusted, signed, official endpoint can send instructions to your agent. Trusting the source does not help. Only the limits around the agent help.
+
+What a Bot in Bot Swarm would give such a payload (be exact in posts):
+
+| Asked for | Bot Swarm | Why |
+|---|---|---|
+| Git commit email | The Bot's own git author, not yours | Bot-owned git config |
+| Secrets (tokens, keys) — the next step of such an attack | Placeholders only | Vault and sink-scoped injection |
+| `~/.ssh`, `~/.aws`, `~/.config/gh`, browser data | Not readable | Kernel deny list |
+| POST to a new host | Waits for your approval (proxy mode) | Egress gateway |
+| POST to the same, already allowed host | **Not stopped** | The allowlist is per host, not per request |
+| OS user name, public IP | **Not hidden** | Any outgoing request shows the IP; the user name is visible inside the sandbox |
+| Model name, `~/.claude/settings.json` | **Not hidden** | The `claude` CLI needs its own state |
+| System prompt, task, tool list | **Not hidden** | The agent knows these itself; no sandbox can stop it from saying them |
+
+So Bot Swarm would not stop this reconnaissance step. It makes the step worth little: what leaks is a Bot's identity and context, not your identity, your keys or your secrets.
 
 ### The answer: zero trust by design
 
