@@ -18,4 +18,6 @@ pub use policy::{
     new_sandbox_run_id, BackendCapabilities, BoxFuture, HostServices, NoopScrubber, SandboxError,
     SandboxRunner, SandboxSpec, SandboxedChild, SandboxedOutput, ScrubbedReader, TextScrubber,
 };
-pub use worktree::{MergeOutcome, TaskWorktree, WorktreeError, WorktreeManager, WorktreeSummary};
+pub use worktree::{
+    MergeOutcome, TaskWorktree, WorktreeError, WorktreeManager, WorktreeSummary, HOST_GIT_HARDENING,
+};

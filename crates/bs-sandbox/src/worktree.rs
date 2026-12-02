@@ -10,6 +10,20 @@ use thiserror::Error;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+/// Global `git` options for every git command that Bot Swarm runs on the host, outside the
+/// sandbox, in a repository an agent can write.
+///
+/// A repository's config and hooks are code: `core.fsmonitor` names a program that git runs on
+/// most commands, and hooks run on commit, checkout and merge. An agent that can write either
+/// (directly, or through a tracked hooks directory named by `core.hooksPath`) would get code
+/// executed outside the sandbox. These options switch both off for the one command.
+pub const HOST_GIT_HARDENING: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+];
+
 /// Metadata describing an isolated git worktree checked out for a single Bot task session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskWorktree {
@@ -382,7 +396,8 @@ impl WorktreeManager {
         args: &[&str],
     ) -> Result<std::process::Output, WorktreeError> {
         let mut cmd = Command::new(&self.git_binary);
-        cmd.arg("-C")
+        cmd.args(HOST_GIT_HARDENING)
+            .arg("-C")
             .arg(cwd)
             .args(args)
             .stdin(Stdio::null())

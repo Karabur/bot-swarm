@@ -55,7 +55,7 @@ Findings:
 | 6. Backend chosen by `PATH` | **Closed**: Seatbelt is the macOS default; `BOT_SWARM_SANDBOX_BACKEND=nono` selects nono. |
 | 7. nono ignores the deny list | **Was already fixed** on `main` during this spike (per-run nono profile). The finding described older code. |
 | 8. Shared `/private/tmp` | **Open.** `claude` needs `/tmp/claude-<uid>`, so the blanket grant stays for now. |
-| 9. Host-side git hardening | **Open.** The `git` extension makes hooks and config read-only for the Bot, which removes the main path. The hardened helper is not written yet. |
+| 9. Host-side git hardening | **Closed.** The `git` extension makes hooks and config read-only for the Bot, and every host-side git command runs with hooks and `core.fsmonitor` off (`HOST_GIT_HARDENING`). |
 
 ### About `nono`
 

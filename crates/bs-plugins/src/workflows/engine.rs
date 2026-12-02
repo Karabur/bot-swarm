@@ -866,7 +866,9 @@ impl WorkflowEngine {
 }
 
 async fn run_git_cmd(cwd: &Path, args: &[&str]) -> Result<String> {
+    // Runs on the host in a repository the agent can write: never run its hooks or fsmonitor.
     let output = Command::new("git")
+        .args(bs_sandbox::HOST_GIT_HARDENING)
         .args(args)
         .current_dir(cwd)
         .stdout(Stdio::piped())

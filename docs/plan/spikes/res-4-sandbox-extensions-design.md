@@ -302,7 +302,7 @@ A purely declarative form (manifest only, with a static `[contribute]` table) co
 | :--- | :--- | :--- |
 | `T10.0` | Done, with one part left | New spec fields, capability report, fail-closed check, Seatbelt default. `allow_network` is still a boolean; the `ProxyOnly` mode comes with `T10.6`. |
 | `T10.1` | Done, with parts left | `bs-security` crate: kernel, contract, fixed rules, provenance, generated files. Wired into every CLI turn. |
-| `T10.2` | Partly done | `git` extension without the HTTPS token part. The hardened host-side git helper is not written. |
+| `T10.2` | Done, with one part left | `git` extension and hardened host-side git (`HOST_GIT_HARDENING`: no hooks, no `core.fsmonitor`). The HTTPS token part comes with `T10.4`. |
 | `T10.3`–`T10.9` | Not started | |
 
 Choices made during implementation:
