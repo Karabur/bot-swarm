@@ -110,6 +110,15 @@ impl SecretLeaseManager {
         }
     }
 
+    /// Revokes the one lease `placeholder` (`{{BS_SECRET:<name>:<token>}}`). Returns `true` if it
+    /// was active. Other leases of its session stay.
+    pub fn revoke_lease(&self, placeholder: &str) -> bool {
+        self.leases
+            .write()
+            .map(|mut guard| guard.remove(placeholder).is_some())
+            .unwrap_or(false)
+    }
+
     /// Returns the number of currently tracked leases (including not-yet-purged expired ones).
     pub fn active_lease_count(&self) -> Result<usize, VaultError> {
         let guard = self.leases.read().map_err(|_| VaultError::LockPoisoned)?;
@@ -205,6 +214,40 @@ mod tests {
             &SinkTarget::HttpsDomain("API.STRIPE.COM".to_owned()),
         )?;
         assert_eq!(resolved.as_str(), "sk_live_test_999");
+        Ok(())
+    }
+
+    #[test]
+    fn revoke_lease_ends_one_lease_only() -> Result<()> {
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put_secret("stripe_prod", Zeroizing::new("sk_live_test_999".to_owned()))?;
+        let mgr = SecretLeaseManager::new(store);
+        let sess = SessionId::new_ulid();
+        let sink = SinkTarget::HttpsDomain("api.stripe.com".to_owned());
+        let first = mgr.mint_lease(
+            &sess,
+            "stripe_prod",
+            stripe_policy(),
+            Duration::from_secs(60),
+        )?;
+        let second = mgr.mint_lease(
+            &sess,
+            "stripe_prod",
+            stripe_policy(),
+            Duration::from_secs(60),
+        )?;
+
+        assert!(mgr.revoke_lease(first.as_str()));
+        assert!(!mgr.revoke_lease(first.as_str()));
+        assert!(matches!(
+            mgr.resolve_for_sink(first.as_str(), &sess, &sink),
+            Err(VaultError::LeaseNotFound)
+        ));
+        assert_eq!(
+            mgr.resolve_for_sink(second.as_str(), &sess, &sink)?
+                .as_str(),
+            "sk_live_test_999"
+        );
         Ok(())
     }
 

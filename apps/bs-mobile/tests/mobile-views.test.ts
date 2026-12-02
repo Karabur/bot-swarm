@@ -442,6 +442,10 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
                 removed_net: [],
                 added_fs: ["read:/etc/hosts"],
                 removed_fs: [],
+                added_agents: ["bot:bot_main"],
+                removed_agents: ["project:proj_old"],
+                added_secrets: ["stripe_prod"],
+                removed_secrets: ["linear"],
               },
               payload_sha256: "abcdef1234567890abcdef",
               created_at_ms: 1_764_470_001_000,
@@ -502,6 +506,19 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
     expect(req1.querySelectorAll(".diff-hunk").length).toBe(1);
     expect(req1.textContent).toContain("+net: https://api.stripe.com");
     expect(req1.textContent).toContain("+fs: read:/etc/hosts");
+    // Logic plugin fields: who may call its tools, and the Bot secrets it may lease.
+    expect(req1.textContent).toContain("+agent tools for: bot:bot_main");
+    expect(req1.textContent).toContain("-agent tools for: project:proj_old");
+    const secretPill = req1.querySelector('[data-permission-pill="+secret"]');
+    expect(secretPill?.textContent).toBe("+secret: stripe_prod");
+    expect(secretPill?.classList.contains("pill-danger")).toBe(true);
+    const removedSecret = req1.querySelector('[data-permission-pill="-secret"]');
+    expect(removedSecret?.textContent).toBe("-secret: linear");
+    expect(removedSecret?.classList.contains("pill-danger")).toBe(false);
+    // An older node sends no such fields: chg_02 still renders its pills.
+    const req2 = container.querySelector('[data-approval-req="chg_02"]')!;
+    expect(req2.textContent).toContain("+exec: sh");
+    expect(req2.querySelector('[data-permission-pill="+secret"]')).toBeNull();
 
     // Check untrusted config & askpass cards
     expect(

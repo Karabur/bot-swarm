@@ -44,9 +44,15 @@ function renderPermissionDeltaPills(delta: PermissionDelta | undefined): string 
   pushPills(delta.added_exec, "+exec", true);
   pushPills(delta.added_net, "+net", true);
   pushPills(delta.added_fs, "+fs", true);
+  pushPills(delta.added_secrets, "+secret", true);
+  pushPills(delta.added_agents, "+agent tools for", true);
+  pushPills(delta.added_sandbox, "+sandbox", true);
   pushPills(delta.removed_exec, "-exec", false);
   pushPills(delta.removed_net, "-net", false);
   pushPills(delta.removed_fs, "-fs", false);
+  pushPills(delta.removed_secrets, "-secret", false);
+  pushPills(delta.removed_agents, "-agent tools for", false);
+  pushPills(delta.removed_sandbox, "-sandbox", false);
 
   if (pills.length === 0) {
     return `<span class="badge">No permission delta</span>`;

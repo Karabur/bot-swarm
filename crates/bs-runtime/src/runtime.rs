@@ -283,6 +283,10 @@ impl AgentRuntime {
             mcp: Mutex::new(None),
             external_sessions: Mutex::new(HashMap::new()),
         });
+        // `bs.secrets.lease` of logic plugins: Bot secret records, PolicyGate, lease manager.
+        shared.logic_plugins.set_secret_leaser(Arc::new(
+            crate::bot_secrets::PluginSecretBroker::new(Arc::downgrade(&shared)),
+        ));
         let harness = Arc::new(HarnessSessionExecutor::new(Arc::clone(&shared)));
         // Sessions bound to a workflow run the workflow engine; all others one harness turn.
         let executor = Arc::new(WorkflowSessionExecutor::new(Arc::clone(&shared), harness));

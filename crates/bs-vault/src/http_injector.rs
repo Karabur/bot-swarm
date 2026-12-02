@@ -365,6 +365,11 @@ impl VaultHttpClient {
         }
     }
 
+    /// The scrubber for the secrets known now (the one this client uses for errors).
+    pub fn current_scrubber(&self) -> Arc<SecretScrubber> {
+        self.scrubber.current()
+    }
+
     /// Resolves placeholders in `req` for `session_id`, verifies destination domain policy,
     /// executes the upstream request, and scrubs error payloads if configured.
     pub async fn send(

@@ -246,6 +246,9 @@
       // A logic plugin: agent sessions that may call its tools.
       for (const a of delta?.added_agents || []) items.push(`<span class="badge net">+agent tools for: ${esc(a)}</span>`);
       for (const a of delta?.removed_agents || []) items.push(`<span class="badge safe">-agent tools for: ${esc(a)}</span>`);
+      // A logic plugin: Bot secrets it may lease during a tool call.
+      for (const k of delta?.added_secrets || []) items.push(`<span class="badge exec">+secret: ${esc(k)}</span>`);
+      for (const k of delta?.removed_secrets || []) items.push(`<span class="badge safe">-secret: ${esc(k)}</span>`);
       for (const e of delta?.removed_exec || []) items.push(`<span class="badge safe">-exec: ${esc(e)}</span>`);
       for (const n of delta?.removed_net || []) items.push(`<span class="badge safe">-net: ${esc(n)}</span>`);
       for (const f of delta?.removed_fs || []) items.push(`<span class="badge safe">-fs: ${esc(f)}</span>`);
