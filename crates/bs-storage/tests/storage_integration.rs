@@ -603,6 +603,35 @@ async fn crud_round_trips_for_all_repositories() -> Result<()> {
         .context("change request")?;
     assert_eq!(loaded_chg.status, ChangeRequestStatus::Approved);
     assert_eq!(loaded_chg.reviewer_note.as_deref(), Some("Looks clean"));
+    // A conditional transition acts only from the expected status (review-3 S-M10).
+    assert!(
+        !db.packages()
+            .transition_change_request_status(
+                &req_id,
+                ChangeRequestStatus::Pending,
+                ChangeRequestStatus::Rejected,
+                None,
+                Some(6500),
+            )
+            .await?
+    );
+    assert!(
+        db.packages()
+            .transition_change_request_status(
+                &req_id,
+                ChangeRequestStatus::Approved,
+                ChangeRequestStatus::Applied,
+                None,
+                Some(6500),
+            )
+            .await?
+    );
+    let loaded_chg = db
+        .packages()
+        .get_change_request(&req_id)
+        .await?
+        .context("change request")?;
+    assert_eq!(loaded_chg.status, ChangeRequestStatus::Applied);
 
     // 7. Audit Logs
     let log_id = db

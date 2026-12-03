@@ -531,28 +531,29 @@ impl ApprovalGate {
             )));
         }
 
-        let staged_pkg = {
-            let mut guard = self
-                .staged
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.remove(req_id)
-        };
-
         let now_ms = Utc::now().timestamp_millis();
+        let packages = self.db.packages();
+        let already_resolved = || {
+            CoreError::InvalidOperation(format!("change request `{req_id}` is already resolved"))
+        };
 
         match decision {
             UserApprovalDecision::Reject { note } => {
-                drop(staged_pkg);
-                self.db
-                    .packages()
-                    .update_change_request_status(
+                // Claim the request: only the resolution whose conditional update changed the
+                // row acts on it (review-3 S-M10).
+                if !packages
+                    .transition_change_request_status(
                         req_id,
+                        ChangeRequestStatus::Pending,
                         ChangeRequestStatus::Rejected,
                         note.as_deref(),
                         Some(now_ms),
                     )
-                    .await?;
+                    .await?
+                {
+                    return Err(already_resolved());
+                }
+                drop(self.take_staged(req_id));
 
                 self.db
                     .audit()
@@ -585,42 +586,47 @@ impl ApprovalGate {
             }
             UserApprovalDecision::Approve { note } => {
                 let started = Instant::now();
-                let staged_pkg = staged_pkg.ok_or_else(|| {
-                    CoreError::InvalidOperation(format!(
+                // Claim the request as `approved` before touching any file, so a concurrent
+                // reject (or a second approve) cannot also act on it (review-3 S-M10).
+                if !packages
+                    .transition_change_request_status(
+                        req_id,
+                        ChangeRequestStatus::Pending,
+                        ChangeRequestStatus::Approved,
+                        None,
+                        None,
+                    )
+                    .await?
+                {
+                    return Err(already_resolved());
+                }
+                let Some(staged_pkg) = self.take_staged(req_id) else {
+                    self.release_claim(req_id).await;
+                    return Err(CoreError::InvalidOperation(format!(
                         "staged files missing for change request `{req_id}`"
-                    ))
-                })?;
-
-                let pkg_id = &staged_pkg.target_package_id;
-                let (snapshot_id, applied_path) = match staged_pkg.apply {
-                    StagedApply::LocalOverride => {
-                        let local_target = self.overlay.local_dir.join(pkg_id);
-
-                        // Ensure `packages/local/<id>/` holds the pre-change baseline before snapshotting.
-                        if staged_pkg.base_layer != PackageLayer::Local && !local_target.exists() {
-                            self.overlay.fork_to_local(pkg_id)?;
-                        }
-                        let snapshot = self.snapshots.create_snapshot(pkg_id).await?;
-
-                        // Atomically swap staged files into `packages/local/<id>/`.
-                        swap_dir_into(&staged_pkg.content_dir, &self.overlay.local_dir, pkg_id)?;
-                        (Some(snapshot.snapshot_id), local_target)
-                    }
-                    StagedApply::InstallImport => {
-                        let installed_target = self.overlay.installed_dir.join(pkg_id);
-                        swap_dir_into(
-                            &staged_pkg.content_dir,
-                            &self.overlay.installed_dir,
-                            pkg_id,
-                        )?;
-                        (None, installed_target)
-                    }
+                    )));
                 };
 
-                self.db
-                    .packages()
-                    .update_change_request_status(
+                let applied = self.apply_staged(&staged_pkg).await;
+                let (snapshot_id, applied_path) = match applied {
+                    Ok(done) => done,
+                    Err(err) => {
+                        // Nothing was applied: give the request back so it can be retried or
+                        // rejected.
+                        self.staged
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(req_id.clone(), staged_pkg);
+                        self.release_claim(req_id).await;
+                        return Err(err);
+                    }
+                };
+                let pkg_id = &staged_pkg.target_package_id;
+
+                packages
+                    .transition_change_request_status(
                         req_id,
+                        ChangeRequestStatus::Approved,
                         ChangeRequestStatus::Applied,
                         note.as_deref(),
                         Some(now_ms),
@@ -669,6 +675,62 @@ impl ApprovalGate {
                     applied_path: Some(applied_path),
                     elapsed_ms,
                 })
+            }
+        }
+    }
+}
+
+impl ApprovalGate {
+    fn take_staged(&self, req_id: &ChangeReqId) -> Option<StagedChangePackage> {
+        self.staged
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(req_id)
+    }
+
+    /// Returns a request this call claimed as `approved` to `pending` after the apply failed.
+    async fn release_claim(&self, req_id: &ChangeReqId) {
+        if let Err(err) = self
+            .db
+            .packages()
+            .transition_change_request_status(
+                req_id,
+                ChangeRequestStatus::Approved,
+                ChangeRequestStatus::Pending,
+                None,
+                None,
+            )
+            .await
+        {
+            tracing::warn!(req_id = %req_id, error = %err, "could not return a change request to pending");
+        }
+    }
+
+    /// Swaps the staged files into their layer. Returns the snapshot taken first (local
+    /// overrides only) and the path the package now lives at.
+    async fn apply_staged(
+        &self,
+        staged_pkg: &StagedChangePackage,
+    ) -> Result<(Option<String>, PathBuf)> {
+        let pkg_id = &staged_pkg.target_package_id;
+        match staged_pkg.apply {
+            StagedApply::LocalOverride => {
+                let local_target = self.overlay.local_dir.join(pkg_id);
+
+                // Ensure `packages/local/<id>/` holds the pre-change baseline before snapshotting.
+                if staged_pkg.base_layer != PackageLayer::Local && !local_target.exists() {
+                    self.overlay.fork_to_local(pkg_id)?;
+                }
+                let snapshot = self.snapshots.create_snapshot(pkg_id).await?;
+
+                // Atomically swap staged files into `packages/local/<id>/`.
+                swap_dir_into(&staged_pkg.content_dir, &self.overlay.local_dir, pkg_id)?;
+                Ok((Some(snapshot.snapshot_id), local_target))
+            }
+            StagedApply::InstallImport => {
+                let installed_target = self.overlay.installed_dir.join(pkg_id);
+                swap_dir_into(&staged_pkg.content_dir, &self.overlay.installed_dir, pkg_id)?;
+                Ok((None, installed_target))
             }
         }
     }
@@ -1372,6 +1434,66 @@ net = ["api.example.com", "docs.rs"]
         );
         assert_eq!(imported.manifest, pkg.manifest);
         drop(gate);
+        Ok(())
+    }
+
+    /// A concurrent approve and reject: exactly one acts, and the stored status matches
+    /// what happened to the files (review-3 S-M10).
+    #[tokio::test]
+    async fn concurrent_approve_and_reject_resolve_once() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(tmp.path().join("state.db")).await?;
+        let hub = Arc::new(WorldHub::with_local_node_id(NodeId::new("node_local")));
+        let overlay = setup_bundled_plugin(tmp.path(), "sample-plugin")?;
+        let gate = ApprovalGate::new(db.clone(), Arc::clone(&hub), overlay.clone());
+        let req_id = match gate
+            .submit_change_request(
+                None,
+                Some(&BotId::new("bot_main")),
+                "sample-plugin",
+                &[ProposedFileChange {
+                    rel_path: "plugin.ts".to_owned(),
+                    new_content: Some("export const v = 3;\n".to_owned()),
+                }],
+                "tweak",
+            )
+            .await?
+        {
+            ChangeSubmissionOutcome::QueuedForApproval { req_id, .. } => req_id,
+            other => return Err(anyhow::anyhow!("not queued: {other:?}")),
+        };
+
+        let (approve, reject) = tokio::join!(
+            gate.resolve_change_request(
+                &req_id,
+                UserApprovalDecision::Approve { note: None },
+                "core-approval",
+            ),
+            gate.resolve_change_request(
+                &req_id,
+                UserApprovalDecision::Reject { note: None },
+                "core-approval",
+            ),
+        );
+        assert!(
+            approve.is_ok() != reject.is_ok(),
+            "exactly one resolution must act: {approve:?} / {reject:?}"
+        );
+        let status = db
+            .packages()
+            .get_change_request(&req_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing request"))?
+            .status;
+        let installed = fs::read_to_string(overlay.local_dir.join("sample-plugin/plugin.ts"))
+            .is_ok_and(|text| text.contains("v = 3"));
+        if approve.is_ok() {
+            assert_eq!(status, ChangeRequestStatus::Applied);
+            assert!(installed);
+        } else {
+            assert_eq!(status, ChangeRequestStatus::Rejected);
+            assert!(!installed);
+        }
         Ok(())
     }
 

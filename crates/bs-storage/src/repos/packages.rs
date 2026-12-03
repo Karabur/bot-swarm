@@ -500,6 +500,37 @@ impl PackagesRepo {
             .await
     }
 
+    /// Moves a change request from status `from` to `to` in one conditional `UPDATE`.
+    /// Returns `true` only when this call made the transition: a concurrent resolution
+    /// that got there first leaves this one with `false` (review-3 S-M10).
+    pub async fn transition_change_request_status(
+        &self,
+        req_id: &ChangeReqId,
+        from: ChangeRequestStatus,
+        to: ChangeRequestStatus,
+        reviewer_note: Option<&str>,
+        resolved_at_ms: Option<i64>,
+    ) -> Result<bool> {
+        let id = req_id.as_str().to_owned();
+        let from_str = from.as_str().to_owned();
+        let to_str = to.as_str().to_owned();
+        let note = reviewer_note.map(ToOwned::to_owned);
+
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE change_requests
+                     SET status = ?3,
+                         reviewer_note = COALESCE(?4, reviewer_note),
+                         resolved_at_ms = COALESCE(?5, resolved_at_ms)
+                     WHERE req_id = ?1 AND status = ?2",
+                    params![id, from_str, to_str, note, resolved_at_ms],
+                )?;
+                Ok(changed == 1)
+            })
+            .await
+    }
+
     /// Updates a change request's status, optional reviewer note, and resolution timestamp.
     pub async fn update_change_request_status(
         &self,
