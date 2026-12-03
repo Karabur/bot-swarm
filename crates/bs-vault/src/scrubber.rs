@@ -1,8 +1,13 @@
 //! Aho-Corasick secret scrubber for strings and streaming `AsyncRead` outputs.
 
 use crate::store::{SecretStore, VaultError};
-use aho_corasick::{AhoCorasick, MatchKind};
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use aho_corasick::automaton::Automaton;
+use aho_corasick::nfa::contiguous::NFA as PrefixNfa;
+use aho_corasick::{AhoCorasick, Anchored, MatchKind};
+use base64::engine::general_purpose::{
+    STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_STANDARD_NO_PAD,
+    URL_SAFE as BASE64_URL_SAFE, URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD,
+};
 use base64::Engine;
 use std::collections::VecDeque;
 use std::io;
@@ -15,10 +20,64 @@ use zeroize::{Zeroize, Zeroizing};
 /// Minimum plaintext byte length for a secret to be indexed by [`SecretScrubber`].
 pub const MIN_SCRUB_SECRET_LEN: usize = 6;
 
+/// The encoded forms of one secret value that the scrubber looks for.
+///
+/// Raw bytes; standard and URL-safe Base64 (padded and unpadded); URL percent-encoding;
+/// lower- and upper-case hex; the JSON string escape (`\"`, `\\`, `\n`) and the escape of
+/// that escape (JSON inside JSON). A value with surrounding whitespace (a PEM file's final
+/// newline) is also indexed trimmed, and a multi-line value also with `\r\n` line ends.
+fn secret_variants(raw: &str) -> Vec<Zeroizing<Vec<u8>>> {
+    let mut forms: Vec<Zeroizing<String>> = vec![Zeroizing::new(raw.to_owned())];
+    let trimmed = raw.trim();
+    if trimmed != raw && trimmed.len() >= MIN_SCRUB_SECRET_LEN {
+        forms.push(Zeroizing::new(trimmed.to_owned()));
+    }
+    if trimmed.contains('\n') && !trimmed.contains("\r\n") {
+        forms.push(Zeroizing::new(trimmed.replace('\n', "\r\n")));
+    }
+
+    let mut out = Vec::new();
+    for form in &forms {
+        let bytes = form.as_bytes();
+        out.push(Zeroizing::new(bytes.to_vec()));
+        for engine in [
+            &BASE64_STANDARD,
+            &BASE64_STANDARD_NO_PAD,
+            &BASE64_URL_SAFE,
+            &BASE64_URL_SAFE_NO_PAD,
+        ] {
+            out.push(Zeroizing::new(engine.encode(bytes).into_bytes()));
+        }
+        out.push(Zeroizing::new(
+            urlencoding::encode(form).into_owned().into_bytes(),
+        ));
+        let lower_hex = Zeroizing::new(hex::encode(bytes));
+        out.push(Zeroizing::new(lower_hex.to_ascii_uppercase().into_bytes()));
+        out.push(Zeroizing::new(lower_hex.as_bytes().to_vec()));
+        let escaped = json_escape(form);
+        out.push(Zeroizing::new(json_escape(&escaped).as_bytes().to_vec()));
+        out.push(Zeroizing::new(escaped.as_bytes().to_vec()));
+    }
+    out
+}
+
+/// The JSON string escape of `value`, without the surrounding quotes.
+fn json_escape(value: &str) -> Zeroizing<String> {
+    let quoted = Zeroizing::new(serde_json::to_string(value).unwrap_or_default());
+    let inner = quoted
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(value);
+    Zeroizing::new(inner.to_owned())
+}
+
 /// Redacts raw, Base64-encoded, and URL-percent-encoded secrets using Aho-Corasick.
 #[derive(Debug, Clone)]
 pub struct SecretScrubber {
     ac: Option<AhoCorasick>,
+    /// The same patterns as a trie, walked anchored to tell whether the end of a stream chunk
+    /// could be the start of a secret (see [`ChunkScrubber`]).
+    prefixes: Option<PrefixNfa>,
     replacements: Vec<String>,
     replacement_bytes: Vec<Vec<u8>>,
     max_pattern_len: usize,
@@ -29,6 +88,7 @@ impl SecretScrubber {
     pub fn empty() -> Self {
         Self {
             ac: None,
+            prefixes: None,
             replacements: Vec::new(),
             replacement_bytes: Vec::new(),
             max_pattern_len: 0,
@@ -57,14 +117,8 @@ impl SecretScrubber {
             }
 
             let tag = format!("<REDACTED:{name_str}>");
-            let variants = [
-                Zeroizing::new(raw.as_bytes().to_vec()),
-                Zeroizing::new(BASE64_STANDARD.encode(raw.as_bytes()).into_bytes()),
-                Zeroizing::new(urlencoding::encode(raw).into_owned().into_bytes()),
-            ];
-
-            for variant in variants {
-                if variant.is_empty()
+            for variant in secret_variants(raw) {
+                if variant.len() < MIN_SCRUB_SECRET_LEN
                     || patterns
                         .iter()
                         .any(|existing| existing.as_slice() == variant.as_slice())
@@ -85,11 +139,16 @@ impl SecretScrubber {
             .match_kind(MatchKind::LeftmostLongest)
             .build(patterns.iter().map(|p| p.as_slice()))
             .map_err(|err| VaultError::Scrubber(err.to_string()))?;
+        let prefixes = PrefixNfa::builder()
+            .match_kind(MatchKind::Standard)
+            .build(patterns.iter().map(|p| p.as_slice()))
+            .map_err(|err| VaultError::Scrubber(err.to_string()))?;
 
         let replacement_bytes = replacements.iter().map(|r| r.as_bytes().to_vec()).collect();
 
         Ok(Self {
             ac: Some(ac),
+            prefixes: Some(prefixes),
             replacements,
             replacement_bytes,
             max_pattern_len,
@@ -112,6 +171,35 @@ impl SecretScrubber {
         self.max_pattern_len
     }
 
+    /// The first position in `buf` from which the rest of `buf` could still be the start of
+    /// a secret pattern (or `buf.len()` if none). Bytes before it can never become part of a
+    /// match that more input completes.
+    fn holdback_start(&self, buf: &[u8]) -> usize {
+        let Some(nfa) = self.prefixes.as_ref() else {
+            return buf.len();
+        };
+        let Ok(start) = nfa.start_state(Anchored::Yes) else {
+            // Cannot tell: hold back as much as the longest pattern.
+            return buf.len().saturating_sub(self.max_pattern_len);
+        };
+        let first = buf.len().saturating_sub(self.max_pattern_len);
+        for i in first..buf.len() {
+            let mut sid = start;
+            let mut alive = true;
+            for &byte in &buf[i..] {
+                sid = nfa.next_state(Anchored::Yes, sid, byte);
+                if nfa.is_dead(sid) {
+                    alive = false;
+                    break;
+                }
+            }
+            if alive {
+                return i;
+            }
+        }
+        buf.len()
+    }
+
     /// Redacts all matching raw, Base64, and URL-encoded secrets in `input`.
     pub fn scrub_str(&self, input: &str) -> String {
         match &self.ac {
@@ -131,8 +219,9 @@ impl SecretScrubber {
 
 /// Scrubs a byte stream that arrives in chunks.
 ///
-/// Keeps back the last `max_pattern_len` bytes of each chunk, so a secret split across two
-/// chunks is still found. Call [`ChunkScrubber::finish`] at the end of the stream.
+/// Keeps back the end of each chunk while it could be the start of a secret (at most
+/// `max_pattern_len` bytes), so a secret split across chunks or lines is still found and
+/// ordinary output is not delayed. Call [`ChunkScrubber::finish`] at the end of the stream.
 pub struct ChunkScrubber {
     scrubber: Arc<SecretScrubber>,
     in_buf: Vec<u8>,
@@ -162,16 +251,14 @@ impl ChunkScrubber {
             return out;
         };
 
-        let len = self.in_buf.len();
-        let holdback = self.scrubber.max_pattern_len;
-        if len <= holdback {
+        // Hold back only the tail that could still grow into a secret. `buf[safe_limit..]` is
+        // the longest suffix that is a prefix of some pattern; no suffix starting earlier is.
+        // So a pattern starting before `safe_limit` lies completely inside `self.in_buf` and
+        // cannot be superseded by a longer match arriving in future chunks.
+        let safe_limit = self.scrubber.holdback_start(&self.in_buf);
+        if safe_limit == 0 {
             return out;
         }
-        let safe_limit = len - holdback;
-
-        // Every pattern has byte length <= holdback, so any match starting strictly
-        // before `safe_limit` lies completely inside `self.in_buf` and cannot be
-        // superseded by a longer match arriving in future chunks.
         let mut cursor = 0usize;
         for mat in ac.find_iter(&self.in_buf) {
             if mat.start() >= safe_limit {
@@ -469,6 +556,60 @@ mod tests {
             out_str,
             "prefix12<REDACTED:stripe_prod>--mid--<REDACTED:stripe_prod>--end--<REDACTED:oauth_tok>--tail\nsecond line\n"
         );
+        Ok(())
+    }
+
+    /// S-M2: base64url, hex, and JSON-escaped forms of a secret are redacted too, including
+    /// the escaped form of a multi-line PEM value.
+    #[test]
+    fn scrubs_base64url_hex_and_json_escaped_forms() -> Result<()> {
+        let token = "tok?>?>~~value-123";
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\"quoted\\slash\n-----END PRIVATE KEY-----\n";
+        let scrubber = SecretScrubber::from_secrets([("tok", token), ("key", pem)])?;
+
+        let b64url = BASE64_URL_SAFE_NO_PAD.encode(token);
+        assert_ne!(b64url, BASE64_STANDARD.encode(token));
+        let hex_lower = hex::encode(token);
+        let hex_upper = hex_lower.to_ascii_uppercase();
+        let escaped = serde_json::to_string(pem)?;
+        let double = serde_json::to_string(&escaped)?;
+        let crlf = pem.trim().replace('\n', "\r\n");
+        for form in [&b64url, &hex_lower, &hex_upper, &escaped, &double, &crlf] {
+            let out = scrubber.scrub_str(&format!("x {form} y"));
+            assert!(
+                out.contains("<REDACTED:") && !out.contains("MIIEvQIBADANBgkq"),
+                "not redacted: {form} -> {out}"
+            );
+            assert!(!out.contains(&hex_lower) && !out.contains(&b64url), "{out}");
+        }
+        // A trimmed copy (no final newline) is redacted as well.
+        let out = scrubber.scrub_str(&format!("key: {}", pem.trim()));
+        assert_eq!(out, "key: <REDACTED:key>");
+        Ok(())
+    }
+
+    /// S-M2: a multi-line secret written in small pieces is redacted, and ordinary output is
+    /// passed on at once instead of being held back for the longest pattern.
+    #[test]
+    fn chunk_scrubber_redacts_multi_line_secret_and_holds_back_only_a_possible_prefix() -> Result<()>
+    {
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----";
+        let scrubber = Arc::new(SecretScrubber::from_secrets([("ssh_key", pem)])?);
+        let mut chunks = ChunkScrubber::new(scrubber);
+
+        // A line that cannot start the key passes at once.
+        assert_eq!(
+            chunks.push(b"{\"type\":\"text\"}\n"),
+            b"{\"type\":\"text\"}\n"
+        );
+
+        let mut out = Vec::new();
+        for line in format!("cat id: {pem}\ndone\n").split_inclusive('\n') {
+            out.extend(chunks.push(line.as_bytes()));
+        }
+        out.extend(chunks.finish());
+        let out = String::from_utf8(out)?;
+        assert_eq!(out, "cat id: <REDACTED:ssh_key>\ndone\n");
         Ok(())
     }
 

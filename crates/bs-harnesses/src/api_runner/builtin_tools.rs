@@ -4,8 +4,8 @@ use crate::error::{HarnessError, Result};
 use crate::runner::HarnessCancelToken;
 use bs_mcp::{CallToolResult, McpSessionPrincipal, McpToolDefinition};
 use bs_proto::{PolicyAction, PolicyDecision, PolicyGate};
-use bs_sandbox::{SandboxRunner, SandboxSpec, TextScrubber};
-use bs_vault::SecretScrubber;
+use bs_sandbox::{SandboxRunner, SandboxSpec, StreamScrubber, TextScrubber};
+use bs_vault::{ChunkScrubber, SecretScrubber};
 use globset::Glob;
 use regex::Regex;
 use serde::Deserialize;
@@ -28,6 +28,40 @@ pub struct SecretScrubberAdapter(pub Arc<SecretScrubber>);
 impl TextScrubber for SecretScrubberAdapter {
     fn scrub(&self, text: &str) -> String {
         self.0.scrub_str(text)
+    }
+
+    fn stream(&self) -> Option<Box<dyn StreamScrubber>> {
+        Some(Box::new(ChunkStream::new([Arc::clone(&self.0)])))
+    }
+}
+
+/// Byte-level scrubbing of one child output stream through one or more vault scrubbers, in
+/// order. A secret split across reads or lines is still found.
+pub(crate) struct ChunkStream(Vec<ChunkScrubber>);
+
+impl ChunkStream {
+    pub(crate) fn new(scrubbers: impl IntoIterator<Item = Arc<SecretScrubber>>) -> Self {
+        Self(scrubbers.into_iter().map(ChunkScrubber::new).collect())
+    }
+}
+
+impl StreamScrubber for ChunkStream {
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut data = chunk.to_vec();
+        for stage in &mut self.0 {
+            data = stage.push(&data);
+        }
+        data
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        let mut carry = Vec::new();
+        for stage in &mut self.0 {
+            let mut out = stage.push(&carry);
+            out.extend(stage.finish());
+            carry = out;
+        }
+        carry
     }
 }
 

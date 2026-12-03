@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
 /// Boxed `Send` future alias used so [`SandboxRunner`] remains dyn-compatible.
@@ -22,6 +22,21 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait TextScrubber: Send + Sync {
     /// Returns `text` with any sensitive values replaced by redaction placeholders.
     fn scrub(&self, text: &str) -> String;
+
+    /// A byte-level scrubber for one output stream, which finds a secret split across reads
+    /// and lines (a PEM key, say). `None` (the default) scrubs line by line with
+    /// [`Self::scrub`] only.
+    fn stream(&self) -> Option<Box<dyn StreamScrubber>> {
+        None
+    }
+}
+
+/// Scrubs one byte stream that arrives in chunks (see [`TextScrubber::stream`]).
+pub trait StreamScrubber: Send {
+    /// Adds `chunk` and returns the scrubbed bytes that are safe to pass on now.
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8>;
+    /// Ends the stream and returns the scrubbed bytes that were held back.
+    fn finish(&mut self) -> Vec<u8>;
 }
 
 /// Default pass-through scrubber used when no secret scrubber is configured.
@@ -284,25 +299,42 @@ pub struct SandboxedOutput {
     pub stderr: String,
 }
 
-/// Line-oriented streaming reader that scrubs every line through a [`TextScrubber`].
+/// Line-oriented streaming reader that scrubs a child's output through a [`TextScrubber`].
+///
+/// When the scrubber offers a [`StreamScrubber`], the raw bytes are scrubbed before they are
+/// split into lines or decoded, so a secret that spans lines or reads is still found; each
+/// line is then scrubbed again as text.
 pub struct ScrubbedReader<R> {
     reader: BufReader<R>,
     scrubber: Arc<dyn TextScrubber>,
     buf: Vec<u8>,
+    stream: Option<Box<dyn StreamScrubber>>,
+    /// Scrubbed bytes not yet returned as a line (stream mode).
+    pending: Vec<u8>,
+    eof: bool,
 }
 
 impl<R: AsyncRead + Unpin> ScrubbedReader<R> {
     /// Wraps an async byte stream with buffered line-by-line scrubbing.
     pub fn new(inner: R, scrubber: Arc<dyn TextScrubber>) -> Self {
+        let stream = scrubber.stream();
         Self {
             reader: BufReader::new(inner),
             scrubber,
             buf: Vec::new(),
+            stream,
+            pending: Vec::new(),
+            eof: false,
         }
     }
 
     /// Reads the next chunk up to `\n` (or EOF) and returns it scrubbed, or `None` on EOF.
+    ///
+    /// Cancel safe: everything read is kept in `self` before the next await.
     pub async fn next_line_scrubbed(&mut self) -> Result<Option<String>, SandboxError> {
+        if self.stream.is_some() {
+            return self.next_line_streamed().await;
+        }
         self.buf.clear();
         let bytes_read = self.reader.read_until(b'\n', &mut self.buf).await?;
         if bytes_read == 0 {
@@ -310,6 +342,33 @@ impl<R: AsyncRead + Unpin> ScrubbedReader<R> {
         }
         let raw = String::from_utf8_lossy(&self.buf);
         Ok(Some(self.scrubber.scrub(&raw)))
+    }
+
+    async fn next_line_streamed(&mut self) -> Result<Option<String>, SandboxError> {
+        loop {
+            if let Some(pos) = self.pending.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                return Ok(Some(self.scrubber.scrub(&String::from_utf8_lossy(&line))));
+            }
+            if self.eof {
+                if self.pending.is_empty() {
+                    return Ok(None);
+                }
+                let rest = std::mem::take(&mut self.pending);
+                return Ok(Some(self.scrubber.scrub(&String::from_utf8_lossy(&rest))));
+            }
+            let mut chunk = [0u8; 8192];
+            let n = self.reader.read(&mut chunk).await?;
+            let Some(stream) = self.stream.as_mut() else {
+                return Ok(None);
+            };
+            if n == 0 {
+                self.eof = true;
+                self.pending.extend(stream.finish());
+            } else {
+                self.pending.extend(stream.push(&chunk[..n]));
+            }
+        }
     }
 
     /// Drains the entire remaining stream and returns the concatenated scrubbed output.

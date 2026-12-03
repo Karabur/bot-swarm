@@ -4,13 +4,14 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 
+use crate::api_runner::builtin_tools::ChunkStream;
 use crate::error::{HarnessError, Result};
 use crate::runner::{
     AgentRunner, BoxFuture, HarnessCancelToken, HarnessEvent, TurnOutcome, TurnRequest,
 };
 use bs_mcp::{ENV_MCP_SOCK, ENV_MCP_TOKEN};
 use bs_proto::{PolicyAction, PolicyDecision, PolicyGate, SessionState, SubagentId};
-use bs_sandbox::{SandboxRunner, SandboxSpec, TextScrubber};
+use bs_sandbox::{SandboxRunner, SandboxSpec, StreamScrubber, TextScrubber};
 use bs_vault::SecretScrubber;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -167,6 +168,63 @@ impl TextScrubber for ChainedScrubber {
             None => once,
         }
     }
+
+    fn stream(&self) -> Option<Box<dyn StreamScrubber>> {
+        let stages = std::iter::once(Arc::clone(&self.base)).chain(self.extra.clone());
+        Some(Box::new(ChunkStream::new(stages)))
+    }
+}
+
+/// Scrubs a JSON line again after decoding it: a secret the CLI wrote with JSON escapes
+/// (`A`, `\/`, ...) is plain text in the decoded strings. Lines that are not JSON, or that
+/// hold no secret, come back unchanged.
+fn scrub_json_strings(line: &str, scrubber: &dyn TextScrubber) -> String {
+    fn walk(value: &mut Value, scrubber: &dyn TextScrubber, changed: &mut bool) {
+        match value {
+            Value::String(text) => {
+                let scrubbed = scrubber.scrub(text);
+                if scrubbed != *text {
+                    *text = scrubbed;
+                    *changed = true;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, scrubber, changed);
+                }
+            }
+            Value::Object(map) => {
+                let entries = std::mem::take(map);
+                for (key, mut item) in entries {
+                    walk(&mut item, scrubber, changed);
+                    let scrubbed_key = scrubber.scrub(&key);
+                    if scrubbed_key != key {
+                        *changed = true;
+                    }
+                    map.insert(scrubbed_key, item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return line.to_owned();
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(line) else {
+        return line.to_owned();
+    };
+    let mut changed = false;
+    walk(&mut value, scrubber, &mut changed);
+    if !changed {
+        return line.to_owned();
+    }
+    let mut out = value.to_string();
+    if line.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 impl CliHarnessRunner {
@@ -302,7 +360,7 @@ impl AgentRunner for CliHarnessRunner {
             });
             let mut child = self
                 .sandbox_runner
-                .spawn(&spec, &binary, &args, scrubber)
+                .spawn(&spec, &binary, &args, Arc::clone(&scrubber))
                 .await?;
 
             // Zero Headless Hang Guarantee: close child stdin immediately so headless CLIs
@@ -335,6 +393,7 @@ impl AgentRunner for CliHarnessRunner {
                                 Some(l) => l,
                                 None => break,
                             };
+                            let line = scrub_json_strings(&line, scrubber.as_ref());
                             let events = match kind {
                                 CliHarnessKind::Claude => {
                                     claude::parse_ndjson_line(&line, &req, &mut parse_state)?
@@ -437,5 +496,71 @@ impl AgentRunner for CliHarnessRunner {
                 cancelled: false,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use bs_sandbox::ScrubbedReader;
+
+    const PEM: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n-----END OPENSSH PRIVATE KEY-----\n";
+
+    fn chained() -> Result<ChainedScrubber> {
+        Ok(ChainedScrubber {
+            base: Arc::new(SecretScrubber::from_secrets([("ssh_key", PEM)])?),
+            extra: Some(Arc::new(SecretScrubber::from_secrets([(
+                "gh_token",
+                "ghp_turn_credential_123",
+            )])?)),
+        })
+    }
+
+    /// S-M2: a multi-line key printed by the CLI is redacted even though no single line holds
+    /// it, and a credential of the per-turn scrubber is redacted too.
+    #[tokio::test]
+    async fn cli_output_redacts_a_multi_line_key_across_lines() -> Result<()> {
+        let scrubber: Arc<dyn TextScrubber> = Arc::new(chained()?);
+        let output = format!("start\n{PEM}token=ghp_turn_credential_123\nend\n");
+        let mut reader = ScrubbedReader::new(output.as_bytes(), scrubber);
+        let out = reader.read_all_scrubbed().await?;
+        assert_eq!(
+            out,
+            "start\n<REDACTED:ssh_key>token=<REDACTED:gh_token>\nend\n"
+        );
+        Ok(())
+    }
+
+    /// S-M2: JSON-escaped forms in an NDJSON line are redacted, including a form only a JSON
+    /// decoder turns back into the secret (`\u` escapes).
+    #[tokio::test]
+    async fn cli_ndjson_redacts_json_escaped_secrets() -> Result<()> {
+        let scrubber: Arc<dyn TextScrubber> = Arc::new(chained()?);
+        let escaped = serde_json::to_string(PEM)?;
+        let line = format!("{{\"type\":\"text\",\"text\":{escaped}}}\n");
+        let mut reader = ScrubbedReader::new(line.as_bytes(), Arc::clone(&scrubber));
+        let streamed = reader.read_all_scrubbed().await?;
+        assert!(!streamed.contains("b3BlbnNzaC1rZXktdjEAAAAA"), "{streamed}");
+
+        let token_u = "ghp_turn_credential_123"
+            .chars()
+            .map(|c| format!("\\u{:04x}", c as u32))
+            .collect::<String>();
+        let line = format!("{{\"type\":\"text\",\"text\":\"t={token_u}\"}}\n");
+        let mut reader = ScrubbedReader::new(line.as_bytes(), Arc::clone(&scrubber));
+        let streamed = reader.read_all_scrubbed().await?;
+        let decoded = scrub_json_strings(&streamed, scrubber.as_ref());
+        let value: Value = serde_json::from_str(&decoded)?;
+        assert_eq!(value["text"], "t=<REDACTED:gh_token>");
+        assert!(decoded.ends_with('\n'));
+
+        let plain = "{\"type\":\"text\",\"text\":\"hello\"}\n";
+        assert_eq!(scrub_json_strings(plain, scrubber.as_ref()), plain);
+        assert_eq!(
+            scrub_json_strings("not json", scrubber.as_ref()),
+            "not json"
+        );
+        Ok(())
     }
 }

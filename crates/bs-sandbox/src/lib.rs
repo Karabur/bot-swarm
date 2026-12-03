@@ -18,7 +18,8 @@ pub use nono_runner::{
 };
 pub use policy::{
     new_sandbox_run_id, BackendCapabilities, BoxFuture, HostServices, NoopScrubber, SandboxError,
-    SandboxRunner, SandboxSpec, SandboxedChild, SandboxedOutput, ScrubbedReader, TextScrubber,
+    SandboxRunner, SandboxSpec, SandboxedChild, SandboxedOutput, ScrubbedReader, StreamScrubber,
+    TextScrubber,
 };
 pub use process_group::{
     kill_all_process_groups, kill_process_group, live_process_groups, process_group_alive,
