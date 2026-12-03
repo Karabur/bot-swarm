@@ -11,6 +11,7 @@ pub mod hit_test;
 pub mod integration_commands;
 pub mod ipc_commands;
 pub mod live_update;
+pub mod onboarding;
 pub mod settings_commands;
 pub mod skin_protocol;
 pub mod ssh_keys_commands;
@@ -24,9 +25,7 @@ pub mod workflow_approval_commands;
 pub use error::{DesktopError, Result};
 pub use state::{DesktopHostState, DEFAULT_SKIN_ID};
 
-use crate::ipc_commands::{
-    bot_save_workspace_impl, ensure_trusted_approval_caller, project_save_manifest_impl,
-};
+use crate::ipc_commands::ensure_trusted_approval_caller;
 use crate::skin_protocol::{error_to_http_response, resolve_skin_request_for_window};
 use crate::trusted_ui::approval_window::open_or_focus_approval_window;
 use crate::trusted_ui::{resolve_trusted_asset, TRUSTED_WINDOW_APPROVAL};
@@ -35,8 +34,7 @@ use crate::window_manager::{
     EVENT_WORLD_RESYNC,
 };
 use bs_plugins::overlay::replace_dir_with_copy;
-use bs_plugins::register_workflows_catalog;
-use bs_proto::{BotManifest, ProjectId, ProjectManifest, WorldDelta};
+use bs_proto::WorldDelta;
 use bs_storage::AppPaths;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -172,89 +170,6 @@ fn register_palette_shortcut(app: &tauri::AppHandle) {
         // Another app may own the shortcut; the tray item still opens the palette.
         tracing::warn!(error = %err, shortcut = PALETTE_SHORTCUT_LABEL, "could not register the palette shortcut");
     }
-}
-
-async fn bootstrap_first_run_workspace(state: &DesktopHostState) {
-    let workflow_dirs = ipc_commands::desktop_workflow_dirs(state);
-    if let Some(workflows_dir) = workflow_dirs.first() {
-        let _ = fs::create_dir_all(workflows_dir);
-        let sample_wf = workflows_dir.join(FIRST_RUN_SAMPLE_WORKFLOW_FILE);
-        let needs_write = match fs::read_to_string(&sample_wf) {
-            Ok(existing) => existing == LEGACY_INVALID_SAMPLE_WORKFLOW_YAML,
-            Err(_) => !sample_wf.exists(),
-        };
-        if needs_write {
-            let _ = fs::write(&sample_wf, FIRST_RUN_SAMPLE_WORKFLOW_YAML);
-        }
-    }
-    let _ = register_workflows_catalog(&state.registry, workflow_dirs);
-
-    let has_projects = state
-        .db
-        .projects()
-        .list_projects()
-        .await
-        .map(|p| !p.is_empty())
-        .unwrap_or(true);
-    let has_bots = state
-        .db
-        .bots()
-        .list_all_bots()
-        .await
-        .map(|b| !b.is_empty())
-        .unwrap_or(true);
-    if has_projects || has_bots {
-        return;
-    }
-
-    let _ = project_save_manifest_impl(
-        state,
-        None,
-        ProjectManifest {
-            project_id: ProjectId::new("proj_workspace"),
-            name: "Bot Swarm Workspace".to_owned(),
-            context: Vec::new(),
-        },
-    )
-    .await;
-
-    let _ = bot_save_workspace_impl(
-        state,
-        "bot_main".to_owned(),
-        Some("proj_workspace".to_owned()),
-        BotManifest {
-            id: None,
-            name: "Main Coordinator".to_owned(),
-            role: Some("Lead Orchestrator".to_owned()),
-            harness: "claude".to_owned(),
-            max_concurrent_sessions: 4,
-            triggers: Vec::new(),
-            allowed_secrets: Vec::new(),
-            cli_mode: None,
-        },
-        "# Main Coordinator\n\nKeep interactive chat responsive and spin off focused parallel tasks when needed.\n".to_owned(),
-        "# Operating Guidelines\n\n1. Distill crisp task briefs.\n2. Keep project state in the project workspace.\n".to_owned(),
-    )
-    .await;
-
-    let _ = bot_save_workspace_impl(
-        state,
-        "bot_reviewer".to_owned(),
-        Some("proj_workspace".to_owned()),
-        BotManifest {
-            id: None,
-            name: "Code Reviewer".to_owned(),
-            role: Some("Verification & Security".to_owned()),
-            harness: "claude".to_owned(),
-            max_concurrent_sessions: 2,
-            triggers: Vec::new(),
-            allowed_secrets: Vec::new(),
-            cli_mode: None,
-        },
-        "# Code Reviewer\n\nVerify invariants, sandboxing, and test coverage.\n".to_owned(),
-        "# Operating Guidelines\n\nCheck diffs carefully before recommending merge.\n".to_owned(),
-    )
-    .await;
 }
 
 /// Builds and launches the Tauri v2 macOS desktop daemon (`FR-U1`, `T6.1`–`T6.4`).
@@ -397,6 +312,9 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             integration_commands::integrations_slack_token,
             workflow_approval_commands::workflow_approvals_list,
             workflow_approval_commands::workflow_approval_resolve,
+            onboarding::onboarding_status,
+            onboarding::onboarding_choose_harness,
+            onboarding::onboarding_dismiss,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main-skin" {
@@ -430,9 +348,12 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             }
             let host_state = tauri::async_runtime::block_on(async {
                 let state = DesktopHostState::init(paths.clone(), sdk_dist_dir.clone()).await?;
-                bootstrap_first_run_workspace(&state).await;
+                let choices = onboarding::harness_choices(&state).await;
+                onboarding::bootstrap_first_run_workspace(&state, &choices).await;
                 Ok::<_, DesktopError>(state)
             })?;
+            // A first run that the user has not finished: open the welcome view (review-3 U21).
+            let show_welcome = onboarding::read_record(&host_state).is_some_and(|r| !r.completed);
 
             let mut delta_rx = host_state.world_hub.subscribe();
             let hit_test_state = std::sync::Arc::clone(&host_state.hit_test_state);
@@ -450,6 +371,13 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 tray::setup_system_tray(&app_handle, state.inner())?;
             }
             register_palette_shortcut(&app_handle);
+            if show_welcome {
+                if let Err(err) =
+                    trusted_ui::providers_window::open_or_focus_providers_window(&app_handle)
+                {
+                    tracing::warn!(error = %err, "could not open the welcome view");
+                }
+            }
             live_update::start(&app_handle);
             // A new access request brings up the Access & Security window.
             trusted_ui::access_window::spawn_pending_request_watcher(&app_handle);

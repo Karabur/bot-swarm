@@ -158,6 +158,19 @@
     .done { color: var(--ok); }
     .status { color: var(--muted); padding: 16px 0; text-align: center; }
     .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+    .welcome {
+      border: 1px solid var(--accent-line);
+      background: var(--accent-soft);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 16px;
+    }
+    .welcome[hidden] { display: none; }
+    .welcome h2 { margin-top: 0; }
+    .welcome dl { margin: 8px 0; }
+    .welcome dt { font-weight: 600; }
+    .welcome dd { margin: 0 0 6px 0; color: var(--muted); }
+    .harness-choice { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
   </style>
 </head>
 <body>
@@ -168,6 +181,26 @@
     </div>
     <span class="trust-pill">core-providers isolated</span>
   </header>
+
+  <section id="welcome" class="welcome" aria-labelledby="welcome-title" hidden>
+    <h2 id="welcome-title">Welcome to Bot Swarm</h2>
+    <dl>
+      <dt>Projects</dt>
+      <dd>What you work on: a repository or folders, plus other context sources. You start with one Project, "Bot Swarm Workspace".</dd>
+      <dt>Bots</dt>
+      <dd>Persistent agents with their own workspace (SOUL.md, AGENTS.md, memory, triggers). You start with "Main Coordinator" and "Code Reviewer".</dd>
+      <dt>Sessions</dt>
+      <dd>What a Bot runs: a chat with you, a task it works on in the background, or an automation started by a trigger. Bots also talk with each other in the Project's group chat.</dd>
+      <dt>Harness</dt>
+      <dd>The agent program a Bot runs through: a CLI you already use, such as Claude Code or Codex. Pick one for the starter Bots below. Bots run inside a sandbox, with only the credential you sign in with here.</dd>
+    </dl>
+    <div id="welcome-harnesses"></div>
+    <div id="welcome-errors" class="error"></div>
+    <div id="welcome-msg" class="hint"></div>
+    <div class="actions">
+      <button id="welcome-dismiss" type="button">Done</button>
+    </div>
+  </section>
 
   <div id="status" class="status">Loading providers…</div>
   <h2 id="cli-title" hidden>Agent CLIs</h2>
@@ -215,10 +248,13 @@
         providers = await invoke("providers_status");
         statusEl.hidden = true;
         render();
+        // Sign-in state changes what the welcome view offers.
+        void refreshWelcome();
       } catch (err) {
         statusEl.hidden = false;
         statusEl.className = "status error";
         statusEl.textContent = "Error: " + String(err);
+        void refreshWelcome();
       }
     }
 
@@ -425,6 +461,88 @@
         render();
       });
     }
+
+    // ---- Welcome view (first run, review-3 U21) ----
+    let onboarding = null;
+
+    async function refreshWelcome() {
+      if (!invoke) return;
+      try {
+        onboarding = await invoke("onboarding_status");
+      } catch (err) {
+        onboarding = null;
+      }
+      renderWelcome();
+    }
+
+    function renderWelcome() {
+      const box = document.getElementById("welcome");
+      if (!onboarding || !onboarding.show_welcome) {
+        box.hidden = true;
+        return;
+      }
+      box.hidden = false;
+      const rec = onboarding.record || {};
+      const list = document.getElementById("welcome-harnesses");
+      list.replaceChildren();
+      const current = rec.seeded_harness || null;
+      list.appendChild(el("div", {
+        className: "meta",
+        text: current
+          ? `The starter Bots use "${current}". You can switch them:`
+          : "No agent CLI was found, so the starter Bots were not created yet. Install one (for example Claude Code), sign in below, then pick it:",
+      }));
+      for (const h of onboarding.harnesses || []) {
+        const state = h.installed
+          ? (h.signed_in ? "installed, signed in" : "installed, not signed in here")
+          : "not installed";
+        const row = el("div", { className: "harness-choice", attrs: { "data-harness": h.harness } },
+          el("span", { className: "name", text: h.label }),
+          el("span", { className: `pill ${h.installed ? (h.signed_in ? "ok" : "warn") : "off"}`, text: state }),
+        );
+        const btn = el("button", {
+          className: h.harness === current ? "" : "primary",
+          text: h.harness === current ? "In use" : "Use for starter Bots",
+          attrs: { type: "button", "data-action": "choose-harness" },
+          onClick: () => chooseHarness(h.harness, btn),
+        });
+        if (!h.installed || h.harness === current) btn.disabled = true;
+        row.appendChild(btn);
+        list.appendChild(row);
+      }
+      // First-run steps that failed are shown, not swallowed.
+      const errors = rec.errors || [];
+      document.getElementById("welcome-errors").textContent = errors.length
+        ? "Some first-run steps failed:\n" + errors.map((e) => "• " + e).join("\n")
+        : "";
+    }
+
+    async function chooseHarness(harness, btn) {
+      const msg = document.getElementById("welcome-msg");
+      btn.disabled = true;
+      msg.textContent = "Setting up the starter Bots…";
+      try {
+        const rec = await invoke("onboarding_choose_harness", { harness });
+        msg.textContent = (rec.errors || []).length
+          ? "Some steps failed; see above."
+          : `Done: the starter Bots now use "${harness}". Open the dashboard to chat with Main Coordinator.`;
+        await refreshWelcome();
+      } catch (err) {
+        msg.textContent = "";
+        document.getElementById("welcome-errors").textContent = "Error: " + String(err);
+        btn.disabled = false;
+      }
+    }
+
+    document.getElementById("welcome-dismiss").addEventListener("click", async () => {
+      try {
+        await invoke("onboarding_dismiss");
+      } catch (err) {
+        document.getElementById("welcome-errors").textContent = "Error: " + String(err);
+        return;
+      }
+      document.getElementById("welcome").hidden = true;
+    });
 
     refresh();
   </script>

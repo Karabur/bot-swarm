@@ -434,6 +434,26 @@
       "file": "integration_commands.rs",
       "returns": "Result<IntegrationsView>"
     },
+    "onboarding_choose_harness": {
+      "args": {
+        "harness": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "onboarding.rs",
+      "returns": "Result<OnboardingRecord>"
+    },
+    "onboarding_dismiss": {
+      "args": {},
+      "file": "onboarding.rs",
+      "returns": "Result<OnboardingRecord>"
+    },
+    "onboarding_status": {
+      "args": {},
+      "file": "onboarding.rs",
+      "returns": "Result<OnboardingView>"
+    },
     "package_export_zip": {
       "args": {
         "out_path": {
