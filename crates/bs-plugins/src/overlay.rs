@@ -196,46 +196,80 @@ impl OverlayResolver {
     }
 }
 
+/// Most directory levels below a package root that [`collect_relative_files`] walks.
+pub const MAX_PACKAGE_DIR_DEPTH: usize = 64;
+
 /// Collects all regular files under `root` sorted by normalized `/` relative path.
+///
+/// Symbolic links are skipped, never followed (a link could point outside the package or
+/// back at a parent directory). Each directory is visited once (by device and inode), and
+/// nesting deeper than [`MAX_PACKAGE_DIR_DEPTH`] is an error. `.git` and `.DS_Store` are
+/// skipped. This listing feeds package copies, tree hashes, zip export and upstream PRs.
 pub fn collect_relative_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
-    collect_recursive(root, root, &mut out)?;
+    if !root.is_dir() {
+        return Ok(out);
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        if !visited.insert(dir_identity(&cur)?) {
+            continue;
+        }
+        let mut entries: Vec<PathBuf> = fs::read_dir(&cur)?
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if name == ".git" || name == ".DS_Store" {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                tracing::warn!(path = %path.display(), "skipping a symbolic link in a package");
+                continue;
+            }
+            if file_type.is_dir() {
+                if depth + 1 > MAX_PACKAGE_DIR_DEPTH {
+                    return Err(PluginError::ManifestValidation(format!(
+                        "the package nests directories deeper than {MAX_PACKAGE_DIR_DEPTH} levels"
+                    )));
+                }
+                stack.push((path, depth + 1));
+            } else if file_type.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|e| PluginError::ManifestValidation(e.to_string()))?;
+                let rel_str = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((rel_str, path));
+            }
+        }
+    }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
 
-fn collect_recursive(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
-    if !cur.is_dir() {
-        return Ok(());
-    }
-    let mut entries: Vec<PathBuf> = fs::read_dir(cur)?
-        .filter_map(|e| e.ok().map(|de| de.path()))
-        .collect();
-    entries.sort();
+/// Identifies a directory: device and inode on Unix, the canonical path elsewhere.
+#[cfg(unix)]
+fn dir_identity(dir: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(dir)?;
+    Ok((meta.dev(), meta.ino()))
+}
 
-    for path in entries {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        if name == ".git" || name == ".DS_Store" {
-            continue;
-        }
-        if path.is_dir() {
-            collect_recursive(root, &path, out)?;
-        } else if path.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| PluginError::ManifestValidation(e.to_string()))?;
-            let rel_str = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push((rel_str, path));
-        }
-    }
-    Ok(())
+#[cfg(not(unix))]
+fn dir_identity(dir: &Path) -> Result<PathBuf> {
+    Ok(fs::canonicalize(dir)?)
 }
 
 /// Recursively copies directory contents from `src` to `dst`.
@@ -303,6 +337,53 @@ mod tests {
         )?;
         fs::write(dir.join("plugin.ts"), body)?;
         Ok(dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_relative_files_skips_symlinks_and_survives_cycles() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("secret.txt"), "do not copy")?;
+
+        let pkg = tmp.path().join("pkg");
+        fs::create_dir_all(pkg.join("sub"))?;
+        fs::write(pkg.join("manifest.toml"), "id = \"p\"")?;
+        fs::write(pkg.join("sub/a.txt"), "a")?;
+        std::os::unix::fs::symlink(outside.join("secret.txt"), pkg.join("leak.txt"))?;
+        std::os::unix::fs::symlink(&outside, pkg.join("leak_dir"))?;
+        std::os::unix::fs::symlink(&pkg, pkg.join("sub/loop"))?;
+
+        let files: Vec<String> = collect_relative_files(&pkg)?
+            .into_iter()
+            .map(|(rel, _)| rel)
+            .collect();
+        assert_eq!(
+            files,
+            vec!["manifest.toml".to_owned(), "sub/a.txt".to_owned()]
+        );
+
+        // A copy carries no link and nothing from outside.
+        let copy = tmp.path().join("copy");
+        copy_dir_recursive(&pkg, &copy)?;
+        assert!(!copy.join("leak.txt").exists());
+        assert!(!copy.join("leak_dir").exists());
+        assert!(copy.join("sub/a.txt").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn collect_relative_files_limits_nesting() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let mut deep = tmp.path().join("pkg");
+        for _ in 0..=MAX_PACKAGE_DIR_DEPTH {
+            deep = deep.join("d");
+        }
+        fs::create_dir_all(&deep)?;
+        fs::write(deep.join("f.txt"), "x")?;
+        assert!(collect_relative_files(&tmp.path().join("pkg")).is_err());
+        Ok(())
     }
 
     #[test]
