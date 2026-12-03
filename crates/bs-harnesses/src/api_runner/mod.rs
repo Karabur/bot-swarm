@@ -11,7 +11,7 @@ use crate::api_runner::builtin_tools::{
 };
 use crate::error::{HarnessError, Result};
 use crate::runner::{
-    activity_kind_for_tool, AgentRunner, BoxFuture, ChatRole, HarnessCancelToken, HarnessEvent,
+    activity_kind_for_tool, AgentRunner, BoxFuture, CancellationToken, ChatRole, HarnessEvent,
     TurnOutcome, TurnRequest,
 };
 use crate::subagents::SubagentManager;
@@ -160,7 +160,7 @@ impl ApiAgentRunner {
         req: &TurnRequest,
         call: &ApiToolCall,
         events_tx: &mpsc::Sender<HarnessEvent>,
-        cancel: &HarnessCancelToken,
+        cancel: &CancellationToken,
     ) -> Result<CallToolResult> {
         if is_builtin_tool(&call.name) {
             let ctx = BuiltinToolContext {
@@ -208,7 +208,7 @@ impl ApiAgentRunner {
         principal: &McpSessionPrincipal,
         call: &ApiToolCall,
         events_tx: &mpsc::Sender<HarnessEvent>,
-        cancel: &HarnessCancelToken,
+        cancel: &CancellationToken,
     ) -> Result<CallToolResult> {
         match self.policy_gate.check(
             &principal.to_policy_context(),
@@ -286,7 +286,7 @@ impl AgentRunner for ApiAgentRunner {
         &'a self,
         req: TurnRequest,
         events_tx: mpsc::Sender<HarnessEvent>,
-        mut cancel: HarnessCancelToken,
+        cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<TurnOutcome>> {
         Box::pin(async move {
             let provider = parse_api_harness_spec(&req.harness)?;
@@ -375,7 +375,7 @@ impl AgentRunner for ApiAgentRunner {
                     resp,
                     &self.scrubber,
                     &events_tx,
-                    &mut cancel,
+                    &cancel,
                 )
                 .await
                 .map_err(|err| match err {
@@ -428,7 +428,7 @@ impl AgentRunner for ApiAgentRunner {
 
                     // A tool that ignores cancellation (an MCP call, a hung `exec`) must not
                     // keep the turn alive: the tool future is dropped on cancel.
-                    let mut tool_cancel = cancel.clone();
+                    let tool_cancel = cancel.clone();
                     let outcome = tokio::select! {
                         biased;
                         () = tool_cancel.cancelled() => Err(HarnessError::Cancelled),

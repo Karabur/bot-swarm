@@ -18,7 +18,7 @@ pub use cli_runner::{
 };
 pub use error::{HarnessError, Result};
 pub use runner::{
-    activity_kind_for_tool, AgentRunner, BoxFuture, ChatMessage, ChatRole, HarnessCancelToken,
+    activity_kind_for_tool, AgentRunner, BoxFuture, CancellationToken, ChatMessage, ChatRole,
     HarnessEvent, TurnOutcome, TurnRequest,
 };
 pub use subagents::{
@@ -271,7 +271,7 @@ mod tests {
             subagent: &'a WorldSubagent,
             prompt: &'a str,
             _events_tx: mpsc::Sender<HarnessEvent>,
-            _cancel: HarnessCancelToken,
+            _cancel: CancellationToken,
         ) -> BoxFuture<'a, crate::Result<String>> {
             Box::pin(async move { Ok(format!("{}:{prompt}", subagent.role)) })
         }
@@ -284,7 +284,7 @@ mod tests {
             _subagent: &'a WorldSubagent,
             _prompt: &'a str,
             _events_tx: mpsc::Sender<HarnessEvent>,
-            mut cancel: HarnessCancelToken,
+            cancel: CancellationToken,
         ) -> BoxFuture<'a, crate::Result<String>> {
             Box::pin(async move {
                 cancel.cancelled().await;
@@ -296,7 +296,7 @@ mod tests {
     #[tokio::test]
     async fn subagent_depth_limit_and_root_cancellation_under_50ms() -> Result<()> {
         let principal = test_principal(SessionKind::Task);
-        let root_cancel = HarnessCancelToken::new();
+        let root_cancel = CancellationToken::new();
         let (tx, mut rx) = mpsc::channel(64);
 
         // 1. Test depth 1 -> 2 -> 3 -> 4 succeed, depth 5 fails with MaxSubagentDepthExceeded
@@ -385,7 +385,7 @@ mod tests {
             Arc::new(AllowAllPolicy),
             Arc::new(HangingSubagentExecutor),
         ));
-        let hang_root = HarnessCancelToken::new();
+        let hang_root = CancellationToken::new();
         let h1 = hang_mgr
             .spawn_async(&principal, None, "h1", "wait", &hang_root, tx.clone())
             .await?;
@@ -630,7 +630,7 @@ mod tests {
             .insert("DB_PASS".to_owned(), "super_secret_pw_42".to_owned());
 
         let (tx, mut rx) = mpsc::channel(64);
-        let outcome = runner.run_turn(req, tx, HarnessCancelToken::new()).await?;
+        let outcome = runner.run_turn(req, tx, CancellationToken::new()).await?;
 
         assert_eq!(
             outcome.final_message,
@@ -746,7 +746,7 @@ mod tests {
             denied_paths: &[],
             extra_env: &extra_env,
             allow_network: false,
-            cancel: HarnessCancelToken::new(),
+            cancel: CancellationToken::new(),
         };
         let result =
             execute_builtin_tool(&ctx, BUILTIN_EXEC, json!({ "program": "/usr/bin/env" })).await;
@@ -806,7 +806,7 @@ mod tests {
         );
         req.api_secret_lease = Some(lease.as_str().to_owned());
 
-        let cancel = HarnessCancelToken::new();
+        let cancel = CancellationToken::new();
         let (tx, _rx) = mpsc::channel(64);
         let turn = tokio::spawn({
             let cancel = cancel.clone();
@@ -915,7 +915,7 @@ mod tests {
         req_openai.api_secret_lease = Some(lease.as_str().to_owned());
         let (tx, _rx) = mpsc::channel(16);
         let out_openai = openai_runner
-            .run_turn(req_openai, tx, HarnessCancelToken::new())
+            .run_turn(req_openai, tx, CancellationToken::new())
             .await?;
         assert_eq!(out_openai.final_message, "Read hello world via OpenAI");
         assert_eq!(
@@ -963,7 +963,7 @@ mod tests {
         req_gemini.api_secret_lease = Some(lease.as_str().to_owned());
         let (tx2, mut rx2) = mpsc::channel(16);
         let out_gemini = gemini_runner
-            .run_turn(req_gemini, tx2, HarnessCancelToken::new())
+            .run_turn(req_gemini, tx2, CancellationToken::new())
             .await?;
         assert_eq!(out_gemini.final_message, "Read hello world via Gemini");
         assert_eq!(
@@ -1133,7 +1133,7 @@ mod tests {
         );
         req.api_secret_lease = Some(fx.lease.clone());
         let (tx, mut rx) = mpsc::channel(4096);
-        let outcome = runner.run_turn(req, tx, HarnessCancelToken::new()).await?;
+        let outcome = runner.run_turn(req, tx, CancellationToken::new()).await?;
         let mut events = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             events.push(ev);
@@ -1540,7 +1540,7 @@ mod tests {
         req.api_secret_lease = Some(fx.lease.clone());
         let (tx, mut rx) = mpsc::channel(256);
         let handle =
-            tokio::spawn(async move { runner.run_turn(req, tx, HarnessCancelToken::new()).await });
+            tokio::spawn(async move { runner.run_turn(req, tx, CancellationToken::new()).await });
 
         // A first text delta longer than the scrubber's hold-back window.
         let first = sse(&[
@@ -1749,9 +1749,7 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
         req1.mcp_token = Some("tok_test".to_owned());
 
         let (tx1, mut rx1) = mpsc::channel(32);
-        let out1 = runner
-            .run_turn(req1, tx1, HarnessCancelToken::new())
-            .await?;
+        let out1 = runner.run_turn(req1, tx1, CancellationToken::new()).await?;
 
         assert_eq!(out1.final_message, "Completed edit cleanly");
         assert_eq!(out1.external_session_id.as_deref(), Some("claude_sess_xyz"));
@@ -1797,9 +1795,7 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
         let mut req2 = TurnRequest::new(principal.clone(), "cli:claude", &workspace, "Continue");
         req2.external_session_id = out1.external_session_id;
         let (tx2, _rx2) = mpsc::channel(16);
-        let _out2 = runner
-            .run_turn(req2, tx2, HarnessCancelToken::new())
-            .await?;
+        let _out2 = runner.run_turn(req2, tx2, CancellationToken::new()).await?;
 
         let logged = std::fs::read_to_string(&argv_log)?;
         let lines: Vec<&str> = logged.lines().collect();
@@ -1814,7 +1810,7 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
         let mut req3 = TurnRequest::new(principal, "cli:claude", &workspace, "Hang");
         req3.extra_env
             .insert("FAKE_CLAUDE_SLEEP".to_owned(), "1".to_owned());
-        let cancel = HarnessCancelToken::new();
+        let cancel = CancellationToken::new();
         let cancel_trigger = cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(25)).await;

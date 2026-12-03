@@ -8,7 +8,7 @@ use bs_core::{
     SessionScheduler, WorldHub, DEFAULT_MAX_AUTONOMOUS_TURNS,
 };
 use bs_harnesses::{
-    AgentRunner, BoxFuture, HarnessCancelToken, HarnessEvent, TurnOutcome, TurnRequest,
+    AgentRunner, BoxFuture, CancellationToken, HarnessEvent, TurnOutcome, TurnRequest,
 };
 use bs_mcp::{dispatch_tool_call, CallToolParams, CoreMcpBackend};
 use bs_proto::{BotId, BotManifest, NodeId, PolicyGate, SessionKind};
@@ -55,7 +55,7 @@ impl AgentRunner for ScriptedRunner {
         &'a self,
         req: TurnRequest,
         _events_tx: mpsc::Sender<HarnessEvent>,
-        _cancel: HarnessCancelToken,
+        _cancel: CancellationToken,
     ) -> BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
         self.requests
             .lock()

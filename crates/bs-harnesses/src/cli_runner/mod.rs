@@ -7,7 +7,7 @@ pub mod codex;
 use crate::api_runner::builtin_tools::ChunkStream;
 use crate::error::{HarnessError, Result};
 use crate::runner::{
-    AgentRunner, BoxFuture, HarnessCancelToken, HarnessEvent, TurnOutcome, TurnRequest,
+    AgentRunner, BoxFuture, CancellationToken, HarnessEvent, TurnOutcome, TurnRequest,
 };
 use bs_mcp::{ENV_MCP_SOCK, ENV_MCP_TOKEN};
 use bs_proto::{PolicyAction, PolicyDecision, PolicyGate, SessionState, SubagentId};
@@ -266,7 +266,7 @@ impl AgentRunner for CliHarnessRunner {
         &'a self,
         req: TurnRequest,
         events_tx: mpsc::Sender<HarnessEvent>,
-        mut cancel: HarnessCancelToken,
+        cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<TurnOutcome>> {
         Box::pin(async move {
             if cancel.is_cancelled() {

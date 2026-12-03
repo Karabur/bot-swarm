@@ -8,7 +8,7 @@
 
 use crate::api_runner::{anthropic, gemini, openai_compat, ApiProviderKind, ApiProviderResponse};
 use crate::error::{HarnessError, Result};
-use crate::runner::{HarnessCancelToken, HarnessEvent};
+use crate::runner::{CancellationToken, HarnessEvent};
 use bs_vault::{ChunkScrubber, SecretScrubber, StreamingHttpResponse};
 use futures_util::StreamExt;
 use std::sync::Arc;
@@ -296,7 +296,7 @@ pub async fn read_provider_response(
     mut resp: StreamingHttpResponse,
     scrubber: &Arc<SecretScrubber>,
     events_tx: &mpsc::Sender<HarnessEvent>,
-    cancel: &mut HarnessCancelToken,
+    cancel: &CancellationToken,
 ) -> Result<ApiProviderResponse> {
     if !is_event_stream(&resp) {
         let mut body = Vec::new();

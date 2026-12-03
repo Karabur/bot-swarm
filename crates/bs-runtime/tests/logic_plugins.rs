@@ -10,7 +10,7 @@ use bs_core::{
     SessionScheduler, UserApprovalDecision, WorldHub,
 };
 use bs_harnesses::{
-    AgentRunner, BoxFuture, HarnessCancelToken, HarnessEvent, TurnOutcome, TurnRequest,
+    AgentRunner, BoxFuture, CancellationToken, HarnessEvent, TurnOutcome, TurnRequest,
 };
 use bs_mcp::{
     dispatch_tool_call, list_tools_for_principal, CallToolParams, CallToolResult, McpContent,
@@ -54,7 +54,7 @@ impl AgentRunner for IdleRunner {
         &'a self,
         _req: TurnRequest,
         _events_tx: mpsc::Sender<HarnessEvent>,
-        _cancel: HarnessCancelToken,
+        _cancel: CancellationToken,
     ) -> BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
         Box::pin(async {
             Ok(TurnOutcome {

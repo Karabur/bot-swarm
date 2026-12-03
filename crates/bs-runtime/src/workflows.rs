@@ -28,8 +28,7 @@ use bs_core::{
     SessionExecutor, SessionScheduler, SessionTurnContext, SessionTurnResult, WorldHub,
 };
 use bs_harnesses::{
-    AgentRunner, HarnessCancelToken, HarnessError, HarnessEvent, SecretScrubberAdapter,
-    TurnOutcome, TurnRequest,
+    AgentRunner, HarnessError, HarnessEvent, SecretScrubberAdapter, TurnOutcome, TurnRequest,
 };
 use bs_mcp::McpSessionPrincipal;
 use bs_plugins::{
@@ -638,7 +637,7 @@ impl WorkflowSessionExecutor {
             events_rx,
         ));
 
-        let harness_cancel = HarnessCancelToken::new();
+        let harness_cancel = CancellationToken::new();
         let bridge = {
             let cancel = cancel.clone();
             let harness_cancel = harness_cancel.clone();
@@ -949,7 +948,7 @@ impl AgentRunner for StepTurnRunner {
         &'a self,
         req: TurnRequest,
         _events_tx: mpsc::Sender<HarnessEvent>,
-        cancel: HarnessCancelToken,
+        cancel: CancellationToken,
     ) -> bs_harnesses::BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
         Box::pin(async move {
             if self.cancel.is_cancelled() || cancel.is_cancelled() {
@@ -961,7 +960,7 @@ impl AgentRunner for StepTurnRunner {
             let turn_cancel = self.cancel.child_token();
             let bridge = {
                 let turn_cancel = turn_cancel.clone();
-                let mut cancel = cancel;
+                let cancel = cancel;
                 tokio::spawn(async move {
                     cancel.cancelled().await;
                     turn_cancel.cancel();

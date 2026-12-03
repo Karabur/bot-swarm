@@ -13,7 +13,7 @@ use bs_core::{
     SessionTurnResult, TriggerScheduler, UserApprovalDecision, WebhookHookConfig, WebhookState,
     WorldHub,
 };
-use bs_harnesses::{AgentRunner, HarnessCancelToken, HarnessEvent, TurnOutcome, TurnRequest};
+use bs_harnesses::{AgentRunner, HarnessEvent, TurnOutcome, TurnRequest};
 use bs_mcp::{
     bridge_stdio_with_stream, serve_mcp_stream, AppRequestChangeParams, CallToolResult,
     ContextListMountsParams, ContextReadParams, ContextSearchParams, CoreMcpBackend,
@@ -421,7 +421,7 @@ impl AgentRunner for CountingWorkflowAgent {
         &'a self,
         req: TurnRequest,
         _events_tx: mpsc::Sender<HarnessEvent>,
-        _cancel: HarnessCancelToken,
+        _cancel: CancellationToken,
     ) -> bs_harnesses::BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
         let calls = Arc::clone(&self.calls);
         Box::pin(async move {
@@ -620,7 +620,7 @@ steps:
             scrubber: Arc::new(NoopScrubber),
             default_harness: "claude".to_owned(),
             events_tx: None,
-            cancel: HarnessCancelToken::new(),
+            cancel: CancellationToken::new(),
         };
         let outcome = engine
             .run_workflow(&spec, &session_id, json!({}), &ctx)
@@ -652,7 +652,7 @@ steps:
         scrubber: Arc::new(NoopScrubber),
         default_harness: "claude".to_owned(),
         events_tx: None,
-        cancel: HarnessCancelToken::new(),
+        cancel: CancellationToken::new(),
     };
 
     let mut specs_map = HashMap::new();

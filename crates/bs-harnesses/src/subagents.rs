@@ -1,7 +1,7 @@
 //! Recursive ad-hoc subagent manager (`T3.5`, `FR-U2`, `FR-S1`, `SEC-U4`).
 
 use crate::error::{HarnessError, Result};
-use crate::runner::{BoxFuture, HarnessCancelToken, HarnessEvent};
+use crate::runner::{BoxFuture, CancellationToken, HarnessEvent};
 use bs_mcp::McpSessionPrincipal;
 use bs_proto::{
     ActivityKind, PolicyAction, PolicyDecision, PolicyGate, SessionId, SessionState, SubagentId,
@@ -29,7 +29,7 @@ pub trait SubagentExecutor: Send + Sync {
         subagent: &'a WorldSubagent,
         prompt: &'a str,
         events_tx: mpsc::Sender<HarnessEvent>,
-        subagent_cancel: HarnessCancelToken,
+        subagent_cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<String>>;
 }
 
@@ -37,7 +37,7 @@ pub trait SubagentExecutor: Send + Sync {
 struct SubagentEntry {
     world: WorldSubagent,
     depth: u8,
-    cancel: HarnessCancelToken,
+    cancel: CancellationToken,
     output: Option<String>,
     error: Option<String>,
 }
@@ -61,7 +61,7 @@ pub struct SpawnedSubagent {
     pub subagent_id: SubagentId,
     pub depth: u8,
     pub world: WorldSubagent,
-    pub cancel: HarnessCancelToken,
+    pub cancel: CancellationToken,
     pub handle: JoinHandle<Result<String>>,
 }
 
@@ -105,7 +105,7 @@ impl SubagentManager {
         parent_subagent_id: Option<SubagentId>,
         role: impl Into<String>,
         prompt: impl Into<String>,
-        root_cancel: &HarnessCancelToken,
+        root_cancel: &CancellationToken,
         events_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<SpawnedSubagent> {
         let role = role.into();
@@ -180,7 +180,7 @@ impl SubagentManager {
         let entries = Arc::clone(&self.entries);
         let task_world = world.clone();
         let task_id = subagent_id.clone();
-        let mut task_cancel = child_cancel.clone();
+        let task_cancel = child_cancel.clone();
         let task_events = events_tx.clone();
 
         let handle = tokio::spawn(async move {
@@ -250,7 +250,7 @@ impl SubagentManager {
         parent_subagent_id: Option<SubagentId>,
         role: impl Into<String>,
         prompt: impl Into<String>,
-        root_cancel: &HarnessCancelToken,
+        root_cancel: &CancellationToken,
         events_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<(SubagentId, String)> {
         let spawned = self
@@ -369,7 +369,7 @@ impl SubagentManager {
         }
     }
 
-    /// Cancels `subagent_id` and all nested child subagents via [`HarnessCancelToken`].
+    /// Cancels `subagent_id` and all nested child subagents via [`CancellationToken`].
     pub fn cancel_subagent(&self, subagent_id: &SubagentId) -> bool {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = guard.get(subagent_id) else {
@@ -399,7 +399,7 @@ mod tests {
             subagent: &'a WorldSubagent,
             _prompt: &'a str,
             _events_tx: mpsc::Sender<HarnessEvent>,
-            _cancel: HarnessCancelToken,
+            _cancel: CancellationToken,
         ) -> BoxFuture<'a, Result<String>> {
             Box::pin(async move { Ok(subagent.role.clone()) })
         }
@@ -422,7 +422,7 @@ mod tests {
         let mgr = SubagentManager::new(Arc::new(AllowAll), Arc::new(Echo));
         let session = SessionId::new_ulid();
         let root = principal(&session);
-        let cancel = HarnessCancelToken::new();
+        let cancel = CancellationToken::new();
         let (tx, _rx) = mpsc::channel(64);
 
         let first = mgr

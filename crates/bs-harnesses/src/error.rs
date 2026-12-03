@@ -28,7 +28,7 @@ pub enum HarnessError {
     #[error("path traversal denied: {0}")]
     PathTraversalDenied(String),
 
-    /// Turn or subagent was cancelled via [`crate::HarnessCancelToken`].
+    /// Turn or subagent was cancelled via [`crate::CancellationToken`].
     #[error("harness execution cancelled")]
     Cancelled,
 

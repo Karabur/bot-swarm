@@ -16,7 +16,7 @@ use crate::workflows::schema::{
     StepExecutionOutput, WorkflowEvalContext, WorkflowSpec, WorkflowStepSpec,
     HARD_MAX_LOOP_ITERATIONS, HARD_MAX_TOTAL_LOOP_PASSES,
 };
-use bs_harnesses::{AgentRunner, HarnessCancelToken, HarnessEvent, TurnRequest};
+use bs_harnesses::{AgentRunner, CancellationToken, HarnessEvent, TurnRequest};
 use bs_mcp::McpSessionPrincipal;
 use bs_proto::{DagStepStatus, DagStepView, FlowEdge, FlowKind, SessionId, WorkflowRunId};
 use bs_sandbox::{SandboxError, SandboxRunner, SandboxSpec, SandboxedOutput, TextScrubber};
@@ -63,7 +63,7 @@ pub struct WorkflowExecContext {
     pub scrubber: Arc<dyn TextScrubber>,
     pub default_harness: String,
     pub events_tx: Option<mpsc::Sender<WorkflowEvent>>,
-    pub cancel: HarnessCancelToken,
+    pub cancel: CancellationToken,
 }
 
 /// Final or paused outcome of a workflow execution/resume call.
@@ -94,7 +94,7 @@ struct Drive<'a> {
     lease: &'a RunLease,
     checkpoints: &'a StepCheckpoints,
     /// Cancelled when the session is cancelled or the lease is lost.
-    run_cancel: HarnessCancelToken,
+    run_cancel: CancellationToken,
     lease_lost: Arc<AtomicBool>,
 }
 
@@ -266,7 +266,7 @@ impl WorkflowEngine {
         &self,
         spec: &WorkflowSpec,
         run_id: &WorkflowRunId,
-        guard: &(LeaseGuard, HarnessCancelToken, Arc<AtomicBool>),
+        guard: &(LeaseGuard, CancellationToken, Arc<AtomicBool>),
         exec_ctx: &WorkflowExecContext,
     ) -> Result<WorkflowRunOutcome> {
         let (lease_guard, run_cancel, lease_lost) = guard;
@@ -311,7 +311,7 @@ impl WorkflowEngine {
     async fn acquire_lease(
         &self,
         run_id: &WorkflowRunId,
-        cancel: &HarnessCancelToken,
+        cancel: &CancellationToken,
     ) -> Result<RunLease> {
         let owner = format!("wfx_{}", ulid::Ulid::new().to_string().to_lowercase());
         let poll = (self.lease_ttl / 4).clamp(Duration::from_millis(25), Duration::from_secs(1));
@@ -352,7 +352,7 @@ impl WorkflowEngine {
         &self,
         lease: RunLease,
         exec_ctx: &WorkflowExecContext,
-    ) -> (LeaseGuard, HarnessCancelToken, Arc<AtomicBool>) {
+    ) -> (LeaseGuard, CancellationToken, Arc<AtomicBool>) {
         let run_cancel = exec_ctx.cancel.child_token();
         let lease_lost = Arc::new(AtomicBool::new(false));
         let renewer = {
@@ -544,7 +544,7 @@ impl WorkflowEngine {
         d: &Drive<'_>,
         step_id: &str,
         timeout: Option<(Duration, u64)>,
-        work: impl FnOnce(HarnessCancelToken) -> F,
+        work: impl FnOnce(CancellationToken) -> F,
     ) -> Result<T>
     where
         F: Future<Output = Result<T>> + Send,
@@ -563,7 +563,7 @@ impl WorkflowEngine {
         let step_cancel = d.run_cancel.child_token();
         let fut = work(step_cancel.clone());
         tokio::pin!(fut);
-        let mut run_cancel = d.run_cancel.clone();
+        let run_cancel = d.run_cancel.clone();
         let stop = tokio::select! {
             res = &mut fut => return res,
             _ = tokio::time::sleep(limit) => stop_at_limit,
@@ -1264,7 +1264,7 @@ async fn run_exec(
     program: &Path,
     args: &[String],
     scrubber: Arc<dyn TextScrubber>,
-    mut cancel: HarnessCancelToken,
+    cancel: CancellationToken,
 ) -> Result<SandboxedOutput> {
     let mut child = runner.spawn(spec, program, args, scrubber).await?;
     // Close stdin so children reading until EOF do not hang waiting on an unused pipe.
@@ -1564,7 +1564,7 @@ mod tests {
             &'a self,
             req: TurnRequest,
             _events_tx: mpsc::Sender<HarnessEvent>,
-            _cancel: HarnessCancelToken,
+            _cancel: CancellationToken,
         ) -> bs_harnesses::BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
             let rel = self.file_to_edit.clone();
             Box::pin(async move {
@@ -1694,7 +1694,7 @@ steps:
             scrubber: Arc::new(NoopScrubber),
             default_harness: "claude".to_owned(),
             events_tx: Some(ev_tx),
-            cancel: HarnessCancelToken::new(),
+            cancel: CancellationToken::new(),
         };
 
         let outcome = engine
@@ -1778,7 +1778,7 @@ steps:
             scrubber: Arc::new(NoopScrubber),
             default_harness: "claude".to_owned(),
             events_tx: None,
-            cancel: HarnessCancelToken::new(),
+            cancel: CancellationToken::new(),
         };
 
         let err = engine
@@ -1808,7 +1808,7 @@ steps:
                 &'a self,
                 _req: TurnRequest,
                 _events_tx: mpsc::Sender<HarnessEvent>,
-                _cancel: HarnessCancelToken,
+                _cancel: CancellationToken,
             ) -> bs_harnesses::BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
                 let calls = Arc::clone(&self.calls);
                 Box::pin(async move {
@@ -1864,7 +1864,7 @@ steps:
                 scrubber: Arc::new(NoopScrubber),
                 default_harness: "claude".to_owned(),
                 events_tx: None,
-                cancel: HarnessCancelToken::new(),
+                cancel: CancellationToken::new(),
             };
             let outcome = engine
                 .run_workflow(&spec, &session_id, serde_json::json!({}), &ctx)
@@ -1892,7 +1892,7 @@ steps:
             scrubber: Arc::new(NoopScrubber),
             default_harness: "claude".to_owned(),
             events_tx: None,
-            cancel: HarnessCancelToken::new(),
+            cancel: CancellationToken::new(),
         };
 
         let mut specs_map = HashMap::new();
@@ -1990,7 +1990,7 @@ steps:
             scrubber: Arc::new(NoopScrubber),
             default_harness: "claude".to_owned(),
             events_tx: None,
-            cancel: HarnessCancelToken::new(),
+            cancel: CancellationToken::new(),
         }
     }
 
@@ -2039,7 +2039,7 @@ steps:
                 &'a self,
                 _req: TurnRequest,
                 _events_tx: mpsc::Sender<HarnessEvent>,
-                _cancel: HarnessCancelToken,
+                _cancel: CancellationToken,
             ) -> bs_harnesses::BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
                 Box::pin(async move {
                     self.started.notify_one();
@@ -2316,7 +2316,7 @@ steps:
                 &'a self,
                 _req: TurnRequest,
                 _events_tx: mpsc::Sender<HarnessEvent>,
-                mut cancel: HarnessCancelToken,
+                cancel: CancellationToken,
             ) -> bs_harnesses::BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
                 Box::pin(async move {
                     self.started.notify_one();

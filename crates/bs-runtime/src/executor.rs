@@ -11,8 +11,8 @@ use bs_core::{
 };
 use bs_harnesses::{
     parse_api_harness_spec, parse_cli_harness_spec, AgentRunner, ApiAgentRunner, ApiProviderKind,
-    ChatMessage, ChatRole, CliHarnessConfig, CliHarnessKind, CliHarnessRunner, HarnessCancelToken,
-    HarnessError, HarnessEvent, TurnOutcome, TurnRequest,
+    ChatMessage, ChatRole, CliHarnessConfig, CliHarnessKind, CliHarnessRunner, HarnessError,
+    HarnessEvent, TurnOutcome, TurnRequest,
 };
 use bs_mcp::McpSessionPrincipal;
 use bs_proto::{
@@ -365,7 +365,7 @@ async fn run_turn(
     let mut steering: Vec<String> = Vec::new();
 
     for _attempt in 0..=MAX_STEER_RESTARTS {
-        let harness_cancel = HarnessCancelToken::new();
+        let harness_cancel = CancellationToken::new();
         let (events_tx, events_rx) = mpsc::channel::<HarnessEvent>(256);
         let mut forwarder = AbortOnDrop(tokio::spawn(forward_events(
             Arc::clone(&shared),

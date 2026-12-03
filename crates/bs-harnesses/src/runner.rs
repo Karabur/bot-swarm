@@ -1,4 +1,4 @@
-//! `AgentRunner` trait, normalized `HarnessEvent` telemetry, and hierarchical `HarnessCancelToken` (`T3.5`).
+//! `AgentRunner` trait, normalized `HarnessEvent` telemetry, and the hierarchical `CancellationToken` (`T3.5`).
 
 use crate::error::Result;
 use bs_mcp::McpSessionPrincipal;
@@ -8,90 +8,14 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 
 /// Object-safe boxed future returned by [`AgentRunner`] and [`crate::SubagentExecutor`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Lightweight hierarchical cancellation token backed by `tokio::sync::watch`.
-///
-/// Cancelling a parent token immediately propagates to all child tokens created via
-/// [`HarnessCancelToken::child_token`], while cancelling a child leaves its parent intact.
-#[derive(Clone, Debug)]
-pub struct HarnessCancelToken {
-    tx: Arc<watch::Sender<bool>>,
-    rx: watch::Receiver<bool>,
-    parent: Option<Box<HarnessCancelToken>>,
-}
-
-impl Default for HarnessCancelToken {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HarnessCancelToken {
-    /// Creates an uncancelled root cancellation token.
-    pub fn new() -> Self {
-        let (tx, rx) = watch::channel(false);
-        Self {
-            tx: Arc::new(tx),
-            rx,
-            parent: None,
-        }
-    }
-
-    /// Triggers cancellation on this token and all descendant child tokens.
-    pub fn cancel(&self) {
-        let _ = self.tx.send(true);
-    }
-
-    /// Returns `true` if this token or any ancestor token has been cancelled.
-    pub fn is_cancelled(&self) -> bool {
-        *self.rx.borrow()
-            || self
-                .parent
-                .as_deref()
-                .is_some_and(HarnessCancelToken::is_cancelled)
-    }
-
-    /// Creates a child token that automatically cancels whenever `self` cancels.
-    pub fn child_token(&self) -> Self {
-        let (tx, rx) = watch::channel(self.is_cancelled());
-        let tx = Arc::new(tx);
-
-        if !self.is_cancelled() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let mut parent_rx = self.rx.clone();
-                let child_tx = Arc::clone(&tx);
-                handle.spawn(async move {
-                    while !*parent_rx.borrow() {
-                        if parent_rx.changed().await.is_err() {
-                            return;
-                        }
-                    }
-                    let _ = child_tx.send(true);
-                });
-            }
-        }
-
-        Self {
-            tx,
-            rx,
-            parent: Some(Box::new(self.clone())),
-        }
-    }
-
-    /// Waits asynchronously until this token (or any ancestor) is cancelled.
-    pub async fn cancelled(&mut self) {
-        while !self.is_cancelled() {
-            if self.rx.changed().await.is_err() {
-                break;
-            }
-        }
-    }
-}
+/// Hierarchical cancellation token for turns and subagents. It is the same type as
+/// `bs_core::CancellationToken`: one implementation for the whole workspace (review-3 OPS-CANCEL).
+pub use tokio_util::sync::CancellationToken;
 
 /// Normalized live telemetry events emitted by both Native API and CLI harnesses into the World Graph.
 ///
@@ -275,7 +199,7 @@ pub trait AgentRunner: Send + Sync {
         &'a self,
         req: TurnRequest,
         events_tx: mpsc::Sender<HarnessEvent>,
-        cancel: HarnessCancelToken,
+        cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<TurnOutcome>>;
 }
 

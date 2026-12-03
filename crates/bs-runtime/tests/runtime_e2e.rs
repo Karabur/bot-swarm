@@ -8,8 +8,7 @@ use bs_core::{
     INTERRUPTED_BY_RESTART,
 };
 use bs_harnesses::{
-    AgentRunner, BoxFuture, HarnessCancelToken, HarnessError, HarnessEvent, TurnOutcome,
-    TurnRequest,
+    AgentRunner, BoxFuture, CancellationToken, HarnessError, HarnessEvent, TurnOutcome, TurnRequest,
 };
 use bs_mcp::{dispatch_tool_call, CallToolParams, McpSessionPrincipal};
 use bs_proto::{
@@ -43,7 +42,7 @@ const TEST_TOKEN: &str = "sk-ant-oat01-TESTtoken_0123456789abcdefghijklmnopqrstu
 type RunFn = dyn Fn(
         TurnRequest,
         mpsc::Sender<HarnessEvent>,
-        HarnessCancelToken,
+        CancellationToken,
     ) -> BoxFuture<'static, bs_harnesses::Result<TurnOutcome>>
     + Send
     + Sync;
@@ -75,7 +74,7 @@ impl AgentRunner for ScriptedRunner {
         &'a self,
         req: TurnRequest,
         events_tx: mpsc::Sender<HarnessEvent>,
-        cancel: HarnessCancelToken,
+        cancel: CancellationToken,
     ) -> BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
         self.requests
             .lock()
@@ -674,7 +673,7 @@ async fn empty_output_is_not_reported_as_completion() -> Result<()> {
 }
 
 fn wait_for_cancel_runner(started: Arc<tokio::sync::Notify>) -> Arc<ScriptedRunner> {
-    ScriptedRunner::new(Box::new(move |req, _tx, mut cancel| {
+    ScriptedRunner::new(Box::new(move |req, _tx, cancel| {
         let started = Arc::clone(&started);
         Box::pin(async move {
             started.notify_one();
@@ -736,7 +735,7 @@ async fn steer_restarts_the_turn_with_guidance() -> Result<()> {
     let calls = Arc::new(Mutex::new(0usize));
     let calls_c = Arc::clone(&calls);
     let started_c = Arc::clone(&started);
-    let runner = ScriptedRunner::new(Box::new(move |req, _tx, mut cancel| {
+    let runner = ScriptedRunner::new(Box::new(move |req, _tx, cancel| {
         let started = Arc::clone(&started_c);
         let calls = Arc::clone(&calls_c);
         Box::pin(async move {
@@ -1788,7 +1787,7 @@ async fn fake_claude_runs_under_builtin_macos_seatbelt() -> Result<()> {
 /// It reports each request it gets on `seen`.
 fn blocking_then_answering_runner(seen: mpsc::UnboundedSender<TurnRequest>) -> Arc<ScriptedRunner> {
     let calls = Arc::new(Mutex::new(0usize));
-    ScriptedRunner::new(Box::new(move |req, _tx, mut cancel| {
+    ScriptedRunner::new(Box::new(move |req, _tx, cancel| {
         let calls = Arc::clone(&calls);
         let seen = seen.clone();
         Box::pin(async move {
@@ -2184,7 +2183,7 @@ async fn a_package_sandbox_extension_is_off_until_the_user_switches_it_on() -> R
 
     // Every run blocks until it is cancelled, so the brokers of the turn stay up meanwhile.
     let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<TurnRequest>();
-    let runner = ScriptedRunner::new(Box::new(move |req, _tx, mut cancel| {
+    let runner = ScriptedRunner::new(Box::new(move |req, _tx, cancel| {
         let seen = seen_tx.clone();
         Box::pin(async move {
             let _ = seen.send(req);
@@ -2387,7 +2386,7 @@ async fn bot_secrets_reach_the_cli_only_as_placeholders_resolved_by_the_gateway(
 
     // Every run blocks until it is cancelled, so the brokers of the turn stay up meanwhile.
     let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<TurnRequest>();
-    let runner = ScriptedRunner::new(Box::new(move |req, _tx, mut cancel| {
+    let runner = ScriptedRunner::new(Box::new(move |req, _tx, cancel| {
         let seen = seen_tx.clone();
         Box::pin(async move {
             let _ = seen.send(req);

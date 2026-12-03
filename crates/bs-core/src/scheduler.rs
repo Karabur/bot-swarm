@@ -22,7 +22,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 
@@ -39,100 +39,9 @@ pub const DEFAULT_TURN_CANCEL_DEADLINE: Duration = Duration::from_secs(15);
 /// How long a chat session's worker task waits for a new turn before it exits.
 pub const DEFAULT_CHAT_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Lightweight cooperative cancellation token built on `tokio::sync::watch`
-/// with hierarchical child propagation.
-#[derive(Debug, Clone)]
-pub struct CancellationToken {
-    inner: Arc<CancelNode>,
-}
-
-#[derive(Debug)]
-struct CancelNode {
-    tx: Arc<tokio::sync::watch::Sender<bool>>,
-    rx: tokio::sync::watch::Receiver<bool>,
-    children: Mutex<Vec<Weak<CancelNode>>>,
-}
-
-impl Default for CancellationToken {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CancellationToken {
-    /// Creates an uncancelled root token.
-    pub fn new() -> Self {
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        Self {
-            inner: Arc::new(CancelNode {
-                tx: Arc::new(tx),
-                rx,
-                children: Mutex::new(Vec::new()),
-            }),
-        }
-    }
-
-    /// Triggers cancellation on this token and all descendant child tokens.
-    pub fn cancel(&self) {
-        self.inner.cancel_recursive();
-    }
-
-    /// Returns `true` if cancellation has been requested.
-    pub fn is_cancelled(&self) -> bool {
-        *self.inner.rx.borrow()
-    }
-
-    /// Creates a child token that automatically cancels when this token is cancelled.
-    pub fn child_token(&self) -> Self {
-        if self.is_cancelled() {
-            let child = Self::new();
-            child.cancel();
-            return child;
-        }
-        let child = Self::new();
-        {
-            let mut children = self
-                .inner
-                .children
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            children.retain(|weak| weak.strong_count() > 0);
-            children.push(Arc::downgrade(&child.inner));
-        }
-        if self.is_cancelled() {
-            child.cancel();
-        }
-        child
-    }
-
-    /// Resolves once cancellation has been triggered.
-    pub async fn cancelled(&self) {
-        let mut rx = self.inner.rx.clone();
-        while !*rx.borrow_and_update() {
-            if rx.changed().await.is_err() {
-                break;
-            }
-        }
-    }
-}
-
-impl CancelNode {
-    fn cancel_recursive(&self) {
-        let _ = self.tx.send(true);
-        let children = {
-            let mut guard = self
-                .children
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let drained: Vec<Arc<CancelNode>> = guard.iter().filter_map(Weak::upgrade).collect();
-            guard.clear();
-            drained
-        };
-        for child in children {
-            child.cancel_recursive();
-        }
-    }
-}
+/// Hierarchical cooperative cancellation token. One implementation (`tokio_util`) is used
+/// across the workspace; `bs_harnesses` re-exports the same type (review-3 OPS-CANCEL).
+pub use tokio_util::sync::CancellationToken;
 
 /// Execution context passed to [`SessionExecutor::execute_turn`].
 #[derive(Debug)]

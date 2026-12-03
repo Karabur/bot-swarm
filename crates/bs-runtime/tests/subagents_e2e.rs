@@ -4,8 +4,7 @@
 use anyhow::{anyhow, Result};
 use bs_core::{AllowAllV1PolicyGate, SessionScheduler, WorldHub};
 use bs_harnesses::{
-    AgentRunner, BoxFuture, HarnessCancelToken, HarnessError, HarnessEvent, TurnOutcome,
-    TurnRequest,
+    AgentRunner, BoxFuture, CancellationToken, HarnessError, HarnessEvent, TurnOutcome, TurnRequest,
 };
 use bs_mcp::{dispatch_tool_call, CallToolParams, CoreMcpBackend, McpContent};
 use bs_proto::{
@@ -38,7 +37,7 @@ const DEPTH_ERROR: &str = "maximum subagent depth exceeded: depth 5 > max 4";
 type RunFn = dyn Fn(
         TurnRequest,
         mpsc::Sender<HarnessEvent>,
-        HarnessCancelToken,
+        CancellationToken,
     ) -> BoxFuture<'static, bs_harnesses::Result<TurnOutcome>>
     + Send
     + Sync;
@@ -70,7 +69,7 @@ impl AgentRunner for ScriptedRunner {
         &'a self,
         req: TurnRequest,
         events_tx: mpsc::Sender<HarnessEvent>,
-        cancel: HarnessCancelToken,
+        cancel: CancellationToken,
     ) -> BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
         self.requests
             .lock()
@@ -461,7 +460,7 @@ async fn cancelling_the_session_turn_cancels_its_running_subagents() -> Result<(
         Arc::clone(&sub_started),
         Arc::clone(&sub_cancelled),
     );
-    let runner = ScriptedRunner::new(Box::new(move |req, _tx, mut cancel| {
+    let runner = ScriptedRunner::new(Box::new(move |req, _tx, cancel| {
         let cell = Arc::clone(&runner_cell);
         let started = Arc::clone(&started);
         let cancelled = Arc::clone(&cancelled);

@@ -1,7 +1,7 @@
 //! Sandboxed built-in workspace tools (`fs_read`, `fs_edit`, `glob`, `grep`, `exec`) (`T3.6`).
 
 use crate::error::{HarnessError, Result};
-use crate::runner::HarnessCancelToken;
+use crate::runner::CancellationToken;
 use bs_mcp::{CallToolResult, McpSessionPrincipal, McpToolDefinition};
 use bs_proto::{PolicyAction, PolicyDecision, PolicyGate};
 use bs_sandbox::{SandboxRunner, SandboxSpec, StreamScrubber, TextScrubber};
@@ -210,7 +210,7 @@ pub struct BuiltinToolContext<'a> {
     pub extra_env: &'a HashMap<String, String>,
     pub allow_network: bool,
     /// Cancels a running `exec`: its whole process group is killed.
-    pub cancel: HarnessCancelToken,
+    pub cancel: CancellationToken,
 }
 
 #[derive(Debug, Deserialize)]
@@ -605,7 +605,7 @@ async fn run_exec(ctx: &BuiltinToolContext<'_>, args: ExecArgs) -> Result<CallTo
     apply_exec_env(&mut spec, ctx.extra_env);
 
     let scrubber: Arc<dyn TextScrubber> = Arc::new(SecretScrubberAdapter(Arc::clone(ctx.scrubber)));
-    let mut cancel = ctx.cancel.clone();
+    let cancel = ctx.cancel.clone();
     if cancel.is_cancelled() {
         return Err(HarnessError::Cancelled);
     }

@@ -13,7 +13,7 @@
 
 use crate::runtime::RuntimeShared;
 use bs_harnesses::{
-    AgentRunner, BoxFuture, HarnessCancelToken, HarnessError, HarnessEvent, SubagentExecutor,
+    AgentRunner, BoxFuture, CancellationToken, HarnessError, HarnessEvent, SubagentExecutor,
     TurnRequest,
 };
 use bs_mcp::{
@@ -31,7 +31,7 @@ pub(crate) struct ActiveTurn {
     pub runner: Arc<dyn AgentRunner>,
     pub request: TurnRequest,
     /// Cancelled when the turn attempt ends; every subagent token is a child of it.
-    pub cancel: HarnessCancelToken,
+    pub cancel: CancellationToken,
     /// The turn's event stream into the World Graph.
     pub events_tx: mpsc::Sender<HarnessEvent>,
 }
@@ -40,7 +40,7 @@ pub(crate) struct ActiveTurn {
 pub(crate) struct ActiveTurnGuard {
     shared: Arc<RuntimeShared>,
     session_id: SessionId,
-    cancel: HarnessCancelToken,
+    cancel: CancellationToken,
 }
 
 impl ActiveTurnGuard {
@@ -125,7 +125,7 @@ impl SubagentExecutor for RuntimeSubagentExecutor {
         subagent: &'a WorldSubagent,
         prompt: &'a str,
         events_tx: mpsc::Sender<HarnessEvent>,
-        subagent_cancel: HarnessCancelToken,
+        subagent_cancel: CancellationToken,
     ) -> BoxFuture<'a, bs_harnesses::Result<String>> {
         Box::pin(async move {
             let shared = self.shared.upgrade().ok_or_else(|| {

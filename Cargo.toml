@@ -107,6 +107,7 @@ block2 = "0.6"
 tempfile = "3"
 tokio-rustls = "0.26"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
 tower = { version = "0.5", features = ["util"] }
 tracing-journald = "0.3"
 url = "2"
