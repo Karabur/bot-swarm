@@ -1547,13 +1547,7 @@ impl HeadlessNodeRuntime {
                     updated.worktree_path = None;
                 }
                 self.db.sessions().upsert_session(&updated).await?;
-                if let Some(mut sess) = self
-                    .world_hub
-                    .snapshot()
-                    .sessions
-                    .into_iter()
-                    .find(|s| &s.id == session_id)
-                {
+                if let Some(mut sess) = self.world_hub.session(session_id) {
                     sess.worktree_branch = None;
                     sess.updated_at_ms = now_ms.max(0) as u64;
                     self.world_hub.upsert_session(sess);

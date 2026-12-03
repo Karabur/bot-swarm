@@ -222,11 +222,7 @@ fn world_bot(
     manifest: &BotManifest,
     state: BotState,
 ) -> WorldBot {
-    let existing = world_hub
-        .snapshot()
-        .bots
-        .into_iter()
-        .find(|b| b.id == bot.bot_id && b.project_id == bot.scope_project_id);
+    let existing = world_hub.bot(bot.scope_project_id.as_ref(), &bot.bot_id);
     match existing {
         Some(mut b) => {
             b.name = manifest.name.clone();

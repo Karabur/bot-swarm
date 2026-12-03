@@ -706,10 +706,8 @@ impl SessionScheduler {
         // Ensure Bot exists in WorldHub.
         let existing_in_world = self
             .world_hub
-            .snapshot()
-            .bots
-            .into_iter()
-            .any(|b| b.id == bot_id && b.project_id == scope_project_id);
+            .bot(scope_project_id.as_ref(), &bot_id)
+            .is_some();
         if !existing_in_world {
             self.world_hub.upsert_bot(WorldBot {
                 id: bot_id,
@@ -2502,10 +2500,7 @@ impl PromptSources {
             .collect();
         let node_name = self
             .world_hub
-            .snapshot()
-            .nodes
-            .into_iter()
-            .find(|n| n.id == self.node_id)
+            .node(&self.node_id)
             .map(|n| n.name)
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| self.node_id.to_string());

@@ -710,8 +710,7 @@ pub const DEFAULT_CHAT_HISTORY_LIMIT: usize = 200;
 fn bot_display_names(state: &DesktopHostState) -> BTreeMap<String, String> {
     state
         .world_hub
-        .snapshot()
-        .bots
+        .bots()
         .into_iter()
         .map(|b| (b.id.to_string(), b.name))
         .collect()
@@ -1185,13 +1184,7 @@ async fn detach_session_worktree(
         rec.updated_at_ms = now_ms_i64();
         state.db.sessions().upsert_session(&rec).await?;
     }
-    if let Some(mut sess) = state
-        .world_hub
-        .snapshot()
-        .sessions
-        .into_iter()
-        .find(|s| &s.id == sid)
-    {
+    if let Some(mut sess) = state.world_hub.session(sid) {
         sess.worktree_branch = None;
         sess.updated_at_ms = now_ms_i64().max(0) as u64;
         state.world_hub.upsert_session(sess);

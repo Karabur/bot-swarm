@@ -16,17 +16,158 @@ use tokio::sync::broadcast;
 /// Maximum number of recent [`FlowEdge`] events retained in [`WorldHub`].
 pub const MAX_RECENT_FLOWS: usize = 500;
 
+/// Maximum number of terminal (`Completed`, `Failed`, `Cancelled`) sessions kept in the live
+/// graph. Older terminal sessions are dropped from the graph (with an `EntityRemoved` delta);
+/// they stay in storage. Running and waiting sessions are never dropped (review-3 R10).
+pub const MAX_RECENT_TERMINAL_SESSIONS: usize = 200;
+
 /// Broadcast channel capacity for live [`WorldDelta`] subscribers.
 pub const WORLD_DELTA_CHANNEL_CAPACITY: usize = 2048;
+
+/// A Bot scope: `(project_id, bot_id)`, the same key the `bots` map uses.
+type ScopeKey = (Option<ProjectId>, BotId);
+
+/// Incremental rollup of the sessions of one Bot scope, so a session update does not rescan
+/// every session (review-3 R10).
+#[derive(Debug, Default)]
+struct ScopeAgg {
+    needs_input: usize,
+    error: usize,
+    working: usize,
+    /// Sessions that set the Bot's activity, keyed so the last entry wins:
+    /// `(state priority, updated_at_ms, session id)`.
+    active: BTreeMap<(u8, u64, SessionId), ActivityKind>,
+}
+
+impl ScopeAgg {
+    fn is_empty(&self) -> bool {
+        self.needs_input == 0 && self.error == 0 && self.working == 0 && self.active.is_empty()
+    }
+
+    fn apply(&mut self, session: &WorldSession, add: bool) {
+        let counter = match session_state_to_bot_state(session.state) {
+            BotState::NeedsInput => Some(&mut self.needs_input),
+            BotState::Error => Some(&mut self.error),
+            BotState::Working => Some(&mut self.working),
+            BotState::Idle | BotState::Paused | BotState::PendingConfigTrust => None,
+        };
+        if let Some(counter) = counter {
+            if add {
+                *counter += 1;
+            } else {
+                *counter = counter.saturating_sub(1);
+            }
+        }
+        if is_activity_state(session.state) {
+            let key = (
+                state_priority(session.state),
+                session.updated_at_ms,
+                session.id.clone(),
+            );
+            if add {
+                self.active.insert(key, session.activity);
+            } else {
+                self.active.remove(&key);
+            }
+        }
+    }
+
+    fn rollup(&self) -> (BotState, ActivityKind) {
+        let state = if self.needs_input > 0 {
+            BotState::NeedsInput
+        } else if self.error > 0 {
+            BotState::Error
+        } else if self.working > 0 {
+            BotState::Working
+        } else {
+            BotState::Idle
+        };
+        let activity = self
+            .active
+            .last_key_value()
+            .map(|(_, activity)| *activity)
+            .unwrap_or(ActivityKind::Idle);
+        (state, activity)
+    }
+}
 
 #[derive(Debug, Default)]
 struct WorldState {
     nodes: BTreeMap<NodeId, WorldNode>,
     projects: BTreeMap<ProjectId, WorldProject>,
-    bots: BTreeMap<(Option<ProjectId>, BotId), WorldBot>,
+    bots: BTreeMap<ScopeKey, WorldBot>,
     sessions: BTreeMap<SessionId, WorldSession>,
     subagents: BTreeMap<SubagentId, WorldSubagent>,
     recent_flows: VecDeque<FlowEdge>,
+    /// Session rollups per `(session.project_id, session.bot_id)`.
+    scope_aggs: BTreeMap<ScopeKey, ScopeAgg>,
+    /// Terminal sessions in the graph, oldest first; capped at
+    /// [`MAX_RECENT_TERMINAL_SESSIONS`].
+    recent_terminal: VecDeque<SessionId>,
+}
+
+impl WorldState {
+    /// Inserts or replaces a session and keeps the scope rollups in step.
+    fn put_session(&mut self, session: WorldSession) {
+        if let Some(old) = self.sessions.remove(&session.id) {
+            self.unindex(&old);
+        }
+        self.index(&session);
+        self.sessions.insert(session.id.clone(), session);
+    }
+
+    /// Removes a session and its rollup contribution.
+    fn take_session(&mut self, session_id: &SessionId) -> Option<WorldSession> {
+        let removed = self.sessions.remove(session_id)?;
+        self.unindex(&removed);
+        self.recent_terminal.retain(|id| id != session_id);
+        Some(removed)
+    }
+
+    fn index(&mut self, session: &WorldSession) {
+        if let Some(bot_id) = &session.bot_id {
+            self.scope_aggs
+                .entry((session.project_id.clone(), bot_id.clone()))
+                .or_default()
+                .apply(session, true);
+        }
+    }
+
+    fn unindex(&mut self, session: &WorldSession) {
+        if let Some(bot_id) = &session.bot_id {
+            let key = (session.project_id.clone(), bot_id.clone());
+            if let Some(agg) = self.scope_aggs.get_mut(&key) {
+                agg.apply(session, false);
+                if agg.is_empty() {
+                    self.scope_aggs.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn scope_rollup(&self, key: &ScopeKey) -> (BotState, ActivityKind) {
+        self.scope_aggs
+            .get(key)
+            .map(ScopeAgg::rollup)
+            .unwrap_or((BotState::Idle, ActivityKind::Idle))
+    }
+
+    /// Records whether a session is terminal. Returns the terminal sessions that fall out of
+    /// the bounded recent list.
+    fn track_terminal(&mut self, session_id: &SessionId, terminal: bool) -> Vec<SessionId> {
+        self.recent_terminal.retain(|id| id != session_id);
+        if !terminal {
+            return Vec::new();
+        }
+        self.recent_terminal.push_back(session_id.clone());
+        let mut evicted = Vec::new();
+        while self.recent_terminal.len() > MAX_RECENT_TERMINAL_SESSIONS {
+            if let Some(oldest) = self.recent_terminal.pop_front() {
+                evicted.push(oldest);
+            }
+        }
+        evicted
+    }
 }
 
 /// In-memory Semantic World Graph store with storage hydration, snapshot synthesis,
@@ -71,11 +212,22 @@ impl WorldHub {
     }
 
     /// Hydrates projects, persistent bots, and persisted sessions from [`StorageDb`].
+    ///
+    /// Every non-terminal session is loaded; of the terminal ones only the newest
+    /// [`MAX_RECENT_TERMINAL_SESSIONS`] are (review-3 R10).
     pub async fn hydrate_from_storage(&self, db: &StorageDb) -> Result<()> {
         let projects = db.projects().list_projects().await?;
         let bots = db.bots().list_all_bots().await?;
         let sessions = db.sessions().list_sessions(None, None).await?;
         let mut usage_totals = db.token_usage().session_totals().await?;
+
+        let (mut terminal, live): (Vec<_>, Vec<_>) =
+            sessions.into_iter().partition(|s| s.state.is_terminal());
+        terminal.sort_by(|a, b| {
+            (a.updated_at_ms, &a.session_id).cmp(&(b.updated_at_ms, &b.session_id))
+        });
+        let skip = terminal.len().saturating_sub(MAX_RECENT_TERMINAL_SESSIONS);
+        let terminal: Vec<_> = terminal.into_iter().skip(skip).collect();
 
         let mut guard = self
             .state
@@ -117,8 +269,11 @@ impl WorldHub {
         }
 
         guard.sessions.clear();
-        for rec in sessions {
+        guard.scope_aggs.clear();
+        guard.recent_terminal.clear();
+        for rec in live.into_iter().chain(terminal) {
             let activity = default_activity_for_session(rec.kind, rec.state);
+            let terminal = rec.state.is_terminal();
             let sess = WorldSession {
                 id: rec.session_id.clone(),
                 kind: rec.kind,
@@ -137,14 +292,16 @@ impl WorldHub {
                 created_at_ms: rec.created_at_ms.max(0) as u64,
                 updated_at_ms: rec.updated_at_ms.max(0) as u64,
             };
-            guard.sessions.insert(rec.session_id, sess);
+            guard.put_session(sess);
+            if terminal {
+                guard.recent_terminal.push_back(rec.session_id);
+            }
         }
 
         // Recompute aggregate state and activity for hydrated bots.
-        let bot_keys: Vec<(Option<ProjectId>, BotId)> = guard.bots.keys().cloned().collect();
+        let bot_keys: Vec<ScopeKey> = guard.bots.keys().cloned().collect();
         for key in bot_keys {
-            let (agg_state, agg_activity) =
-                compute_scope_rollup(&guard.sessions, key.0.as_ref(), &key.1);
+            let (agg_state, agg_activity) = guard.scope_rollup(&key);
             if let Some(bot) = guard.bots.get_mut(&key) {
                 bot.state = resolve_bot_state(bot.state, bot.paused, agg_state);
                 bot.activity = agg_activity;
@@ -227,11 +384,18 @@ impl WorldHub {
     /// An incoming session keeps what is already known for it when it does not carry it: the
     /// workflow DAG (`dag_steps` empty, `progress` unset) and `token_usage`. So state updates
     /// built from storage records do not erase a workflow's DAG or reset the usage counter.
-    pub fn upsert_session(&self, mut session: WorldSession) {
+    ///
+    /// A terminal session joins the bounded recent list; the oldest terminal sessions beyond
+    /// [`MAX_RECENT_TERMINAL_SESSIONS`] leave the graph with an `EntityRemoved` delta.
+    pub fn upsert_session(&self, session: WorldSession) {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.upsert_session_locked(&mut guard, session);
+    }
+
+    fn upsert_session_locked(&self, guard: &mut WorldState, mut session: WorldSession) {
         if let Some(existing) = guard.sessions.get(&session.id) {
             if session.dag_steps.is_empty() && !existing.dag_steps.is_empty() {
                 session.dag_steps = existing.dag_steps.clone();
@@ -245,27 +409,44 @@ impl WorldHub {
         }
         let bot_id = session.bot_id.clone();
         let project_id = session.project_id.clone();
-        guard.sessions.insert(session.id.clone(), session.clone());
+        let session_id = session.id.clone();
+        let terminal = session.state.is_terminal();
+        guard.put_session(session.clone());
 
         let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
             entity: WorldEntity::Session(session),
         });
 
         if let Some(bot_id) = bot_id {
-            if let Some(key) = find_bot_key(&guard.bots, project_id.as_ref(), &bot_id) {
-                let (agg_state, agg_activity) =
-                    compute_scope_rollup(&guard.sessions, key.0.as_ref(), &key.1);
-                if let Some(bot) = guard.bots.get_mut(&key) {
-                    let next_state = resolve_bot_state(bot.state, bot.paused, agg_state);
-                    if bot.state != next_state || bot.activity != agg_activity {
-                        bot.state = next_state;
-                        bot.activity = agg_activity;
-                        let updated_bot = bot.clone();
-                        let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
-                            entity: WorldEntity::Bot(updated_bot),
-                        });
-                    }
-                }
+            self.refresh_bot_locked(guard, project_id.as_ref(), &bot_id);
+        }
+
+        for evicted in guard.track_terminal(&session_id, terminal) {
+            self.remove_session_locked(guard, &evicted);
+        }
+    }
+
+    /// Recomputes the rollup of the Bot that owns sessions in `(project_id, bot_id)` and
+    /// broadcasts the Bot when its state or activity changed.
+    fn refresh_bot_locked(
+        &self,
+        guard: &mut WorldState,
+        project_id: Option<&ProjectId>,
+        bot_id: &BotId,
+    ) {
+        let Some(key) = find_bot_key(&guard.bots, project_id, bot_id) else {
+            return;
+        };
+        let (agg_state, agg_activity) = guard.scope_rollup(&key);
+        if let Some(bot) = guard.bots.get_mut(&key) {
+            let next_state = resolve_bot_state(bot.state, bot.paused, agg_state);
+            if bot.state != next_state || bot.activity != agg_activity {
+                bot.state = next_state;
+                bot.activity = agg_activity;
+                let updated_bot = bot.clone();
+                let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
+                    entity: WorldEntity::Bot(updated_bot),
+                });
             }
         }
     }
@@ -276,7 +457,11 @@ impl WorldHub {
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(removed_session) = guard.sessions.remove(session_id) else {
+        self.remove_session_locked(&mut guard, session_id)
+    }
+
+    fn remove_session_locked(&self, guard: &mut WorldState, session_id: &SessionId) -> bool {
+        let Some(removed_session) = guard.take_session(session_id) else {
             return false;
         };
 
@@ -301,23 +486,7 @@ impl WorldHub {
         });
 
         if let Some(bot_id) = removed_session.bot_id {
-            if let Some(key) =
-                find_bot_key(&guard.bots, removed_session.project_id.as_ref(), &bot_id)
-            {
-                let (agg_state, agg_activity) =
-                    compute_scope_rollup(&guard.sessions, key.0.as_ref(), &key.1);
-                if let Some(bot) = guard.bots.get_mut(&key) {
-                    let next_state = resolve_bot_state(bot.state, bot.paused, agg_state);
-                    if bot.state != next_state || bot.activity != agg_activity {
-                        bot.state = next_state;
-                        bot.activity = agg_activity;
-                        let updated_bot = bot.clone();
-                        let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
-                            entity: WorldEntity::Bot(updated_bot),
-                        });
-                    }
-                }
-            }
+            self.refresh_bot_locked(guard, removed_session.project_id.as_ref(), &bot_id);
         }
 
         true
@@ -511,19 +680,59 @@ impl WorldHub {
         true
     }
 
-    /// Computes a Bot's deterministic aggregate [`BotState`] across its sessions
+    /// Computes a Bot's deterministic aggregate [`BotState`] across its sessions in every scope
     /// (`NeedsInput` > `Error` > `Working` > `Idle`).
     pub fn compute_bot_aggregate_state(&self, bot_id: &BotId) -> BotState {
         let guard = self
             .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        aggregate_bot_state_from_sessions(
-            guard
-                .sessions
-                .values()
-                .filter(|s| s.bot_id.as_ref() == Some(bot_id)),
-        )
+        guard
+            .scope_aggs
+            .iter()
+            .filter(|((_, id), _)| id == bot_id)
+            .map(|(_, agg)| agg.rollup().0)
+            .max_by_key(|state| bot_state_priority(*state))
+            .unwrap_or(BotState::Idle)
+    }
+
+    /// Returns one session of the live graph, if it is there.
+    pub fn session(&self, session_id: &SessionId) -> Option<WorldSession> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.sessions.get(session_id).cloned()
+    }
+
+    /// Returns the Bot registered under exactly `(project_id, bot_id)`, if any.
+    pub fn bot(&self, project_id: Option<&ProjectId>, bot_id: &BotId) -> Option<WorldBot> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .bots
+            .get(&(project_id.cloned(), bot_id.clone()))
+            .cloned()
+    }
+
+    /// Returns every registered Bot (without the synthesized contractor Bots).
+    pub fn bots(&self) -> Vec<WorldBot> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.bots.values().cloned().collect()
+    }
+
+    /// Returns one node, if it is known.
+    pub fn node(&self, node_id: &NodeId) -> Option<WorldNode> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.nodes.get(node_id).cloned()
     }
 }
 
@@ -563,10 +772,10 @@ fn synthesize_contractor_bot(session: &WorldSession) -> WorldBot {
 }
 
 fn find_bot_key(
-    bots: &BTreeMap<(Option<ProjectId>, BotId), WorldBot>,
+    bots: &BTreeMap<ScopeKey, WorldBot>,
     project_id: Option<&ProjectId>,
     bot_id: &BotId,
-) -> Option<(Option<ProjectId>, BotId)> {
+) -> Option<ScopeKey> {
     let exact = (project_id.cloned(), bot_id.clone());
     if bots.contains_key(&exact) {
         return Some(exact);
@@ -578,30 +787,12 @@ fn find_bot_key(
     bots.keys().find(|(_, id)| id == bot_id).cloned()
 }
 
-fn compute_scope_rollup(
-    sessions: &BTreeMap<SessionId, WorldSession>,
-    project_id: Option<&ProjectId>,
-    bot_id: &BotId,
-) -> (BotState, ActivityKind) {
-    let matching: Vec<&WorldSession> = sessions
-        .values()
-        .filter(|s| s.bot_id.as_ref() == Some(bot_id) && s.project_id.as_ref() == project_id)
-        .collect();
-
-    let agg_state = aggregate_bot_state_from_sessions(matching.iter().copied());
-    let agg_activity = matching
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.state,
-                SessionState::WaitingInput | SessionState::Thinking | SessionState::Acting
-            )
-        })
-        .max_by_key(|s| (state_priority(s.state), s.updated_at_ms))
-        .map(|s| s.activity)
-        .unwrap_or(ActivityKind::Idle);
-
-    (agg_state, agg_activity)
+/// Session states whose activity can become the Bot's activity.
+fn is_activity_state(state: SessionState) -> bool {
+    matches!(
+        state,
+        SessionState::WaitingInput | SessionState::Thinking | SessionState::Acting
+    )
 }
 
 fn resolve_bot_state(current: BotState, paused: bool, session_agg: BotState) -> BotState {
@@ -615,24 +806,6 @@ fn resolve_bot_state(current: BotState, paused: bool, session_agg: BotState) -> 
         return BotState::Paused;
     }
     BotState::Idle
-}
-
-fn aggregate_bot_state_from_sessions<'a>(
-    sessions: impl IntoIterator<Item = &'a WorldSession>,
-) -> BotState {
-    let mut best_priority = 0u8;
-    let mut best_state = BotState::Idle;
-
-    for sess in sessions {
-        let candidate = session_state_to_bot_state(sess.state);
-        let priority = bot_state_priority(candidate);
-        if priority > best_priority {
-            best_priority = priority;
-            best_state = candidate;
-        }
-    }
-
-    best_state
 }
 
 fn session_state_to_bot_state(state: SessionState) -> BotState {
@@ -689,6 +862,51 @@ mod tests {
     use bs_storage::{BotRecord, ProjectRecord, SessionRecord};
     use std::collections::HashMap;
     use tempfile::TempDir;
+
+    /// The old full-scan rollup, kept as an oracle for the incremental one.
+    fn compute_scope_rollup(
+        sessions: &BTreeMap<SessionId, WorldSession>,
+        project_id: Option<&ProjectId>,
+        bot_id: &BotId,
+    ) -> (BotState, ActivityKind) {
+        let matching: Vec<&WorldSession> = sessions
+            .values()
+            .filter(|s| s.bot_id.as_ref() == Some(bot_id) && s.project_id.as_ref() == project_id)
+            .collect();
+
+        let agg_state = aggregate_bot_state_from_sessions(matching.iter().copied());
+        let agg_activity = matching
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    SessionState::WaitingInput | SessionState::Thinking | SessionState::Acting
+                )
+            })
+            .max_by_key(|s| (state_priority(s.state), s.updated_at_ms))
+            .map(|s| s.activity)
+            .unwrap_or(ActivityKind::Idle);
+
+        (agg_state, agg_activity)
+    }
+
+    fn aggregate_bot_state_from_sessions<'a>(
+        sessions: impl IntoIterator<Item = &'a WorldSession>,
+    ) -> BotState {
+        let mut best_priority = 0u8;
+        let mut best_state = BotState::Idle;
+
+        for sess in sessions {
+            let candidate = session_state_to_bot_state(sess.state);
+            let priority = bot_state_priority(candidate);
+            if priority > best_priority {
+                best_priority = priority;
+                best_state = candidate;
+            }
+        }
+
+        best_state
+    }
 
     fn apply_delta_to_snapshot(snap: &mut WorldSnapshot, delta: WorldDelta) {
         match delta {
@@ -1001,5 +1219,232 @@ mod tests {
         assert_eq!(snap.recent_flows.len(), MAX_RECENT_FLOWS);
         assert_eq!(snap.recent_flows[0].id, "flow_50");
         assert_eq!(snap.recent_flows[499].id, "flow_549");
+    }
+
+    fn test_session(
+        id: SessionId,
+        project_id: Option<ProjectId>,
+        bot_id: Option<BotId>,
+        state: SessionState,
+        activity: ActivityKind,
+        updated_at_ms: u64,
+    ) -> WorldSession {
+        WorldSession {
+            id,
+            kind: SessionKind::Task,
+            node_id: NodeId::new("node_local"),
+            project_id,
+            bot_id,
+            origin_session_id: None,
+            title: "t".to_owned(),
+            state,
+            activity,
+            worktree_branch: None,
+            progress: None,
+            complexity: None,
+            dag_steps: Vec::new(),
+            token_usage: None,
+            created_at_ms: 1,
+            updated_at_ms,
+        }
+    }
+
+    #[test]
+    fn terminal_sessions_are_capped_and_live_ones_kept() {
+        let hub = WorldHub::with_local_node_id(NodeId::new("node_local"));
+        let bot_id = BotId::new("bot_main");
+        hub.upsert_bot(WorldBot {
+            id: bot_id.clone(),
+            node_id: NodeId::new("node_local"),
+            project_id: None,
+            name: "Main".to_owned(),
+            role: None,
+            state: BotState::Idle,
+            activity: ActivityKind::Idle,
+            paused: false,
+        });
+        let (mut accumulated, mut rx) = hub.snapshot_and_subscribe();
+
+        let live = SessionId::new_ulid();
+        hub.upsert_session(test_session(
+            live.clone(),
+            None,
+            Some(bot_id.clone()),
+            SessionState::Acting,
+            ActivityKind::Editing,
+            1,
+        ));
+        let mut done = Vec::new();
+        for i in 0..(MAX_RECENT_TERMINAL_SESSIONS + 50) {
+            let id = SessionId::new_ulid();
+            done.push(id.clone());
+            hub.upsert_session(test_session(
+                id,
+                None,
+                Some(bot_id.clone()),
+                SessionState::Completed,
+                ActivityKind::Idle,
+                10 + i as u64,
+            ));
+            // Accumulate as we go so the broadcast buffer never lags.
+            while let Ok(delta) = rx.try_recv() {
+                apply_delta_to_snapshot(&mut accumulated, delta);
+            }
+        }
+
+        let snap = hub.snapshot();
+        assert_eq!(snap.sessions.len(), MAX_RECENT_TERMINAL_SESSIONS + 1);
+        assert!(hub.session(&live).is_some());
+        assert!(hub.session(&done[0]).is_none());
+        assert!(hub.session(&done[49]).is_none());
+        assert!(hub.session(&done[50]).is_some());
+        assert_eq!(hub.compute_bot_aggregate_state(&bot_id), BotState::Working);
+
+        // A terminal session that runs again leaves the terminal list; when it ends it is
+        // the newest one, so the oldest kept one goes.
+        let mut again = test_session(
+            done[50].clone(),
+            None,
+            Some(bot_id.clone()),
+            SessionState::Thinking,
+            ActivityKind::Thinking,
+            5000,
+        );
+        hub.upsert_session(again.clone());
+        again.state = SessionState::Completed;
+        hub.upsert_session(again);
+        hub.upsert_session(test_session(
+            live.clone(),
+            None,
+            Some(bot_id.clone()),
+            SessionState::Completed,
+            ActivityKind::Idle,
+            6000,
+        ));
+        assert!(hub.session(&done[50]).is_some());
+        assert!(hub.session(&done[51]).is_none());
+        assert!(hub.session(&live).is_some());
+        assert_eq!(hub.compute_bot_aggregate_state(&bot_id), BotState::Idle);
+        assert_eq!(hub.snapshot().sessions.len(), MAX_RECENT_TERMINAL_SESSIONS);
+
+        while let Ok(delta) = rx.try_recv() {
+            apply_delta_to_snapshot(&mut accumulated, delta);
+        }
+        let mut fresh = hub.snapshot();
+        normalize_snapshot(&mut accumulated);
+        normalize_snapshot(&mut fresh);
+        assert_eq!(accumulated, fresh);
+    }
+
+    #[test]
+    fn incremental_rollup_matches_full_scan() {
+        let hub = WorldHub::with_local_node_id(NodeId::new("node_local"));
+        let scopes: Vec<ScopeKey> = vec![
+            (None, BotId::new("bot_a")),
+            (Some(ProjectId::new("proj_x")), BotId::new("bot_a")),
+            (Some(ProjectId::new("proj_x")), BotId::new("bot_b")),
+        ];
+        for (project_id, bot_id) in &scopes {
+            hub.upsert_bot(WorldBot {
+                id: bot_id.clone(),
+                node_id: NodeId::new("node_local"),
+                project_id: project_id.clone(),
+                name: bot_id.to_string(),
+                role: None,
+                state: BotState::Idle,
+                activity: ActivityKind::Idle,
+                paused: false,
+            });
+        }
+        let states = [
+            SessionState::Queued,
+            SessionState::Thinking,
+            SessionState::Acting,
+            SessionState::WaitingInput,
+            SessionState::Completed,
+            SessionState::Failed,
+            SessionState::Cancelled,
+        ];
+        let activities = [
+            ActivityKind::Idle,
+            ActivityKind::Thinking,
+            ActivityKind::Editing,
+            ActivityKind::WaitingHuman,
+        ];
+        let ids: Vec<SessionId> = (0..12).map(|_| SessionId::new_ulid()).collect();
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for step in 0..2000u64 {
+            let id = ids[next() % ids.len()].clone();
+            if next() % 10 == 0 {
+                hub.remove_session(&id);
+            } else {
+                let (project_id, bot_id) = scopes[next() % scopes.len()].clone();
+                hub.upsert_session(test_session(
+                    id,
+                    project_id,
+                    Some(bot_id),
+                    states[next() % states.len()],
+                    activities[next() % activities.len()],
+                    step % 7,
+                ));
+            }
+            let guard = hub
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for key in &scopes {
+                assert_eq!(
+                    guard.scope_rollup(key),
+                    compute_scope_rollup(&guard.sessions, key.0.as_ref(), &key.1),
+                    "step {step} scope {key:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrate_keeps_live_sessions_and_newest_terminal_ones() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let record = |state: SessionState, at: i64| SessionRecord {
+            session_id: SessionId::new_ulid(),
+            project_id: None,
+            bot_id: None,
+            kind: SessionKind::Task,
+            channel_key: None,
+            origin_session_id: None,
+            title: "t".to_owned(),
+            state,
+            worktree_path: None,
+            worktree_branch: None,
+            trigger_provenance: None,
+            created_at_ms: at,
+            updated_at_ms: at,
+        };
+        let waiting = record(SessionState::WaitingInput, 1);
+        db.sessions().upsert_session(&waiting).await?;
+        let mut terminal = Vec::new();
+        for i in 0..(MAX_RECENT_TERMINAL_SESSIONS + 5) {
+            let rec = record(SessionState::Completed, 10 + i as i64);
+            db.sessions().upsert_session(&rec).await?;
+            terminal.push(rec.session_id);
+        }
+
+        let hub = WorldHub::with_local_node_id(NodeId::new("node_local"));
+        hub.hydrate_from_storage(&db).await?;
+        assert_eq!(
+            hub.snapshot().sessions.len(),
+            MAX_RECENT_TERMINAL_SESSIONS + 1
+        );
+        assert!(hub.session(&waiting.session_id).is_some());
+        assert!(hub.session(&terminal[4]).is_none());
+        assert!(hub.session(&terminal[5]).is_some());
+        Ok(())
     }
 }
