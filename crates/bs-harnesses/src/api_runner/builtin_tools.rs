@@ -31,6 +31,59 @@ impl TextScrubber for SecretScrubberAdapter {
     }
 }
 
+/// Search path of an `exec` command when the runtime sets none.
+const DEFAULT_EXEC_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Host variables an `exec` command may see when the runtime does not set them. None of them
+/// carries a credential.
+const EXEC_INHERITED_ENV: &[&str] = &[
+    "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+];
+
+/// Credential variables removed from an `exec` command's environment as defence in depth (the
+/// environment is already cleared). A value the runtime set on purpose in `extra_env` stays.
+const EXEC_CREDENTIAL_ENV: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITLAB_TOKEN",
+    "NPM_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AZURE_CLIENT_SECRET",
+    "SSH_AUTH_SOCK",
+    "BS_VAULT_PASSPHRASE",
+];
+
+/// Builds the environment of a built-in `exec` command: it starts empty, gets a safe `PATH` and
+/// a few non-secret host variables, then what the runtime planned for the session
+/// (`extra_env`). Nothing else from the daemon's own environment passes (S-H5).
+fn apply_exec_env(spec: &mut SandboxSpec, extra_env: &HashMap<String, String>) {
+    spec.clear_env = true;
+    spec.env
+        .insert("PATH".to_owned(), DEFAULT_EXEC_PATH.to_owned());
+    for name in EXEC_INHERITED_ENV {
+        if let Ok(value) = std::env::var(name) {
+            spec.env.insert((*name).to_owned(), value);
+        }
+    }
+    spec.env
+        .extend(extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    spec.env_remove.extend(
+        EXEC_CREDENTIAL_ENV
+            .iter()
+            .filter(|name| !spec.env.contains_key(**name))
+            .map(|name| (*name).to_owned()),
+    );
+}
+
 /// Returns `true` if `name` is one of the 5 built-in workspace tools.
 pub fn is_builtin_tool(name: &str) -> bool {
     matches!(
@@ -515,8 +568,7 @@ async fn run_exec(ctx: &BuiltinToolContext<'_>, args: ExecArgs) -> Result<CallTo
     spec.writable_paths.push(canonical_root);
     spec.denied_paths.extend(ctx.denied_paths.iter().cloned());
     spec.allow_network = ctx.allow_network;
-    spec.env
-        .extend(ctx.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    apply_exec_env(&mut spec, ctx.extra_env);
 
     let scrubber: Arc<dyn TextScrubber> = Arc::new(SecretScrubberAdapter(Arc::clone(ctx.scrubber)));
     let mut cancel = ctx.cancel.clone();

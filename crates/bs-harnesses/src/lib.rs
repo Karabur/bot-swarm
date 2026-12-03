@@ -721,6 +721,47 @@ mod tests {
         Ok(())
     }
 
+    /// S-H5: the built-in `exec` tool starts from an empty environment. A secret in the
+    /// daemon's own environment never reaches the command; the session's planned variables do.
+    #[tokio::test]
+    async fn builtin_exec_does_not_inherit_the_daemon_environment() -> Result<()> {
+        const DAEMON_VAR: &str = "BS_TEST_DAEMON_SECRET_S_H5";
+        const DAEMON_VALUE: &str = "daemon-only-secret-value-s-h5";
+        std::env::set_var(DAEMON_VAR, DAEMON_VALUE);
+
+        let workspace = TempDir::new()?;
+        let store = InMemorySecretStore::new();
+        let scrubber = Arc::new(SecretScrubber::from_store(&store)?);
+        let principal = test_principal(SessionKind::Chat);
+        let runner = DirectUnsandboxedTestRunner::new_for_tests();
+        let mut extra_env = std::collections::HashMap::new();
+        extra_env.insert("BS_SESSION_MARKER".to_owned(), "planned".to_owned());
+        extra_env.insert("GH_TOKEN".to_owned(), "gateway-placeholder".to_owned());
+        let ctx = BuiltinToolContext {
+            workspace_root: workspace.path(),
+            principal: &principal,
+            policy_gate: &AllowAllPolicy,
+            sandbox_runner: &runner,
+            scrubber: &scrubber,
+            denied_paths: &[],
+            extra_env: &extra_env,
+            allow_network: false,
+            cancel: HarnessCancelToken::new(),
+        };
+        let result =
+            execute_builtin_tool(&ctx, BUILTIN_EXEC, json!({ "program": "/usr/bin/env" })).await;
+        std::env::remove_var(DAEMON_VAR);
+        let text = serde_json::to_string(&result?)?;
+        assert!(
+            !text.contains(DAEMON_VALUE),
+            "daemon environment leaked into exec: {text}"
+        );
+        assert!(text.contains("BS_SESSION_MARKER=planned"), "{text}");
+        assert!(text.contains("GH_TOKEN=gateway-placeholder"), "{text}");
+        assert!(text.contains("PATH=/usr/bin:/bin"), "{text}");
+        Ok(())
+    }
+
     /// R1: a cancelled turn whose `exec` tool would run forever ends promptly, and the command's
     /// whole process group is killed.
     #[tokio::test]
