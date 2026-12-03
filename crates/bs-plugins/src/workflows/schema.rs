@@ -432,7 +432,7 @@ pub struct WorkflowSpec {
 impl WorkflowSpec {
     /// Parses a YAML workflow definition and validates it.
     pub fn from_yaml(raw: &str) -> Result<Self> {
-        let spec: Self = serde_yaml::from_str(raw)?;
+        let spec: Self = serde_norway::from_str(raw)?;
         spec.validate()?;
         Ok(spec)
     }
@@ -446,7 +446,7 @@ impl WorkflowSpec {
 
     /// Parses either YAML or TOML workflow content and validates it.
     pub fn parse_yaml_or_toml(raw: &str) -> Result<Self> {
-        if let Ok(spec) = serde_yaml::from_str::<Self>(raw) {
+        if let Ok(spec) = serde_norway::from_str::<Self>(raw) {
             spec.validate()?;
             return Ok(spec);
         }

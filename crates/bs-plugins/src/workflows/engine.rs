@@ -1349,7 +1349,7 @@ pub fn define_workflow_in_dir(
     }
     std::fs::create_dir_all(workflows_dir)?;
     let is_toml = toml::from_str::<WorkflowSpec>(spec_yaml_or_toml).is_ok()
-        && serde_yaml::from_str::<WorkflowSpec>(spec_yaml_or_toml).is_err();
+        && serde_norway::from_str::<WorkflowSpec>(spec_yaml_or_toml).is_err();
     let ext = if is_toml { "toml" } else { "yaml" };
     let path = workflows_dir.join(format!("{id}.{ext}"));
     std::fs::write(path, spec_yaml_or_toml)?;

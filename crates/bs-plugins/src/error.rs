@@ -174,7 +174,7 @@ pub enum PluginError {
 
     /// YAML serialization error.
     #[error("YAML error: {0}")]
-    Yaml(#[from] serde_yaml::Error),
+    Yaml(#[from] serde_norway::Error),
 
     /// TOML deserialization error.
     #[error("TOML parse error: {0}")]
