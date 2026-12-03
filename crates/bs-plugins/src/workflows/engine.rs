@@ -20,10 +20,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
 /// Live events emitted by [`WorkflowEngine`] for World Graph DAG & flow animations.
@@ -866,15 +864,11 @@ impl WorkflowEngine {
 }
 
 async fn run_git_cmd(cwd: &Path, args: &[&str]) -> Result<String> {
-    // Runs on the host in a repository the agent can write: never run its hooks or fsmonitor.
-    let output = Command::new("git")
-        .args(bs_sandbox::HOST_GIT_HARDENING)
-        .args(args)
-        .current_dir(cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await?;
+    // Runs on the host in a repository the agent can write: the shared helper refuses a
+    // config that names a program and switches off hooks, fsmonitor and external diffs.
+    let output = bs_sandbox::host_git_output(Path::new("git"), cwd, args)
+        .await
+        .map_err(|err| PluginError::WorkflowSchema(err.to_string()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(PluginError::WorkflowSchema(format!(

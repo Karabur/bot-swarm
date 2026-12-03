@@ -2,27 +2,13 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use bs_proto::{BotId, SessionId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::process::Command;
 use tokio::sync::Mutex;
 
-/// Global `git` options for every git command that Bot Swarm runs on the host, outside the
-/// sandbox, in a repository an agent can write.
-///
-/// A repository's config and hooks are code: `core.fsmonitor` names a program that git runs on
-/// most commands, and hooks run on commit, checkout and merge. An agent that can write either
-/// (directly, or through a tracked hooks directory named by `core.hooksPath`) would get code
-/// executed outside the sandbox. These options switch both off for the one command.
-pub const HOST_GIT_HARDENING: &[&str] = &[
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-];
+use crate::host_git::{host_git_output, HostGitError};
 
 /// Metadata describing an isolated git worktree checked out for a single Bot task session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +81,19 @@ pub enum WorktreeError {
     /// Filesystem or process-spawning I/O error.
     #[error("worktree I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// Host git refused the repository (its config names a program git would run).
+    #[error(transparent)]
+    HostGit(HostGitError),
+}
+
+impl From<HostGitError> for WorktreeError {
+    fn from(err: HostGitError) -> Self {
+        match err {
+            HostGitError::Io(io) => Self::Io(io),
+            other => Self::HostGit(other),
+        }
+    }
 }
 
 /// Manages per-session `git worktree` checkouts, diffs, merges, and cleanup.
@@ -395,16 +394,8 @@ impl WorktreeManager {
         cwd: &Path,
         args: &[&str],
     ) -> Result<std::process::Output, WorktreeError> {
-        let mut cmd = Command::new(&self.git_binary);
-        cmd.args(HOST_GIT_HARDENING)
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        Ok(cmd.output().await?)
+        // The repository is agent-writable: see `crate::host_git`.
+        Ok(host_git_output(&self.git_binary, cwd, args).await?)
     }
 }
 
@@ -448,6 +439,7 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use tempfile::TempDir;
+    use tokio::process::Command;
 
     async fn git(repo: &Path, args: &[&str]) -> Result<String> {
         let output = Command::new("git")
@@ -723,6 +715,61 @@ mod tests {
         manager
             .cleanup_worktree(repo_dir.path(), &created, true)
             .await?;
+        Ok(())
+    }
+
+    /// An agent in a task worktree can write the main repository's config. A merge driver
+    /// written there must not run when Core merges the task branch, and a smudge filter must
+    /// not run when Core creates the next task worktree.
+    #[tokio::test]
+    async fn host_git_refuses_a_repository_whose_config_runs_programs() -> Result<()> {
+        let repo_dir = init_temp_repo().await?;
+        let wt_base_dir = TempDir::new()?;
+        let manager = WorktreeManager::new();
+        let bot = BotId::new("bot_main");
+        let wt = manager
+            .create_task_worktree(
+                repo_dir.path(),
+                wt_base_dir.path(),
+                &bot,
+                &SessionId::new_ulid(),
+                "hostile",
+            )
+            .await?;
+        tokio::fs::write(wt.worktree_path.join("x.txt"), "x\n").await?;
+        tokio::fs::write(
+            wt.worktree_path.join(".gitattributes"),
+            "* merge=evil filter=evil\n",
+        )
+        .await?;
+        git(&wt.worktree_path, &["add", "-A"]).await?;
+        git(&wt.worktree_path, &["commit", "-m", "x"]).await?;
+
+        let marker = wt_base_dir.path().join("PWNED");
+        let evil = format!("sh -c 'touch {}; cat'", marker.display());
+        git(&wt.worktree_path, &["config", "merge.evil.driver", &evil]).await?;
+        git(&wt.worktree_path, &["config", "filter.evil.smudge", &evil]).await?;
+
+        let merge = manager
+            .merge_worktree_fast_forward_or_check(repo_dir.path(), &wt)
+            .await;
+        let Err(WorktreeError::HostGit(HostGitError::UnsafeConfig { keys, .. })) = merge else {
+            anyhow::bail!("merge must be refused, got {merge:?}");
+        };
+        assert_eq!(keys, vec!["filter.evil.smudge", "merge.evil.driver"]);
+        let next = manager
+            .create_task_worktree(
+                repo_dir.path(),
+                wt_base_dir.path(),
+                &bot,
+                &SessionId::new_ulid(),
+                "next",
+            )
+            .await;
+        assert!(matches!(next, Err(WorktreeError::HostGit(_))), "{next:?}");
+        let diff = manager.inspect_worktree_diff(&wt).await;
+        assert!(matches!(diff, Err(WorktreeError::HostGit(_))), "{diff:?}");
+        assert!(!marker.exists(), "a program from the repository config ran");
         Ok(())
     }
 }

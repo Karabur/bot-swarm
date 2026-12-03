@@ -1,10 +1,12 @@
 //! OS kernel sandboxing (`nono` / macOS Seatbelt / Landlock) and git worktree management.
 
+pub mod host_git;
 pub mod nono_runner;
 pub mod policy;
 pub mod test_runner;
 pub mod worktree;
 
+pub use host_git::{host_git_output, unsafe_repo_config_keys, HostGitError, HOST_GIT_HARDENING};
 pub use nono_runner::{
     build_bwrap_args, build_nono_cli_args, build_nono_profile, canonicalize_best_effort,
     default_nono_profile_dir, generate_landlock_ruleset_spec, generate_seatbelt_profile,
@@ -18,6 +20,4 @@ pub use policy::{
     SandboxRunner, SandboxSpec, SandboxedChild, SandboxedOutput, ScrubbedReader, TextScrubber,
 };
 pub use test_runner::DirectUnsandboxedTestRunner;
-pub use worktree::{
-    MergeOutcome, TaskWorktree, WorktreeError, WorktreeManager, WorktreeSummary, HOST_GIT_HARDENING,
-};
+pub use worktree::{MergeOutcome, TaskWorktree, WorktreeError, WorktreeManager, WorktreeSummary};
