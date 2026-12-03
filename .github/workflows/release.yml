@@ -1,0 +1,270 @@
+name: Release
+
+# Builds the release artifacts for a version tag and attaches them to a draft
+# GitHub release. See RELEASING.md.
+#
+# macOS signing and notarization run only when these repository secrets exist:
+#   APPLE_CERTIFICATE           base64 of the Developer ID Application .p12
+#   APPLE_CERTIFICATE_PASSWORD  password of that .p12
+#   APPLE_SIGNING_IDENTITY      e.g. "Developer ID Application: Name (TEAMID)"
+#   APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID  for notarization (app-specific password)
+# Without them, the app keeps its ad-hoc signature and the run shows a warning.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, for example v0.2.0"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  version:
+    name: Check version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      # The tag must be v<version>, and every manifest must hold that version.
+      - name: Tag matches the manifests
+        id: check
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag $RELEASE_TAG is not v<semver>. Milestone names such as v1.0-mac are not tags; see RELEASING.md."
+            exit 1
+          fi
+          CARGO_VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          FAIL=0
+          check() {
+            if [ "$2" != "$VERSION" ]; then
+              echo "::error file=$1::$1 has version $2, but the tag is $RELEASE_TAG"
+              FAIL=1
+            fi
+          }
+          check Cargo.toml "$CARGO_VERSION"
+          for f in apps/bs-desktop/tauri.conf.json apps/bs-mobile/tauri.conf.json \
+                   package.json packages/skin-sdk/package.json apps/bs-mobile/package.json; do
+            check "$f" "$(jq -r .version "$f")"
+          done
+          [ "$FAIL" = 0 ]
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* || "$VERSION" == 0.* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  macos:
+    name: macOS app
+    needs: version
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      APP: ${{ github.workspace }}/release-out/Bot Swarm.app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: npm ci
+        run: npm ci
+
+      # Builds the skin SDK, the bundled skins and the release binary, then
+      # assembles "Bot Swarm.app" with an ad-hoc signature.
+      - name: Build and package the app
+        env:
+          BS_CARGO_OFFLINE: "0"
+        run: |
+          apps/bs-desktop/scripts/package-macos.sh \
+            --out release-out \
+            --profile release \
+            --build-id "${VERSION}+$(git rev-parse --short HEAD)" \
+            --quiet
+
+      - name: Sign with Developer ID
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE}" ]; then
+            echo "::warning title=Unsigned macOS build::APPLE_CERTIFICATE is not set. The app keeps its ad-hoc signature. Gatekeeper blocks it on other Macs."
+            echo "SIGNED=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/release.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -f pkcs12 \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain
+          IDENTITY="${APPLE_SIGNING_IDENTITY:-Developer ID Application}"
+          # Hardened runtime and a secure timestamp: notarization needs both.
+          codesign --force --deep --options runtime --timestamp \
+            --entitlements apps/bs-desktop/entitlements.plist \
+            --keychain "$KEYCHAIN" --sign "$IDENTITY" "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          echo "SIGNED=1" >> "$GITHUB_ENV"
+
+      - name: Notarize and staple
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ "${SIGNED}" != "1" ] || [ -z "${APPLE_ID}" ] || [ -z "${APPLE_PASSWORD}" ] || [ -z "${APPLE_TEAM_ID}" ]; then
+            echo "::warning title=Not notarized::The app is not notarized. It needs a Developer ID signature and APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID."
+            echo "NOTARIZED=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" \
+            --wait --timeout 30m --output-format json | tee "$RUNNER_TEMP/notary.json"
+          STATUS="$(jq -r .status "$RUNNER_TEMP/notary.json")"
+          if [ "$STATUS" != "Accepted" ]; then
+            ID="$(jq -r .id "$RUNNER_TEMP/notary.json")"
+            xcrun notarytool log "$ID" \
+              --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+            echo "::error::Notarization status: $STATUS"
+            exit 1
+          fi
+          xcrun stapler staple "$APP"
+          spctl --assess --type execute --verbose=2 "$APP"
+          echo "NOTARIZED=1" >> "$GITHUB_ENV"
+
+      - name: Archive
+        run: |
+          set -euo pipefail
+          SUFFIX=""
+          if [ "${SIGNED}" != "1" ]; then SUFFIX="-adhoc"; fi
+          NAME="Bot-Swarm-${VERSION}-macos-$(uname -m)${SUFFIX}.zip"
+          mkdir -p artifacts
+          ditto -c -k --keepParent "$APP" "artifacts/${NAME}"
+          (cd artifacts && shasum -a 256 "${NAME}" > "${NAME}.sha256")
+
+      - name: Remove the signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/release.keychain-db" 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: artifacts/*
+          if-no-files-found: error
+
+  linux-headless:
+    name: Linux headless daemon
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Build bot-swarm-daemon
+        run: cargo build --locked --release -p bs-headless
+
+      - name: Archive
+        run: |
+          set -euo pipefail
+          NAME="bot-swarm-daemon-${VERSION}-linux-$(uname -m)"
+          STAGE="$RUNNER_TEMP/$NAME"
+          mkdir -p "$STAGE"
+          cp target/release/bot-swarm-daemon "$STAGE/"
+          cp LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          cp apps/bs-headless/README.md "$STAGE/README.md"
+          if [ -d packaging/linux ]; then cp -R packaging/linux "$STAGE/packaging"; fi
+          mkdir -p artifacts
+          tar -C "$RUNNER_TEMP" -czf "artifacts/${NAME}.tar.gz" "$NAME"
+          (cd artifacts && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-headless
+          path: artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Draft GitHub release
+    needs: [version, macos, linux-headless]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      # The notes are the CHANGELOG.md section of this version.
+      - name: Release notes
+        run: |
+          awk -v head="## [${VERSION}]" '
+            index($0, head) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+            echo "::warning::CHANGELOG.md has no section for ${VERSION}."
+            echo "No changelog section for ${VERSION}." > "$RUNNER_TEMP/notes.md"
+          fi
+
+      # A draft: a maintainer checks the artifacts and notes, then publishes it.
+      - name: Create draft release
+        run: |
+          set -euo pipefail
+          FLAGS=(--draft --verify-tag --title "Bot Swarm ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md")
+          if [ "$PRERELEASE" = "true" ]; then FLAGS+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" "${FLAGS[@]}" artifacts/*

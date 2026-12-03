@@ -54,9 +54,39 @@ All of these must hold the same version. Today they all say `0.1.0`.
    git push origin vX.Y.Z
    ```
 
-8. Check the release on GitHub. Copy the section of `CHANGELOG.md` into the release notes. For a milestone, put its name in the title, for example "Bot Swarm 1.0.0 (v1.0-mac)".
+8. The tag starts the release workflow (see below). When it is done, open the draft release on GitHub. Check the artifacts and the notes. For a milestone, add its name to the title, for example "Bot Swarm 1.0.0 (v1.0-mac)". Then publish the draft.
 
 Never move or delete a tag after you push it. If a release is bad, make a new patch release.
+
+## The release workflow
+
+`.github/workflows/release.yml` runs when you push a tag that starts with `v`. You can also run it by hand (Actions → Release → Run workflow) for a tag that exists.
+
+It does these jobs:
+
+1. **Check version.** The tag must be `v<semver>`, and every file in [Where the version is](#where-the-version-is) must hold that version. If not, the workflow stops.
+2. **macOS app.** On `macos-latest` (Apple silicon), it runs `apps/bs-desktop/scripts/package-macos.sh --profile release`. Then it signs and notarizes the app if the secrets exist (see below). The artifact is `Bot-Swarm-<version>-macos-arm64.zip`. If the app is not signed with a Developer ID, the name ends in `-adhoc`, and the run shows a warning.
+3. **Linux headless daemon.** On `ubuntu-latest` (x86_64), it runs `cargo build --release -p bs-headless`. The artifact is `bot-swarm-daemon-<version>-linux-x86_64.tar.gz`. It holds the binary, the licenses, the daemon README and `packaging/linux/` (the systemd unit).
+4. **Draft GitHub release.** It makes a draft release for the tag with all artifacts and a `.sha256` file for each. The notes are the `CHANGELOG.md` section of the version. A `0.x` version or a version with `-` (for example `-rc.1`) is marked as a pre-release.
+
+The workflow does not run the tests. Tag only a commit that passed CI on `main`.
+
+Not built yet: an Intel (x86_64) or universal macOS app, a `.dmg`, an arm64 Linux binary, `.deb` or `.rpm` packages, and the mobile apps.
+
+### Secrets for signing
+
+Add these as repository secrets (Settings → Secrets and variables → Actions). Without them, the workflow still makes a release, but the macOS app has only an ad-hoc signature.
+
+| Secret | Value |
+| :----- | :---- |
+| `APPLE_CERTIFICATE` | The Developer ID Application `.p12`, as base64: `base64 -i cert.p12 \| pbcopy` |
+| `APPLE_CERTIFICATE_PASSWORD` | The password of the `.p12` |
+| `APPLE_SIGNING_IDENTITY` | The certificate name, for example `Developer ID Application: Name (TEAMID)` |
+| `APPLE_ID` | The Apple ID email for notarization |
+| `APPLE_PASSWORD` | An app-specific password for that Apple ID |
+| `APPLE_TEAM_ID` | Your 10-character Team ID |
+
+The signing step imports the certificate into a temporary keychain and deletes that keychain at the end of the job. Notarization runs only when the app has a Developer ID signature and the three `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` secrets exist. If Apple refuses the app, the job prints the notary log and fails.
 
 ## Signing and notarization (macOS)
 
@@ -71,7 +101,7 @@ You need:
 
 The signature must use the hardened runtime (`codesign --options runtime`) and the entitlements in `apps/bs-desktop/entitlements.plist`. Notarization refuses an app without the hardened runtime.
 
-Steps by hand:
+The release workflow does these steps. To do them by hand:
 
 ```sh
 codesign --force --deep --options runtime --timestamp \
@@ -99,4 +129,4 @@ A remote updater needs:
 - An update feed (a static JSON file, for example on GitHub Releases) that lists the version, the signed archive URL and its signature.
 - A signed and notarized app. The updater replaces the app bundle, so Gatekeeper checks the new bundle.
 
-This is plan task `T7.5` follow-up work. It is not wired.
+This is plan task `T7.5` follow-up work. It is not wired, and the release workflow makes no update feed. Users install a new release by hand.
