@@ -45,6 +45,11 @@ pub enum StorageError {
     #[error("storage database worker thread is closed")]
     WorkerClosed,
 
+    /// A write job panicked on the writer thread. The job's work was rolled back
+    /// and the writer thread keeps serving later jobs.
+    #[error("storage write job panicked: {0}")]
+    WriteJobPanicked(String),
+
     /// Invalid state or enum string encountered in persisted storage.
     #[error("invalid persisted value for {field}: `{value}`")]
     InvalidPersistedValue { field: &'static str, value: String },

@@ -7,12 +7,14 @@ use crate::repos::{
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags};
+use std::any::Any;
 use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
-use tracing::debug;
+use tracing::{debug, error};
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/001_initial.sql")),
@@ -125,7 +127,17 @@ impl StorageDb {
     {
         let (resp_tx, resp_rx) = oneshot::channel();
         let job: WriteJob = Box::new(move |conn| {
-            let result = f(conn);
+            // A panic inside one job must not take down the writer thread: every
+            // later write would then fail with `WorkerClosed` until restart.
+            let result = match std::panic::catch_unwind(AssertUnwindSafe(|| f(conn))) {
+                Ok(result) => result,
+                Err(payload) => {
+                    rollback_open_transaction(conn);
+                    let message = panic_message(payload.as_ref());
+                    error!(panic = %message, "sqlite write job panicked");
+                    Err(StorageError::WriteJobPanicked(message))
+                }
+            };
             let _ = resp_tx.send(result);
         });
 
@@ -317,14 +329,83 @@ fn return_reader(inner: &StorageDbInner, conn: Connection) {
     }
 }
 
+/// Rolls back a transaction that a panicking write job left open.
+///
+/// A `rusqlite::Transaction` rolls back on drop during unwinding, but a job that
+/// ran `BEGIN` by hand would otherwise leave the shared writer connection inside
+/// a transaction that every later job would silently join.
+fn rollback_open_transaction(conn: &Connection) {
+    if !conn.is_autocommit() {
+        if let Err(err) = conn.execute_batch("ROLLBACK") {
+            error!(%err, "failed to roll back after a panicking write job");
+        }
+    }
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
 fn spawn_writer_thread(mut conn: Connection) -> Result<mpsc::UnboundedSender<WriteJob>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<WriteJob>();
     std::thread::Builder::new()
         .name("bs-storage-writer".to_owned())
         .spawn(move || {
             while let Some(job) = rx.blocking_recv() {
-                job(&mut conn);
+                // Jobs built by `StorageDb::write` catch their own panics; this
+                // outer guard keeps the thread alive for any other job as well.
+                if std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn))).is_err() {
+                    rollback_open_transaction(&conn);
+                }
             }
         })?;
     Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn panicking_write_job_returns_error_and_writer_survives() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db"))
+            .await
+            .expect("open db");
+
+        let err = db
+            .write(|conn| -> Result<()> {
+                conn.execute_batch("BEGIN; CREATE TABLE panic_probe (x INTEGER);")?;
+                panic!("boom in write job");
+            })
+            .await
+            .expect_err("panicking job must return an error");
+        assert!(
+            matches!(&err, StorageError::WriteJobPanicked(msg) if msg.contains("boom")),
+            "unexpected error: {err:?}"
+        );
+
+        // The writer thread is still alive and the half-done transaction was rolled back.
+        let tables: i64 = db
+            .write(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'panic_probe'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .expect("writer still works after a panic");
+        assert_eq!(tables, 0);
+        assert!(db
+            .write(|conn| Ok(conn.is_autocommit()))
+            .await
+            .expect("autocommit check"));
+    }
 }
