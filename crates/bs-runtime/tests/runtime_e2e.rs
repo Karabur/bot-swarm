@@ -13,9 +13,9 @@ use bs_harnesses::{
 };
 use bs_mcp::{dispatch_tool_call, CallToolParams, McpSessionPrincipal};
 use bs_proto::{
-    ActivityKind, BotId, BotManifest, CliMode, NodeId, PolicyGate, ProjectId, SessionId,
-    SessionKind, SessionOutputChannel, SessionState, SubagentId, TriggerProvenance, WorldDelta,
-    WorldEntity, WorldSubagent,
+    ActivityKind, BotId, BotManifest, CliMode, HlcTimestamp, NodeId, PolicyGate, ProjectId,
+    SessionId, SessionKind, SessionOutputChannel, SessionState, SubagentId, TriggerProvenance,
+    WorldDelta, WorldEntity, WorldSubagent,
 };
 use bs_runtime::providers::SECRET_CLAUDE_OAUTH;
 use bs_runtime::{
@@ -24,8 +24,8 @@ use bs_runtime::{
 };
 use bs_sandbox::DirectUnsandboxedTestRunner;
 use bs_storage::{
-    AppPaths, BotRecord, ConfigTrustVerifier, NewSessionEvent, SessionRecord, StorageDb,
-    StoredTrustStatus,
+    AppPaths, BotRecord, ConfigTrustVerifier, GroupMessageRecord, NewSessionEvent, SessionRecord,
+    StorageDb, StoredTrustStatus,
 };
 use bs_vault::{InMemorySecretStore, SecretScrubber, SecretStore};
 use std::os::unix::fs::PermissionsExt;
@@ -1554,6 +1554,117 @@ async fn core_mcp_backend_maps_tools_onto_core_services() -> Result<()> {
     .await?;
     assert!(res.is_error);
     assert!(!format!("{res:?}").contains("not available on this node"));
+    Ok(())
+}
+
+/// `group_chat.read` pages forward from a cursor without skipping messages, and reads
+/// the newest page without a cursor (review-3 F15).
+#[tokio::test]
+async fn group_chat_read_pages_from_the_cursor_without_skipping() -> Result<()> {
+    let env = start_env(EnvOptions {
+        runner: Some(streaming_runner() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let backend = env.runtime.mcp_backend();
+    let policy = AllowAllV1PolicyGate::new(env.db.clone());
+    let principal = McpSessionPrincipal {
+        node_id: NodeId::new("node_test"),
+        project_id: None,
+        bot_id: Some(BotId::new(BOT)),
+        session_id: chat,
+        session_kind: SessionKind::Chat,
+        trigger_provenance: TriggerProvenance::UserInteractive,
+        subagent_id: None,
+    };
+    const CHANNEL: &str = "global:paging";
+    for wall in 1..=7u64 {
+        env.db
+            .group_chat()
+            .insert_group_message_idempotent(&GroupMessageRecord {
+                msg_id: format!("m{wall}"),
+                channel_id: CHANNEL.to_owned(),
+                project_id: None,
+                hlc: HlcTimestamp {
+                    wall_ms: wall,
+                    logical: 0,
+                    node_id: NodeId::new("node_test"),
+                },
+                origin_node_id: NodeId::new("node_test"),
+                sender_kind: "user".to_owned(),
+                sender_id: "u".to_owned(),
+                body: format!("m{wall}"),
+                mentions: Vec::new(),
+                reply_to_msg_id: None,
+                created_at_ms: 1,
+            })
+            .await?;
+    }
+    let read = |args: serde_json::Value| {
+        let backend = Arc::clone(&backend);
+        let policy = policy.clone();
+        let principal = principal.clone();
+        async move {
+            let res = dispatch_tool_call(
+                backend.as_ref(),
+                &policy,
+                &principal,
+                CallToolParams {
+                    name: "group_chat.read".to_owned(),
+                    arguments: args,
+                    meta: None,
+                },
+            )
+            .await?;
+            assert!(!res.is_error, "{res:?}");
+            let text = match res.content.first() {
+                Some(bs_mcp::McpContent::Text { text }) => text.clone(),
+                None => return Err(anyhow!("empty result")),
+            };
+            Ok::<serde_json::Value, anyhow::Error>(serde_json::from_str(&text)?)
+        }
+    };
+    let ids = |page: &serde_json::Value| -> Vec<String> {
+        page["messages"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|m| m["message_id"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // No cursor: the newest page.
+    let newest = read(serde_json::json!({ "channel_id": CHANNEL, "limit": 3 })).await?;
+    assert_eq!(ids(&newest), ["m5", "m6", "m7"]);
+
+    // From the first message's cursor: every later message, oldest first, none skipped.
+    let first = env
+        .db
+        .group_chat()
+        .get_group_message("m1")
+        .await?
+        .ok_or_else(|| anyhow!("missing m1"))?;
+    let mut cursor = first.hlc.to_string();
+    let mut seen = Vec::new();
+    loop {
+        let page = read(serde_json::json!({
+            "channel_id": CHANNEL, "limit": 2, "after_hlc": cursor
+        }))
+        .await?;
+        seen.extend(ids(&page));
+        cursor = page["next_hlc"]
+            .as_str()
+            .ok_or_else(|| anyhow!("no next_hlc"))?
+            .to_owned();
+        if page["has_more"] != serde_json::json!(true) {
+            break;
+        }
+    }
+    assert_eq!(seen, ["m2", "m3", "m4", "m5", "m6", "m7"]);
     Ok(())
 }
 

@@ -511,13 +511,16 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_GROUP_CHAT_READ,
-            "Read recent messages from a Group Chat channel.",
+            "Read messages from a Group Chat channel. Without `after_hlc`, returns the newest \
+             `limit` messages. With `after_hlc`, returns the oldest `limit` messages after it; \
+             pass the returned `next_hlc` as `after_hlc` to read the next page while \
+             `has_more` is true.",
             json!({
                 "type": "object",
                 "properties": {
                     "channel_id": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1 },
-                    "after_hlc": { "type": "string" }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "after_hlc": { "type": "string", "description": "Cursor: an `hlc` or `next_hlc` from an earlier read." }
                 },
                 "required": ["channel_id"]
             }),

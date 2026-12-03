@@ -379,16 +379,44 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                         .map(|l| l as usize)
                         .unwrap_or(DEFAULT_GROUP_READ_LIMIT)
                         .clamp(1, MAX_GROUP_READ_LIMIT);
-                    let all = shared
-                        .db
-                        .group_chat()
-                        .list_group_messages_since_hlc(&params.channel_id, after.as_ref(), None)
-                        .await
-                        .map_err(fail)?;
-                    let skip = all.len().saturating_sub(limit);
-                    let messages: Vec<Value> = all
+                    // Read one row more than asked to learn whether more messages follow.
+                    // With a cursor, return the oldest page after it, so a reader that
+                    // follows `next_hlc` sees every message; without one, return the newest
+                    // page. Both read only `limit + 1` rows (review-3 F15).
+                    let repo = shared.db.group_chat();
+                    let (page, has_more) = match after.as_ref() {
+                        Some(cursor) => {
+                            let mut rows = repo
+                                .list_group_messages_since_hlc(
+                                    &params.channel_id,
+                                    Some(cursor),
+                                    Some(limit + 1),
+                                )
+                                .await
+                                .map_err(fail)?;
+                            let has_more = rows.len() > limit;
+                            rows.truncate(limit);
+                            (rows, has_more)
+                        }
+                        None => {
+                            let mut rows = repo
+                                .list_group_messages_tail(&params.channel_id, None, limit + 1)
+                                .await
+                                .map_err(fail)?;
+                            let has_older = rows.len() > limit;
+                            if has_older {
+                                rows.remove(0);
+                            }
+                            // Nothing is newer than the tail.
+                            (rows, false)
+                        }
+                    };
+                    let next_hlc = page
+                        .last()
+                        .map(|m| m.hlc.to_string())
+                        .or_else(|| params.after_hlc.clone());
+                    let messages: Vec<Value> = page
                         .iter()
-                        .skip(skip)
                         .map(|m| {
                             json!({
                                 "message_id": m.msg_id,
@@ -402,7 +430,12 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                             })
                         })
                         .collect();
-                    json_result(&json!({ "channel_id": params.channel_id, "messages": messages }))
+                    json_result(&json!({
+                        "channel_id": params.channel_id,
+                        "messages": messages,
+                        "next_hlc": next_hlc,
+                        "has_more": has_more,
+                    }))
                 }
                 .await,
             )
