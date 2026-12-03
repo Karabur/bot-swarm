@@ -465,7 +465,17 @@ async fn routed(
             format!("Bot Swarm gateway: only port 443 of {host} is available"),
         );
     }
-    let path_only = path_and_query.split('?').next().unwrap_or("/");
+    let raw_path = path_and_query.split('?').next().unwrap_or("/");
+    let Some(path_only) = normalized_request_path(raw_path) else {
+        return text(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Bot Swarm gateway: the path {raw_path} has `.` or `..` segments or a backslash, \
+                 which are not allowed"
+            ),
+        );
+    };
+    let path_only = path_only.as_str();
     if !route.accepts(request.method(), path_only) {
         return text(
             StatusCode::FORBIDDEN,
@@ -489,6 +499,26 @@ async fn routed(
         base.trim_end_matches('/'),
         resolved.path_and_query.as_str()
     );
+    // Check the path that is actually sent too: the URL parser normalizes it, and a resolved
+    // placeholder in the path could change it.
+    let sent_path = url::Url::parse(&url).ok().and_then(|parsed| {
+        let base_path = url::Url::parse(&base)
+            .map(|b| b.path().trim_end_matches('/').to_owned())
+            .unwrap_or_default();
+        parsed
+            .path()
+            .strip_prefix(base_path.as_str())
+            .map(ToOwned::to_owned)
+    });
+    if !sent_path.is_some_and(|sent| route.accepts(request.method(), &sent)) {
+        return text(
+            StatusCode::FORBIDDEN,
+            format!(
+                "Bot Swarm gateway: {} {path_only} on {host} is not allowed for this session",
+                request.method()
+            ),
+        );
+    }
     // A route with its own credential always replaces the agent's `Authorization`. Without
     // one, the header is removed unless it carried a resolved placeholder.
     let swap_credential = route.authorization.is_some() || !resolved.authorization_resolved;
@@ -656,6 +686,28 @@ fn resolve_placeholders(
         authorization_resolved,
         secrets,
     })
+}
+
+/// The request path as the URL parser (and so the upstream request) will have it, or `None`
+/// when it has a `.` or `..` segment (also percent-encoded, as `%2e`, or hidden behind an
+/// encoded slash or a `;` parameter) or a backslash. Those would let a path that starts with an
+/// allowed prefix reach another path once normalized (S-M7).
+fn normalized_request_path(path: &str) -> Option<String> {
+    if path.contains('\\') {
+        return None;
+    }
+    for segment in path.split('/') {
+        let decoded = urlencoding::decode_binary(segment.as_bytes());
+        let dot_segment = decoded
+            .split(|b| *b == b'/' || *b == b'\\')
+            .map(|part| part.split(|b| *b == b';').next().unwrap_or_default())
+            .any(|part| part == b"." || part == b"..");
+        if dot_segment || decoded.contains(&b'\\') {
+            return None;
+        }
+    }
+    let parsed = url::Url::parse(&format!("https://gateway.invalid{path}")).ok()?;
+    Some(parsed.path().to_owned())
 }
 
 /// Tools percent-encode `{` and `}` in a URL. Decodes them where they form a placeholder.
@@ -1546,6 +1598,13 @@ mod tests {
             (&b"DELETE /repos/a HTTP/1.1\r\nHost: limited.example.test\r\nConnection: close\r\n\r\n"[..], 403),
             (&b"GET /user HTTP/1.1\r\nHost: limited.example.test\r\nConnection: close\r\n\r\n"[..], 403),
             (&b"GET /repos/a HTTP/1.1\r\nHost: limited.example.test:8443\r\nConnection: close\r\n\r\n"[..], 403),
+            // Review-3 S-M7: dot segments cannot climb out of the allowed prefix.
+            (&b"GET /repos/x/../../admin HTTP/1.1\r\nHost: limited.example.test\r\nConnection: close\r\n\r\n"[..], 400),
+            (&b"GET /repos/%2e%2e/admin HTTP/1.1\r\nHost: limited.example.test\r\nConnection: close\r\n\r\n"[..], 400),
+            (&b"GET /repos/x/.%2E/%2E./admin HTTP/1.1\r\nHost: limited.example.test\r\nConnection: close\r\n\r\n"[..], 400),
+            (&b"GET /repos/..%2Fadmin HTTP/1.1\r\nHost: limited.example.test\r\nConnection: close\r\n\r\n"[..], 400),
+            (&b"GET /repos/..;/admin HTTP/1.1\r\nHost: limited.example.test\r\nConnection: close\r\n\r\n"[..], 400),
+            (&b"GET /repos/./a HTTP/1.1\r\nHost: limited.example.test\r\nConnection: close\r\n\r\n"[..], 400),
         ] {
             let stream = UnixStream::connect(fx.gateway.unix_socket()).await?;
             let (status, _) = exchange(stream, request).await?;
@@ -1685,6 +1744,31 @@ mod tests {
         // The proxy forms never touch a credential: the agent's own header passes unchanged.
         assert_eq!(seen[0].authorization.as_deref(), Some("token MINE"));
         Ok(())
+    }
+
+    #[test]
+    fn request_paths_with_dot_segments_are_refused() {
+        for bad in [
+            "/repos/../admin",
+            "/repos/a/..",
+            "/repos/./a",
+            "/repos/%2e%2E/admin",
+            "/repos/%2E/a",
+            "/repos/..%2fadmin",
+            "/repos/..%5cadmin",
+            "/repos\\..\\admin",
+            "/repos/..;x=1/admin",
+        ] {
+            assert_eq!(normalized_request_path(bad), None, "{bad}");
+        }
+        assert_eq!(
+            normalized_request_path("/repos/a/b.c/.../x%2Fy").as_deref(),
+            Some("/repos/a/b.c/.../x%2Fy")
+        );
+        assert_eq!(
+            normalized_request_path("/repos/a b").as_deref(),
+            Some("/repos/a%20b")
+        );
     }
 
     #[test]
