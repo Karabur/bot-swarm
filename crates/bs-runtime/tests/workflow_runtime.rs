@@ -703,14 +703,25 @@ steps:
     .await
     .is_err());
 
-    let run_id = bs_runtime::resolve_workflow_approval(
-        &env.scheduler,
-        &env.db,
-        &started.session_id,
-        "gate",
-        true,
-    )
-    .await?;
+    // Two answers at once (double click, two devices): one wins, the step runs once.
+    let (first, second) = tokio::join!(
+        bs_runtime::resolve_workflow_approval(
+            &env.scheduler,
+            &env.db,
+            &started.session_id,
+            "gate",
+            true,
+        ),
+        bs_runtime::resolve_workflow_approval(
+            &env.scheduler,
+            &env.db,
+            &started.session_id,
+            "gate",
+            false,
+        )
+    );
+    assert!(first.is_ok() != second.is_ok(), "{first:?} {second:?}");
+    let run_id = first?;
     assert_eq!(run_id, started.run_id);
     let (state, output) = finished(&mut rx, &started.session_id).await?;
     assert_eq!(state, SessionState::Completed, "{output}");

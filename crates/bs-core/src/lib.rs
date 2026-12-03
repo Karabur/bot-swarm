@@ -42,8 +42,9 @@ pub use prompt_builder::{
 };
 pub use scheduler::{
     BackgroundSessionRequest, BoxFuture, CancellationToken, ChatTurnOrigin, PendingGroupWake,
-    RecoveryReport, RegisteredBotInfo, RegisteredProject, SessionExecutor, SessionScheduler,
-    SessionTurnContext, SessionTurnResult, TaskCallbackEvent, INTERRUPTED_BY_RESTART,
+    RecoveryReport, RegisteredBotInfo, RegisteredProject, ResumeClaim, SessionExecutor,
+    SessionScheduler, SessionTurnContext, SessionTurnResult, TaskCallbackEvent,
+    INTERRUPTED_BY_RESTART,
 };
 pub use session_events::SessionEventSink;
 #[cfg(target_os = "linux")]

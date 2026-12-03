@@ -324,6 +324,9 @@ pub async fn resolve_workflow_approval(
     step_id: &str,
     approved: bool,
 ) -> Result<WorkflowRunId, WorkflowRunError> {
+    // Claim the resume first: a second answer (double click, another device) is refused before
+    // it can overwrite the recorded decision (review-3 R23).
+    let claim = scheduler.claim_waiting_session(session_id).await?;
     let run = latest_run(db, session_id).await?.ok_or_else(|| {
         WorkflowRunError::Invalid(format!("session `{session_id}` has no workflow run"))
     })?;
@@ -338,7 +341,7 @@ pub async fn resolve_workflow_approval(
     WorkflowEngine::new(db.workflows())
         .approve_human_step(&run.run_id, step_id, approved)
         .await?;
-    scheduler.resume_waiting_session(session_id).await?;
+    scheduler.resume_claimed_session(claim).await?;
     Ok(run.run_id)
 }
 

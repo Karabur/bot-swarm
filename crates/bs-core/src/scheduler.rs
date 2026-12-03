@@ -16,7 +16,7 @@ use bs_sandbox::{TaskWorktree, WorktreeManager};
 use bs_storage::{load_bot_context, NewSessionEvent, SessionRecord, StorageDb};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -236,6 +236,30 @@ pub struct RecoveryReport {
     pub replayed_chat_turns: usize,
 }
 
+/// A claimed resume of a `WaitingInput` session (see
+/// [`SessionScheduler::claim_waiting_session`]). Dropping it releases the claim.
+#[derive(Debug)]
+pub struct ResumeClaim {
+    session_id: SessionId,
+    in_flight: Arc<Mutex<HashSet<SessionId>>>,
+}
+
+impl ResumeClaim {
+    /// The claimed session.
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+}
+
+impl Drop for ResumeClaim {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.session_id);
+    }
+}
+
 /// Persisted input of a background session (`task_seed` session event).
 #[derive(Debug, Clone)]
 struct TaskSeed {
@@ -409,6 +433,8 @@ pub struct SessionScheduler {
     active_sessions: Arc<RwLock<HashMap<SessionId, ActiveSessionHandle>>>,
     callback_tx: broadcast::Sender<(SessionId, TaskCallbackEvent)>,
     turn_limits: TurnLimits,
+    /// Sessions with a resume in progress (review-3 R23).
+    resuming: Arc<Mutex<HashSet<SessionId>>>,
 }
 
 /// How turns are bounded and counted, shared by the chat workers and the background lanes.
@@ -494,6 +520,7 @@ impl SessionScheduler {
             active_sessions,
             callback_tx,
             turn_limits,
+            resuming: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -931,7 +958,34 @@ impl SessionScheduler {
 
     /// Puts a `task` / `automation` session that is `WaitingInput` back on its Bot lane with its
     /// persisted seed (for example after a workflow approval step was answered).
+    ///
+    /// Only one resume of a session can win: a second concurrent call gets
+    /// [`CoreError::InvalidOperation`] (review-3 R23).
     pub async fn resume_waiting_session(&self, session_id: &SessionId) -> Result<()> {
+        let claim = self.claim_waiting_session(session_id).await?;
+        self.resume_claimed_session(claim).await
+    }
+
+    /// First half of [`Self::resume_waiting_session`]: checks that the session waits for input
+    /// and claims its resume for this caller. While the claim lives, other claims fail. Use it
+    /// to record the answer (for example a workflow approval) only once, then call
+    /// [`Self::resume_claimed_session`].
+    pub async fn claim_waiting_session(&self, session_id: &SessionId) -> Result<ResumeClaim> {
+        let claim = {
+            let mut in_flight = self
+                .resuming
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !in_flight.insert(session_id.clone()) {
+                return Err(CoreError::InvalidOperation(format!(
+                    "session `{session_id}` is already being resumed"
+                )));
+            }
+            ResumeClaim {
+                session_id: session_id.clone(),
+                in_flight: Arc::clone(&self.resuming),
+            }
+        };
         let record = self
             .db
             .sessions()
@@ -962,11 +1016,33 @@ impl SessionScheduler {
                 "session `{session_id}` is still finishing its last turn; try again"
             )));
         }
-        let seed = self.load_task_seed(session_id).await?.ok_or_else(|| {
+        Ok(claim)
+    }
+
+    /// Second half of [`Self::resume_waiting_session`]: moves the claimed session from
+    /// `WaitingInput` to `Queued` (compare-and-set, so a resume from another process cannot
+    /// win too) and puts it on its Bot lane.
+    pub async fn resume_claimed_session(&self, claim: ResumeClaim) -> Result<()> {
+        let session_id = claim.session_id.clone();
+        let record = self
+            .db
+            .sessions()
+            .get_session(&session_id)
+            .await?
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))?;
+        let seed = self.load_task_seed(&session_id).await?.ok_or_else(|| {
             CoreError::InvalidOperation(format!("session `{session_id}` has no persisted input"))
         })?;
-        self.requeue_session(record, seed, "resumed_after_input")
-            .await
+        let result = self
+            .requeue_session(
+                record,
+                seed,
+                "resumed_after_input",
+                &[SessionState::WaitingInput],
+            )
+            .await;
+        drop(claim);
+        result
     }
 
     /// Spawns an isolated `SessionKind::Task` from an active `SessionKind::Chat` session (`FR-U3`, `FR-S2`).
@@ -1438,24 +1514,43 @@ impl SessionScheduler {
     }
 
     async fn requeue_recovered_session(&self, record: SessionRecord, seed: TaskSeed) -> Result<()> {
-        self.requeue_session(record, seed, "requeued_after_restart")
-            .await
+        self.requeue_session(
+            record,
+            seed,
+            "requeued_after_restart",
+            &[
+                SessionState::Queued,
+                SessionState::Thinking,
+                SessionState::Acting,
+            ],
+        )
+        .await
     }
 
     /// Puts a persisted background session back on its Bot lane with the same `SessionId`.
+    /// The state moves to `Queued` only from one of `from`; otherwise another caller got there
+    /// first and this returns [`CoreError::InvalidOperation`].
     async fn requeue_session(
         &self,
         mut record: SessionRecord,
         seed: TaskSeed,
         event: &str,
+        from: &[SessionState],
     ) -> Result<()> {
         let now = now_ms_i64();
+        let moved = self
+            .db
+            .sessions()
+            .transition_session_state(&record.session_id, from, SessionState::Queued, now)
+            .await?;
+        if !moved {
+            return Err(CoreError::InvalidOperation(format!(
+                "session `{}` changed state meanwhile; not requeued",
+                record.session_id
+            )));
+        }
         record.state = SessionState::Queued;
         record.updated_at_ms = now;
-        self.db
-            .sessions()
-            .update_session_state(&record.session_id, SessionState::Queued, now)
-            .await?;
         self.db
             .sessions()
             .append_session_event(&NewSessionEvent {
@@ -2589,6 +2684,9 @@ mod tests {
                         )))
                     }
                     SessionKind::Task | SessionKind::Automation => {
+                        if ctx.input_prompt.contains("ask_input") {
+                            return Ok(SessionTurnResult::waiting_input("need input"));
+                        }
                         if ctx.input_prompt.contains("late_result") {
                             // Finishes its work after the cancel and reports success anyway.
                             cancel.cancelled().await;
@@ -3352,6 +3450,94 @@ mod tests {
             .await?;
         assert_eq!(reply.output_text, "chat-reply: after crash");
         assert!(db.sessions().list_pending_chat_turns().await?.is_empty());
+        Ok(())
+    }
+
+    /// R23: two resumes of one `WaitingInput` session run it once; a resume whose session
+    /// changed state meanwhile (another process) is refused.
+    #[tokio::test]
+    async fn a_waiting_session_is_resumed_only_once() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            hub,
+            Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+            Arc::clone(&exec) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        );
+        let task = scheduler
+            .start_background_session(BackgroundSessionRequest {
+                project_id: None,
+                bot_id: None,
+                kind: SessionKind::Task,
+                title: "Ask".to_owned(),
+                prompt: "ask_input".to_owned(),
+                distilled_brief: None,
+                context_refs: Vec::new(),
+                workflow_id: None,
+                isolate_worktree: false,
+                trigger_provenance: Some(TriggerProvenance::UserInteractive),
+            })
+            .await?;
+        let runs = || {
+            exec.recorded_contexts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|c| c.session_id == task)
+                .count()
+        };
+        let waiting = |expected_runs: usize| {
+            let db = db.clone();
+            let task = task.clone();
+            let scheduler = &scheduler;
+            async move {
+                let wait_until = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let state = db.sessions().get_session(&task).await?.map(|r| r.state);
+                    let live = scheduler
+                        .active_sessions
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .contains_key(&task);
+                    if state == Some(SessionState::WaitingInput) && !live && runs() == expected_runs
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    assert!(Instant::now() < wait_until, "task did not wait for input");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        waiting(1).await?;
+
+        let (a, b) = tokio::join!(
+            scheduler.resume_waiting_session(&task),
+            scheduler.resume_waiting_session(&task)
+        );
+        assert!(
+            a.is_ok() != b.is_ok(),
+            "exactly one resume wins: {a:?} {b:?}"
+        );
+        waiting(2).await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(runs(), 2);
+
+        // Another process resumes between our claim and our state change.
+        let claim = scheduler.claim_waiting_session(&task).await?;
+        db.sessions()
+            .update_session_state(&task, SessionState::Queued, now_ms_i64())
+            .await?;
+        assert!(matches!(
+            scheduler.resume_claimed_session(claim).await,
+            Err(CoreError::InvalidOperation(_))
+        ));
+        assert_eq!(runs(), 2);
         Ok(())
     }
 
