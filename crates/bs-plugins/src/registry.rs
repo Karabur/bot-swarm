@@ -83,6 +83,45 @@ pub struct CatalogSpec {
     pub icon: Option<String>,
     pub launch_schema: Vec<LaunchParamField>,
     pub list_items_fn: CatalogListFn,
+    /// `permissions.agents` of the plugin that registered the catalog. `None`: a catalog
+    /// built into the app, open to every caller.
+    pub agents: Option<Vec<String>>,
+}
+
+/// Who lists a catalog or launches one of its items (review-3 P8). Catalog code is plugin
+/// code, so it runs only for callers the plugin's `permissions.agents` allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogPrincipal {
+    /// The user, through Bot Swarm's own UI or a paired admin device: lists every catalog.
+    User,
+    /// Code that is not the user (a third-party skin, an unknown window): only catalogs open
+    /// to every agent (`*`) and built-in catalogs.
+    Untrusted,
+    /// A launch that runs for this Bot and Project: `permissions.agents` must allow them.
+    Agent {
+        bot_id: Option<String>,
+        project_id: Option<String>,
+    },
+}
+
+impl CatalogSpec {
+    /// `true` if `principal` may list this catalog or launch its items.
+    pub fn allows(&self, principal: &CatalogPrincipal) -> bool {
+        let Some(agents) = &self.agents else {
+            return true;
+        };
+        let perms = crate::manifest::ExtensionPermissions {
+            agents: agents.clone(),
+            ..Default::default()
+        };
+        match principal {
+            CatalogPrincipal::User => true,
+            CatalogPrincipal::Untrusted => agents.iter().any(|a| a.trim() == "*"),
+            CatalogPrincipal::Agent { bot_id, project_id } => {
+                perms.allows_agent(bot_id.as_deref(), project_id.as_deref())
+            }
+        }
+    }
 }
 
 impl CatalogSpec {
@@ -228,8 +267,8 @@ impl ExtensionRegistry {
         Ok(())
     }
 
-    /// Lists descriptors for all registered catalogs.
-    pub fn list_catalogs(&self) -> Result<Vec<CatalogDescriptor>> {
+    /// Lists descriptors of the catalogs `principal` may use.
+    pub fn list_catalogs(&self, principal: &CatalogPrincipal) -> Result<Vec<CatalogDescriptor>> {
         let guard = self
             .inner
             .read()
@@ -237,22 +276,60 @@ impl ExtensionRegistry {
         Ok(guard
             .catalogs
             .values()
+            .filter(|c| c.allows(principal))
             .map(CatalogSpec::descriptor)
             .collect())
     }
 
-    /// Invokes a catalog's `list_items_fn` to retrieve its current items.
-    pub async fn list_catalog_items(&self, catalog_id: &str) -> Result<Vec<CatalogItem>> {
+    /// Fails unless the catalog exists and `principal` may use it.
+    pub fn check_catalog_access(
+        &self,
+        catalog_id: &str,
+        principal: &CatalogPrincipal,
+    ) -> Result<()> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| PluginError::QuickJs("extension registry lock poisoned".to_owned()))?;
+        let spec = guard
+            .catalogs
+            .get(catalog_id)
+            .ok_or_else(|| PluginError::NotFound(format!("catalog `{catalog_id}`")))?;
+        if spec.allows(principal) {
+            Ok(())
+        } else {
+            Err(PluginError::PermissionDenied(format!(
+                "plugin `{}` does not allow this caller to use catalog `{catalog_id}` \
+                 (`permissions.agents`)",
+                spec.plugin_id
+            )))
+        }
+    }
+
+    /// Runs a catalog's `list_items_fn` for `principal` (refused when the plugin's
+    /// `permissions.agents` does not allow it).
+    pub async fn list_catalog_items(
+        &self,
+        catalog_id: &str,
+        principal: &CatalogPrincipal,
+    ) -> Result<Vec<CatalogItem>> {
         let list_fn = {
             let guard = self
                 .inner
                 .read()
                 .map_err(|_| PluginError::QuickJs("extension registry lock poisoned".to_owned()))?;
-            guard
+            let spec = guard
                 .catalogs
                 .get(catalog_id)
-                .map(|c| Arc::clone(&c.list_items_fn))
-                .ok_or_else(|| PluginError::NotFound(format!("catalog `{catalog_id}`")))?
+                .ok_or_else(|| PluginError::NotFound(format!("catalog `{catalog_id}`")))?;
+            if !spec.allows(principal) {
+                return Err(PluginError::PermissionDenied(format!(
+                    "plugin `{}` does not allow this caller to use catalog `{catalog_id}` \
+                     (`permissions.agents`)",
+                    spec.plugin_id
+                )));
+            }
+            Arc::clone(&spec.list_items_fn)
         };
         list_fn().await
     }
@@ -543,6 +620,7 @@ mod tests {
                     }])
                 })
             }),
+            agents: Some(vec!["bot:bot_main".to_owned()]),
         })?;
 
         reg.register_tool(PluginAgentToolSpec {
@@ -561,8 +639,33 @@ mod tests {
             }),
         })?;
 
-        assert_eq!(reg.list_catalogs()?.len(), 1);
-        assert_eq!(reg.list_catalog_items("custom_checks").await?.len(), 1);
+        let user = CatalogPrincipal::User;
+        assert_eq!(reg.list_catalogs(&user)?.len(), 1);
+        assert_eq!(
+            reg.list_catalog_items("custom_checks", &user).await?.len(),
+            1
+        );
+        // `permissions.agents` (review-3 P8): only `bot_main` may launch; a third-party skin
+        // neither sees the catalog nor runs its code.
+        let main = CatalogPrincipal::Agent {
+            bot_id: Some("bot_main".to_owned()),
+            project_id: None,
+        };
+        let other = CatalogPrincipal::Agent {
+            bot_id: Some("bot_other".to_owned()),
+            project_id: None,
+        };
+        reg.check_catalog_access("custom_checks", &main)?;
+        assert!(matches!(
+            reg.check_catalog_access("custom_checks", &other),
+            Err(PluginError::PermissionDenied(_))
+        ));
+        assert!(reg.list_catalogs(&CatalogPrincipal::Untrusted)?.is_empty());
+        assert!(matches!(
+            reg.list_catalog_items("custom_checks", &CatalogPrincipal::Untrusted)
+                .await,
+            Err(PluginError::PermissionDenied(_))
+        ));
 
         let tools = reg.extra_tools();
         assert_eq!(tools.len(), 1);

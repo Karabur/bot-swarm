@@ -21,8 +21,9 @@ use bs_core::{
 use bs_plugins::overlay::collect_relative_files;
 use bs_plugins::{
     check_upgrade_status, import_zip, retire_local_override, scan_workflows_in_dirs,
-    CatalogDescriptor, CatalogItem, DiffSanitizer, ExtensionKind, ExtensionManifest, PackageLayer,
-    PermissionDelta, RedactionFinding, SettingFieldSchema, UpgradeStatus, UpstreamPrRequest,
+    CatalogDescriptor, CatalogItem, CatalogPrincipal, DiffSanitizer, ExtensionKind,
+    ExtensionManifest, PackageLayer, PermissionDelta, RedactionFinding, SettingFieldSchema,
+    UpgradeStatus, UpstreamPrRequest,
 };
 use bs_proto::{
     BotId, BotManifest, BotState, ChangeReqId, ContextMountSpec, ProjectId, ProjectManifest,
@@ -1192,22 +1193,38 @@ async fn detach_session_worktree(
     Ok(())
 }
 
-pub async fn catalog_list_impl(state: &DesktopHostState) -> Result<Vec<CatalogWithItems>> {
-    let mut descriptors = state.registry.list_catalogs()?;
+/// The catalog principal of an IPC caller: Bot Swarm's own UI is the user; any other window
+/// (a third-party skin) sees only catalogs open to every agent (review-3 P8).
+pub fn catalog_principal_for(caller: &IpcCaller) -> CatalogPrincipal {
+    if caller.may_manage_installed_packages() {
+        CatalogPrincipal::User
+    } else {
+        CatalogPrincipal::Untrusted
+    }
+}
+
+pub async fn catalog_list_impl(
+    state: &DesktopHostState,
+    principal: &CatalogPrincipal,
+) -> Result<Vec<CatalogWithItems>> {
+    let mut descriptors = state.registry.list_catalogs(principal)?;
     descriptors.sort_by(|a, b| a.catalog_id.cmp(&b.catalog_id));
     let mut out = Vec::with_capacity(descriptors.len());
     for desc in descriptors {
-        let (items, mut load_errors) =
-            match state.registry.list_catalog_items(&desc.catalog_id).await {
-                Ok(items) => (items, Vec::new()),
-                Err(err) => (
-                    Vec::new(),
-                    vec![CatalogLoadError {
-                        file: None,
-                        reason: err.to_string(),
-                    }],
-                ),
-            };
+        let (items, mut load_errors) = match state
+            .registry
+            .list_catalog_items(&desc.catalog_id, principal)
+            .await
+        {
+            Ok(items) => (items, Vec::new()),
+            Err(err) => (
+                Vec::new(),
+                vec![CatalogLoadError {
+                    file: None,
+                    reason: err.to_string(),
+                }],
+            ),
+        };
         if desc.catalog_id == WORKFLOWS_CATALOG_ID {
             let report = scan_workflows_in_dirs(&desktop_workflow_dirs(state));
             load_errors.extend(report.errors.into_iter().map(|e| CatalogLoadError {
@@ -1226,6 +1243,7 @@ pub async fn catalog_list_impl(state: &DesktopHostState) -> Result<Vec<CatalogWi
 
 pub async fn catalog_launch_impl(
     state: &DesktopHostState,
+    principal: &CatalogPrincipal,
     catalog_id: String,
     item_id: String,
     project_id: Option<String>,
@@ -1237,6 +1255,18 @@ pub async fn catalog_launch_impl(
         .map(str::parse::<ProjectId>)
         .transpose()?;
     let parsed_bot = bot_id.as_deref().map(str::parse::<BotId>).transpose()?;
+    // The caller must see the catalog, and the session it starts runs for this Bot and
+    // Project: the plugin's `permissions.agents` must allow both (review-3 P8).
+    state
+        .registry
+        .check_catalog_access(&catalog_id, principal)?;
+    state.registry.check_catalog_access(
+        &catalog_id,
+        &CatalogPrincipal::Agent {
+            bot_id: bot_id.clone(),
+            project_id: project_id.clone(),
+        },
+    )?;
     if catalog_id == WORKFLOWS_CATALOG_ID {
         return launch_workflow(state, item_id, parsed_proj, parsed_bot, params).await;
     }
@@ -2867,12 +2897,17 @@ pub async fn worktree_discard(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn catalog_list(state: State<'_, DesktopHostState>) -> Result<Vec<CatalogWithItems>> {
-    catalog_list_impl(state.inner()).await
+pub async fn catalog_list(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+) -> Result<Vec<CatalogWithItems>> {
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    catalog_list_impl(state.inner(), &catalog_principal_for(&caller)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn catalog_launch(
+    window: WebviewWindow,
     state: State<'_, DesktopHostState>,
     catalog_id: String,
     item_id: String,
@@ -2881,8 +2916,10 @@ pub async fn catalog_launch(
     params: Option<serde_json::Value>,
 ) -> Result<CatalogLaunchResponse> {
     let workflow_id = (catalog_id == WORKFLOWS_CATALOG_ID).then(|| item_id.clone());
+    let caller = classify_ipc_caller(state.inner(), window.label());
     let session_id = catalog_launch_impl(
         state.inner(),
+        &catalog_principal_for(&caller),
         catalog_id,
         item_id,
         project_id,

@@ -43,8 +43,9 @@ pub use reconcile::{
     ThreeWayMergePreview, UpgradeStatus,
 };
 pub use registry::{
-    CatalogDescriptor, CatalogItem, CatalogSpec, ContextConnectorSpec, ExtensionRegistry,
-    IntegrationTriggerSpec, LaunchParamField, LaunchParamFieldType, PluginAgentToolSpec,
+    CatalogDescriptor, CatalogItem, CatalogPrincipal, CatalogSpec, ContextConnectorSpec,
+    ExtensionRegistry, IntegrationTriggerSpec, LaunchParamField, LaunchParamFieldType,
+    PluginAgentToolSpec,
 };
 pub use sandbox_ext::{load_sandbox_extensions, PackageSandboxExtension, SANDBOX_EXTENSION_SCRIPT};
 pub use sanitizer::{DiffSanitizer, RedactionFinding, RedactionKind};

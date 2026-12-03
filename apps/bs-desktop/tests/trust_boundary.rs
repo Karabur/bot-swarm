@@ -805,7 +805,7 @@ async fn catalog_list_returns_valid_workflows_with_per_file_load_errors() -> Res
     )?;
     bs_plugins::register_workflows_catalog(&state.registry, dirs)?;
 
-    let catalogs = catalog_list_impl(&state).await?;
+    let catalogs = catalog_list_impl(&state, &bs_plugins::CatalogPrincipal::User).await?;
     let wf = catalogs
         .iter()
         .find(|c| c.descriptor.catalog_id == WORKFLOWS_CATALOG_ID)
@@ -818,6 +818,46 @@ async fn catalog_list_returns_valid_workflows_with_per_file_load_errors() -> Res
 
     let json = serde_json::to_value(wf)?;
     assert!(json["load_errors"][0]["reason"].is_string());
+
+    // A plugin catalog runs only for callers its `permissions.agents` allows (review-3 P8).
+    state.registry.register_catalog(bs_plugins::CatalogSpec {
+        catalog_id: "chores".to_owned(),
+        plugin_id: "chores-plugin".to_owned(),
+        title: "Chores".to_owned(),
+        icon: None,
+        launch_schema: Vec::new(),
+        list_items_fn: std::sync::Arc::new(|| Box::pin(async { Ok(Vec::new()) })),
+        agents: Some(vec!["bot:bot_main".to_owned()]),
+    })?;
+    let skin_view = catalog_list_impl(&state, &bs_plugins::CatalogPrincipal::Untrusted).await?;
+    assert!(skin_view
+        .iter()
+        .all(|c| c.descriptor.catalog_id != "chores"));
+    assert!(skin_view
+        .iter()
+        .any(|c| c.descriptor.catalog_id == WORKFLOWS_CATALOG_ID));
+    let refused = bs_desktop::ipc_commands::catalog_launch_impl(
+        &state,
+        &bs_plugins::CatalogPrincipal::User,
+        "chores".to_owned(),
+        "x".to_owned(),
+        None,
+        Some("bot_other".to_owned()),
+        None,
+    )
+    .await;
+    assert!(refused.is_err(), "{refused:?}");
+    let refused = bs_desktop::ipc_commands::catalog_launch_impl(
+        &state,
+        &bs_plugins::CatalogPrincipal::Untrusted,
+        "chores".to_owned(),
+        "x".to_owned(),
+        None,
+        Some("bot_main".to_owned()),
+        None,
+    )
+    .await;
+    assert!(refused.is_err(), "{refused:?}");
     Ok(())
 }
 

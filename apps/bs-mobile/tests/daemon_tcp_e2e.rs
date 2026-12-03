@@ -358,6 +358,7 @@ async fn shipped_daemon_listener_serves_mobile_pairing_ws_rpc_tasks_and_merges()
     runtime.extension_registry().register_catalog(CatalogSpec {
         catalog_id: "chores".to_owned(),
         plugin_id: "chores-plugin".to_owned(),
+        agents: None,
         title: "Chores".to_owned(),
         icon: None,
         launch_schema: Vec::new(),

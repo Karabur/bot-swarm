@@ -587,6 +587,7 @@ impl PluginRuntime {
                         let cid = cat_id.clone();
                         Box::pin(async move { rt.invoke_catalog_handler(&source, &cid).await })
                     }),
+                    agents: Some(self.manifest.permissions.agents.clone()),
                 }
             })
             .collect();
@@ -2010,7 +2011,9 @@ bs_register_tool(
         let parsed: serde_json::Value = serde_json::from_str(text)?;
         assert_eq!(parsed, serde_json::json!({ "ok": true, "pong": "prod" }));
 
-        let items = reg.list_catalog_items("custom_checks").await?;
+        let items = reg
+            .list_catalog_items("custom_checks", &crate::registry::CatalogPrincipal::User)
+            .await?;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "chk_1");
         Ok(())

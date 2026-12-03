@@ -18,7 +18,9 @@ use bs_federation::{
     SignedApprovalVerifier, TailscaleLocalApiTransport, UnixSocketTailscaleTransport,
     WsPeerConnection, DEFAULT_TAILSCALE_SOCKET_PATH,
 };
-use bs_plugins::{register_workflows_catalog, ExtensionRegistry, OverlayResolver};
+use bs_plugins::{
+    register_workflows_catalog, CatalogPrincipal, ExtensionRegistry, OverlayResolver,
+};
 use bs_proto::{
     BotId, FlowEdge, FlowKind, NodeId, PolicyCheckContext, PolicyGate, ProjectId,
     RemoteCatalogDescriptor, RemoteCatalogItem, RemoteCatalogWithItems, RemoteNodeStatus,
@@ -1126,15 +1128,18 @@ impl HeadlessNodeRuntime {
                 }))
             }
             PeerRpcMessage::CatalogListReq { .. } => {
+                // Only admin clients (the user's paired devices) may list catalogs
+                // (`authorize_peer_rpc`); a launch is checked against the target Bot/Project.
+                let principal = CatalogPrincipal::User;
                 let descriptors = self
                     .extension_registry
-                    .list_catalogs()
+                    .list_catalogs(&principal)
                     .map_err(|err| anyhow::anyhow!("failed to list catalogs: {err}"))?;
                 let mut catalogs = Vec::with_capacity(descriptors.len());
                 for desc in descriptors {
                     let items = self
                         .extension_registry
-                        .list_catalog_items(&desc.catalog_id)
+                        .list_catalog_items(&desc.catalog_id, &principal)
                         .await
                         .map_err(|err| {
                             anyhow::anyhow!(
@@ -1163,6 +1168,17 @@ impl HeadlessNodeRuntime {
                 bot_id,
                 params,
             } => {
+                // The session runs for this Bot and Project: the plugin's
+                // `permissions.agents` must allow them (review-3 P8).
+                self.extension_registry
+                    .check_catalog_access(
+                        &catalog_id,
+                        &CatalogPrincipal::Agent {
+                            bot_id: bot_id.as_ref().map(|b| b.as_str().to_owned()),
+                            project_id: project_id.as_ref().map(|p| p.as_str().to_owned()),
+                        },
+                    )
+                    .map_err(|err| anyhow::anyhow!("catalog `{catalog_id}`: {err}"))?;
                 if catalog_id == bs_runtime::workflows::WORKFLOWS_CATALOG_ID {
                     let started = self
                         .launch_workflow(item_id, project_id, bot_id, params)
@@ -1233,7 +1249,7 @@ impl HeadlessNodeRuntime {
     ) -> Result<SessionId> {
         let items = self
             .extension_registry
-            .list_catalog_items(&catalog_id)
+            .list_catalog_items(&catalog_id, &CatalogPrincipal::User)
             .await
             .map_err(|err| anyhow::anyhow!("catalog `{catalog_id}` error: {err}"))?;
         let item = items

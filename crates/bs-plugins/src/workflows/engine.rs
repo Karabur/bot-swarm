@@ -1538,6 +1538,8 @@ pub fn register_workflows_catalog(
                     .collect())
             })
         }),
+        // Built into the app: open to every caller.
+        agents: None,
     })
 }
 
@@ -1671,7 +1673,9 @@ steps:
         // Register workflows catalog and verify listing
         let registry = ExtensionRegistry::new();
         register_workflows_catalog(&registry, vec![wf_dir.clone()])?;
-        let items = registry.list_catalog_items("workflows").await?;
+        let items = registry
+            .list_catalog_items("workflows", &crate::registry::CatalogPrincipal::User)
+            .await?;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "implement-loop-commit");
 
@@ -1953,7 +1957,9 @@ steps:
         );
         let registry = ExtensionRegistry::new();
         register_workflows_catalog(&registry, vec![wf_dir.clone()])?;
-        let items = registry.list_catalog_items("workflows").await?;
+        let items = registry
+            .list_catalog_items("workflows", &crate::registry::CatalogPrincipal::User)
+            .await?;
         assert_eq!(items.len(), 1);
 
         // `find_workflow_in_dirs` surfaces the load error for a broken file.
