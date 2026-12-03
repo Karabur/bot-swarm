@@ -185,3 +185,7 @@ On a server, run the daemon as its own system user. Unix permissions then keep t
 2. **Phase 2 — Linux + Distributed Nodes:** Linux Desktop & UI-less Headless service (syslog/`journald`), leaderless LAN/Tailscale federation, shared `Project ID`s with independent per-node state, and headless vault unlock (remote unlock default + optional `systemd-creds`).
 3. **Phase 3 — Mobile Remote Client:** Straightforward, minimal-effort remote UI (no custom skins in v1).
 4. **Future / On-Demand:** Windows support (if demand warrants), App Marketplace, Voice I/O, Mobile Push Notifications, and LLM Cost Controls.
+
+## License
+
+Bot Swarm is dual-licensed under the MIT License ([LICENSE-MIT](./LICENSE-MIT)) or the Apache License, Version 2.0 ([LICENSE-APACHE](./LICENSE-APACHE)), at your option. Unless you state otherwise, a contribution that you submit for inclusion in this project is dual-licensed in the same way, with no other terms or conditions.
