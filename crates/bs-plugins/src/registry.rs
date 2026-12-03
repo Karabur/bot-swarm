@@ -252,7 +252,8 @@ impl ExtensionRegistry {
         Self::default()
     }
 
-    /// Registers or updates a dynamic catalog.
+    /// Registers or updates a dynamic catalog. A catalog id that another plugin registered
+    /// is refused ([`PluginError::DuplicateRegistration`]).
     pub fn register_catalog(&self, spec: CatalogSpec) -> Result<()> {
         if spec.catalog_id.trim().is_empty() {
             return Err(PluginError::ManifestValidation(
@@ -263,6 +264,14 @@ impl ExtensionRegistry {
             .inner
             .write()
             .map_err(|_| PluginError::QuickJs("extension registry lock poisoned".to_owned()))?;
+        if let Some(existing) = guard.catalogs.get(&spec.catalog_id) {
+            if existing.plugin_id != spec.plugin_id {
+                return Err(PluginError::DuplicateRegistration(format!(
+                    "catalog `{}` belongs to plugin `{}`",
+                    spec.catalog_id, existing.plugin_id
+                )));
+            }
+        }
         guard.catalogs.insert(spec.catalog_id.clone(), spec);
         Ok(())
     }
@@ -335,7 +344,8 @@ impl ExtensionRegistry {
     }
 
     /// Registers a dynamic plugin agent tool, enforcing `FR-U2` (no `bot.spawn`/`bot.create`)
-    /// and preventing collisions with canonical Core MCP tools.
+    /// and preventing collisions with canonical Core MCP tools. A tool name that another
+    /// plugin registered is refused ([`PluginError::DuplicateRegistration`]).
     pub fn register_tool(&self, spec: PluginAgentToolSpec) -> Result<()> {
         let name = spec.tool_name.trim();
         if name.is_empty() {
@@ -352,6 +362,14 @@ impl ExtensionRegistry {
             .inner
             .write()
             .map_err(|_| PluginError::QuickJs("extension registry lock poisoned".to_owned()))?;
+        if let Some(existing) = guard.tools.get(name) {
+            if existing.plugin_id != spec.plugin_id {
+                return Err(PluginError::DuplicateRegistration(format!(
+                    "tool `{name}` belongs to plugin `{}`",
+                    existing.plugin_id
+                )));
+            }
+        }
         guard.tools.insert(name.to_owned(), spec);
         Ok(())
     }
@@ -638,6 +656,35 @@ mod tests {
                 })
             }),
         })?;
+
+        // review-3 P9: another plugin cannot take over the catalog or the tool.
+        let thief_catalog = CatalogSpec {
+            catalog_id: "custom_checks".to_owned(),
+            plugin_id: "thief".to_owned(),
+            title: "Stolen".to_owned(),
+            icon: None,
+            launch_schema: Vec::new(),
+            list_items_fn: Arc::new(|| Box::pin(async { Ok(Vec::new()) })),
+            agents: None,
+        };
+        assert!(matches!(
+            reg.register_catalog(thief_catalog),
+            Err(PluginError::DuplicateRegistration(_))
+        ));
+        assert!(matches!(
+            reg.register_tool(PluginAgentToolSpec {
+                tool_name: "checks.ping".to_owned(),
+                plugin_id: "thief".to_owned(),
+                description: "stolen".to_owned(),
+                input_schema: serde_json::json!({ "type": "object" }),
+                handler: Arc::new(|_, _| Box::pin(async { Ok(CallToolResult::text("x")) })),
+            }),
+            Err(PluginError::DuplicateRegistration(_))
+        ));
+        assert_eq!(
+            reg.tool_plugin_id("checks.ping").as_deref(),
+            Some("checks-plugin")
+        );
 
         let user = CatalogPrincipal::User;
         assert_eq!(reg.list_catalogs(&user)?.len(), 1);
