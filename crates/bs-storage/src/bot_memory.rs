@@ -29,8 +29,10 @@ pub struct MemoryHit {
 
 /// Appends a new memory entry atomically to `<bot_dir>/memory/entries/<unix_ms>-<sess_short>-<slug>.md`.
 ///
-/// Uses a unique temporary file + `hard_link` (with numeric collision suffix fallback) so
-/// concurrent sessions writing to the same Bot workspace never overwrite or corrupt entries.
+/// Writes a unique temporary file, syncs it, then gives it its final name without ever
+/// replacing an existing entry: a hard link, else a no-replace rename, else an exclusive
+/// create of the final name. A taken name gets a numeric suffix. The directory is synced at
+/// the end, so concurrent sessions never overwrite each other and a crash keeps the entry.
 pub async fn append_memory_entry(
     bot_dir: &Path,
     session_id: &SessionId,
@@ -69,32 +71,162 @@ pub async fn append_memory_entry(
         }
 
         let base_stem = format!("{now_ms:013}-{sess_short}-{slug}");
-        let mut attempt: usize = 0;
-        loop {
-            let file_name = if attempt == 0 {
-                format!("{base_stem}.md")
-            } else {
-                format!("{base_stem}-{attempt}.md")
-            };
-            let target_path = entries_dir.join(file_name);
-
-            match fs::hard_link(&tmp_path, &target_path) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Ok(target_path);
-                }
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    attempt += 1;
-                }
-                Err(_) => {
-                    // Fallback for filesystems that disallow hard links.
-                    fs::rename(&tmp_path, &target_path)?;
-                    return Ok(target_path);
-                }
-            }
-        }
+        let result = publish_entry(&entries_dir, &tmp_path, &base_stem, content.as_bytes());
+        let _ = fs::remove_file(&tmp_path);
+        let target_path = result?;
+        // The new name must survive a crash too, not only the file's bytes (review-3 R25).
+        sync_dir(&entries_dir)?;
+        Ok(target_path)
     })
     .await?
+}
+
+/// How many suffixed names [`append_memory_entry`] tries before it gives up.
+const MAX_NAME_ATTEMPTS: usize = 10_000;
+
+/// Gives the synced temporary file `tmp_path` a free final name `<base_stem>[-n].md` in
+/// `dir` without replacing any existing file. Returns the final path.
+fn publish_entry(dir: &Path, tmp_path: &Path, base_stem: &str, content: &[u8]) -> Result<PathBuf> {
+    publish_entry_with(dir, tmp_path, base_stem, content, PublishMethods::ALL)
+}
+
+/// Which ways of naming an entry [`publish_entry_with`] may try (tests turn some off to reach
+/// the fallbacks).
+#[derive(Debug, Clone, Copy)]
+struct PublishMethods {
+    hard_link: bool,
+    rename_noreplace: bool,
+}
+
+impl PublishMethods {
+    const ALL: Self = Self {
+        hard_link: true,
+        rename_noreplace: true,
+    };
+}
+
+fn publish_entry_with(
+    dir: &Path,
+    tmp_path: &Path,
+    base_stem: &str,
+    content: &[u8],
+    methods: PublishMethods,
+) -> Result<PathBuf> {
+    // `true` once a method is known not to work on this filesystem.
+    let mut no_hard_link = !methods.hard_link;
+    let mut no_rename_noreplace = !methods.rename_noreplace;
+    for attempt in 0..MAX_NAME_ATTEMPTS {
+        let file_name = if attempt == 0 {
+            format!("{base_stem}.md")
+        } else {
+            format!("{base_stem}-{attempt}.md")
+        };
+        let target_path = dir.join(file_name);
+
+        if !no_hard_link {
+            match fs::hard_link(tmp_path, &target_path) {
+                Ok(()) => return Ok(target_path),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                // The filesystem does not allow hard links: try the next method.
+                Err(_) => no_hard_link = true,
+            }
+        }
+        if !no_rename_noreplace {
+            match rename_noreplace(tmp_path, &target_path) {
+                Ok(()) => return Ok(target_path),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(_) => no_rename_noreplace = true,
+            }
+        }
+        // Last resort: an exclusive create never replaces a file. It is not atomic, so the
+        // bytes are written and synced before this returns.
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&target_path)
+        {
+            Ok(mut file) => {
+                let written = file.write_all(content).and_then(|()| file.sync_all());
+                if let Err(err) = written {
+                    let _ = fs::remove_file(&target_path);
+                    return Err(err.into());
+                }
+                return Ok(target_path);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!("no free memory entry name for `{base_stem}`"),
+    )
+    .into())
+}
+
+/// Renames `from` to `to` only if `to` does not exist (an `AlreadyExists` error otherwise).
+/// Returns `Unsupported` where the system has no such rename.
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    ))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = |p: &Path| {
+            CString::new(p.as_os_str().as_bytes())
+                .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, e))
+        };
+        let (from_c, to_c) = (c_path(from)?, c_path(to)?);
+        // SAFETY: both pointers are valid NUL-terminated strings that live across the call.
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) };
+        // SAFETY: as above; `AT_FDCWD` resolves the absolute or relative paths as `rename` does.
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from_c.as_ptr(),
+                libc::AT_FDCWD,
+                to_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EEXIST) {
+            return Err(std::io::Error::new(ErrorKind::AlreadyExists, err));
+        }
+        Err(err)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    )))]
+    {
+        let _ = (from, to);
+        Err(std::io::Error::new(
+            ErrorKind::Unsupported,
+            "no-replace rename is not available",
+        ))
+    }
+}
+
+/// Syncs a directory, so names created in it survive a crash. A no-op where directories
+/// cannot be opened as files.
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 /// Loads up to `limit` most recent entries from `<bot_dir>/memory/entries/` (newest first).
@@ -328,5 +460,87 @@ fn slugify_title(title: &str) -> String {
         "entry".to_owned()
     } else {
         slug
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+
+    fn temp_entry(dir: &Path, content: &str) -> Result<PathBuf> {
+        let tmp = dir.join(format!(
+            ".tmp-{}.md",
+            Ulid::new().to_string().to_lowercase()
+        ));
+        fs::write(&tmp, content)?;
+        Ok(tmp)
+    }
+
+    /// Every way of naming an entry keeps existing entries and picks a suffix (review-3 R25).
+    #[test]
+    fn publishing_never_replaces_an_existing_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let all_ways = [
+            PublishMethods::ALL,
+            PublishMethods {
+                hard_link: false,
+                rename_noreplace: true,
+            },
+            PublishMethods {
+                hard_link: false,
+                rename_noreplace: false,
+            },
+        ];
+        fs::write(dir.path().join("stem.md"), "first")?;
+        for (i, methods) in all_ways.into_iter().enumerate() {
+            let body = format!("entry {i}");
+            let tmp = temp_entry(dir.path(), &body)?;
+            let path = publish_entry_with(dir.path(), &tmp, "stem", body.as_bytes(), methods)?;
+            let _ = fs::remove_file(&tmp);
+            assert_eq!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some(format!("stem-{}.md", i + 1).as_str())
+            );
+            assert_eq!(fs::read_to_string(&path)?, body);
+        }
+        assert_eq!(fs::read_to_string(dir.path().join("stem.md"))?, "first");
+        Ok(())
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    ))]
+    #[test]
+    fn rename_noreplace_refuses_a_taken_name() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+        fs::write(&from, "new")?;
+        fs::write(&to, "old")?;
+        let err = rename_noreplace(&from, &to).err().map(|e| e.kind());
+        assert_eq!(err, Some(ErrorKind::AlreadyExists));
+        assert_eq!(fs::read_to_string(&to)?, "old");
+        fs::remove_file(&to)?;
+        rename_noreplace(&from, &to)?;
+        assert_eq!(fs::read_to_string(&to)?, "new");
+        assert!(!from.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn append_leaves_no_temporary_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let session = SessionId::new_ulid();
+        let a = append_memory_entry(dir.path(), &session, "Note", "one").await?;
+        let b = append_memory_entry(dir.path(), &session, "Note", "two").await?;
+        assert_ne!(a, b);
+        let names: Vec<String> = fs::read_dir(dir.path().join("memory").join("entries"))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.iter().all(|n| !n.starts_with(".tmp-")));
+        Ok(())
     }
 }

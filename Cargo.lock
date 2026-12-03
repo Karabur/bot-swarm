@@ -772,6 +772,7 @@ dependencies = [
  "bs-proto",
  "chrono",
  "hex",
+ "libc",
  "notify",
  "rusqlite",
  "serde",
