@@ -551,9 +551,114 @@ export class MockMobileRpcTransport implements MobileRpcTransport {
   }
 }
 
-export function createDefaultRpcTransport(): MobileRpcTransport {
+/** Set at build time by `BS_MOBILE_DEV_MOCK=1 npm run build` (see `scripts/build.mjs`). */
+declare const __BS_MOBILE_DEV_MOCK__: boolean | undefined;
+
+/** True only in a dev build made with `BS_MOBILE_DEV_MOCK=1`. */
+export function devMockEnabled(): boolean {
+  return typeof __BS_MOBILE_DEV_MOCK__ !== "undefined" && __BS_MOBILE_DEV_MOCK__ === true;
+}
+
+export const MISSING_TAURI_MESSAGE =
+  "Bot Swarm Mobile cannot reach its native bridge (window.__TAURI__ is missing). " +
+  "Open it as the installed Bot Swarm app, not in a browser. " +
+  "For a UI preview with fake data, build with BS_MOBILE_DEV_MOCK=1.";
+
+/**
+ * The transport of a build that has no Tauri runtime and no dev mock: every call fails with
+ * `reason`, so nothing looks connected (review-3 U25).
+ */
+export class UnavailableMobileRpcTransport implements MobileRpcTransport {
+  constructor(readonly reason: string = MISSING_TAURI_MESSAGE) {}
+
+  private fail<T>(): Promise<T> {
+    return Promise.reject(new Error(this.reason));
+  }
+
+  getWorldSnapshot(): Promise<WorldSnapshot> {
+    return this.fail();
+  }
+  pairNode(_uri: string): Promise<PairedPeerRecord> {
+    return this.fail();
+  }
+  listNodesStatus(): Promise<RemoteNodeStatus[]> {
+    return this.fail();
+  }
+  setNodePaused(_nodeId: string, _paused: boolean): Promise<{ paused: boolean }> {
+    return this.fail();
+  }
+  unsealVault(
+    _nodeId: string,
+    _passphrase: string,
+  ): Promise<{ ok: boolean; lock_state: VaultLockState; error?: string | null }> {
+    return this.fail();
+  }
+  listPendingApprovals(): Promise<RemotePendingApprovalsBundle[]> {
+    return this.fail();
+  }
+  submitSignedApproval(
+    _params: SubmitSignedApprovalParams,
+  ): Promise<{ req_id: string; accepted: boolean; error?: string | null }> {
+    return this.fail();
+  }
+  syncChatMessages(
+    _nodeId: string,
+    _channelId: string,
+    _projectId?: string | null,
+  ): Promise<WireGroupMessage[]> {
+    return this.fail();
+  }
+  sendChatMessage(_params: SendChatMessageParams): Promise<{ msg_id: string; hlc: string }> {
+    return this.fail();
+  }
+  spinOffTask(_params: SpinOffTaskParams): Promise<{ session_id: string }> {
+    return this.fail();
+  }
+  controlSession(
+    _nodeId: string,
+    _sessionId: string,
+    _action: RemoteSessionControlAction,
+  ): Promise<{ session_id: string; ok: boolean; detail?: string | null }> {
+    return this.fail();
+  }
+  listCatalogs(_nodeId: string, _projectId?: string | null): Promise<RemoteCatalogWithItems[]> {
+    return this.fail();
+  }
+  launchCatalogItem(
+    _params: LaunchCatalogItemParams,
+  ): Promise<{ session_id: string; workflow_run_id?: string | null }> {
+    return this.fail();
+  }
+  searchProjectContext(
+    _nodeId: string,
+    _projectId: string,
+    _query: string,
+    _limit?: number,
+  ): Promise<string[]> {
+    return this.fail();
+  }
+  subscribeWorldDeltas(
+    _listener: (delta: WorldDelta) => void,
+    _onResync?: (snapshot: WorldSnapshot) => void,
+  ): Promise<() => void> {
+    return this.fail();
+  }
+}
+
+/**
+ * The Tauri transport inside the app. Without Tauri, the in-memory mock only when `allowMock`
+ * (default: the `BS_MOBILE_DEV_MOCK` build flag) is set; otherwise a transport that fails every
+ * call with a clear error, so a misconfigured build never pairs with a fake (review-3 U25).
+ */
+export function createDefaultRpcTransport(
+  opts: { allowMock?: boolean } = {},
+): MobileRpcTransport {
   if (getTauriGlobal()?.core?.invoke) {
     return new TauriMobileRpcTransport();
   }
-  return new MockMobileRpcTransport();
+  if (opts.allowMock ?? devMockEnabled()) {
+    console.warn("Bot Swarm Mobile: no Tauri runtime; using the in-memory dev mock.");
+    return new MockMobileRpcTransport();
+  }
+  return new UnavailableMobileRpcTransport();
 }

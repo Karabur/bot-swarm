@@ -17,6 +17,11 @@ await build({
   target: "es2022",
   sourcemap: true,
   platform: "browser",
+  // Only a dev build (`BS_MOBILE_DEV_MOCK=1 npm run build`) may fall back to the in-memory
+  // mock when there is no Tauri runtime; a normal build shows an error instead (review-3 U25).
+  define: {
+    __BS_MOBILE_DEV_MOCK__: JSON.stringify(process.env.BS_MOBILE_DEV_MOCK === "1"),
+  },
 });
 
 copyFileSync(resolve(pkgRoot, "src/styles.css"), resolve(distDir, "styles.css"));

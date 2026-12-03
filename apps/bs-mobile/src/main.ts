@@ -1,4 +1,8 @@
-import { createDefaultRpcTransport } from "./rpc.js";
+import {
+  createDefaultRpcTransport,
+  type MobileRpcTransport,
+  UnavailableMobileRpcTransport,
+} from "./rpc.js";
 import { escapeHtml, MobileStore, type MobileState, type StoreChange } from "./state.js";
 import type { MobileTab } from "./types.js";
 import { repaintPreservingUi } from "./ui-preserve.js";
@@ -322,11 +326,41 @@ export function mountMobileApp(
   };
 }
 
+/**
+ * Shows why the app cannot work (no Tauri runtime and no dev mock) instead of an empty shell
+ * that looks connected (review-3 U25).
+ */
+export function renderTransportUnavailable(root: HTMLElement, reason: string): void {
+  root.innerHTML = `
+    <div class="mobile-shell">
+      <main class="mobile-content">
+        <div class="error-banner" role="alert" data-role="transport-unavailable">
+          <strong>Cannot connect</strong>
+          <p style="margin:6px 0 0">${escapeHtml(reason)}</p>
+        </div>
+      </main>
+    </div>
+  `;
+}
+
+/** Starts the app in `appEl` with the default transport. */
+export function startMobileApp(
+  appEl: HTMLElement,
+  transport: MobileRpcTransport = createDefaultRpcTransport(),
+): MobileStore | null {
+  if (transport instanceof UnavailableMobileRpcTransport) {
+    renderTransportUnavailable(appEl, transport.reason);
+    return null;
+  }
+  const store = new MobileStore(transport);
+  mountMobileApp(appEl, store);
+  void store.bootstrap();
+  return store;
+}
+
 if (typeof document !== "undefined") {
   const appEl = document.getElementById("app");
   if (appEl) {
-    const store = new MobileStore(createDefaultRpcTransport());
-    mountMobileApp(appEl, store);
-    void store.bootstrap();
+    startMobileApp(appEl);
   }
 }
