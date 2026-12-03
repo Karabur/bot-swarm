@@ -469,6 +469,49 @@ impl GroupChatRepo {
             .await
     }
 
+    /// Returns the stored anti-loop state of `channel_id`: `(consecutive_bot_turns, paused)`.
+    pub async fn get_channel_state(&self, channel_id: &str) -> Result<Option<(u32, bool)>> {
+        let channel = channel_id.to_owned();
+        self.db
+            .read(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT consecutive_bot_turns, paused
+                         FROM group_chat_channel_state WHERE channel_id = ?1",
+                        params![channel],
+                        |row| Ok((row.get::<_, u32>(0)?, row.get::<_, bool>(1)?)),
+                    )
+                    .optional()?)
+            })
+            .await
+    }
+
+    /// Stores the anti-loop state of `channel_id`.
+    pub async fn upsert_channel_state(
+        &self,
+        channel_id: &str,
+        consecutive_bot_turns: u32,
+        paused: bool,
+        now_ms: i64,
+    ) -> Result<()> {
+        let channel = channel_id.to_owned();
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO group_chat_channel_state
+                        (channel_id, consecutive_bot_turns, paused, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(channel_id) DO UPDATE SET
+                        consecutive_bot_turns = excluded.consecutive_bot_turns,
+                        paused = excluded.paused,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![channel, consecutive_bot_turns, paused, now_ms],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
     /// Returns the persisted HLC state of local node `node_id` (`node_clock`).
     pub async fn get_node_clock(&self, node_id: &NodeId) -> Result<Option<HlcTimestamp>> {
         let node = node_id.as_str().to_owned();

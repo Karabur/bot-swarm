@@ -357,7 +357,66 @@ impl GroupChatRouter {
         self.banner_tx.subscribe()
     }
 
-    /// Returns the current consecutive bot-to-bot turn count for `channel_id`.
+    /// Loads the stored anti-loop state of `channel_id` into memory, once per channel, so a
+    /// restart keeps the bot-to-bot count and the pause (review-3 R12).
+    async fn ensure_channel_state(&self, channel_id: &str) -> Result<()> {
+        let loaded = self
+            .channel_states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(channel_id);
+        if loaded {
+            return Ok(());
+        }
+        let stored = self.db.group_chat().get_channel_state(channel_id).await?;
+        let mut guard = self
+            .channel_states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(channel_id.to_owned())
+            .or_insert_with(|| match stored {
+                Some((consecutive_bot_turns, paused)) => ChannelRoutingState {
+                    consecutive_bot_turns,
+                    paused,
+                },
+                None => ChannelRoutingState::default(),
+            });
+        Ok(())
+    }
+
+    /// Writes the in-memory anti-loop state of `channel_id` to `group_chat_channel_state`.
+    async fn persist_channel_state(&self, channel_id: &str) -> Result<()> {
+        let state = self
+            .channel_states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(channel_id)
+            .cloned()
+            .unwrap_or_default();
+        self.db
+            .group_chat()
+            .upsert_channel_state(
+                channel_id,
+                state.consecutive_bot_turns,
+                state.paused,
+                Utc::now().timestamp_millis(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Returns `(consecutive_bot_turns, paused)` for `channel_id`, loading stored state first.
+    pub async fn channel_state(&self, channel_id: &str) -> Result<(u32, bool)> {
+        self.ensure_channel_state(channel_id).await?;
+        Ok((
+            self.channel_turn_count(channel_id),
+            self.is_channel_paused(channel_id),
+        ))
+    }
+
+    /// Returns the current consecutive bot-to-bot turn count for `channel_id` (as loaded in
+    /// memory; [`Self::channel_state`] also reads stored state).
     pub fn channel_turn_count(&self, channel_id: &str) -> u32 {
         let guard = self
             .channel_states
@@ -379,14 +438,17 @@ impl GroupChatRouter {
     }
 
     /// Resets `consecutive_bot_turns = 0` and clears the paused flag when the user clicks Continue.
-    pub fn continue_channel(&self, channel_id: &str) {
-        let mut guard = self
-            .channel_states
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let state = guard.entry(channel_id.to_owned()).or_default();
-        state.consecutive_bot_turns = 0;
-        state.paused = false;
+    pub async fn continue_channel(&self, channel_id: &str) -> Result<()> {
+        {
+            let mut guard = self
+                .channel_states
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = guard.entry(channel_id.to_owned()).or_default();
+            state.consecutive_bot_turns = 0;
+            state.paused = false;
+        }
+        self.persist_channel_state(channel_id).await
     }
 
     /// Persists a message stamped with `HlcClock::tick`, evaluates `PolicyGate`, emits a
@@ -416,6 +478,7 @@ impl GroupChatRouter {
         }
         let now_ms = Utc::now().timestamp_millis();
         let msg_id = format!("msg_{}", Ulid::new().to_string().to_lowercase());
+        self.ensure_channel_state(&post.channel_id).await?;
 
         // Determine routing state before/alongside persistence and check PolicyGate on bot turns.
         let (consecutive_bot_turns, paused_for_turn_limit, woken_bots) = match post.sender_kind {
@@ -478,6 +541,8 @@ impl GroupChatRouter {
                 }
             }
         };
+
+        self.persist_channel_state(&post.channel_id).await?;
 
         // Stamp and store under the clock lock, so this node's messages reach the log in HLC
         // order and a peer that pulls in between never sees a later stamp before an earlier one.
@@ -621,6 +686,7 @@ impl GroupChatRouter {
         {
             tracing::warn!(error = %err, msg_id = %record.msg_id, "remote group message HLC not observed");
         }
+        self.ensure_channel_state(&record.channel_id).await?;
         let project_id = record
             .project_id
             .clone()
@@ -675,6 +741,7 @@ impl GroupChatRouter {
             entry.paused = false;
             (0, false)
         };
+        self.persist_channel_state(&record.channel_id).await?;
 
         let woken_bots = if paused_for_turn_limit {
             Vec::new()
@@ -729,6 +796,7 @@ impl GroupChatRouter {
         bot_id: &BotId,
         emoji: &str,
     ) -> Result<()> {
+        self.ensure_channel_state(channel_id).await?;
         let current_turns = self.channel_turn_count(channel_id);
         let policy_ctx = PolicyCheckContext {
             node_id: self.node_id.clone(),
@@ -1226,6 +1294,75 @@ mod tests {
         for pair in persisted.windows(2) {
             assert!(pair[0].hlc < pair[1].hlc);
         }
+        Ok(())
+    }
+
+    /// The bot-to-bot count, the pause and the HLC survive a restart (review-3 R12).
+    #[tokio::test]
+    async fn anti_loop_state_and_hlc_survive_a_restart() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("state.db");
+        let node_id = NodeId::new("node_local");
+        let proj_id = ProjectId::new("proj_acme");
+        let channel_id = project_channel_id(&proj_id, "general");
+        let alice = BotId::new("bot_alice");
+        let bob = BotId::new("bot_bob");
+        let router_on = |db: StorageDb| {
+            let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+            let gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+            let router =
+                GroupChatRouter::with_max_autonomous_turns(node_id.clone(), db, hub, gate, 3);
+            for bot in [&alice, &bob] {
+                router.register_participant(GroupChatParticipant::new(
+                    bot.clone(),
+                    Some(proj_id.clone()),
+                    false,
+                ));
+            }
+            router
+        };
+        let bot_post = |sender: &BotId, mention: &str| GroupChatPost {
+            channel_id: channel_id.clone(),
+            project_id: Some(proj_id.clone()),
+            sender_kind: SenderKind::Bot,
+            sender_id: sender.as_str().to_owned(),
+            body: format!("ping {mention}"),
+            reply_to_msg_id: None,
+        };
+
+        let db = StorageDb::open_and_migrate(&path).await?;
+        let router = router_on(db.clone());
+        for turn in 1..=3u32 {
+            let outcome = router.post_message(bot_post(&alice, "@bob")).await?;
+            assert_eq!(outcome.consecutive_bot_turns, turn);
+        }
+        assert!(router.is_channel_paused(&channel_id));
+        let last_hlc = db
+            .group_chat()
+            .list_group_messages_since_hlc(&channel_id, None, None)
+            .await?
+            .pop()
+            .map(|m| m.hlc);
+        drop(router);
+        drop(db);
+
+        // Restart: the channel is still paused and the count goes on.
+        let db = StorageDb::open_and_migrate(&path).await?;
+        let router = router_on(db.clone());
+        assert_eq!(router.channel_state(&channel_id).await?, (3, true));
+        let outcome = router.post_message(bot_post(&bob, "@alice")).await?;
+        assert_eq!(outcome.consecutive_bot_turns, 4);
+        assert!(outcome.paused_for_turn_limit);
+        assert!(outcome.woken_bots.is_empty());
+        assert!(Some(&outcome.message.hlc) > last_hlc.as_ref());
+
+        // Continue is stored too.
+        router.continue_channel(&channel_id).await?;
+        drop(router);
+        let router = router_on(db.clone());
+        assert_eq!(router.channel_state(&channel_id).await?, (0, false));
+        let outcome = router.post_message(bot_post(&alice, "@bob")).await?;
+        assert_eq!(outcome.woken_bots, vec![bob.clone()]);
         Ok(())
     }
 
