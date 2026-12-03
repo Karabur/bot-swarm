@@ -17,7 +17,7 @@
 4. **[Highlights](./docs/highlights.md)**
    The benefits and design decisions worth talking about (zero-trust security, Bots with their own identity, bring your own agent, approved self-evolution, skins, local-first federation), each with a link to the details and an honest-limits list.
 5. **[Complete v1 Implementation Plan](./docs/plan/README.md)**
-   Dependency-ordered 9-phase implementation plan (`53` atomic tasks across [`docs/plan/`](./docs/plan/)) with locked Cargo/JS workspace conventions, SQLite schemas, IPC/MCP contracts, security invariants, and per-task verification commands engineered for execution by smaller coding models.
+   Dependency-ordered implementation plan in 10 phase files (`53` tasks in phases 1–9, plus `RES-4` and `T10.0`–`T10.9` in phase 10, across [`docs/plan/`](./docs/plan/)) with locked Cargo/JS workspace conventions, SQLite schemas, IPC/MCP contracts, security invariants, and per-task verification commands engineered for execution by smaller coding models. It has a status for each task.
 
 ## Build and run (macOS)
 
@@ -178,6 +178,13 @@ The service user's `HOME` is `/var/lib/bot-swarm`, and the Bot Swarm home is `/v
 `bot-swarm-daemon install-service --run-as <user>` writes a simpler unit for the same purpose. See [`apps/bs-headless/README.md`](./apps/bs-headless/README.md).
 
 ## Rollout Roadmap (User-Specified)
+
+> **Status (2026-12-03).** This is the plan, not a list of shipped features. No version is released yet. What exists today:
+> - **Phase 1 (macOS):** built and runs from source (`./run.sh`). The app has only an ad-hoc signature, so it runs on the Mac that built it. There is no signed release and no remote updater.
+> - **Phase 2 (Linux and federation):** the headless daemon and federation between headless nodes are built. The Linux desktop is **not** shipped: its code was never run on a Linux desktop. The macOS desktop app does not join the federation.
+> - **Phase 3 (mobile):** a TypeScript remote client in a Tauri shell. Native iOS and Android work is postponed.
+>
+> Per-task status: [`docs/plan/README.md` §2](./docs/plan/README.md#2-task-status).
 
 1. **Phase 1 — macOS Desktop + Core Foundation:** Native Rust GUI + background daemon, persistent Bots with user-editable workspaces (`SOUL.md`, `AGENTS.md`, `memory`), typed concurrent sessions (`chat` spawning parallel focused `task`s + event-driven `automation`s), recursive ad-hoc subagents, many-to-many group chat, composable Project Context connectors, Default Skin built 100% from the **Skin SDK**, built-in **Deterministic Workflows**, macOS Keychain + host secret placeholders, deterministic Core approval gate, and **`nono`** CLI sandbox spike (with separate-OS-user fallback).
 2. **Phase 2 — Linux + Distributed Nodes:** Linux Desktop & UI-less Headless service (syslog/`journald`), leaderless LAN/Tailscale federation, shared `Project ID`s with independent per-node state, and headless vault unlock (remote unlock default + optional `systemd-creds`).

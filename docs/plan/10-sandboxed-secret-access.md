@@ -1,4 +1,4 @@
-# Phase 10 (Planned): Safe Access to User-Level Secrets from Inside the Sandbox
+# Phase 10: Safe Access to User-Level Secrets from Inside the Sandbox
 
 > **Pre-Read Required:** [`00-workspace-and-conventions.md`](./00-workspace-and-conventions.md)
 > **Status:** `RES-4` is done, and tasks `T10.0`–`T10.9` are implemented on macOS (2026-12-02). What is built and what is not verified: [`spikes/res-4-sandbox-extensions-design.md`](./spikes/res-4-sandbox-extensions-design.md) §11a.
