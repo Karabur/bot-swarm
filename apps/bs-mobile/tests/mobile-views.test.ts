@@ -606,7 +606,7 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
 
     const root = document.createElement("div");
     document.body.appendChild(root);
-    const unmount = mountMobileApp(root, store);
+    const unmount = mountMobileApp(root, store, { worldRenderDelayMs: 0 });
 
     // Chat tab is active by default
     expect(root.querySelectorAll("script").length).toBe(0);
@@ -691,6 +691,8 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
         activity: "thinking",
       },
     });
+    // World changes repaint in one batch shortly after (review-3 U15).
+    await flushMicrotasks();
     expect(
       root.querySelector(
         '[data-session-id="sess_task_active"] [data-role="subagent-count"]',

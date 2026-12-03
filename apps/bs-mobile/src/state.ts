@@ -154,10 +154,17 @@ export interface MobileState {
   unsealErrorByNode: Record<string, string | null>;
 }
 
+/**
+ * Why the store changed: `"ui"` for the user's own actions and their results, `"world"` for
+ * streamed World deltas and background refreshes. The shell paints `"ui"` changes at once and
+ * batches `"world"` changes, so a busy stream does not repaint on every event.
+ */
+export type StoreChange = "ui" | "world";
+
 /** Reactive application store for the fixed-UI Mobile Remote Client. */
 export class MobileStore {
   readonly rpc: MobileRpcTransport;
-  private listeners = new Set<() => void>();
+  private listeners = new Set<(change: StoreChange) => void>();
   private unlistenDeltas: (() => void) | null = null;
   private state: MobileState;
 
@@ -192,16 +199,16 @@ export class MobileStore {
     return this.state;
   }
 
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: (change: StoreChange) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   }
 
-  private notify(): void {
+  private notify(change: StoreChange = "ui"): void {
     for (const listener of this.listeners) {
-      listener();
+      listener(change);
     }
   }
 
@@ -224,7 +231,7 @@ export class MobileStore {
             this.applyWorldDelta(delta);
           },
           (snapshot) => {
-            this.applySnapshot(snapshot);
+            this.applySnapshot(snapshot, "world");
           },
         );
       }
@@ -288,13 +295,13 @@ export class MobileStore {
     try {
       const approvals = await this.rpc.listPendingApprovals();
       this.state = { ...this.state, approvals };
-      this.notify();
+      this.notify("world");
     } catch {
       // Keep existing approvals if background refresh fails.
     }
   }
 
-  applySnapshot(snapshot: WorldSnapshot): void {
+  applySnapshot(snapshot: WorldSnapshot, change: StoreChange = "ui"): void {
     const validNodes = snapshot.nodes;
     let selectedNodeId = this.state.selectedNodeId;
     if (!selectedNodeId || !validNodes.some((n) => n.id === selectedNodeId)) {
@@ -318,7 +325,7 @@ export class MobileStore {
       selectedNodeId,
       selectedProjectId,
     };
-    this.notify();
+    this.notify(change);
   }
 
   applyWorldDelta(delta: WorldDelta): void {
@@ -362,7 +369,7 @@ export class MobileStore {
           break;
         }
       }
-      this.applySnapshot(nextSnap);
+      this.applySnapshot(nextSnap, "world");
       return;
     }
 
@@ -400,7 +407,7 @@ export class MobileStore {
           };
           break;
       }
-      this.applySnapshot(nextSnap);
+      this.applySnapshot(nextSnap, "world");
       return;
     }
 
@@ -411,7 +418,7 @@ export class MobileStore {
         ...this.state,
         snapshot: { ...snap, recent_flows: nextFlows },
       };
-      this.notify();
+      this.notify("world");
       return;
     }
 
@@ -454,7 +461,7 @@ export class MobileStore {
         });
         this.state = { ...this.state, approvals: bundles };
       }
-      this.notify();
+      this.notify("world");
       void this.refreshApprovals();
       return;
     }
@@ -467,7 +474,7 @@ export class MobileStore {
         ),
       }));
       this.state = { ...this.state, approvals: nextApprovals };
-      this.notify();
+      this.notify("world");
     }
   }
 
