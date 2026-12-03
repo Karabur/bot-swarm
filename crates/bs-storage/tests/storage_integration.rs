@@ -1140,3 +1140,120 @@ async fn home_and_state_db_are_owner_only() -> Result<()> {
     assert_eq!(mode(&paths.state_db_path())?, 0o600);
     Ok(())
 }
+
+/// Snapshots, pruning, pre-migration backup, corruption refusal and restore
+/// (review-3 F3).
+#[tokio::test]
+async fn snapshot_restore_and_corruption_check() -> Result<()> {
+    use bs_storage::backup::{backups_dir, list_snapshots, verify_snapshot};
+    use bs_storage::maintenance::SnapshotPolicy;
+    use bs_storage::{restore_database, HomeLock, SnapshotKind, StoragePolicy};
+
+    let dir = TempDir::new()?;
+    let paths = AppPaths::new(dir.path().join("home"));
+    let db_path = paths.state_db_path();
+    let lock = HomeLock::acquire(paths.home_dir())?;
+    let db = StorageDb::open_and_migrate(&db_path).await?;
+    let mark = |db: StorageDb, key: &'static str| async move {
+        db.write(move |conn| {
+            conn.execute(
+                "INSERT INTO plugin_kv (plugin_id, key, value_json, updated_at_ms)
+                 VALUES ('p', ?1, '1', 1)",
+                [key],
+            )?;
+            Ok(())
+        })
+        .await
+    };
+    mark(db.clone(), "before").await?;
+
+    // A fresh database gets no pre-migration snapshot.
+    let backups = backups_dir(&db_path);
+    assert!(list_snapshots(&backups, SnapshotKind::PreMigration)?.is_empty());
+
+    // The maintenance pass makes one periodic snapshot, then none until it is due.
+    let policy = StoragePolicy::default();
+    let first = db.run_maintenance(&policy).await?;
+    let snapshot = first.snapshot.clone().context("first pass must snapshot")?;
+    verify_snapshot(&snapshot)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&snapshot)?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(db.run_maintenance(&policy).await?.snapshot.is_none());
+    // Keep a copy outside the backups folder; pruning below removes the oldest.
+    let kept = dir.path().join("kept.db");
+    std::fs::copy(&snapshot, &kept)?;
+    let snapshot = kept;
+
+    // Pruning keeps the newest N.
+    for _ in 0..3 {
+        db.snapshot(SnapshotKind::Auto).await?;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let tight = StoragePolicy {
+        snapshots: SnapshotPolicy {
+            keep: 2,
+            ..SnapshotPolicy::default()
+        },
+    };
+    db.run_maintenance(&tight).await?;
+    assert_eq!(list_snapshots(&backups, SnapshotKind::Auto)?.len(), 2);
+
+    // Restore brings back the snapshot's rows and keeps the replaced db.
+    mark(db.clone(), "after").await?;
+    drop(db);
+    let report = restore_database(&lock, &db_path, &snapshot).await?;
+    assert!(report.previous_saved_to.is_some());
+    let restored = StorageDb::open_and_migrate(&db_path).await?;
+    let keys: Vec<String> = restored
+        .read(|conn| {
+            let mut stmt = conn.prepare("SELECT key FROM plugin_kv ORDER BY key")?;
+            let rows = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    assert_eq!(keys, vec!["before".to_owned()]);
+    drop(restored);
+
+    // A damaged file is refused with a clear error.
+    let broken = dir.path().join("broken.db");
+    std::fs::write(&broken, vec![0x42u8; 8192])?;
+    let err = StorageDb::open(&broken)
+        .await
+        .err()
+        .context("damaged db must be refused")?;
+    assert!(
+        matches!(err, bs_storage::StorageError::Corrupt { .. }),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("restore"), "{err}");
+    Ok(())
+}
+
+/// An existing database with pending migrations is saved before they run (review-3 F3).
+#[tokio::test]
+async fn pending_migrations_on_existing_db_take_a_snapshot_first() -> Result<()> {
+    use bs_storage::backup::{backups_dir, list_snapshots};
+    use bs_storage::SnapshotKind;
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("state.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch(include_str!("../src/migrations/001_initial.sql"))?;
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 0)",
+            [],
+        )?;
+    }
+    let _db = StorageDb::open_and_migrate(&db_path).await?;
+    let saved = list_snapshots(&backups_dir(&db_path), SnapshotKind::PreMigration)?;
+    assert_eq!(saved.len(), 1);
+    Ok(())
+}

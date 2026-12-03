@@ -452,6 +452,16 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 hit_test::spawn_cursor_hit_test_poller(app_handle.clone(), hit_test_state.clone());
 
             // Skins slow their animations on battery (`NFR-S3`). The power source comes from the
+            // Periodic snapshots of state.db (review-3 F3); settings in <home>/storage.toml.
+            {
+                let state = app_handle.state::<DesktopHostState>();
+                let policy = bs_storage::StoragePolicy::load_or_default(state.paths.home_dir());
+                tauri::async_runtime::spawn(bs_storage::run_maintenance_loop(
+                    state.db.clone(),
+                    policy,
+                ));
+            }
+
             // OS event monitor of the trigger host.
             {
                 let mut os_rx = app_handle

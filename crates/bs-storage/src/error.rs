@@ -72,6 +72,18 @@ pub enum StorageError {
         expected: String,
     },
 
+    /// `state.db` failed its integrity check. Bot Swarm refuses to run on it.
+    #[error(
+        "{} failed its integrity check ({details}); Bot Swarm will not run on a damaged \
+         database. Stop Bot Swarm and run `bot-swarm-daemon restore <snapshot>` with a file \
+         from the backups folder next to it",
+        path.display()
+    )]
+    Corrupt {
+        path: std::path::PathBuf,
+        details: String,
+    },
+
     /// Another process already owns this Bot Swarm home (see [`crate::HomeLock`]).
     #[error(
         "another Bot Swarm process ({holder}) already owns {}; stop it first, or use a \

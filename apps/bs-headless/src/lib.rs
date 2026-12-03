@@ -12,6 +12,7 @@ pub mod provider_cli;
 pub mod sandbox_cmd;
 pub mod secret_cmd;
 pub mod security_cmd;
+pub mod storage_cmd;
 pub mod systemd;
 pub mod workflow_cmd;
 

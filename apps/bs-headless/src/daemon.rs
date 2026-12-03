@@ -1772,6 +1772,12 @@ impl HeadlessNodeRuntime {
             "bot-swarm headless daemon started"
         );
 
+        // Periodic snapshots of state.db (review-3 F3); settings in <home>/storage.toml.
+        let maintenance_task = tokio::spawn(bs_storage::run_maintenance_loop(
+            self.db.clone(),
+            bs_storage::StoragePolicy::load_or_default(self.paths.home_dir()),
+        ));
+
         let mut tick_interval = tokio::time::interval(Duration::from_secs(1));
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1841,6 +1847,7 @@ impl HeadlessNodeRuntime {
         // process group still alive is killed, so no agent outlives the daemon.
         bs_runtime::shutdown_agents(&self.session_scheduler, SHUTDOWN_DRAIN_TIMEOUT).await;
 
+        maintenance_task.abort();
         if let Some(task) = gossip_task {
             task.abort();
         }

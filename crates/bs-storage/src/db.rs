@@ -159,6 +159,30 @@ impl StorageDb {
     /// was edited, or when the live tables lack columns the migrations define. See
     /// [`crate::migrate`] for the rules.
     pub async fn run_migrations(&self) -> Result<()> {
+        // An existing database gets a snapshot before migrations change it (review-3 F3).
+        if self.path().is_some() {
+            let needs_backup = self
+                .write(|conn| {
+                    let pending = crate::migrate::pending_versions(conn)?;
+                    // A fresh database (nothing applied yet) has nothing to save.
+                    Ok(!pending.is_empty() && pending.len() < crate::migrate::MIGRATIONS.len())
+                })
+                .await?;
+            if needs_backup {
+                let snapshot = self
+                    .snapshot(crate::backup::SnapshotKind::PreMigration)
+                    .await?;
+                tracing::info!(path = %snapshot.display(), "saved state.db before migrating");
+                if let Some(dir) = snapshot.parent() {
+                    let keep = crate::maintenance::SnapshotPolicy::default().pre_migration_keep;
+                    crate::backup::prune_snapshots(
+                        dir,
+                        crate::backup::SnapshotKind::PreMigration,
+                        keep,
+                    )?;
+                }
+            }
+        }
         self.write(crate::migrate::apply_migrations).await?;
         self.inner.migrated.store(true, Ordering::Release);
         Ok(())
@@ -244,14 +268,32 @@ fn open_writer_connection(path: &Path) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
-    )?;
-    Ok(conn)
+    let open = || -> Result<Connection> {
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        // Refuse to run on a damaged file instead of failing later, row by row (review-3 F3).
+        crate::backup::quick_check(&conn, path)?;
+        Ok(conn)
+    };
+    open().map_err(|err| match err {
+        StorageError::Sqlite(rusqlite::Error::SqliteFailure(code, message))
+            if matches!(
+                code.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ) =>
+        {
+            StorageError::Corrupt {
+                path: path.to_path_buf(),
+                details: message.unwrap_or_else(|| code.to_string()),
+            }
+        }
+        other => other,
+    })
 }
 
 fn open_reader_connection(path: &Path) -> Result<Connection> {

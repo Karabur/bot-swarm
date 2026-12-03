@@ -1,16 +1,19 @@
 //! SQLite persistence, migrations, CRUD repositories, workspace layout,
 //! concurrent bot memory, and `direnv`-style config hash-pinning (`T1.3`, `T1.4`, `T1.5`).
 
+pub mod backup;
 pub mod bot_memory;
 pub mod config_trust;
 pub mod db;
 pub mod error;
 pub mod fs_perms;
 pub mod home_lock;
+pub mod maintenance;
 pub mod migrate;
 pub mod repos;
 pub mod workspace_layout;
 
+pub use backup::{restore_database, RestoreReport, SnapshotKind};
 pub use bot_memory::{
     append_memory_entry, load_recent_memory_entries, search_memory, MemoryEntry, MemoryHit,
 };
@@ -21,6 +24,7 @@ pub use config_trust::{
 pub use db::StorageDb;
 pub use error::{Result, StorageError};
 pub use home_lock::{HomeLock, HOME_LOCK_FILE};
+pub use maintenance::{run_maintenance_loop, StoragePolicy};
 pub use repos::{
     bot_secret_vault_name, normalize_secret_domain, validate_bot_secret_name, VaultSecretRecord,
     VaultSecretsRepo, BOT_SECRET_NAME_PREFIX,

@@ -98,6 +98,12 @@ pub enum HeadlessCommand {
     Workflow(crate::workflow_cmd::WorkflowArgs),
     /// Packages: `package export <id> <out.zip> | import-git <url> --ref <tag> | plugins`.
     Package(crate::package_cmd::PackageArgs),
+    /// Save a consistent snapshot of `state.db` (safe while the daemon runs). `--list` shows
+    /// the snapshots in `<home>/backups/`.
+    Backup(crate::storage_cmd::BackupArgs),
+    /// Replace `state.db` with a snapshot. Stop the daemon and the desktop app first; the
+    /// replaced database is kept in `<home>/backups/`.
+    Restore(crate::storage_cmd::RestoreArgs),
     /// Internal stdio-to-UDS MCP bridge spawned by CLI agent harnesses.
     InternalMcpStdio,
     /// Internal SUDO_ASKPASS client helper querying the ephemeral Core askpass socket.
@@ -545,6 +551,16 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
                 provider_cli::provider_logout(&home, &provider).await
             }
         },
+        HeadlessCommand::Backup(args) => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            println!("{}", crate::storage_cmd::run_backup(&home, &args).await?);
+            Ok(())
+        }
+        HeadlessCommand::Restore(args) => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            println!("{}", crate::storage_cmd::run_restore(&home, &args).await?);
+            Ok(())
+        }
         HeadlessCommand::Sandbox(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
             crate::sandbox_cmd::run_sandbox_command(&home, args.command).await
