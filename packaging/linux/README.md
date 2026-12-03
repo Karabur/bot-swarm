@@ -147,7 +147,7 @@ Run `systemd-analyze security bot-swarm` to see the exposure score.
 
 ## The `install-service` command
 
-`bot-swarm-daemon install-service` writes a simpler unit from the running binary (see [`apps/bs-headless/README.md`](../../apps/bs-headless/README.md)). It supports user units (`--user`) and any home. The unit in this folder is stricter and fixed to the layout above. Use one of the two, not both: both are named `bot-swarm.service`.
+`bot-swarm-daemon install-service` writes a simpler unit from the running binary (see [`apps/bs-headless/README.md`](../../apps/bs-headless/README.md)). It supports user units (`--user`) and any home. It keeps the same split as the layout above: the unit sets `HOME` (from `--service-home`, else `$HOME` for `--user`, else the `--run-as` user's home) and refuses a Bot Swarm home that equals or contains that `HOME`. For the `botswarm` user above, pass `--run-as botswarm --home /var/lib/bot-swarm/.bot-swarm`. The unit in this folder is stricter and fixed to the layout above. Use one of the two, not both: both are named `bot-swarm.service`.
 
 ## Not done yet
 

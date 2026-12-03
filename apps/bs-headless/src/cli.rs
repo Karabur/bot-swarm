@@ -9,7 +9,9 @@ use crate::daemon::{
 };
 use crate::logging::init_headless_logging;
 use crate::provider_cli;
-use crate::systemd::{default_systemd_unit_path, write_systemd_unit_file};
+use crate::systemd::{
+    default_systemd_unit_path, resolve_service_home, write_systemd_unit_file, ServiceUnitOptions,
+};
 use anyhow::{bail, Context, Result};
 use bs_federation::{PairedPeersStore, PeerRole};
 use bs_proto::NodeId;
@@ -250,6 +252,11 @@ pub struct InstallServiceArgs {
     /// Create the user first and give it the Bot Swarm home. System units only.
     #[arg(long, conflicts_with = "user")]
     pub run_as: Option<String>,
+    /// `HOME` for the daemon and its agents (agent CLI config lives there). Defaults to `$HOME`
+    /// for `--user`, else the home of the `--run-as` user (or root). It must not be the Bot Swarm
+    /// home or inside it.
+    #[arg(long, value_name = "PATH")]
+    pub service_home: Option<PathBuf>,
 }
 
 /// Resolves the effective Bot Swarm home directory from `--home`, `BOT_SWARM_HOME`, or `~/.bot-swarm`.
@@ -520,14 +527,22 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
             let output_path = args
                 .output
                 .unwrap_or_else(|| default_systemd_unit_path(&home, args.user));
+            let service_home = resolve_service_home(
+                args.service_home.as_deref(),
+                args.user,
+                args.run_as.as_deref(),
+            )?;
             let written = write_systemd_unit_file(
                 &output_path,
-                &bin_path,
-                &home,
-                args.user,
-                args.systemd_creds,
-                (!args.no_listen).then_some(args.listen.as_str()),
-                args.run_as.as_deref(),
+                &ServiceUnitOptions {
+                    bin_path: &bin_path,
+                    home_dir: &home,
+                    user_mode: args.user,
+                    enable_systemd_creds: args.systemd_creds,
+                    listen_addr: (!args.no_listen).then_some(args.listen.as_str()),
+                    run_as: args.run_as.as_deref(),
+                    service_home: Some(&service_home),
+                },
             )?;
             println!(
                 "Wrote systemd unit to {}:\n{written}",

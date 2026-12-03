@@ -18,6 +18,12 @@ socket at `<home>/run/admin.sock` (mode `0600`).
 `--no-listen` to install a service without remote access. A headless node needs the listener for
 remote vault unseal, so keep it on unless you use `--systemd-creds`.
 
+The unit sets `HOME` for the daemon and its agents and makes it writable: agent CLIs keep their
+config there (`~/.claude`, `~/.codex`). It is `$HOME` for `--user`, the home of the `--run-as`
+user for a system unit, or `--service-home <path>`. Agents may not read the Bot Swarm home, so
+`install-service` refuses a `HOME` that is the Bot Swarm home or inside it. Keep the Bot Swarm
+home below `HOME` (the default `~/.bot-swarm` is).
+
 ## The vault
 
 `bot-swarm-daemon init-vault` creates the encrypted vault. The passphrase must have at least 12

@@ -29,7 +29,9 @@ pub use daemon::{
     LanDiscoveryMode, NodeStatusReport,
 };
 pub use logging::{init_headless_logging, LogBackend};
-pub use systemd::{default_systemd_unit_path, generate_systemd_unit, write_systemd_unit_file};
+pub use systemd::{
+    default_systemd_unit_path, generate_systemd_unit, write_systemd_unit_file, ServiceUnitOptions,
+};
 
 #[cfg(test)]
 mod tests {
