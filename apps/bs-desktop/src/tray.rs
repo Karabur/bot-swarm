@@ -140,23 +140,52 @@ pub struct SkinMenuEntry {
     pub label: String,
 }
 
-/// Computes the aggregate tray status from [`WorldSnapshot`] and the global pause flag.
-pub fn compute_tray_status(snapshot: &WorldSnapshot, paused: bool) -> TrayAggregateStatus {
+/// Computes the aggregate tray status from the sessions and Bots of [`WorldSnapshot`], the
+/// number of items in the approval window and the global pause flag (review-3 U10).
+///
+/// A session that waits for input, a waiting approval or a Bot in error or waiting for config
+/// trust needs attention; a queued or running session means work is going on.
+pub fn compute_tray_status(
+    snapshot: &WorldSnapshot,
+    paused: bool,
+    pending_approvals: usize,
+) -> TrayAggregateStatus {
     if paused {
         return TrayAggregateStatus::Paused;
     }
-    if snapshot.bots.iter().any(|b| {
+    let session_waits = snapshot
+        .sessions
+        .iter()
+        .any(|s| s.state == SessionState::WaitingInput);
+    let bot_needs_attention = snapshot.bots.iter().any(|b| {
         matches!(
             b.state,
             BotState::NeedsInput | BotState::Error | BotState::PendingConfigTrust
         )
-    }) {
+    });
+    if pending_approvals > 0 || session_waits || bot_needs_attention {
         return TrayAggregateStatus::NeedsAttention;
     }
-    if snapshot.bots.iter().any(|b| b.state == BotState::Working) {
+    let session_runs = snapshot.sessions.iter().any(|s| {
+        matches!(
+            s.state,
+            SessionState::Queued | SessionState::Thinking | SessionState::Acting
+        )
+    });
+    if session_runs || snapshot.bots.iter().any(|b| b.state == BotState::Working) {
         return TrayAggregateStatus::Working;
     }
     TrayAggregateStatus::Idle
+}
+
+/// Text next to the tray icon: the status mark, plus the number of waiting approvals.
+pub fn tray_title(status: TrayAggregateStatus, pending_approvals: usize) -> String {
+    let mark = tray_title_for_status(status);
+    match (pending_approvals, mark.is_empty()) {
+        (0, _) => mark.to_owned(),
+        (n, true) => n.to_string(),
+        (n, false) => format!("{mark} {n}"),
+    }
 }
 
 /// Returns a human-readable tray tooltip string for `status`.
@@ -169,13 +198,23 @@ pub const fn tray_tooltip_for_status(status: TrayAggregateStatus) -> &'static st
     }
 }
 
-/// Tray tooltip: the status text, plus a note when a newer build waits for a restart.
-pub fn tray_tooltip(status: TrayAggregateStatus, pending: Option<&PendingUpdate>) -> String {
-    let base = tray_tooltip_for_status(status);
-    match pending {
-        Some(update) => format!("{base} — Update ready: {}", update.label()),
-        None => base.to_owned(),
+/// Tray tooltip: the status text, the waiting approvals, and a note when a newer build waits
+/// for a restart.
+pub fn tray_tooltip(
+    status: TrayAggregateStatus,
+    pending_approvals: usize,
+    pending: Option<&PendingUpdate>,
+) -> String {
+    let mut text = tray_tooltip_for_status(status).to_owned();
+    match pending_approvals {
+        0 => {}
+        1 => text.push_str(" — 1 approval waiting"),
+        n => text.push_str(&format!(" — {n} approvals waiting")),
     }
+    if let Some(update) = pending {
+        text.push_str(&format!(" — Update ready: {}", update.label()));
+    }
+    text
 }
 
 /// Label of the tray item that restarts into a newly installed build.
@@ -350,12 +389,15 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
 /// Installs the native system tray icon and wires menu event handlers (`T6.3`).
 pub fn setup_system_tray(app: &AppHandle, state: &DesktopHostState) -> Result<()> {
     let menu = build_tray_menu(app, state)?;
-    let snapshot = state.world_hub.snapshot();
-    let status = compute_tray_status(&snapshot, state.is_paused());
+    let (status, approvals) = current_badge(state);
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip(tray_tooltip(status, pending_update(app).as_ref()))
+        .tooltip(tray_tooltip(
+            status,
+            approvals,
+            pending_update(app).as_ref(),
+        ))
         .on_menu_event(|app, event| {
             let id = event.id().as_ref().to_owned();
             handle_tray_menu_event(app, &id);
@@ -366,25 +408,40 @@ pub fn setup_system_tray(app: &AppHandle, state: &DesktopHostState) -> Result<()
     }
 
     let tray = builder.build(app)?;
-    let _ = tray.set_title(Some(tray_title_for_status(status)));
+    let _ = tray.set_title(Some(tray_title(status, approvals)));
     Ok(())
+}
+
+/// Status and waiting approvals, as the tray shows them now.
+fn current_badge(state: &DesktopHostState) -> (TrayAggregateStatus, usize) {
+    let approvals = pending_approvals();
+    let status = compute_tray_status(&state.world_hub.snapshot(), state.is_paused(), approvals);
+    (status, approvals)
+}
+
+fn apply_badge(app: &AppHandle, status: TrayAggregateStatus, approvals: usize) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tray_tooltip(
+            status,
+            approvals,
+            pending_update(app).as_ref(),
+        )));
+        let _ = tray.set_title(Some(tray_title(status, approvals)));
+    }
 }
 
 /// Updates the tray tooltip and title when the aggregate status changes. Called for World
 /// Graph changes; cheap when nothing changed.
-pub fn refresh_tray_status(app: &AppHandle, last: &mut Option<TrayAggregateStatus>) {
+pub fn refresh_tray_status(app: &AppHandle, last: &mut Option<(TrayAggregateStatus, usize)>) {
     let Some(state) = app.try_state::<DesktopHostState>() else {
         return;
     };
-    let status = compute_tray_status(&state.world_hub.snapshot(), state.is_paused());
-    if *last == Some(status) {
+    let badge = current_badge(state.inner());
+    if *last == Some(badge) {
         return;
     }
-    *last = Some(status);
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_tooltip(Some(tray_tooltip(status, pending_update(app).as_ref())));
-        let _ = tray.set_title(Some(tray_title_for_status(status)));
-    }
+    *last = Some(badge);
+    apply_badge(app, badge.0, badge.1);
 }
 
 /// Rebuilds the tray menu and tooltip from current pause and live update state.
@@ -401,9 +458,8 @@ pub fn refresh_tray(app: &AppHandle) {
         }
         Err(err) => tracing::warn!(error = %err, "failed to rebuild tray menu"),
     }
-    let status = compute_tray_status(&state.world_hub.snapshot(), state.is_paused());
-    let _ = tray.set_tooltip(Some(tray_tooltip(status, pending_update(app).as_ref())));
-    let _ = tray.set_title(Some(tray_title_for_status(status)));
+    let (status, approvals) = current_badge(state.inner());
+    apply_badge(app, status, approvals);
 }
 
 fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
@@ -576,6 +632,73 @@ mod tests {
         );
     }
 
+    fn session(state: SessionState) -> bs_proto::WorldSession {
+        bs_proto::WorldSession {
+            id: SessionId::new_ulid(),
+            kind: SessionKind::Task,
+            node_id: bs_proto::NodeId::new("node_a"),
+            project_id: None,
+            bot_id: None,
+            origin_session_id: None,
+            title: "t".to_owned(),
+            state,
+            activity: bs_proto::ActivityKind::Idle,
+            worktree_branch: None,
+            progress: None,
+            complexity: None,
+            dag_steps: Vec::new(),
+            token_usage: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    fn snapshot_with(states: &[SessionState]) -> WorldSnapshot {
+        WorldSnapshot {
+            sessions: states.iter().map(|s| session(*s)).collect(),
+            ..WorldSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn tray_status_follows_sessions_and_approvals() {
+        use TrayAggregateStatus::{Idle, NeedsAttention, Paused, Working};
+        assert_eq!(compute_tray_status(&snapshot_with(&[]), false, 0), Idle);
+        // Finished sessions are history, not work.
+        let done = [
+            SessionState::Completed,
+            SessionState::Failed,
+            SessionState::Cancelled,
+        ];
+        assert_eq!(compute_tray_status(&snapshot_with(&done), false, 0), Idle);
+        for running in [
+            SessionState::Queued,
+            SessionState::Thinking,
+            SessionState::Acting,
+        ] {
+            assert_eq!(
+                compute_tray_status(&snapshot_with(&[running]), false, 0),
+                Working
+            );
+        }
+        let waiting = snapshot_with(&[SessionState::Acting, SessionState::WaitingInput]);
+        assert_eq!(compute_tray_status(&waiting, false, 0), NeedsAttention);
+        // A waiting approval needs attention even when nothing runs.
+        assert_eq!(
+            compute_tray_status(&snapshot_with(&[]), false, 1),
+            NeedsAttention
+        );
+        assert_eq!(compute_tray_status(&waiting, true, 3), Paused);
+    }
+
+    #[test]
+    fn tray_title_carries_the_approval_badge() {
+        assert_eq!(tray_title(TrayAggregateStatus::Idle, 0), "");
+        assert_eq!(tray_title(TrayAggregateStatus::Working, 0), "…");
+        assert_eq!(tray_title(TrayAggregateStatus::NeedsAttention, 2), "! 2");
+        assert_eq!(tray_title(TrayAggregateStatus::Paused, 1), "‖ 1");
+    }
+
     #[test]
     fn approvals_label_shows_the_waiting_count() {
         assert_eq!(approvals_label(0), "Approvals…");
@@ -589,12 +712,16 @@ mod tests {
             app_path: PathBuf::from("/x/Bot Swarm.app"),
         };
         assert_eq!(
-            tray_tooltip(TrayAggregateStatus::Idle, None),
+            tray_tooltip(TrayAggregateStatus::Idle, 0, None),
             "Bot Swarm — Idle"
         );
         assert_eq!(
-            tray_tooltip(TrayAggregateStatus::Working, Some(&update)),
+            tray_tooltip(TrayAggregateStatus::Working, 0, Some(&update)),
             "Bot Swarm — Working — Update ready: 0.1.0+abc1234, 2026-12-01 17:51 UTC"
+        );
+        assert_eq!(
+            tray_tooltip(TrayAggregateStatus::NeedsAttention, 2, None),
+            "Bot Swarm — Needs Attention — 2 approvals waiting"
         );
         assert_eq!(
             restart_to_update_label(&update),

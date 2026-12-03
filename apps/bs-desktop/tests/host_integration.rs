@@ -691,7 +691,10 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
     // Tray discovery & status helpers
     let tray_skins = discover_available_skins(&state.overlay);
     assert_eq!(tray_skins[0].id, DEFAULT_SKIN_ID);
-    assert_ne!(compute_tray_status(&snap, true), TrayAggregateStatus::Idle);
+    assert_ne!(
+        compute_tray_status(&snap, true, 0),
+        TrayAggregateStatus::Idle
+    );
 
     // Core trusted protocol blocks "main-skin"
     let trusted_err = resolve_skin_request_for_window(
