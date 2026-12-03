@@ -146,8 +146,11 @@ impl SessionSecurityContext {
     }
 }
 
+/// One plain folder name for an extension identifier. `.`, `..` and the empty name would name
+/// the session directory itself or its parent, so they become underscores.
 fn sanitize_id(raw: &str) -> String {
-    raw.chars()
+    let name: String = raw
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
                 c
@@ -155,7 +158,12 @@ fn sanitize_id(raw: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    if name.chars().all(|c| c == '.') {
+        "_".repeat(name.len().max(1))
+    } else {
+        name
+    }
 }
 
 /// The only way an extension reaches the host. It gives lookups, never secret values, file
@@ -731,5 +739,58 @@ pub trait SandboxExtension: Send + Sync {
     /// Decides an access request that belongs to this extension.
     fn decide(&self, _request: &AccessRequest) -> Decision {
         Decision::NotMine
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bs_proto::{SessionId, SessionKind};
+    use std::path::Component;
+
+    /// Review-3 OPS-TESTS-B: no extension identifier leads its folder out of the kernel
+    /// session directory.
+    #[test]
+    fn extension_folders_stay_inside_the_session_directory() {
+        let ctx = SessionSecurityContext {
+            session_id: SessionId::new("sess_ids"),
+            session_kind: SessionKind::Chat,
+            bot_id: None,
+            bot_name: None,
+            project_id: None,
+            workspace_root: PathBuf::from("/ws"),
+            trusted_git_common_dir: None,
+            session_dir: PathBuf::from("/run/s/.bs-security"),
+            session_tmp: PathBuf::from("/tmp/s"),
+            socket_dir: PathBuf::from("/run/s"),
+            network: NetworkMode::Open,
+            gateway: None,
+            enabled_extensions: BTreeSet::new(),
+            extension_grants: BTreeMap::new(),
+        };
+        for id in [
+            "../../evil",
+            "a/b",
+            "..",
+            ".",
+            "...",
+            "",
+            "x y",
+            "bundled.sandbox.git",
+        ] {
+            let dir = ctx.extension_dir(id);
+            let rest = dir
+                .strip_prefix(&ctx.session_dir)
+                .map(|rest| rest.components().collect::<Vec<_>>());
+            assert!(
+                matches!(rest.as_deref(), Ok([Component::Normal(_)])),
+                "{id:?} -> {}",
+                dir.display()
+            );
+        }
+        assert_eq!(
+            ctx.extension_dir("bundled.sandbox.git"),
+            ctx.session_dir.join("bundled.sandbox.git")
+        );
     }
 }
