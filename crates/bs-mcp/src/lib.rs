@@ -1091,4 +1091,535 @@ mod tests {
         srv_handle.await??;
         Ok(())
     }
+
+    // ---- MCP boundary over a real Unix socket (review-3 OPS tests) ----
+
+    const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    struct UdsClient {
+        reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+        writer: tokio::net::unix::OwnedWriteHalf,
+    }
+
+    impl UdsClient {
+        async fn connect(path: &std::path::Path) -> Result<Self> {
+            let stream = tokio::net::UnixStream::connect(path).await?;
+            let (r, w) = stream.into_split();
+            Ok(Self {
+                reader: BufReader::new(r),
+                writer: w,
+            })
+        }
+
+        async fn send_raw(&mut self, bytes: &[u8]) -> Result<()> {
+            self.writer.write_all(bytes).await?;
+            self.writer.flush().await?;
+            Ok(())
+        }
+
+        async fn send(&mut self, req: &serde_json::Value) -> Result<()> {
+            let mut line = serde_json::to_vec(req)?;
+            line.push(b'\n');
+            self.send_raw(&line).await
+        }
+
+        /// Reads one response line; `None` on EOF.
+        async fn recv(&mut self) -> Result<Option<JsonRpcResponse>> {
+            let mut line = String::new();
+            let n = tokio::time::timeout(IO_TIMEOUT, self.reader.read_line(&mut line)).await??;
+            if n == 0 {
+                return Ok(None);
+            }
+            Ok(Some(serde_json::from_str(line.trim())?))
+        }
+
+        async fn call(&mut self, req: serde_json::Value) -> Result<JsonRpcResponse> {
+            self.send(&req).await?;
+            self.recv()
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("server closed the connection"))
+        }
+    }
+
+    fn error_code(resp: &JsonRpcResponse) -> Option<i64> {
+        resp.error.as_ref().map(|e| e.code)
+    }
+
+    fn new_server(backend: Arc<MockBackend>) -> Arc<McpServer> {
+        Arc::new(McpServer::new(
+            backend,
+            Arc::new(ConfigurablePolicyGate::allow_all()),
+        ))
+    }
+
+    #[tokio::test]
+    async fn uds_server_is_private_and_serves_only_authenticated_sessions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let sock = tmp.path().join("run/mcp.sock");
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let server = new_server(backend.clone());
+        let principal = make_principal(SessionKind::Chat, Some("bot_main"));
+        let token = server.register_session_token(principal.clone());
+        let uds = UdsMcpServer::bind(&sock, Arc::clone(&server))?;
+        assert_eq!(uds.socket_path(), sock.as_path());
+        let mode = std::fs::metadata(&sock)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "socket mode {mode:o}");
+
+        let mut client = UdsClient::connect(&sock).await?;
+
+        // Requests before authentication are refused and reach no tool.
+        let resp = client
+            .call(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .await?;
+        assert_eq!(resp.id, json!(1));
+        assert_eq!(error_code(&resp), Some(MCP_ERR_UNAUTHORIZED));
+        let resp = client
+            .call(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "swarm.environment_info", "arguments": {} }
+            }))
+            .await?;
+        assert_eq!(error_code(&resp), Some(MCP_ERR_UNAUTHORIZED));
+
+        // A wrong token does not authenticate.
+        let resp = client
+            .call(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "bs/authenticate",
+                "params": { "token": "bs_mcp_wrong" }
+            }))
+            .await?;
+        assert_eq!(error_code(&resp), Some(MCP_ERR_UNAUTHORIZED));
+        let resp = client
+            .call(json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }))
+            .await?;
+        assert_eq!(error_code(&resp), Some(MCP_ERR_UNAUTHORIZED));
+        assert!(backend.recorded_calls().is_empty());
+
+        // The right token does, and names the session.
+        let resp = client
+            .call(json!({
+                "jsonrpc": "2.0", "id": "auth", "method": "bs/authenticate",
+                "params": { "token": token }
+            }))
+            .await?;
+        assert_eq!(resp.id, json!("auth"));
+        let auth: AuthenticateResult = serde_json::from_value(
+            resp.result
+                .ok_or_else(|| anyhow::anyhow!("no auth result: {:?}", resp.error))?,
+        )?;
+        assert!(auth.authenticated);
+        assert_eq!(auth.session_id, principal.session_id);
+        assert_eq!(auth.session_kind, SessionKind::Chat);
+
+        // initialize
+        let resp = client
+            .call(json!({
+                "jsonrpc": "2.0", "id": 5, "method": "initialize",
+                "params": { "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {} }
+            }))
+            .await?;
+        let init: InitializeResult = serde_json::from_value(
+            resp.result
+                .ok_or_else(|| anyhow::anyhow!("no init result"))?,
+        )?;
+        assert_eq!(init, InitializeResult::core_default());
+
+        // initialize with params of the wrong shape is invalid params.
+        let resp = client
+            .call(json!({
+                "jsonrpc": "2.0", "id": 6, "method": "initialize",
+                "params": { "protocolVersion": 7 }
+            }))
+            .await?;
+        assert_eq!(error_code(&resp), Some(JSONRPC_INVALID_PARAMS));
+
+        // Notifications get no reply, known or not; the next reply is for the next request.
+        client
+            .send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+            .await?;
+        client
+            .send(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {} }))
+            .await?;
+        let resp = client
+            .call(json!({ "jsonrpc": "2.0", "id": 7, "method": "ping" }))
+            .await?;
+        assert_eq!(resp.id, json!(7));
+        assert_eq!(resp.result, Some(json!({})));
+
+        // An explicit `"id": null` is a request, not a notification.
+        let resp = client
+            .call(json!({ "jsonrpc": "2.0", "id": null, "method": "ping" }))
+            .await?;
+        assert_eq!(resp.id, serde_json::Value::Null);
+        assert_eq!(resp.result, Some(json!({})));
+
+        // A known tool runs for this session.
+        let resp = client
+            .call(json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "swarm.environment_info", "arguments": {} }
+            }))
+            .await?;
+        let result: CallToolResult = serde_json::from_value(
+            resp.result
+                .ok_or_else(|| anyhow::anyhow!("no tool result: {:?}", resp.error))?,
+        )?;
+        assert!(!result.is_error);
+        let McpContent::Text { text } = &result.content[0];
+        let info: serde_json::Value = serde_json::from_str(text)?;
+        assert_eq!(info["session_id"], json!(principal.session_id));
+
+        // Unknown tools and methods are method-not-found; tools/call needs params.
+        let resp = client
+            .call(json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": "no.such_tool", "arguments": {} }
+            }))
+            .await?;
+        assert_eq!(error_code(&resp), Some(JSONRPC_METHOD_NOT_FOUND));
+        let resp = client
+            .call(json!({ "jsonrpc": "2.0", "id": 10, "method": "resources/list" }))
+            .await?;
+        assert_eq!(error_code(&resp), Some(JSONRPC_METHOD_NOT_FOUND));
+        let resp = client
+            .call(json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/call" }))
+            .await?;
+        assert_eq!(error_code(&resp), Some(JSONRPC_INVALID_PARAMS));
+        let resp = client
+            .call(json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "arguments": {} }
+            }))
+            .await?;
+        assert_eq!(error_code(&resp), Some(JSONRPC_INVALID_PARAMS));
+
+        let calls = backend.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, TOOL_SWARM_ENVIRONMENT_INFO);
+        assert_eq!(calls[0].1, principal.session_id);
+
+        // A second connection does not inherit the first one's authentication.
+        let mut other = UdsClient::connect(&sock).await?;
+        let resp = other
+            .call(json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+            .await?;
+        assert_eq!(error_code(&resp), Some(MCP_ERR_UNAUTHORIZED));
+
+        // Revoking the session ends access on the open connection.
+        assert!(server.revoke_session_token(&principal.session_id));
+        let resp = client
+            .call(json!({ "jsonrpc": "2.0", "id": 13, "method": "ping" }))
+            .await?;
+        assert_eq!(error_code(&resp), Some(MCP_ERR_UNAUTHORIZED));
+
+        uds.shutdown().await;
+        assert!(!sock.exists(), "shutdown removes the socket file");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authentication_params_and_reauthentication() -> Result<()> {
+        let server = new_server(Arc::new(MockBackend::new(vec![])));
+        let principal = make_principal(SessionKind::Task, Some("bot_main"));
+        let token_a = server.register_session_token(principal.clone());
+        let token_b = server.register_session_token(principal.clone());
+        let req = |id: i64, method: &str, params: Option<serde_json::Value>| JsonRpcRequest {
+            jsonrpc: "2.0".to_owned(),
+            id: Some(json!(id)),
+            method: method.to_owned(),
+            params,
+        };
+        let mut auth: Option<String> = None;
+
+        // Missing or malformed params are invalid params, not a login.
+        for params in [None, Some(json!({})), Some(json!({ "token": 42 }))] {
+            let resp = server
+                .handle_request(&mut auth, req(1, METHOD_AUTHENTICATE, params))
+                .await
+                .ok_or_else(|| anyhow::anyhow!("no response"))?;
+            assert_eq!(error_code(&resp), Some(JSONRPC_INVALID_PARAMS));
+            assert!(auth.is_none());
+        }
+
+        let resp = server
+            .handle_request(
+                &mut auth,
+                req(2, METHOD_AUTHENTICATE, Some(json!({ "token": token_a }))),
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no response"))?;
+        assert!(resp.error.is_none());
+        assert_eq!(auth.as_deref(), Some(token_a.as_str()));
+
+        // A failed re-authentication drops the earlier login.
+        let resp = server
+            .handle_request(
+                &mut auth,
+                req(
+                    3,
+                    METHOD_AUTHENTICATE,
+                    Some(json!({ "token": "bs_mcp_bad" })),
+                ),
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no response"))?;
+        assert_eq!(error_code(&resp), Some(MCP_ERR_UNAUTHORIZED));
+        assert!(auth.is_none());
+        let resp = server
+            .handle_request(&mut auth, req(4, METHOD_PING, None))
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no response"))?;
+        assert_eq!(error_code(&resp), Some(MCP_ERR_UNAUTHORIZED));
+
+        // A bad `_meta.auth_token` is refused even on an authenticated stream.
+        let mut auth = Some(token_a.clone());
+        let resp = server
+            .handle_request(
+                &mut auth,
+                req(
+                    5,
+                    METHOD_PING,
+                    Some(json!({ "_meta": { "auth_token": "bs_mcp_bad" } })),
+                ),
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no response"))?;
+        assert_eq!(error_code(&resp), Some(MCP_ERR_UNAUTHORIZED));
+
+        // Revoking one token leaves the session's other token working.
+        assert!(server.revoke_token(&token_a));
+        assert!(!server.revoke_token(&token_a));
+        assert!(server.resolve_token(&token_a).is_none());
+        let resp = server
+            .handle_request(&mut auth, req(6, METHOD_PING, None))
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no response"))?;
+        assert_eq!(error_code(&resp), Some(MCP_ERR_UNAUTHORIZED));
+        let mut auth_b = Some(token_b.clone());
+        let resp = server
+            .handle_request(&mut auth_b, req(7, METHOD_PING, None))
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no response"))?;
+        assert!(resp.error.is_none());
+        assert!(server.revoke_session_token(&principal.session_id));
+        assert!(!server.revoke_session_token(&principal.session_id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn notifications_never_get_a_reply() -> Result<()> {
+        let server = new_server(Arc::new(MockBackend::new(vec![])));
+        let token = server.register_session_token(make_principal(SessionKind::Chat, None));
+        let note = |jsonrpc: &str, method: &str| JsonRpcRequest {
+            jsonrpc: jsonrpc.to_owned(),
+            id: None,
+            method: method.to_owned(),
+            params: None,
+        };
+        let mut none: Option<String> = None;
+        // Unauthenticated, wrong version, unknown method: all silent.
+        assert!(server
+            .handle_request(&mut none, note("2.0", METHOD_TOOLS_LIST))
+            .await
+            .is_none());
+        assert!(server
+            .handle_request(&mut none, note("1.0", METHOD_PING))
+            .await
+            .is_none());
+        let mut auth = Some(token);
+        assert!(server
+            .handle_request(&mut auth, note("2.0", "no/such_method"))
+            .await
+            .is_none());
+        assert!(server
+            .handle_request(&mut auth, note("2.0", METHOD_TOOLS_LIST))
+            .await
+            .is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uds_bind_refuses_a_live_socket_and_replaces_a_stale_one() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let sock = tmp.path().join("mcp.sock");
+        let server = new_server(Arc::new(MockBackend::new(vec![])));
+        let token = server.register_session_token(make_principal(SessionKind::Chat, None));
+
+        // A stale socket file (no listener) is replaced.
+        drop(std::os::unix::net::UnixListener::bind(&sock)?);
+        assert!(sock.exists());
+        let first = UdsMcpServer::bind(&sock, Arc::clone(&server))?;
+
+        // A live one is not: the second bind fails and the first keeps serving.
+        let err = UdsMcpServer::bind(&sock, Arc::clone(&server))
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("second bind on a live socket succeeded"))?;
+        assert!(
+            matches!(&err, McpError::Io(io) if io.kind() == std::io::ErrorKind::AddrInUse),
+            "{err}"
+        );
+        let mut client = UdsClient::connect(&sock).await?;
+        let resp = client
+            .call(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "ping",
+                "params": { "_meta": { "auth_token": token } }
+            }))
+            .await?;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+
+        drop(first);
+        assert!(
+            !sock.exists(),
+            "dropping the server removes the socket file"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_survives_malformed_frames() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let sock = tmp.path().join("mcp.sock");
+        let server = new_server(Arc::new(MockBackend::new(vec![])));
+        let token = server.register_session_token(make_principal(SessionKind::Chat, None));
+        let _uds = UdsMcpServer::bind(&sock, Arc::clone(&server))?;
+        let mut client = UdsClient::connect(&sock).await?;
+
+        // Each bad frame gets a parse error with a null id; the connection stays open.
+        for bad in [
+            &b"\xff\xfe not utf-8\n"[..],
+            b"{\"jsonrpc\":\"2.0\",\"id\":1\n",
+            b"[1,2,3]\n",
+            b"\"just a string\"\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":1}\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":42}\n",
+        ] {
+            client.send_raw(bad).await?;
+            let resp = client
+                .recv()
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("connection closed after a bad frame"))?;
+            assert_eq!(resp.id, serde_json::Value::Null);
+            assert_eq!(
+                error_code(&resp),
+                Some(JSONRPC_PARSE_ERROR),
+                "frame {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Blank lines are skipped without a reply; a missing `jsonrpc` is invalid.
+        client.send_raw(b"\n   \r\n").await?;
+        let resp = client
+            .call(json!({ "jsonrpc": "2.1", "id": 2, "method": "ping" }))
+            .await?;
+        assert_eq!(resp.id, json!(2));
+        assert_eq!(error_code(&resp), Some(JSONRPC_INVALID_REQUEST));
+
+        let resp = client
+            .call(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "ping",
+                "params": { "_meta": { "auth_token": token } }
+            }))
+            .await?;
+        assert!(resp.error.is_none());
+
+        // The last frame needs no trailing newline.
+        client
+            .send_raw(br#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#)
+            .await?;
+        client.writer.shutdown().await?;
+        let resp = client
+            .recv()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no reply to the last frame"))?;
+        assert_eq!(resp.id, json!(4));
+        assert!(resp.error.is_none());
+        assert!(client.recv().await?.is_none(), "server closes after EOF");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_oversized_frame_ends_the_connection() -> Result<()> {
+        let server = new_server(Arc::new(MockBackend::new(vec![])));
+        let (mut client_w, srv_r) = tokio::io::duplex(64 * 1024);
+        let (srv_w, client_r) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(serve_mcp_stream(Arc::clone(&server), srv_r, srv_w));
+
+        // 16 MiB of one line with no newline: the server stops reading at the cap.
+        let writer = tokio::spawn(async move {
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..(16 * 16 + 1) {
+                if client_w.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let res = tokio::time::timeout(IO_TIMEOUT, srv).await??;
+        let err = res
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("oversized frame was accepted"))?;
+        assert_eq!(err.code(), JSONRPC_INVALID_REQUEST);
+        assert!(err.to_string().contains("exceeds maximum size"), "{err}");
+        writer.await?;
+
+        // Nothing was answered.
+        let mut reader = BufReader::new(client_r);
+        let mut line = String::new();
+        assert_eq!(reader.read_line(&mut line).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stdio_bridge_relays_over_a_real_unix_socket() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let sock = tmp.path().join("mcp.sock");
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let server = new_server(backend.clone());
+        let token =
+            server.register_session_token(make_principal(SessionKind::Chat, Some("bot_main")));
+        let _uds = UdsMcpServer::bind(&sock, Arc::clone(&server))?;
+
+        // A wrong token fails the bridge before any stdin is relayed.
+        let (_in_w, bridge_in) = tokio::io::duplex(4096);
+        let (bridge_out, _out_r) = tokio::io::duplex(4096);
+        let stream = tokio::net::UnixStream::connect(&sock).await?;
+        let err = bridge_stdio_with_stream(bridge_in, bridge_out, stream, "bs_mcp_wrong")
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("wrong token was accepted"))?;
+        assert_eq!(err.code(), MCP_ERR_UNAUTHORIZED);
+
+        // The right token: the agent's frames go through without any auth of their own.
+        let (mut in_w, bridge_in) = tokio::io::duplex(64 * 1024);
+        let (bridge_out, out_r) = tokio::io::duplex(64 * 1024);
+        let stream = tokio::net::UnixStream::connect(&sock).await?;
+        let bridge = tokio::spawn(async move {
+            bridge_stdio_with_stream(bridge_in, bridge_out, stream, &token).await
+        });
+        let mut out = BufReader::new(out_r);
+        // The bridge adds the newline a final frame lacks.
+        in_w.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"swarm.environment_info","arguments":{}}}"#)
+            .await?;
+        in_w.write_all(b"\n").await?;
+        in_w.write_all(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .await?;
+        in_w.write_all(b"\n").await?;
+        in_w.write_all(br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+            .await?;
+        drop(in_w);
+        let mut line = String::new();
+        tokio::time::timeout(IO_TIMEOUT, out.read_line(&mut line)).await??;
+        let first: JsonRpcResponse = serde_json::from_str(line.trim())?;
+        assert_eq!(first.id, json!(1));
+        assert!(first.error.is_none(), "{:?}", first.error);
+        line.clear();
+        tokio::time::timeout(IO_TIMEOUT, out.read_line(&mut line)).await??;
+        let second: JsonRpcResponse = serde_json::from_str(line.trim())?;
+        assert_eq!(second.id, json!(2));
+        tokio::time::timeout(IO_TIMEOUT, bridge).await???;
+        assert_eq!(backend.recorded_calls().len(), 1);
+        Ok(())
+    }
 }

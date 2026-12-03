@@ -305,7 +305,7 @@ pub async fn run_stdio_to_uds_bridge_from_env() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncBufReadExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
     /// A notification before the auth reply is passed on, and the bridge authenticates on
     /// the reply with the matching id (review-3 F17).
@@ -362,5 +362,145 @@ mod tests {
         let mut reader = BufReader::new(std::io::Cursor::new(vec![b'x'; 100]));
         let mut buf = Vec::new();
         assert!(read_limited_line(&mut reader, &mut buf, 10).await.is_err());
+    }
+
+    /// Runs the bridge against a fake server that reads the auth request, checks it, then
+    /// writes `reply` and closes. Returns the bridge result and what reached stdout.
+    async fn bridge_against(reply: Vec<u8>) -> (Result<()>, String) {
+        let (bridge_stream, server_stream) = tokio::io::duplex(1024 * 1024);
+        let (_stdin_writer, bridge_stdin) = tokio::io::duplex(1024);
+        let (bridge_stdout, mut stdout_reader) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server_stream);
+            let mut r = BufReader::new(r);
+            let mut line = String::new();
+            r.read_line(&mut line).await?;
+            let req: JsonRpcRequest = serde_json::from_str(line.trim())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            assert_eq!(req.method, METHOD_AUTHENTICATE);
+            assert_eq!(req.id, Some(serde_json::json!(AUTH_REQUEST_ID)));
+            assert_eq!(req.params, Some(serde_json::json!({ "token": "tok" })));
+            // The bridge may hang up mid-reply (an oversized frame); that is not a failure here.
+            let _ = w.write_all(&reply).await;
+            let _ = w.shutdown().await;
+            Ok::<_, std::io::Error>(())
+        });
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            bridge_stdio_with_stream(bridge_stdin, bridge_stdout, bridge_stream, "tok"),
+        )
+        .await
+        .unwrap_or_else(|_| Err(McpError::Internal("bridge timed out".to_owned())));
+        let server_res = server.await;
+        assert!(
+            matches!(server_res, Ok(Ok(()))),
+            "fake server failed: {server_res:?}"
+        );
+        let mut out = String::new();
+        let _ = stdout_reader.read_to_string(&mut out).await;
+        (res, out)
+    }
+
+    fn auth_ok() -> String {
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"{AUTH_REQUEST_ID}\",\"result\":{{\"authenticated\":true,\"session_id\":\"s1\",\"session_kind\":\"chat\"}}}}\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn auth_failures_end_the_bridge_with_the_right_error() {
+        // The server closes before answering.
+        let (res, out) = bridge_against(Vec::new()).await;
+        assert!(matches!(res, Err(McpError::Unauthorized(_))), "{res:?}");
+        assert!(out.is_empty());
+
+        // The server refuses the token.
+        let reply = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"{AUTH_REQUEST_ID}\",\"error\":{{\"code\":{MCP_ERR_UNAUTHORIZED},\"message\":\"bad token\"}}}}\n"
+        );
+        let (res, _) = bridge_against(reply.into_bytes()).await;
+        assert!(
+            matches!(&res, Err(McpError::Unauthorized(m)) if m == "bad token"),
+            "{res:?}"
+        );
+
+        // Another error code is not reported as a token problem.
+        let reply = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"{AUTH_REQUEST_ID}\",\"error\":{{\"code\":-32603,\"message\":\"boom\"}}}}\n"
+        );
+        let (res, _) = bridge_against(reply.into_bytes()).await;
+        assert!(
+            matches!(&res, Err(McpError::Internal(m)) if m.contains("-32603") && m.contains("boom")),
+            "{res:?}"
+        );
+
+        // `authenticated: false` and a result of the wrong shape are refusals.
+        for result in [
+            "{\"authenticated\":false,\"session_id\":\"s1\",\"session_kind\":\"chat\"}",
+            "{\"ok\":true}",
+            "null",
+        ] {
+            let reply = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":\"{AUTH_REQUEST_ID}\",\"result\":{result}}}\n"
+            );
+            let (res, out) = bridge_against(reply.into_bytes()).await;
+            assert!(
+                matches!(res, Err(McpError::Unauthorized(_))),
+                "{result}: {res:?}"
+            );
+            assert!(out.is_empty());
+        }
+
+        // A frame that is not JSON during the handshake.
+        let (res, _) = bridge_against(b"hello\n".to_vec()).await;
+        assert!(matches!(res, Err(McpError::ParseError(_))), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_auth_is_cut_off() {
+        let mut reply = Vec::new();
+        for i in 0..=MAX_FRAMES_BEFORE_AUTH {
+            reply.extend_from_slice(
+                format!("{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/n{i}\"}}\n").as_bytes(),
+            );
+        }
+        reply.extend_from_slice(auth_ok().as_bytes());
+        let (res, out) = bridge_against(reply).await;
+        assert!(matches!(res, Err(McpError::Unauthorized(_))), "{res:?}");
+        assert!(out.is_empty(), "nothing is relayed before authentication");
+    }
+
+    #[tokio::test]
+    async fn early_frames_are_relayed_in_order_after_auth() {
+        let mut reply = Vec::new();
+        // Blank lines are dropped; a frame with the auth id but no result/error is not the reply.
+        reply.extend_from_slice(b"\n");
+        reply.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/a\"}\n");
+        reply.extend_from_slice(
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":\"{AUTH_REQUEST_ID}\",\"method\":\"x\"}}\n")
+                .as_bytes(),
+        );
+        reply.extend_from_slice(auth_ok().as_bytes());
+        reply.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/after\"}\n");
+        let (res, out) = bridge_against(reply).await;
+        assert!(res.is_ok(), "{res:?}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].contains("notifications/a"));
+        assert!(lines[1].contains("\"method\":\"x\""));
+        assert!(lines[2].contains("notifications/after"));
+        assert!(
+            !out.contains("authenticated"),
+            "the auth reply is not relayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_frame_during_auth_is_refused() {
+        let mut reply = vec![b'x'; MAX_FRAME_BYTES + 1];
+        reply.push(b'\n');
+        let (res, out) = bridge_against(reply).await;
+        assert!(matches!(res, Err(McpError::InvalidRequest(_))), "{res:?}");
+        assert!(out.is_empty());
     }
 }
