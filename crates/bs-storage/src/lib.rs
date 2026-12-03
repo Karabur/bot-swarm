@@ -5,6 +5,7 @@ pub mod bot_memory;
 pub mod config_trust;
 pub mod db;
 pub mod error;
+pub mod fs_perms;
 pub mod home_lock;
 pub mod migrate;
 pub mod repos;

@@ -1,6 +1,7 @@
 //! Async-safe SQLite connection wrapper, WAL setup, and idempotent schema migrations.
 
 use crate::error::{Result, StorageError};
+use crate::fs_perms;
 use crate::repos::{
     AccessRepo, AuditRepo, BotsRepo, GroupChatRepo, PackagesRepo, ProjectsRepo, SandboxPolicyRepo,
     SessionsRepo, TokenUsageRepo, VaultSecretsRepo, WorkflowsRepo,
@@ -49,10 +50,14 @@ impl StorageDb {
                     std::fs::create_dir_all(parent)?;
                 }
             }
+            // Owner-only from the first byte; SQLite gives -wal/-shm the same mode.
+            fs_perms::precreate_private_file(&path_for_open)?;
             let conn = open_writer_connection(&path_for_open)?;
             let tx = spawn_writer_thread(conn)?;
             // Pre-warm one read connection so WAL is initialized.
             let read_conn = open_reader_connection(&path_for_open)?;
+            // Tighten files that an older build created with the default umask (review-3 F10).
+            fs_perms::restrict_sqlite_files(&path_for_open)?;
             Ok((read_conn, tx))
         })
         .await??;

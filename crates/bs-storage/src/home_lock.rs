@@ -33,7 +33,7 @@ impl HomeLock {
     ///
     /// Fails at once with [`StorageError::HomeLocked`] when another process holds it.
     pub fn acquire(home_dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(home_dir)?;
+        crate::fs_perms::create_private_dir_all(home_dir)?;
         let path = home_dir.join(HOME_LOCK_FILE);
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);

@@ -1103,3 +1103,40 @@ async fn timer_cursor_advance_is_conditional() -> Result<()> {
     assert_eq!(stored, next);
     Ok(())
 }
+
+/// The home is `0700` and the database files `0600`, also for an install made with the
+/// default umask before this check existed (review-3 F10).
+#[cfg(unix)]
+#[tokio::test]
+async fn home_and_state_db_are_owner_only() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &std::path::Path| -> Result<u32> {
+        Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+    };
+    let dir = TempDir::new()?;
+    let paths = AppPaths::new(dir.path().join("home"));
+
+    // Fresh install.
+    paths.ensure_base_dirs().await?;
+    let db = StorageDb::open_and_migrate(paths.state_db_path()).await?;
+    assert_eq!(mode(paths.home_dir())?, 0o700);
+    assert_eq!(mode(&paths.vault_dir())?, 0o700);
+    for file in bs_storage::fs_perms::sqlite_files(&paths.state_db_path()) {
+        if file.exists() {
+            assert_eq!(mode(&file)?, 0o600, "{}", file.display());
+        }
+    }
+    drop(db);
+
+    // An older install with world-readable files is tightened at the next boot.
+    std::fs::set_permissions(paths.home_dir(), std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(
+        paths.state_db_path(),
+        std::fs::Permissions::from_mode(0o644),
+    )?;
+    paths.ensure_base_dirs().await?;
+    let _db = StorageDb::open_and_migrate(paths.state_db_path()).await?;
+    assert_eq!(mode(paths.home_dir())?, 0o700);
+    assert_eq!(mode(&paths.state_db_path())?, 0o600);
+    Ok(())
+}

@@ -109,7 +109,7 @@ impl AppPaths {
         self.packages_dir().join("bundled")
     }
 
-    /// Ensures the base application directory hierarchy exists on disk.
+    /// Ensures the base application directory hierarchy exists on disk, owner-only.
     pub async fn ensure_base_dirs(&self) -> Result<()> {
         let dirs = [
             self.home_dir.clone(),
@@ -121,9 +121,11 @@ impl AppPaths {
             self.packages_bundled_dir(),
         ];
 
+        // Owner-only (`0700`): the home holds state.db, the vault and Bot workspaces.
+        // An existing home made with the default umask is tightened here (review-3 F10).
         tokio::task::spawn_blocking(move || -> Result<()> {
             for dir in dirs {
-                fs::create_dir_all(dir)?;
+                crate::fs_perms::create_private_dir_all(&dir)?;
             }
             Ok(())
         })
