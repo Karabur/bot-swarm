@@ -793,6 +793,11 @@
       "file": "ipc_commands.rs",
       "returns": "Result<()>"
     },
+    "skin_trust_status": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<SkinTrustStatus>"
+    },
     "skin_window_hide": {
       "args": {},
       "file": "ipc_commands.rs",

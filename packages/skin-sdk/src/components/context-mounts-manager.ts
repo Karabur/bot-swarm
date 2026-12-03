@@ -1,5 +1,5 @@
 import { BsElement } from "../base-element.js";
-import { PENDING_CONFIG_TRUST_NOTICE, type ProjectManifestView } from "../ipc.js";
+import { pendingConfigTrustNotice, type ProjectManifestView } from "../ipc.js";
 import type { ContextMountSpec, ProjectId, ProjectManifest } from "../types.js";
 import { clearElement, el } from "../utils/dom.js";
 
@@ -243,7 +243,7 @@ export class BsContextMountsManager extends BsElement {
         repo_path: existing?.repo_path ?? null,
       });
       this.statusMsg = res?.pending_config_trust
-        ? PENDING_CONFIG_TRUST_NOTICE
+        ? pendingConfigTrustNotice(res)
         : "Context mounts saved.";
       this.emitEvent("bs-context-saved", { manifest });
     } catch (err) {

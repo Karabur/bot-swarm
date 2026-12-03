@@ -1,7 +1,10 @@
 //! Native OS System Tray safe-mode menu (`T6.3`, `FR-U14`).
 
 use crate::error::{DesktopError, Result};
-use crate::ipc_commands::skin_activate_impl;
+use crate::ipc_commands::{
+    skin_activate_impl, skin_list_available_impl, skin_trust_status_impl, SkinDescriptor,
+    SkinTrust, SkinTrustStatus,
+};
 use crate::live_update::{self, LiveUpdateState, PendingUpdate};
 use crate::state::{DesktopHostState, DEFAULT_SKIN_ID};
 use crate::trusted_ui::access_window::open_or_focus_access_window;
@@ -12,13 +15,13 @@ use crate::trusted_ui::settings_window::open_or_focus_settings_window;
 use crate::trusted_ui::ssh_keys_window::open_or_focus_ssh_keys_window;
 use crate::trusted_ui::TRUSTED_WINDOW_AUDIT;
 use crate::window_manager::{open_or_recreate_main_skin_window, show_main_window};
-use bs_plugins::{ExtensionKind, OverlayResolver};
+use bs_plugins::{ExtensionKind, ExtensionPermissions, OverlayResolver};
 use bs_proto::{BotState, SessionId, SessionKind, SessionState, WorldSnapshot};
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::menu::{CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
 
@@ -38,6 +41,7 @@ const MENU_ID_RESTART_UPDATE: &str = "tray_restart_to_update";
 const MENU_ID_RESTART_ERROR: &str = "tray_restart_error";
 const TRAY_ID: &str = "bot-swarm-tray";
 const SKIN_SWITCH_PREFIX: &str = "skin_switch:";
+const MENU_ID_SKIN_TRUST_NOTICE: &str = "tray_skin_trust_notice";
 /// How long the second *Quit* (or *Restart to Update*) click is accepted after the first one
 /// armed it.
 const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(15);
@@ -285,6 +289,45 @@ pub fn discover_available_skins(overlay: &OverlayResolver) -> Vec<SkinMenuEntry>
     entries
 }
 
+/// Short permission summary for a skin's menu label: the `[permissions]` kinds it declares.
+pub fn permission_summary(perms: &ExtensionPermissions) -> Option<String> {
+    let kinds: Vec<&str> = [
+        ("exec", perms.exec.is_empty()),
+        ("net", perms.net.is_empty()),
+        ("fs", perms.fs.is_empty()),
+        ("agents", perms.agents.is_empty()),
+        ("secrets", perms.secrets.is_empty()),
+    ]
+    .into_iter()
+    .filter(|(_, empty)| !empty)
+    .map(|(kind, _)| kind)
+    .collect();
+    (!kinds.is_empty()).then(|| format!("asks for {}", kinds.join(", ")))
+}
+
+/// Tray label of one skin: its name, how far it is trusted and what it asks for (review-3 U13).
+pub fn skin_menu_label(skin: &SkinDescriptor) -> String {
+    let mut label = format!("{} — {}", skin.name, skin.trust.label());
+    if let Some(perms) = permission_summary(&skin.permissions) {
+        label.push_str(&format!(", {perms}"));
+    }
+    label
+}
+
+/// Short tray line that says why config saves need approval, if they do (review-3 U13).
+pub fn skin_trust_notice_label(status: &SkinTrustStatus) -> Option<&'static str> {
+    if !status.config_saves_need_approval {
+        return None;
+    }
+    Some(match (status.main_window_trust, status.tainted) {
+        (SkinTrust::ThirdParty, true) if status.active_trust != SkinTrust::ThirdParty => {
+            "A third-party skin ran: config saves need approval until restart"
+        }
+        (SkinTrust::ThirdParty, _) => "Third-party skin: config saves need approval",
+        _ => "Local skin override: config saves need approval until restart",
+    })
+}
+
 /// Emergency recovery action callable directly from the native OS tray even if the active
 /// skin WebView is completely broken (`FR-U14`).
 ///
@@ -383,11 +426,35 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
         MenuItemBuilder::with_id(MENU_ID_PALETTE, "Command Palette (Cmd+Shift+Space)")
             .build(app)?;
 
+    // Each skin shows its trust and permissions; the active one is checked (review-3 U13).
     let mut skin_sub = SubmenuBuilder::with_id(app, "tray_switch_skin", "Switch Skin");
+    let descriptors = skin_list_available_impl(state).unwrap_or_default();
     for entry in discover_available_skins(&state.overlay) {
         let id = format!("{SKIN_SWITCH_PREFIX}{}", entry.id);
-        let item = MenuItemBuilder::with_id(id, entry.label).build(app)?;
+        let (label, active) = match descriptors.iter().find(|d| d.id == entry.id) {
+            Some(desc) => {
+                let mut label = skin_menu_label(desc);
+                if entry.id == DEFAULT_SKIN_ID {
+                    label.push_str(" (Safe Default)");
+                }
+                (label, desc.active)
+            }
+            None => (entry.label, false),
+        };
+        let item = CheckMenuItemBuilder::with_id(id, label)
+            .checked(active)
+            .build(app)?;
         skin_sub = skin_sub.item(&item);
+    }
+    if let Some(notice) = skin_trust_status_impl(state)
+        .ok()
+        .as_ref()
+        .and_then(skin_trust_notice_label)
+    {
+        let notice_item = MenuItemBuilder::with_id(MENU_ID_SKIN_TRUST_NOTICE, notice)
+            .enabled(false)
+            .build(app)?;
+        skin_sub = skin_sub.separator().item(&notice_item);
     }
     let skin_submenu = skin_sub.build()?;
 
@@ -558,6 +625,8 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
                 None,
             );
         }
+        // Re-check the active skin (a check item toggles itself on click).
+        refresh_tray(app);
         return;
     }
 

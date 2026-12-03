@@ -11,8 +11,9 @@ use bs_desktop::ipc_commands::{
     config_trust_resolve_impl, desktop_workflow_dirs, package_export_zip_as,
     package_graduate_override_as, package_import_git_as, package_import_zip_as,
     package_rollback_as, plugin_save_settings_as, project_save_manifest_as,
-    require_main_skin_window, skin_activate_impl, AuditLogQueryInput, ConfigTrustDecisionInput,
-    ConfigTrustKind, IpcCaller, PackageImportOutcome, PackageImportSource, WORKFLOWS_CATALOG_ID,
+    require_main_skin_window, skin_activate_impl, skin_list_available_impl, skin_trust_status_impl,
+    AuditLogQueryInput, ConfigTrustDecisionInput, ConfigTrustKind, IpcCaller, PackageImportOutcome,
+    PackageImportSource, SkinTrust, WORKFLOWS_CATALOG_ID,
 };
 use bs_desktop::state::{AckTestExecutor, DesktopHostState, DEFAULT_SKIN_ID};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
@@ -185,6 +186,77 @@ async fn caller_classification_uses_window_label_active_skin_layer_and_taint() -
         classify_ipc_caller(&state, "main-skin"),
         IpcCaller::ThirdPartySkin { .. }
     ));
+    Ok(())
+}
+
+/// review-3 U13: the picker and tray see each skin's trust and permissions, and the main
+/// window's taint is explained, also on the save that it turns into a pending one.
+#[tokio::test]
+async fn skin_trust_and_taint_are_visible() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (state, paths) = new_state(&tmp).await?;
+    let neon = paths.packages_installed_dir().join("acme.neon");
+    fs::write(
+        neon.join("manifest.toml"),
+        "id = \"acme.neon\"\nname = \"Neon\"\nkind = \"skin\"\nversion = \"1.0.0\"\n\
+         api_version = 1\nentry = \"index.html\"\n\n[permissions]\nnet = [\"api.neon.dev\"]\n",
+    )?;
+
+    let status = skin_trust_status_impl(&state)?;
+    assert_eq!(status.main_window_trust, SkinTrust::FirstParty);
+    assert!(!status.config_saves_need_approval);
+    assert!(status.notice.is_none());
+
+    let skins = skin_list_available_impl(&state)?;
+    let classic = skins
+        .iter()
+        .find(|s| s.id == DEFAULT_SKIN_ID)
+        .expect("classic listed");
+    assert!(classic.active);
+    assert_eq!(classic.trust, SkinTrust::FirstParty);
+    let neon_desc = skins
+        .iter()
+        .find(|s| s.id == "acme.neon")
+        .expect("neon listed");
+    assert_eq!(neon_desc.trust, SkinTrust::ThirdParty);
+    assert_eq!(neon_desc.permissions.net, vec!["api.neon.dev".to_owned()]);
+    assert_eq!(
+        bs_desktop::tray::skin_menu_label(neon_desc),
+        "Neon — third-party, asks for net"
+    );
+
+    // Back on the built-in skin after a third-party one: still untrusted, and it says why.
+    skin_activate_impl(&state, "acme.neon")?;
+    skin_activate_impl(&state, DEFAULT_SKIN_ID)?;
+    let status = skin_trust_status_impl(&state)?;
+    assert!(status.tainted);
+    assert_eq!(status.active_trust, SkinTrust::FirstParty);
+    assert_eq!(status.main_window_trust, SkinTrust::ThirdParty);
+    assert!(status.config_saves_need_approval);
+    assert!(status
+        .notice
+        .as_deref()
+        .is_some_and(|n| n.contains("third-party skin ran")));
+    assert_eq!(
+        bs_desktop::tray::skin_trust_notice_label(&status),
+        Some("A third-party skin ran: config saves need approval until restart")
+    );
+
+    let resp = bot_save_workspace_as(
+        &state,
+        &classify_ipc_caller(&state, "main-skin"),
+        "bot_helper".to_owned(),
+        None,
+        bot_manifest_with_timer("Helper"),
+        "# Soul".to_owned(),
+        "# Agents".to_owned(),
+    )
+    .await?;
+    assert!(resp.pending_config_trust);
+    assert!(resp
+        .pending_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("third-party skin ran")));
     Ok(())
 }
 

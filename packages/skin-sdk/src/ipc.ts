@@ -15,6 +15,7 @@ import type {
   SessionId,
   SkinInfo,
   SkinReloadEvent,
+  SkinTrustStatus,
   UpstreamPrRequest,
   UpstreamPrStatus,
   WorldDelta,
@@ -211,6 +212,18 @@ export interface ConfigSaveResult {
    * Core approval window before its triggers / context mounts activate (`SEC-S2`).
    */
   pending_config_trust: boolean;
+  /**
+   * Why the save waits for approval when Bot Swarm's own UI would have trusted it: the main
+   * window runs, or ran this session, a skin that is not built-in.
+   */
+  pending_reason?: string | null;
+}
+
+/** The notice for a config save result, with the reason when the host gave one. */
+export function pendingConfigTrustNotice(res: { pending_reason?: string | null }): string {
+  return res.pending_reason
+    ? `${PENDING_CONFIG_TRUST_NOTICE} ${res.pending_reason}`
+    : PENDING_CONFIG_TRUST_NOTICE;
 }
 
 /** Result of `bot_save_workspace`. */
@@ -413,6 +426,11 @@ export class SkinSdkClient {
   /** Hides this skin's window. The tray's *Show Bot Swarm* and the Dock icon bring it back. */
   skin_window_hide(): Promise<void> {
     return this.transport.invoke<void>("skin_window_hide");
+  }
+
+  /** Trust of the main window: which skin is active, and why config saves need approval. */
+  skin_trust_status(): Promise<SkinTrustStatus> {
+    return this.transport.invoke<SkinTrustStatus>("skin_trust_status");
   }
 
   skin_list_available(): Promise<SkinInfo[]> {

@@ -463,6 +463,7 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             sha256: "0123456789abcdef0123456789abcdef".to_owned(),
             workspace_path: "/tmp/bots/main".to_owned(),
             pending_config_trust: false,
+            pending_reason: None,
         })?,
     );
     r.insert(
@@ -472,6 +473,7 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             sha256: "0123456789abcdef0123456789abcdef".to_owned(),
             project_toml_path: "/tmp/proj/project.toml".to_owned(),
             pending_config_trust: true,
+            pending_reason: Some("`acme.neon` is a third-party skin.".to_owned()),
         })?,
     );
     r.insert(
@@ -502,9 +504,25 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
         layer: "bundled".to_owned(),
         active: true,
         polygon_hit_test: false,
+        trust: SkinTrust::FirstParty,
+        permissions: bs_plugins::ExtensionPermissions {
+            net: vec!["api.example.com".to_owned()],
+            ..Default::default()
+        },
     };
     r.insert("skin_list_available", wire(vec![skin.clone()])?);
     r.insert("skin_activate", wire(skin)?);
+    r.insert(
+        "skin_trust_status",
+        wire(SkinTrustStatus {
+            active_skin_id: "bundled.skin-classic-dashboard".to_owned(),
+            active_trust: SkinTrust::FirstParty,
+            main_window_trust: SkinTrust::ThirdParty,
+            tainted: true,
+            config_saves_need_approval: true,
+            notice: Some("A third-party skin ran in the main window.".to_owned()),
+        })?,
+    );
     r.insert(
         "package_list_all",
         roundtrip::<Vec<PackageInfoView>>(serde_json::json!([{

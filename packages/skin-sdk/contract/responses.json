@@ -40,6 +40,7 @@
     "bot_save_workspace": {
       "bot_id": "bot_main",
       "pending_config_trust": false,
+      "pending_reason": null,
       "sha256": "0123456789abcdef0123456789abcdef",
       "workspace_path": "/tmp/bots/main"
     },
@@ -206,6 +207,7 @@
     },
     "project_save_manifest": {
       "pending_config_trust": true,
+      "pending_reason": "`acme.neon` is a third-party skin.",
       "project_id": "proj_contract",
       "project_toml_path": "/tmp/proj/project.toml",
       "sha256": "0123456789abcdef0123456789abcdef"
@@ -219,7 +221,15 @@
       "id": "skin-classic-dashboard",
       "layer": "bundled",
       "name": "Classic Dashboard",
-      "polygon_hit_test": false
+      "permissions": {
+        "exec": [],
+        "fs": [],
+        "net": [
+          "api.example.com"
+        ]
+      },
+      "polygon_hit_test": false,
+      "trust": "first_party"
     },
     "skin_list_available": [
       {
@@ -228,9 +238,25 @@
         "id": "skin-classic-dashboard",
         "layer": "bundled",
         "name": "Classic Dashboard",
-        "polygon_hit_test": false
+        "permissions": {
+          "exec": [],
+          "fs": [],
+          "net": [
+            "api.example.com"
+          ]
+        },
+        "polygon_hit_test": false,
+        "trust": "first_party"
       }
     ],
+    "skin_trust_status": {
+      "active_skin_id": "bundled.skin-classic-dashboard",
+      "active_trust": "first_party",
+      "config_saves_need_approval": true,
+      "main_window_trust": "third_party",
+      "notice": "A third-party skin ran in the main window.",
+      "tainted": true
+    },
     "worktree_discard": {
       "commit_sha": null,
       "conflicting_files": [],

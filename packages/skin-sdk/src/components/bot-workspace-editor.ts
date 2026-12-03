@@ -1,5 +1,5 @@
 import { BsElement } from "../base-element.js";
-import { PENDING_CONFIG_TRUST_NOTICE } from "../ipc.js";
+import { pendingConfigTrustNotice } from "../ipc.js";
 import type {
   BotId,
   BotWorkspaceFiles,
@@ -186,7 +186,7 @@ export class BsBotWorkspaceEditor extends BsElement {
       });
       const hash = res.sha256;
       this.statusMsg = res.pending_config_trust
-        ? PENDING_CONFIG_TRUST_NOTICE
+        ? pendingConfigTrustNotice(res)
         : hash
           ? `Saved & trusted (${hash.slice(0, 12)})`
           : "Workspace saved.";

@@ -49,6 +49,7 @@ import type {
   ProjectSaveResult,
   SessionSpawnTaskResult,
   SkinInfo,
+  SkinTrustStatus,
   WorktreeDiffResponse,
   WorktreeMergeResponse,
 } from "../src/index.js";
@@ -160,6 +161,7 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   skin_set_hit_regions: [{ polygons: [] }],
   skin_window_start_drag: [],
   skin_window_hide: [],
+  skin_trust_status: [],
   skin_list_available: [],
   skin_activate: [{ skin_id: "skin-classic-dashboard" }],
   package_list_all: [],
@@ -370,6 +372,8 @@ const SKIN_SPEC: Spec<SkinInfo> = {
   layer: "required",
   active: "required",
   polygon_hit_test: "required",
+  trust: "required",
+  permissions: "required",
 };
 
 /**
@@ -462,6 +466,7 @@ const RESULT_SPECS: Record<
       workspace_path: "required",
       sha256: "required",
       pending_config_trust: "required",
+      pending_reason: "optional",
     } satisfies Spec<BotSaveResult>,
   },
   project_save_manifest: {
@@ -470,6 +475,7 @@ const RESULT_SPECS: Record<
       project_toml_path: "required",
       sha256: "required",
       pending_config_trust: "required",
+      pending_reason: "optional",
     } satisfies Spec<ProjectSaveResult>,
   },
   project_read_manifest: {
@@ -499,6 +505,16 @@ const RESULT_SPECS: Record<
   },
   skin_list_available: { many: true, spec: SKIN_SPEC },
   skin_activate: { spec: SKIN_SPEC },
+  skin_trust_status: {
+    spec: {
+      active_skin_id: "required",
+      active_trust: "required",
+      main_window_trust: "required",
+      tainted: "required",
+      config_saves_need_approval: "required",
+      notice: "optional",
+    } satisfies Spec<SkinTrustStatus>,
+  },
   package_list_all: {
     many: true,
     spec: {

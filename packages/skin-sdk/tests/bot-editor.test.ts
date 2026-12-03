@@ -217,3 +217,37 @@ describe("<bs-bot-workspace-editor> (review-3 U12)", () => {
     expect(host.state.open).toBe(false);
   });
 });
+
+describe("config save notice (review-3 U13)", () => {
+  it("says why a save waits for approval", async () => {
+    registerAllSkinSdkElements();
+    const transport = new MockIpcTransport();
+    const client = new SkinSdkClient(transport);
+    const store = new WorldStore(client);
+    transport.onInvoke("bot_read_workspace", () => ({
+      bot_id: "bot_main",
+      soul_md: "",
+      agents_md: "",
+      bot_toml: 'name = "Main"\n',
+      recent_memories: [],
+    }));
+    transport.onInvoke("bot_save_workspace", () => ({
+      bot_id: "bot_main",
+      sha256: "abc",
+      workspace_path: "/tmp/bot",
+      pending_config_trust: true,
+      pending_reason: "A third-party skin ran in the main window during this session.",
+    }));
+    const editor = new BsBotWorkspaceEditor();
+    editor.store = store;
+    editor.client = client;
+    editor.botId = "bot_main";
+    document.body.appendChild(editor);
+    await vi.waitFor(() => {
+      expect(transport.calls.some((c) => c.cmd === "bot_read_workspace")).toBe(true);
+    });
+    await editor.saveWorkspace();
+    expect(editor.shadowRoot?.textContent).toContain("approval window");
+    expect(editor.shadowRoot?.textContent).toContain("A third-party skin ran");
+  });
+});
