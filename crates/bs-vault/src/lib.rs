@@ -17,7 +17,7 @@ pub mod tracked;
 
 pub use askpass::{
     run_askpass_client_from_env, run_askpass_client_with_params, AskpassApprover, AskpassBoxFuture,
-    AskpassBroker, ENV_ASKPASS_NONCE, ENV_ASKPASS_SOCK,
+    AskpassBroker, AskpassClientRule, ENV_ASKPASS_NONCE, ENV_ASKPASS_SOCK, SUDO_EXECUTABLE,
 };
 pub use bs_proto::VaultLockState;
 pub use encrypted_file_vault::{

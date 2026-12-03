@@ -1,4 +1,32 @@
-//! Ephemeral `0600` Unix-socket `SUDO_ASKPASS` broker and client helper (`SEC-U3`, `SEC-S1`).
+//! Ephemeral Unix-socket `SUDO_ASKPASS` broker and client helper (`SEC-U3`, `SEC-S1`).
+//!
+//! # Who gets the password (review-3 S-M4)
+//!
+//! The socket path and the one-time nonce are in the turn's environment, so the agent can read
+//! both. They cannot be what decides who receives the password. The broker checks the process
+//! on the other end of the socket instead, with data the kernel gives and the agent cannot
+//! change:
+//!
+//! 1. the peer's user (`getpeereid` / `SO_PEERCRED`) is the user that owns the broker;
+//! 2. the peer's executable (by its pid from `LOCAL_PEEREPID` / `SO_PEERCRED`) is the askpass
+//!    helper binary;
+//! 3. the peer's parent is `/usr/bin/sudo` (by executable path, so a script named `sudo` does
+//!    not pass);
+//! 4. that `sudo` descends from the turn's root process ([`AskpassBroker::set_turn_root`]),
+//!    so a `sudo` of another session or of the user does not pass.
+//!
+//! An agent that connects by itself fails 2 or 3. An agent that runs the helper itself fails
+//! 3. What remains allowed is the purpose of the broker: `sudo -A` started by the turn gets the
+//! password after the user approves, and the password goes to `sudo`, not to the agent. The
+//! nonce stays as a second check that the client talks to this broker.
+//!
+//! The socket lives in a new private directory (`0700`, created exclusively) in the user's
+//! temp directory, not directly in world-writable `/tmp`, so no other user can replace or
+//! reach it.
+//!
+//! Limits: a pid read at connect time could in theory be reused before the check; the check
+//! runs while the helper is blocked on the socket, so its process is alive. Platforms other
+//! than macOS and Linux cannot read the process data, and the broker then refuses every client.
 
 use crate::leases::SecretLeaseManager;
 use crate::store::{SinkTarget, VaultError};
@@ -7,17 +35,22 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use std::future::Future;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
+
+/// Path of the `sudo` binary whose askpass helper may receive the password.
+pub const SUDO_EXECUTABLE: &str = "/usr/bin/sudo";
+/// How many ancestors of `sudo` are searched for the turn's root process.
+const MAX_ANCESTRY_DEPTH: usize = 64;
 
 /// Environment variable carrying the `0600` Unix domain socket path for askpass.
 pub const ENV_ASKPASS_SOCK: &str = "BS_ASKPASS_SOCK";
@@ -43,15 +76,49 @@ pub trait AskpassApprover: Send + Sync {
     ) -> AskpassBoxFuture<'a, Result<bool, VaultError>>;
 }
 
-/// Core-owned broker serving a single-use `SUDO_ASKPASS` secret over a `0600` Unix socket.
+/// Which process may receive the password: the askpass helper that `sudo` started.
+#[derive(Debug, Clone)]
+pub struct AskpassClientRule {
+    /// Executable of the askpass helper (the connecting process), e.g. the `bot-swarm` binary
+    /// run as `internal-askpass`.
+    pub helper_exe: PathBuf,
+    /// Executable of the helper's parent: [`SUDO_EXECUTABLE`] in production.
+    pub parent_exe: PathBuf,
+}
+
+impl AskpassClientRule {
+    /// The helper `helper_exe`, started by `/usr/bin/sudo`.
+    pub fn sudo_helper(helper_exe: impl Into<PathBuf>) -> Self {
+        Self {
+            helper_exe: helper_exe.into(),
+            parent_exe: PathBuf::from(SUDO_EXECUTABLE),
+        }
+    }
+}
+
+/// How a connecting client is checked.
+#[derive(Debug, Clone)]
+enum PeerCheck {
+    /// The process rules of [`AskpassClientRule`] and the turn root.
+    Process(AskpassClientRule),
+    /// Protocol tests only: any process of the same user.
+    #[cfg(test)]
+    SameUserOnly,
+}
+
+/// Core-owned broker serving a single-use `SUDO_ASKPASS` secret over a private Unix socket.
 pub struct AskpassBroker {
+    socket_dir: PathBuf,
     socket_path: PathBuf,
     nonce: Zeroizing<String>,
+    turn_root: Arc<AtomicU32>,
     task: Option<JoinHandle<()>>,
 }
 
 impl AskpassBroker {
-    /// Binds `/tmp/bs-askpass-<random>.sock` with `0600` permissions and spawns the broker task.
+    /// Creates a private `0700` directory in the user's temp directory, binds a `0600` socket in
+    /// it, and spawns the broker task. Only a client that passes `rule` (and descends from the
+    /// turn root set with [`Self::set_turn_root`]) receives the password.
     ///
     /// Must be called from within an active Tokio runtime.
     pub fn start(
@@ -60,41 +127,87 @@ impl AskpassBroker {
         session_id: SessionId,
         lease_placeholder: impl Into<String>,
         prompt_reason: impl Into<String>,
+        rule: AskpassClientRule,
     ) -> Result<Self, VaultError> {
-        let mut sock_bytes = [0u8; 8];
-        OsRng.fill_bytes(&mut sock_bytes);
-        let socket_path =
-            PathBuf::from(format!("/tmp/bs-askpass-{}.sock", hex::encode(sock_bytes)));
+        Self::start_with_check(
+            leases,
+            approver,
+            session_id,
+            lease_placeholder.into(),
+            prompt_reason.into(),
+            PeerCheck::Process(rule),
+        )
+    }
+
+    fn start_with_check(
+        leases: Arc<SecretLeaseManager>,
+        approver: Arc<dyn AskpassApprover>,
+        session_id: SessionId,
+        lease_placeholder: String,
+        prompt_reason: String,
+        check: PeerCheck,
+    ) -> Result<Self, VaultError> {
+        let mut dir_bytes = [0u8; 8];
+        OsRng.fill_bytes(&mut dir_bytes);
+        let socket_dir =
+            std::env::temp_dir().join(format!("bs-askpass-{}", hex::encode(dir_bytes)));
+        // Created exclusively and private: no other user can have prepared or can enter it.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&socket_dir)
+            .map_err(|err| {
+                VaultError::Askpass(format!("failed to create the askpass directory: {err}"))
+            })?;
+        let owner_uid = std::fs::metadata(&socket_dir)
+            .map_err(|err| VaultError::Askpass(format!("askpass directory: {err}")))?
+            .uid();
+        let socket_path = socket_dir.join("s.sock");
+        let fail = |message: String| {
+            let _ = std::fs::remove_dir_all(&socket_dir);
+            VaultError::Askpass(message)
+        };
 
         let mut nonce_bytes = [0u8; 16];
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = Zeroizing::new(hex::encode(nonce_bytes));
 
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(&socket_path);
-        }
-
         let listener = UnixListener::bind(&socket_path)
-            .map_err(|err| VaultError::Askpass(format!("failed to bind askpass socket: {err}")))?;
+            .map_err(|err| fail(format!("failed to bind askpass socket: {err}")))?;
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |err| {
+                fail(format!(
+                    "failed to set 0600 permissions on askpass socket: {err}"
+                ))
+            },
+        )?;
 
-        if let Err(err) =
-            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
-        {
-            let _ = std::fs::remove_file(&socket_path);
-            return Err(VaultError::Askpass(format!(
-                "failed to set 0600 permissions on askpass socket: {err}"
-            )));
-        }
-
-        let lease_placeholder = lease_placeholder.into();
-        let prompt_reason = prompt_reason.into();
+        let check = match check {
+            PeerCheck::Process(rule) => PeerCheck::Process(AskpassClientRule {
+                helper_exe: canonical(&rule.helper_exe),
+                parent_exe: canonical(&rule.parent_exe),
+            }),
+            #[cfg(test)]
+            other => other,
+        };
+        let turn_root = Arc::new(AtomicU32::new(0));
+        let task_turn_root = Arc::clone(&turn_root);
         let task_nonce = nonce.clone();
         let nonce_consumed = Arc::new(AtomicBool::new(false));
 
         let task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
-                    Ok((stream, _addr)) => {
+                    Ok((mut stream, _addr)) => {
+                        let root = task_turn_root.load(Ordering::SeqCst);
+                        if let Err(reason) = verify_peer(&stream, owner_uid, &check, root) {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                reason = %reason,
+                                "rejected askpass connection from an unexpected process"
+                            );
+                            let _ = write_err(&mut stream, "client not allowed").await;
+                            continue;
+                        }
                         let leases = Arc::clone(&leases);
                         let approver = Arc::clone(&approver);
                         let session_id = session_id.clone();
@@ -128,13 +241,21 @@ impl AskpassBroker {
         tracing::debug!(socket = %socket_path.display(), "started askpass broker");
 
         Ok(Self {
+            socket_dir,
             socket_path,
             nonce,
+            turn_root,
             task: Some(task),
         })
     }
 
-    /// Returns the path to the bound `0600` Unix domain socket.
+    /// Sets the turn's root process (the agent CLI the turn started). Only a `sudo` that
+    /// descends from it may get the password. Until it is set, every client is refused.
+    pub fn set_turn_root(&self, pid: u32) {
+        self.turn_root.store(pid, Ordering::SeqCst);
+    }
+
+    /// Returns the path to the bound `0600` Unix domain socket (in a private `0700` directory).
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
@@ -152,7 +273,7 @@ impl AskpassBroker {
         ]
     }
 
-    /// Stops the broker listener and removes the socket file.
+    /// Stops the broker listener and removes the socket and its directory.
     pub fn shutdown(mut self) {
         self.cleanup();
     }
@@ -162,6 +283,132 @@ impl AskpassBroker {
             handle.abort();
         }
         let _ = std::fs::remove_file(&self.socket_path);
+        let _ = std::fs::remove_dir(&self.socket_dir);
+    }
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Checks the process on the other end of `stream` (see the module documentation).
+fn verify_peer(
+    stream: &UnixStream,
+    owner_uid: u32,
+    check: &PeerCheck,
+    turn_root: u32,
+) -> Result<(), String> {
+    let cred = stream
+        .peer_cred()
+        .map_err(|err| format!("no peer credentials: {err}"))?;
+    if cred.uid() != owner_uid {
+        return Err(format!("peer user {} is not the broker's user", cred.uid()));
+    }
+    // Outside tests the enum has one variant.
+    #[allow(clippy::infallible_destructuring_match)]
+    let rule = match check {
+        PeerCheck::Process(rule) => rule,
+        #[cfg(test)]
+        PeerCheck::SameUserOnly => return Ok(()),
+    };
+    let pid = cred
+        .pid()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .ok_or("no peer pid")?;
+    let helper = process_info::executable(pid).ok_or("peer executable unknown")?;
+    if canonical(&helper) != rule.helper_exe {
+        return Err(format!(
+            "peer {} is not the askpass helper",
+            helper.display()
+        ));
+    }
+    let parent = process_info::parent_pid(pid).ok_or("peer parent unknown")?;
+    let parent_exe = process_info::executable(parent).ok_or("parent executable unknown")?;
+    if canonical(&parent_exe) != rule.parent_exe {
+        return Err(format!(
+            "the helper was started by {}, not {}",
+            parent_exe.display(),
+            rule.parent_exe.display()
+        ));
+    }
+    if turn_root == 0 {
+        return Err("the turn's root process is not set".to_owned());
+    }
+    let mut current = parent;
+    for _ in 0..MAX_ANCESTRY_DEPTH {
+        if current == turn_root {
+            return Ok(());
+        }
+        match process_info::parent_pid(current) {
+            Some(next) if next > 1 && next != current => current = next,
+            _ => break,
+        }
+    }
+    Err("the helper's parent does not descend from this turn".to_owned())
+}
+
+/// Parent pid and executable path of a process, from the kernel.
+mod process_info {
+    use std::path::PathBuf;
+
+    /// The parent pid of `pid`, or `None` if the process is gone or the platform cannot tell.
+    pub(super) fn parent_pid(pid: u32) -> Option<u32> {
+        #[cfg(target_os = "macos")]
+        {
+            let pid = libc::c_int::try_from(pid).ok()?;
+            // SAFETY: `proc_bsdinfo` is plain data; all-zero is a valid value.
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+            // SAFETY: the buffer is a valid, writable `proc_bsdinfo` of `size` bytes.
+            let written = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    std::ptr::addr_of_mut!(info).cast(),
+                    size,
+                )
+            };
+            (written == size).then_some(info.pbi_ppid)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Field 4 of /proc/<pid>/stat; the command name (field 2) may hold spaces.
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let rest = &stat[stat.rfind(')')? + 1..];
+            rest.split_whitespace().nth(1)?.parse().ok()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+
+    /// The executable path of `pid`.
+    pub(super) fn executable(pid: u32) -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+            let pid = libc::c_int::try_from(pid).ok()?;
+            let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
+            let len = u32::try_from(buf.len()).ok()?;
+            // SAFETY: `buf` is a valid, writable buffer of `len` bytes.
+            let written = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), len) };
+            let written = usize::try_from(written).ok().filter(|n| *n > 0)?;
+            buf.truncate(written);
+            use std::os::unix::ffi::OsStringExt;
+            Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = pid;
+            None
+        }
     }
 }
 
@@ -402,6 +649,146 @@ mod tests {
         }
     }
 
+    /// A broker that checks only the peer's user, for the wire-protocol tests that connect
+    /// from the test process itself.
+    fn start_same_user(
+        leases: Arc<SecretLeaseManager>,
+        approver: Arc<dyn AskpassApprover>,
+        session_id: SessionId,
+        lease_placeholder: &str,
+        prompt_reason: &str,
+    ) -> Result<AskpassBroker, VaultError> {
+        AskpassBroker::start_with_check(
+            leases,
+            approver,
+            session_id,
+            lease_placeholder.to_owned(),
+            prompt_reason.to_owned(),
+            PeerCheck::SameUserOnly,
+        )
+    }
+
+    fn sudo_lease(
+        secret: &str,
+    ) -> Result<(Arc<SecretLeaseManager>, SessionId, bs_proto::SecretLeaseId)> {
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put_secret("sudo_default", Zeroizing::new(secret.to_owned()))?;
+        let leases = Arc::new(SecretLeaseManager::new(store));
+        let session_id = SessionId::new_ulid();
+        let policy = SecretSinkPolicy {
+            allow_sudo_askpass: true,
+            ..SecretSinkPolicy::default()
+        };
+        let lease =
+            leases.mint_lease(&session_id, "sudo_default", policy, Duration::from_secs(60))?;
+        Ok((leases, session_id, lease))
+    }
+
+    /// Connects with `/usr/bin/nc -U`, started directly by this test process, sends the nonce,
+    /// and returns what the broker answered.
+    fn nc_exchange(socket: &Path, nonce: &str) -> Result<String> {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/usr/bin/nc")
+            .arg("-U")
+            .arg(socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(format!("{nonce}\n").as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Review-3 S-M4: the nonce alone is not enough. Only the helper executable, started by the
+    /// expected parent, below the turn root, gets the password; the agent connecting itself
+    /// (with the right nonce) gets nothing.
+    #[tokio::test]
+    async fn only_the_helper_started_by_the_expected_parent_below_the_turn_gets_the_password(
+    ) -> Result<()> {
+        let nc = Path::new("/usr/bin/nc");
+        if !nc.exists() || cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+            eprintln!("skipping: /usr/bin/nc or process data not available");
+            return Ok(());
+        }
+        let raw_pw = "sudo_pw_peer_checked_42";
+        let (leases, session_id, lease) = sudo_lease(raw_pw)?;
+        let approver: Arc<dyn AskpassApprover> = Arc::new(StaticApprover { allow: true });
+        // Here the test process plays `sudo` and `nc` plays the askpass helper.
+        let start = |rule: AskpassClientRule| {
+            AskpassBroker::start(
+                Arc::clone(&leases),
+                Arc::clone(&approver),
+                session_id.clone(),
+                lease.as_str(),
+                "sudo -A true",
+                rule,
+            )
+        };
+        let rule = AskpassClientRule {
+            helper_exe: nc.to_path_buf(),
+            parent_exe: std::env::current_exe()?,
+        };
+
+        // The agent itself connects with the right nonce: refused (wrong executable).
+        let broker = start(rule.clone())?;
+        broker.set_turn_root(std::process::id());
+        let mut direct = UnixStream::connect(broker.socket_path()).await;
+        if let Err(err) = &direct {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                eprintln!("skipping: an outer sandbox blocks Unix socket connects");
+                return Ok(());
+            }
+        }
+        let stream = direct.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+        stream
+            .write_all(format!("{}\n", broker.nonce()).as_bytes())
+            .await?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await?;
+        assert_eq!(answer, "ERR client not allowed\n");
+
+        // The turn root is not set yet on a new broker: refused.
+        let unset = start(rule.clone())?;
+        let (path, nonce) = (unset.socket_path().to_path_buf(), unset.nonce().to_owned());
+        let answer = tokio::task::spawn_blocking(move || nc_exchange(&path, &nonce)).await??;
+        assert_eq!(answer, "ERR client not allowed\n");
+
+        // The right helper, but its parent is not the expected one: refused.
+        let wrong_parent = start(AskpassClientRule::sudo_helper(nc))?;
+        wrong_parent.set_turn_root(std::process::id());
+        let (path, nonce) = (
+            wrong_parent.socket_path().to_path_buf(),
+            wrong_parent.nonce().to_owned(),
+        );
+        let answer = tokio::task::spawn_blocking(move || nc_exchange(&path, &nonce)).await??;
+        assert_eq!(answer, "ERR client not allowed\n");
+
+        // Another turn's root: refused.
+        let mut other = std::process::Command::new("/bin/sleep").arg("30").spawn()?;
+        let other_turn = start(rule.clone())?;
+        other_turn.set_turn_root(other.id());
+        let (path, nonce) = (
+            other_turn.socket_path().to_path_buf(),
+            other_turn.nonce().to_owned(),
+        );
+        let answer = tokio::task::spawn_blocking(move || nc_exchange(&path, &nonce)).await??;
+        let _ = other.kill();
+        let _ = other.wait();
+        assert_eq!(answer, "ERR client not allowed\n");
+
+        // The helper, started by the expected parent, below this turn: gets the password.
+        let (path, nonce) = (
+            broker.socket_path().to_path_buf(),
+            broker.nonce().to_owned(),
+        );
+        let answer = tokio::task::spawn_blocking(move || nc_exchange(&path, &nonce)).await??;
+        assert_eq!(answer, format!("OK {raw_pw}\n"));
+        Ok(())
+    }
+
     fn is_sandbox_connect_blocked(res: &Result<(), VaultError>) -> bool {
         matches!(res, Err(VaultError::Askpass(msg)) if msg.contains("Operation not permitted"))
     }
@@ -470,7 +857,7 @@ mod tests {
         )?;
 
         let approver: Arc<dyn AskpassApprover> = Arc::new(StaticApprover { allow: true });
-        let broker = AskpassBroker::start(
+        let broker = start_same_user(
             Arc::clone(&leases),
             Arc::clone(&approver),
             session_id.clone(),
@@ -479,11 +866,15 @@ mod tests {
         )?;
 
         let sock_str = broker.socket_path().display().to_string();
-        assert!(sock_str.starts_with("/tmp/bs-askpass-"));
         assert!(
             sock_str.len() < 104,
             "socket path exceeded SUN_LEN: {sock_str}"
         );
+        // Review-3 S-M4: the socket is in a new private directory, not directly in /tmp.
+        let dir = broker.socket_path().parent().expect("socket dir");
+        assert_ne!(dir, Path::new("/tmp"));
+        assert!(dir.starts_with(std::env::temp_dir()));
+        assert_eq!(std::fs::metadata(dir)?.permissions().mode() & 0o777, 0o700);
 
         let mode = std::fs::metadata(broker.socket_path())?
             .permissions()
@@ -582,7 +973,7 @@ mod tests {
         )?;
 
         let approver: Arc<dyn AskpassApprover> = Arc::new(StaticApprover { allow: false });
-        let broker = AskpassBroker::start(
+        let broker = start_same_user(
             Arc::clone(&leases),
             Arc::clone(&approver),
             session_id.clone(),
@@ -636,7 +1027,7 @@ mod tests {
         let lease = leases.mint_lease(&session_id, "api_only", policy, Duration::from_secs(60))?;
 
         let approver: Arc<dyn AskpassApprover> = Arc::new(StaticApprover { allow: true });
-        let broker = AskpassBroker::start(
+        let broker = start_same_user(
             Arc::clone(&leases),
             Arc::clone(&approver),
             session_id.clone(),
