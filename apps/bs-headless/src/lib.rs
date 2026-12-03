@@ -573,4 +573,106 @@ net = ["api.example.com"]
         ));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn unpair_removes_the_peer_and_closes_its_live_connection() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let runtime =
+            Arc::new(HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?);
+        let admin_id =
+            DeviceIdentity::generate(NodeId::new("client_lost_phone"), PeerRole::AdminClient)?;
+        let admin_rec = PairedPeerRecord {
+            peer_id: admin_id.peer_id().clone(),
+            role: PeerRole::AdminClient,
+            ed25519_pubkey_hex: admin_id.ed25519_pubkey_hex(),
+            cert_sha256_hex: admin_id.cert_sha256_hex().to_owned(),
+            last_endpoint: None,
+            paired_at_ms: 0,
+        };
+        runtime
+            .peers_registry()
+            .upsert_and_cache(&admin_rec)
+            .await?;
+        let client_reg = Arc::new(bs_federation::PairedPeersRegistry::from_records([
+            PairedPeerRecord {
+                peer_id: runtime.identity().peer_id().clone(),
+                role: PeerRole::PeerNode,
+                ed25519_pubkey_hex: runtime.identity().ed25519_pubkey_hex(),
+                cert_sha256_hex: runtime.identity().cert_sha256_hex().to_owned(),
+                last_endpoint: None,
+                paired_at_ms: 0,
+            },
+        ]));
+
+        let (srv_io, cli_io) = tokio::io::duplex(65536);
+        let rt = Arc::clone(&runtime);
+        let server = tokio::spawn(async move {
+            let mut conn =
+                accept_mtls(srv_io, rt.identity(), Arc::clone(rt.peers_registry())).await?;
+            rt.serve_peer_connection(&mut conn).await
+        });
+        let mut cli = connect_mtls(
+            cli_io,
+            &admin_id,
+            Arc::clone(&client_reg),
+            Some(runtime.identity().peer_id()),
+        )
+        .await?;
+        cli.negotiate_hello(admin_id.peer_id(), PeerRole::AdminClient)
+            .await?;
+        cli.send(&PeerRpcMessage::NodeStatusReq).await?;
+        assert!(matches!(
+            cli.recv().await?,
+            Some(PeerRpcMessage::NodeStatusResp(_))
+        ));
+
+        // Unpair through the admin socket handler, as `bot-swarm-daemon unpair` does.
+        let resp = dispatch_admin_request(
+            AdminRequest::Unpair {
+                peer_id: "client_lost_phone".to_owned(),
+            },
+            &runtime,
+        )
+        .await;
+        assert_eq!(
+            resp,
+            AdminResponse::Unpaired {
+                peer_id: "client_lost_phone".to_owned(),
+                removed: true,
+            }
+        );
+
+        // The live connection is closed by the node without any further request.
+        tokio::time::timeout(Duration::from_secs(5), server).await???;
+        let next = tokio::time::timeout(Duration::from_secs(5), cli.recv()).await?;
+        assert!(!matches!(next, Ok(Some(_))), "connection must be closed");
+
+        assert!(runtime.peers_store().list_peers().await?.is_empty());
+        assert!(runtime
+            .peers_registry()
+            .lookup_by_peer_id(admin_id.peer_id())
+            .is_none());
+
+        // New connections fail at the TLS handshake.
+        let (srv_io, cli_io) = tokio::io::duplex(65536);
+        let (srv, cli) = tokio::join!(
+            accept_mtls(
+                srv_io,
+                runtime.identity(),
+                Arc::clone(runtime.peers_registry())
+            ),
+            connect_mtls(
+                cli_io,
+                &admin_id,
+                client_reg,
+                Some(runtime.identity().peer_id())
+            )
+        );
+        assert!(srv.is_err());
+        assert!(cli.is_err() || srv.is_err());
+
+        // Unpairing again reports that nothing was removed.
+        assert!(!runtime.unpair_peer(admin_id.peer_id()).await?);
+        Ok(())
+    }
 }

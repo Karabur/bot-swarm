@@ -3,7 +3,8 @@
 use crate::daemon::{HeadlessNodeRuntime, NodeStatusReport};
 use crate::sandbox_cmd::HEADLESS_CLI_ACTOR;
 use anyhow::{Context, Result};
-use bs_federation::PeerRole;
+use bs_federation::{PairedPeerRecord, PeerRole};
+use bs_proto::NodeId;
 use bs_runtime::integrations::{self, IntegrationsView};
 use bs_runtime::secret_admin::{self, BotSecretInput, BotSecretView};
 use bs_runtime::{ProviderError, ProviderId, ProviderStatus, SignInMethod};
@@ -14,6 +15,7 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
@@ -42,6 +44,12 @@ pub enum AdminRequest {
     },
     Unseal {
         passphrase: String,
+    },
+    /// Lists the paired peers.
+    ListPeers,
+    /// Removes a paired peer and closes its live connections.
+    Unpair {
+        peer_id: String,
     },
     Pause,
     Resume,
@@ -139,6 +147,13 @@ pub enum AdminResponse {
         uri: String,
         banner: String,
         expires_at_ms: i64,
+    },
+    Peers {
+        peers: Vec<PairedPeerRecord>,
+    },
+    Unpaired {
+        peer_id: String,
+        removed: bool,
     },
     Unseal {
         ok: bool,
@@ -278,6 +293,28 @@ pub async fn dispatch_admin_request(
                     ok: false,
                     lock_state,
                     error: Some(err.to_string()),
+                },
+            }
+        }
+        AdminRequest::ListPeers => match runtime.list_paired_peers().await {
+            Ok(peers) => AdminResponse::Peers { peers },
+            Err(err) => AdminResponse::Error {
+                message: format!("{err:#}"),
+            },
+        },
+        AdminRequest::Unpair { peer_id } => {
+            let id = match NodeId::from_str(&peer_id) {
+                Ok(id) => id,
+                Err(err) => {
+                    return AdminResponse::Error {
+                        message: format!("invalid peer id `{peer_id}`: {err}"),
+                    }
+                }
+            };
+            match runtime.unpair_peer(&id).await {
+                Ok(removed) => AdminResponse::Unpaired { peer_id, removed },
+                Err(err) => AdminResponse::Error {
+                    message: format!("{err:#}"),
                 },
             }
         }

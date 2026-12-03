@@ -10,11 +10,13 @@ use crate::logging::init_headless_logging;
 use crate::provider_cli;
 use crate::systemd::{default_systemd_unit_path, write_systemd_unit_file};
 use anyhow::{bail, Context, Result};
-use bs_federation::PeerRole;
-use bs_storage::AppPaths;
+use bs_federation::{PairedPeersStore, PeerRole};
+use bs_proto::NodeId;
+use bs_storage::{AppPaths, StorageDb};
 use bs_vault::EncryptedFileVault;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +58,10 @@ pub enum HeadlessCommand {
     Status(StatusArgs),
     /// Mint a 1-time 5-minute pairing URI and terminal ASCII banner.
     Pair(PairArgs),
+    /// List the paired devices and nodes this node trusts.
+    Peers(StatusArgs),
+    /// Unpair a device or node: it can no longer connect, and its open connections close.
+    Unpair(UnpairArgs),
     /// Initialize a new Argon2id + XChaCha20Poly1305 encrypted disk vault.
     InitVault(VaultPassphraseArgs),
     /// Remotely/locally unseal a running daemon's encrypted vault via admin.sock.
@@ -182,6 +188,15 @@ pub struct PairArgs {
     /// Intended role of the peer being paired (`peer-node` or `admin-client`).
     #[arg(long, value_enum, default_value = "peer-node")]
     pub role: CliPeerRole,
+}
+
+#[derive(Debug, Args)]
+pub struct UnpairArgs {
+    /// Override Bot Swarm home directory.
+    #[arg(long)]
+    pub home: Option<PathBuf>,
+    /// Node id of the peer to unpair (see `bot-swarm-daemon peers`).
+    pub peer_id: String,
 }
 
 #[derive(Debug, Args)]
@@ -346,6 +361,59 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
                 other => bail!("unexpected admin pair response: {other:?}"),
             }
         }
+        HeadlessCommand::Peers(args) => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            let sock_path = admin_socket_path(&AppPaths::new(&home));
+            let peers = match query_admin_uds(&sock_path, &AdminRequest::ListPeers).await {
+                Ok(AdminResponse::Peers { peers }) => peers,
+                Ok(AdminResponse::Error { message }) => bail!("admin error: {message}"),
+                Ok(other) => bail!("unexpected admin response: {other:?}"),
+                Err(_) => offline_peers_store(&home).await?.list_peers().await?,
+            };
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&peers)?);
+            } else if peers.is_empty() {
+                println!("No paired peers.");
+            } else {
+                for peer in peers {
+                    println!(
+                        "{}  role={}  cert={}  last_endpoint={}",
+                        peer.peer_id,
+                        peer.role,
+                        peer.cert_sha256_hex,
+                        peer.last_endpoint.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            Ok(())
+        }
+        HeadlessCommand::Unpair(args) => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            let sock_path = admin_socket_path(&AppPaths::new(&home));
+            let request = AdminRequest::Unpair {
+                peer_id: args.peer_id.clone(),
+            };
+            let removed = match query_admin_uds(&sock_path, &request).await {
+                Ok(AdminResponse::Unpaired { removed, .. }) => removed,
+                Ok(AdminResponse::Error { message }) => bail!("admin unpair error: {message}"),
+                Ok(other) => bail!("unexpected admin response: {other:?}"),
+                // The daemon is not running: no live connections, so edit state.db directly.
+                Err(_) => {
+                    let peer_id = NodeId::from_str(&args.peer_id)
+                        .with_context(|| format!("invalid peer id `{}`", args.peer_id))?;
+                    offline_peers_store(&home)
+                        .await?
+                        .remove_peer(&peer_id)
+                        .await?
+                }
+            };
+            if removed {
+                println!("Unpaired {}.", args.peer_id);
+                Ok(())
+            } else {
+                bail!("`{}` is not a paired peer", args.peer_id)
+            }
+        }
         HeadlessCommand::InitVault(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
             let passphrase = read_passphrase(args.passphrase)?;
@@ -496,6 +564,22 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     send_admin_request(stream, req).await
+}
+
+/// Opens `paired_peers` in `state.db` directly, for when the daemon is not running.
+async fn offline_peers_store(home: &Path) -> Result<PairedPeersStore> {
+    let paths = AppPaths::new(home);
+    let db_path = paths.state_db_path();
+    if !db_path.exists() {
+        bail!(
+            "no node state at {} (the daemon has never run here)",
+            db_path.display()
+        );
+    }
+    let db = StorageDb::open_and_migrate(&db_path)
+        .await
+        .with_context(|| format!("failed to open {}", db_path.display()))?;
+    Ok(PairedPeersStore::new(db))
 }
 
 fn read_passphrase(explicit: Option<String>) -> Result<String> {

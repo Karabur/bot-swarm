@@ -54,6 +54,24 @@ issued, that is less than 5 minutes old, and that was not used before.
    a paired node id or certificate with a different key is refused.
 3. Scan the printed `bspair://` URI in the mobile app, or paste it.
 
+## Unpair a device
+
+List the paired devices and nodes, then unpair the one you no longer trust (a lost phone, a
+sold machine):
+
+```sh
+bot-swarm-daemon peers
+bot-swarm-daemon unpair <peer_id>
+```
+
+The node removes the peer from `paired_peers` and from the certificate pin cache, and closes the
+peer's open connections at once. New connections from it fail at the TLS handshake. If the daemon
+is not running, `unpair` edits `state.db` directly.
+
+There is no key rotation yet. To give a device a new key, unpair it, reset its identity, and pair
+it again with a new ticket. If a node loses its identity file, it gets a new node id; unpair the
+old id on each peer and pair again.
+
 ## Remote tasks and merges
 
 - A task that a remote client spins off goes into the node's `SessionScheduler`. The node's

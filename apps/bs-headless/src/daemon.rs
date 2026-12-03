@@ -232,6 +232,8 @@ pub struct HeadlessNodeRuntime {
     lan_backend: Mutex<Option<Arc<dyn LanDiscoveryBackend>>>,
     /// Gossip driver, created on first need.
     gossip: Mutex<Option<Arc<FederationGossip>>>,
+    /// Announces unpaired peers so their live connections close (`review-3 F13`).
+    peer_revocations: broadcast::Sender<NodeId>,
 }
 
 impl std::fmt::Debug for HeadlessNodeRuntime {
@@ -479,6 +481,7 @@ impl HeadlessNodeRuntime {
             federation_services: Mutex::new(FederationServices::default()),
             lan_backend: Mutex::new(None),
             gossip: Mutex::new(None),
+            peer_revocations: broadcast::channel(64).0,
         })
     }
 
@@ -720,6 +723,51 @@ impl HeadlessNodeRuntime {
     pub fn issue_pairing_ticket(&self, host: &str, port: u16, role: PeerRole) -> PairingTicket {
         self.ticket_store
             .issue(host, port, role, &self.identity, current_unix_ms())
+    }
+
+    /// Lists the paired peers (devices and nodes this node trusts), ordered by id.
+    pub async fn list_paired_peers(&self) -> Result<Vec<PairedPeerRecord>> {
+        self.peers_store
+            .list_peers()
+            .await
+            .context("failed to list paired_peers")
+    }
+
+    /// Unpairs `peer_id`: removes it from `paired_peers` and the certificate pin cache, so new
+    /// connections fail at the TLS handshake, and closes its live RPC connections. Returns `false`
+    /// if the peer was not paired.
+    pub async fn unpair_peer(&self, peer_id: &NodeId) -> Result<bool> {
+        let removed = self
+            .peers_registry
+            .remove_and_uncache(peer_id)
+            .await
+            .with_context(|| format!("failed to unpair `{peer_id}`"))?;
+        // No receivers just means no live connection.
+        let _ = self.peer_revocations.send(peer_id.clone());
+        if removed {
+            info!(peer_id = %peer_id, "unpaired peer and closed its connections");
+        }
+        Ok(removed)
+    }
+
+    /// `true` while `peer` is still pinned with the same certificate.
+    fn is_still_paired(&self, peer: &PairedPeerRecord) -> bool {
+        self.peers_registry
+            .lookup_by_cert_sha256(&peer.cert_sha256_hex)
+            .is_some_and(|rec| rec.peer_id == peer.peer_id)
+    }
+
+    /// Decides whether a revocation notice ends `peer`'s connection.
+    fn revocation_ends(
+        &self,
+        peer: &PairedPeerRecord,
+        notice: std::result::Result<NodeId, broadcast::error::RecvError>,
+    ) -> bool {
+        match notice {
+            Ok(revoked) => revoked == peer.peer_id,
+            Err(broadcast::error::RecvError::Lagged(_)) => !self.is_still_paired(peer),
+            Err(broadcast::error::RecvError::Closed) => true,
+        }
     }
 
     /// Collects a point-in-time [`NodeStatusReport`] for CLI and admin IPC callers.
@@ -1529,13 +1577,25 @@ impl HeadlessNodeRuntime {
         conn.negotiate_hello(self.identity.peer_id(), self.identity.role())
             .await?;
         let peer = conn.peer().clone();
+        let mut revocations = self.peer_revocations.subscribe();
 
         let mut world_rx: Option<broadcast::Receiver<bs_proto::WorldDelta>> = None;
 
         loop {
+            // Also covers an unpair that happened before this connection subscribed.
+            if !self.is_still_paired(&peer) {
+                info!(peer_id = %peer.peer_id, "peer was unpaired; closing its connection");
+                break;
+            }
             if let Some(ref mut rx) = world_rx {
                 tokio::select! {
                     _ = self.shutdown.cancelled() => break,
+                    notice = revocations.recv() => {
+                        if self.revocation_ends(&peer, notice) {
+                            info!(peer_id = %peer.peer_id, "peer was unpaired; closing its connection");
+                            break;
+                        }
+                    }
                     incoming = conn.recv() => {
                         let Some(msg) = incoming? else {
                             break;
@@ -1576,6 +1636,12 @@ impl HeadlessNodeRuntime {
             } else {
                 tokio::select! {
                     _ = self.shutdown.cancelled() => break,
+                    notice = revocations.recv() => {
+                        if self.revocation_ends(&peer, notice) {
+                            info!(peer_id = %peer.peer_id, "peer was unpaired; closing its connection");
+                            break;
+                        }
+                    }
                     incoming = conn.recv() => {
                         let Some(msg) = incoming? else {
                             break;
