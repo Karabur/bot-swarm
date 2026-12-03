@@ -127,6 +127,16 @@ impl IpcCaller {
         matches!(self, Self::Core | Self::TrustedWindow { .. })
     }
 
+    /// May roll back a package, retire a local override, or save any plugin's settings
+    /// (review-3 U7): Bot Swarm's own UI only. These change packages that were already
+    /// approved, so a third-party skin or an unknown window is refused.
+    pub fn may_manage_installed_packages(&self) -> bool {
+        matches!(
+            self,
+            Self::Core | Self::TrustedWindow { .. } | Self::FirstPartySkin { .. }
+        )
+    }
+
     /// Stable actor string recorded in `audit_logs` / `trusted_config_hashes`.
     pub fn audit_actor(&self) -> String {
         match self {
@@ -1941,11 +1951,74 @@ pub async fn plugin_get_settings_impl(
     })
 }
 
+/// Saves plugin settings as Core.
 pub async fn plugin_save_settings_impl(
     state: &DesktopHostState,
     plugin_id: String,
     values: BTreeMap<String, serde_json::Value>,
 ) -> Result<()> {
+    plugin_save_settings_as(state, &IpcCaller::Core, plugin_id, values).await
+}
+
+/// Refuses `caller` with an audit row when `allowed` is false (review-3 U7).
+async fn guard_package_change(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    allowed: bool,
+    action_kind: &str,
+    target: &str,
+) -> Result<()> {
+    if allowed {
+        return Ok(());
+    }
+    audit_best_effort(
+        state,
+        caller.audit_actor(),
+        action_kind,
+        target.to_owned(),
+        "deny",
+        serde_json::json!({ "reason": "caller is not Bot Swarm's own UI" }),
+    )
+    .await;
+    Err(DesktopError::UntrustedWindowCaller {
+        label: caller.audit_actor(),
+    })
+}
+
+/// Saves plugin settings on behalf of `caller` (review-3 U7).
+///
+/// Bot Swarm's own UI may save any plugin's settings; a third-party skin only its own. Only
+/// keys the package declares under `[settings]` are accepted. Every save is audited with the
+/// caller.
+pub async fn plugin_save_settings_as(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    plugin_id: String,
+    values: BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    let own_settings =
+        matches!(caller, IpcCaller::ThirdPartySkin { skin_id } if *skin_id == plugin_id);
+    guard_package_change(
+        state,
+        caller,
+        caller.may_manage_installed_packages() || own_settings,
+        "plugin.save_settings",
+        &plugin_id,
+    )
+    .await?;
+    let pkg = state
+        .overlay
+        .resolve(&plugin_id)?
+        .ok_or_else(|| DesktopError::NotFound(format!("package `{plugin_id}`")))?;
+    if let Some(unknown) = values
+        .keys()
+        .find(|k| !pkg.manifest.settings.contains_key(*k))
+    {
+        return Err(DesktopError::InvalidArgument(format!(
+            "package `{plugin_id}` declares no setting `{unknown}`"
+        )));
+    }
+    let keys: Vec<String> = values.keys().cloned().collect();
     let now_ms = now_ms_i64();
     for (key, value) in values {
         state
@@ -1959,6 +2032,15 @@ pub async fn plugin_save_settings_impl(
             })
             .await?;
     }
+    audit_best_effort(
+        state,
+        caller.audit_actor(),
+        "plugin.save_settings",
+        plugin_id,
+        "allow",
+        serde_json::json!({ "keys": keys }),
+    )
+    .await;
     Ok(())
 }
 
@@ -2334,11 +2416,39 @@ pub async fn package_export_zip_as(
     }
 }
 
+/// Rolls a package back to its latest snapshot as Core.
 pub async fn package_rollback_impl(
     state: &DesktopHostState,
     package_id: &str,
 ) -> Result<PackageRollbackView> {
+    package_rollback_as(state, &IpcCaller::Core, package_id).await
+}
+
+/// Rolls a package back on behalf of `caller`: Bot Swarm's own UI only, audited with the
+/// caller (review-3 U7).
+pub async fn package_rollback_as(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    package_id: &str,
+) -> Result<PackageRollbackView> {
+    guard_package_change(
+        state,
+        caller,
+        caller.may_manage_installed_packages(),
+        "package.rollback",
+        package_id,
+    )
+    .await?;
     let snap = state.snapshots.rollback_latest(package_id).await?;
+    audit_best_effort(
+        state,
+        caller.audit_actor(),
+        "package.rollback",
+        package_id.to_owned(),
+        "allow",
+        serde_json::json!({ "snapshot_id": snap.snapshot_id }),
+    )
+    .await;
     Ok(PackageRollbackView {
         package_id: snap.package_id,
         snapshot_id: snap.snapshot_id,
@@ -2346,8 +2456,39 @@ pub async fn package_rollback_impl(
     })
 }
 
-pub fn package_graduate_override_impl(state: &DesktopHostState, package_id: &str) -> Result<()> {
+/// Retires a local override as Core.
+pub async fn package_graduate_override_impl(
+    state: &DesktopHostState,
+    package_id: &str,
+) -> Result<()> {
+    package_graduate_override_as(state, &IpcCaller::Core, package_id).await
+}
+
+/// Retires a local override on behalf of `caller`: Bot Swarm's own UI only, audited with the
+/// caller (review-3 U7).
+pub async fn package_graduate_override_as(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    package_id: &str,
+) -> Result<()> {
+    guard_package_change(
+        state,
+        caller,
+        caller.may_manage_installed_packages(),
+        "package.graduate_override",
+        package_id,
+    )
+    .await?;
     retire_local_override(&state.overlay, package_id)?;
+    audit_best_effort(
+        state,
+        caller.audit_actor(),
+        "package.graduate_override",
+        package_id.to_owned(),
+        "allow",
+        serde_json::json!({}),
+    )
+    .await;
     Ok(())
 }
 
@@ -2830,13 +2971,16 @@ pub async fn plugin_get_settings(
     plugin_get_settings_impl(state.inner(), plugin_id).await
 }
 
+/// Saves plugin settings; a third-party skin may save only its own (review-3 U7).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn plugin_save_settings(
+    window: WebviewWindow,
     state: State<'_, DesktopHostState>,
     plugin_id: String,
     values: BTreeMap<String, serde_json::Value>,
 ) -> Result<()> {
-    plugin_save_settings_impl(state.inner(), plugin_id, values).await
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    plugin_save_settings_as(state.inner(), &caller, plugin_id, values).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2939,13 +3083,16 @@ pub async fn package_export_zip(
     package_export_zip_as(state.inner(), &caller, &package_id, out.as_deref()).await
 }
 
+/// Rolls a package back to its latest snapshot (Bot Swarm's own UI only, review-3 U7).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn package_rollback(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, DesktopHostState>,
     package_id: String,
 ) -> Result<PackageRollbackView> {
-    let res = package_rollback_impl(state.inner(), &package_id).await?;
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    let res = package_rollback_as(state.inner(), &caller, &package_id).await?;
     if state.active_skin_id() == package_id {
         let manifest = state.resolve_skin_manifest(&package_id)?;
         let _ =
@@ -2954,12 +3101,15 @@ pub async fn package_rollback(
     Ok(res)
 }
 
+/// Retires a local override (Bot Swarm's own UI only, review-3 U7).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn package_graduate_override(
+    window: WebviewWindow,
     state: State<'_, DesktopHostState>,
     package_id: String,
 ) -> Result<()> {
-    package_graduate_override_impl(state.inner(), &package_id)
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    package_graduate_override_as(state.inner(), &caller, &package_id).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

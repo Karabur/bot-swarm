@@ -388,6 +388,7 @@ export class SkinSdkClient {
     );
   }
 
+  /** Saves plugin settings. A third-party skin may save only its own declared settings. */
   plugin_save_settings(args: {
     plugin_id: string;
     values: Record<string, unknown>;
@@ -434,11 +435,15 @@ export class SkinSdkClient {
     return this.transport.invoke<PackageExportResult>("package_export_zip", args);
   }
 
-  /** Restores the package's latest snapshot. Fails when it has none (`has_snapshots`). */
+  /**
+   * Restores the package's latest snapshot. Fails when it has none (`has_snapshots`). Only
+   * Bot Swarm's own UI may call it; a third-party skin is refused.
+   */
   package_rollback(args: { package_id: string }): Promise<PackageRollbackResult> {
     return this.transport.invoke<PackageRollbackResult>("package_rollback", args);
   }
 
+  /** Removes a local override (Bot Swarm's own UI only; a third-party skin is refused). */
   package_graduate_override(args: { package_id: string }): Promise<void> {
     return this.transport.invoke<void>("package_graduate_override", args);
   }

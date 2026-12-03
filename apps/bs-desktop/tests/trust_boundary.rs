@@ -7,9 +7,10 @@ use anyhow::Result;
 use bs_desktop::ipc_commands::{
     approval_list_pending_impl, approval_resolve_impl, audit_log_query_impl, bot_save_workspace_as,
     catalog_list_impl, classify_ipc_caller, config_trust_list_pending_impl,
-    config_trust_resolve_impl, desktop_workflow_dirs, package_export_zip_as, package_import_git_as,
-    package_import_zip_as, project_save_manifest_as, skin_activate_impl, AuditLogQueryInput,
-    ConfigTrustDecisionInput, ConfigTrustKind, IpcCaller, PackageImportOutcome,
+    config_trust_resolve_impl, desktop_workflow_dirs, package_export_zip_as,
+    package_graduate_override_as, package_import_git_as, package_import_zip_as,
+    package_rollback_as, plugin_save_settings_as, project_save_manifest_as, skin_activate_impl,
+    AuditLogQueryInput, ConfigTrustDecisionInput, ConfigTrustKind, IpcCaller, PackageImportOutcome,
     PackageImportSource, WORKFLOWS_CATALOG_ID,
 };
 use bs_desktop::state::{AckTestExecutor, DesktopHostState, DEFAULT_SKIN_ID};
@@ -469,6 +470,120 @@ async fn skin_package_imports_become_change_requests_and_install_only_after_appr
         .packages_installed_dir()
         .join("bundled.skin-classic-dashboard")
         .exists());
+    Ok(())
+}
+
+/// Rollback, override retirement and plugin settings are refused for third-party skins and
+/// audited with the caller (review-3 U7).
+#[tokio::test]
+async fn package_rollback_graduate_and_settings_are_limited_to_bot_swarm_ui() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (state, paths) = new_state(&tmp).await?;
+    // A local override of the bundled default skin, with one snapshot.
+    let local = paths.packages_local_dir().join(DEFAULT_SKIN_ID);
+    write_skin(&local, DEFAULT_SKIN_ID, "<html>local v1</html>")?;
+    state.snapshots.create_snapshot(DEFAULT_SKIN_ID).await?;
+    fs::write(local.join("index.html"), "<html>local v2</html>")?;
+    // A third-party skin that declares one setting.
+    let glow = paths.packages_installed_dir().join("acme.glow");
+    write_skin(&glow, "acme.glow", "<html>glow</html>")?;
+    fs::write(
+        glow.join("manifest.toml"),
+        "id = \"acme.glow\"\nname = \"Glow\"\nkind = \"skin\"\nversion = \"1.0.0\"\napi_version = 1\nentry = \"index.html\"\n\n[settings.tint]\ntype = \"string\"\ndefault = \"#000000\"\n",
+    )?;
+
+    let neon = third_party();
+    let untrusted = |res: Result<(), DesktopError>, what: &str| {
+        assert!(
+            matches!(res, Err(DesktopError::UntrustedWindowCaller { .. })),
+            "{what} must be refused for a third-party skin, got {res:?}"
+        );
+    };
+    untrusted(
+        package_rollback_as(&state, &neon, DEFAULT_SKIN_ID)
+            .await
+            .map(|_| ()),
+        "rollback",
+    );
+    untrusted(
+        package_graduate_override_as(&state, &neon, DEFAULT_SKIN_ID).await,
+        "graduate",
+    );
+    let mut values = std::collections::BTreeMap::new();
+    values.insert("tint".to_owned(), serde_json::json!("#ff0000"));
+    untrusted(
+        plugin_save_settings_as(&state, &neon, "acme.glow".to_owned(), values.clone()).await,
+        "another skin's settings",
+    );
+    let unknown = IpcCaller::UnknownWindow {
+        label: "popup".to_owned(),
+    };
+    untrusted(
+        package_rollback_as(&state, &unknown, DEFAULT_SKIN_ID)
+            .await
+            .map(|_| ()),
+        "rollback from an unknown window",
+    );
+    // Nothing changed.
+    assert_eq!(
+        fs::read_to_string(local.join("index.html"))?,
+        "<html>local v2</html>"
+    );
+    let denied = state.db.audit().list_audit_logs(None, None).await?;
+    let denied: Vec<_> = denied.iter().filter(|r| r.decision == "deny").collect();
+    for (action, actor) in [
+        ("package.rollback", "untrusted_skin:acme.neon"),
+        ("package.graduate_override", "untrusted_skin:acme.neon"),
+        ("plugin.save_settings", "untrusted_skin:acme.neon"),
+        ("package.rollback", "window:popup"),
+    ] {
+        assert!(
+            denied
+                .iter()
+                .any(|r| r.action_kind == action && r.actor == actor),
+            "missing deny audit {action} by {actor}: {denied:?}"
+        );
+    }
+
+    // A third-party skin may save its own declared settings, and only those.
+    let glow_caller = IpcCaller::ThirdPartySkin {
+        skin_id: "acme.glow".to_owned(),
+    };
+    plugin_save_settings_as(&state, &glow_caller, "acme.glow".to_owned(), values.clone()).await?;
+    let mut bad = std::collections::BTreeMap::new();
+    bad.insert("not_declared".to_owned(), serde_json::json!(1));
+    assert!(matches!(
+        plugin_save_settings_as(&state, &glow_caller, "acme.glow".to_owned(), bad).await,
+        Err(DesktopError::InvalidArgument(_))
+    ));
+
+    // Bot Swarm's own skin may roll back and retire the override; both are audited.
+    let first_party = IpcCaller::FirstPartySkin {
+        skin_id: DEFAULT_SKIN_ID.to_owned(),
+    };
+    let rb = package_rollback_as(&state, &first_party, DEFAULT_SKIN_ID).await?;
+    assert_eq!(rb.package_id, DEFAULT_SKIN_ID);
+    assert_eq!(
+        fs::read_to_string(local.join("index.html"))?,
+        "<html>local v1</html>"
+    );
+    package_graduate_override_as(&state, &first_party, DEFAULT_SKIN_ID).await?;
+    assert!(!local.exists());
+    let allowed = state.db.audit().list_audit_logs(None, None).await?;
+    let actor = format!("skin:{DEFAULT_SKIN_ID}");
+    for action in ["package.rollback", "package.graduate_override"] {
+        assert!(
+            allowed
+                .iter()
+                .any(|r| r.action_kind == action && r.actor == actor && r.decision == "allow"),
+            "missing allow audit {action}"
+        );
+    }
+    assert!(allowed
+        .iter()
+        .any(|r| r.action_kind == "plugin.save_settings"
+            && r.actor == "untrusted_skin:acme.glow"
+            && r.decision == "allow"));
     Ok(())
 }
 
