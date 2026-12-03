@@ -355,6 +355,14 @@ impl ApprovalGate {
         source_label: &str,
         requested_by: &str,
     ) -> Result<ChangeSubmissionOutcome> {
+        if zip_bytes.len() > bs_plugins::MAX_ZIP_ARCHIVE_BYTES {
+            return Ok(ChangeSubmissionOutcome::ValidationFailed {
+                errors: vec![format!(
+                    "package archive exceeds {} bytes",
+                    bs_plugins::MAX_ZIP_ARCHIVE_BYTES
+                )],
+            });
+        }
         let staging_dir = StagingDir::new("bs-import")?;
         if let Err(err) = extract_zip_bytes_safely(zip_bytes, staging_dir.path()) {
             return Ok(ChangeSubmissionOutcome::ValidationFailed {

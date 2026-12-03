@@ -108,6 +108,10 @@ pub enum PluginError {
     #[error("unsafe zip entry path rejected: {0}")]
     InvalidZipPath(String),
 
+    /// Zip archive went over an extraction limit (size, entry count) or repeats an entry.
+    #[error("zip archive rejected: {0}")]
+    ZipLimit(String),
+
     /// Requested package was not found in any overlay layer.
     #[error("package not found: {0}")]
     PackageNotFound(String),

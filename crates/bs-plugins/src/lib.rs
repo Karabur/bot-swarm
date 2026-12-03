@@ -18,8 +18,9 @@ pub mod workflows;
 pub use error::{PluginError, Result};
 pub use importer::{
     clone_git_package, export_zip, extract_zip_bytes_safely, import_zip, validate_git_ref,
-    validate_git_source, validate_zip_entry_name, zip_dir_to_bytes, GIT_IMPORT_TIMEOUT,
-    MAX_GIT_PACKAGE_BYTES,
+    validate_git_source, validate_zip_entry_name, zip_dir_to_bytes, ZipLimits, GIT_IMPORT_TIMEOUT,
+    MAX_GIT_PACKAGE_BYTES, MAX_ZIP_ARCHIVE_BYTES, MAX_ZIP_ENTRIES, MAX_ZIP_ENTRY_BYTES,
+    MAX_ZIP_UNCOMPRESSED_BYTES,
 };
 pub use manifest::{
     validate_package_id, ExtensionKind, ExtensionManifest, ExtensionPermissions, PermissionDelta,

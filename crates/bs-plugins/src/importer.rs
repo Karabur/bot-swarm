@@ -120,24 +120,106 @@ pub fn extract_zip_bytes_safely(bytes: &[u8], dest_dir: &Path) -> Result<()> {
     extract_zip_reader_safely(Cursor::new(bytes), dest_dir)
 }
 
+/// Largest compressed `.zip` package archive an import accepts (64 MiB).
+pub const MAX_ZIP_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Most bytes all entries of a package archive may expand to.
+pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Most bytes one entry of a package archive may expand to.
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Most entries (files and directories) a package archive may hold.
+pub const MAX_ZIP_ENTRIES: usize = 10_000;
+
+/// Extraction limits for a `.zip` package archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZipLimits {
+    /// Most bytes all entries together may expand to.
+    pub max_total_bytes: u64,
+    /// Most bytes one entry may expand to.
+    pub max_entry_bytes: u64,
+    /// Most entries the archive may hold.
+    pub max_entries: usize,
+}
+
+impl Default for ZipLimits {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: MAX_ZIP_UNCOMPRESSED_BYTES,
+            max_entry_bytes: MAX_ZIP_ENTRY_BYTES,
+            max_entries: MAX_ZIP_ENTRIES,
+        }
+    }
+}
+
 fn extract_zip_reader_safely<R: Read + Seek>(reader: R, dest_dir: &Path) -> Result<()> {
+    extract_zip_reader_with_limits(reader, dest_dir, ZipLimits::default())
+}
+
+/// Extracts `reader` into `dest_dir` with `limits`.
+///
+/// Every entry path is checked before anything is written (zip-slip, absolute paths,
+/// duplicate names after normalization). Entries are streamed to disk, and the bytes are
+/// counted as they are written, so a forged `size` in the archive header cannot get past
+/// the per-entry or total budget.
+fn extract_zip_reader_with_limits<R: Read + Seek>(
+    reader: R,
+    dest_dir: &Path,
+    limits: ZipLimits,
+) -> Result<()> {
     let mut archive = ZipArchive::new(reader)?;
+    if archive.len() > limits.max_entries {
+        return Err(PluginError::ZipLimit(format!(
+            "the archive has {} entries; the limit is {}",
+            archive.len(),
+            limits.max_entries
+        )));
+    }
     fs::create_dir_all(dest_dir)?;
 
-    // First pass: validate EVERY entry path before writing anything to disk.
+    // First pass: validate EVERY entry path and the declared sizes before writing anything.
+    let mut seen_files = std::collections::HashSet::new();
+    let mut seen_dirs = std::collections::HashSet::new();
+    let mut declared_total: u64 = 0;
     for idx in 0..archive.len() {
         let entry = archive.by_index(idx)?;
         let name = entry.name().to_owned();
         if entry.is_dir() {
             let trimmed = name.trim_end_matches('/');
             if !trimmed.is_empty() {
-                validate_zip_entry_name(trimmed)?;
+                seen_dirs.insert(validate_zip_entry_name(trimmed)?);
             }
-        } else {
-            validate_zip_entry_name(&name)?;
+            continue;
+        }
+        let rel = validate_zip_entry_name(&name)?;
+        if entry.size() > limits.max_entry_bytes {
+            return Err(PluginError::ZipLimit(format!(
+                "entry `{name}` expands to more than {} bytes",
+                limits.max_entry_bytes
+            )));
+        }
+        declared_total = declared_total.saturating_add(entry.size());
+        if declared_total > limits.max_total_bytes {
+            return Err(PluginError::ZipLimit(format!(
+                "the archive expands to more than {} bytes",
+                limits.max_total_bytes
+            )));
+        }
+        if !seen_files.insert(rel) {
+            return Err(PluginError::ZipLimit(format!(
+                "entry `{name}` appears more than once"
+            )));
         }
     }
+    if let Some(clash) = seen_files.iter().find(|f| seen_dirs.contains(*f)) {
+        return Err(PluginError::ZipLimit(format!(
+            "`{}` is both a file and a directory",
+            clash.display()
+        )));
+    }
 
+    let mut written_total: u64 = 0;
     for idx in 0..archive.len() {
         let mut entry = archive.by_index(idx)?;
         let name = entry.name().to_owned();
@@ -154,9 +236,34 @@ fn extract_zip_reader_safely<R: Read + Seek>(reader: R, dest_dir: &Path) -> Resu
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
-        fs::write(&out_path, &buf)?;
+        let entry_budget = limits
+            .max_entry_bytes
+            .min(limits.max_total_bytes.saturating_sub(written_total));
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)?;
+        // Read one byte past the budget so going over it is seen, not silently truncated.
+        let copied = std::io::copy(
+            &mut (&mut entry).take(entry_budget.saturating_add(1)),
+            &mut out,
+        )?;
+        if copied > entry_budget {
+            drop(out);
+            let _ = fs::remove_file(&out_path);
+            return Err(PluginError::ZipLimit(if copied > limits.max_entry_bytes {
+                format!(
+                    "entry `{name}` expands to more than {} bytes",
+                    limits.max_entry_bytes
+                )
+            } else {
+                format!(
+                    "the archive expands to more than {} bytes",
+                    limits.max_total_bytes
+                )
+            }));
+        }
+        written_total = written_total.saturating_add(copied);
     }
 
     Ok(())
@@ -448,6 +555,112 @@ mod tests {
             fs::read_to_string(installed.join("shared-skin/index.html"))?,
             "<h1>Hi</h1>"
         );
+        Ok(())
+    }
+
+    fn zip_with(entries: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for (name, data) in entries {
+                zw.start_file(*name, opts)?;
+                zw.write_all(data)?;
+            }
+            zw.finish()?;
+        }
+        Ok(cursor.into_inner())
+    }
+
+    fn small_limits() -> ZipLimits {
+        ZipLimits {
+            max_total_bytes: 3_000,
+            max_entry_bytes: 2_000,
+            max_entries: 4,
+        }
+    }
+
+    #[test]
+    fn zip_bomb_entry_over_the_entry_cap_is_rejected() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let big = vec![0u8; 5_000];
+        let bytes = zip_with(&[("manifest.toml", b"x"), ("big.bin", &big)])?;
+        let err = extract_zip_reader_with_limits(Cursor::new(bytes), tmp.path(), small_limits());
+        assert!(matches!(err, Err(PluginError::ZipLimit(_))), "{err:?}");
+        assert!(!tmp.path().join("big.bin").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn zip_total_budget_entry_count_and_duplicates_are_enforced() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let chunk = vec![7u8; 1_500];
+        let bytes = zip_with(&[("a", &chunk), ("b", &chunk), ("c", &chunk)])?;
+        let err = extract_zip_reader_with_limits(
+            Cursor::new(bytes),
+            &tmp.path().join("t"),
+            small_limits(),
+        );
+        assert!(
+            matches!(err, Err(PluginError::ZipLimit(_))),
+            "total: {err:?}"
+        );
+
+        let bytes = zip_with(&[
+            ("a", b"1"),
+            ("b", b"1"),
+            ("c", b"1"),
+            ("d", b"1"),
+            ("e", b"1"),
+        ])?;
+        let err = extract_zip_reader_with_limits(
+            Cursor::new(bytes),
+            &tmp.path().join("n"),
+            small_limits(),
+        );
+        assert!(
+            matches!(err, Err(PluginError::ZipLimit(_))),
+            "count: {err:?}"
+        );
+
+        let bytes = zip_with(&[("manifest.toml", b"one"), ("./manifest.toml", b"two")])?;
+        let err = extract_zip_bytes_safely(&bytes, &tmp.path().join("d"));
+        assert!(matches!(err, Err(PluginError::ZipLimit(_))), "dup: {err:?}");
+        Ok(())
+    }
+
+    /// Rewrites the uncompressed-size field of every local and central header to `size`.
+    fn forge_uncompressed_size(bytes: &mut [u8], size: u32) {
+        let mut i = 0;
+        while i + 4 <= bytes.len() {
+            let sig = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+            let field = match sig {
+                0x0403_4b50 => Some(i + 22),
+                0x0201_4b50 => Some(i + 24),
+                _ => None,
+            };
+            if let Some(at) = field {
+                if at + 4 <= bytes.len() {
+                    bytes[at..at + 4].copy_from_slice(&size.to_le_bytes());
+                }
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn forged_entry_size_does_not_get_past_the_counting_reader() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let big = vec![0u8; 50_000];
+        let mut bytes = zip_with(&[("big.bin", &big)])?;
+        forge_uncompressed_size(&mut bytes, 10);
+        let dest = tmp.path().join("f");
+        let err = extract_zip_reader_with_limits(Cursor::new(bytes), &dest, small_limits());
+        assert!(err.is_err(), "a forged size must not extract: {err:?}");
+        let written = fs::metadata(dest.join("big.bin"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(written <= small_limits().max_entry_bytes, "{written}");
         Ok(())
     }
 

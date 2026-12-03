@@ -38,6 +38,7 @@ use bs_storage::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
@@ -80,7 +81,7 @@ pub const MAIN_SKIN_WINDOW_LABEL: &str = "main-skin";
 pub const WORKFLOWS_CATALOG_ID: &str = "workflows";
 
 /// Largest `.zip` package accepted by `package_import_zip` (64 MiB).
-pub const MAX_PACKAGE_IMPORT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_PACKAGE_IMPORT_BYTES: usize = bs_plugins::MAX_ZIP_ARCHIVE_BYTES;
 
 /// **Mandatory Security Boundary (`SEC-S3`):** Only the Core-owned `"core-audit"` window may page
 /// the audit log.
@@ -2202,32 +2203,24 @@ pub async fn package_import_zip_as(
     caller: &IpcCaller,
     source: PackageImportSource,
 ) -> Result<PackageImportOutcome> {
-    if caller.may_install_packages_directly() {
-        let bytes = match source {
-            PackageImportSource::Path(path) => fs::read(&path)?,
-            PackageImportSource::Bytes { bytes, .. } => bytes,
-        };
-        return package_import_direct(state, caller, &bytes).await;
-    }
-
     let (label, bytes) = match source {
         PackageImportSource::Path(path) => {
             let label = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "package.zip".to_owned());
-            let meta = fs::metadata(&path)?;
-            if meta.len() > MAX_PACKAGE_IMPORT_BYTES as u64 {
-                return Ok(PackageImportOutcome::ValidationFailed {
-                    errors: vec![format!(
-                        "package archive exceeds {MAX_PACKAGE_IMPORT_BYTES} bytes"
-                    )],
-                });
-            }
-            (label, fs::read(&path)?)
+            // Read at most one byte past the cap, so a huge file is never loaded whole.
+            let mut bytes = Vec::new();
+            fs::File::open(&path)?
+                .take(MAX_PACKAGE_IMPORT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            (label, bytes)
         }
         PackageImportSource::Bytes { filename, bytes } => (filename, bytes),
     };
+    if caller.may_install_packages_directly() {
+        return package_import_direct(state, caller, &bytes).await;
+    }
     if bytes.len() > MAX_PACKAGE_IMPORT_BYTES {
         return Ok(PackageImportOutcome::ValidationFailed {
             errors: vec![format!(
