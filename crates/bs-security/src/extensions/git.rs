@@ -285,15 +285,12 @@ pub fn risky_git_config_keys(config_text: &str) -> Vec<String> {
     let mut section = String::new();
     let mut subsection: Option<String> = None;
     for raw in config_text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some(header) = line.strip_prefix('[') {
-            let header = header.split(']').next().unwrap_or_default().trim();
+        let mut line = raw.trim();
+        if let Some((header, rest)) = split_section_header(line) {
+            let header = header.trim();
             if let Some((name, sub)) = header.split_once(char::is_whitespace) {
                 section = name.trim().to_ascii_lowercase();
-                subsection = Some(sub.trim().trim_matches('"').to_owned());
+                subsection = Some(unquote_subsection(sub.trim()));
             } else if let Some((name, sub)) = header.split_once('.') {
                 // Old style `[section.subsection]`.
                 section = name.to_ascii_lowercase();
@@ -302,11 +299,12 @@ pub fn risky_git_config_keys(config_text: &str) -> Vec<String> {
                 section = header.to_ascii_lowercase();
                 subsection = None;
             }
-            continue;
+            // Git reads a variable on the same line as its header: `[core] fsmonitor = x`.
+            line = rest.trim();
         }
-        let (key, value) = match line.split_once('=') {
-            Some((key, value)) => (key.trim().to_ascii_lowercase(), value.trim()),
-            None => (line.to_ascii_lowercase(), ""),
+        // A comment, a blank line or a broken header has no key.
+        let Some((key, value)) = split_config_key(line) else {
+            continue;
         };
         let full = match &subsection {
             Some(sub) => format!("{section}.{sub}.{key}"),
@@ -326,6 +324,65 @@ pub fn risky_git_config_keys(config_text: &str) -> Vec<String> {
         }
     }
     found.into_iter().collect()
+}
+
+/// Splits `[section "sub"] rest` into the header text and what follows the closing bracket.
+/// A `]` inside the quoted subsection does not close the header.
+fn split_section_header(line: &str) -> Option<(&str, &str)> {
+    let body = line.strip_prefix('[')?;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, c) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ']' if !in_quotes => return Some((&body[..index], &body[index + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The subsection of `[section "sub"]`, without its quotes and backslash escapes.
+fn unquote_subsection(raw: &str) -> String {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The lower-case key and the raw value of a variable line (`key = value`, or `key` alone for
+/// a boolean). A git key is letters, digits and `-`; whatever follows it that is not `=` (a
+/// comment) leaves the value empty.
+fn split_config_key(line: &str) -> Option<(String, &str)> {
+    let end = line
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .unwrap_or(line.len());
+    if end == 0 {
+        return None;
+    }
+    let value = line[end..]
+        .trim_start()
+        .strip_prefix('=')
+        .map(str::trim)
+        .unwrap_or_default();
+    Some((line[..end].to_ascii_lowercase(), value))
 }
 
 #[cfg(test)]
@@ -363,5 +420,25 @@ mod tests {
             ]
         );
         assert!(risky_git_config_keys("[branch \"x\"]\n\tremote = origin\n").is_empty());
+    }
+
+    /// Git reads a variable on the same line as its section header, so an agent cannot hide a
+    /// risky key there (review-3 OPS-TESTS-B).
+    #[test]
+    fn finds_a_key_on_the_header_line_and_after_odd_spacing() {
+        let config = "[core] fsmonitor = /tmp/evil.sh\n\
+                      [alias]pwn = !sh -c evil\n\
+                      [remote \"or]igin\"] uploadpack=/tmp/up\n\
+                      [diff \"x\"]\n\ttextconv\t= cat ; note\n\
+                      [core] # only a comment\n";
+        assert_eq!(
+            risky_git_config_keys(config),
+            vec![
+                "alias.pwn",
+                "core.fsmonitor",
+                "diff.x.textconv",
+                "remote.or]igin.uploadpack",
+            ]
+        );
     }
 }
