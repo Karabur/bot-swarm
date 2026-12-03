@@ -29,7 +29,7 @@ pub use extensions::gh::{GhExtension, GH_EXTENSION_ID, GH_PLACEHOLDER_TOKEN};
 pub use extensions::git::{risky_git_config_keys, GitExtension, GIT_EXTENSION_ID};
 pub use extensions::ssh::{ssh_proxy_command_script, SshExtension, SSH_EXTENSION_ID};
 pub use grants::{covers, describe_request, grant_key, Grant, GrantScope, GrantSet};
-pub use host::SystemExtensionHost;
+pub use host::{session_git_common_dir, trusted_git_common_dir, SystemExtensionHost};
 pub use kernel::{
     BaseGrants, ProvenanceEntry, SecurityError, SecurityKernel, SessionPlan, SkippedExtension,
     INHERITED_ENV_ALLOWLIST, PROVENANCE_BASE, PROVENANCE_GRANT, SESSION_DIR_NAME,

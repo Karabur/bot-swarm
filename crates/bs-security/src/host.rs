@@ -81,3 +81,49 @@ impl ExtensionHost for SystemExtensionHost {
         common.is_dir().then_some(common)
     }
 }
+
+/// The common git directory of the project repository at `repo`, for
+/// [`crate::SessionSecurityContext::trusted_git_common_dir`].
+///
+/// `repo` comes from Core's project record (the user chose it), not from the agent. Only a real
+/// `<repo>/.git` directory counts: a `.git` file or a symbolic link could have been written by
+/// an agent in an earlier session that ran in the repository, so neither is followed.
+pub fn trusted_git_common_dir(repo: &Path) -> Option<PathBuf> {
+    let dot_git = repo.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    std::fs::canonicalize(&dot_git).ok()
+}
+
+/// The git common directory of the session's workspace, checked against what Core trusts.
+///
+/// - `Ok(None)`: the workspace is not a repository.
+/// - `Ok(Some(dir))`: `dir` is inside the workspace (the agent can write it anyway), or it is
+///   exactly [`crate::SessionSecurityContext::trusted_git_common_dir`].
+/// - `Err(reason)`: the workspace's `.git` points somewhere else. The workspace is hostile,
+///   and nothing outside it may be granted from that pointer.
+pub fn session_git_common_dir(
+    ctx: &crate::SessionSecurityContext,
+    host: &dyn ExtensionHost,
+) -> Result<Option<PathBuf>, String> {
+    let Some(claimed) = host.git_common_dir(&ctx.workspace_root) else {
+        return Ok(None);
+    };
+    let claimed = host.resolve_path(&claimed);
+    let workspace = host.resolve_path(&ctx.workspace_root);
+    if claimed.starts_with(&workspace) {
+        return Ok(Some(claimed));
+    }
+    if let Some(trusted) = &ctx.trusted_git_common_dir {
+        if host.resolve_path(trusted) == claimed {
+            return Ok(Some(claimed));
+        }
+    }
+    Err(format!(
+        "the workspace's `.git` points to `{}`, which is not the project's repository; the \
+         repository is not opened",
+        claimed.display()
+    ))
+}

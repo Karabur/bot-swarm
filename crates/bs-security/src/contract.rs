@@ -26,6 +26,13 @@ pub struct SessionSecurityContext {
     pub project_id: Option<ProjectId>,
     /// Directory the agent works in (task worktree, project repository or Bot workspace).
     pub workspace_root: PathBuf,
+    /// The common git directory of the session's project repository, as Core resolved it from
+    /// the project record before the turn (see [`crate::host::trusted_git_common_dir`]).
+    /// `None` when the session has no project repository.
+    ///
+    /// The workspace's own `.git` pointer is agent-writable, so it never decides a grant
+    /// outside the workspace on its own: it must name this directory.
+    pub trusted_git_common_dir: Option<PathBuf>,
     /// Kernel-owned directory for this session's generated files. The agent can read it but
     /// cannot write it.
     pub session_dir: PathBuf,
@@ -161,9 +168,12 @@ pub trait ExtensionHost: Send + Sync {
     }
     /// Value of host environment variable `name`, if it is set.
     fn host_env(&self, name: &str) -> Option<String>;
-    /// The common git directory of the repository at `workspace`: `<workspace>/.git` for a
-    /// normal repository, the main repository's `.git` for a linked worktree. `None` when
+    /// The common git directory that the `.git` of `workspace` claims: `<workspace>/.git` for
+    /// a normal repository, the main repository's `.git` for a linked worktree. `None` when
     /// `workspace` is not the root of a repository.
+    ///
+    /// The answer comes from agent-writable files. Use [`crate::session_git_common_dir`],
+    /// which checks it against the trusted value, before it decides any grant.
     fn git_common_dir(&self, workspace: &Path) -> Option<PathBuf>;
     /// References to the vault secrets of `kind` that this session may use (for example
     /// `ssh-key`). A reference names a secret; it never carries the value.

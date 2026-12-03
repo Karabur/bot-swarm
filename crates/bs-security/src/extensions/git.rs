@@ -10,7 +10,8 @@
 //!
 //! - The repository's git directory. For a linked worktree that is the main repository's
 //!   `.git`, which lies outside the workspace; without it the Bot could not commit, branch,
-//!   merge or add worktrees.
+//!   merge or add worktrees. That directory comes from Core's project record, never from the
+//!   workspace's agent-writable `.git` pointer alone (see [`crate::session_git_common_dir`]).
 //!
 //! - Git over HTTPS, for each git host the session has a credential for. An `insteadOf` rule
 //!   sends git to the session gateway, and the gateway adds the credential. Git never holds it.
@@ -200,9 +201,13 @@ impl SandboxExtension for GitExtension {
             .insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
 
         let mut preamble = format!("Git: your commits are authored as \"{author}\".");
-        if let Some(common_dir) = host.git_common_dir(&ctx.workspace_root) {
+        // The workspace's `.git` is agent-writable: only a common dir that Core trusts (or one
+        // inside the workspace) is opened. A forged pointer fails the extension.
+        let common_dir =
+            crate::host::session_git_common_dir(ctx, host).map_err(ExtensionError::Unavailable)?;
+        if let Some(common_dir) = common_dir {
             // A linked worktree keeps objects, refs and config in the main repository.
-            if !common_dir.starts_with(&ctx.workspace_root) {
+            if !common_dir.starts_with(host.resolve_path(&ctx.workspace_root)) {
                 contribution.fs.push(FsRule::write(common_dir.clone()));
             }
             contribution

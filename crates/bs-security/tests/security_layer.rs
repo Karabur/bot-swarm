@@ -78,6 +78,7 @@ fn context(fx: &Fixture, bot_name: &str) -> SessionSecurityContext {
         bot_name: Some(bot_name.to_owned()),
         project_id: None,
         workspace_root: fx.workspace.clone(),
+        trusted_git_common_dir: None,
         session_dir: SecurityKernel::session_dir(&fx.session_tmp),
         session_tmp: fx.session_tmp.clone(),
         socket_dir: fx.session_tmp.with_file_name("sockets"),
@@ -480,6 +481,110 @@ async fn git_runs_under_seatbelt_with_the_kernel_plan() -> Result<()> {
     Ok(())
 }
 
+/// An agent can write the workspace's `.git`. A forged `gitdir:` + `commondir` that names a
+/// directory outside the workspace (here a stand-in for `~/Library/LaunchAgents`) must not
+/// become a write grant, neither from the git extension nor through the `$GIT_DIR` ceiling.
+#[test]
+fn forged_git_pointer_gets_no_grant() -> Result<()> {
+    let fx = fixture()?;
+    let root = fx
+        .workspace
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let launch_agents = root.join("Library/LaunchAgents");
+    std::fs::create_dir_all(&launch_agents)?;
+    let real_repo = root.join("project");
+    std::fs::create_dir_all(real_repo.join(".git/hooks"))?;
+
+    // The agent replaces the workspace's `.git` with a pointer to a fake git dir.
+    std::fs::remove_dir_all(fx.workspace.join(".git"))?;
+    std::fs::create_dir_all(fx.workspace.join("fake"))?;
+    std::fs::write(fx.workspace.join(".git"), "gitdir: fake\n")?;
+    std::fs::write(
+        fx.workspace.join("fake/commondir"),
+        format!("{}\n", launch_agents.display()),
+    )?;
+
+    let not_launch_agents =
+        |paths: &[PathBuf]| !paths.iter().any(|p| p.starts_with(&launch_agents));
+    for trusted in [None, bs_security::trusted_git_common_dir(&real_repo)] {
+        let mut ctx = context(&fx, "Bot");
+        ctx.trusted_git_common_dir = trusted.clone();
+        let kernel = SecurityKernel::with_builtin_extensions(host(&fx));
+        let plan = kernel.plan_session(&ctx, base(&fx), &|id| id == GIT_EXTENSION_ID)?;
+        assert!(
+            not_launch_agents(&plan.writable),
+            "trusted {trusted:?}: forged pointer granted {:?}",
+            plan.writable
+        );
+        assert!(
+            plan.active_extensions.is_empty(),
+            "the git extension fails on a hostile workspace"
+        );
+        assert!(plan
+            .skipped_extensions
+            .iter()
+            .any(|s| s.id == GIT_EXTENSION_ID && s.reason.contains("not the project")));
+
+        // A package extension that asks for write under `$GIT_DIR` gets no ceiling either.
+        let ext = Scripted::new(
+            "pkg.gitdir",
+            Ceiling {
+                fs_write: vec![PathScope::GitCommonDir],
+                ..Ceiling::default()
+            },
+            Contribution {
+                fs: vec![FsRule::write(launch_agents.clone())],
+                ..Contribution::default()
+            },
+        );
+        let kernel = SecurityKernel::new(host(&fx));
+        kernel.register(ext);
+        let result = kernel.plan_session(&ctx, base(&fx), &|_| true);
+        assert!(
+            matches!(result, Err(SecurityError::ExtensionViolation { .. })),
+            "trusted {trusted:?}: $GIT_DIR ceiling followed the forged pointer"
+        );
+    }
+
+    // The same workspace pointing at the trusted repository is accepted.
+    std::fs::write(
+        fx.workspace.join("fake/commondir"),
+        format!("{}\n", real_repo.join(".git").display()),
+    )?;
+    let mut ctx = context(&fx, "Bot");
+    ctx.trusted_git_common_dir = bs_security::trusted_git_common_dir(&real_repo);
+    let kernel = SecurityKernel::with_builtin_extensions(host(&fx));
+    let plan = kernel.plan_session(&ctx, base(&fx), &|id| id == GIT_EXTENSION_ID)?;
+    assert!(plan.writable.contains(&real_repo.join(".git")));
+    assert!(plan.write_denied.contains(&real_repo.join(".git/hooks")));
+    Ok(())
+}
+
+/// A symbolic link in place of the project's `.git` is not trusted.
+#[test]
+fn trusted_git_common_dir_needs_a_real_directory() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = std::fs::canonicalize(tmp.path())?;
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere)?;
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo)?;
+    std::os::unix::fs::symlink(&elsewhere, repo.join(".git"))?;
+    assert_eq!(bs_security::trusted_git_common_dir(&repo), None);
+    std::fs::remove_file(repo.join(".git"))?;
+    std::fs::write(repo.join(".git"), "gitdir: /elsewhere\n")?;
+    assert_eq!(bs_security::trusted_git_common_dir(&repo), None);
+    std::fs::remove_file(repo.join(".git"))?;
+    std::fs::create_dir(repo.join(".git"))?;
+    assert_eq!(
+        bs_security::trusted_git_common_dir(&repo),
+        Some(repo.join(".git"))
+    );
+    Ok(())
+}
+
 /// A task session runs in a linked worktree: objects, refs and config live in the main
 /// repository's `.git`, outside the workspace. The git extension must open exactly that.
 #[cfg(target_os = "macos")]
@@ -524,7 +629,8 @@ async fn session_in_a_linked_worktree_can_commit() -> Result<()> {
     fx.workspace = worktree.clone();
 
     let kernel = SecurityKernel::with_builtin_extensions(system_host);
-    let ctx = context(&fx, "Task Bot");
+    let mut ctx = context(&fx, "Task Bot");
+    ctx.trusted_git_common_dir = bs_security::trusted_git_common_dir(&main_repo);
     let mut grants = base(&fx);
     grants
         .env

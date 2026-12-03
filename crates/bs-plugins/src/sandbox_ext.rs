@@ -595,6 +595,7 @@ path_prefixes = ["/graphql"]
             bot_name: Some("Main".to_owned()),
             project_id: None,
             workspace_root: root.join("ws"),
+            trusted_git_common_dir: None,
             session_dir: SecurityKernel::session_dir(&root.join("tmp")),
             session_tmp: root.join("tmp"),
             socket_dir: root.join("s"),

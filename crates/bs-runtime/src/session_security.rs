@@ -154,6 +154,13 @@ pub(crate) async fn apply_security_layer(
         token: random_token(),
     };
 
+    // The git common dir comes from the project record, never from the workspace's `.git`.
+    let trusted_git_common_dir = match &project_id {
+        Some(project_id) => crate::executor::project_repo_root(shared, project_id)
+            .await
+            .and_then(|repo| bs_security::trusted_git_common_dir(&repo)),
+        None => None,
+    };
     let ctx = bs_security::SessionSecurityContext {
         session_id: session_id.clone(),
         session_kind: request.principal.session_kind,
@@ -161,6 +168,7 @@ pub(crate) async fn apply_security_layer(
         bot_name: bot_name.map(ToOwned::to_owned),
         project_id: project_id.clone(),
         workspace_root: request.workspace_root.clone(),
+        trusted_git_common_dir,
         session_dir: bs_security::SecurityKernel::session_dir(&session_tmp),
         session_tmp: session_tmp.clone(),
         socket_dir,

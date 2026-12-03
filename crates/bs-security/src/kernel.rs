@@ -851,7 +851,9 @@ impl SecurityKernel {
             PathScope::Workspace => Some(ctx.workspace_root.clone()),
             PathScope::ExtensionDir => Some(ctx.extension_dir(id)),
             PathScope::DeveloperDir => self.host.developer_dir(),
-            PathScope::GitCommonDir => self.host.git_common_dir(&ctx.workspace_root),
+            PathScope::GitCommonDir => crate::host::session_git_common_dir(ctx, self.host.as_ref())
+                .ok()
+                .flatten(),
             PathScope::HostBinaryDir(name) => self.host.find_host_binary(name).and_then(|binary| {
                 self.host
                     .resolve_path(&binary)

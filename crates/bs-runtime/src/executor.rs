@@ -694,6 +694,22 @@ fn cli_name(kind: CliHarnessKind) -> &'static str {
     }
 }
 
+/// The repository of a project, from its record: the repo path, else its first local-dir
+/// context mount. Task worktrees are made from the same repository.
+pub(crate) async fn project_repo_root(
+    shared: &RuntimeShared,
+    project_id: &bs_proto::ProjectId,
+) -> Option<PathBuf> {
+    let project = shared.db.projects().get_project(project_id).await.ok()??;
+    let repo = project.repo_path.as_ref().map(PathBuf::from).or_else(|| {
+        project.manifest.context.iter().find_map(|m| match m {
+            ContextMountSpec::LocalDir { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+    });
+    repo.filter(|p| p.is_dir())
+}
+
 /// Task worktree > project repo root > Bot workspace.
 pub(crate) async fn resolve_workspace_root(
     shared: &RuntimeShared,
@@ -704,16 +720,8 @@ pub(crate) async fn resolve_workspace_root(
         return Ok(wt.clone());
     }
     if let Some(project_id) = &ctx.project_id {
-        if let Ok(Some(project)) = shared.db.projects().get_project(project_id).await {
-            let repo = project.repo_path.as_ref().map(PathBuf::from).or_else(|| {
-                project.manifest.context.iter().find_map(|m| match m {
-                    ContextMountSpec::LocalDir { path, .. } => Some(path.clone()),
-                    _ => None,
-                })
-            });
-            if let Some(repo) = repo.filter(|p| p.is_dir()) {
-                return Ok(repo);
-            }
+        if let Some(repo) = project_repo_root(shared, project_id).await {
+            return Ok(repo);
         }
     }
     if let Some(ws) = bot_workspace {
