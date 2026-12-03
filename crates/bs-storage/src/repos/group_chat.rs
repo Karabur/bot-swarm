@@ -23,6 +23,29 @@ pub struct GroupMessageRecord {
     pub created_at_ms: i64,
 }
 
+/// Hold reason: the message's HLC is too far ahead of the local wall clock.
+pub const HOLD_REASON_CLOCK_SKEW: &str = "clock_skew";
+
+/// A synced message that sync could not store yet (`group_message_holds`, review-3 F6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMessageHoldRecord {
+    pub msg_id: String,
+    pub channel_id: String,
+    pub origin_node_id: NodeId,
+    pub hlc: HlcTimestamp,
+    /// Why it is held, for example [`HOLD_REASON_CLOCK_SKEW`].
+    pub reason: String,
+    /// The origin node really wrote it, so its HLC counts in the sync frontier.
+    pub authentic: bool,
+    /// The peer it was pulled from.
+    pub from_peer_id: NodeId,
+    /// Human-readable detail (the recorded warning).
+    pub detail: String,
+    /// The wire message as JSON.
+    pub message_json: String,
+    pub held_at_ms: i64,
+}
+
 /// Persisted replication watermark in `peer_sync_cursors`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerSyncCursorRecord {
@@ -152,10 +175,16 @@ impl GroupChatRepo {
         let channel = channel_id.to_owned();
         self.db
             .read(move |conn| {
+                // Authentic held messages count too: their origin wrote them, and asking for
+                // them again would only hold them again (review-3 F6).
                 let mut stmt = conn.prepare(
                     "SELECT origin_node_id, MAX(hlc)
-                     FROM group_messages
-                     WHERE channel_id = ?1
+                     FROM (
+                        SELECT origin_node_id, hlc FROM group_messages WHERE channel_id = ?1
+                        UNION ALL
+                        SELECT origin_node_id, hlc FROM group_message_holds
+                        WHERE channel_id = ?1 AND authentic = 1
+                     )
                      GROUP BY origin_node_id
                      ORDER BY origin_node_id ASC",
                 )?;
@@ -223,6 +252,110 @@ impl GroupChatRepo {
                     out.truncate(limit);
                 }
                 Ok(out)
+            })
+            .await
+    }
+
+    /// Stores a synced message that cannot enter `group_messages` yet. Returns `false` if a hold
+    /// with the same `msg_id` already exists.
+    pub async fn insert_group_message_hold(&self, hold: &GroupMessageHoldRecord) -> Result<bool> {
+        let hold = hold.clone();
+        self.db
+            .write(move |conn| {
+                let inserted = conn.execute(
+                    "INSERT OR IGNORE INTO group_message_holds (
+                        msg_id, channel_id, origin_node_id, hlc, reason, authentic,
+                        from_peer_id, detail, message_json, held_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        hold.msg_id,
+                        hold.channel_id,
+                        hold.origin_node_id.as_str(),
+                        hold.hlc.to_string(),
+                        hold.reason,
+                        hold.authentic,
+                        hold.from_peer_id.as_str(),
+                        hold.detail,
+                        hold.message_json,
+                        hold.held_at_ms
+                    ],
+                )?;
+                Ok(inserted > 0)
+            })
+            .await
+    }
+
+    /// Lists held messages (of `channel_id`, or of every channel), lowest HLC first.
+    pub async fn list_group_message_holds(
+        &self,
+        channel_id: Option<&str>,
+    ) -> Result<Vec<GroupMessageHoldRecord>> {
+        let channel = channel_id.map(str::to_owned);
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT msg_id, channel_id, origin_node_id, hlc, reason, authentic,
+                            from_peer_id, detail, message_json, held_at_ms
+                     FROM group_message_holds
+                     WHERE ?1 IS NULL OR channel_id = ?1
+                     ORDER BY hlc ASC",
+                )?;
+                let rows = stmt.query_map(params![channel], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, bool>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, i64>(9)?,
+                    ))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (
+                        msg_id,
+                        channel_id,
+                        origin,
+                        hlc,
+                        reason,
+                        authentic,
+                        from,
+                        detail,
+                        json,
+                        at,
+                    ) = row?;
+                    out.push(GroupMessageHoldRecord {
+                        msg_id,
+                        channel_id,
+                        origin_node_id: NodeId::from_str(&origin)?,
+                        hlc: HlcTimestamp::from_str(&hlc)?,
+                        reason,
+                        authentic,
+                        from_peer_id: NodeId::from_str(&from)?,
+                        detail,
+                        message_json: json,
+                        held_at_ms: at,
+                    });
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// Removes a held message. Returns `true` if it was held.
+    pub async fn delete_group_message_hold(&self, msg_id: &str) -> Result<bool> {
+        let id = msg_id.to_owned();
+        self.db
+            .write(move |conn| {
+                let deleted = conn.execute(
+                    "DELETE FROM group_message_holds WHERE msg_id = ?1",
+                    params![id],
+                )?;
+                Ok(deleted > 0)
             })
             .await
     }

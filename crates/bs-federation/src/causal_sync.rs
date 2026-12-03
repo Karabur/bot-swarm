@@ -9,7 +9,10 @@ use crate::transport::{PeerConnection, PeerRpcMessage};
 use bs_core::{parse_mentions, slug_from_bot_id, GroupChatParticipant, NodeClock};
 use bs_proto::{BotId, HlcTimestamp, NodeId, ProjectId};
 #[cfg(feature = "server")]
-use bs_storage::{GroupMessageRecord, PeerSyncCursorRecord, StorageDb};
+use bs_storage::{
+    GroupMessageHoldRecord, GroupMessageRecord, PeerSyncCursorRecord, StorageDb,
+    HOLD_REASON_CLOCK_SKEW,
+};
 #[cfg(feature = "server")]
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -19,6 +22,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "server")]
 use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(feature = "server")]
+use tracing::{info, warn};
 
 /// Wire-serializable group chat message replicated across federated nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,9 +127,24 @@ pub struct BotMentionWakeup {
 pub struct SyncIngestResult {
     pub channel_id: String,
     pub received_count: usize,
+    /// Messages newly stored (including released held ones).
     pub inserted_count: usize,
+    /// Messages held in `group_message_holds` instead of stored (review-3 F6).
+    pub held_count: usize,
+    /// Held messages that entered the log during this ingest.
+    pub released_count: usize,
     pub new_cursor_hlc: Option<HlcTimestamp>,
     pub woken_bots: Vec<BotId>,
+}
+
+#[cfg(feature = "server")]
+#[derive(Debug, Default)]
+struct IngestTally {
+    inserted: usize,
+    held: usize,
+    released: usize,
+    woken_bots: Vec<BotId>,
+    woken_seen: HashSet<BotId>,
 }
 
 #[cfg(feature = "server")]
@@ -358,6 +378,11 @@ impl CausalSyncEngine {
 
     /// Ingests remote messages from `peer_node_id`, observing each HLC timestamp, inserting
     /// idempotently into SQLite, advancing `peer_sync_cursors`, and firing local `@mention` wakeups.
+    ///
+    /// A message whose HLC is too far ahead of `now_ms` does not stop the page (review-3 F6): it
+    /// is held in `group_message_holds` with a recorded warning, counts in the sync frontier, and
+    /// enters the log once the local clock allows it (held messages are retried first on every
+    /// ingest of the channel, see [`Self::release_held_messages`]).
     pub async fn ingest_remote_messages(
         &self,
         peer_node_id: &NodeId,
@@ -365,60 +390,26 @@ impl CausalSyncEngine {
         messages: &[WireGroupMessage],
         now_ms: u64,
     ) -> Result<SyncIngestResult> {
+        let mut tally = IngestTally::default();
+        self.release_held_into(channel_id, now_ms, &mut tally)
+            .await?;
+
         let mut sorted = messages.to_vec();
         sorted.sort_by(|a, b| a.hlc.cmp(&b.hlc));
 
         let existing_cursor = self.get_cursor(peer_node_id, channel_id).await?;
         let mut max_hlc = existing_cursor.clone();
-        let mut inserted_count = 0usize;
-        let mut all_woken_bots = Vec::new();
-        let mut woken_seen = HashSet::new();
 
         for wire_msg in sorted {
             if wire_msg.channel_id != channel_id {
                 continue;
             }
-            self.observe_hlc(now_ms, &wire_msg.hlc).await?;
-
-            let record = GroupMessageRecord::from(wire_msg.clone());
-            let inserted = self
-                .db
-                .group_chat()
-                .insert_group_message_idempotent(&record)
-                .await?;
-
+            // The cursor moves past held messages too, so one bad message never wedges it.
             if max_hlc.as_ref().is_none_or(|cur| &wire_msg.hlc > cur) {
                 max_hlc = Some(wire_msg.hlc.clone());
             }
-
-            if inserted {
-                inserted_count += 1;
-                let woken = self.resolve_local_mentions(&wire_msg);
-                if !woken.is_empty() {
-                    for bot_id in &woken {
-                        if woken_seen.insert(bot_id.clone()) {
-                            all_woken_bots.push(bot_id.clone());
-                        }
-                    }
-                    let cb_opt = self
-                        .mention_callback
-                        .read()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone();
-                    if let Some(cb) = cb_opt {
-                        cb(BotMentionWakeup {
-                            channel_id: wire_msg.channel_id.clone(),
-                            project_id: wire_msg.project_id.clone(),
-                            msg_id: wire_msg.msg_id.clone(),
-                            hlc: wire_msg.hlc.clone(),
-                            origin_node_id: wire_msg.origin_node_id.clone(),
-                            sender_id: wire_msg.sender_id.clone(),
-                            body: wire_msg.body.clone(),
-                            woken_bots: woken,
-                        });
-                    }
-                }
-            }
+            self.accept_or_hold(peer_node_id, wire_msg, now_ms, &mut tally)
+                .await?;
         }
 
         if let Some(ref last_hlc) = max_hlc {
@@ -437,10 +428,180 @@ impl CausalSyncEngine {
         Ok(SyncIngestResult {
             channel_id: channel_id.to_owned(),
             received_count: messages.len(),
-            inserted_count,
+            inserted_count: tally.inserted,
+            held_count: tally.held,
+            released_count: tally.released,
             new_cursor_hlc: max_hlc,
-            woken_bots: all_woken_bots,
+            woken_bots: tally.woken_bots,
         })
+    }
+
+    /// Moves held messages of `channel_id` whose HLC the local clock now accepts into the log.
+    /// Returns how many entered it.
+    pub async fn release_held_messages(&self, channel_id: &str, now_ms: u64) -> Result<usize> {
+        let mut tally = IngestTally::default();
+        self.release_held_into(channel_id, now_ms, &mut tally)
+            .await?;
+        Ok(tally.released)
+    }
+
+    async fn release_held_into(
+        &self,
+        channel_id: &str,
+        now_ms: u64,
+        tally: &mut IngestTally,
+    ) -> Result<()> {
+        let holds = self
+            .db
+            .group_chat()
+            .list_group_message_holds(Some(channel_id))
+            .await?;
+        // An origin's later messages wait for its earlier held ones (prefix order, F2).
+        let mut blocked: HashSet<NodeId> = HashSet::new();
+        for hold in holds {
+            if hold.reason != HOLD_REASON_CLOCK_SKEW || blocked.contains(&hold.origin_node_id) {
+                continue;
+            }
+            let wire_msg: WireGroupMessage = match serde_json::from_str(&hold.message_json) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    warn!(msg_id = %hold.msg_id, error = %err, "dropping unreadable held group message");
+                    self.db
+                        .group_chat()
+                        .delete_group_message_hold(&hold.msg_id)
+                        .await?;
+                    continue;
+                }
+            };
+            {
+                let mut clock = self.clock.lock().await?;
+                if clock.observe(now_ms, &wire_msg.hlc).is_err() {
+                    blocked.insert(hold.origin_node_id.clone());
+                    continue;
+                }
+                clock.persist().await?;
+            }
+            info!(msg_id = %hold.msg_id, channel = %channel_id, "releasing held group message");
+            self.store_and_wake(wire_msg, tally).await?;
+            self.db
+                .group_chat()
+                .delete_group_message_hold(&hold.msg_id)
+                .await?;
+            tally.released += 1;
+        }
+        Ok(())
+    }
+
+    /// Observes the message's HLC and stores it, or holds it when its HLC is too far ahead.
+    async fn accept_or_hold(
+        &self,
+        peer_node_id: &NodeId,
+        wire_msg: WireGroupMessage,
+        now_ms: u64,
+        tally: &mut IngestTally,
+    ) -> Result<()> {
+        let observed = {
+            let mut clock = self.clock.lock().await?;
+            let res = clock.observe(now_ms, &wire_msg.hlc);
+            clock.persist().await?;
+            res
+        };
+        match observed {
+            Ok(_) => self.store_and_wake(wire_msg, tally).await,
+            Err(drift) => {
+                warn!(
+                    msg_id = %wire_msg.msg_id,
+                    channel = %wire_msg.channel_id,
+                    origin = %wire_msg.origin_node_id,
+                    from_peer = %peer_node_id,
+                    error = %drift,
+                    "holding synced group message: its HLC is too far ahead of the local clock"
+                );
+                self.hold(
+                    peer_node_id,
+                    &wire_msg,
+                    HOLD_REASON_CLOCK_SKEW,
+                    true,
+                    drift.to_string(),
+                    now_ms,
+                )
+                .await?;
+                tally.held += 1;
+                Ok(())
+            }
+        }
+    }
+
+    async fn hold(
+        &self,
+        peer_node_id: &NodeId,
+        wire_msg: &WireGroupMessage,
+        reason: &str,
+        authentic: bool,
+        detail: String,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.db
+            .group_chat()
+            .insert_group_message_hold(&GroupMessageHoldRecord {
+                msg_id: wire_msg.msg_id.clone(),
+                channel_id: wire_msg.channel_id.clone(),
+                origin_node_id: wire_msg.origin_node_id.clone(),
+                hlc: wire_msg.hlc.clone(),
+                reason: reason.to_owned(),
+                authentic,
+                from_peer_id: peer_node_id.clone(),
+                detail,
+                message_json: serde_json::to_string(wire_msg)?,
+                held_at_ms: now_ms as i64,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Stores a message whose HLC was observed and fires `@mention` wakeups if it is new.
+    async fn store_and_wake(
+        &self,
+        wire_msg: WireGroupMessage,
+        tally: &mut IngestTally,
+    ) -> Result<()> {
+        let record = GroupMessageRecord::from(wire_msg.clone());
+        let inserted = self
+            .db
+            .group_chat()
+            .insert_group_message_idempotent(&record)
+            .await?;
+        if !inserted {
+            return Ok(());
+        }
+        tally.inserted += 1;
+        let woken = self.resolve_local_mentions(&wire_msg);
+        if woken.is_empty() {
+            return Ok(());
+        }
+        for bot_id in &woken {
+            if tally.woken_seen.insert(bot_id.clone()) {
+                tally.woken_bots.push(bot_id.clone());
+            }
+        }
+        let cb_opt = self
+            .mention_callback
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(cb) = cb_opt {
+            cb(BotMentionWakeup {
+                channel_id: wire_msg.channel_id,
+                project_id: wire_msg.project_id,
+                msg_id: wire_msg.msg_id,
+                hlc: wire_msg.hlc,
+                origin_node_id: wire_msg.origin_node_id,
+                sender_id: wire_msg.sender_id,
+                body: wire_msg.body,
+                woken_bots: woken,
+            });
+        }
+        Ok(())
     }
 
     /// Pulls missing messages for `channel_id` from an authenticated [`PeerConnection`] and ingests them.
@@ -770,6 +931,59 @@ mod tests {
         assert_eq!(msg_ids(&a).await?, vec!["m_c", "m_b"]);
         // Nothing is left to send.
         assert_eq!(pull(&a, &b, now_ms).await?.received_count, 0);
+        Ok(())
+    }
+
+    /// A message stamped far ahead of the local clock is held with a warning instead of failing
+    /// the page; the rest of the page and the cursor move on, and the message enters the log
+    /// once the clock allows it (review-3 F6).
+    #[tokio::test]
+    async fn clock_skewed_message_is_held_and_does_not_wedge_the_channel() -> Result<()> {
+        let a = test_node("node_a").await?;
+        let b = test_node("node_b").await?;
+        let now_ms = 1_000_000;
+
+        let early = wire("m_early", &b.id, now_ms - 10);
+        let skewed = wire("m_skewed", &b.id, now_ms + 10 * 60_000);
+        store_local(&b, &early).await?;
+        store_local(&b, &skewed).await?;
+
+        let res = pull(&a, &b, now_ms).await?;
+        assert_eq!((res.inserted_count, res.held_count), (1, 1));
+        assert_eq!(res.new_cursor_hlc, Some(skewed.hlc.clone()));
+        let holds = a.db.group_chat().list_group_message_holds(None).await?;
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].msg_id, "m_skewed");
+        assert_eq!(holds[0].reason, HOLD_REASON_CLOCK_SKEW);
+        assert!(
+            holds[0].detail.contains("exceeds local wall clock"),
+            "{}",
+            holds[0].detail
+        );
+
+        // Later messages still arrive, and the held one is not sent again.
+        let later = wire("m_later", &b.id, now_ms + 10 * 60_000 + 5);
+        store_local(&b, &later).await?;
+        let res = pull(&a, &b, now_ms + 1_000).await?;
+        assert_eq!(res.received_count, 1, "only m_later is new");
+        assert_eq!(res.held_count, 1, "m_later waits behind the held message");
+        assert_eq!(msg_ids(&a).await?, vec!["m_early"]);
+
+        // Once the local clock catches up, both enter the log in order.
+        let released = a
+            .sync
+            .release_held_messages(CHANNEL, now_ms + 10 * 60_000)
+            .await?;
+        assert_eq!(released, 2);
+        assert_eq!(msg_ids(&a).await?, vec!["m_early", "m_skewed", "m_later"]);
+        assert!(a
+            .db
+            .group_chat()
+            .list_group_message_holds(None)
+            .await?
+            .is_empty());
+        let next = a.sync.tick_hlc(now_ms).await?;
+        assert!(next > later.hlc, "the clock observed the released messages");
         Ok(())
     }
 

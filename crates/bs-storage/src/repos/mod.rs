@@ -20,7 +20,10 @@ pub use access::{
 };
 pub use audit::{AuditLogQuery, AuditLogRecord, AuditRepo, NewAuditLog, MAX_AUDIT_PAGE_SIZE};
 pub use bots::{BotRecord, BotsRepo};
-pub use group_chat::{GroupChatRepo, GroupMessageRecord, PeerSyncCursorRecord};
+pub use group_chat::{
+    GroupChatRepo, GroupMessageHoldRecord, GroupMessageRecord, PeerSyncCursorRecord,
+    HOLD_REASON_CLOCK_SKEW,
+};
 pub use packages::{
     ChangeRequestRecord, ChangeRequestStatus, PackageSnapshotRecord, PackagesRepo, PluginKvRecord,
 };

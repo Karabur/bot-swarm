@@ -451,7 +451,7 @@ impl FederationGossip {
                     ),
                 )
                 .await?;
-                let more = res.received_count >= limit && res.inserted_count > 0;
+                let more = res.received_count >= limit && res.inserted_count + res.held_count > 0;
                 results.push(res);
                 if !more {
                     break;
