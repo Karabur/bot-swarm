@@ -51,7 +51,7 @@ use bs_storage::{
 };
 use bs_vault::{
     HttpExchangeTransport, ReqwestTransport, ScrubberSource, SecretLeaseManager, SecretScrubber,
-    SecretSinkPolicy, SshAgentBroker, SshKeyScope, VaultHttpClient,
+    SshAgentBroker, SshKeyScope, VaultHttpClient,
 };
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -1115,16 +1115,10 @@ impl RemoteMount {
         let vault_name = bot_secret_vault_name(&name);
         let minting = Arc::clone(&leases);
         let lease_session = session.clone();
+        let policy = crate::bot_secrets::https_sink_policy(&record, vec![host.to_owned()]);
         let (placeholder, scrubber) = blocking(move || {
-            let lease = minting.mint_lease(
-                &lease_session,
-                &vault_name,
-                SecretSinkPolicy {
-                    allowed_domains: vec![host.to_owned()],
-                    ..SecretSinkPolicy::default()
-                },
-                REMOTE_LEASE_TTL,
-            )?;
+            let lease =
+                minting.mint_lease(&lease_session, &vault_name, policy, REMOTE_LEASE_TTL)?;
             // Read only to redact the value from anything the API sends back.
             let value = store.get_secret(&vault_name)?;
             let scrubber = SecretScrubber::from_secrets([(name.as_str(), value.as_str())])?;

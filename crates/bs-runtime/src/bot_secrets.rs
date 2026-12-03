@@ -16,7 +16,7 @@ use std::time::Duration;
 use bs_mcp::McpSessionPrincipal;
 use bs_plugins::{PluginSecretLeaser, SecretLeaseFuture};
 use bs_proto::{PolicyAction, PolicyCheckContext, PolicyDecision, SessionId};
-use bs_storage::bot_secret_vault_name;
+use bs_storage::{bot_secret_vault_name, VaultSecretRecord};
 use bs_vault::{GatewaySecretLeases, SecretLeaseManager, SecretSinkPolicy};
 
 use crate::runtime::RuntimeShared;
@@ -25,6 +25,21 @@ use crate::runtime::RuntimeShared;
 pub(crate) const SECRET_LEASE_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 /// Environment variable with the base URL of the gateway's secret door.
 pub(crate) const ENV_SECRET_GATEWAY: &str = "BS_SECRET_GATEWAY";
+
+/// The HTTPS sink policy for a stored Bot secret, sent only to `allowed_domains`. It carries
+/// the record's per-use approval setting, so the lease manager refuses to mint a lease for
+/// such a secret without the user's approval even if a caller forgets to check
+/// (review-3 S-L2).
+pub(crate) fn https_sink_policy(
+    record: &VaultSecretRecord,
+    allowed_domains: Vec<String>,
+) -> SecretSinkPolicy {
+    SecretSinkPolicy {
+        allowed_domains,
+        require_per_use_approval: record.require_per_use_approval,
+        ..SecretSinkPolicy::default()
+    }
+}
 
 /// Asks the policy gate whether the session may lease `secret_name` for `sink_kind`.
 ///
@@ -130,10 +145,7 @@ impl PluginSecretLeaser for PluginSecretBroker {
                 ));
             }
             check_secret_lease(&shared, caller, secret_name, &format!("plugin:{plugin_id}"))?;
-            let policy = SecretSinkPolicy {
-                allowed_domains: record.allowed_domains.clone(),
-                ..SecretSinkPolicy::default()
-            };
+            let policy = https_sink_policy(&record, record.allowed_domains.clone());
             let vault_name = bot_secret_vault_name(secret_name);
             let session_id = caller.session_id.clone();
             // Minting reads the store (the Keychain may block): keep it off the async workers.
@@ -266,10 +278,7 @@ pub(crate) async fn prepare_turn_secrets(
             out.notices.push(format!("Not available: {reason}."));
             continue;
         }
-        let policy = SecretSinkPolicy {
-            allowed_domains: record.allowed_domains.clone(),
-            ..SecretSinkPolicy::default()
-        };
+        let policy = https_sink_policy(&record, record.allowed_domains.clone());
         let vault_name = bot_secret_vault_name(name);
         let minting = Arc::clone(&leases);
         let session_id = principal.session_id.clone();
@@ -341,6 +350,36 @@ pub(crate) fn is_provider_key(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sink policy built from a stored record keeps its per-use approval setting, so the
+    /// lease manager refuses to mint without an approval (review-3 S-L2).
+    #[test]
+    fn per_use_secret_cannot_be_leased_without_approval() -> anyhow::Result<()> {
+        let record = VaultSecretRecord {
+            name: "stripe".to_owned(),
+            allowed_domains: vec!["api.stripe.com".to_owned()],
+            allow_sudo_askpass: false,
+            allow_ssh_key: false,
+            require_per_use_approval: true,
+            note: String::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let store = Arc::new(bs_vault::InMemorySecretStore::new());
+        bs_vault::SecretStore::put_secret(
+            store.as_ref(),
+            &record.vault_name(),
+            zeroize::Zeroizing::new("sk_test".to_owned()),
+        )?;
+        let leases = SecretLeaseManager::new(store);
+        let policy = https_sink_policy(&record, record.allowed_domains.clone());
+        let session = SessionId::new_ulid();
+        assert!(matches!(
+            leases.mint_lease(&session, &record.vault_name(), policy, SECRET_LEASE_TTL),
+            Err(bs_vault::VaultError::PerUseApprovalRequired(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn placeholder_variable_names_are_shell_safe() {

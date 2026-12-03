@@ -461,8 +461,13 @@ mod tests {
             allow_ssh_key: false,
             require_per_use_approval: true,
         };
-        let lease =
-            leases.mint_lease(&session_id, "sudo_default", policy, Duration::from_secs(60))?;
+        let lease = leases.mint_lease_approved(
+            &session_id,
+            "sudo_default",
+            policy,
+            Duration::from_secs(60),
+            crate::PerUseApproval::granted(&session_id, "sudo_default", "test"),
+        )?;
 
         let approver: Arc<dyn AskpassApprover> = Arc::new(StaticApprover { allow: true });
         let broker = AskpassBroker::start(
@@ -568,8 +573,13 @@ mod tests {
             allow_ssh_key: false,
             require_per_use_approval: true,
         };
-        let lease =
-            leases.mint_lease(&session_id, "sudo_default", policy, Duration::from_secs(60))?;
+        let lease = leases.mint_lease_approved(
+            &session_id,
+            "sudo_default",
+            policy,
+            Duration::from_secs(60),
+            crate::PerUseApproval::granted(&session_id, "sudo_default", "test"),
+        )?;
 
         let approver: Arc<dyn AskpassApprover> = Arc::new(StaticApprover { allow: false });
         let broker = AskpassBroker::start(

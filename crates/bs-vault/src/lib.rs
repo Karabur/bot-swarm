@@ -37,7 +37,7 @@ pub use http_injector::{
 };
 #[cfg(target_os = "macos")]
 pub use keychain_macos::MacOsKeychainStore;
-pub use leases::SecretLeaseManager;
+pub use leases::{PerUseApproval, SecretLeaseManager};
 pub use scrubber::{
     ChunkScrubber, ScrubbingLineReader, ScrubbingReader, SecretScrubber, MIN_SCRUB_SECRET_LEN,
 };

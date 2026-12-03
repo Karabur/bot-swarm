@@ -120,6 +120,10 @@ pub enum VaultError {
         sink: String,
     },
 
+    /// The secret needs the user's approval for each use, and no approval was given.
+    #[error("secret '{0}' needs approval for each use")]
+    PerUseApprovalRequired(String),
+
     /// An underlying OS keychain or storage backend failure occurred.
     #[error("secret store backend error: {0}")]
     Backend(String),
