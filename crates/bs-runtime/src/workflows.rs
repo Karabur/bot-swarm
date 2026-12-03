@@ -10,7 +10,9 @@
 //! - `exec` steps run inside the node's OS sandbox with the Bot's deny list and no network.
 //! - Every step is checkpointed in the workflow journal (`workflow_runs` / `workflow_steps`).
 //!   After a restart the scheduler requeues the session and the run resumes from the last
-//!   completed step.
+//!   completed step. The executor holds the run lease while it runs, so two processes never
+//!   run one workflow at once; a step that started but did not finish is re-run only when it
+//!   is idempotent, otherwise the run waits for the user (see `WorkflowStepSpec`).
 //! - Progress is shown in the World Graph as `WorldSession::dag_steps` plus `FlowEdge`s.
 //!
 //! [`start_workflow_run`] is the one entry point that starts a run (desktop, headless, the
@@ -275,17 +277,7 @@ pub async fn start_workflow_run(
     if let Err(err) = started {
         let mut failed = state;
         failed.last_error = Some(format!("session did not start: {err}"));
-        let _ = engine
-            .journal()
-            .checkpoint_run(
-                &run_id,
-                &session_id,
-                &spec.id,
-                WorkflowRunStatus::Failed,
-                None,
-                &failed,
-            )
-            .await;
+        let _ = engine.journal().fail_unclaimed_run(&run_id, &failed).await;
         return Err(err.into());
     }
 
@@ -664,8 +656,15 @@ impl WorkflowSessionExecutor {
             cancel: harness_cancel,
         };
 
+        let lease_ttl = *self
+            .shared
+            .workflow_lease_ttl
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let outcome = self
             .engine
+            .clone()
+            .with_lease_ttl(lease_ttl)
             .resume_workflow_run(&spec, &run_id, &exec_ctx)
             .await;
         drop(exec_ctx);

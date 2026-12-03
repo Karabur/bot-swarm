@@ -401,34 +401,62 @@ steps:
         counter.display()
     );
 
-    // First node: the agent step never returns (the process "dies" in the middle of it).
-    let started_tx = Arc::new(tokio::sync::Notify::new());
-    let hang = {
-        let started_tx = Arc::clone(&started_tx);
-        ScriptedRunner::new(Box::new(move |_req| {
-            started_tx.notify_one();
-            Box::pin(std::future::pending())
-        }))
-    };
-    let first = start_node(tmp.path(), hang as Arc<dyn AgentRunner>, false).await?;
-    first.runtime.start(&first.scheduler, None, None).await?;
-    first.write_global_workflow("report.yaml", &workflow)?;
-    let mut req = WorkflowRunRequest::new("report");
-    req.bot_id = Some(BotId::new(BOT));
-    let started = first.runtime.start_workflow_run(req).await?;
-    tokio::time::timeout(WAIT, started_tx.notified())
-        .await
-        .map_err(|_| anyhow!("the agent step did not start"))?;
-    assert_eq!(std::fs::read_to_string(&counter)?.lines().count(), 1);
-    let before = first.journal(&started.session_id).await?;
+    // First node: the agent step never returns, and the process "dies" in the middle of it.
+    // It runs on its own Tokio runtime, which is shut down without running any more of its
+    // code (like a killed process): its run lease stays in the journal until it expires.
+    let root = tmp.path().to_path_buf();
+    let counter_path = counter.clone();
+    let workflow_text = workflow.clone();
+    let (started, before) = std::thread::spawn(move || -> Result<_> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let out = rt.block_on(async move {
+            let started_tx = Arc::new(tokio::sync::Notify::new());
+            let hang = {
+                let started_tx = Arc::clone(&started_tx);
+                ScriptedRunner::new(Box::new(move |_req| {
+                    started_tx.notify_one();
+                    Box::pin(std::future::pending())
+                }))
+            };
+            let first = start_node(&root, hang as Arc<dyn AgentRunner>, false).await?;
+            first
+                .runtime
+                .set_workflow_lease_ttl_for_tests(Duration::from_millis(600));
+            first.runtime.start(&first.scheduler, None, None).await?;
+            first.write_global_workflow("report.yaml", &workflow_text)?;
+            let mut req = WorkflowRunRequest::new("report");
+            req.bot_id = Some(BotId::new(BOT));
+            let started = first.runtime.start_workflow_run(req).await?;
+            tokio::time::timeout(WAIT, started_tx.notified())
+                .await
+                .map_err(|_| anyhow!("the agent step did not start"))?;
+            assert_eq!(std::fs::read_to_string(&counter_path)?.lines().count(), 1);
+            let before = first.journal(&started.session_id).await?;
+            Ok::<_, anyhow::Error>((started, before))
+        });
+        rt.shutdown_background();
+        out
+    })
+    .join()
+    .map_err(|_| anyhow!("first node thread panicked"))??;
     assert_eq!(
         before.get(&("prepare".to_owned(), 0)).map(String::as_str),
         Some("completed"),
         "{before:?}"
     );
+    assert_eq!(
+        before.get(&("write".to_owned(), 0)).map(String::as_str),
+        Some("running"),
+        "{before:?}"
+    );
 
     // Second node on the same state directory: startup recovery requeues the session and the
-    // executor resumes the run from its journal.
+    // executor takes the run once the dead node's lease expired. The agent step started but
+    // has no result, and an agent turn is not idempotent, so it is not run again by itself:
+    // the run waits for the user (review-3 P2).
     let runner = ScriptedRunner::answering(|_| "the report".to_owned());
     let second = start_node(
         tmp.path(),
@@ -436,10 +464,30 @@ steps:
         false,
     )
     .await?;
+    second
+        .runtime
+        .set_workflow_lease_ttl_for_tests(Duration::from_millis(600));
     let mut rx = second.world_hub.subscribe();
     let report = second.runtime.start(&second.scheduler, None, None).await?;
     assert_eq!(report.requeued, vec![started.session_id.clone()]);
 
+    let (state, output) = finished(&mut rx, &started.session_id).await?;
+    assert_eq!(state, SessionState::WaitingInput, "{output}");
+    assert!(output.contains("no recorded result"), "{output}");
+    assert!(runner.prompts().is_empty());
+    let waiting = bs_runtime::list_waiting_approvals(&second.db).await?;
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].step_id, "write");
+
+    // The user approves a re-run: the agent step runs once more and the run finishes.
+    bs_runtime::resolve_workflow_approval(
+        &second.scheduler,
+        &second.db,
+        &started.session_id,
+        "write",
+        true,
+    )
+    .await?;
     let (state, output) = finished(&mut rx, &started.session_id).await?;
     assert_eq!(state, SessionState::Completed, "{output}");
     assert_eq!(output, "the report");
@@ -453,7 +501,6 @@ steps:
         "{journal:?}"
     );
     assert_eq!(second.run_status(&started.session_id).await?, "completed");
-    drop(first);
     Ok(())
 }
 

@@ -30,6 +30,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("migrations/011_group_chat_channel_state.sql"),
     ),
     (12, include_str!("migrations/012_pending_chat_turns.sql")),
+    (13, include_str!("migrations/013_workflow_run_lease.sql")),
 ];
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;

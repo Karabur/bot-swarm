@@ -1,12 +1,21 @@
 //! Durable SQLite checkpoint journal backed by `WorkflowsRepo` (`T5.3`).
+//!
+//! Every checkpoint of a running workflow is written by the executor that holds the run lease
+//! (review-3 P2). The lease is a row-level claim with an expiry that the holder renews while it
+//! runs; writes check the holder in the same transaction, so an executor that lost the lease
+//! cannot overwrite the run, and a `completed` step row is never written again.
 
 use crate::error::{PluginError, Result};
 use crate::workflows::schema::{StepExecutionOutput, WorkflowEvalContext};
 use bs_proto::{DagStepStatus, SessionId, WorkflowRunId};
-use bs_storage::{WorkflowRunRecord, WorkflowStepRecord, WorkflowsRepo};
+use bs_storage::{
+    FencedWrite, WorkflowLeaseAcquire, WorkflowRunRecord, WorkflowRunUpdate, WorkflowStepRecord,
+    WorkflowsRepo,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 /// Execution status persisted in `workflow_runs.status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,10 +59,68 @@ pub struct WorkflowRunState {
     pub last_error: Option<String>,
 }
 
+/// The run lease one executor holds while it drives a run (review-3 P2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLease {
+    run_id: WorkflowRunId,
+    owner: String,
+}
+
+impl RunLease {
+    /// The run this lease is for.
+    pub fn run_id(&self) -> &WorkflowRunId {
+        &self.run_id
+    }
+
+    /// The unique id of the executor that holds the lease.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+}
+
+/// Result of [`WorkflowJournal::try_acquire_lease`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseAttempt {
+    Acquired(RunLease),
+    /// Another executor holds a live lease until `expires_at_ms`.
+    Held {
+        owner: String,
+        expires_at_ms: i64,
+    },
+}
+
+/// Step rows of a run, as loaded for a resume.
+#[derive(Debug, Clone, Default)]
+pub struct StepCheckpoints {
+    /// Steps that finished successfully, keyed by `(step_id, iteration)`.
+    pub completed: HashMap<(String, u32), WorkflowStepRecord>,
+    /// Steps with a start record and no finish record (status `running`): the executor
+    /// stopped while they ran, or they are paused (`human_approval`, control steps).
+    pub started: HashMap<(String, u32), WorkflowStepRecord>,
+}
+
 /// Durable checkpoint wrapper over [`WorkflowsRepo`].
 #[derive(Debug, Clone)]
 pub struct WorkflowJournal {
     repo: WorkflowsRepo,
+}
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+fn ttl_ms(ttl: Duration) -> i64 {
+    i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn step_status_str(status: DagStepStatus) -> &'static str {
+    match status {
+        DagStepStatus::Pending => "pending",
+        DagStepStatus::Running => "running",
+        DagStepStatus::Completed => "completed",
+        DagStepStatus::Failed => "failed",
+        DagStepStatus::Skipped => "skipped",
+    }
 }
 
 impl WorkflowJournal {
@@ -61,7 +128,7 @@ impl WorkflowJournal {
         Self { repo }
     }
 
-    /// Persists the initial workflow run row before step 1 begins.
+    /// Persists the initial workflow run row before step 1 begins. Fails when the run exists.
     pub async fn init_run(
         &self,
         run_id: &WorkflowRunId,
@@ -76,23 +143,100 @@ impl WorkflowJournal {
             status: WorkflowRunStatus::Running.as_str().to_owned(),
             current_step_id: None,
             state: serde_json::to_value(state)?,
-            updated_at_ms: Utc::now().timestamp_millis(),
+            updated_at_ms: now_ms(),
         };
-        self.repo.upsert_workflow_run(&record).await?;
+        self.repo.insert_workflow_run(&record).await?;
         Ok(())
     }
 
-    /// Records that `step_id` (at `iteration`) has started and updates the run checkpoint.
-    pub async fn checkpoint_step_started(
+    /// Tries to take the run lease for `owner` for `ttl`.
+    pub async fn try_acquire_lease(
         &self,
         run_id: &WorkflowRunId,
-        session_id: &SessionId,
-        workflow_id: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> Result<LeaseAttempt> {
+        match self
+            .repo
+            .try_acquire_workflow_run_lease(run_id, owner, now_ms(), ttl_ms(ttl))
+            .await?
+        {
+            WorkflowLeaseAcquire::Acquired => Ok(LeaseAttempt::Acquired(RunLease {
+                run_id: run_id.clone(),
+                owner: owner.to_owned(),
+            })),
+            WorkflowLeaseAcquire::Held {
+                owner,
+                expires_at_ms,
+            } => Ok(LeaseAttempt::Held {
+                owner,
+                expires_at_ms,
+            }),
+            WorkflowLeaseAcquire::Missing => {
+                Err(PluginError::WorkflowNotFound(format!("run {run_id}")))
+            }
+        }
+    }
+
+    /// Extends `lease` by `ttl`. Returns `false` when another executor took the run.
+    pub async fn renew_lease(&self, lease: &RunLease, ttl: Duration) -> Result<bool> {
+        Ok(self
+            .repo
+            .renew_workflow_run_lease(&lease.run_id, &lease.owner, now_ms(), ttl_ms(ttl))
+            .await?)
+    }
+
+    /// Gives up `lease`.
+    pub async fn release_lease(&self, lease: &RunLease) -> Result<()> {
+        Ok(self
+            .repo
+            .release_workflow_run_lease(&lease.run_id, &lease.owner)
+            .await?)
+    }
+
+    async fn write_fenced(
+        &self,
+        lease: &RunLease,
+        step: Option<&WorkflowStepRecord>,
+        status: WorkflowRunStatus,
+        current_step_id: Option<&str>,
+        state: &WorkflowRunState,
+    ) -> Result<()> {
+        let update = WorkflowRunUpdate {
+            status: status.as_str().to_owned(),
+            current_step_id: current_step_id.map(ToOwned::to_owned),
+            state: serde_json::to_value(state)?,
+            updated_at_ms: now_ms(),
+        };
+        match self
+            .repo
+            .write_workflow_checkpoint(&lease.run_id, &lease.owner, step, &update)
+            .await?
+        {
+            FencedWrite::Written => Ok(()),
+            FencedWrite::LeaseLost => Err(PluginError::WorkflowLeaseLost(
+                lease.run_id.as_str().to_owned(),
+            )),
+            FencedWrite::StepAlreadyCompleted => {
+                let (step_id, iteration) = step
+                    .map(|s| (s.step_id.clone(), s.iteration))
+                    .unwrap_or_default();
+                Err(PluginError::WorkflowStepAlreadyCompleted { step_id, iteration })
+            }
+        }
+    }
+
+    /// Records that `step_id` (at `iteration`) has started and updates the run checkpoint.
+    /// `start_output` is kept on the step row for recovery (for example the commit a
+    /// `git_commit` step started from).
+    pub async fn checkpoint_step_started(
+        &self,
+        lease: &RunLease,
         step_id: &str,
         iteration: u32,
+        start_output: Option<serde_json::Value>,
         state: &mut WorkflowRunState,
     ) -> Result<()> {
-        let now = Utc::now().timestamp_millis();
         state
             .eval
             .steps
@@ -106,23 +250,18 @@ impl WorkflowJournal {
                 status: DagStepStatus::Running,
                 ..Default::default()
             });
-
-        self.repo
-            .upsert_workflow_step(&WorkflowStepRecord {
-                run_id: run_id.clone(),
-                step_id: step_id.to_owned(),
-                iteration: i64::from(iteration),
-                status: "running".to_owned(),
-                output: None,
-                started_at_ms: Some(now),
-                finished_at_ms: None,
-            })
-            .await?;
-
-        self.checkpoint_run(
-            run_id,
-            session_id,
-            workflow_id,
+        let step = WorkflowStepRecord {
+            run_id: lease.run_id.clone(),
+            step_id: step_id.to_owned(),
+            iteration: i64::from(iteration),
+            status: "running".to_owned(),
+            output: start_output,
+            started_at_ms: Some(now_ms()),
+            finished_at_ms: None,
+        };
+        self.write_fenced(
+            lease,
+            Some(&step),
             WorkflowRunStatus::Running,
             Some(step_id),
             state,
@@ -130,13 +269,12 @@ impl WorkflowJournal {
         .await
     }
 
-    /// Records completion/failure/pause of `step_id` (at `iteration`) and updates the run checkpoint.
+    /// Records completion/failure/pause of `step_id` (at `iteration`) and updates the run
+    /// checkpoint, in one transaction.
     #[allow(clippy::too_many_arguments)]
     pub async fn checkpoint_step_finished(
         &self,
-        run_id: &WorkflowRunId,
-        session_id: &SessionId,
-        workflow_id: &str,
+        lease: &RunLease,
         step_id: &str,
         iteration: u32,
         status: DagStepStatus,
@@ -144,73 +282,62 @@ impl WorkflowJournal {
         run_status: WorkflowRunStatus,
         state: &mut WorkflowRunState,
     ) -> Result<()> {
-        let now = Utc::now().timestamp_millis();
         state.eval.steps.insert(step_id.to_owned(), output.clone());
-
-        let step_status_str = match status {
-            DagStepStatus::Pending => "pending",
-            DagStepStatus::Running => "running",
-            DagStepStatus::Completed => "completed",
-            DagStepStatus::Failed => "failed",
-            DagStepStatus::Skipped => "skipped",
+        let step = WorkflowStepRecord {
+            run_id: lease.run_id.clone(),
+            step_id: step_id.to_owned(),
+            iteration: i64::from(iteration),
+            status: step_status_str(status).to_owned(),
+            output: Some(serde_json::to_value(output)?),
+            started_at_ms: None,
+            finished_at_ms: Some(now_ms()),
         };
-
-        self.repo
-            .upsert_workflow_step(&WorkflowStepRecord {
-                run_id: run_id.clone(),
-                step_id: step_id.to_owned(),
-                iteration: i64::from(iteration),
-                status: step_status_str.to_owned(),
-                output: Some(serde_json::to_value(output)?),
-                started_at_ms: None,
-                finished_at_ms: Some(now),
-            })
-            .await?;
-
-        self.checkpoint_run(
-            run_id,
-            session_id,
-            workflow_id,
-            run_status,
-            Some(step_id),
-            state,
-        )
-        .await
+        self.write_fenced(lease, Some(&step), run_status, Some(step_id), state)
+            .await
     }
 
-    /// Updates the top-level `workflow_runs` checkpoint row.
+    /// Updates the top-level `workflow_runs` checkpoint row as the lease holder.
     pub async fn checkpoint_run(
         &self,
-        run_id: &WorkflowRunId,
-        session_id: &SessionId,
-        workflow_id: &str,
+        lease: &RunLease,
         status: WorkflowRunStatus,
         current_step_id: Option<&str>,
-        state: &WorkflowRunState,
+        state: &mut WorkflowRunState,
     ) -> Result<()> {
-        self.repo
-            .upsert_workflow_run(&WorkflowRunRecord {
-                run_id: run_id.clone(),
-                session_id: session_id.clone(),
-                workflow_id: workflow_id.to_owned(),
-                status: status.as_str().to_owned(),
-                current_step_id: current_step_id.map(ToOwned::to_owned),
-                state: serde_json::to_value(state)?,
-                updated_at_ms: Utc::now().timestamp_millis(),
-            })
-            .await?;
-        Ok(())
+        self.write_fenced(lease, None, status, current_step_id, state)
+            .await
     }
 
-    /// Loads a persisted run record, decoded [`WorkflowRunState`], and completed step checkpoints.
+    /// Marks a run that no executor has claimed yet as failed (for example when its session
+    /// could not start). Returns `false` when the run already moved on.
+    pub async fn fail_unclaimed_run(
+        &self,
+        run_id: &WorkflowRunId,
+        state: &WorkflowRunState,
+    ) -> Result<bool> {
+        let now = now_ms();
+        Ok(self
+            .repo
+            .update_workflow_run_if(
+                run_id,
+                WorkflowRunStatus::Running.as_str(),
+                None,
+                now,
+                &WorkflowRunUpdate {
+                    status: WorkflowRunStatus::Failed.as_str().to_owned(),
+                    current_step_id: None,
+                    state: serde_json::to_value(state)?,
+                    updated_at_ms: now,
+                },
+            )
+            .await?)
+    }
+
+    /// Loads a persisted run record, decoded [`WorkflowRunState`], and step checkpoints.
     pub async fn load_checkpoint(
         &self,
         run_id: &WorkflowRunId,
-    ) -> Result<(
-        WorkflowRunRecord,
-        WorkflowRunState,
-        HashMap<(String, u32), WorkflowStepRecord>,
-    )> {
+    ) -> Result<(WorkflowRunRecord, WorkflowRunState, StepCheckpoints)> {
         let run = self
             .repo
             .get_workflow_run(run_id)
@@ -218,14 +345,23 @@ impl WorkflowJournal {
             .ok_or_else(|| PluginError::WorkflowNotFound(format!("run {run_id}")))?;
         let state: WorkflowRunState = serde_json::from_value(run.state.clone())?;
         let steps = self.repo.list_workflow_steps(run_id).await?;
-        let mut completed = HashMap::new();
+        let mut checkpoints = StepCheckpoints::default();
         for step in steps {
-            if step.status == "completed" {
-                let iter_u32 = u32::try_from(step.iteration).unwrap_or(0);
-                completed.insert((step.step_id.clone(), iter_u32), step);
+            let Ok(iter_u32) = u32::try_from(step.iteration) else {
+                continue;
+            };
+            let key = (step.step_id.clone(), iter_u32);
+            match step.status.as_str() {
+                "completed" => {
+                    checkpoints.completed.insert(key, step);
+                }
+                "running" => {
+                    checkpoints.started.insert(key, step);
+                }
+                _ => {}
             }
         }
-        Ok((run, state, completed))
+        Ok((run, state, checkpoints))
     }
 
     /// Lists all step execution records for `run_id`.
@@ -262,14 +398,27 @@ impl WorkflowJournal {
         if !approved {
             state.last_error = Some(format!("human approval denied at step `{step_id}`"));
         }
-        self.checkpoint_run(
-            run_id,
-            &run.session_id,
-            &run.workflow_id,
-            next_status,
-            Some(step_id),
-            &state,
-        )
-        .await
+        let now = now_ms();
+        let written = self
+            .repo
+            .update_workflow_run_if(
+                run_id,
+                &run.status,
+                run.current_step_id.as_deref(),
+                now,
+                &WorkflowRunUpdate {
+                    status: next_status.as_str().to_owned(),
+                    current_step_id: Some(step_id.to_owned()),
+                    state: serde_json::to_value(&state)?,
+                    updated_at_ms: now,
+                },
+            )
+            .await?;
+        if !written {
+            return Err(PluginError::WorkflowRunBusy(format!(
+                "run {run_id} changed while the approval was recorded"
+            )));
+        }
+        Ok(())
     }
 }

@@ -1,10 +1,16 @@
 //! Durable deterministic workflow execution engine (`T5.3`, `FR-U8`, `FR-S8`).
+//!
+//! One executor drives a run at a time: it holds the run lease (see [`WorkflowJournal`]) and
+//! renews it while it runs. When the lease is lost, the executor stops its step and writes
+//! nothing more.
 
 use crate::error::{PluginError, Result};
 use crate::registry::{
     CatalogItem, CatalogSpec, ExtensionRegistry, LaunchParamField, LaunchParamFieldType,
 };
-use crate::workflows::journal::{WorkflowJournal, WorkflowRunState, WorkflowRunStatus};
+use crate::workflows::journal::{
+    LeaseAttempt, RunLease, StepCheckpoints, WorkflowJournal, WorkflowRunState, WorkflowRunStatus,
+};
 use crate::workflows::schema::{
     StepExecutionOutput, WorkflowEvalContext, WorkflowSpec, WorkflowStepSpec,
     HARD_MAX_LOOP_ITERATIONS,
@@ -13,16 +19,21 @@ use bs_harnesses::{AgentRunner, HarnessCancelToken, HarnessEvent, TurnRequest};
 use bs_mcp::McpSessionPrincipal;
 use bs_proto::{DagStepStatus, DagStepView, FlowEdge, FlowKind, SessionId, WorkflowRunId};
 use bs_sandbox::{SandboxRunner, SandboxSpec, TextScrubber};
-use bs_storage::{WorkflowStepRecord, WorkflowsRepo};
+use bs_storage::WorkflowsRepo;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// How long a run lease lasts without renewal. The holder renews it every third of this.
+/// After a crash, another executor can take the run once the lease expired.
+pub const DEFAULT_RUN_LEASE_TTL: Duration = Duration::from_secs(30);
 
 /// Live events emitted by [`WorkflowEngine`] for World Graph DAG & flow animations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,6 +81,104 @@ pub struct WorkflowRunOutcome {
 #[derive(Debug, Clone)]
 pub struct WorkflowEngine {
     journal: WorkflowJournal,
+    lease_ttl: Duration,
+}
+
+/// Per-drive context: the run, its lease, and the checkpoints loaded for a resume.
+struct Drive<'a> {
+    spec: &'a WorkflowSpec,
+    run_id: &'a WorkflowRunId,
+    session_id: &'a SessionId,
+    exec_ctx: &'a WorkflowExecContext,
+    lease: &'a RunLease,
+    checkpoints: &'a StepCheckpoints,
+    /// Cancelled when the session is cancelled or the lease is lost.
+    run_cancel: HarnessCancelToken,
+    lease_lost: Arc<AtomicBool>,
+}
+
+impl Drive<'_> {
+    fn stop_error(&self) -> PluginError {
+        if self.lease_lost.load(Ordering::SeqCst) {
+            PluginError::WorkflowLeaseLost(self.run_id.as_str().to_owned())
+        } else {
+            PluginError::Harness(bs_harnesses::HarnessError::Cancelled)
+        }
+    }
+}
+
+/// What to do with a step that started before the executor stopped and has no result.
+enum Recovery {
+    /// Run it again.
+    Rerun,
+    /// It finished: record this output.
+    Done(StepExecutionOutput),
+    /// Ask the user.
+    Ask,
+}
+
+/// Renews the lease while a drive runs; releases it when dropped.
+struct LeaseGuard {
+    journal: WorkflowJournal,
+    lease: RunLease,
+    renewer: tokio::task::JoinHandle<()>,
+    released: bool,
+}
+
+impl LeaseGuard {
+    async fn release(mut self) {
+        self.renewer.abort();
+        self.released = true;
+        if let Err(err) = self.journal.release_lease(&self.lease).await {
+            tracing::warn!(run_id = %self.lease.run_id(), error = %err, "could not release workflow run lease");
+        }
+    }
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        self.renewer.abort();
+        if !self.released {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let journal = self.journal.clone();
+                let lease = self.lease.clone();
+                handle.spawn(async move {
+                    let _ = journal.release_lease(&lease).await;
+                });
+            }
+        }
+    }
+}
+
+/// Journal iteration key of a loop body pass: unique for every pass of nested loops
+/// (`parent * (HARD_MAX_LOOP_ITERATIONS + 1) + pass`; a top-level loop gives `pass`).
+fn nested_iteration(parent: u32, pass: u32) -> Result<u32> {
+    parent
+        .checked_mul(HARD_MAX_LOOP_ITERATIONS + 1)
+        .and_then(|base| base.checked_add(pass))
+        .ok_or_else(|| PluginError::WorkflowSchema("loops are nested too deeply".to_owned()))
+}
+
+fn step_kind(step: &WorkflowStepSpec) -> &'static str {
+    match step {
+        WorkflowStepSpec::AgentPrompt { .. } => "agent_prompt",
+        WorkflowStepSpec::Exec { .. } => "exec",
+        WorkflowStepSpec::GitCommit { .. } => "git_commit",
+        WorkflowStepSpec::Condition { .. } => "condition",
+        WorkflowStepSpec::Loop { .. } => "loop",
+        WorkflowStepSpec::HumanApproval { .. } => "human_approval",
+    }
+}
+
+fn failed_output(iteration: u32, error: &str) -> StepExecutionOutput {
+    StepExecutionOutput {
+        exit_code: Some(1),
+        stdout: None,
+        stderr: Some(error.to_owned()),
+        output: serde_json::json!({ "error": error }),
+        iteration,
+        status: DagStepStatus::Failed,
+    }
 }
 
 impl WorkflowEngine {
@@ -77,7 +186,14 @@ impl WorkflowEngine {
     pub fn new(workflows_repo: WorkflowsRepo) -> Self {
         Self {
             journal: WorkflowJournal::new(workflows_repo),
+            lease_ttl: DEFAULT_RUN_LEASE_TTL,
         }
+    }
+
+    /// Sets how long a run lease lasts without renewal (tests use a short one).
+    pub fn with_lease_ttl(mut self, ttl: Duration) -> Self {
+        self.lease_ttl = ttl.max(Duration::from_millis(100));
+        self
     }
 
     /// Returns a reference to the underlying [`WorkflowJournal`].
@@ -95,35 +211,25 @@ impl WorkflowEngine {
     ) -> Result<WorkflowRunOutcome> {
         spec.validate()?;
         let run_id = WorkflowRunId::new_ulid();
-        let mut state = WorkflowRunState {
+        let state = WorkflowRunState {
             eval: WorkflowEvalContext {
                 inputs,
                 ..Default::default()
             },
             ..Default::default()
         };
-
         self.journal
             .init_run(&run_id, session_id, &spec.id, &state)
             .await?;
-
-        self.emit_dag(spec, &run_id, session_id, &state, exec_ctx)
-            .await;
-
-        let completed_checkpoints = HashMap::new();
-        self.drive_steps(
-            spec,
-            &run_id,
-            session_id,
-            &mut state,
-            &completed_checkpoints,
-            exec_ctx,
-        )
-        .await
+        self.resume_workflow_run(spec, &run_id, exec_ctx).await
     }
 
     /// Resumes a previously started or paused workflow run from its SQLite checkpoints
     /// without re-executing already completed steps.
+    ///
+    /// The run lease is taken first. When another executor holds it, this waits until that
+    /// lease expires (the holder died) and fails with [`PluginError::WorkflowRunBusy`] when the
+    /// holder renews it (it is alive).
     pub async fn resume_workflow_run(
         &self,
         spec: &WorkflowSpec,
@@ -131,7 +237,22 @@ impl WorkflowEngine {
         exec_ctx: &WorkflowExecContext,
     ) -> Result<WorkflowRunOutcome> {
         spec.validate()?;
-        let (run, mut state, completed_checkpoints) = self.journal.load_checkpoint(run_id).await?;
+        let lease = self.acquire_lease(run_id, &exec_ctx.cancel).await?;
+        let guard = self.start_renewer(lease, exec_ctx);
+        let result = self.drive_leased(spec, run_id, &guard, exec_ctx).await;
+        guard.0.release().await;
+        result
+    }
+
+    async fn drive_leased(
+        &self,
+        spec: &WorkflowSpec,
+        run_id: &WorkflowRunId,
+        guard: &(LeaseGuard, HarnessCancelToken, Arc<AtomicBool>),
+        exec_ctx: &WorkflowExecContext,
+    ) -> Result<WorkflowRunOutcome> {
+        let (lease_guard, run_cancel, lease_lost) = guard;
+        let (run, mut state, checkpoints) = self.journal.load_checkpoint(run_id).await?;
         if run.workflow_id != spec.id {
             return Err(PluginError::WorkflowSchema(format!(
                 "run {run_id} belongs to workflow `{}`, not `{}`",
@@ -152,18 +273,105 @@ impl WorkflowEngine {
             });
         }
 
-        self.emit_dag(spec, run_id, &run.session_id, &state, exec_ctx)
-            .await;
-
-        self.drive_steps(
+        let drive = Drive {
             spec,
             run_id,
-            &run.session_id,
-            &mut state,
-            &completed_checkpoints,
+            session_id: &run.session_id,
             exec_ctx,
+            lease: &lease_guard.lease,
+            checkpoints: &checkpoints,
+            run_cancel: run_cancel.clone(),
+            lease_lost: Arc::clone(lease_lost),
+        };
+        self.emit_dag(&drive, &state).await;
+        self.drive_steps(&drive, &mut state).await
+    }
+
+    /// Takes the run lease, waiting for a dead holder's lease to expire.
+    async fn acquire_lease(
+        &self,
+        run_id: &WorkflowRunId,
+        cancel: &HarnessCancelToken,
+    ) -> Result<RunLease> {
+        let owner = format!("wfx_{}", ulid::Ulid::new().to_string().to_lowercase());
+        let poll = (self.lease_ttl / 4).clamp(Duration::from_millis(25), Duration::from_secs(1));
+        let mut seen: Option<(String, i64)> = None;
+        loop {
+            match self
+                .journal
+                .try_acquire_lease(run_id, &owner, self.lease_ttl)
+                .await?
+            {
+                LeaseAttempt::Acquired(lease) => return Ok(lease),
+                LeaseAttempt::Held {
+                    owner: holder,
+                    expires_at_ms,
+                } => {
+                    if let Some((seen_holder, seen_expiry)) = &seen {
+                        // The holder renewed its lease, or another executor took the run:
+                        // a live executor drives it.
+                        if *seen_holder != holder || *seen_expiry != expires_at_ms {
+                            return Err(PluginError::WorkflowRunBusy(format!(
+                                "run {run_id} is being run by another executor"
+                            )));
+                        }
+                    }
+                    seen = Some((holder, expires_at_ms));
+                    if cancel.is_cancelled() {
+                        return Err(PluginError::Harness(bs_harnesses::HarnessError::Cancelled));
+                    }
+                    tokio::time::sleep(poll).await;
+                }
+            }
+        }
+    }
+
+    /// Starts renewing `lease`. The returned token is cancelled when the session is cancelled
+    /// or the lease is lost (the flag tells which).
+    fn start_renewer(
+        &self,
+        lease: RunLease,
+        exec_ctx: &WorkflowExecContext,
+    ) -> (LeaseGuard, HarnessCancelToken, Arc<AtomicBool>) {
+        let run_cancel = exec_ctx.cancel.child_token();
+        let lease_lost = Arc::new(AtomicBool::new(false));
+        let renewer = {
+            let journal = self.journal.clone();
+            let lease = lease.clone();
+            let ttl = self.lease_ttl;
+            let run_cancel = run_cancel.clone();
+            let lease_lost = Arc::clone(&lease_lost);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(ttl / 3);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    match journal.renew_lease(&lease, ttl).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!(run_id = %lease.run_id(), "workflow run lease lost; stopping this executor");
+                            lease_lost.store(true, Ordering::SeqCst);
+                            run_cancel.cancel();
+                            return;
+                        }
+                        Err(err) => {
+                            tracing::warn!(run_id = %lease.run_id(), error = %err, "could not renew workflow run lease");
+                        }
+                    }
+                }
+            })
+        };
+        (
+            LeaseGuard {
+                journal: self.journal.clone(),
+                lease,
+                renewer,
+                released: false,
+            },
+            run_cancel,
+            lease_lost,
         )
-        .await
     }
 
     /// Resumes all incomplete workflow runs associated with `session_id`.
@@ -201,111 +409,75 @@ impl WorkflowEngine {
 
     async fn drive_steps(
         &self,
-        spec: &WorkflowSpec,
-        run_id: &WorkflowRunId,
-        session_id: &SessionId,
+        d: &Drive<'_>,
         state: &mut WorkflowRunState,
-        completed: &HashMap<(String, u32), WorkflowStepRecord>,
-        exec_ctx: &WorkflowExecContext,
     ) -> Result<WorkflowRunOutcome> {
         let mut prev_step_id: Option<String> = None;
         let exec_res = self
-            .run_step_list(
-                spec,
-                &spec.steps,
-                0,
-                &mut prev_step_id,
-                run_id,
-                session_id,
-                state,
-                completed,
-                exec_ctx,
-            )
+            .run_step_list(d, &d.spec.steps, 0, &mut prev_step_id, state)
             .await;
 
         match exec_res {
-            Ok(Some(paused_step)) => {
-                let dag_steps = spec.to_dag_steps(&state.eval.steps);
-                Ok(WorkflowRunOutcome {
-                    run_id: run_id.clone(),
-                    session_id: session_id.clone(),
-                    workflow_id: spec.id.clone(),
-                    status: WorkflowRunStatus::WaitingInput,
-                    paused_at_step: Some(paused_step),
-                    dag_steps,
-                    state: state.clone(),
-                })
-            }
+            Ok(Some(paused_step)) => Ok(WorkflowRunOutcome {
+                run_id: d.run_id.clone(),
+                session_id: d.session_id.clone(),
+                workflow_id: d.spec.id.clone(),
+                status: WorkflowRunStatus::WaitingInput,
+                paused_at_step: Some(paused_step),
+                dag_steps: d.spec.to_dag_steps(&state.eval.steps),
+                state: state.clone(),
+            }),
             Ok(None) => {
                 self.journal
-                    .checkpoint_run(
-                        run_id,
-                        session_id,
-                        &spec.id,
-                        WorkflowRunStatus::Completed,
-                        None,
-                        state,
-                    )
+                    .checkpoint_run(d.lease, WorkflowRunStatus::Completed, None, state)
                     .await?;
-                self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                    .await;
-                let dag_steps = spec.to_dag_steps(&state.eval.steps);
+                self.emit_dag(d, state).await;
                 Ok(WorkflowRunOutcome {
-                    run_id: run_id.clone(),
-                    session_id: session_id.clone(),
-                    workflow_id: spec.id.clone(),
+                    run_id: d.run_id.clone(),
+                    session_id: d.session_id.clone(),
+                    workflow_id: d.spec.id.clone(),
                     status: WorkflowRunStatus::Completed,
                     paused_at_step: None,
-                    dag_steps,
+                    dag_steps: d.spec.to_dag_steps(&state.eval.steps),
                     state: state.clone(),
                 })
             }
             Err(err) => {
-                state.last_error = Some(err.to_string());
-                let _ = self
-                    .journal
-                    .checkpoint_run(
-                        run_id,
-                        session_id,
-                        &spec.id,
-                        WorkflowRunStatus::Failed,
-                        None,
-                        state,
-                    )
-                    .await;
-                self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                    .await;
+                let err = if d.lease_lost.load(Ordering::SeqCst) {
+                    PluginError::WorkflowLeaseLost(d.run_id.as_str().to_owned())
+                } else {
+                    err
+                };
+                // An executor that lost the lease writes nothing (the fenced write fails).
+                if !matches!(err, PluginError::WorkflowLeaseLost(_)) {
+                    state.last_error = Some(err.to_string());
+                    let _ = self
+                        .journal
+                        .checkpoint_run(d.lease, WorkflowRunStatus::Failed, None, state)
+                        .await;
+                    self.emit_dag(d, state).await;
+                }
                 Err(err)
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_step_list<'a>(
         &'a self,
-        spec: &'a WorkflowSpec,
+        d: &'a Drive<'a>,
         steps: &'a [WorkflowStepSpec],
         iteration: u32,
         prev_step_id: &'a mut Option<String>,
-        run_id: &'a WorkflowRunId,
-        session_id: &'a SessionId,
         state: &'a mut WorkflowRunState,
-        completed: &'a HashMap<(String, u32), WorkflowStepRecord>,
-        exec_ctx: &'a WorkflowExecContext,
     ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
         Box::pin(async move {
             for step in steps {
                 if let Some(prev) = prev_step_id.as_deref() {
-                    self.emit_flow(session_id, prev, step.id(), exec_ctx).await;
+                    self.emit_flow(d, prev, step.id()).await;
                 }
                 *prev_step_id = Some(step.id().to_owned());
 
-                if let Some(paused) = self
-                    .execute_single_step(
-                        spec, step, iteration, run_id, session_id, state, completed, exec_ctx,
-                    )
-                    .await?
-                {
+                if let Some(paused) = self.execute_single_step(d, step, iteration, state).await? {
                     return Ok(Some(paused));
                 }
             }
@@ -313,29 +485,255 @@ impl WorkflowEngine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Records a failed step and returns `err`.
+    async fn fail_step(
+        &self,
+        d: &Drive<'_>,
+        step_id: &str,
+        iteration: u32,
+        err: PluginError,
+        state: &mut WorkflowRunState,
+    ) -> PluginError {
+        let out = failed_output(iteration, &err.to_string());
+        let _ = self
+            .journal
+            .checkpoint_step_finished(
+                d.lease,
+                step_id,
+                iteration,
+                DagStepStatus::Failed,
+                &out,
+                WorkflowRunStatus::Failed,
+                state,
+            )
+            .await;
+        self.emit_dag(d, state).await;
+        err
+    }
+
+    /// Records a completed leaf step.
+    async fn complete_step(
+        &self,
+        d: &Drive<'_>,
+        step_id: &str,
+        iteration: u32,
+        out: &StepExecutionOutput,
+        state: &mut WorkflowRunState,
+    ) -> Result<()> {
+        self.journal
+            .checkpoint_step_finished(
+                d.lease,
+                step_id,
+                iteration,
+                out.status,
+                out,
+                WorkflowRunStatus::Running,
+                state,
+            )
+            .await?;
+        self.emit_dag(d, state).await;
+        Ok(())
+    }
+
+    /// Pauses the run at `step_id` for the user, with `prompt`.
+    async fn pause_for_user(
+        &self,
+        d: &Drive<'_>,
+        step_id: &str,
+        iteration: u32,
+        prompt: String,
+        extra: serde_json::Value,
+        state: &mut WorkflowRunState,
+    ) -> Result<Option<String>> {
+        let mut output = serde_json::json!({ "prompt": prompt });
+        if let (Some(obj), serde_json::Value::Object(more)) = (output.as_object_mut(), extra) {
+            obj.extend(more);
+        }
+        state.eval.steps.insert(
+            step_id.to_owned(),
+            StepExecutionOutput {
+                output,
+                iteration,
+                status: DagStepStatus::Running,
+                ..Default::default()
+            },
+        );
+        self.journal
+            .checkpoint_run(
+                d.lease,
+                WorkflowRunStatus::WaitingInput,
+                Some(step_id),
+                state,
+            )
+            .await?;
+        self.emit_dag(d, state).await;
+        if let Some(tx) = &d.exec_ctx.events_tx {
+            let _ = tx
+                .send(WorkflowEvent::HumanApprovalRequired {
+                    run_id: d.run_id.clone(),
+                    session_id: d.session_id.clone(),
+                    step_id: step_id.to_owned(),
+                    prompt,
+                })
+                .await;
+        }
+        Ok(Some(step_id.to_owned()))
+    }
+
+    /// Decides what to do with a leaf step that started before the executor stopped and has
+    /// no result (review-3 P2).
+    async fn recover_interrupted(
+        &self,
+        d: &Drive<'_>,
+        step: &WorkflowStepSpec,
+        iteration: u32,
+    ) -> Recovery {
+        let Some(record) = d
+            .checkpoints
+            .started
+            .get(&(step.id().to_owned(), iteration))
+        else {
+            return Recovery::Rerun;
+        };
+        match step {
+            WorkflowStepSpec::AgentPrompt { idempotent, .. }
+            | WorkflowStepSpec::Exec { idempotent, .. } => {
+                if *idempotent {
+                    Recovery::Rerun
+                } else {
+                    Recovery::Ask
+                }
+            }
+            WorkflowStepSpec::GitCommit { .. } => {
+                let started = record.output.as_ref();
+                let head_before = started
+                    .and_then(|o| o.get("head_before"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
+                let Some(message) = started
+                    .and_then(|o| o.get("message"))
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    return Recovery::Ask;
+                };
+                let root = &d.exec_ctx.workspace_root;
+                let head_now = git_rev(root, "HEAD").await;
+                if head_now == head_before {
+                    return Recovery::Rerun;
+                }
+                let Some(sha) = head_now else {
+                    return Recovery::Ask;
+                };
+                let parent = git_rev(root, "HEAD^").await;
+                let subject = run_git_cmd(root, &["log", "-1", "--pretty=%B"])
+                    .await
+                    .unwrap_or_default();
+                if parent == head_before && subject.trim() == message.trim() {
+                    Recovery::Done(StepExecutionOutput {
+                        exit_code: Some(0),
+                        stdout: Some(sha.clone()),
+                        stderr: None,
+                        output: serde_json::json!({ "commit_sha": sha, "message": message }),
+                        iteration,
+                        status: DagStepStatus::Completed,
+                    })
+                } else {
+                    Recovery::Ask
+                }
+            }
+            WorkflowStepSpec::Condition { .. }
+            | WorkflowStepSpec::Loop { .. }
+            | WorkflowStepSpec::HumanApproval { .. } => Recovery::Rerun,
+        }
+    }
+
+    /// Handles an interrupted leaf step. `Ok(None)`: run it; `Ok(Some(Some(id)))`: the run
+    /// paused; `Ok(Some(None))`: the step is done.
+    async fn handle_interrupted(
+        &self,
+        d: &Drive<'_>,
+        step: &WorkflowStepSpec,
+        iteration: u32,
+        state: &mut WorkflowRunState,
+    ) -> Result<Option<Option<String>>> {
+        let id = step.id();
+        if !d
+            .checkpoints
+            .started
+            .contains_key(&(id.to_owned(), iteration))
+        {
+            return Ok(None);
+        }
+        match self.recover_interrupted(d, step, iteration).await {
+            Recovery::Rerun => Ok(None),
+            Recovery::Done(out) => {
+                self.complete_step(d, id, iteration, &out, state).await?;
+                Ok(Some(None))
+            }
+            Recovery::Ask => match state.approval_granted.remove(id) {
+                // The user approved a re-run; the decision is used once.
+                Some(true) => Ok(None),
+                Some(false) => Err(PluginError::PermissionDenied(format!(
+                    "re-run of interrupted step `{id}` denied"
+                ))),
+                None => {
+                    let prompt = format!(
+                        "Step `{id}` ({}) started before the workflow executor stopped and has \
+                         no recorded result. It may have run in part. Approve to run it again, \
+                         or deny to stop the workflow.",
+                        step_kind(step)
+                    );
+                    let paused = self
+                        .pause_for_user(
+                            d,
+                            id,
+                            iteration,
+                            prompt,
+                            serde_json::json!({ "interrupted": true }),
+                            state,
+                        )
+                        .await?;
+                    Ok(Some(paused))
+                }
+            },
+        }
+    }
+
     fn execute_single_step<'a>(
         &'a self,
-        spec: &'a WorkflowSpec,
+        d: &'a Drive<'a>,
         step: &'a WorkflowStepSpec,
         iteration: u32,
-        run_id: &'a WorkflowRunId,
-        session_id: &'a SessionId,
         state: &'a mut WorkflowRunState,
-        completed: &'a HashMap<(String, u32), WorkflowStepRecord>,
-        exec_ctx: &'a WorkflowExecContext,
     ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
         Box::pin(async move {
             let step_id = step.id().to_owned();
+            let exec_ctx = d.exec_ctx;
 
             // Skip leaf/control steps that already finished cleanly in SQLite checkpoints,
             // except Loop/Condition which internally evaluate their nested checkpoints.
             if !matches!(
                 step,
                 WorkflowStepSpec::Loop { .. } | WorkflowStepSpec::Condition { .. }
-            ) && completed.contains_key(&(step_id.clone(), iteration))
+            ) && d
+                .checkpoints
+                .completed
+                .contains_key(&(step_id.clone(), iteration))
             {
                 return Ok(None);
+            }
+            if d.run_cancel.is_cancelled() {
+                return Err(d.stop_error());
+            }
+            if matches!(
+                step,
+                WorkflowStepSpec::AgentPrompt { .. }
+                    | WorkflowStepSpec::Exec { .. }
+                    | WorkflowStepSpec::GitCommit { .. }
+            ) {
+                if let Some(handled) = self.handle_interrupted(d, step, iteration, state).await? {
+                    return Ok(handled);
+                }
             }
 
             match step {
@@ -347,10 +745,9 @@ impl WorkflowEngine {
                     ..
                 } => {
                     self.journal
-                        .checkpoint_step_started(run_id, session_id, &spec.id, id, iteration, state)
+                        .checkpoint_step_started(d.lease, id, iteration, None, state)
                         .await?;
-                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                        .await;
+                    self.emit_dag(d, state).await;
 
                     let prompt = state.eval.render_template(prompt_template);
                     let harness = harness_or_bot
@@ -367,7 +764,7 @@ impl WorkflowEngine {
                         tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
                     let turn_res = exec_ctx
                         .agent_runner
-                        .run_turn(req, ev_tx, exec_ctx.cancel.child_token())
+                        .run_turn(req, ev_tx, d.run_cancel.child_token())
                         .await;
                     let _ = drain_handle.await;
 
@@ -391,45 +788,13 @@ impl WorkflowEngine {
                                 iteration,
                                 status: DagStepStatus::Completed,
                             };
-                            self.journal
-                                .checkpoint_step_finished(
-                                    run_id,
-                                    session_id,
-                                    &spec.id,
-                                    id,
-                                    iteration,
-                                    DagStepStatus::Completed,
-                                    &step_out,
-                                    WorkflowRunStatus::Running,
-                                    state,
-                                )
+                            self.complete_step(d, id, iteration, &step_out, state)
                                 .await?;
-                            self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                                .await;
                         }
                         Err(e) => {
-                            let step_out = StepExecutionOutput {
-                                exit_code: Some(1),
-                                stdout: None,
-                                stderr: Some(e.to_string()),
-                                output: serde_json::json!({ "error": e.to_string() }),
-                                iteration,
-                                status: DagStepStatus::Failed,
-                            };
-                            self.journal
-                                .checkpoint_step_finished(
-                                    run_id,
-                                    session_id,
-                                    &spec.id,
-                                    id,
-                                    iteration,
-                                    DagStepStatus::Failed,
-                                    &step_out,
-                                    WorkflowRunStatus::Failed,
-                                    state,
-                                )
-                                .await?;
-                            return Err(PluginError::Harness(e));
+                            return Err(self
+                                .fail_step(d, id, iteration, PluginError::Harness(e), state)
+                                .await);
                         }
                     }
                 }
@@ -443,10 +808,9 @@ impl WorkflowEngine {
                     ..
                 } => {
                     self.journal
-                        .checkpoint_step_started(run_id, session_id, &spec.id, id, iteration, state)
+                        .checkpoint_step_started(d.lease, id, iteration, None, state)
                         .await?;
-                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                        .await;
+                    self.emit_dag(d, state).await;
 
                     let rendered_args: Vec<String> =
                         args.iter().map(|a| state.eval.render_template(a)).collect();
@@ -454,7 +818,7 @@ impl WorkflowEngine {
                     sb_spec.readable_paths.push(exec_ctx.workspace_root.clone());
                     sb_spec.writable_paths.push(exec_ctx.workspace_root.clone());
 
-                    let output = exec_ctx
+                    let output = match exec_ctx
                         .sandbox_runner
                         .run_captured(
                             &sb_spec,
@@ -462,7 +826,15 @@ impl WorkflowEngine {
                             &rendered_args,
                             Arc::clone(&exec_ctx.scrubber),
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(output) => output,
+                        Err(err) => {
+                            return Err(self
+                                .fail_step(d, id, iteration, PluginError::from(err), state)
+                                .await)
+                        }
+                    };
 
                     let succeeded = output.exit_code == Some(0);
                     let step_status = if succeeded || *allow_nonzero {
@@ -499,9 +871,7 @@ impl WorkflowEngine {
 
                     self.journal
                         .checkpoint_step_finished(
-                            run_id,
-                            session_id,
-                            &spec.id,
+                            d.lease,
                             id,
                             iteration,
                             step_status,
@@ -510,8 +880,7 @@ impl WorkflowEngine {
                             state,
                         )
                         .await?;
-                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                        .await;
+                    self.emit_dag(d, state).await;
 
                     if !succeeded && !allow_nonzero {
                         return Err(PluginError::WorkflowSchema(format!(
@@ -527,21 +896,41 @@ impl WorkflowEngine {
                     add_all_tracked,
                     ..
                 } => {
-                    self.journal
-                        .checkpoint_step_started(run_id, session_id, &spec.id, id, iteration, state)
-                        .await?;
-                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                        .await;
-
+                    let root = &exec_ctx.workspace_root;
                     let msg = state.eval.render_template(message_template);
-                    if *add_all_tracked {
-                        run_git_cmd(&exec_ctx.workspace_root, &["add", "-u"]).await?;
+                    // Kept on the start record: recovery compares `HEAD` with it.
+                    let head_before = git_rev(root, "HEAD").await;
+                    self.journal
+                        .checkpoint_step_started(
+                            d.lease,
+                            id,
+                            iteration,
+                            Some(serde_json::json!({
+                                "head_before": head_before,
+                                "message": msg,
+                            })),
+                            state,
+                        )
+                        .await?;
+                    self.emit_dag(d, state).await;
+
+                    let committed = async {
+                        if *add_all_tracked {
+                            run_git_cmd(root, &["add", "-u"]).await?;
+                        }
+                        run_git_cmd(root, &["commit", "-m", &msg]).await?;
+                        Ok::<_, PluginError>(
+                            run_git_cmd(root, &["rev-parse", "HEAD"])
+                                .await?
+                                .trim()
+                                .to_owned(),
+                        )
                     }
-                    run_git_cmd(&exec_ctx.workspace_root, &["commit", "-m", &msg]).await?;
-                    let sha = run_git_cmd(&exec_ctx.workspace_root, &["rev-parse", "HEAD"])
-                        .await?
-                        .trim()
-                        .to_owned();
+                    .await;
+                    let sha = match committed {
+                        Ok(sha) => sha,
+                        Err(err) => return Err(self.fail_step(d, id, iteration, err, state).await),
+                    };
 
                     let step_out = StepExecutionOutput {
                         exit_code: Some(0),
@@ -551,21 +940,8 @@ impl WorkflowEngine {
                         iteration,
                         status: DagStepStatus::Completed,
                     };
-                    self.journal
-                        .checkpoint_step_finished(
-                            run_id,
-                            session_id,
-                            &spec.id,
-                            id,
-                            iteration,
-                            DagStepStatus::Completed,
-                            &step_out,
-                            WorkflowRunStatus::Running,
-                            state,
-                        )
+                    self.complete_step(d, id, iteration, &step_out, state)
                         .await?;
-                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                        .await;
                 }
 
                 WorkflowStepSpec::Condition {
@@ -575,20 +951,17 @@ impl WorkflowEngine {
                     else_steps,
                     ..
                 } => {
-                    let already_done = completed.contains_key(&(id.clone(), iteration));
-                    let cond_result = if already_done {
-                        completed
-                            .get(&(id.clone(), iteration))
-                            .and_then(|r| r.output.as_ref())
+                    let done = d.checkpoints.completed.get(&(id.clone(), iteration));
+                    let cond_result = if let Some(done) = done {
+                        done.output
+                            .as_ref()
                             .and_then(|v| v.get("output"))
                             .and_then(|v| v.get("matched"))
                             .and_then(serde_json::Value::as_bool)
                             .unwrap_or_else(|| expr.evaluate(&state.eval))
                     } else {
                         self.journal
-                            .checkpoint_step_started(
-                                run_id, session_id, &spec.id, id, iteration, state,
-                            )
+                            .checkpoint_step_started(d.lease, id, iteration, None, state)
                             .await?;
                         let matched = expr.evaluate(&state.eval);
                         let step_out = StepExecutionOutput {
@@ -599,18 +972,7 @@ impl WorkflowEngine {
                             iteration,
                             status: DagStepStatus::Completed,
                         };
-                        self.journal
-                            .checkpoint_step_finished(
-                                run_id,
-                                session_id,
-                                &spec.id,
-                                id,
-                                iteration,
-                                DagStepStatus::Completed,
-                                &step_out,
-                                WorkflowRunStatus::Running,
-                                state,
-                            )
+                        self.complete_step(d, id, iteration, &step_out, state)
                             .await?;
                         matched
                     };
@@ -618,10 +980,7 @@ impl WorkflowEngine {
                     let branch = if cond_result { then_steps } else { else_steps };
                     let mut prev = Some(id.clone());
                     if let Some(paused) = self
-                        .run_step_list(
-                            spec, branch, iteration, &mut prev, run_id, session_id, state,
-                            completed, exec_ctx,
-                        )
+                        .run_step_list(d, branch, iteration, &mut prev, state)
                         .await?
                     {
                         return Ok(Some(paused));
@@ -636,37 +995,51 @@ impl WorkflowEngine {
                     body,
                     ..
                 } => {
-                    if completed.contains_key(&(id.clone(), iteration)) {
+                    if d.checkpoints
+                        .completed
+                        .contains_key(&(id.clone(), iteration))
+                    {
                         return Ok(None);
                     }
 
                     let effective_max = (*max_iterations)
-                        .min(spec.max_loop_iterations)
+                        .min(d.spec.max_loop_iterations)
                         .min(HARD_MAX_LOOP_ITERATIONS);
+                    // A resumed loop continues at the pass it was in; earlier passes are done.
+                    let resuming = d.checkpoints.started.contains_key(&(id.clone(), iteration));
+                    let first_pass = if resuming {
+                        state
+                            .loop_iterations
+                            .get(id)
+                            .copied()
+                            .unwrap_or(1)
+                            .clamp(1, effective_max)
+                    } else {
+                        1
+                    };
                     self.journal
-                        .checkpoint_step_started(run_id, session_id, &spec.id, id, iteration, state)
+                        .checkpoint_step_started(d.lease, id, iteration, None, state)
                         .await?;
-                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                        .await;
+                    self.emit_dag(d, state).await;
 
                     let mut satisfied = false;
                     let step_timeout = Duration::from_secs(*step_timeout_sec);
 
-                    for loop_iter in 1..=effective_max {
+                    for loop_iter in first_pass..=effective_max {
+                        if d.run_cancel.is_cancelled() {
+                            return Err(d.stop_error());
+                        }
                         state.loop_iterations.insert(id.clone(), loop_iter);
+                        let body_iteration = nested_iteration(iteration, loop_iter)?;
                         let mut prev = Some(id.clone());
 
                         for body_step in body {
                             if let Some(p) = prev.as_deref() {
-                                self.emit_flow(session_id, p, body_step.id(), exec_ctx)
-                                    .await;
+                                self.emit_flow(d, p, body_step.id()).await;
                             }
                             prev = Some(body_step.id().to_owned());
 
-                            let fut = self.execute_single_step(
-                                spec, body_step, loop_iter, run_id, session_id, state, completed,
-                                exec_ctx,
-                            );
+                            let fut = self.execute_single_step(d, body_step, body_iteration, state);
                             let res =
                                 tokio::time::timeout(step_timeout, fut)
                                     .await
@@ -699,9 +1072,7 @@ impl WorkflowEngine {
                         };
                         self.journal
                             .checkpoint_step_finished(
-                                run_id,
-                                session_id,
-                                &spec.id,
+                                d.lease,
                                 id,
                                 iteration,
                                 DagStepStatus::Failed,
@@ -710,8 +1081,7 @@ impl WorkflowEngine {
                                 state,
                             )
                             .await?;
-                        self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                            .await;
+                        self.emit_dag(d, state).await;
                         return Err(PluginError::LoopLimitExceeded {
                             step_id: id.clone(),
                             max_iterations: effective_max,
@@ -727,21 +1097,8 @@ impl WorkflowEngine {
                         iteration: final_iter,
                         status: DagStepStatus::Completed,
                     };
-                    self.journal
-                        .checkpoint_step_finished(
-                            run_id,
-                            session_id,
-                            &spec.id,
-                            id,
-                            iteration,
-                            DagStepStatus::Completed,
-                            &step_out,
-                            WorkflowRunStatus::Running,
-                            state,
-                        )
+                    self.complete_step(d, id, iteration, &step_out, state)
                         .await?;
-                    self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                        .await;
                 }
 
                 WorkflowStepSpec::HumanApproval {
@@ -758,21 +1115,8 @@ impl WorkflowEngine {
                             iteration,
                             status: DagStepStatus::Completed,
                         };
-                        self.journal
-                            .checkpoint_step_finished(
-                                run_id,
-                                session_id,
-                                &spec.id,
-                                id,
-                                iteration,
-                                DagStepStatus::Completed,
-                                &step_out,
-                                WorkflowRunStatus::Running,
-                                state,
-                            )
+                        self.complete_step(d, id, iteration, &step_out, state)
                             .await?;
-                        self.emit_dag(spec, run_id, session_id, state, exec_ctx)
-                            .await;
                     }
                     Some(false) => {
                         return Err(PluginError::PermissionDenied(format!(
@@ -781,40 +1125,16 @@ impl WorkflowEngine {
                     }
                     None => {
                         let prompt = state.eval.render_template(prompt_template);
-                        let step_out = StepExecutionOutput {
-                            exit_code: None,
-                            stdout: None,
-                            stderr: None,
-                            output: serde_json::json!({ "prompt": prompt }),
-                            iteration,
-                            status: DagStepStatus::Running,
-                        };
-                        self.journal
-                            .checkpoint_step_finished(
-                                run_id,
-                                session_id,
-                                &spec.id,
+                        return self
+                            .pause_for_user(
+                                d,
                                 id,
                                 iteration,
-                                DagStepStatus::Running,
-                                &step_out,
-                                WorkflowRunStatus::WaitingInput,
+                                prompt,
+                                serde_json::Value::Null,
                                 state,
                             )
-                            .await?;
-                        self.emit_dag(spec, run_id, session_id, state, exec_ctx)
                             .await;
-                        if let Some(tx) = &exec_ctx.events_tx {
-                            let _ = tx
-                                .send(WorkflowEvent::HumanApprovalRequired {
-                                    run_id: run_id.clone(),
-                                    session_id: session_id.clone(),
-                                    step_id: id.clone(),
-                                    prompt,
-                                })
-                                .await;
-                        }
-                        return Ok(Some(id.clone()));
                     }
                 },
             }
@@ -823,33 +1143,21 @@ impl WorkflowEngine {
         })
     }
 
-    async fn emit_dag(
-        &self,
-        spec: &WorkflowSpec,
-        run_id: &WorkflowRunId,
-        session_id: &SessionId,
-        state: &WorkflowRunState,
-        exec_ctx: &WorkflowExecContext,
-    ) {
-        if let Some(tx) = &exec_ctx.events_tx {
+    async fn emit_dag(&self, d: &Drive<'_>, state: &WorkflowRunState) {
+        if let Some(tx) = &d.exec_ctx.events_tx {
             let _ = tx
                 .send(WorkflowEvent::DagUpdated {
-                    run_id: run_id.clone(),
-                    session_id: session_id.clone(),
-                    dag_steps: spec.to_dag_steps(&state.eval.steps),
+                    run_id: d.run_id.clone(),
+                    session_id: d.session_id.clone(),
+                    dag_steps: d.spec.to_dag_steps(&state.eval.steps),
                 })
                 .await;
         }
     }
 
-    async fn emit_flow(
-        &self,
-        session_id: &SessionId,
-        from_step: &str,
-        to_step: &str,
-        exec_ctx: &WorkflowExecContext,
-    ) {
-        if let Some(tx) = &exec_ctx.events_tx {
+    async fn emit_flow(&self, d: &Drive<'_>, from_step: &str, to_step: &str) {
+        if let Some(tx) = &d.exec_ctx.events_tx {
+            let session_id = d.session_id;
             let edge = FlowEdge {
                 id: format!("flow_{}", ulid::Ulid::new().to_string().to_lowercase()),
                 timestamp_ms: Utc::now().timestamp_millis().max(0) as u64,
@@ -861,6 +1169,15 @@ impl WorkflowEngine {
             let _ = tx.send(WorkflowEvent::FlowEmitted(edge)).await;
         }
     }
+}
+
+/// `git rev-parse --verify <rev>`, or `None` when it does not resolve.
+async fn git_rev(cwd: &Path, rev: &str) -> Option<String> {
+    run_git_cmd(cwd, &["rev-parse", "--verify", "-q", rev])
+        .await
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 async fn run_git_cmd(cwd: &Path, args: &[&str]) -> Result<String> {
@@ -1514,6 +1831,290 @@ steps:
             find_workflow_in_dirs(std::slice::from_ref(&wf_dir), "missing"),
             Err(PluginError::WorkflowNotFound(_))
         ));
+        Ok(())
+    }
+
+    fn plain_ctx(
+        session_id: &SessionId,
+        root: &Path,
+        agent: Arc<dyn AgentRunner>,
+    ) -> WorkflowExecContext {
+        WorkflowExecContext {
+            principal: test_principal(session_id),
+            workspace_root: root.to_path_buf(),
+            sandbox_runner: Arc::new(DirectUnsandboxedTestRunner::new_for_tests()),
+            agent_runner: agent,
+            scrubber: Arc::new(NoopScrubber),
+            default_harness: "claude".to_owned(),
+            events_tx: None,
+            cancel: HarnessCancelToken::new(),
+        }
+    }
+
+    fn mock_agent() -> Arc<dyn AgentRunner> {
+        Arc::new(MockClaudeRunner {
+            file_to_edit: "unused.txt".to_owned(),
+        })
+    }
+
+    /// Simulates an executor that recorded the start of `step_id` and then died: its lease is
+    /// still in the row until it expires.
+    async fn crash_during_step(
+        engine: &WorkflowEngine,
+        spec: &WorkflowSpec,
+        session_id: &SessionId,
+        step_id: &str,
+        start_output: Option<serde_json::Value>,
+    ) -> Result<WorkflowRunId> {
+        let run_id = WorkflowRunId::new_ulid();
+        let mut state = WorkflowRunState::default();
+        let journal = engine.journal();
+        journal
+            .init_run(&run_id, session_id, &spec.id, &state)
+            .await?;
+        let LeaseAttempt::Acquired(lease) = journal
+            .try_acquire_lease(&run_id, "dead_executor", Duration::from_millis(200))
+            .await?
+        else {
+            anyhow::bail!("fresh run must be free");
+        };
+        journal
+            .checkpoint_step_started(&lease, step_id, 0, start_output, &mut state)
+            .await?;
+        Ok(run_id)
+    }
+
+    /// Review-3 P2: while one executor runs (and renews its lease), another one is refused.
+    #[tokio::test]
+    async fn second_executor_is_refused_while_the_lease_is_renewed() -> Result<()> {
+        struct BlockingRunner {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl AgentRunner for BlockingRunner {
+            fn run_turn<'a>(
+                &'a self,
+                _req: TurnRequest,
+                _events_tx: mpsc::Sender<HarnessEvent>,
+                _cancel: HarnessCancelToken,
+            ) -> bs_harnesses::BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
+                Box::pin(async move {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    Ok(TurnOutcome {
+                        final_message: "ok".to_owned(),
+                        external_session_id: None,
+                        tool_calls_executed: 0,
+                        cancelled: false,
+                    })
+                })
+            }
+        }
+
+        let tmp = TempDir::new()?;
+        let spec = WorkflowSpec::from_yaml(
+            "id: one\nname: One\nsteps:\n  - type: agent_prompt\n    id: a\n    title: A\n    prompt_template: go\n",
+        )?;
+        let db = StorageDb::open_in_memory().await?;
+        db.run_migrations().await?;
+        let engine = WorkflowEngine::new(db.workflows()).with_lease_ttl(Duration::from_millis(300));
+        let session_id = SessionId::new_ulid();
+        let run_id = WorkflowRunId::new_ulid();
+        engine
+            .journal()
+            .init_run(&run_id, &session_id, &spec.id, &WorkflowRunState::default())
+            .await?;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let ctx = plain_ctx(
+            &session_id,
+            tmp.path(),
+            Arc::new(BlockingRunner {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+        );
+        let first = {
+            let (engine, spec, run_id, ctx) =
+                (engine.clone(), spec.clone(), run_id.clone(), ctx.clone());
+            tokio::spawn(async move { engine.resume_workflow_run(&spec, &run_id, &ctx).await })
+        };
+        started.notified().await;
+
+        // Longer than the TTL: the first executor keeps renewing, so the second one gives up.
+        let second = engine
+            .resume_workflow_run(
+                &spec,
+                &run_id,
+                &plain_ctx(&session_id, tmp.path(), mock_agent()),
+            )
+            .await;
+        assert!(
+            matches!(second, Err(PluginError::WorkflowRunBusy(_))),
+            "{second:?}"
+        );
+
+        release.notify_one();
+        let outcome = first.await??;
+        assert_eq!(outcome.status, WorkflowRunStatus::Completed);
+        Ok(())
+    }
+
+    /// Review-3 P2: an `exec` step that started before a crash is not run again blindly.
+    /// The run waits for the user; approving runs it once more.
+    #[tokio::test]
+    async fn interrupted_exec_step_waits_for_the_user_before_it_runs_again() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let counter = tmp.path().join("count.txt");
+        let spec = WorkflowSpec::from_yaml(&format!(
+            "id: deploy\nname: Deploy\nsteps:\n  - type: exec\n    id: push\n    title: Push\n    program: sh\n    args: [\"-c\", {}]\n",
+            serde_json::to_string(&format!("echo x >> '{}'", counter.display()))?
+        ))?;
+        let db = StorageDb::open_in_memory().await?;
+        db.run_migrations().await?;
+        let engine = WorkflowEngine::new(db.workflows()).with_lease_ttl(Duration::from_millis(200));
+        let session_id = SessionId::new_ulid();
+        let run_id = crash_during_step(&engine, &spec, &session_id, "push", None).await?;
+        let ctx = plain_ctx(&session_id, tmp.path(), mock_agent());
+
+        let outcome = engine.resume_workflow_run(&spec, &run_id, &ctx).await?;
+        assert_eq!(outcome.status, WorkflowRunStatus::WaitingInput);
+        assert_eq!(outcome.paused_at_step.as_deref(), Some("push"));
+        let prompt = outcome.state.eval.steps["push"].output["prompt"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(prompt.contains("no recorded result"), "{prompt}");
+        assert!(!counter.exists(), "the step must not run again by itself");
+
+        engine.approve_human_step(&run_id, "push", true).await?;
+        let outcome = engine.resume_workflow_run(&spec, &run_id, &ctx).await?;
+        assert_eq!(outcome.status, WorkflowRunStatus::Completed);
+        assert_eq!(std::fs::read_to_string(&counter)?.lines().count(), 1);
+        Ok(())
+    }
+
+    /// Review-3 P2: an `idempotent` exec step runs again after a crash without asking.
+    #[tokio::test]
+    async fn interrupted_idempotent_exec_step_runs_again() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let spec = WorkflowSpec::from_yaml(
+            "id: check\nname: Check\nsteps:\n  - type: exec\n    id: test\n    title: Test\n    program: echo\n    args: [ok]\n    idempotent: true\n",
+        )?;
+        let db = StorageDb::open_in_memory().await?;
+        db.run_migrations().await?;
+        let engine = WorkflowEngine::new(db.workflows()).with_lease_ttl(Duration::from_millis(200));
+        let session_id = SessionId::new_ulid();
+        let run_id = crash_during_step(&engine, &spec, &session_id, "test", None).await?;
+        let outcome = engine
+            .resume_workflow_run(
+                &spec,
+                &run_id,
+                &plain_ctx(&session_id, tmp.path(), mock_agent()),
+            )
+            .await?;
+        assert_eq!(outcome.status, WorkflowRunStatus::Completed);
+        assert_eq!(
+            outcome.state.eval.steps["test"]
+                .stdout
+                .as_deref()
+                .map(str::trim),
+            Some("ok")
+        );
+        Ok(())
+    }
+
+    /// Review-3 P2: a `git_commit` step that committed before the crash is recorded as done
+    /// instead of committing a second time.
+    #[tokio::test]
+    async fn interrupted_git_commit_that_already_committed_is_not_repeated() -> Result<()> {
+        let tmp = TempDir::new()?;
+        init_git_repo(tmp.path()).await?;
+        let spec = WorkflowSpec::from_yaml(
+            "id: save\nname: Save\nsteps:\n  - type: git_commit\n    id: commit\n    title: Commit\n    message_template: \"save work\"\n    add_all_tracked: true\n",
+        )?;
+        let head_before = git_rev(tmp.path(), "HEAD").await;
+        std::fs::write(tmp.path().join("solution.txt"), "fixed = true\n")?;
+        run_git_cmd(tmp.path(), &["commit", "-am", "save work"]).await?;
+
+        let db = StorageDb::open_in_memory().await?;
+        db.run_migrations().await?;
+        let engine = WorkflowEngine::new(db.workflows()).with_lease_ttl(Duration::from_millis(200));
+        let session_id = SessionId::new_ulid();
+        let run_id = crash_during_step(
+            &engine,
+            &spec,
+            &session_id,
+            "commit",
+            Some(serde_json::json!({ "head_before": head_before, "message": "save work" })),
+        )
+        .await?;
+        let outcome = engine
+            .resume_workflow_run(
+                &spec,
+                &run_id,
+                &plain_ctx(&session_id, tmp.path(), mock_agent()),
+            )
+            .await?;
+        assert_eq!(outcome.status, WorkflowRunStatus::Completed);
+        let count = run_git_cmd(tmp.path(), &["rev-list", "--count", "HEAD"]).await?;
+        assert_eq!(
+            count.trim(),
+            "2",
+            "exactly one commit on top of the initial one"
+        );
+        Ok(())
+    }
+
+    /// Review-3 P2: nested loops give every body pass its own journal row, so a completed row
+    /// of an earlier outer pass is never written again.
+    #[tokio::test]
+    async fn nested_loop_passes_have_distinct_journal_rows() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let spec = WorkflowSpec::from_yaml(
+            r#"
+id: nested
+name: Nested
+steps:
+  - type: loop
+    id: outer
+    until_expr: { op: equals, left: "{{steps.inner_step.iteration}}", right: 53 }
+    max_iterations: 2
+    body:
+      - type: loop
+        id: inner
+        until_expr: { op: equals, left: "x", right: "x" }
+        max_iterations: 2
+        body:
+          - type: exec
+            id: inner_step
+            title: Inner
+            program: echo
+            args: [hi]
+"#,
+        )?;
+        let db = StorageDb::open_in_memory().await?;
+        db.run_migrations().await?;
+        let engine = WorkflowEngine::new(db.workflows());
+        let session_id = SessionId::new_ulid();
+        let outcome = engine
+            .run_workflow(
+                &spec,
+                &session_id,
+                serde_json::json!({}),
+                &plain_ctx(&session_id, tmp.path(), mock_agent()),
+            )
+            .await?;
+        assert_eq!(outcome.status, WorkflowRunStatus::Completed);
+        let steps = engine.journal().list_steps(&outcome.run_id).await?;
+        let mut inner: Vec<i64> = steps
+            .iter()
+            .filter(|s| s.step_id == "inner_step" && s.status == "completed")
+            .map(|s| s.iteration)
+            .collect();
+        inner.sort_unstable();
+        assert_eq!(inner, vec![27, 53]);
         Ok(())
     }
 }

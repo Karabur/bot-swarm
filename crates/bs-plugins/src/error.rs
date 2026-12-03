@@ -73,6 +73,18 @@ pub enum PluginError {
     #[error("workflow step `{step_id}` timed out after {timeout_sec}s")]
     StepTimeout { step_id: String, timeout_sec: u64 },
 
+    /// Another executor holds the run lease and keeps renewing it.
+    #[error("workflow run is busy: {0}")]
+    WorkflowRunBusy(String),
+
+    /// This executor lost the run lease to another executor; it stopped without writing.
+    #[error("workflow run {0} was taken over by another executor")]
+    WorkflowLeaseLost(String),
+
+    /// A checkpoint tried to write over a step that already completed.
+    #[error("workflow step `{step_id}` (iteration {iteration}) already completed")]
+    WorkflowStepAlreadyCompleted { step_id: String, iteration: i64 },
+
     /// Workflow execution paused awaiting human approval.
     #[error("workflow run {run_id} paused for human approval at step `{step_id}`")]
     WorkflowPaused {

@@ -38,6 +38,37 @@ pub struct WorkflowStepRecord {
     pub finished_at_ms: Option<i64>,
 }
 
+/// Result of [`WorkflowsRepo::try_acquire_workflow_run_lease`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowLeaseAcquire {
+    /// The caller now holds the lease.
+    Acquired,
+    /// Another executor holds a lease that has not expired.
+    Held { owner: String, expires_at_ms: i64 },
+    /// The run does not exist.
+    Missing,
+}
+
+/// Result of a checkpoint write fenced by the run lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FencedWrite {
+    /// The step row (if any) and the run row were written.
+    Written,
+    /// The caller no longer holds the run lease; nothing was written.
+    LeaseLost,
+    /// The step row is already `completed`; nothing was written.
+    StepAlreadyCompleted,
+}
+
+/// The run-row fields a checkpoint updates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkflowRunUpdate {
+    pub status: String,
+    pub current_step_id: Option<String>,
+    pub state: serde_json::Value,
+    pub updated_at_ms: i64,
+}
+
 /// Async CRUD repository for timer cursors and durable workflow state.
 #[derive(Debug, Clone)]
 pub struct WorkflowsRepo {
@@ -158,6 +189,243 @@ impl WorkflowsRepo {
             .await
     }
 
+    /// Inserts a new workflow run. Fails when `run_id` already exists.
+    pub async fn insert_workflow_run(&self, run: &WorkflowRunRecord) -> Result<()> {
+        let run_id = run.run_id.as_str().to_owned();
+        let session_id = run.session_id.as_str().to_owned();
+        let workflow_id = run.workflow_id.clone();
+        let status = run.status.clone();
+        let current_step_id = run.current_step_id.clone();
+        let state_json = serde_json::to_string(&run.state)?;
+        let updated_at_ms = run.updated_at_ms;
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO workflow_runs (
+                        run_id, session_id, workflow_id, status, current_step_id, state_json, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        run_id,
+                        session_id,
+                        workflow_id,
+                        status,
+                        current_step_id,
+                        state_json,
+                        updated_at_ms
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Takes the run lease for `owner` until `now_ms + ttl_ms` when it is free, expired, or
+    /// already held by `owner`.
+    pub async fn try_acquire_workflow_run_lease(
+        &self,
+        run_id: &WorkflowRunId,
+        owner: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<WorkflowLeaseAcquire> {
+        let run_id = run_id.as_str().to_owned();
+        let owner = owner.to_owned();
+        self.db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let current: Option<(Option<String>, Option<i64>)> = tx
+                    .query_row(
+                        "SELECT lease_owner, lease_expires_at_ms FROM workflow_runs WHERE run_id = ?1",
+                        params![run_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((holder, expires)) = current else {
+                    return Ok(WorkflowLeaseAcquire::Missing);
+                };
+                if let (Some(holder), Some(expires)) = (holder, expires) {
+                    if holder != owner && expires >= now_ms {
+                        return Ok(WorkflowLeaseAcquire::Held {
+                            owner: holder,
+                            expires_at_ms: expires,
+                        });
+                    }
+                }
+                tx.execute(
+                    "UPDATE workflow_runs SET lease_owner = ?2, lease_expires_at_ms = ?3
+                     WHERE run_id = ?1",
+                    params![run_id, owner, now_ms.saturating_add(ttl_ms)],
+                )?;
+                tx.commit()?;
+                Ok(WorkflowLeaseAcquire::Acquired)
+            })
+            .await
+    }
+
+    /// Extends the lease of `owner`. Returns `false` when `owner` no longer holds it.
+    pub async fn renew_workflow_run_lease(
+        &self,
+        run_id: &WorkflowRunId,
+        owner: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool> {
+        let run_id = run_id.as_str().to_owned();
+        let owner = owner.to_owned();
+        self.db
+            .write(move |conn| {
+                let n = conn.execute(
+                    "UPDATE workflow_runs SET lease_expires_at_ms = ?3
+                     WHERE run_id = ?1 AND lease_owner = ?2",
+                    params![run_id, owner, now_ms.saturating_add(ttl_ms)],
+                )?;
+                Ok(n == 1)
+            })
+            .await
+    }
+
+    /// Gives up the lease of `owner` (no effect when another executor holds it).
+    pub async fn release_workflow_run_lease(
+        &self,
+        run_id: &WorkflowRunId,
+        owner: &str,
+    ) -> Result<()> {
+        let run_id = run_id.as_str().to_owned();
+        let owner = owner.to_owned();
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE workflow_runs SET lease_owner = NULL, lease_expires_at_ms = NULL
+                     WHERE run_id = ?1 AND lease_owner = ?2",
+                    params![run_id, owner],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Writes a checkpoint as the lease holder `owner`, in one transaction: the optional step
+    /// row, then the run row. Nothing is written when `owner` lost the lease, or when the step
+    /// row is already `completed` (a completed step is never overwritten).
+    pub async fn write_workflow_checkpoint(
+        &self,
+        run_id: &WorkflowRunId,
+        owner: &str,
+        step: Option<&WorkflowStepRecord>,
+        run: &WorkflowRunUpdate,
+    ) -> Result<FencedWrite> {
+        let run_id = run_id.as_str().to_owned();
+        let owner = owner.to_owned();
+        let step = match step {
+            Some(step) => Some((
+                step.step_id.clone(),
+                step.iteration,
+                step.status.clone(),
+                step.output
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+                step.started_at_ms,
+                step.finished_at_ms,
+            )),
+            None => None,
+        };
+        let status = run.status.clone();
+        let current_step_id = run.current_step_id.clone();
+        let state_json = serde_json::to_string(&run.state)?;
+        let updated_at_ms = run.updated_at_ms;
+        self.db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let holder: Option<Option<String>> = tx
+                    .query_row(
+                        "SELECT lease_owner FROM workflow_runs WHERE run_id = ?1",
+                        params![run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if holder.flatten().as_deref() != Some(owner.as_str()) {
+                    return Ok(FencedWrite::LeaseLost);
+                }
+                if let Some((step_id, iteration, step_status, output_json, started, finished)) =
+                    step
+                {
+                    let existing: Option<String> = tx
+                        .query_row(
+                            "SELECT status FROM workflow_steps
+                             WHERE run_id = ?1 AND step_id = ?2 AND iteration = ?3",
+                            params![run_id, step_id, iteration],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if existing.as_deref() == Some("completed") {
+                        return Ok(FencedWrite::StepAlreadyCompleted);
+                    }
+                    tx.execute(
+                        STEP_UPSERT_SQL,
+                        params![
+                            run_id,
+                            step_id,
+                            iteration,
+                            step_status,
+                            output_json,
+                            started,
+                            finished
+                        ],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE workflow_runs SET status = ?2, current_step_id = ?3, state_json = ?4,
+                        updated_at_ms = ?5
+                     WHERE run_id = ?1",
+                    params![run_id, status, current_step_id, state_json, updated_at_ms],
+                )?;
+                tx.commit()?;
+                Ok(FencedWrite::Written)
+            })
+            .await
+    }
+
+    /// Updates the run row only when it is in `expected_status` at `expected_step_id` and no
+    /// executor holds a live lease (compare-and-set). Returns whether it was written.
+    pub async fn update_workflow_run_if(
+        &self,
+        run_id: &WorkflowRunId,
+        expected_status: &str,
+        expected_step_id: Option<&str>,
+        now_ms: i64,
+        run: &WorkflowRunUpdate,
+    ) -> Result<bool> {
+        let run_id = run_id.as_str().to_owned();
+        let expected_status = expected_status.to_owned();
+        let expected_step_id = expected_step_id.map(ToOwned::to_owned);
+        let status = run.status.clone();
+        let current_step_id = run.current_step_id.clone();
+        let state_json = serde_json::to_string(&run.state)?;
+        let updated_at_ms = run.updated_at_ms;
+        self.db
+            .write(move |conn| {
+                let n = conn.execute(
+                    "UPDATE workflow_runs SET status = ?4, current_step_id = ?5, state_json = ?6,
+                        updated_at_ms = ?7
+                     WHERE run_id = ?1 AND status = ?2 AND current_step_id IS ?3
+                       AND (lease_owner IS NULL OR lease_expires_at_ms < ?8)",
+                    params![
+                        run_id,
+                        expected_status,
+                        expected_step_id,
+                        status,
+                        current_step_id,
+                        state_json,
+                        updated_at_ms,
+                        now_ms
+                    ],
+                )?;
+                Ok(n == 1)
+            })
+            .await
+    }
+
     /// Fetches a workflow run by `WorkflowRunId`.
     pub async fn get_workflow_run(
         &self,
@@ -232,6 +500,7 @@ impl WorkflowsRepo {
     }
 
     /// Inserts or updates a workflow step record keyed by `(run_id, step_id, iteration)`.
+    /// A row that is already `completed` is never overwritten.
     pub async fn upsert_workflow_step(&self, step: &WorkflowStepRecord) -> Result<()> {
         let run_id = step.run_id.as_str().to_owned();
         let step_id = step.step_id.clone();
@@ -248,14 +517,7 @@ impl WorkflowsRepo {
         self.db
             .write(move |conn| {
                 conn.execute(
-                    "INSERT INTO workflow_steps (
-                        run_id, step_id, iteration, status, output_json, started_at_ms, finished_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT(run_id, step_id, iteration) DO UPDATE SET
-                        status = excluded.status,
-                        output_json = excluded.output_json,
-                        started_at_ms = excluded.started_at_ms,
-                        finished_at_ms = excluded.finished_at_ms",
+                    STEP_UPSERT_SQL,
                     params![
                         run_id,
                         step_id,
@@ -295,6 +557,17 @@ impl WorkflowsRepo {
             .await
     }
 }
+
+/// Step upsert that never overwrites a `completed` row and keeps the first start time.
+const STEP_UPSERT_SQL: &str = "INSERT INTO workflow_steps (
+        run_id, step_id, iteration, status, output_json, started_at_ms, finished_at_ms
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+     ON CONFLICT(run_id, step_id, iteration) DO UPDATE SET
+        status = excluded.status,
+        output_json = excluded.output_json,
+        started_at_ms = COALESCE(excluded.started_at_ms, workflow_steps.started_at_ms),
+        finished_at_ms = excluded.finished_at_ms
+     WHERE workflow_steps.status <> 'completed'";
 
 struct RawWorkflowRunRow {
     run_id: String,

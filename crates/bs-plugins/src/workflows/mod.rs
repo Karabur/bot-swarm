@@ -8,8 +8,11 @@ pub use engine::{
     define_workflow_in_dir, find_workflow_in_dirs, list_workflows_in_dirs,
     register_workflows_catalog, scan_workflows_in_dirs, WorkflowEngine, WorkflowEvent,
     WorkflowExecContext, WorkflowLoadError, WorkflowRunOutcome, WorkflowScanReport,
+    DEFAULT_RUN_LEASE_TTL,
 };
-pub use journal::{WorkflowJournal, WorkflowRunState, WorkflowRunStatus};
+pub use journal::{
+    LeaseAttempt, RunLease, StepCheckpoints, WorkflowJournal, WorkflowRunState, WorkflowRunStatus,
+};
 pub use schema::{
     ConditionExpr, StepExecutionOutput, WorkflowEvalContext, WorkflowSpec, WorkflowStepSpec,
     DEFAULT_MAX_LOOP_ITERATIONS, DEFAULT_STEP_TIMEOUT_SEC, HARD_MAX_LOOP_ITERATIONS,

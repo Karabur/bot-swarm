@@ -253,6 +253,15 @@ impl ConditionExpr {
 }
 
 /// Declarative workflow step types (`T5.3`).
+///
+/// Recovery semantics (review-3 P2): a step whose start was recorded but whose result was
+/// not (the executor stopped while it ran) is handled by kind:
+/// - `agent_prompt` and `exec` are at-most-once by default: the run pauses for the user, who
+///   approves a re-run or stops the workflow. `idempotent: true` lets the engine re-run them.
+/// - `git_commit` is reconciled: when `HEAD` is still the commit the step started from, it
+///   runs again; when `HEAD` is a new commit with the step's message on top of that commit,
+///   the step is recorded as done; anything else pauses for the user.
+/// - `condition`, `loop` and `human_approval` have no side effects and are evaluated again.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkflowStepSpec {
@@ -265,6 +274,9 @@ pub enum WorkflowStepSpec {
         prompt_template: String,
         #[serde(default)]
         output_var: Option<String>,
+        /// Running the turn twice is harmless, so an interrupted turn may run again.
+        #[serde(default)]
+        idempotent: bool,
     },
     /// Runs a command inside the configured `SandboxRunner` (`nono` / fallback).
     Exec {
@@ -277,6 +289,9 @@ pub enum WorkflowStepSpec {
         output_var: Option<String>,
         #[serde(default)]
         allow_nonzero: bool,
+        /// Running the command twice is harmless, so an interrupted run may run again.
+        #[serde(default)]
+        idempotent: bool,
     },
     /// Stages and commits changes inside the session's `TaskWorktree`.
     GitCommit {

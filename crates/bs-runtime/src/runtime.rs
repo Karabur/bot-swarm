@@ -108,6 +108,8 @@ pub(crate) struct RuntimeShared {
     /// Test hook: send gateway routes to this base URL (`{host}` is replaced) instead of
     /// `https://<host>`.
     pub gateway_upstream_override: Mutex<Option<String>>,
+    /// How long a workflow run lease lasts without renewal (tests use a short one).
+    pub workflow_lease_ttl: Mutex<std::time::Duration>,
     pub api: Option<ApiHarnessDeps>,
     pub runner_override: Option<Arc<dyn AgentRunner>>,
     pub providers: Option<Arc<ProviderAuth>>,
@@ -283,6 +285,7 @@ impl AgentRuntime {
             package_extensions: Mutex::new(std::collections::BTreeSet::new()),
             applied_path_grants: Mutex::new(HashMap::new()),
             gateway_upstream_override: Mutex::new(None),
+            workflow_lease_ttl: Mutex::new(bs_plugins::DEFAULT_RUN_LEASE_TTL),
             node_id: deps.node_id,
             db: deps.db,
             world_hub: deps.world_hub,
@@ -348,6 +351,17 @@ impl AgentRuntime {
     /// and the headless commands. `None` when no secret store is configured.
     pub fn github_tokens(&self) -> Option<Arc<bs_vault::GithubTokenStore>> {
         self.shared.github_tokens.clone()
+    }
+
+    /// Test hook: how long a workflow run lease lasts without renewal. After a crash, another
+    /// executor can take the run once the lease expired.
+    #[doc(hidden)]
+    pub fn set_workflow_lease_ttl_for_tests(&self, ttl: std::time::Duration) {
+        *self
+            .shared
+            .workflow_lease_ttl
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = ttl;
     }
 
     /// Test hook: sends every gateway route to `base` (`{host}` is replaced by the route's

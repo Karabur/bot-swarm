@@ -7,9 +7,10 @@ use bs_proto::{
 use bs_storage::{
     append_memory_entry, init_bot_workspace, load_bot_context, search_memory, AppPaths, BotRecord,
     ChangeRequestRecord, ChangeRequestStatus, ConfigFileKind, ConfigTrustVerifier, ConfigWatcher,
-    GroupMessageRecord, NewAuditLog, NewSessionEvent, PackageSnapshotRecord, PeerSyncCursorRecord,
-    PluginKvRecord, ProjectPaths, ProjectRecord, SessionRecord, StorageDb, StoredTrustStatus,
-    TimerCursorRecord, TrustStatus, WorkflowRunRecord, WorkflowStepRecord,
+    FencedWrite, GroupMessageRecord, NewAuditLog, NewSessionEvent, PackageSnapshotRecord,
+    PeerSyncCursorRecord, PluginKvRecord, ProjectPaths, ProjectRecord, SessionRecord, StorageDb,
+    StoredTrustStatus, TimerCursorRecord, TrustStatus, WorkflowLeaseAcquire, WorkflowRunRecord,
+    WorkflowRunUpdate, WorkflowStepRecord,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -86,7 +87,7 @@ async fn migrations_are_idempotent_and_configure_wal_and_foreign_keys() -> Resul
     assert_eq!(foreign_keys, 1);
     assert_eq!(
         migration_versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     );
 
     for expected in [
@@ -183,7 +184,7 @@ async fn legacy_ensure_table_database_migrates_to_version_2() -> Result<()> {
         })
         .await?;
 
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     assert_eq!(peers, 1, "existing paired peer must survive the upgrade");
     assert_eq!(approvals, 1, "existing consumed approval must survive");
     assert_eq!(index_count, 1);
@@ -213,7 +214,7 @@ async fn ensure_migrated_creates_federation_tables_on_unmigrated_handle() -> Res
             Ok(versions)
         })
         .await?;
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     Ok(())
 }
 
@@ -894,5 +895,115 @@ async fn config_watcher_emits_debounced_events_for_config_files() -> Result<()> 
     assert_eq!(evt.kind, ConfigFileKind::BotToml);
     assert!(evt.path.ends_with("bot.toml"));
 
+    Ok(())
+}
+
+/// Review-3 P2: one executor holds a run at a time, writes are fenced by the lease, and a
+/// completed step row is never overwritten.
+#[tokio::test]
+async fn workflow_run_lease_fences_checkpoints_and_keeps_completed_steps() -> Result<()> {
+    let db = StorageDb::open_in_memory().await?;
+    db.run_migrations().await?;
+    let repo = db.workflows();
+    let run_id = WorkflowRunId::new_ulid();
+    repo.insert_workflow_run(&WorkflowRunRecord {
+        run_id: run_id.clone(),
+        session_id: SessionId::new_ulid(),
+        workflow_id: "wf".to_owned(),
+        status: "running".to_owned(),
+        current_step_id: None,
+        state: serde_json::json!({}),
+        updated_at_ms: 1,
+    })
+    .await?;
+
+    assert_eq!(
+        repo.try_acquire_workflow_run_lease(&run_id, "a", 1_000, 500)
+            .await?,
+        WorkflowLeaseAcquire::Acquired
+    );
+    // A second executor is refused while the lease is live, and gets it after expiry.
+    assert_eq!(
+        repo.try_acquire_workflow_run_lease(&run_id, "b", 1_200, 500)
+            .await?,
+        WorkflowLeaseAcquire::Held {
+            owner: "a".to_owned(),
+            expires_at_ms: 1_500
+        }
+    );
+    let update = |status: &str| WorkflowRunUpdate {
+        status: status.to_owned(),
+        current_step_id: Some("s".to_owned()),
+        state: serde_json::json!({ "by": status }),
+        updated_at_ms: 2,
+    };
+    let step = |status: &str| WorkflowStepRecord {
+        run_id: run_id.clone(),
+        step_id: "s".to_owned(),
+        iteration: 0,
+        status: status.to_owned(),
+        output: None,
+        started_at_ms: Some(10),
+        finished_at_ms: None,
+    };
+    assert_eq!(
+        repo.write_workflow_checkpoint(&run_id, "a", Some(&step("completed")), &update("running"))
+            .await?,
+        FencedWrite::Written
+    );
+    assert_eq!(
+        repo.try_acquire_workflow_run_lease(&run_id, "b", 2_000, 500)
+            .await?,
+        WorkflowLeaseAcquire::Acquired
+    );
+    // The old holder lost the lease: nothing it writes lands.
+    assert!(
+        !repo
+            .renew_workflow_run_lease(&run_id, "a", 2_001, 500)
+            .await?
+    );
+    assert_eq!(
+        repo.write_workflow_checkpoint(&run_id, "a", None, &update("failed"))
+            .await?,
+        FencedWrite::LeaseLost
+    );
+    // The new holder cannot reset the completed step.
+    assert_eq!(
+        repo.write_workflow_checkpoint(&run_id, "b", Some(&step("running")), &update("running"))
+            .await?,
+        FencedWrite::StepAlreadyCompleted
+    );
+    repo.upsert_workflow_step(&step("running")).await?;
+    assert_eq!(
+        repo.list_workflow_steps(&run_id).await?[0].status,
+        "completed"
+    );
+    assert_eq!(
+        repo.get_workflow_run(&run_id).await?.context("run")?.status,
+        "running"
+    );
+
+    // Compare-and-set refuses a run that is leased or not in the expected state.
+    assert!(
+        !repo
+            .update_workflow_run_if(&run_id, "running", Some("s"), 2_100, &update("failed"))
+            .await?
+    );
+    repo.release_workflow_run_lease(&run_id, "b").await?;
+    assert!(
+        !repo
+            .update_workflow_run_if(
+                &run_id,
+                "waiting_input",
+                Some("s"),
+                2_100,
+                &update("failed")
+            )
+            .await?
+    );
+    assert!(
+        repo.update_workflow_run_if(&run_id, "running", Some("s"), 2_100, &update("failed"))
+            .await?
+    );
     Ok(())
 }

@@ -36,6 +36,7 @@ pub use repos::{
     GRANT_SCOPE_BOT, GRANT_SCOPE_GLOBAL, GRANT_SCOPE_ONCE, GRANT_SCOPE_PROJECT,
     GRANT_SCOPE_SESSION,
 };
+pub use repos::{FencedWrite, WorkflowLeaseAcquire, WorkflowRunUpdate};
 pub use repos::{
     GroupMessageHoldRecord, HOLD_REASON_CLOCK_SKEW, HOLD_REASON_INVALID_PROJECT,
     HOLD_REASON_UNVERIFIED_ORIGIN,
