@@ -9,7 +9,7 @@
 //!   every CLI turn (no restart needed), and can be changed only from the trusted Settings
 //!   window or `bot-swarm-daemon sandbox`. Every change writes an `audit_logs` row.
 
-use crate::config::{dedup_paths, RuntimeConfig};
+use crate::config::{carve_deny, dedup_paths, RuntimeConfig};
 use crate::runtime::RuntimeShared;
 use bs_harnesses::TurnRequest;
 use bs_proto::{BotManifest, CliMode};
@@ -344,11 +344,34 @@ pub fn effective_cli_mode(bot: Option<&BotManifest>, node_default: CliMode) -> C
     bot.and_then(|m| m.cli_mode).unwrap_or(node_default)
 }
 
+/// The user deny entries (canonical) for one turn: `(paths to deny, deny roots)`.
+///
+/// An entry that contains a path in `keep` (the session's workspace root, the Bot's own
+/// workspace) stays on the list, but only around those paths: everything else in it is denied
+/// child by child ([`carve_deny`]), and the whole entry becomes a deny root, so the security
+/// kernel refuses every grant inside or around it. So a project inside a denied folder such as
+/// `~/Documents` still runs, while its sibling folders stay denied, also to a grant.
+fn user_denies_for_turn(
+    entries: impl IntoIterator<Item = PathBuf>,
+    keep: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut denied = Vec::new();
+    let mut roots = Vec::new();
+    for entry in entries {
+        if keep.iter().any(|path| path.starts_with(&entry)) {
+            denied.extend(carve_deny(&entry, keep));
+            roots.push(entry);
+        } else {
+            denied.push(entry);
+        }
+    }
+    (denied, roots)
+}
+
 /// Adds the user deny list and the CLI run mode to a planned CLI turn.
 ///
-/// User entries that contain the session's workspace root or the Bot's own workspace are
-/// skipped for this turn (the Bot must reach its own workspace), so a project inside a denied
-/// folder such as `~/Documents` still runs while its sibling folders stay denied.
+/// User entries that contain the session's workspace root or the Bot's own workspace stay
+/// denied except that workspace (see [`user_denies_for_turn`]).
 ///
 /// Fails (the turn is blocked) when the deny list cannot be read: never run with a partial list.
 pub(crate) async fn apply_to_cli_turn(
@@ -373,23 +396,23 @@ pub(crate) async fn apply_to_cli_turn(
         .chain(bot_workspace)
         .map(canonicalize_best_effort)
         .collect();
-    let mut denied = std::mem::take(&mut request.denied_paths);
-    for entry in user_entries {
-        let Some(path) = expand_deny_path(&entry.path, user_home) else {
-            continue;
-        };
-        let canonical = canonicalize_best_effort(&path);
-        if keep_reachable.iter().any(|ws| ws.starts_with(&canonical)) {
-            tracing::info!(
-                entry = %entry.path,
-                session_id = %request.principal.session_id,
-                "deny entry contains this session's workspace; not applied to this turn"
-            );
-            continue;
-        }
-        denied.push(canonical);
+    let entries: Vec<PathBuf> = user_entries
+        .iter()
+        .filter_map(|entry| expand_deny_path(&entry.path, user_home))
+        .map(|path| canonicalize_best_effort(&path))
+        .collect();
+    let (user_denied, roots) = user_denies_for_turn(entries, &keep_reachable);
+    for root in &roots {
+        tracing::info!(
+            entry = %root.display(),
+            session_id = %request.principal.session_id,
+            "deny entry contains this session's workspace; denied except that workspace"
+        );
     }
+    let mut denied = std::mem::take(&mut request.denied_paths);
+    denied.extend(user_denied);
     request.denied_paths = dedup_paths(denied);
+    request.deny_roots.extend(roots);
 
     let kernel_sandbox = shared
         .sandbox
@@ -526,6 +549,79 @@ mod tests {
         assert!(core_deny_entries(&paths)
             .iter()
             .all(|e| !e.reason.is_empty()));
+    }
+
+    /// Review-3 S-M8: a deny entry that contains the workspace is kept for everything else in
+    /// it, and no grant can open a sibling folder, also one created after the turn started.
+    #[test]
+    fn a_deny_entry_around_the_workspace_still_denies_its_siblings() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let documents = tmp.path().join("Documents");
+        let workspace = documents.join("work").join("app");
+        let sibling = documents.join("taxes");
+        let near = documents.join("work").join("other");
+        for dir in [&workspace, &sibling, &near] {
+            std::fs::create_dir_all(dir)?;
+        }
+        let c = |p: &Path| canonicalize_best_effort(p);
+        let kube = c(&tmp.path().join(".kube"));
+        let keep = vec![c(&workspace)];
+        let (denied, roots) = user_denies_for_turn(vec![c(&documents), kube.clone()], &keep);
+        assert!(denied.contains(&c(&sibling)), "{denied:?}");
+        assert!(denied.contains(&c(&near)), "{denied:?}");
+        assert!(denied.contains(&kube));
+        assert!(
+            !denied
+                .iter()
+                .any(|d| c(&workspace).starts_with(d) || d.starts_with(c(&workspace))),
+            "the workspace stays reachable: {denied:?}"
+        );
+        assert_eq!(roots, vec![c(&documents)]);
+
+        // The kernel refuses a grant for a sibling folder, also one made after the deny list.
+        let later = documents.join("later");
+        std::fs::create_dir_all(&later)?;
+        let kernel = bs_security::SecurityKernel::new(std::sync::Arc::new(
+            bs_security::SystemExtensionHost::new(Vec::new()),
+        ));
+        let session_tmp = tmp.path().join("tmp");
+        let socket_dir = tmp.path().join("s");
+        let ctx = bs_security::SessionSecurityContext {
+            session_id: bs_proto::SessionId::new("sess_deny"),
+            session_kind: bs_proto::SessionKind::Chat,
+            bot_id: None,
+            bot_name: None,
+            project_id: None,
+            workspace_root: workspace.clone(),
+            trusted_git_common_dir: None,
+            session_dir: bs_security::SecurityKernel::session_dir(&socket_dir),
+            session_tmp: session_tmp.clone(),
+            socket_dir,
+            network: Default::default(),
+            gateway: None,
+            enabled_extensions: Default::default(),
+            extension_grants: Default::default(),
+        };
+        let grant = |path: &Path| bs_security::Grant {
+            what: bs_security::AccessRequest::Path {
+                path: path.to_path_buf(),
+                write: false,
+            },
+            scope: bs_security::GrantScope::Bot,
+        };
+        let plan = kernel.plan_session(
+            &ctx,
+            bs_security::BaseGrants {
+                denied,
+                deny_roots: roots,
+                session_tmp,
+                grants: bs_security::GrantSet::new(vec![grant(&later), grant(&sibling)]),
+                ..Default::default()
+            },
+            &|_| false,
+        )?;
+        assert!(!plan.readable.contains(&later) && !plan.readable.contains(&sibling));
+        Ok(())
     }
 
     #[test]
