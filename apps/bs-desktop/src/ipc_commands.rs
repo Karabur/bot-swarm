@@ -3066,6 +3066,36 @@ pub async fn skin_set_hit_regions(
     skin_set_hit_regions_impl(state.inner(), polygons)
 }
 
+/// Refuses a window-control command from anything but the main skin window (review-3 U11).
+pub fn require_main_skin_window(label: &str) -> Result<()> {
+    if label == MAIN_SKIN_WINDOW_LABEL {
+        Ok(())
+    } else {
+        Err(DesktopError::UntrustedWindowCaller {
+            label: label.to_owned(),
+        })
+    }
+}
+
+/// Starts a native window drag of the calling skin window, from a `mousedown` on a drag handle.
+/// A frameless skin (Iron HUD) has no title bar, so without this it cannot be moved (review-3
+/// U11). Acts only on the caller's own window, and only on `main-skin`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn skin_window_start_drag(window: WebviewWindow) -> Result<()> {
+    require_main_skin_window(window.label())?;
+    window.start_dragging()?;
+    Ok(())
+}
+
+/// Hides the calling skin window. The tray's *Show Bot Swarm* and the Dock icon bring it back
+/// (review-3 U11). Acts only on `main-skin`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn skin_window_hide(window: WebviewWindow) -> Result<()> {
+    require_main_skin_window(window.label())?;
+    window.hide()?;
+    Ok(())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn skin_list_available(
     state: State<'_, DesktopHostState>,

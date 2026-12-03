@@ -176,6 +176,72 @@ describe("Bundled v1 skins (T7.1 - T7.3)", () => {
     store.disconnect();
   });
 
+  it("review-3 U11: the Iron HUD can be moved, hidden and configured", async () => {
+    let saved: Record<string, unknown> | null = null;
+    transport.onInvoke("plugin_get_settings", () => ({
+      plugin_id: "bundled.skin-iron-hud",
+      schema: { eye_idle_color: { type: "string", label: "Idle Eye Glow Color" } },
+      values: { eye_idle_color: "#38bdf8" },
+    }));
+    transport.onInvoke("plugin_save_settings", (args) => {
+      saved = (args?.values ?? null) as Record<string, unknown> | null;
+      return null;
+    });
+    transport.onInvoke("skin_window_start_drag", () => null);
+    transport.onInvoke("skin_window_hide", () => null);
+    const idleSnap = createSampleSnapshot();
+    idleSnap.bots = idleSnap.bots.map((b) => ({ ...b, state: "idle", activity: "idle" }));
+    idleSnap.sessions = [];
+    transport.onInvoke("world_get_snapshot", () => idleSnap);
+
+    const sdk = createSkinSdk({ client, store, drawerHost: host });
+    await store.connect();
+    const mount = document.createElement("div");
+    document.body.appendChild(mount);
+    const ctrl = mountIronHud(mount, { sdk, autoConnect: false });
+
+    // Drag handle starts a native window drag.
+    mount
+      .querySelector('[data-action="drag-hud"]')
+      ?.dispatchEvent(new MouseEvent("mousedown", { button: 0, bubbles: true }));
+    expect(transport.calls.some((c) => c.cmd === "skin_window_start_drag")).toBe(true);
+
+    // Hide control hides the window.
+    mount.querySelector<HTMLButtonElement>('[data-action="hide-hud"]')?.click();
+    expect(transport.calls.some((c) => c.cmd === "skin_window_hide")).toBe(true);
+
+    // Settings open the settings form for the HUD's own package.
+    const before = transport.calls.length;
+    mount.querySelector<HTMLButtonElement>('[data-action="open-hud-settings"]')?.click();
+    expect(host.state).toMatchObject({ open: true, kind: "plugin_settings" });
+    // With a drawer open the whole window takes clicks.
+    const hit = transport.calls
+      .slice(before)
+      .filter((c) => c.cmd === "skin_set_hit_regions")
+      .pop();
+    expect((hit?.args?.polygons as unknown[]).length).toBe(2);
+
+    const form = host.shadowRoot?.querySelector("bs-plugin-settings-form") as
+      | (HTMLElement & { saveSettings(): Promise<void> })
+      | null;
+    expect(form).toBeTruthy();
+    await vi.waitFor(() => {
+      expect(form?.shadowRoot?.querySelector('[data-setting-input="eye_idle_color"]')).toBeTruthy();
+    });
+    const input = form?.shadowRoot?.querySelector<HTMLInputElement>(
+      '[data-setting-input="eye_idle_color"]',
+    );
+    if (!input || !form) throw new Error("settings input missing");
+    input.value = "#22c55e";
+    input.dispatchEvent(new Event("input"));
+    await form.saveSettings();
+    expect(saved).toEqual({ eye_idle_color: "#22c55e" });
+    expect(mount.querySelector("#eye-left")?.getAttribute("fill")).toBe("#22c55e");
+
+    ctrl.destroy();
+    store.disconnect();
+  });
+
   it("T7.3: mounts skin-rpg-islands, lays out multi-project/subagent world, obeys FPS throttle, and opens drawers", async () => {
     const snap = createSampleSnapshot();
     snap.projects.push({

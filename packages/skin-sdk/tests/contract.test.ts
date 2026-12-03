@@ -158,6 +158,8 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   plugin_get_settings: [{ plugin_id: "p" }],
   plugin_save_settings: [{ plugin_id: "p", values: {} }],
   skin_set_hit_regions: [{ polygons: [] }],
+  skin_window_start_drag: [],
+  skin_window_hide: [],
   skin_list_available: [],
   skin_activate: [{ skin_id: "skin-classic-dashboard" }],
   package_list_all: [],

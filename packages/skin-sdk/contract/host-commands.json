@@ -793,6 +793,16 @@
       "file": "ipc_commands.rs",
       "returns": "Result<()>"
     },
+    "skin_window_hide": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
+    "skin_window_start_drag": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
     "ssh_keys_delete": {
       "args": {
         "scope": {

@@ -44,6 +44,27 @@ function resolveHudVisualState(bots, sessions, idleColor = "#38bdf8") {
   }
   return { status, eyeColor, pulse, alertCount, activeTasks };
 }
+var IRON_HUD_PLUGIN_ID = "bundled.skin-iron-hud";
+function parseEyeColor(raw) {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim();
+  return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(v) ? v : null;
+}
+function rectToHitPolygon(rect, width, height) {
+  const clamp = (v) => Math.min(1, Math.max(0, v));
+  const w = Math.max(1, width);
+  const h = Math.max(1, height);
+  const l = clamp(rect.left / w);
+  const r = clamp(rect.right / w);
+  const t = clamp(rect.top / h);
+  const b = clamp(rect.bottom / h);
+  return [
+    [l, t],
+    [r, t],
+    [r, b],
+    [l, b]
+  ];
+}
 function createHelmetSvg() {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
@@ -106,15 +127,30 @@ function mountIronHud(container, opts) {
   const popover = document.createElement("div");
   popover.className = "hud-popover";
   popover.dataset.testid = "hud-popover";
-  const addAction = (label, action, fn) => {
+  const addAction = (label, action, fn, title) => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "hud-action-btn";
     btn.textContent = label;
     btn.dataset.action = action;
+    if (title) btn.title = title;
     btn.addEventListener("click", fn);
     popover.appendChild(btn);
+    return btn;
   };
+  const dragHandle = document.createElement("div");
+  dragHandle.className = "hud-drag-handle";
+  dragHandle.dataset.action = "drag-hud";
+  dragHandle.title = "Drag to move the HUD";
+  dragHandle.setAttribute("aria-hidden", "true");
+  dragHandle.textContent = "\u283F";
+  dragHandle.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    void client.skin_window_start_drag().catch(() => {
+    });
+  });
+  popover.appendChild(dragHandle);
   addAction("Chat", "open-chat", () => {
     const botId = store.getBots()[0]?.id ?? "bot_main";
     drawer.openBotChat(botId);
@@ -126,12 +162,34 @@ function mountIronHud(container, opts) {
     const task = store.getSessions({ kind: "task" })[0] ?? store.getSessions()[0];
     if (task) drawer.openSessionInspector(task.id);
   });
+  addAction(
+    "\u2699",
+    "open-hud-settings",
+    () => {
+      const form = drawer.openPluginSettings(IRON_HUD_PLUGIN_ID, "Iron HUD settings");
+      form.addEventListener("bs-settings-saved", (ev) => {
+        const values = ev.detail?.values;
+        applyIdleColor(values?.eye_idle_color);
+      });
+    },
+    "Iron HUD settings"
+  ).setAttribute("aria-label", "Iron HUD settings");
+  addAction(
+    "\u2715",
+    "hide-hud",
+    () => {
+      void client.skin_window_hide().catch(() => {
+      });
+    },
+    "Hide the HUD (bring it back from the tray: Show Bot Swarm)"
+  ).setAttribute("aria-label", "Hide the HUD");
   const drawerHost = drawer.host instanceof BsDrawerHost ? drawer.host : new BsDrawerHost();
   drawerHost.store = store;
   drawerHost.client = client;
   helmetBtn.addEventListener("click", () => {
     popoverOpen = !popoverOpen;
     popover.style.display = popoverOpen ? "flex" : "none";
+    publishHitRegions();
   });
   root.append(helmetBtn, popover, drawerHost);
   container.replaceChildren(root);
@@ -185,19 +243,31 @@ function mountIronHud(container, opts) {
       rafId = requestAnimationFrame(step);
     }
   };
-  const publishHitRegions = () => {
-    void client.skin_set_hit_regions({ polygons: [HELMET_HIT_POLYGON] });
-  };
+  function applyIdleColor(raw) {
+    const parsed = parseEyeColor(raw);
+    if (!parsed) return;
+    idleColor = parsed;
+    applyVisual();
+  }
+  function publishHitRegions() {
+    const w = window.innerWidth || 1;
+    const h = window.innerHeight || 1;
+    const polygons = [HELMET_HIT_POLYGON];
+    if (drawerHost.state.open) {
+      polygons.push(rectToHitPolygon({ left: 0, top: 0, right: w, bottom: h }, w, h));
+    } else if (popoverOpen) {
+      const r = popover.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) polygons.push(rectToHitPolygon(r, w, h));
+    }
+    void client.skin_set_hit_regions({ polygons }).catch(() => {
+    });
+  }
   const onResize = () => publishHitRegions();
   window.addEventListener("resize", onResize);
+  drawerHost.addEventListener("bs-drawer-open", onResize);
+  drawerHost.addEventListener("bs-drawer-close", onResize);
   publishHitRegions();
-  void client.plugin_get_settings({ plugin_id: "bundled.skin-iron-hud" }).then((payload) => {
-    const configured = payload?.values?.eye_idle_color;
-    if (typeof configured === "string" && configured.trim()) {
-      idleColor = configured.trim();
-      applyVisual();
-    }
-  }).catch(() => {
+  void client.plugin_get_settings({ plugin_id: IRON_HUD_PLUGIN_ID }).then((payload) => applyIdleColor(payload?.values?.eye_idle_color)).catch(() => {
   });
   const unsub = store.subscribe(() => {
     applyVisual();
@@ -216,6 +286,8 @@ function mountIronHud(container, opts) {
       stopRaf();
       unsub();
       window.removeEventListener("resize", onResize);
+      drawerHost.removeEventListener("bs-drawer-open", onResize);
+      drawerHost.removeEventListener("bs-drawer-close", onResize);
     }
   };
 }
@@ -227,6 +299,9 @@ if (typeof document !== "undefined") {
 }
 export {
   HELMET_HIT_POLYGON,
+  IRON_HUD_PLUGIN_ID,
   mountIronHud,
+  parseEyeColor,
+  rectToHitPolygon,
   resolveHudVisualState
 };

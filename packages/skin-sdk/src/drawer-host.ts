@@ -4,6 +4,7 @@ import { BsCatalogLauncher } from "./components/catalog-launcher.js";
 import { BsChatPane } from "./components/chat-pane.js";
 import { BsContextMountsManager } from "./components/context-mounts-manager.js";
 import { BsPackageManager } from "./components/package-manager.js";
+import { BsPluginSettingsForm } from "./components/plugin-settings-form.js";
 import { BsSessionInspector } from "./components/session-inspector.js";
 import { getDefaultSkinClient, type SkinSdkClient } from "./ipc.js";
 import type { BotId, ProjectId, SessionId } from "./types.js";
@@ -43,7 +44,8 @@ export type DrawerKind =
   | "workflow_launcher"
   | "bot_editor"
   | "context_manager"
-  | "package_manager";
+  | "package_manager"
+  | "plugin_settings";
 
 export interface DrawerState {
   open: boolean;
@@ -147,6 +149,14 @@ export class BsDrawerHost extends BsElement {
     return mgr;
   }
 
+  /** Opens `<bs-plugin-settings-form>` for a plugin's or skin's `[settings]` (e.g. a skin's own). */
+  openPluginSettings(pluginId: string, title?: string): BsPluginSettingsForm {
+    const form = new BsPluginSettingsForm();
+    form.pluginId = pluginId;
+    this.openWith("plugin_settings", title ?? `Settings · ${pluginId}`, form);
+    return form;
+  }
+
   close(): void {
     if (!this.isOpen) return;
     const prevKind = this.activeKind;
@@ -242,6 +252,10 @@ export class DrawerController {
 
   openPackageManager(): BsPackageManager {
     return this.host.openPackageManager();
+  }
+
+  openPluginSettings(pluginId: string, title?: string): BsPluginSettingsForm {
+    return this.host.openPluginSettings(pluginId, title);
   }
 
   close(): void {

@@ -402,6 +402,19 @@ export class SkinSdkClient {
     return this.transport.invoke<void>("skin_set_hit_regions", args);
   }
 
+  /**
+   * Starts a native drag of this skin's window. Call it from a `mousedown` on a drag handle:
+   * frameless skins have no title bar to move them by.
+   */
+  skin_window_start_drag(): Promise<void> {
+    return this.transport.invoke<void>("skin_window_start_drag");
+  }
+
+  /** Hides this skin's window. The tray's *Show Bot Swarm* and the Dock icon bring it back. */
+  skin_window_hide(): Promise<void> {
+    return this.transport.invoke<void>("skin_window_hide");
+  }
+
   skin_list_available(): Promise<SkinInfo[]> {
     return this.transport.invoke<SkinInfo[]>("skin_list_available");
   }

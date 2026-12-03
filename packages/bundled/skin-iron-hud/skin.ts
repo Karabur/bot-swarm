@@ -82,6 +82,37 @@ export function resolveHudVisualState(
   return { status, eyeColor, pulse, alertCount, activeTasks };
 }
 
+/** The Iron HUD's own package id (its `[settings]` live under it). */
+export const IRON_HUD_PLUGIN_ID = "bundled.skin-iron-hud";
+
+/** Accepts `#rgb`, `#rrggbb` or `#rrggbbaa`; anything else keeps the previous glow. */
+export function parseEyeColor(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim();
+  return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(v) ? v : null;
+}
+
+/** Axis-aligned rectangle (CSS px) → normalized polygon for `skin_set_hit_regions`. */
+export function rectToHitPolygon(
+  rect: { left: number; top: number; right: number; bottom: number },
+  width: number,
+  height: number,
+): Array<[number, number]> {
+  const clamp = (v: number): number => Math.min(1, Math.max(0, v));
+  const w = Math.max(1, width);
+  const h = Math.max(1, height);
+  const l = clamp(rect.left / w);
+  const r = clamp(rect.right / w);
+  const t = clamp(rect.top / h);
+  const b = clamp(rect.bottom / h);
+  return [
+    [l, t],
+    [r, t],
+    [r, b],
+    [l, b],
+  ];
+}
+
 export interface IronHudController {
   sdk: SkinSdkHandle;
   isAnimationPaused(): boolean;
@@ -174,15 +205,36 @@ export function mountIronHud(
   popover.className = "hud-popover";
   popover.dataset.testid = "hud-popover";
 
-  const addAction = (label: string, action: string, fn: () => void): void => {
+  const addAction = (
+    label: string,
+    action: string,
+    fn: () => void,
+    title?: string,
+  ): HTMLButtonElement => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "hud-action-btn";
     btn.textContent = label;
     btn.dataset.action = action;
+    if (title) btn.title = title;
     btn.addEventListener("click", fn);
     popover.appendChild(btn);
+    return btn;
   };
+
+  // The HUD is frameless: this grip is its title bar (review-3 U11).
+  const dragHandle = document.createElement("div");
+  dragHandle.className = "hud-drag-handle";
+  dragHandle.dataset.action = "drag-hud";
+  dragHandle.title = "Drag to move the HUD";
+  dragHandle.setAttribute("aria-hidden", "true");
+  dragHandle.textContent = "⠿";
+  dragHandle.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    void client.skin_window_start_drag().catch(() => {});
+  });
+  popover.appendChild(dragHandle);
 
   addAction("Chat", "open-chat", () => {
     const botId = store.getBots()[0]?.id ?? "bot_main";
@@ -195,6 +247,27 @@ export function mountIronHud(
     const task = store.getSessions({ kind: "task" })[0] ?? store.getSessions()[0];
     if (task) drawer.openSessionInspector(task.id);
   });
+  addAction(
+    "⚙",
+    "open-hud-settings",
+    () => {
+      const form = drawer.openPluginSettings(IRON_HUD_PLUGIN_ID, "Iron HUD settings");
+      form.addEventListener("bs-settings-saved", (ev) => {
+        const values = (ev as CustomEvent<{ values?: Record<string, unknown> }>).detail
+          ?.values;
+        applyIdleColor(values?.eye_idle_color);
+      });
+    },
+    "Iron HUD settings",
+  ).setAttribute("aria-label", "Iron HUD settings");
+  addAction(
+    "✕",
+    "hide-hud",
+    () => {
+      void client.skin_window_hide().catch(() => {});
+    },
+    "Hide the HUD (bring it back from the tray: Show Bot Swarm)",
+  ).setAttribute("aria-label", "Hide the HUD");
 
   const drawerHost = drawer.host instanceof BsDrawerHost ? drawer.host : new BsDrawerHost();
   drawerHost.store = store;
@@ -203,6 +276,7 @@ export function mountIronHud(
   helmetBtn.addEventListener("click", () => {
     popoverOpen = !popoverOpen;
     popover.style.display = popoverOpen ? "flex" : "none";
+    publishHitRegions();
   });
 
   root.append(helmetBtn, popover, drawerHost);
@@ -264,23 +338,39 @@ export function mountIronHud(
     }
   };
 
-  const publishHitRegions = (): void => {
-    void client.skin_set_hit_regions({ polygons: [HELMET_HIT_POLYGON] });
-  };
+  function applyIdleColor(raw: unknown): void {
+    const parsed = parseEyeColor(raw);
+    if (!parsed) return;
+    idleColor = parsed;
+    applyVisual();
+  }
+
+  /**
+   * Clicks reach the HUD only inside these polygons. Besides the helmet: the open toolbar, and
+   * the whole window while a drawer (chat, settings, …) is open.
+   */
+  function publishHitRegions(): void {
+    const w = window.innerWidth || 1;
+    const h = window.innerHeight || 1;
+    const polygons: Array<Array<[number, number]>> = [HELMET_HIT_POLYGON];
+    if (drawerHost.state.open) {
+      polygons.push(rectToHitPolygon({ left: 0, top: 0, right: w, bottom: h }, w, h));
+    } else if (popoverOpen) {
+      const r = popover.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) polygons.push(rectToHitPolygon(r, w, h));
+    }
+    void client.skin_set_hit_regions({ polygons }).catch(() => {});
+  }
 
   const onResize = (): void => publishHitRegions();
   window.addEventListener("resize", onResize);
+  drawerHost.addEventListener("bs-drawer-open", onResize);
+  drawerHost.addEventListener("bs-drawer-close", onResize);
   publishHitRegions();
 
   void client
-    .plugin_get_settings({ plugin_id: "bundled.skin-iron-hud" })
-    .then((payload) => {
-      const configured = payload?.values?.eye_idle_color;
-      if (typeof configured === "string" && configured.trim()) {
-        idleColor = configured.trim();
-        applyVisual();
-      }
-    })
+    .plugin_get_settings({ plugin_id: IRON_HUD_PLUGIN_ID })
+    .then((payload) => applyIdleColor(payload?.values?.eye_idle_color))
     .catch(() => {});
 
   const unsub = store.subscribe(() => {
@@ -303,6 +393,8 @@ export function mountIronHud(
       stopRaf();
       unsub();
       window.removeEventListener("resize", onResize);
+      drawerHost.removeEventListener("bs-drawer-open", onResize);
+      drawerHost.removeEventListener("bs-drawer-close", onResize);
     },
   };
 }

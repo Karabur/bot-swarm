@@ -10,9 +10,9 @@ use bs_desktop::ipc_commands::{
     catalog_list_impl, classify_ipc_caller, config_trust_list_pending_impl,
     config_trust_resolve_impl, desktop_workflow_dirs, package_export_zip_as,
     package_graduate_override_as, package_import_git_as, package_import_zip_as,
-    package_rollback_as, plugin_save_settings_as, project_save_manifest_as, skin_activate_impl,
-    AuditLogQueryInput, ConfigTrustDecisionInput, ConfigTrustKind, IpcCaller, PackageImportOutcome,
-    PackageImportSource, WORKFLOWS_CATALOG_ID,
+    package_rollback_as, plugin_save_settings_as, project_save_manifest_as,
+    require_main_skin_window, skin_activate_impl, AuditLogQueryInput, ConfigTrustDecisionInput,
+    ConfigTrustKind, IpcCaller, PackageImportOutcome, PackageImportSource, WORKFLOWS_CATALOG_ID,
 };
 use bs_desktop::state::{AckTestExecutor, DesktopHostState, DEFAULT_SKIN_ID};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
@@ -102,6 +102,21 @@ fn world_bot_state(state: &DesktopHostState, bot: &str) -> Option<BotState> {
         .into_iter()
         .find(|b| b.id.as_str() == bot)
         .map(|b| b.state)
+}
+
+/// Window drag/hide commands act only on the main skin window (review-3 U11).
+#[test]
+fn window_controls_are_limited_to_the_main_skin_window() {
+    assert!(require_main_skin_window("main-skin").is_ok());
+    for label in ["core-approval", "core-palette", "other"] {
+        assert!(
+            matches!(
+                require_main_skin_window(label),
+                Err(DesktopError::UntrustedWindowCaller { .. })
+            ),
+            "{label} must be refused"
+        );
+    }
 }
 
 #[tokio::test]

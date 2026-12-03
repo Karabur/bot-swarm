@@ -84,3 +84,19 @@ body {
 .hud-action-btn:hover {
   border-color: var(--bs-accent, #5b8cff);
 }
+
+.hud-popover {
+  align-items: center;
+}
+
+.hud-drag-handle {
+  cursor: grab;
+  padding: 2px 4px;
+  color: var(--bs-text-muted, #8b93a7);
+  font-size: 14px;
+  line-height: 1;
+}
+
+.hud-drag-handle:active {
+  cursor: grabbing;
+}

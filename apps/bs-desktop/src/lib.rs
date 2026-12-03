@@ -336,6 +336,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::plugin_get_settings,
             ipc_commands::plugin_save_settings,
             ipc_commands::skin_set_hit_regions,
+            ipc_commands::skin_window_start_drag,
+            ipc_commands::skin_window_hide,
             ipc_commands::skin_list_available,
             ipc_commands::skin_activate,
             ipc_commands::package_list_all,
