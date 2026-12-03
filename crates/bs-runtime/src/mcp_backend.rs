@@ -167,21 +167,32 @@ pub(crate) fn json_result(value: &Value) -> std::result::Result<CallToolResult, 
     CallToolResult::json(value).map_err(fail)
 }
 
-/// Rejects channels that belong to another Project (`proj:<other>:<topic>`).
-fn check_channel_scope(
-    principal: &McpSessionPrincipal,
-    channel_id: &str,
-) -> std::result::Result<Option<ProjectId>, CallToolResult> {
-    let Some(rest) = channel_id.strip_prefix("proj:") else {
-        return Ok(None);
-    };
-    let channel_project = rest.split(':').next().unwrap_or_default();
-    match &principal.project_id {
-        Some(pid) if pid.as_str() == channel_project => Ok(Some(pid.clone())),
-        _ => Err(fail(format!(
-            "channel `{channel_id}` belongs to another project"
-        ))),
+/// Owner of a group chat channel, read from its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChannelOwner {
+    /// `proj:<project_id>:<topic>`: the Project's Bots are members.
+    Project(ProjectId),
+    /// `global:<topic>`: global Bots are members.
+    Global,
+}
+
+/// Resolves a channel id to its owner. Ids outside the `proj:` and `global:` namespaces
+/// have no owner and are refused (review-3 F14).
+fn channel_owner(channel_id: &str) -> std::result::Result<ChannelOwner, CallToolResult> {
+    if let Some(rest) = channel_id.strip_prefix("proj:") {
+        if let Some((project, topic)) = rest.split_once(':') {
+            if !project.is_empty() && !topic.is_empty() {
+                return Ok(ChannelOwner::Project(ProjectId::new(project)));
+            }
+        }
+    } else if let Some(topic) = channel_id.strip_prefix("global:") {
+        if !topic.is_empty() {
+            return Ok(ChannelOwner::Global);
+        }
     }
+    Err(fail(format!(
+        "unknown channel `{channel_id}`: use `proj:<project_id>:<topic>` or `global:<topic>`"
+    )))
 }
 
 fn session_json(rec: &SessionRecord) -> Value {
@@ -249,6 +260,44 @@ impl CoreRuntimeMcpBackend {
         }
         Ok(rec)
     }
+
+    /// Checks that the caller's session is a member of `channel_id` and returns the channel's
+    /// Project. Membership follows the router: a Project's Bots are members of that
+    /// Project's channels, and global Bots are members of `global:*` channels. A Project Bot
+    /// cannot read or post another Project's channels or the global channels (review-3 F14).
+    async fn channel_membership(
+        &self,
+        principal: &McpSessionPrincipal,
+        channel_id: &str,
+    ) -> std::result::Result<Option<ProjectId>, CallToolResult> {
+        match channel_owner(channel_id)? {
+            ChannelOwner::Project(project) => {
+                if principal.project_id.as_ref() == Some(&project) {
+                    Ok(Some(project))
+                } else {
+                    Err(fail(format!(
+                        "channel `{channel_id}` belongs to another project"
+                    )))
+                }
+            }
+            ChannelOwner::Global => {
+                // A session outside any Project is global. A session inside a Project is a
+                // member only when its Bot is a global Bot working in that Project.
+                let member = match (&principal.project_id, &principal.bot_id) {
+                    (None, _) => true,
+                    (Some(_), Some(_)) => self.own_bot(principal).await?.scope_project_id.is_none(),
+                    (Some(_), None) => false,
+                };
+                if member {
+                    Ok(None)
+                } else {
+                    Err(fail(format!(
+                        "channel `{channel_id}` is a global channel; this Project session is not a member"
+                    )))
+                }
+            }
+        }
+    }
 }
 
 impl CoreMcpBackend for CoreRuntimeMcpBackend {
@@ -315,7 +364,8 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         Box::pin(async move {
             done(
                 async {
-                    check_channel_scope(principal, &params.channel_id)?;
+                    self.channel_membership(principal, &params.channel_id)
+                        .await?;
                     let shared = self.shared()?;
                     let after = match params.after_hlc.as_deref() {
                         Some(raw) => Some(
@@ -367,7 +417,9 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         Box::pin(async move {
             done(
                 async {
-                    let project_id = check_channel_scope(principal, &params.channel_id)?;
+                    let project_id = self
+                        .channel_membership(principal, &params.channel_id)
+                        .await?;
                     let Some(bot_id) = &principal.bot_id else {
                         return Err(fail("only Bot sessions can post to group chat"));
                     };
@@ -415,7 +467,8 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         Box::pin(async move {
             done(
                 async {
-                    check_channel_scope(principal, &params.channel_id)?;
+                    self.channel_membership(principal, &params.channel_id)
+                        .await?;
                     let Some(bot_id) = &principal.bot_id else {
                         return Err(fail("only Bot sessions can acknowledge messages"));
                     };
@@ -1031,5 +1084,32 @@ fn parse_proposed_changes(
              file contents (null deletes a file)",
         )),
         _ => Err(fail("`unified_diff_or_files` must be an object or array")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_owner_resolves_known_namespaces_only() {
+        assert_eq!(
+            channel_owner("proj:proj_a:general").ok(),
+            Some(ChannelOwner::Project(ProjectId::new("proj_a")))
+        );
+        assert_eq!(
+            channel_owner("global:general").ok(),
+            Some(ChannelOwner::Global)
+        );
+        for bad in [
+            "general",
+            "proj::general",
+            "proj:proj_a",
+            "proj:proj_a:",
+            "global:",
+            "dm:x",
+        ] {
+            assert!(channel_owner(bad).is_err(), "{bad} must have no owner");
+        }
     }
 }

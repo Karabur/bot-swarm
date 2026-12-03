@@ -13,9 +13,9 @@ use bs_harnesses::{
 };
 use bs_mcp::{dispatch_tool_call, CallToolParams, McpSessionPrincipal};
 use bs_proto::{
-    ActivityKind, BotId, BotManifest, CliMode, NodeId, PolicyGate, SessionId, SessionKind,
-    SessionOutputChannel, SessionState, SubagentId, TriggerProvenance, WorldDelta, WorldEntity,
-    WorldSubagent,
+    ActivityKind, BotId, BotManifest, CliMode, NodeId, PolicyGate, ProjectId, SessionId,
+    SessionKind, SessionOutputChannel, SessionState, SubagentId, TriggerProvenance, WorldDelta,
+    WorldEntity, WorldSubagent,
 };
 use bs_runtime::providers::SECRET_CLAUDE_OAUTH;
 use bs_runtime::{
@@ -1424,6 +1424,78 @@ async fn core_mcp_backend_maps_tools_onto_core_services() -> Result<()> {
     )
     .await?;
     assert!(res.is_error);
+
+    // Channels outside the known namespaces have no owner and are rejected (review-3 F14).
+    for tool in ["group_chat.read", "group_chat.post"] {
+        let res = dispatch_tool_call(
+            backend.as_ref(),
+            &policy,
+            &principal,
+            call(
+                tool,
+                serde_json::json!({ "channel_id": "general", "body": "x" }),
+            ),
+        )
+        .await?;
+        assert!(res.is_error, "{tool} on an ownerless channel: {res:?}");
+    }
+
+    // A Project Bot is a member of its Project's channels only, not of `global:*`.
+    let project = ProjectId::new("proj_f14");
+    let mut project_bot = env
+        .db
+        .bots()
+        .get_bot(None, &BotId::new(BOT))
+        .await?
+        .ok_or_else(|| anyhow!("missing bot"))?;
+    project_bot.scope_project_id = Some(project.clone());
+    project_bot.bot_id = BotId::new("bot_f14");
+    env.db.bots().upsert_bot(&project_bot).await?;
+    let project_principal = McpSessionPrincipal {
+        project_id: Some(project.clone()),
+        bot_id: Some(project_bot.bot_id.clone()),
+        ..principal.clone()
+    };
+    for tool in ["group_chat.read", "group_chat.post"] {
+        let res = dispatch_tool_call(
+            backend.as_ref(),
+            &policy,
+            &project_principal,
+            call(
+                tool,
+                serde_json::json!({ "channel_id": "global:general", "body": "x" }),
+            ),
+        )
+        .await?;
+        assert!(res.is_error, "{tool} on a global channel: {res:?}");
+    }
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &project_principal,
+        call(
+            "group_chat.read",
+            serde_json::json!({ "channel_id": "proj:proj_f14:general" }),
+        ),
+    )
+    .await?;
+    assert!(!res.is_error, "{res:?}");
+    // A global Bot working inside a Project stays a member of the global channels.
+    let global_in_project = McpSessionPrincipal {
+        project_id: Some(project),
+        ..principal.clone()
+    };
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &global_in_project,
+        call(
+            "group_chat.read",
+            serde_json::json!({ "channel_id": "global:general" }),
+        ),
+    )
+    .await?;
+    assert!(!res.is_error, "{res:?}");
 
     // session.spawn_task creates a task on the same Bot; session.list sees it.
     let res = dispatch_tool_call(
