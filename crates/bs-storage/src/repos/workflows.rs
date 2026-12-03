@@ -101,6 +101,54 @@ impl WorkflowsRepo {
             .await
     }
 
+    /// Inserts a timer cursor only if none exists for its `trigger_key`. Returns `true` if
+    /// this call created it. Use it to seed a cursor without overwriting one that another
+    /// process (or an earlier tick) already advanced.
+    pub async fn insert_timer_cursor_if_absent(&self, cursor: &TimerCursorRecord) -> Result<bool> {
+        let trigger_key = cursor.trigger_key.clone();
+        let last_fired_ms = cursor.last_fired_ms;
+        let next_fire_ms = cursor.next_fire_ms;
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "INSERT INTO timer_cursors (trigger_key, last_fired_ms, next_fire_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(trigger_key) DO NOTHING",
+                    params![trigger_key, last_fired_ms, next_fire_ms],
+                )?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
+    /// Compare-and-set: moves the cursor to `next` only if its `next_fire_ms` still equals
+    /// `expected_next_fire_ms`. Returns `true` if this call advanced it. A tick that loses
+    /// the race must not fire, so one due slot fires at most once.
+    pub async fn advance_timer_cursor(
+        &self,
+        expected_next_fire_ms: i64,
+        next: &TimerCursorRecord,
+    ) -> Result<bool> {
+        let trigger_key = next.trigger_key.clone();
+        let last_fired_ms = next.last_fired_ms;
+        let next_fire_ms = next.next_fire_ms;
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE timer_cursors SET last_fired_ms = ?2, next_fire_ms = ?3
+                     WHERE trigger_key = ?1 AND next_fire_ms = ?4",
+                    params![
+                        trigger_key,
+                        last_fired_ms,
+                        next_fire_ms,
+                        expected_next_fire_ms
+                    ],
+                )?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
     /// Fetches a timer cursor by `trigger_key`.
     pub async fn get_timer_cursor(&self, trigger_key: &str) -> Result<Option<TimerCursorRecord>> {
         let key = trigger_key.to_owned();

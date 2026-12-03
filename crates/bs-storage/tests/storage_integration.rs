@@ -1007,3 +1007,99 @@ async fn workflow_run_lease_fences_checkpoints_and_keeps_completed_steps() -> Re
     );
     Ok(())
 }
+
+/// Two handles on one file behave like two processes: each has its own writer
+/// connection. Concurrent appends without an explicit `seq` must not collide on
+/// `UNIQUE(session_id, seq)` (review-3 F11).
+#[tokio::test]
+async fn concurrent_session_event_appends_from_two_handles_get_unique_seqs() -> Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("state.db");
+    let db_a = StorageDb::open_and_migrate(&path).await?;
+    let db_b = StorageDb::open_and_migrate(&path).await?;
+    let session_id = SessionId::new("ses_seq_race");
+    db_a.sessions()
+        .upsert_session(&SessionRecord {
+            session_id: session_id.clone(),
+            project_id: None,
+            bot_id: None,
+            kind: SessionKind::Task,
+            channel_key: None,
+            origin_session_id: None,
+            title: "seq".to_owned(),
+            state: SessionState::Queued,
+            worktree_path: None,
+            worktree_branch: None,
+            trigger_provenance: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .await?;
+
+    let mut tasks = Vec::new();
+    for (index, db) in [db_a.clone(), db_b.clone()].into_iter().enumerate() {
+        let session_id = session_id.clone();
+        tasks.push(tokio::spawn(async move {
+            for n in 0..40 {
+                db.sessions()
+                    .append_session_event(&NewSessionEvent {
+                        session_id: session_id.clone(),
+                        seq: None,
+                        role: "user".to_owned(),
+                        payload: serde_json::json!({ "writer": index, "n": n }),
+                        created_at_ms: 2,
+                    })
+                    .await?;
+            }
+            Ok::<_, bs_storage::StorageError>(())
+        }));
+    }
+    for task in tasks {
+        task.await??;
+    }
+    let events = db_a
+        .sessions()
+        .list_session_events(&session_id, None, None)
+        .await?;
+    let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, (1..=80).collect::<Vec<_>>());
+    Ok(())
+}
+
+/// A timer slot fires at most once: the cursor only advances from the value the
+/// caller read (review-3 R8).
+#[tokio::test]
+async fn timer_cursor_advance_is_conditional() -> Result<()> {
+    let db = StorageDb::open_in_memory().await?;
+    db.run_migrations().await?;
+    let repo = db.workflows();
+    let seed = TimerCursorRecord {
+        trigger_key: "timer:global:bot:t".to_owned(),
+        last_fired_ms: 0,
+        next_fire_ms: 100,
+    };
+    assert!(repo.insert_timer_cursor_if_absent(&seed).await?);
+    assert!(
+        !repo
+            .insert_timer_cursor_if_absent(&TimerCursorRecord {
+                next_fire_ms: 999,
+                ..seed.clone()
+            })
+            .await?,
+        "seeding must not overwrite an existing cursor"
+    );
+    let next = TimerCursorRecord {
+        trigger_key: seed.trigger_key.clone(),
+        last_fired_ms: 150,
+        next_fire_ms: 200,
+    };
+    assert!(repo.advance_timer_cursor(100, &next).await?);
+    // A second claimer that read the old cursor loses.
+    assert!(!repo.advance_timer_cursor(100, &next).await?);
+    let stored = repo
+        .get_timer_cursor(&seed.trigger_key)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("cursor missing"))?;
+    assert_eq!(stored, next);
+    Ok(())
+}

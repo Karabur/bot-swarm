@@ -502,6 +502,22 @@ net = ["api.example.com"]
         Ok(())
     }
 
+    /// A second runtime on the same home exits with a clear error instead of taking over
+    /// the first one's sockets and sessions (review-3 R8).
+    #[tokio::test]
+    async fn second_runtime_on_same_home_is_refused() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let first = HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?;
+        let err = HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None)
+            .await
+            .expect_err("second owner must be refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("already owns"), "{message}");
+        drop(first);
+        let _again = HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn peer_node_cannot_call_admin_rpcs() -> Result<()> {
         let tmp = TempDir::new()?;

@@ -30,7 +30,9 @@ use bs_runtime::{
     ProviderAuth, ProviderAuthConfig, RuntimeConfig, RuntimeDeps, SandboxChoice, ScrubberProvider,
 };
 use bs_sandbox::{MergeOutcome, WorktreeError, WorktreeManager};
-use bs_storage::{AppPaths, ChangeRequestStatus, ProjectRecord, StorageDb, StoredTrustStatus};
+use bs_storage::{
+    AppPaths, ChangeRequestStatus, HomeLock, ProjectRecord, StorageDb, StoredTrustStatus,
+};
 use bs_vault::{
     EncryptedFileVault, ReqwestTransport, ScrubberSource, SecretLeaseManager, SecretStore,
     TrackedSecretStore, VaultHttpClient,
@@ -197,6 +199,8 @@ fn build_headless_providers(
 
 /// Complete in-process runtime for a headless Bot Swarm node.
 pub struct HeadlessNodeRuntime {
+    /// Exclusive lock on the home, held for the runtime's whole life (review-3 R8).
+    _home_lock: HomeLock,
     paths: AppPaths,
     db: StorageDb,
     identity: DeviceIdentity,
@@ -279,6 +283,9 @@ impl HeadlessNodeRuntime {
     ) -> Result<Self> {
         let systemd_cred_dir = options.systemd_cred_dir.as_deref();
         let paths = AppPaths::new(home_dir);
+        // One owner per home: a second daemon (or the desktop app) on the same home would
+        // steal the sockets, recover live sessions and fire timers twice (review-3 R8).
+        let home_lock = HomeLock::acquire(paths.home_dir())?;
         paths
             .ensure_base_dirs()
             .await
@@ -463,6 +470,7 @@ impl HeadlessNodeRuntime {
             .context("failed to register built-in workflows catalog")?;
 
         Ok(Self {
+            _home_lock: home_lock,
             paths,
             db,
             identity,

@@ -5,6 +5,7 @@ pub mod bot_memory;
 pub mod config_trust;
 pub mod db;
 pub mod error;
+pub mod home_lock;
 pub mod migrate;
 pub mod repos;
 pub mod workspace_layout;
@@ -18,6 +19,7 @@ pub use config_trust::{
 };
 pub use db::StorageDb;
 pub use error::{Result, StorageError};
+pub use home_lock::{HomeLock, HOME_LOCK_FILE};
 pub use repos::{
     bot_secret_vault_name, normalize_secret_domain, validate_bot_secret_name, VaultSecretRecord,
     VaultSecretsRepo, BOT_SECRET_NAME_PREFIX,

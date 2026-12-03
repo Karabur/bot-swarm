@@ -396,6 +396,17 @@ impl UdsMcpServer {
             }
         }
         if socket_path.exists() {
+            // Only a stale socket (its server is gone) may be replaced. A live one belongs
+            // to another process; unlinking it would hijack that process's agents.
+            if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() {
+                return Err(McpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!(
+                        "another process is serving MCP on {}",
+                        socket_path.display()
+                    ),
+                )));
+            }
             let _ = std::fs::remove_file(&socket_path);
         }
 

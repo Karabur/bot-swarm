@@ -72,6 +72,17 @@ pub enum StorageError {
         expected: String,
     },
 
+    /// Another process already owns this Bot Swarm home (see [`crate::HomeLock`]).
+    #[error(
+        "another Bot Swarm process ({holder}) already owns {}; stop it first, or use a \
+         different home (--home or BOT_SWARM_HOME)",
+        home.display()
+    )]
+    HomeLocked {
+        home: std::path::PathBuf,
+        holder: String,
+    },
+
     /// The live schema does not match what the migrations define.
     #[error("schema mismatch: {0}")]
     SchemaMismatch(String),

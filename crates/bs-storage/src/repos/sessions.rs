@@ -3,7 +3,7 @@
 use crate::db::StorageDb;
 use crate::error::{Result, StorageError};
 use bs_proto::{BotId, ProjectId, SessionId, SessionKind, SessionState, TriggerProvenance};
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
 use std::str::FromStr;
 
 /// Persisted row in the `sessions` table.
@@ -292,7 +292,9 @@ impl SessionsRepo {
 
         self.db
             .write(move |conn| {
-                let tx = conn.transaction()?;
+                // IMMEDIATE takes the write lock before `MAX(seq)` is read, so another
+                // process cannot allocate the same `seq` between the read and the insert.
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let seq = match explicit_seq {
                     Some(s) => s,
                     None => {

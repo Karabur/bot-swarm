@@ -279,7 +279,7 @@ impl TriggerScheduler {
                     let next_fire_ms = schedule.next_fire_after(now_ms)?;
                     self.db
                         .workflows()
-                        .upsert_timer_cursor(&TimerCursorRecord {
+                        .insert_timer_cursor_if_absent(&TimerCursorRecord {
                             trigger_key: trigger_key.clone(),
                             last_fired_ms: 0,
                             next_fire_ms,
@@ -373,7 +373,15 @@ impl TriggerScheduler {
                         last_fired_ms: 0,
                         next_fire_ms,
                     };
-                    self.db.workflows().upsert_timer_cursor(&init).await?;
+                    if !self
+                        .db
+                        .workflows()
+                        .insert_timer_cursor_if_absent(&init)
+                        .await?
+                    {
+                        // Another tick seeded it first; evaluate it on the next tick.
+                        continue;
+                    }
                     init
                 }
             };
@@ -391,25 +399,36 @@ impl TriggerScheduler {
             if trig.catch_up == CatchUpPolicy::SkipMissed && missed_multiple_or_slept {
                 self.db
                     .workflows()
-                    .upsert_timer_cursor(&TimerCursorRecord {
-                        trigger_key: trig.trigger_key.clone(),
-                        last_fired_ms: cursor.last_fired_ms,
-                        next_fire_ms: next_future_ms,
-                    })
+                    .advance_timer_cursor(
+                        cursor.next_fire_ms,
+                        &TimerCursorRecord {
+                            trigger_key: trig.trigger_key.clone(),
+                            last_fired_ms: cursor.last_fired_ms,
+                            next_fire_ms: next_future_ms,
+                        },
+                    )
                     .await?;
                 continue;
             }
 
             // CatchUpPolicy::RunOnceOnWake (or normal due tick): fire at most 1 automation session
-            // and advance `next_fire_ms` strictly into the future.
-            self.db
+            // and advance `next_fire_ms` strictly into the future. The advance is conditional on
+            // the cursor we read, so a slot that another tick already claimed does not fire twice.
+            let claimed = self
+                .db
                 .workflows()
-                .upsert_timer_cursor(&TimerCursorRecord {
-                    trigger_key: trig.trigger_key.clone(),
-                    last_fired_ms: now_ms,
-                    next_fire_ms: next_future_ms,
-                })
+                .advance_timer_cursor(
+                    cursor.next_fire_ms,
+                    &TimerCursorRecord {
+                        trigger_key: trig.trigger_key.clone(),
+                        last_fired_ms: now_ms,
+                        next_fire_ms: next_future_ms,
+                    },
+                )
                 .await?;
+            if !claimed {
+                continue;
+            }
 
             let summary = trig.schedule.summary();
             let session_id = dispatch_trigger_action(

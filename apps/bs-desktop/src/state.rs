@@ -16,7 +16,9 @@ use bs_runtime::{
     ProviderAuthConfig, RuntimeConfig, RuntimeDeps, SandboxChoice, ScrubberProvider,
 };
 use bs_sandbox::WorktreeManager;
-use bs_storage::{AppPaths, ConfigTrustVerifier, ProjectRecord, StorageDb, StoredTrustStatus};
+use bs_storage::{
+    AppPaths, ConfigTrustVerifier, HomeLock, ProjectRecord, StorageDb, StoredTrustStatus,
+};
 use bs_vault::{ScrubberSource, TrackedSecretStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -95,6 +97,8 @@ enum ExecutorSource {
 
 /// Shared state managed by Tauri and passed to all IPC commands, protocol handlers, and tray actions.
 pub struct DesktopHostState {
+    /// Exclusive lock on the home, held while the app runs (review-3 R8).
+    _home_lock: HomeLock,
     pub paths: AppPaths,
     pub db: StorageDb,
     pub world_hub: Arc<WorldHub>,
@@ -190,6 +194,9 @@ impl DesktopHostState {
         executor_source: ExecutorSource,
         biometric_verifier: Arc<dyn BiometricVerifier>,
     ) -> Result<Self> {
+        // One owner per home: a second app or daemon on the same home would steal the
+        // sockets, recover live sessions and fire timers twice (review-3 R8).
+        let home_lock = HomeLock::acquire(paths.home_dir())?;
         paths.ensure_base_dirs().await?;
         let db = StorageDb::open_and_migrate(paths.state_db_path()).await?;
 
@@ -390,6 +397,7 @@ impl DesktopHostState {
 
         let saved_positions = load_window_positions(&paths.home_dir().join(WINDOW_POSITIONS_FILE));
         Ok(Self {
+            _home_lock: home_lock,
             paths,
             db,
             world_hub,

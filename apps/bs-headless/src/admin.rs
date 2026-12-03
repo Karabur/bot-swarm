@@ -238,6 +238,13 @@ pub fn bind_admin_uds_listener(socket_path: &Path) -> Result<UnixListener> {
         }
     }
     if socket_path.exists() {
+        // Only a stale socket may be replaced; a live one belongs to another daemon.
+        if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
+            anyhow::bail!(
+                "another daemon is serving the admin socket {}",
+                socket_path.display()
+            );
+        }
         let _ = fs::remove_file(socket_path);
     }
 
