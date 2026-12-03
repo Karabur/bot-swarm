@@ -158,6 +158,13 @@ struct PendingWake {
     replied: bool,
 }
 
+/// Session states a channel pause moves to `WaitingInput`: a turn is queued or running.
+const CHANNEL_PAUSE_HOLDS: &[SessionState] = &[
+    SessionState::Queued,
+    SessionState::Thinking,
+    SessionState::Acting,
+];
+
 #[derive(Debug, Default, Clone)]
 struct ChannelRoutingState {
     consecutive_bot_turns: u32,
@@ -591,53 +598,8 @@ impl GroupChatRouter {
             };
             let _ = self.banner_tx.send(banner);
 
-            // Transition any persisted group chat sessions on this channel to WaitingInput.
-            if let Ok(sessions) = self
-                .db
-                .sessions()
-                .list_sessions(post.project_id.as_ref(), None)
-                .await
-            {
-                let channel_prefix = format!("group:{}:", post.channel_id);
-                for mut sess in sessions {
-                    if sess.kind == SessionKind::Chat
-                        && sess
-                            .channel_key
-                            .as_deref()
-                            .is_some_and(|k| k == post.channel_id || k.starts_with(&channel_prefix))
-                    {
-                        let _ = self
-                            .db
-                            .sessions()
-                            .update_session_state(
-                                &sess.session_id,
-                                SessionState::WaitingInput,
-                                now_ms,
-                            )
-                            .await;
-                        sess.state = SessionState::WaitingInput;
-                        sess.updated_at_ms = now_ms;
-                        self.world_hub.upsert_session(WorldSession {
-                            id: sess.session_id,
-                            kind: sess.kind,
-                            node_id: self.node_id.clone(),
-                            project_id: sess.project_id,
-                            bot_id: sess.bot_id,
-                            origin_session_id: sess.origin_session_id,
-                            title: sess.title,
-                            state: SessionState::WaitingInput,
-                            activity: ActivityKind::WaitingHuman,
-                            worktree_branch: sess.worktree_branch,
-                            progress: None,
-                            complexity: None,
-                            dag_steps: Vec::new(),
-                            token_usage: None,
-                            created_at_ms: sess.created_at_ms.max(0) as u64,
-                            updated_at_ms: now_ms.max(0) as u64,
-                        });
-                    }
-                }
-            }
+            self.hold_channel_sessions(&post.channel_id, post.project_id.as_ref(), now_ms)
+                .await;
 
             self.world_hub.emit_flow(FlowEdge {
                 id: format!("flow_{}", Ulid::new().to_string().to_lowercase()),
@@ -759,6 +721,10 @@ impl GroupChatRouter {
             summary: truncate_summary(&record.body, 120),
         });
 
+        if paused_for_turn_limit {
+            self.hold_channel_sessions(&record.channel_id, project_id.as_ref(), now_ms)
+                .await;
+        }
         let pause_banner = paused_for_turn_limit.then(|| {
             let message = format!(
                 "Group chat paused after {} bot-to-bot turns — click Continue or reply",
@@ -785,6 +751,78 @@ impl GroupChatRouter {
             pause_banner,
             consecutive_bot_turns,
         })
+    }
+
+    /// Moves the group chat sessions of a channel that just paused to `WaitingInput`, but only
+    /// those with a turn queued or in flight (`Queued`, `Thinking`, `Acting`). Idle, finished
+    /// and already waiting sessions keep their state; the pause itself is the channel's stored
+    /// state (review-3 R13). The move is a compare-and-set, so a turn that ends meanwhile keeps
+    /// its own result.
+    async fn hold_channel_sessions(
+        &self,
+        channel_id: &str,
+        project_id: Option<&ProjectId>,
+        now_ms: i64,
+    ) {
+        let sessions = match self.db.sessions().list_sessions(project_id, None).await {
+            Ok(sessions) => sessions,
+            Err(err) => {
+                tracing::warn!(channel_id, error = %err, "cannot list sessions of a paused channel");
+                return;
+            }
+        };
+        let channel_prefix = format!("group:{channel_id}:");
+        for sess in sessions {
+            let on_channel = sess.kind == SessionKind::Chat
+                && sess
+                    .channel_key
+                    .as_deref()
+                    .is_some_and(|k| k == channel_id || k.starts_with(&channel_prefix));
+            if !on_channel || !CHANNEL_PAUSE_HOLDS.contains(&sess.state) {
+                continue;
+            }
+            let moved = self
+                .db
+                .sessions()
+                .transition_session_state(
+                    &sess.session_id,
+                    CHANNEL_PAUSE_HOLDS,
+                    SessionState::WaitingInput,
+                    now_ms,
+                )
+                .await
+                .unwrap_or(false);
+            if !moved {
+                continue;
+            }
+            let updated_at_ms = now_ms.max(0) as u64;
+            let known = self.world_hub.modify_session(&sess.session_id, |world| {
+                world.state = SessionState::WaitingInput;
+                world.activity = ActivityKind::WaitingHuman;
+                world.updated_at_ms = updated_at_ms;
+                true
+            });
+            if !known {
+                self.world_hub.upsert_session(WorldSession {
+                    id: sess.session_id,
+                    kind: sess.kind,
+                    node_id: self.node_id.clone(),
+                    project_id: sess.project_id,
+                    bot_id: sess.bot_id,
+                    origin_session_id: sess.origin_session_id,
+                    title: sess.title,
+                    state: SessionState::WaitingInput,
+                    activity: ActivityKind::WaitingHuman,
+                    worktree_branch: sess.worktree_branch,
+                    progress: None,
+                    complexity: None,
+                    dag_steps: Vec::new(),
+                    token_usage: None,
+                    created_at_ms: sess.created_at_ms.max(0) as u64,
+                    updated_at_ms,
+                });
+            }
+        }
     }
 
     /// Acknowledges a group chat message with an emoji without incrementing bot turn counters
@@ -1427,6 +1465,115 @@ mod tests {
         assert_eq!(router.channel_state(&channel_id).await?, (0, false));
         let outcome = router.post_message(bot_post(&alice, "@bob")).await?;
         assert_eq!(outcome.woken_bots, vec![bob.clone()]);
+        Ok(())
+    }
+
+    /// A channel pause holds only sessions with a turn queued or running (review-3 R13).
+    #[tokio::test]
+    async fn pause_holds_only_busy_sessions_of_the_channel() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let router = GroupChatRouter::with_max_autonomous_turns(
+            node_id,
+            db.clone(),
+            Arc::clone(&hub),
+            gate,
+            2,
+        );
+        let proj_id = ProjectId::new("proj_acme");
+        let channel_id = project_channel_id(&proj_id, "general");
+        let other_channel = project_channel_id(&proj_id, "random");
+        let alice = BotId::new("bot_alice");
+        let bob = BotId::new("bot_bob");
+        for bot in [&alice, &bob] {
+            router.register_participant(GroupChatParticipant::new(
+                bot.clone(),
+                Some(proj_id.clone()),
+                false,
+            ));
+        }
+        let session = |key: String, bot: &BotId, state: SessionState| bs_storage::SessionRecord {
+            session_id: SessionId::new_ulid(),
+            project_id: Some(proj_id.clone()),
+            bot_id: Some(bot.clone()),
+            kind: SessionKind::Chat,
+            channel_key: Some(key),
+            origin_session_id: None,
+            title: "group".to_owned(),
+            state,
+            worktree_path: None,
+            worktree_branch: None,
+            trigger_provenance: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let done = session(
+            format!("group:{channel_id}:{alice}"),
+            &alice,
+            SessionState::Completed,
+        );
+        let busy = session(
+            format!("group:{channel_id}:{bob}"),
+            &bob,
+            SessionState::Thinking,
+        );
+        let elsewhere = session(
+            format!("group:{other_channel}:{bob}"),
+            &bob,
+            SessionState::Thinking,
+        );
+        for rec in [&done, &busy, &elsewhere] {
+            db.sessions().upsert_session(rec).await?;
+        }
+
+        for sender in [&alice, &bob] {
+            router
+                .post_message(GroupChatPost {
+                    channel_id: channel_id.clone(),
+                    project_id: Some(proj_id.clone()),
+                    sender_kind: SenderKind::Bot,
+                    sender_id: sender.as_str().to_owned(),
+                    body: "ping".to_owned(),
+                    reply_to_msg_id: None,
+                })
+                .await?;
+        }
+        assert_eq!(router.channel_state(&channel_id).await?, (2, true));
+        assert_eq!(
+            db.group_chat().get_channel_state(&channel_id).await?,
+            Some((2, true))
+        );
+
+        let state_of = |id: &SessionId| {
+            let db = db.clone();
+            let id = id.clone();
+            async move {
+                db.sessions()
+                    .get_session(&id)
+                    .await
+                    .map(|r| r.map(|r| r.state))
+            }
+        };
+        assert_eq!(
+            state_of(&done.session_id).await?,
+            Some(SessionState::Completed)
+        );
+        assert_eq!(
+            state_of(&busy.session_id).await?,
+            Some(SessionState::WaitingInput)
+        );
+        assert_eq!(
+            state_of(&elsewhere.session_id).await?,
+            Some(SessionState::Thinking)
+        );
+        assert_eq!(
+            hub.session(&busy.session_id).map(|s| s.state),
+            Some(SessionState::WaitingInput)
+        );
+        assert!(hub.session(&done.session_id).is_none());
         Ok(())
     }
 
