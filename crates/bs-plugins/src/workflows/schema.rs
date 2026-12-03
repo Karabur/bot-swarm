@@ -13,8 +13,25 @@ pub const DEFAULT_MAX_LOOP_ITERATIONS: u32 = 5;
 /// Hard safety ceiling on loop iterations (`FR-U8`).
 pub const HARD_MAX_LOOP_ITERATIONS: u32 = 25;
 
-/// Default per-step timeout inside loops (seconds).
+/// Default per-step timeout inside loops (seconds). It caps the timeout of every step in the
+/// loop body.
 pub const DEFAULT_STEP_TIMEOUT_SEC: u64 = 300;
+
+/// Default timeout of an `agent_prompt` step (seconds).
+pub const DEFAULT_AGENT_STEP_TIMEOUT_SEC: u64 = 30 * 60;
+
+/// Default timeout of an `exec` step (seconds).
+pub const DEFAULT_EXEC_STEP_TIMEOUT_SEC: u64 = 10 * 60;
+
+/// Default timeout of a `git_commit` step (seconds).
+pub const DEFAULT_GIT_STEP_TIMEOUT_SEC: u64 = 2 * 60;
+
+/// Default time budget of a whole run (seconds of execution; time spent waiting for a human
+/// approval does not count).
+pub const DEFAULT_RUN_TIMEOUT_SEC: u64 = 4 * 60 * 60;
+
+/// Upper limit for any step timeout and for the run time budget (seconds).
+pub const HARD_MAX_RUN_TIMEOUT_SEC: u64 = 24 * 60 * 60;
 
 fn default_max_loop_iterations() -> u32 {
     DEFAULT_MAX_LOOP_ITERATIONS
@@ -277,6 +294,10 @@ pub enum WorkflowStepSpec {
         /// Running the turn twice is harmless, so an interrupted turn may run again.
         #[serde(default)]
         idempotent: bool,
+        /// Seconds before the turn is cancelled (default
+        /// [`DEFAULT_AGENT_STEP_TIMEOUT_SEC`]).
+        #[serde(default)]
+        timeout_sec: Option<u64>,
     },
     /// Runs a command inside the configured `SandboxRunner` (`nono` / fallback).
     Exec {
@@ -292,6 +313,10 @@ pub enum WorkflowStepSpec {
         /// Running the command twice is harmless, so an interrupted run may run again.
         #[serde(default)]
         idempotent: bool,
+        /// Seconds before the process group is killed (default
+        /// [`DEFAULT_EXEC_STEP_TIMEOUT_SEC`]).
+        #[serde(default)]
+        timeout_sec: Option<u64>,
     },
     /// Stages and commits changes inside the session's `TaskWorktree`.
     GitCommit {
@@ -300,6 +325,9 @@ pub enum WorkflowStepSpec {
         message_template: String,
         #[serde(default)]
         add_all_tracked: bool,
+        /// Seconds before `git` is killed (default [`DEFAULT_GIT_STEP_TIMEOUT_SEC`]).
+        #[serde(default)]
+        timeout_sec: Option<u64>,
     },
     /// Branches deterministically using [`ConditionExpr`].
     Condition {
@@ -346,6 +374,23 @@ impl WorkflowStepSpec {
         }
     }
 
+    /// Timeout of a step that runs something (agent turn, command, git), with its default.
+    /// `None` for control steps.
+    pub fn timeout_sec(&self) -> Option<u64> {
+        match self {
+            Self::AgentPrompt { timeout_sec, .. } => {
+                Some(timeout_sec.unwrap_or(DEFAULT_AGENT_STEP_TIMEOUT_SEC))
+            }
+            Self::Exec { timeout_sec, .. } => {
+                Some(timeout_sec.unwrap_or(DEFAULT_EXEC_STEP_TIMEOUT_SEC))
+            }
+            Self::GitCommit { timeout_sec, .. } => {
+                Some(timeout_sec.unwrap_or(DEFAULT_GIT_STEP_TIMEOUT_SEC))
+            }
+            Self::Condition { .. } | Self::Loop { .. } | Self::HumanApproval { .. } => None,
+        }
+    }
+
     /// Returns a human-readable step label for World Graph DAG views.
     pub fn label(&self) -> &str {
         match self {
@@ -370,6 +415,10 @@ pub struct WorkflowSpec {
     pub inputs: Vec<LaunchParamField>,
     #[serde(default = "default_max_loop_iterations")]
     pub max_loop_iterations: u32,
+    /// Time budget of the whole run in seconds of execution (default
+    /// [`DEFAULT_RUN_TIMEOUT_SEC`]); waiting for a human approval does not count.
+    #[serde(default)]
+    pub run_timeout_sec: Option<u64>,
     pub steps: Vec<WorkflowStepSpec>,
 }
 
@@ -410,7 +459,12 @@ impl WorkflowSpec {
         }
     }
 
-    /// Validates workflow ID, loop iteration caps, and step ID uniqueness.
+    /// Time budget of the whole run, in seconds.
+    pub fn run_timeout_sec(&self) -> u64 {
+        self.run_timeout_sec.unwrap_or(DEFAULT_RUN_TIMEOUT_SEC)
+    }
+
+    /// Validates workflow ID, loop iteration caps, timeouts, and step ID uniqueness.
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty()
             || self.id.contains("..")
@@ -437,6 +491,7 @@ impl WorkflowSpec {
                 "workflow must declare at least one step".to_owned(),
             ));
         }
+        check_timeout("run_timeout_sec", self.run_timeout_sec)?;
 
         let mut seen_ids = HashSet::new();
         validate_steps_recursive(&self.steps, self.max_loop_iterations, &mut seen_ids)?;
@@ -472,6 +527,12 @@ fn validate_steps_recursive(
                 "duplicate workflow step id `{id}`"
             )));
         }
+        if let WorkflowStepSpec::AgentPrompt { timeout_sec, .. }
+        | WorkflowStepSpec::Exec { timeout_sec, .. }
+        | WorkflowStepSpec::GitCommit { timeout_sec, .. } = step
+        {
+            check_timeout(&format!("step `{id}` timeout_sec"), *timeout_sec)?;
+        }
         match step {
             WorkflowStepSpec::Condition {
                 then_steps,
@@ -498,11 +559,10 @@ fn validate_steps_recursive(
                         "loop `{id}` max_iterations ({max_iterations}) exceeds workflow max_loop_iterations ({workflow_loop_cap})"
                     )));
                 }
-                if *step_timeout_sec == 0 {
-                    return Err(PluginError::WorkflowSchema(format!(
-                        "loop `{id}` step_timeout_sec must be > 0"
-                    )));
-                }
+                check_timeout(
+                    &format!("loop `{id}` step_timeout_sec"),
+                    Some(*step_timeout_sec),
+                )?;
                 if body.is_empty() {
                     return Err(PluginError::WorkflowSchema(format!(
                         "loop `{id}` body cannot be empty"
@@ -514,6 +574,16 @@ fn validate_steps_recursive(
         }
     }
     Ok(())
+}
+
+/// A timeout must be in `1..=HARD_MAX_RUN_TIMEOUT_SEC` seconds.
+fn check_timeout(what: &str, value: Option<u64>) -> Result<()> {
+    match value {
+        Some(v) if v == 0 || v > HARD_MAX_RUN_TIMEOUT_SEC => Err(PluginError::WorkflowSchema(
+            format!("{what} ({v}) must be in 1..={HARD_MAX_RUN_TIMEOUT_SEC}"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn collect_dag_views(
@@ -651,6 +721,43 @@ args = ["ok"]
 "#;
         let toml_spec = WorkflowSpec::from_toml(toml_str)?;
         assert_eq!(toml_spec.id, "quick-check");
+        Ok(())
+    }
+
+    #[test]
+    fn timeouts_have_defaults_and_limits() -> Result<()> {
+        let spec = WorkflowSpec::from_yaml(
+            r#"
+id: t
+name: T
+steps:
+  - type: exec
+    id: build
+    title: Build
+    program: make
+    timeout_sec: 30
+  - type: agent_prompt
+    id: ask
+    title: Ask
+    prompt_template: hi
+"#,
+        )?;
+        assert_eq!(spec.steps[0].timeout_sec(), Some(30));
+        assert_eq!(
+            spec.steps[1].timeout_sec(),
+            Some(DEFAULT_AGENT_STEP_TIMEOUT_SEC)
+        );
+        assert_eq!(spec.run_timeout_sec(), DEFAULT_RUN_TIMEOUT_SEC);
+        for bad in [
+            "id: t\nname: T\nrun_timeout_sec: 0\nsteps:\n  - {type: exec, id: a, title: A, program: x}\n",
+            "id: t\nname: T\nsteps:\n  - {type: exec, id: a, title: A, program: x, timeout_sec: 0}\n",
+            "id: t\nname: T\nsteps:\n  - {type: exec, id: a, title: A, program: x, timeout_sec: 999999}\n",
+        ] {
+            assert!(
+                matches!(WorkflowSpec::from_yaml(bad), Err(PluginError::WorkflowSchema(_))),
+                "{bad}"
+            );
+        }
         Ok(())
     }
 

@@ -73,6 +73,10 @@ pub enum PluginError {
     #[error("workflow step `{step_id}` timed out after {timeout_sec}s")]
     StepTimeout { step_id: String, timeout_sec: u64 },
 
+    /// The run used up its time budget (`run_timeout_sec`).
+    #[error("workflow run went over its time budget of {timeout_sec}s")]
+    RunDeadlineExceeded { timeout_sec: u64 },
+
     /// Another executor holds the run lease and keeps renewing it.
     #[error("workflow run is busy: {0}")]
     WorkflowRunBusy(String),

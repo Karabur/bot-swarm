@@ -18,7 +18,7 @@ use crate::workflows::schema::{
 use bs_harnesses::{AgentRunner, HarnessCancelToken, HarnessEvent, TurnRequest};
 use bs_mcp::McpSessionPrincipal;
 use bs_proto::{DagStepStatus, DagStepView, FlowEdge, FlowKind, SessionId, WorkflowRunId};
-use bs_sandbox::{SandboxRunner, SandboxSpec, TextScrubber};
+use bs_sandbox::{SandboxError, SandboxRunner, SandboxSpec, SandboxedOutput, TextScrubber};
 use bs_storage::WorkflowsRepo;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -105,7 +105,24 @@ impl Drive<'_> {
             PluginError::Harness(bs_harnesses::HarnessError::Cancelled)
         }
     }
+
+    /// Execution time left in the run's time budget.
+    fn remaining(&self) -> Duration {
+        let budget = Duration::from_secs(self.spec.run_timeout_sec());
+        let used = Duration::from_millis(self.lease.active_ms().unwrap_or(0));
+        budget.saturating_sub(used)
+    }
+
+    fn deadline_error(&self) -> PluginError {
+        PluginError::RunDeadlineExceeded {
+            timeout_sec: self.spec.run_timeout_sec(),
+        }
+    }
 }
+
+/// How long a stopped step (timeout, cancel, deadline) gets to end its harness turn or kill its
+/// process before its future is dropped (which kills the process group as well).
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// What to do with a step that started before the executor stopped and has no result.
 enum Recovery {
@@ -273,12 +290,14 @@ impl WorkflowEngine {
             });
         }
 
+        // Execution time adds up over every executor that ran the run (review-3 P10).
+        let lease = lease_guard.lease.clone().with_active_clock(state.active_ms);
         let drive = Drive {
             spec,
             run_id,
             session_id: &run.session_id,
             exec_ctx,
-            lease: &lease_guard.lease,
+            lease: &lease,
             checkpoints: &checkpoints,
             run_cancel: run_cancel.clone(),
             lease_lost: Arc::clone(lease_lost),
@@ -414,7 +433,7 @@ impl WorkflowEngine {
     ) -> Result<WorkflowRunOutcome> {
         let mut prev_step_id: Option<String> = None;
         let exec_res = self
-            .run_step_list(d, &d.spec.steps, 0, &mut prev_step_id, state)
+            .run_step_list(d, &d.spec.steps, 0, None, &mut prev_step_id, state)
             .await;
 
         match exec_res {
@@ -467,6 +486,7 @@ impl WorkflowEngine {
         d: &'a Drive<'a>,
         steps: &'a [WorkflowStepSpec],
         iteration: u32,
+        timeout_cap: Option<u64>,
         prev_step_id: &'a mut Option<String>,
         state: &'a mut WorkflowRunState,
     ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
@@ -477,7 +497,10 @@ impl WorkflowEngine {
                 }
                 *prev_step_id = Some(step.id().to_owned());
 
-                if let Some(paused) = self.execute_single_step(d, step, iteration, state).await? {
+                if let Some(paused) = self
+                    .execute_single_step(d, step, iteration, timeout_cap, state)
+                    .await?
+                {
                     return Ok(Some(paused));
                 }
             }
@@ -509,6 +532,45 @@ impl WorkflowEngine {
             .await;
         self.emit_dag(d, state).await;
         err
+    }
+
+    /// Runs the side effect of a leaf step under its timeout, the run's time budget, and the
+    /// run's cancel token. `work` gets a cancel token for the step (passed on to the harness
+    /// turn or used to kill the child process). When the step must stop, the token is cancelled
+    /// and the step gets [`STOP_GRACE`] to end before its future is dropped.
+    async fn bounded<T, F>(
+        &self,
+        d: &Drive<'_>,
+        step_id: &str,
+        timeout: Option<(Duration, u64)>,
+        work: impl FnOnce(HarnessCancelToken) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>> + Send,
+    {
+        let remaining = d.remaining();
+        let (limit, stop_at_limit) = match timeout {
+            Some((step_limit, secs)) if step_limit < remaining => (
+                step_limit,
+                PluginError::StepTimeout {
+                    step_id: step_id.to_owned(),
+                    timeout_sec: secs,
+                },
+            ),
+            _ => (remaining, d.deadline_error()),
+        };
+        let step_cancel = d.run_cancel.child_token();
+        let fut = work(step_cancel.clone());
+        tokio::pin!(fut);
+        let mut run_cancel = d.run_cancel.clone();
+        let stop = tokio::select! {
+            res = &mut fut => return res,
+            _ = tokio::time::sleep(limit) => stop_at_limit,
+            _ = run_cancel.cancelled() => d.stop_error(),
+        };
+        step_cancel.cancel();
+        let _ = tokio::time::timeout(STOP_GRACE, &mut fut).await;
+        Err(stop)
     }
 
     /// Records a completed leaf step.
@@ -704,11 +766,18 @@ impl WorkflowEngine {
         d: &'a Drive<'a>,
         step: &'a WorkflowStepSpec,
         iteration: u32,
+        timeout_cap: Option<u64>,
         state: &'a mut WorkflowRunState,
     ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
         Box::pin(async move {
             let step_id = step.id().to_owned();
             let exec_ctx = d.exec_ctx;
+            // Leaf steps run under their own timeout, capped by the enclosing loops'
+            // `step_timeout_sec` and by the time left in the run budget (review-3 P10).
+            let step_timeout = step.timeout_sec().map(|own| {
+                let secs = timeout_cap.map_or(own, |cap| own.min(cap));
+                (Duration::from_secs(secs), secs)
+            });
 
             // Skip leaf/control steps that already finished cleanly in SQLite checkpoints,
             // except Loop/Condition which internally evaluate their nested checkpoints.
@@ -724,6 +793,9 @@ impl WorkflowEngine {
             }
             if d.run_cancel.is_cancelled() {
                 return Err(d.stop_error());
+            }
+            if d.remaining().is_zero() {
+                return Err(d.deadline_error());
             }
             if matches!(
                 step,
@@ -759,14 +831,17 @@ impl WorkflowEngine {
                         &exec_ctx.workspace_root,
                         prompt,
                     );
-                    let (ev_tx, mut ev_rx) = mpsc::channel::<HarnessEvent>(64);
-                    let drain_handle =
-                        tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
-                    let turn_res = exec_ctx
-                        .agent_runner
-                        .run_turn(req, ev_tx, d.run_cancel.child_token())
+                    let runner = Arc::clone(&exec_ctx.agent_runner);
+                    let turn_res = self
+                        .bounded(d, id, step_timeout, |cancel| async move {
+                            let (ev_tx, mut ev_rx) = mpsc::channel::<HarnessEvent>(64);
+                            let drain_handle =
+                                tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
+                            let res = runner.run_turn(req, ev_tx, cancel).await;
+                            let _ = drain_handle.await;
+                            res.map_err(PluginError::Harness)
+                        })
                         .await;
-                    let _ = drain_handle.await;
 
                     match turn_res {
                         Ok(outcome) => {
@@ -792,9 +867,7 @@ impl WorkflowEngine {
                                 .await?;
                         }
                         Err(e) => {
-                            return Err(self
-                                .fail_step(d, id, iteration, PluginError::Harness(e), state)
-                                .await);
+                            return Err(self.fail_step(d, id, iteration, e, state).await);
                         }
                     }
                 }
@@ -818,22 +891,21 @@ impl WorkflowEngine {
                     sb_spec.readable_paths.push(exec_ctx.workspace_root.clone());
                     sb_spec.writable_paths.push(exec_ctx.workspace_root.clone());
 
-                    let output = match exec_ctx
-                        .sandbox_runner
-                        .run_captured(
-                            &sb_spec,
-                            Path::new(program),
-                            &rendered_args,
-                            Arc::clone(&exec_ctx.scrubber),
-                        )
+                    let output = match self
+                        .bounded(d, id, step_timeout, |cancel| {
+                            run_exec(
+                                exec_ctx.sandbox_runner.as_ref(),
+                                &sb_spec,
+                                Path::new(program),
+                                &rendered_args,
+                                Arc::clone(&exec_ctx.scrubber),
+                                cancel,
+                            )
+                        })
                         .await
                     {
                         Ok(output) => output,
-                        Err(err) => {
-                            return Err(self
-                                .fail_step(d, id, iteration, PluginError::from(err), state)
-                                .await)
-                        }
+                        Err(err) => return Err(self.fail_step(d, id, iteration, err, state).await),
                     };
 
                     let succeeded = output.exit_code == Some(0);
@@ -914,19 +986,21 @@ impl WorkflowEngine {
                         .await?;
                     self.emit_dag(d, state).await;
 
-                    let committed = async {
-                        if *add_all_tracked {
-                            run_git_cmd(root, &["add", "-u"]).await?;
-                        }
-                        run_git_cmd(root, &["commit", "-m", &msg]).await?;
-                        Ok::<_, PluginError>(
-                            run_git_cmd(root, &["rev-parse", "HEAD"])
-                                .await?
-                                .trim()
-                                .to_owned(),
-                        )
-                    }
-                    .await;
+                    // `git` is killed when the step stops (`kill_on_drop`).
+                    let committed = self
+                        .bounded(d, id, step_timeout, |_cancel| async {
+                            if *add_all_tracked {
+                                run_git_cmd(root, &["add", "-u"]).await?;
+                            }
+                            run_git_cmd(root, &["commit", "-m", &msg]).await?;
+                            Ok::<_, PluginError>(
+                                run_git_cmd(root, &["rev-parse", "HEAD"])
+                                    .await?
+                                    .trim()
+                                    .to_owned(),
+                            )
+                        })
+                        .await;
                     let sha = match committed {
                         Ok(sha) => sha,
                         Err(err) => return Err(self.fail_step(d, id, iteration, err, state).await),
@@ -980,7 +1054,7 @@ impl WorkflowEngine {
                     let branch = if cond_result { then_steps } else { else_steps };
                     let mut prev = Some(id.clone());
                     if let Some(paused) = self
-                        .run_step_list(d, branch, iteration, &mut prev, state)
+                        .run_step_list(d, branch, iteration, timeout_cap, &mut prev, state)
                         .await?
                     {
                         return Ok(Some(paused));
@@ -1023,7 +1097,9 @@ impl WorkflowEngine {
                     self.emit_dag(d, state).await;
 
                     let mut satisfied = false;
-                    let step_timeout = Duration::from_secs(*step_timeout_sec);
+                    let body_cap = Some(
+                        timeout_cap.map_or(*step_timeout_sec, |cap| cap.min(*step_timeout_sec)),
+                    );
 
                     for loop_iter in first_pass..=effective_max {
                         if d.run_cancel.is_cancelled() {
@@ -1039,14 +1115,9 @@ impl WorkflowEngine {
                             }
                             prev = Some(body_step.id().to_owned());
 
-                            let fut = self.execute_single_step(d, body_step, body_iteration, state);
-                            let res =
-                                tokio::time::timeout(step_timeout, fut)
-                                    .await
-                                    .map_err(|_| PluginError::StepTimeout {
-                                        step_id: body_step.id().to_owned(),
-                                        timeout_sec: *step_timeout_sec,
-                                    })??;
+                            let res = self
+                                .execute_single_step(d, body_step, body_iteration, body_cap, state)
+                                .await?;
 
                             if let Some(paused) = res {
                                 return Ok(Some(paused));
@@ -1167,6 +1238,57 @@ impl WorkflowEngine {
                 summary: format!("{from_step} -> {to_step}"),
             };
             let _ = tx.send(WorkflowEvent::FlowEmitted(edge)).await;
+        }
+    }
+}
+
+/// Runs an `exec` step's command and captures its scrubbed output. When `cancel` fires, the
+/// child (and its process group) is killed.
+async fn run_exec(
+    runner: &dyn SandboxRunner,
+    spec: &SandboxSpec,
+    program: &Path,
+    args: &[String],
+    scrubber: Arc<dyn TextScrubber>,
+    mut cancel: HarnessCancelToken,
+) -> Result<SandboxedOutput> {
+    let mut child = runner.spawn(spec, program, args, scrubber).await?;
+    // Close stdin so children reading until EOF do not hang waiting on an unused pipe.
+    drop(child.take_stdin());
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
+    let finished = {
+        let work = async {
+            let out = async {
+                match stdout {
+                    Some(mut reader) => reader.read_all_scrubbed().await,
+                    None => Ok(String::new()),
+                }
+            };
+            let err = async {
+                match stderr {
+                    Some(mut reader) => reader.read_all_scrubbed().await,
+                    None => Ok(String::new()),
+                }
+            };
+            let (stdout, stderr) = tokio::try_join!(out, err)?;
+            let status = child.wait().await?;
+            Ok::<_, SandboxError>(SandboxedOutput {
+                exit_code: status.code(),
+                stdout,
+                stderr,
+            })
+        };
+        tokio::select! {
+            res = work => Some(res),
+            _ = cancel.cancelled() => None,
+        }
+    };
+    match finished {
+        Some(res) => Ok(res?),
+        None => {
+            let _ = child.kill().await;
+            Err(PluginError::Harness(bs_harnesses::HarnessError::Cancelled))
         }
     }
 }
@@ -2115,6 +2237,157 @@ steps:
             .collect();
         inner.sort_unstable();
         assert_eq!(inner, vec![27, 53]);
+        Ok(())
+    }
+
+    /// Review-3 P10: an `exec` step outside a loop has a timeout; its process is killed.
+    #[tokio::test]
+    async fn exec_step_outside_a_loop_times_out_and_its_process_is_killed() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let late = tmp.path().join("late.txt");
+        let spec = WorkflowSpec::from_yaml(&format!(
+            "id: slow\nname: Slow\nsteps:\n  - type: exec\n    id: hang\n    title: Hang\n    program: sh\n    args: [\"-c\", {}]\n    timeout_sec: 1\n",
+            serde_json::to_string(&format!("sleep 2; echo late > '{}'", late.display()))?
+        ))?;
+        let db = StorageDb::open_in_memory().await?;
+        db.run_migrations().await?;
+        let engine = WorkflowEngine::new(db.workflows());
+        let session_id = SessionId::new_ulid();
+        let started = std::time::Instant::now();
+        let err = engine
+            .run_workflow(
+                &spec,
+                &session_id,
+                serde_json::json!({}),
+                &plain_ctx(&session_id, tmp.path(), mock_agent()),
+            )
+            .await;
+        assert!(
+            matches!(err, Err(PluginError::StepTimeout { ref step_id, timeout_sec: 1 }) if step_id == "hang"),
+            "{err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!late.exists(), "the timed-out process must be killed");
+        let runs = db
+            .workflows()
+            .list_workflow_runs_for_session(&session_id)
+            .await?;
+        assert_eq!(runs[0].status, "failed");
+        let steps = engine.journal().list_steps(&runs[0].run_id).await?;
+        assert_eq!(steps[0].status, "failed");
+        Ok(())
+    }
+
+    /// Review-3 P10: a cancel reaches the running agent turn, and no later step starts.
+    #[tokio::test]
+    async fn cancel_reaches_the_agent_turn_and_stops_the_run() -> Result<()> {
+        struct WaitForCancel {
+            started: Arc<tokio::sync::Notify>,
+            saw_cancel: Arc<AtomicBool>,
+        }
+        impl AgentRunner for WaitForCancel {
+            fn run_turn<'a>(
+                &'a self,
+                _req: TurnRequest,
+                _events_tx: mpsc::Sender<HarnessEvent>,
+                mut cancel: HarnessCancelToken,
+            ) -> bs_harnesses::BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
+                Box::pin(async move {
+                    self.started.notify_one();
+                    cancel.cancelled().await;
+                    self.saw_cancel.store(true, Ordering::SeqCst);
+                    Err(bs_harnesses::HarnessError::Cancelled)
+                })
+            }
+        }
+
+        let tmp = TempDir::new()?;
+        let after = tmp.path().join("after.txt");
+        let spec = WorkflowSpec::from_yaml(&format!(
+            "id: c\nname: C\nsteps:\n  - type: agent_prompt\n    id: think\n    title: Think\n    prompt_template: go\n  - type: exec\n    id: after\n    title: After\n    program: touch\n    args: [{}]\n",
+            serde_json::to_string(&after.display().to_string())?
+        ))?;
+        let db = StorageDb::open_in_memory().await?;
+        db.run_migrations().await?;
+        let engine = WorkflowEngine::new(db.workflows());
+        let session_id = SessionId::new_ulid();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let ctx = plain_ctx(
+            &session_id,
+            tmp.path(),
+            Arc::new(WaitForCancel {
+                started: Arc::clone(&started),
+                saw_cancel: Arc::clone(&saw_cancel),
+            }),
+        );
+        let run = {
+            let (engine, spec, session_id, ctx) = (
+                engine.clone(),
+                spec.clone(),
+                session_id.clone(),
+                ctx.clone(),
+            );
+            tokio::spawn(async move {
+                engine
+                    .run_workflow(&spec, &session_id, serde_json::json!({}), &ctx)
+                    .await
+            })
+        };
+        started.notified().await;
+        ctx.cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(5), run).await??;
+        assert!(res.is_err(), "{res:?}");
+        assert!(saw_cancel.load(Ordering::SeqCst));
+        assert!(!after.exists(), "no step may start after a cancel");
+        Ok(())
+    }
+
+    /// Review-3 P10: the run has a time budget that adds up over resumes.
+    #[tokio::test]
+    async fn run_time_budget_stops_a_long_step_and_counts_across_resumes() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let spec = WorkflowSpec::from_yaml(
+            "id: b\nname: B\nrun_timeout_sec: 1\nsteps:\n  - type: exec\n    id: long\n    title: Long\n    program: sleep\n    args: [\"5\"]\n",
+        )?;
+        let db = StorageDb::open_in_memory().await?;
+        db.run_migrations().await?;
+        let engine = WorkflowEngine::new(db.workflows());
+        let session_id = SessionId::new_ulid();
+        let ctx = plain_ctx(&session_id, tmp.path(), mock_agent());
+        let err = engine
+            .run_workflow(&spec, &session_id, serde_json::json!({}), &ctx)
+            .await;
+        assert!(
+            matches!(
+                err,
+                Err(PluginError::RunDeadlineExceeded { timeout_sec: 1 })
+            ),
+            "{err:?}"
+        );
+
+        // A run that already used its budget in earlier drives stops before its next step.
+        let run_id = WorkflowRunId::new_ulid();
+        let used = WorkflowRunState {
+            active_ms: 1_500,
+            ..Default::default()
+        };
+        engine
+            .journal()
+            .init_run(&run_id, &session_id, &spec.id, &used)
+            .await?;
+        let started = std::time::Instant::now();
+        let err = engine.resume_workflow_run(&spec, &run_id, &ctx).await;
+        assert!(
+            matches!(err, Err(PluginError::RunDeadlineExceeded { .. })),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
         Ok(())
     }
 }

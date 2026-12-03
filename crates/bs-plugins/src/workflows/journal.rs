@@ -15,7 +15,7 @@ use bs_storage::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Execution status persisted in `workflow_runs.status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +57,11 @@ pub struct WorkflowRunState {
     pub approval_granted: BTreeMap<String, bool>,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Execution time used so far, in milliseconds, over every executor that ran the run
+    /// (time spent waiting for a human approval does not count). Checked against the run's
+    /// time budget (review-3 P10).
+    #[serde(default)]
+    pub active_ms: u64,
 }
 
 /// The run lease one executor holds while it drives a run (review-3 P2).
@@ -64,6 +69,8 @@ pub struct WorkflowRunState {
 pub struct RunLease {
     run_id: WorkflowRunId,
     owner: String,
+    /// Execution time used before this executor took the run, and when it started counting.
+    clock: Option<(u64, Instant)>,
 }
 
 impl RunLease {
@@ -75,6 +82,21 @@ impl RunLease {
     /// The unique id of the executor that holds the lease.
     pub fn owner(&self) -> &str {
         &self.owner
+    }
+
+    /// Starts counting this executor's execution time on top of `base_ms` (the time earlier
+    /// executors used). Every checkpoint written with the lease stores the total in
+    /// [`WorkflowRunState::active_ms`].
+    pub fn with_active_clock(mut self, base_ms: u64) -> Self {
+        self.clock = Some((base_ms, Instant::now()));
+        self
+    }
+
+    /// Execution time of the run so far, when the clock runs.
+    pub fn active_ms(&self) -> Option<u64> {
+        self.clock.map(|(base, since)| {
+            base.saturating_add(u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX))
+        })
     }
 }
 
@@ -164,6 +186,7 @@ impl WorkflowJournal {
             WorkflowLeaseAcquire::Acquired => Ok(LeaseAttempt::Acquired(RunLease {
                 run_id: run_id.clone(),
                 owner: owner.to_owned(),
+                clock: None,
             })),
             WorkflowLeaseAcquire::Held {
                 owner,
@@ -200,8 +223,11 @@ impl WorkflowJournal {
         step: Option<&WorkflowStepRecord>,
         status: WorkflowRunStatus,
         current_step_id: Option<&str>,
-        state: &WorkflowRunState,
+        state: &mut WorkflowRunState,
     ) -> Result<()> {
+        if let Some(active_ms) = lease.active_ms() {
+            state.active_ms = active_ms;
+        }
         let update = WorkflowRunUpdate {
             status: status.as_str().to_owned(),
             current_step_id: current_step_id.map(ToOwned::to_owned),

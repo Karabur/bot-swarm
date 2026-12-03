@@ -945,20 +945,32 @@ impl AgentRunner for StepTurnRunner {
         &'a self,
         req: TurnRequest,
         _events_tx: mpsc::Sender<HarnessEvent>,
-        _cancel: HarnessCancelToken,
+        cancel: HarnessCancelToken,
     ) -> bs_harnesses::BoxFuture<'a, bs_harnesses::Result<TurnOutcome>> {
         Box::pin(async move {
-            if self.cancel.is_cancelled() {
+            if self.cancel.is_cancelled() || cancel.is_cancelled() {
                 return Err(HarnessError::Cancelled);
             }
             let harness = self.harness_override(&req.harness)?;
+            // The engine cancels the step's token on a step timeout, the run time budget, or a
+            // lost run lease; that stops this turn as a session cancel does (review-3 P10).
+            let turn_cancel = self.cancel.child_token();
+            let bridge = {
+                let turn_cancel = turn_cancel.clone();
+                let mut cancel = cancel;
+                tokio::spawn(async move {
+                    cancel.cancelled().await;
+                    turn_cancel.cancel();
+                })
+            };
             let (steer_tx, steer_rx) = mpsc::unbounded_channel();
             *self.steer_target.lock().unwrap_or_else(|p| p.into_inner()) = Some(steer_tx);
             let ctx = self.template.turn(req.prompt, steer_rx);
             let result = self
                 .harness
-                .execute_turn_with_harness(ctx, self.cancel.child_token(), harness)
+                .execute_turn_with_harness(ctx, turn_cancel, harness)
                 .await;
+            bridge.abort();
             *self.steer_target.lock().unwrap_or_else(|p| p.into_inner()) = None;
             match result {
                 Ok(turn) => match turn.final_state {
