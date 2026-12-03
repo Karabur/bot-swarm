@@ -184,11 +184,14 @@ pub struct PairArgs {
     #[arg(long)]
     pub home: Option<PathBuf>,
     /// Advertised `host:port` embedded in the `bspair://` ticket. Must reach the running daemon's
-    /// `run --listen` port (the same port then carries the mTLS RPC connection).
-    #[arg(long, default_value = "127.0.0.1:9443")]
-    pub endpoint: String,
-    /// Intended role of the peer being paired (`peer-node` or `admin-client`).
-    #[arg(long, value_enum, default_value = "peer-node")]
+    /// `run --listen` port (the same port then carries the mTLS RPC connection). Without it, the
+    /// daemon advertises its listener address, or this machine's LAN address if the listener is
+    /// bound to all interfaces. Pass it for Tailscale or NAT addresses.
+    #[arg(long)]
+    pub endpoint: Option<String>,
+    /// Role the node grants the paired device: `admin-client` (phone, desktop) or `peer-node`
+    /// (another node). It goes into the ticket; the device cannot choose another role.
+    #[arg(long, value_enum)]
     pub role: CliPeerRole,
 }
 
@@ -251,6 +254,14 @@ pub fn resolve_home_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     }
     let paths = AppPaths::default_home().context("failed to resolve ~/.bot-swarm")?;
     Ok(paths.home_dir().to_path_buf())
+}
+
+/// `true` for `localhost` and loopback IP literals.
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Parses an endpoint string (`host:port` or `[ipv6]:port`) into `(host, port)`.
@@ -332,7 +343,18 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
         }
         HeadlessCommand::Pair(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
-            let (host, port) = parse_endpoint_host_port(&args.endpoint)?;
+            let (host, port) = match args.endpoint.as_deref() {
+                Some(endpoint) => {
+                    let (host, port) = parse_endpoint_host_port(endpoint)?;
+                    if is_loopback_host(&host) {
+                        eprintln!(
+                            "warning: {host} is a loopback address; only this machine can use the ticket"
+                        );
+                    }
+                    (Some(host), Some(port))
+                }
+                None => (None, None),
+            };
             let sock_path = admin_socket_path(&AppPaths::new(&home));
             let intended_role: PeerRole = args.role.into();
 
@@ -354,8 +376,11 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
                     )
                 })?;
             match resp {
-                AdminResponse::Pair { banner, .. } => {
+                AdminResponse::Pair {
+                    banner, endpoint, ..
+                } => {
                     println!("This ticket pairs a device as: {intended_role}");
+                    println!("Devices connect to: {endpoint}");
                     println!("{banner}");
                     Ok(())
                 }

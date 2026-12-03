@@ -38,9 +38,9 @@ resets it.
 | ALPN id     | Protocol                                   | Used by                  | Authentication                          |
 | :---------- | :----------------------------------------- | :----------------------- | :-------------------------------------- |
 | `bs-pair/1` | 1-time pairing ceremony                    | any device, once         | valid ticket from `bot-swarm-daemon pair` |
-| `bs-ws/1`   | JSON-RPC over an mTLS WebSocket            | mobile app               | pinned client certificate (mTLS)        |
-| `bs-peer/1` | length-prefixed JSON-RPC over mTLS         | peer nodes               | pinned client certificate (mTLS)        |
-| (none)      | same as `bs-peer/1`                        | older peer clients       | pinned client certificate (mTLS)        |
+| `bs-ws/1`   | JSON-RPC over an mTLS WebSocket            | admin clients (mobile app) | pinned certificate with role `admin_client` |
+| `bs-peer/1` | length-prefixed JSON-RPC over mTLS         | peer nodes               | pinned certificate with role `peer_node` |
+| (none)      | same as `bs-peer/1`                        | older peer clients       | pinned certificate with role `peer_node` |
 
 Pairing and RPC use the same port on purpose. A paired device stores the ticket's `host:port` and
 reconnects to that address for RPC.
@@ -52,10 +52,19 @@ issued, that is less than 5 minutes old, and that was not used before.
 ## Pair a device
 
 1. Start the daemon with `--listen` (see above).
-2. On the server, mint a ticket. Give the address that the device can reach:
+2. On the server, mint a ticket:
 
    ```sh
-   bot-swarm-daemon pair --endpoint 100.64.0.42:9443 --role admin-client
+   bot-swarm-daemon pair --role admin-client
+   ```
+
+   The ticket holds the address devices connect to. Without `--endpoint`, the daemon uses its
+   `--listen` address, or this machine's LAN address if it listens on all interfaces (`0.0.0.0`).
+   If the daemon listens only on loopback, or cannot find an address, the command fails and asks
+   for `--endpoint`. Give `--endpoint` for a Tailscale or NAT address:
+
+   ```sh
+   bot-swarm-daemon pair --role admin-client --endpoint 100.64.0.42:9443
    ```
 
    The command asks the running daemon for the ticket over the admin socket. If the daemon is

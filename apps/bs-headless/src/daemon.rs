@@ -730,6 +730,55 @@ impl HeadlessNodeRuntime {
             .issue(host, port, role, &self.identity, current_unix_ms())
     }
 
+    /// Picks the `host:port` a pairing ticket advertises.
+    ///
+    /// An explicit `host` (and `port`) is used as given. Otherwise the port defaults to the
+    /// federation listener's, and the host is the listener's address, or this machine's outbound
+    /// LAN address if the listener is bound to all interfaces. A loopback listener, a missing
+    /// listener, or no usable address is an error that asks for `--endpoint`, so a ticket never
+    /// silently points a phone at itself.
+    pub fn resolve_pairing_endpoint(
+        &self,
+        host: Option<String>,
+        port: Option<u16>,
+    ) -> Result<(String, u16)> {
+        let listener = self.federation_listen_addr();
+        let port = match (port, listener) {
+            (Some(port), _) => port,
+            (None, Some(addr)) => addr.port(),
+            (None, None) => anyhow::bail!(
+                "the daemon has no federation listener, so devices cannot pair with it; restart \
+                 it with `run --listen <host:port>`"
+            ),
+        };
+        if let Some(host) = host {
+            return Ok((host, port));
+        }
+        let Some(addr) = listener else {
+            anyhow::bail!(
+                "the daemon has no federation listener; restart it with `run --listen <host:port>`"
+            );
+        };
+        let ip = addr.ip();
+        if ip.is_loopback() {
+            anyhow::bail!(
+                "the federation listener is bound to {addr}, which other devices cannot reach; \
+                 restart with `run --listen 0.0.0.0:{}` or pass `--endpoint <host:port>`",
+                addr.port()
+            );
+        }
+        if !ip.is_unspecified() {
+            return Ok((ip.to_string(), port));
+        }
+        match outbound_lan_ip(ip.is_ipv6()) {
+            Some(lan) => Ok((lan.to_string(), port)),
+            None => anyhow::bail!(
+                "cannot tell which address other devices can reach; pass \
+                 `--endpoint <host:port>` (for example the Tailscale or LAN address)"
+            ),
+        }
+    }
+
     /// Lists the paired peers (devices and nodes this node trusts), ordered by id.
     pub async fn list_paired_peers(&self) -> Result<Vec<PairedPeerRecord>> {
         self.peers_store
@@ -2111,6 +2160,21 @@ where
     fn send<'a>(&'a mut self, msg: &'a PeerRpcMessage) -> BoxFuture<'a, bs_federation::Result<()>> {
         Box::pin(WsPeerConnection::send(self, msg))
     }
+}
+
+/// Returns the local address the OS would use to reach other hosts (the default route), or `None`
+/// if there is no such route or it is a loopback address. Connecting a UDP socket only selects a
+/// route; no packet is sent.
+fn outbound_lan_ip(ipv6: bool) -> Option<std::net::IpAddr> {
+    let (bind, probe) = if ipv6 {
+        ("[::]:0", "[2001:db8::1]:9")
+    } else {
+        ("0.0.0.0:0", "192.0.2.1:9")
+    };
+    let socket = std::net::UdpSocket::bind(bind).ok()?;
+    socket.connect(probe).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
 fn current_unix_ms() -> i64 {

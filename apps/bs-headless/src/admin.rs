@@ -52,8 +52,12 @@ impl std::fmt::Debug for AdminSecret {
 pub enum AdminRequest {
     Status,
     Pair {
-        host: String,
-        port: u16,
+        /// Advertised host; `None` lets the daemon pick a reachable address.
+        #[serde(default)]
+        host: Option<String>,
+        /// Advertised port; `None` uses the federation listener's port.
+        #[serde(default)]
+        port: Option<u16>,
         /// Role the node grants the device that redeems the ticket.
         role: PeerRole,
     },
@@ -162,6 +166,9 @@ pub enum AdminResponse {
         uri: String,
         banner: String,
         expires_at_ms: i64,
+        /// `host:port` the ticket tells devices to connect to.
+        #[serde(default)]
+        endpoint: String,
     },
     Peers {
         peers: Vec<PairedPeerRecord>,
@@ -285,11 +292,25 @@ pub async fn dispatch_admin_request(
             },
         },
         AdminRequest::Pair { host, port, role } => {
+            let (host, port) = match runtime.resolve_pairing_endpoint(host, port) {
+                Ok(endpoint) => endpoint,
+                Err(err) => {
+                    return AdminResponse::Error {
+                        message: format!("{err:#}"),
+                    }
+                }
+            };
             let ticket = runtime.issue_pairing_ticket(&host, port, role);
+            let endpoint = if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
             AdminResponse::Pair {
                 uri: ticket.to_uri(),
                 banner: ticket.render_pairing_banner(),
                 expires_at_ms: ticket.expires_at_ms,
+                endpoint,
             }
         }
         AdminRequest::Unseal { passphrase } => {

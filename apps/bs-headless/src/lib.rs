@@ -261,8 +261,8 @@ net = ["api.example.com"]
         let pair_resp = send_admin_request(
             adm_cli2,
             &AdminRequest::Pair {
-                host: "100.64.0.42".to_owned(),
-                port: 9443,
+                host: Some("100.64.0.42".to_owned()),
+                port: Some(9443),
                 role: PeerRole::AdminClient,
             },
         )
@@ -674,6 +674,61 @@ net = ["api.example.com"]
 
         // Unpairing again reports that nothing was removed.
         assert!(!runtime.unpair_peer(admin_id.peer_id()).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pair_never_defaults_to_a_loopback_endpoint() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let runtime = HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?;
+        let pair = |host: Option<&str>, port: Option<u16>| AdminRequest::Pair {
+            host: host.map(str::to_owned),
+            port,
+            role: PeerRole::AdminClient,
+        };
+
+        // Without a listener there is nothing to advertise.
+        let resp = dispatch_admin_request(pair(None, None), &runtime).await;
+        match resp {
+            AdminResponse::Error { message } => {
+                assert!(message.contains("--listen"), "{message}")
+            }
+            other => anyhow::bail!("expected an error, got {other:?}"),
+        }
+
+        // An explicit endpoint is used as given.
+        match dispatch_admin_request(pair(Some("100.64.0.42"), Some(7443)), &runtime).await {
+            AdminResponse::Pair { uri, endpoint, .. } => {
+                assert_eq!(endpoint, "100.64.0.42:7443");
+                assert!(uri.starts_with("bspair://100.64.0.42:7443?"));
+            }
+            other => anyhow::bail!("expected Pair, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pair_refuses_to_advertise_a_loopback_listener() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let runtime =
+            Arc::new(HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?);
+        let rt = Arc::clone(&runtime);
+        let serve =
+            tokio::spawn(async move { rt.run_until_shutdown(None, Some("127.0.0.1:0")).await });
+        let addr = runtime.wait_for_federation_listen_addr().await?;
+
+        let err = runtime
+            .resolve_pairing_endpoint(None, None)
+            .expect_err("a loopback listener must not be advertised");
+        assert!(format!("{err:#}").contains("--endpoint"), "{err:#}");
+        // The listener port is the default when only the host is given.
+        assert_eq!(
+            runtime.resolve_pairing_endpoint(Some("10.1.2.3".to_owned()), None)?,
+            ("10.1.2.3".to_owned(), addr.port())
+        );
+
+        runtime.shutdown_token().cancel();
+        serve.await??;
         Ok(())
     }
 }
