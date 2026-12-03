@@ -549,6 +549,16 @@
       "file": "ipc_commands.rs",
       "returns": "Result<()>"
     },
+    "project_read_manifest": {
+      "args": {
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<Option<ProjectManifestView>>"
+    },
     "project_save_manifest": {
       "args": {
         "manifest": {

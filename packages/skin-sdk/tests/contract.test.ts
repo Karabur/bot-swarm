@@ -44,6 +44,8 @@ import type {
   PackageRollbackResult,
   PackageSummary,
   PluginSettingsPayload,
+  ProjectManifest,
+  ProjectManifestView,
   ProjectSaveResult,
   SessionSpawnTaskResult,
   SkinInfo,
@@ -152,6 +154,7 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   project_save_manifest: [
     { manifest: { project_id: "proj_a", name: "A", context: [] }, repo_path: "/tmp/a" },
   ],
+  project_read_manifest: [{ project_id: "proj_a" }],
   plugin_get_settings: [{ plugin_id: "p" }],
   plugin_save_settings: [{ plugin_id: "p", values: {} }],
   skin_set_hit_regions: [{ polygons: [] }],
@@ -466,6 +469,24 @@ const RESULT_SPECS: Record<
       sha256: "required",
       pending_config_trust: "required",
     } satisfies Spec<ProjectSaveResult>,
+  },
+  project_read_manifest: {
+    spec: {
+      project_id: "required",
+      repo_path: "required",
+      manifest: "required",
+      project_toml_path: "required",
+      pending_config_trust: "required",
+    } satisfies Spec<ProjectManifestView>,
+    nested: {
+      manifest: {
+        spec: {
+          project_id: "required",
+          name: "required",
+          context: "required",
+        } satisfies Spec<ProjectManifest>,
+      },
+    },
   },
   plugin_get_settings: {
     spec: {

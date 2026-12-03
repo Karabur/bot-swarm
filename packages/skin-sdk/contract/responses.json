@@ -186,6 +186,23 @@
         "eye_idle_color": "#22d3ee"
       }
     },
+    "project_read_manifest": {
+      "manifest": {
+        "context": [
+          {
+            "kind": "local_dir",
+            "label": null,
+            "path": "docs"
+          }
+        ],
+        "name": "Contract",
+        "project_id": "proj_contract"
+      },
+      "pending_config_trust": false,
+      "project_id": "proj_contract",
+      "project_toml_path": "/tmp/repo/.bot-swarm/project.toml",
+      "repo_path": "/tmp/repo"
+    },
     "project_save_manifest": {
       "pending_config_trust": true,
       "project_id": "proj_contract",

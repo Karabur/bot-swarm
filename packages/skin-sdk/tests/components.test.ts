@@ -1226,6 +1226,76 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     store.disconnect();
   });
 
+  it("<bs-context-mounts-manager> starts from the stored mounts and keeps the repo path (review-3 U6)", async () => {
+    transport.onInvoke("project_read_manifest", () => ({
+      project_id: "proj_acme",
+      repo_path: "/Users/dev/acme",
+      manifest: {
+        project_id: "proj_acme",
+        name: "Acme Billing",
+        context: [{ kind: "linear", team: "ACME", project: null, credential: "{{BS_SECRET:t}}", cache_mirror: false }],
+      },
+      project_toml_path: "/Users/dev/acme/.bot-swarm/project.toml",
+      pending_config_trust: false,
+    }));
+    transport.onInvoke("project_save_manifest", () => ({
+      project_id: "proj_acme",
+      sha256: "x",
+      project_toml_path: "/Users/dev/acme/.bot-swarm/project.toml",
+      pending_config_trust: false,
+    }));
+    const mounts = new BsContextMountsManager();
+    mounts.store = store;
+    mounts.client = client;
+    mounts.projectId = "proj_acme";
+    document.body.appendChild(mounts);
+    await vi.waitFor(() => {
+      expect(mounts.mounts).toHaveLength(1);
+    });
+    expect(mounts.shadowRoot?.textContent).toContain("linear: ACME");
+    expect(mounts.shadowRoot?.querySelector('[data-testid="project-repo-path"]')?.textContent).toContain(
+      "/Users/dev/acme",
+    );
+
+    const pathInp = mounts.shadowRoot?.querySelector<HTMLInputElement>('[data-mount-field="path"]');
+    if (!pathInp) throw new Error("missing path input");
+    pathInp.value = "docs";
+    pathInp.dispatchEvent(new Event("input"));
+    mounts.shadowRoot?.querySelector<HTMLButtonElement>('[data-action="add-mount"]')?.click();
+    mounts.shadowRoot?.querySelector<HTMLButtonElement>('[data-action="save-mounts"]')?.click();
+    await vi.waitFor(() => {
+      expect(transport.calls.some((c) => c.cmd === "project_save_manifest")).toBe(true);
+    });
+    const saved = transport.calls.find((c) => c.cmd === "project_save_manifest")?.args as {
+      manifest: { name: string; context: Array<{ kind: string }> };
+      repo_path: string | null;
+    };
+    expect(saved.repo_path).toBe("/Users/dev/acme");
+    expect(saved.manifest.name).toBe("Acme Billing");
+    expect(saved.manifest.context.map((m) => m.kind)).toEqual(["linear", "local_dir"]);
+  });
+
+  it("<bs-context-mounts-manager> refuses to save when the stored mounts cannot be read", async () => {
+    transport.onInvoke("project_read_manifest", () => {
+      throw new Error("database locked");
+    });
+    const mounts = new BsContextMountsManager();
+    mounts.store = store;
+    mounts.client = client;
+    mounts.projectId = "proj_acme";
+    document.body.appendChild(mounts);
+    await vi.waitFor(() => {
+      expect(mounts.shadowRoot?.querySelector('[data-testid="mounts-load-error"]')).toBeTruthy();
+    });
+    mounts.shadowRoot?.querySelector<HTMLButtonElement>('[data-action="save-mounts"]')?.click();
+    await vi.waitFor(() => {
+      expect(mounts.shadowRoot?.querySelector(".bs-error")?.textContent).toContain(
+        "database locked",
+      );
+    });
+    expect(transport.calls.some((c) => c.cmd === "project_save_manifest")).toBe(false);
+  });
+
   it("renders headings, numbered lists and tables as text-only DOM", () => {
     const frag = renderSafeMarkdown(
       [

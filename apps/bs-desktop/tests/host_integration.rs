@@ -11,9 +11,10 @@ use bs_desktop::ipc_commands::{
     bot_save_workspace_impl, chat_history_impl, chat_send_message_impl,
     ensure_trusted_approval_caller, group_chat_history_impl, group_chat_post_impl,
     package_rollback_impl, plugin_get_settings_impl, plugin_save_settings_impl,
-    prepare_upstream_pr, project_save_manifest_impl, session_spawn_detached_task_impl,
-    session_spawn_task_impl, skin_activate_impl, skin_list_available_impl,
-    skin_set_hit_regions_impl, world_get_snapshot_impl, UpstreamPrSubmitInput,
+    prepare_upstream_pr, project_read_manifest_impl, project_save_manifest_impl,
+    session_spawn_detached_task_impl, session_spawn_task_impl, skin_activate_impl,
+    skin_list_available_impl, skin_set_hit_regions_impl, world_get_snapshot_impl,
+    UpstreamPrSubmitInput,
 };
 use bs_desktop::skin_protocol::{
     error_to_http_response, resolve_skin_request_for_window, resolve_skin_uri,
@@ -429,6 +430,64 @@ async fn chat_and_group_history_reload_stored_messages() -> Result<()> {
     let bodies: Vec<&str> = group.iter().map(|m| m.body.as_str()).collect();
     assert_eq!(bodies, vec!["Hi team X"]);
     assert_eq!(group[0].sender_kind, "user");
+    Ok(())
+}
+
+/// An editor reads the stored mounts and repo path, and a save without a repo path keeps a
+/// repo-anchored Project in its repo (review-3 U6).
+#[tokio::test]
+async fn project_manifest_read_and_save_keep_mounts_and_repo_path() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::new(tmp.path().join("home"));
+    let sdk_dir = tmp.path().join("sdk-dist");
+    fs::create_dir_all(&sdk_dir)?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    let state = DesktopHostState::init_with_deps(
+        paths,
+        sdk_dir,
+        Arc::new(AckTestExecutor),
+        Arc::new(MockBiometricVerifier::allow()),
+    )
+    .await?;
+
+    assert!(project_read_manifest_impl(&state, "proj_repo".to_owned())
+        .await?
+        .is_none());
+
+    let manifest: ProjectManifest = toml::from_str(
+        "project_id = \"proj_repo\"\nname = \"Repo Project\"\n\n\
+         [[context]]\nkind = \"local_dir\"\npath = \"docs\"\n",
+    )?;
+    let first = project_save_manifest_impl(
+        &state,
+        Some(repo.to_string_lossy().into_owned()),
+        manifest.clone(),
+    )
+    .await?;
+
+    let view = project_read_manifest_impl(&state, "proj_repo".to_owned())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("saved project must be readable"))?;
+    assert_eq!(
+        view.repo_path.as_deref(),
+        Some(repo.to_string_lossy().as_ref())
+    );
+    assert_eq!(view.manifest.context, manifest.context);
+    assert_eq!(view.project_toml_path, first.project_toml_path);
+
+    // Save without a repo path: the Project stays in its repo, with the new mounts.
+    let mut edited = view.manifest.clone();
+    edited.context.push(toml::from_str::<ProjectManifest>(
+        "project_id = \"proj_repo\"\nname = \"x\"\n\n[[context]]\nkind = \"local_dir\"\npath = \"specs\"\n",
+    )?.context.remove(0));
+    let second = project_save_manifest_impl(&state, None, edited.clone()).await?;
+    assert_eq!(second.project_toml_path, first.project_toml_path);
+    let again = project_read_manifest_impl(&state, "proj_repo".to_owned())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("project must still exist"))?;
+    assert_eq!(again.repo_path, view.repo_path);
+    assert_eq!(again.manifest.context.len(), 2);
     Ok(())
 }
 

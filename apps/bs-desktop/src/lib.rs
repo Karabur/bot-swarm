@@ -327,6 +327,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::catalog_launch,
             ipc_commands::bot_read_workspace,
             ipc_commands::bot_save_workspace,
+            ipc_commands::project_read_manifest,
             ipc_commands::project_save_manifest,
             ipc_commands::plugin_get_settings,
             ipc_commands::plugin_save_settings,

@@ -475,6 +475,19 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
         })?,
     );
     r.insert(
+        "project_read_manifest",
+        wire(Some(ProjectManifestView {
+            project_id: ProjectId::new("proj_contract"),
+            repo_path: Some("/tmp/repo".to_owned()),
+            manifest: toml::from_str(
+                "project_id = \"proj_contract\"\nname = \"Contract\"\n\n\
+                 [[context]]\nkind = \"local_dir\"\npath = \"docs\"\n",
+            )?,
+            project_toml_path: "/tmp/repo/.bot-swarm/project.toml".to_owned(),
+            pending_config_trust: false,
+        }))?,
+    );
+    r.insert(
         "plugin_get_settings",
         roundtrip::<PluginSettingsView>(serde_json::json!({
             "plugin_id": "skin-iron-hud",

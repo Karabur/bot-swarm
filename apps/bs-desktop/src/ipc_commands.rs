@@ -358,6 +358,19 @@ pub struct ProjectSaveResponse {
     pub pending_config_trust: bool,
 }
 
+/// Result of `project_read_manifest`: the stored `project.toml` of a Project, so an editor
+/// starts from the existing context mounts and repo path (review-3 U6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectManifestView {
+    pub project_id: ProjectId,
+    /// The repository the Project is anchored in; `None` for a cloud Project.
+    pub repo_path: Option<String>,
+    pub manifest: ProjectManifest,
+    pub project_toml_path: String,
+    /// `true` while the file on disk waits for user trust.
+    pub pending_config_trust: bool,
+}
+
 /// Kind of hash-pinned config awaiting trust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1550,7 +1563,17 @@ pub async fn project_save_manifest_as(
     repo_path: Option<String>,
     manifest: ProjectManifest,
 ) -> Result<ProjectSaveResponse> {
-    let repo_path = repo_path.filter(|r| !r.trim().is_empty());
+    // No repo path means "keep where the Project is": an editor that does not know the repo
+    // path must not move a repo-anchored Project to the cloud anchor (review-3 U6).
+    let repo_path = match repo_path.filter(|r| !r.trim().is_empty()) {
+        Some(repo) => Some(repo),
+        None => state
+            .db
+            .projects()
+            .get_project(&manifest.project_id)
+            .await?
+            .and_then(|p| p.repo_path),
+    };
     let project_paths = match &repo_path {
         Some(repo) => ProjectPaths::for_repo(repo),
         None => ProjectPaths::for_cloud(&state.paths, &manifest.project_id)?,
@@ -1600,6 +1623,30 @@ pub async fn project_save_manifest_as(
         project_toml_path: project_toml.to_string_lossy().into_owned(),
         pending_config_trust: !trusted,
     })
+}
+
+/// Reads a Project's `project.toml` (falling back to the manifest stored in SQLite when the
+/// file is missing or does not parse). `None` for a Project this node does not know.
+pub async fn project_read_manifest_impl(
+    state: &DesktopHostState,
+    project_id: String,
+) -> Result<Option<ProjectManifestView>> {
+    let pid = project_id.parse::<ProjectId>()?;
+    let Some(record) = state.db.projects().get_project(&pid).await? else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(&record.anchor_path).join("project.toml");
+    let manifest = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| toml::from_str::<ProjectManifest>(&text).ok())
+        .unwrap_or(record.manifest);
+    Ok(Some(ProjectManifestView {
+        project_id: record.project_id,
+        repo_path: record.repo_path,
+        manifest,
+        project_toml_path: path.to_string_lossy().into_owned(),
+        pending_config_trust: record.trust_status != StoredTrustStatus::Trusted,
+    }))
 }
 
 fn read_config_for_review(path: &Path) -> Result<(Vec<u8>, String)> {
@@ -2749,6 +2796,15 @@ pub async fn bot_save_workspace(
         surface_pending_config_trust(window.app_handle());
     }
     Ok(resp)
+}
+
+/// The stored manifest and repo path of a Project; see [`project_read_manifest_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn project_read_manifest(
+    state: State<'_, DesktopHostState>,
+    project_id: String,
+) -> Result<Option<ProjectManifestView>> {
+    project_read_manifest_impl(state.inner(), project_id).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

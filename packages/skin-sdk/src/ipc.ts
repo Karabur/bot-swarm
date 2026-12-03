@@ -225,6 +225,17 @@ export interface ProjectSaveResult extends ConfigSaveResult {
   project_toml_path: string;
 }
 
+/** Result of `project_read_manifest` (`null` when the host does not know the Project). */
+export interface ProjectManifestView {
+  project_id: ProjectId;
+  /** The repository the Project is anchored in; `null` for a cloud Project. */
+  repo_path: string | null;
+  manifest: ProjectManifest;
+  project_toml_path: string;
+  /** The file on disk waits for user trust. */
+  pending_config_trust: boolean;
+}
+
 /** User-facing notice for a config save that waits for Core approval. */
 export const PENDING_CONFIG_TRUST_NOTICE =
   "Saved. Confirm this change in the Bot Swarm approval window to activate it.";
@@ -352,6 +363,15 @@ export class SkinSdkClient {
     });
   }
 
+  /** The stored `project.toml` and repo path of a Project, for editors to start from. */
+  project_read_manifest(args: { project_id: ProjectId }): Promise<ProjectManifestView | null> {
+    return this.transport.invoke<ProjectManifestView | null>("project_read_manifest", args);
+  }
+
+  /**
+   * Saves `project.toml`. Without `repo_path` the host keeps the Project where it is (a
+   * repo-anchored Project stays in its repo).
+   */
   project_save_manifest(args: {
     manifest: ProjectManifest;
     repo_path?: string | null;

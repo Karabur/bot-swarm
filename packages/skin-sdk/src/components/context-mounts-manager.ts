@@ -1,5 +1,5 @@
 import { BsElement } from "../base-element.js";
-import { PENDING_CONFIG_TRUST_NOTICE } from "../ipc.js";
+import { PENDING_CONFIG_TRUST_NOTICE, type ProjectManifestView } from "../ipc.js";
 import type { ContextMountSpec, ProjectId, ProjectManifest } from "../types.js";
 import { clearElement, el } from "../utils/dom.js";
 
@@ -28,6 +28,12 @@ const EXTRA_CSS = `
 
 type MountKind = "local_dir" | "ssh_dir" | "google_drive" | "linear";
 
+/** Stored mounts first, then local ones that are not already stored. */
+function mergeMounts(stored: ContextMountSpec[], local: ContextMountSpec[]): ContextMountSpec[] {
+  const seen = new Set(stored.map((m) => JSON.stringify(m)));
+  return [...stored, ...local.filter((m) => !seen.has(JSON.stringify(m)))];
+}
+
 /** `<bs-context-mounts-manager>` — configure `local_dir`, `ssh_dir`, `google_drive`, and `linear` mounts. */
 export class BsContextMountsManager extends BsElement {
   static readonly tagName = "bs-context-mounts-manager";
@@ -40,6 +46,12 @@ export class BsContextMountsManager extends BsElement {
   private draftMirror = false;
   private statusMsg: string | null = null;
   private errorMsg: string | null = null;
+  /** The stored manifest of the Project (review-3 U6); `null` for a Project the host lacks. */
+  private existing: ProjectManifestView | null = null;
+  private loadedFor: ProjectId | null = null;
+  private loadPromise: Promise<void> | null = null;
+  private loading = false;
+  private loadError: string | null = null;
 
   constructor() {
     super(EXTRA_CSS);
@@ -50,12 +62,59 @@ export class BsContextMountsManager extends BsElement {
   }
 
   set projectId(val: ProjectId) {
+    if (val !== this._projectId) {
+      this._mounts = [];
+      this.existing = null;
+      this.loadedFor = null;
+      this.loadPromise = null;
+      this.loadError = null;
+      this.statusMsg = null;
+      this.errorMsg = null;
+      this._projectName = "";
+    }
     this._projectId = val;
     const proj = this.store.getProjects().find((p) => p.id === val);
     if (proj && !this._projectName) {
       this._projectName = proj.name;
     }
+    if (val) queueMicrotask(() => void this.ensureLoaded());
     this.render();
+  }
+
+  /**
+   * Loads the Project's stored mounts and repo path once (review-3 U6). Mounts added before
+   * the load finished are kept after the stored ones.
+   */
+  ensureLoaded(): Promise<void> {
+    const pid = this._projectId;
+    if (!pid) return Promise.resolve();
+    if (this.loadedFor === pid && this.loadPromise) return this.loadPromise;
+    this.loadedFor = pid;
+    this.loading = true;
+    this.render();
+    this.loadPromise = (async () => {
+      try {
+        const view = await this.client.project_read_manifest({ project_id: pid });
+        if (pid !== this._projectId) return;
+        this.existing = view ?? null;
+        this.loadError = null;
+        if (view) {
+          if (view.manifest.name) this._projectName = view.manifest.name;
+          this._mounts = mergeMounts(view.manifest.context ?? [], this._mounts);
+        }
+      } catch (err) {
+        if (pid !== this._projectId) return;
+        this.loadError = err instanceof Error ? err.message : String(err);
+        // Let the next save or project switch try again.
+        this.loadedFor = null;
+      } finally {
+        if (pid === this._projectId) {
+          this.loading = false;
+          this.render();
+        }
+      }
+    })();
+    return this.loadPromise;
   }
 
   get projectName(): string {
@@ -162,14 +221,27 @@ export class BsContextMountsManager extends BsElement {
     }
     this.errorMsg = null;
     this.statusMsg = null;
+    // Never save over mounts this editor has not seen (review-3 U6).
+    await this.ensureLoaded();
+    if (this.loadError) {
+      this.errorMsg = `Existing mounts could not be loaded, so nothing was saved: ${this.loadError}`;
+      this.render();
+      return;
+    }
     const proj = this.store.getProjects().find((p) => p.id === this._projectId);
+    const existing = this.existing;
+    // Start from the stored manifest and change only the mounts.
     const manifest: ProjectManifest = {
+      ...(existing?.manifest ?? {}),
       project_id: this._projectId,
-      name: this._projectName || proj?.name || this._projectId,
+      name: this._projectName || existing?.manifest.name || proj?.name || this._projectId,
       context: this._mounts,
     };
     try {
-      const res = await this.client.project_save_manifest({ manifest });
+      const res = await this.client.project_save_manifest({
+        manifest,
+        repo_path: existing?.repo_path ?? null,
+      });
       this.statusMsg = res?.pending_config_trust
         ? PENDING_CONFIG_TRUST_NOTICE
         : "Context mounts saved.";
@@ -222,9 +294,31 @@ export class BsContextMountsManager extends BsElement {
       ]),
     );
 
+    if (this.existing?.repo_path) {
+      panel.appendChild(
+        el("div", {
+          className: "bs-muted",
+          attrs: { "data-testid": "project-repo-path" },
+          text: `Repository: ${this.existing.repo_path}`,
+        }),
+      );
+    }
+    if (this.loadError) {
+      panel.appendChild(
+        el("div", {
+          className: "bs-error",
+          attrs: { "data-testid": "mounts-load-error" },
+          text: `Could not load existing mounts: ${this.loadError}`,
+        }),
+      );
+    }
+
     if (this._mounts.length === 0) {
       panel.appendChild(
-        el("div", { className: "bs-muted", text: "No context mounts configured." }),
+        el("div", {
+          className: "bs-muted",
+          text: this.loading ? "Loading existing mounts…" : "No context mounts configured.",
+        }),
       );
     } else {
       for (let idx = 0; idx < this._mounts.length; idx++) {
