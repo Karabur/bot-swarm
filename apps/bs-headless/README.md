@@ -21,7 +21,12 @@ remote vault unseal, so keep it on unless you use `--systemd-creds`.
 ## The vault
 
 `bot-swarm-daemon init-vault` creates the encrypted vault. The passphrase must have at least 12
-characters and at least 6 different characters. The key is derived with Argon2id (64 MiB, 3
+characters and at least 6 different characters.
+
+`init-vault` and `unseal` never take the passphrase on the command line. In a terminal, they ask
+for it with echo off (`init-vault` asks twice). For scripts, pipe it to stdin, or give
+`--passphrase-file <path>`: the first line of that file is used. Keep that file readable only by
+you (`chmod 600`); the command warns if other users can read it. The key is derived with Argon2id (64 MiB, 3
 passes). A vault made by an older version with lower costs still opens, and is re-encrypted with
 the current costs on the next unseal.
 

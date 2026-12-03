@@ -215,9 +215,11 @@ pub struct VaultPassphraseArgs {
     /// Override Bot Swarm home directory.
     #[arg(long)]
     pub home: Option<PathBuf>,
-    /// Vault passphrase (if omitted, reads one line from stdin).
-    #[arg(long)]
-    pub passphrase: Option<String>,
+    /// Read the passphrase from the first line of this file (for automation). Without it, the
+    /// passphrase is typed at a hidden prompt, or read as one line from stdin when stdin is not
+    /// a terminal. It is never taken from the command line (review-3 S-L1).
+    #[arg(long, value_name = "PATH")]
+    pub passphrase_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -449,7 +451,7 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
         }
         HeadlessCommand::InitVault(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
-            let passphrase = read_passphrase(args.passphrase)?;
+            let passphrase = read_passphrase(args.passphrase_file.as_deref(), true)?;
             let paths = AppPaths::new(&home);
             paths.ensure_base_dirs().await?;
             let vault = EncryptedFileVault::open_with_systemd_cred_dir(paths.vault_dir(), None)?;
@@ -462,10 +464,10 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
         }
         HeadlessCommand::Unseal(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
-            let passphrase = read_passphrase(args.passphrase)?;
+            let passphrase = read_passphrase(args.passphrase_file.as_deref(), false)?;
             let sock_path = admin_socket_path(&AppPaths::new(&home));
             let request = AdminRequest::Unseal {
-                passphrase: AdminSecret(passphrase.to_string()),
+                passphrase: AdminSecret(passphrase.as_str().to_owned()),
             };
             match query_admin_uds(&sock_path, &request).await? {
                 AdminResponse::Unseal {
@@ -628,17 +630,118 @@ async fn offline_peers_store(home: &Path) -> Result<PairedPeersStore> {
     Ok(PairedPeersStore::new(db))
 }
 
-fn read_passphrase(explicit: Option<String>) -> Result<Zeroizing<String>> {
-    if let Some(p) = explicit {
-        return Ok(Zeroizing::new(p));
+/// Reads the vault passphrase without it ever appearing on argv or on screen (review-3 S-L1).
+///
+/// - `--passphrase-file`: the first line of that file.
+/// - stdin is a terminal: a prompt with echo off; `confirm` asks a second time.
+/// - otherwise (a pipe, for automation): one line from stdin.
+fn read_passphrase(file: Option<&Path>, confirm: bool) -> Result<Zeroizing<String>> {
+    if let Some(path) = file {
+        return read_passphrase_file(path);
     }
-    let mut buf = Zeroizing::new(String::new());
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let first = prompt_hidden("Vault passphrase: ")?;
+        if confirm {
+            let second = prompt_hidden("Repeat passphrase: ")?;
+            if *first != *second {
+                bail!("the passphrases do not match");
+            }
+        }
+        return Ok(first);
+    }
+    let mut buf = Zeroizing::new(String::with_capacity(PASSPHRASE_BUF_CAPACITY));
     std::io::stdin()
         .read_line(&mut buf)
         .context("failed to read passphrase from stdin")?;
-    Ok(Zeroizing::new(
-        buf.trim_end_matches(['\r', '\n']).to_owned(),
-    ))
+    trim_line_end(&mut buf);
+    Ok(buf)
+}
+
+/// Large enough that reading a normal passphrase never reallocates (a reallocation would leave
+/// an unwiped copy behind).
+const PASSPHRASE_BUF_CAPACITY: usize = 1024;
+
+fn trim_line_end(buf: &mut String) {
+    let keep = buf.trim_end_matches(['\r', '\n']).len();
+    buf.truncate(keep);
+}
+
+fn read_passphrase_file(path: &Path) -> Result<Zeroizing<String>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if meta.mode() & 0o077 != 0 {
+            eprintln!(
+                "warning: {} can be read by other users; run `chmod 600` on it",
+                path.display()
+            );
+        }
+    }
+    let bytes = Zeroizing::new(
+        std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?,
+    );
+    let text = std::str::from_utf8(&bytes)
+        .with_context(|| format!("{} is not UTF-8 text", path.display()))?;
+    let line = text.split(['\r', '\n']).next().unwrap_or_default();
+    if line.is_empty() {
+        bail!("{} has no passphrase on its first line", path.display());
+    }
+    Ok(Zeroizing::new(line.to_owned()))
+}
+
+/// Prints `prompt` to stderr and reads one line from the terminal on stdin with echo off.
+#[cfg(unix)]
+fn prompt_hidden(prompt: &str) -> Result<Zeroizing<String>> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    /// Restores the saved terminal mode on drop, also on an error or a panic.
+    struct EchoGuard {
+        fd: std::ffi::c_int,
+        saved: libc::termios,
+    }
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            // SAFETY: `fd` is stdin and `saved` came from `tcgetattr` on it.
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+            }
+        }
+    }
+
+    let fd = std::io::stdin().as_raw_fd();
+    // SAFETY: an all-zero `termios` is a valid value; `tcgetattr` fills it in.
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open descriptor and `saved` is a valid out pointer.
+    if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to read the terminal mode");
+    }
+    let mut hidden = saved;
+    hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    hidden.c_lflag |= libc::ICANON;
+    eprint!("{prompt}");
+    std::io::stderr().flush().ok();
+    // SAFETY: `fd` is an open terminal and `hidden` is a valid termios value.
+    if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &hidden) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to turn off echo");
+    }
+    let guard = EchoGuard { fd, saved };
+    let mut buf = Zeroizing::new(String::with_capacity(PASSPHRASE_BUF_CAPACITY));
+    let read = std::io::stdin().read_line(&mut buf);
+    drop(guard);
+    eprintln!();
+    read.context("failed to read passphrase from the terminal")?;
+    trim_line_end(&mut buf);
+    Ok(buf)
+}
+
+#[cfg(not(unix))]
+fn prompt_hidden(_prompt: &str) -> Result<Zeroizing<String>> {
+    bail!(
+        "no hidden prompt on this platform; use --passphrase-file or pipe the passphrase to stdin"
+    )
 }
 
 #[cfg(unix)]
@@ -669,5 +772,56 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod passphrase_tests {
+    use super::{read_passphrase_file, trim_line_end, HeadlessCli, HeadlessCommand};
+    use anyhow::Result;
+    use clap::Parser;
+
+    #[test]
+    fn the_passphrase_is_never_accepted_on_argv() {
+        for cmd in ["init-vault", "unseal"] {
+            assert!(
+                HeadlessCli::try_parse_from(["bot-swarm-daemon", cmd, "--passphrase", "hunter2"])
+                    .is_err(),
+                "{cmd} must refuse --passphrase"
+            );
+        }
+    }
+
+    #[test]
+    fn passphrase_file_is_parsed_and_read_up_to_the_first_line_end() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pass");
+        std::fs::write(&path, "correct horse battery\r\nsecond line\n")?;
+        let cli = HeadlessCli::try_parse_from([
+            "bot-swarm-daemon",
+            "unseal",
+            "--passphrase-file",
+            path.to_str().unwrap_or_default(),
+        ])?;
+        let HeadlessCommand::Unseal(args) = cli.command else {
+            panic!("expected unseal");
+        };
+        assert_eq!(args.passphrase_file.as_deref(), Some(path.as_path()));
+        assert_eq!(
+            read_passphrase_file(&path)?.as_str(),
+            "correct horse battery"
+        );
+
+        std::fs::write(&path, "\nlater")?;
+        assert!(read_passphrase_file(&path).is_err());
+        assert!(read_passphrase_file(&dir.path().join("missing")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn line_ends_are_trimmed_in_place() {
+        let mut s = String::from("pass phrase\r\n");
+        trim_line_end(&mut s);
+        assert_eq!(s, "pass phrase");
     }
 }
