@@ -408,15 +408,23 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
         ?.getAttribute("data-vault-state"),
     ).toBe("unlocked");
 
-    // Toggle Pause All Bots on desktop node
+    // Pause All Bots on desktop node asks first, then pauses on confirm
     container
       .querySelector<HTMLButtonElement>(
         '[data-action="toggle-pause"][data-node-id="node_desktop"]',
       )!
       .click();
     await flushMicrotasks();
+    expect(pauseSpy).not.toHaveBeenCalled();
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-action="confirm-pause"][data-node-id="node_desktop"]',
+      )!
+      .click();
+    await flushMicrotasks();
 
     expect(pauseSpy).toHaveBeenCalledWith("node_desktop", true);
+    expect(container.querySelector('[data-role="confirm-pause"]')).toBeNull();
     expect(
       store.getState().snapshot.bots.every((b) => b.paused === true),
     ).toBe(true);

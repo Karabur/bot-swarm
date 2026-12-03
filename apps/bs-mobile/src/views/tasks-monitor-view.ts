@@ -4,14 +4,18 @@ import {
   isSessionActive,
   type MobileStore,
 } from "../state.js";
-import type { DagStepStatus, DagStepView } from "../types.js";
+import type { DagStepStatus, DagStepView, RemoteSessionControlAction } from "../types.js";
+import { errorText, markView, rerenderIfShown } from "./view-utils.js";
 
 export interface TasksMonitorDraft {
   steerBySession: Record<string, string>;
+  /** The action in flight per session; its buttons are disabled until it ends. */
+  pendingBySession: Record<string, RemoteSessionControlAction["kind"]>;
+  errorBySession: Record<string, string>;
 }
 
 export function createTasksMonitorDraft(): TasksMonitorDraft {
-  return { steerBySession: {} };
+  return { steerBySession: {}, pendingBySession: {}, errorBySession: {} };
 }
 
 function stepIcon(status: DagStepStatus): string {
@@ -105,6 +109,9 @@ export function renderTasksMonitorView(
             const canMerge =
               Boolean(session.worktree_branch) &&
               session.state === "completed";
+            const pending = draft.pendingBySession[session.id];
+            const disabledAttr = pending ? "disabled" : "";
+            const actionError = draft.errorBySession[session.id];
 
             return `
               <article class="card" data-session-id="${escapeHtml(session.id)}" data-session-kind="${escapeHtml(session.kind)}">
@@ -150,6 +157,8 @@ export function renderTasksMonitorView(
 
                 ${renderDagSteps(session.dag_steps)}
 
+                ${actionError ? `<div class="error-banner" style="margin-top:10px" data-role="session-action-error">${escapeHtml(actionError)}</div>` : ""}
+
                 ${
                   active
                     ? `
@@ -167,8 +176,9 @@ export function renderTasksMonitorView(
                           data-action="steer-session"
                           data-node-id="${escapeHtml(session.node_id)}"
                           data-session-id="${escapeHtml(session.id)}"
+                          ${disabledAttr}
                         >
-                          Steer
+                          ${pending === "steer" ? "Steering…" : "Steer"}
                         </button>
                         <button
                           type="button"
@@ -176,8 +186,9 @@ export function renderTasksMonitorView(
                           data-action="cancel-session"
                           data-node-id="${escapeHtml(session.node_id)}"
                           data-session-id="${escapeHtml(session.id)}"
+                          ${disabledAttr}
                         >
-                          Cancel
+                          ${pending === "cancel" ? "Cancelling…" : "Cancel"}
                         </button>
                       </form>
                     `
@@ -194,8 +205,9 @@ export function renderTasksMonitorView(
                           data-action="merge-worktree"
                           data-node-id="${escapeHtml(session.node_id)}"
                           data-session-id="${escapeHtml(session.id)}"
+                          ${disabledAttr}
                         >
-                          1-Click Merge Branch (${escapeHtml(session.worktree_branch ?? "")})
+                          ${pending === "merge_worktree" ? "Merging…" : `1-Click Merge Branch (${escapeHtml(session.worktree_branch ?? "")})`}
                         </button>
                       </div>
                     `
@@ -205,6 +217,37 @@ export function renderTasksMonitorView(
             `;
           })
           .join("");
+
+  markView(container, "tasks");
+  const rerender = (): void =>
+    rerenderIfShown(container, "tasks", () => renderTasksMonitorView(container, store, draft));
+
+  /**
+   * Runs one session action with its buttons disabled. Returns true on success; on failure the
+   * error shows on the card and the caller keeps its input.
+   */
+  const runAction = async (
+    nodeId: string,
+    sessionId: string,
+    action: RemoteSessionControlAction,
+  ): Promise<boolean> => {
+    if (draft.pendingBySession[sessionId]) {
+      return false;
+    }
+    draft.pendingBySession[sessionId] = action.kind;
+    delete draft.errorBySession[sessionId];
+    rerender();
+    try {
+      await store.controlSession(nodeId, sessionId, action);
+      return true;
+    } catch (err) {
+      draft.errorBySession[sessionId] = errorText(err);
+      return false;
+    } finally {
+      delete draft.pendingBySession[sessionId];
+      rerender();
+    }
+  };
 
   container.innerHTML = `
     <div class="row-between" style="margin-bottom:10px">
@@ -250,11 +293,13 @@ export function renderTasksMonitorView(
         if (!message) {
           return;
         }
-        delete draft.steerBySession[sessionId];
-        await store.controlSession(nodeId, sessionId, {
-          kind: "steer",
-          message,
-        });
+        draft.steerBySession[sessionId] = input?.value ?? message;
+        const ok = await runAction(nodeId, sessionId, { kind: "steer", message });
+        // Keep the steer text on failure so the user can retry.
+        if (ok && (draft.steerBySession[sessionId] ?? "").trim() === message) {
+          delete draft.steerBySession[sessionId];
+          rerender();
+        }
       });
     });
 
@@ -267,7 +312,7 @@ export function renderTasksMonitorView(
         if (!nodeId || !sessionId) {
           return;
         }
-        await store.controlSession(nodeId, sessionId, { kind: "cancel" });
+        await runAction(nodeId, sessionId, { kind: "cancel" });
       });
     });
 
@@ -280,9 +325,7 @@ export function renderTasksMonitorView(
         if (!nodeId || !sessionId) {
           return;
         }
-        await store.controlSession(nodeId, sessionId, {
-          kind: "merge_worktree",
-        });
+        await runAction(nodeId, sessionId, { kind: "merge_worktree" });
       });
     });
 }

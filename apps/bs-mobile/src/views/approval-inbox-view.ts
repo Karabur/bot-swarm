@@ -5,6 +5,7 @@ import {
   type MobileStore,
 } from "../state.js";
 import type { PermissionDelta, RemotePendingChangeRequest } from "../types.js";
+import { errorText, markView, rerenderIfShown } from "./view-utils.js";
 
 function renderUnifiedDiff(diffText: string): string {
   if (!diffText.trim()) {
@@ -62,10 +63,13 @@ function renderPermissionDeltaPills(delta: PermissionDelta | undefined): string 
 
 export interface ApprovalInboxDraft {
   noteByReqId: Record<string, string>;
+  /** The decision in flight per request; both buttons are disabled until it ends. */
+  pendingByReqId: Record<string, "approve" | "reject">;
+  errorByReqId: Record<string, string>;
 }
 
 export function createApprovalInboxDraft(): ApprovalInboxDraft {
-  return { noteByReqId: {} };
+  return { noteByReqId: {}, pendingByReqId: {}, errorByReqId: {} };
 }
 
 export function renderApprovalInboxView(
@@ -89,6 +93,9 @@ export function renderApprovalInboxView(
 
     for (const req of bundle.change_requests as RemotePendingChangeRequest[]) {
       const noteVal = draft.noteByReqId[req.req_id] ?? "";
+      const pending = draft.pendingByReqId[req.req_id];
+      const disabledAttr = pending ? "disabled" : "";
+      const decisionError = draft.errorByReqId[req.req_id];
       changeReqCards.push(`
         <article class="card" data-approval-req="${escapeHtml(req.req_id)}" data-node-id="${escapeHtml(bundle.node_id)}">
           <div class="row-between">
@@ -122,6 +129,8 @@ export function renderApprovalInboxView(
             />
           </div>
 
+          ${decisionError ? `<div class="error-banner" style="margin-top:10px" data-role="approval-error">${escapeHtml(decisionError)}</div>` : ""}
+
           <div class="row-between" style="margin-top:10px">
             <button
               type="button"
@@ -130,8 +139,9 @@ export function renderApprovalInboxView(
               data-node-id="${escapeHtml(bundle.node_id)}"
               data-req-id="${escapeHtml(req.req_id)}"
               data-sha256="${escapeHtml(req.payload_sha256)}"
+              ${disabledAttr}
             >
-              Reject
+              ${pending === "reject" ? "Rejecting…" : "Reject"}
             </button>
             <button
               type="button"
@@ -140,8 +150,9 @@ export function renderApprovalInboxView(
               data-node-id="${escapeHtml(bundle.node_id)}"
               data-req-id="${escapeHtml(req.req_id)}"
               data-sha256="${escapeHtml(req.payload_sha256)}"
+              ${disabledAttr}
             >
-              Approve (FaceID / Biometric)
+              ${pending === "approve" ? "Approving…" : "Approve (FaceID / Biometric)"}
             </button>
           </div>
         </article>
@@ -174,6 +185,12 @@ export function renderApprovalInboxView(
       `);
     }
   }
+
+  markView(container, "approvals");
+  const rerender = (): void =>
+    rerenderIfShown(container, "approvals", () =>
+      renderApprovalInboxView(container, store, draft),
+    );
 
   container.innerHTML = `
     <div class="row-between" style="margin-bottom:10px">
@@ -208,18 +225,29 @@ export function renderApprovalInboxView(
     const nodeId = btn.dataset.nodeId;
     const reqId = btn.dataset.reqId;
     const payloadSha256 = btn.dataset.sha256 ?? "";
-    if (!nodeId || !reqId) {
+    if (!nodeId || !reqId || draft.pendingByReqId[reqId]) {
       return;
     }
     const note = draft.noteByReqId[reqId]?.trim() || null;
-    await store.submitSignedApproval({
-      nodeId,
-      reqId,
-      payloadSha256,
-      approved,
-      note,
-    });
-    delete draft.noteByReqId[reqId];
+    draft.pendingByReqId[reqId] = approved ? "approve" : "reject";
+    delete draft.errorByReqId[reqId];
+    rerender();
+    try {
+      await store.submitSignedApproval({
+        nodeId,
+        reqId,
+        payloadSha256,
+        approved,
+        note,
+      });
+      delete draft.noteByReqId[reqId];
+    } catch (err) {
+      // The card and its note stay; the reason shows on the card.
+      draft.errorByReqId[reqId] = errorText(err);
+    } finally {
+      delete draft.pendingByReqId[reqId];
+      rerender();
+    }
   };
 
   container.querySelectorAll<HTMLButtonElement>('[data-action="approve-change"]').forEach((btn) => {

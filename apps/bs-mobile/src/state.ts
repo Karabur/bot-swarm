@@ -670,7 +670,12 @@ export class MobileStore {
       };
       this.notify();
     }
-    await this.syncActiveChat();
+    // The message is stored; a failed reload must not look like a failed send.
+    try {
+      await this.syncActiveChat();
+    } catch (err) {
+      this.setError(err instanceof Error ? err.message : String(err));
+    }
   }
 
   async pairNode(uri: string): Promise<PairedPeerRecord> {
@@ -709,7 +714,19 @@ export class MobileStore {
     nodeId: string,
     passphrase: string,
   ): Promise<{ ok: boolean; lock_state: VaultLockState; error?: string | null }> {
-    const res = await this.rpc.unsealVault(nodeId, passphrase);
+    let res: { ok: boolean; lock_state: VaultLockState; error?: string | null };
+    try {
+      res = await this.rpc.unsealVault(nodeId, passphrase);
+    } catch (err) {
+      // A transport error leaves the vault as it was; show it on the unlock panel.
+      const current =
+        this.state.nodeStatuses.find((st) => st.node_id === nodeId)?.vault_state ?? "locked";
+      res = {
+        ok: false,
+        lock_state: current,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
     const nextStatuses = this.state.nodeStatuses.map((st) =>
       st.node_id === nodeId ? { ...st, vault_state: res.lock_state } : st,
     );
@@ -726,43 +743,43 @@ export class MobileStore {
     return res;
   }
 
+  /**
+   * Signs and submits an approval decision. Throws if the transport fails or the node does not
+   * accept it, so the caller can keep the card and show the reason.
+   */
   async submitSignedApproval(
     params: SubmitSignedApprovalParams,
   ): Promise<{ req_id: string; accepted: boolean; error?: string | null }> {
     const res = await this.rpc.submitSignedApproval(params);
-    if (res.accepted) {
-      const nextApprovals = this.state.approvals.map((bundle) =>
-        bundle.node_id === params.nodeId
-          ? {
-              ...bundle,
-              change_requests: bundle.change_requests.filter(
-                (req) => req.req_id !== params.reqId,
-              ),
-            }
-          : bundle,
-      );
-      const nextStatuses = this.state.nodeStatuses.map((st) =>
-        st.node_id === params.nodeId
-          ? {
-              ...st,
-              pending_approval_count: Math.max(0, st.pending_approval_count - 1),
-            }
-          : st,
-      );
-      this.state = {
-        ...this.state,
-        approvals: nextApprovals,
-        nodeStatuses: nextStatuses,
-        statusBanner: params.approved
-          ? `Approved ${params.reqId}`
-          : `Rejected ${params.reqId}`,
-      };
-    } else {
-      this.state = {
-        ...this.state,
-        errorMessage: res.error ?? "Approval submission rejected",
-      };
+    if (!res.accepted) {
+      throw new Error(res.error ?? "The node did not accept the decision");
     }
+    const nextApprovals = this.state.approvals.map((bundle) =>
+      bundle.node_id === params.nodeId
+        ? {
+            ...bundle,
+            change_requests: bundle.change_requests.filter(
+              (req) => req.req_id !== params.reqId,
+            ),
+          }
+        : bundle,
+    );
+    const nextStatuses = this.state.nodeStatuses.map((st) =>
+      st.node_id === params.nodeId
+        ? {
+            ...st,
+            pending_approval_count: Math.max(0, st.pending_approval_count - 1),
+          }
+        : st,
+    );
+    this.state = {
+      ...this.state,
+      approvals: nextApprovals,
+      nodeStatuses: nextStatuses,
+      statusBanner: params.approved
+        ? `Approved ${params.reqId}`
+        : `Rejected ${params.reqId}`,
+    };
     this.notify();
     return res;
   }
@@ -796,25 +813,21 @@ export class MobileStore {
     return res;
   }
 
+  /** Steers, cancels or merges a session. Throws if the transport fails or the node refuses. */
   async controlSession(
     nodeId: string,
     sessionId: string,
     action: RemoteSessionControlAction,
   ): Promise<{ session_id: string; ok: boolean; detail?: string | null }> {
     const res = await this.rpc.controlSession(nodeId, sessionId, action);
-    if (res.ok) {
-      this.state = {
-        ...this.state,
-        statusBanner: `Session ${sessionId}: ${action.kind}`,
-      };
-      await this.refreshAll();
-    } else {
-      this.state = {
-        ...this.state,
-        errorMessage: res.detail ?? `Session action ${action.kind} failed`,
-      };
-      this.notify();
+    if (!res.ok) {
+      throw new Error(res.detail ?? `Session action ${action.kind} failed`);
     }
+    this.state = {
+      ...this.state,
+      statusBanner: `Session ${sessionId}: ${action.kind}`,
+    };
+    await this.refreshAll();
     return res;
   }
 

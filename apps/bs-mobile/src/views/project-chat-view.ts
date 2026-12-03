@@ -6,6 +6,7 @@ import {
   slugFromBot,
   type MobileStore,
 } from "../state.js";
+import { errorText, markView, rerenderIfShown } from "./view-utils.js";
 
 export interface ProjectChatDraft {
   composerText: string;
@@ -14,6 +15,12 @@ export interface ProjectChatDraft {
   spinOffPrompt: string;
   spinOffBotId: string;
   spinOffUseWorktree: boolean;
+  /** A send is in flight; the Send button is disabled and the draft is kept until it succeeds. */
+  sending: boolean;
+  sendError: string | null;
+  /** A spin-off is in flight; the form stays open until it succeeds. */
+  spinOffPending: boolean;
+  spinOffError: string | null;
 }
 
 export function createProjectChatDraft(): ProjectChatDraft {
@@ -24,6 +31,10 @@ export function createProjectChatDraft(): ProjectChatDraft {
     spinOffPrompt: "",
     spinOffBotId: "",
     spinOffUseWorktree: true,
+    sending: false,
+    sendError: null,
+    spinOffPending: false,
+    spinOffError: null,
   };
 }
 
@@ -142,9 +153,10 @@ export function renderProjectChatView(
                           <input type="checkbox" data-role="spinoff-worktree" ${draft.spinOffUseWorktree ? "checked" : ""} />
                           Isolate in Git Worktree
                         </label>
+                        ${draft.spinOffError ? `<div class="error-banner" data-role="spinoff-error">${escapeHtml(draft.spinOffError)}</div>` : ""}
                         <div class="row-between">
-                          <button type="button" class="btn btn-sm" data-action="cancel-spin-off">Cancel</button>
-                          <button type="submit" class="btn btn-primary btn-sm" data-action="confirm-spin-off">Spawn Task</button>
+                          <button type="button" class="btn btn-sm" data-action="cancel-spin-off" ${draft.spinOffPending ? "disabled" : ""}>Cancel</button>
+                          <button type="submit" class="btn btn-primary btn-sm" data-action="confirm-spin-off" ${draft.spinOffPending ? "disabled" : ""}>${draft.spinOffPending ? "Spawning…" : "Spawn Task"}</button>
                         </div>
                       </form>
                     `
@@ -154,6 +166,10 @@ export function renderProjectChatView(
             `;
           })
           .join("");
+
+  markView(container, "chat");
+  const rerender = (): void =>
+    rerenderIfShown(container, "chat", () => renderProjectChatView(container, store, draft));
 
   container.innerHTML = `
     <div class="card" style="padding:10px 12px">
@@ -199,15 +215,16 @@ export function renderProjectChatView(
         data-role="chat-input"
         placeholder="Message ${state.selectedChannel === "group" ? "#group" : `@${escapeHtml(state.selectedChannel)}`} (use @bot to route)…"
       >${escapeHtml(draft.composerText)}</textarea>
+      ${draft.sendError ? `<div class="error-banner" data-role="send-error">Not sent: ${escapeHtml(draft.sendError)}. Your message is kept; tap Send to retry.</div>` : ""}
       <div class="row-between">
         <span class="muted">Tap @bot pills above to mention</span>
         <button
           type="submit"
           class="btn btn-primary btn-sm"
           data-action="send-chat"
-          ${!state.selectedNodeId ? "disabled" : ""}
+          ${!state.selectedNodeId || draft.sending ? "disabled" : ""}
         >
-          Send
+          ${draft.sending ? "Sending…" : "Send"}
         </button>
       </div>
     </form>
@@ -278,16 +295,31 @@ export function renderProjectChatView(
     .querySelector('[data-form="chat-composer"]')
     ?.addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      if (draft.sending) {
+        return;
+      }
       const body = (chatInput?.value ?? draft.composerText).trim();
       if (!body) {
         return;
       }
       const mentions = extractMentions(body);
-      draft.composerText = "";
-      if (chatInput) {
-        chatInput.value = "";
+      // Keep the draft until the node has the message: a failed send must not lose it.
+      draft.composerText = chatInput?.value ?? draft.composerText;
+      draft.sending = true;
+      draft.sendError = null;
+      rerender();
+      try {
+        await store.sendChatMessage(body, mentions);
+        // Clear only what was sent; text typed while sending stays.
+        if (draft.composerText.trim() === body) {
+          draft.composerText = "";
+        }
+      } catch (err) {
+        draft.sendError = errorText(err);
+      } finally {
+        draft.sending = false;
+        rerender();
       }
-      await store.sendChatMessage(body, mentions);
     });
 
   container
@@ -310,6 +342,8 @@ export function renderProjectChatView(
           bots[0]?.id ??
           "bot_main";
         draft.spinOffUseWorktree = true;
+        draft.spinOffPending = false;
+        draft.spinOffError = null;
         renderProjectChatView(container, store, draft);
       });
     });
@@ -318,6 +352,7 @@ export function renderProjectChatView(
     .querySelector('[data-action="cancel-spin-off"]')
     ?.addEventListener("click", () => {
       draft.spinOffMsgId = null;
+      draft.spinOffError = null;
       renderProjectChatView(container, store, draft);
     });
 
@@ -353,16 +388,30 @@ export function renderProjectChatView(
     .querySelector('[data-form="spin-off-task"]')
     ?.addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      if (draft.spinOffPending) {
+        return;
+      }
       const title = (spinTitle?.value ?? draft.spinOffTitle).trim() || "Spawned task";
       const prompt = (spinPrompt?.value ?? draft.spinOffPrompt).trim();
       const botId = spinBot?.value ?? draft.spinOffBotId;
       const useWorktree = spinWorktree?.checked ?? draft.spinOffUseWorktree;
-      draft.spinOffMsgId = null;
-      await store.spinOffTask({
-        title,
-        prompt,
-        botId,
-        useWorktree,
-      });
+      // The form stays open until the node has the task, so a failure keeps the inputs.
+      draft.spinOffPending = true;
+      draft.spinOffError = null;
+      rerender();
+      try {
+        await store.spinOffTask({
+          title,
+          prompt,
+          botId,
+          useWorktree,
+        });
+        draft.spinOffMsgId = null;
+      } catch (err) {
+        draft.spinOffError = errorText(err);
+      } finally {
+        draft.spinOffPending = false;
+        rerender();
+      }
     });
 }
