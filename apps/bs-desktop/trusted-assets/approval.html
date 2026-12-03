@@ -193,6 +193,13 @@
       white-space: pre;
     }
     .cfg-error { color: var(--danger); font-size: 12px; margin-top: 8px; }
+    .review-hint { color: var(--muted); margin-top: 4px; }
+    button.review-again {
+      padding: 2px 8px;
+      margin-left: 4px;
+      font-size: 12px;
+      font-weight: 500;
+    }
   </style>
 </head>
 <body>
@@ -258,45 +265,115 @@
       return items.join("");
     }
 
-    async function resolveReq(reqId, approved) {
-      const noteEl = document.getElementById(`note-${reqId}`);
-      const note = noteEl ? noteEl.value.trim() || null : null;
-      await invoke("approval_resolve", { req_id: reqId, approved, note });
-      await loadQueue();
+    // Decisions in flight. While one runs, a focus change (the TouchID prompt takes the focus
+    // and gives it back) must not rebuild the cards, or the answer lands in a removed card.
+    let resolving = 0;
+
+    // Under a failed decision: nothing was decided, and the item may have changed since it
+    // was shown (a changed file, a new hash), so the user reloads and reads it again.
+    const REVIEW_AGAIN_HINT = "Nothing was decided. The item may have changed since it was shown: review it again before you decide.";
+
+    function showResolveError(errEl, err, reload) {
+      errEl.replaceChildren();
+      errEl.appendChild(el("div", null, "Error: " + String(err)));
+      const hint = el("div", "review-hint", REVIEW_AGAIN_HINT + " ");
+      const again = el("button", "review-again", "Review again");
+      again.type = "button";
+      again.addEventListener("click", () => { reload(); });
+      hint.appendChild(again);
+      errEl.appendChild(hint);
+    }
+
+    // Runs one decision: the buttons stay disabled until it ends. On success `reload` shows the
+    // new list; on failure the card stays, with the error, the hint and the buttons enabled.
+    async function runDecision(buttons, errEl, call, reload) {
+      buttons.forEach((b) => { b.disabled = true; });
+      errEl.replaceChildren();
+      resolving += 1;
+      let ok = false;
+      try {
+        await call();
+        ok = true;
+      } catch (err) {
+        showResolveError(errEl, err, reload);
+        buttons.forEach((b) => { b.disabled = false; });
+      } finally {
+        resolving -= 1;
+      }
+      if (ok) await reload();
+    }
+
+    async function resolveReq(item, approved, noteEl, errEl, buttons) {
+      const note = noteEl.value.trim() || null;
+      await runDecision(
+        buttons,
+        errEl,
+        () => invoke("approval_resolve", { req_id: item.req_id, approved, note }),
+        loadQueue,
+      );
+    }
+
+    function renderQueueItem(item) {
+      const card = el("section", "card");
+      const meta = el("div", "meta");
+      const fields = [
+        ["Package", item.target_package_id],
+        ["Request", item.req_id],
+        ["Bot", item.bot_id || "user/core"],
+        ["Session", item.session_id || "n/a"],
+      ];
+      for (const [k, v] of fields) {
+        const d = el("div");
+        d.appendChild(el("strong", null, k + ": "));
+        d.appendChild(document.createTextNode(String(v ?? "")));
+        meta.appendChild(d);
+      }
+      card.appendChild(meta);
+      const rationale = el("div");
+      rationale.style.cssText = "font-size:13px;margin-bottom:8px;";
+      rationale.appendChild(el("strong", null, "Rationale: "));
+      rationale.appendChild(document.createTextNode(String(item.rationale ?? "")));
+      card.appendChild(rationale);
+      const badges = el("div", "badges");
+      badges.innerHTML = renderBadges(item.permission_delta);
+      card.appendChild(badges);
+      const diff = el("pre", "diff");
+      diff.innerHTML = renderDiff(item.diff_text);
+      card.appendChild(diff);
+      const note = el("textarea");
+      note.placeholder = "Optional reviewer note...";
+      card.appendChild(note);
+      const errEl = el("div", "cfg-error");
+      card.appendChild(errEl);
+      const actions = el("div", "actions");
+      const reject = el("button", "reject", "Reject");
+      const approve = el("button", "approve", "Approve" + (item.requires_touchid ? " (TouchID)" : ""));
+      const buttons = [reject, approve];
+      reject.addEventListener("click", () => resolveReq(item, false, note, errEl, buttons));
+      approve.addEventListener("click", () => resolveReq(item, true, note, errEl, buttons));
+      actions.appendChild(reject);
+      actions.appendChild(approve);
+      card.appendChild(actions);
+      return card;
     }
 
     async function loadQueue() {
       const root = document.getElementById("queue");
       if (!invoke) {
-        root.innerHTML = `<div class="empty">Tauri IPC bridge unavailable.</div>`;
+        root.replaceChildren(el("div", "empty", "Tauri IPC bridge unavailable."));
         return;
       }
       try {
         const items = await invoke("approval_list_pending");
         if (!items || items.length === 0) {
-          root.innerHTML = `<div class="empty">No pending package changes.</div>`;
+          root.replaceChildren(el("div", "empty", "No pending package changes."));
           return;
         }
-        root.innerHTML = items.map((item) => `
-          <section class="card">
-            <div class="meta">
-              <div><strong>Package:</strong> ${esc(item.target_package_id)}</div>
-              <div><strong>Request:</strong> ${esc(item.req_id)}</div>
-              <div><strong>Bot:</strong> ${esc(item.bot_id || "user/core")}</div>
-              <div><strong>Session:</strong> ${esc(item.session_id || "n/a")}</div>
-            </div>
-            <div style="font-size:13px;margin-bottom:8px;"><strong>Rationale:</strong> ${esc(item.rationale)}</div>
-            <div class="badges">${renderBadges(item.permission_delta)}</div>
-            <pre class="diff">${renderDiff(item.diff_text)}</pre>
-            <textarea id="note-${esc(item.req_id)}" placeholder="Optional reviewer note..."></textarea>
-            <div class="actions">
-              <button class="reject" onclick="resolveReq('${esc(item.req_id)}', false)">Reject</button>
-              <button class="approve" onclick="resolveReq('${esc(item.req_id)}', true)">Approve${item.requires_touchid ? " (TouchID)" : ""}</button>
-            </div>
-          </section>
-        `).join("");
+        root.replaceChildren(...items.map(renderQueueItem));
       } catch (err) {
-        root.innerHTML = `<div class="empty" style="color:var(--danger);">Error: ${esc(err)}</div>`;
+        const failed = el("div", "empty", "Error: " + String(err));
+        failed.style.color = "var(--danger)";
+        root.replaceChildren(failed);
       }
     }
 
@@ -308,10 +385,10 @@
     }
 
     async function resolveConfig(item, approved, noteEl, errEl, buttons) {
-      buttons.forEach((b) => { b.disabled = true; });
-      errEl.textContent = "";
-      try {
-        await invoke("config_trust_resolve", {
+      await runDecision(
+        buttons,
+        errEl,
+        () => invoke("config_trust_resolve", {
           decision: {
             kind: item.kind,
             project_id: item.project_id || null,
@@ -320,12 +397,9 @@
             approved,
             note: noteEl.value.trim() || null,
           },
-        });
-        await loadConfigTrust();
-      } catch (err) {
-        errEl.textContent = "Error: " + String(err);
-        buttons.forEach((b) => { b.disabled = false; });
-      }
+        }),
+        loadConfigTrust,
+      );
     }
 
     function renderConfigItem(item) {
@@ -396,19 +470,16 @@
     }
 
     async function resolveWorkflow(item, approved, errEl, buttons) {
-      buttons.forEach((b) => { b.disabled = true; });
-      errEl.textContent = "";
-      try {
-        await invoke("workflow_approval_resolve", {
+      await runDecision(
+        buttons,
+        errEl,
+        () => invoke("workflow_approval_resolve", {
           session_id: item.session_id,
           step_id: item.step_id,
           approved,
-        });
-        await loadWorkflowApprovals();
-      } catch (err) {
-        errEl.textContent = "Error: " + String(err);
-        buttons.forEach((b) => { b.disabled = false; });
-      }
+        }),
+        loadWorkflowApprovals,
+      );
     }
 
     function renderWorkflowItem(item) {
@@ -459,19 +530,26 @@
     }
 
     async function resolvePr(item, submit, errEl, buttons) {
-      buttons.forEach((b) => { b.disabled = true; });
-      errEl.textContent = submit ? "Submitting…" : "";
-      try {
-        const status = await invoke("upstream_pr_resolve", { request_id: item.request_id, submit });
-        if (status.state === "failed") {
-          errEl.textContent = "Not submitted: " + status.error;
-          return;
-        }
-        await loadUpstreamPrs();
-      } catch (err) {
-        errEl.textContent = "Error: " + String(err);
-        buttons.forEach((b) => { b.disabled = false; });
-      }
+      let failed = null;
+      await runDecision(
+        buttons,
+        errEl,
+        async () => {
+          if (submit) errEl.textContent = "Submitting…";
+          const status = await invoke("upstream_pr_resolve", { request_id: item.request_id, submit });
+          errEl.textContent = "";
+          if (status.state === "failed") failed = status.error;
+        },
+        async () => {
+          // The submit was tried and failed at GitHub: the request is decided, so the card
+          // stays with the reason and disabled buttons until the next reload.
+          if (failed != null) {
+            errEl.textContent = "Not submitted: " + failed;
+            return;
+          }
+          await loadUpstreamPrs();
+        },
+      );
     }
 
     function renderPrItem(item) {
@@ -536,8 +614,9 @@
       await Promise.all([loadQueue(), loadWorkflowApprovals(), loadUpstreamPrs(), loadConfigTrust()]);
     }
 
-    window.resolveReq = resolveReq;
-    window.addEventListener("focus", () => { loadAll(); });
+    window.addEventListener("focus", () => {
+      if (resolving === 0) loadAll();
+    });
     loadAll();
   </script>
 </body>
