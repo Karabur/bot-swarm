@@ -4,7 +4,20 @@
 //! Casing convention (review-3 U1): every `#[tauri::command]` takes snake_case argument names,
 //! so the keys a page sends are the Rust parameter names, byte for byte. Tauri's default would
 //! expect camelCase, and a mix of the two made most SDK calls fail with "missing key".
+//!
+//! Contract files (review-3 section 8 item 8). This test writes two files that the Skin SDK's
+//! `tests/contract.test.ts` checks the SDK and the trusted pages against:
+//!
+//! - `packages/skin-sdk/contract/host-commands.json`: every command, parsed from the
+//!   `#[tauri::command]` signatures in `src/`, with its argument names, Rust types, whether each
+//!   is optional, and the return type.
+//! - `packages/skin-sdk/contract/responses.json`: one sample result per skin-facing command,
+//!   built from the real Rust response types and serialized by serde.
+//!
+//! The test fails when a checked-in file is stale. Regenerate both with
+//! `BS_UPDATE_CONTRACT=1 cargo test -p bs-desktop --test ipc_contract`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -84,4 +97,400 @@ fn bot_save_accepts_raw_bot_toml_or_a_parsed_manifest() -> anyhow::Result<()> {
     assert!(resolve_bot_manifest_arg(None, None).is_err());
     assert!(resolve_bot_manifest_arg(Some(parsed), Some(raw.to_owned())).is_err());
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Contract files
+// ---------------------------------------------------------------------------------------------
+
+fn contract_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/skin-sdk/contract")
+}
+
+/// Compares `value` with the checked-in file, or rewrites it when `BS_UPDATE_CONTRACT=1`.
+fn check_or_update(file: &str, value: &serde_json::Value) -> anyhow::Result<()> {
+    let path = contract_dir().join(file);
+    let mut rendered = serde_json::to_string_pretty(value)?;
+    rendered.push('\n');
+    if std::env::var("BS_UPDATE_CONTRACT").is_ok_and(|v| v == "1") {
+        fs::create_dir_all(contract_dir())?;
+        fs::write(&path, rendered)?;
+        return Ok(());
+    }
+    let on_disk = fs::read_to_string(&path).unwrap_or_default();
+    let parsed: serde_json::Value = serde_json::from_str(&on_disk).unwrap_or_default();
+    assert!(
+        &parsed == value,
+        "{} is stale. The host IPC contract changed: run \
+         `BS_UPDATE_CONTRACT=1 cargo test -p bs-desktop --test ipc_contract`, then fix the \
+         Skin SDK until `npm test` passes.",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Parameters Tauri injects itself; a page never sends them.
+fn is_injected(ty: &str) -> bool {
+    [
+        "State<",
+        "AppHandle",
+        "WebviewWindow",
+        "Window",
+        "Webview",
+        "tauri::",
+    ]
+    .iter()
+    .any(|p| ty.starts_with(p))
+}
+
+/// Splits `s` on commas that are not inside `<>`, `()` or `[]`.
+fn split_top_level(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for ch in s.chars() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+    }
+    out.push(cur);
+    out.into_iter()
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+#[derive(Debug)]
+struct ParsedCommand {
+    name: String,
+    file: String,
+    args: BTreeMap<String, (String, bool)>,
+    returns: String,
+}
+
+/// Reads every `#[tauri::command]` function in `src/`.
+fn parse_commands() -> anyhow::Result<Vec<ParsedCommand>> {
+    let mut out = Vec::new();
+    for path in rust_sources() {
+        let text = fs::read_to_string(&path)?;
+        let file = path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut rest = text.as_str();
+        while let Some(pos) = rest.find("\n#[tauri::command") {
+            rest = &rest[pos + 1..];
+            let fn_pos = rest
+                .find("fn ")
+                .ok_or_else(|| anyhow::anyhow!("command attribute without fn in {file}"))?;
+            let after_fn = &rest[fn_pos + 3..];
+            let open = after_fn
+                .find('(')
+                .ok_or_else(|| anyhow::anyhow!("fn without params in {file}"))?;
+            let name = after_fn[..open].trim().to_owned();
+            // Find the matching `)` of the parameter list.
+            let mut depth = 0i32;
+            let mut close = None;
+            for (i, ch) in after_fn[open..].char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = close.ok_or_else(|| anyhow::anyhow!("unclosed params of {name}"))?;
+            let mut args = BTreeMap::new();
+            for param in split_top_level(&after_fn[open + 1..close]) {
+                let Some((arg, ty)) = param.split_once(':') else {
+                    continue;
+                };
+                let (arg, ty) = (arg.trim().trim_start_matches("mut ").to_owned(), ty.trim());
+                if is_injected(ty) {
+                    continue;
+                }
+                args.insert(arg, (ty.to_owned(), ty.starts_with("Option<")));
+            }
+            let tail = &after_fn[close + 1..];
+            let body = tail.find('{').unwrap_or(tail.len());
+            let returns = tail[..body]
+                .trim()
+                .trim_start_matches("->")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push(ParsedCommand {
+                name,
+                file: file.clone(),
+                args,
+                returns,
+            });
+            rest = &after_fn[close..];
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// Command names listed in `generate_handler![...]` in `src/lib.rs`.
+fn registered_commands() -> anyhow::Result<BTreeSet<String>> {
+    let lib = fs::read_to_string(src_dir().join("lib.rs"))?;
+    let start = lib
+        .find("generate_handler![")
+        .ok_or_else(|| anyhow::anyhow!("no generate_handler! in lib.rs"))?;
+    let block = &lib[start + "generate_handler![".len()..];
+    let end = block
+        .find(']')
+        .ok_or_else(|| anyhow::anyhow!("unclosed generate_handler!"))?;
+    Ok(block[..end]
+        .split(',')
+        .filter_map(|entry| entry.trim().rsplit("::").next().map(str::to_owned))
+        .filter(|name| !name.is_empty())
+        .collect())
+}
+
+#[test]
+fn host_command_manifest_is_current() -> anyhow::Result<()> {
+    let commands = parse_commands()?;
+    let defined: BTreeSet<String> = commands.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(
+        defined.len(),
+        commands.len(),
+        "two #[tauri::command] functions share a name"
+    );
+    assert_eq!(
+        defined,
+        registered_commands()?,
+        "every #[tauri::command] must be registered in generate_handler! and vice versa"
+    );
+
+    let mut map = serde_json::Map::new();
+    for cmd in &commands {
+        let args: serde_json::Map<String, serde_json::Value> = cmd
+            .args
+            .iter()
+            .map(|(name, (ty, optional))| {
+                (
+                    name.clone(),
+                    serde_json::json!({ "type": ty, "optional": optional }),
+                )
+            })
+            .collect();
+        map.insert(
+            cmd.name.clone(),
+            serde_json::json!({ "file": cmd.file, "args": args, "returns": cmd.returns }),
+        );
+    }
+    let manifest = serde_json::json!({
+        "_generated": "by apps/bs-desktop/tests/ipc_contract.rs; do not edit",
+        "arg_casing": "snake_case",
+        "commands": map,
+    });
+    check_or_update("host-commands.json", &manifest)
+}
+
+/// Serializes `value` the way Tauri returns it to a page.
+fn wire<T: serde::Serialize>(value: T) -> anyhow::Result<serde_json::Value> {
+    Ok(serde_json::to_value(value)?)
+}
+
+/// Deserializes a sample into the real Rust type and serializes it back, so the fixture is
+/// exactly what the host sends (defaults and renames included).
+fn roundtrip<T: serde::de::DeserializeOwned + serde::Serialize>(
+    sample: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    wire(serde_json::from_value::<T>(sample)?)
+}
+
+#[test]
+fn host_response_fixtures_are_current() -> anyhow::Result<()> {
+    use bs_desktop::ipc_commands::*;
+    use bs_proto::{BotId, ProjectId, SessionId};
+    use bs_sandbox::{MergeOutcome, WorktreeSummary};
+
+    let sid = || SessionId::new("sess_contract_1");
+    let manifest: bs_proto::BotManifest = toml::from_str(
+        "name = \"Main\"\nharness = \"claude\"\nmax_concurrent_sessions = 2\n\n\
+         [[triggers]]\nkind = \"timer\"\ncron = \"0 9 * * 1-5\"\n\
+         action = { session_prompt = \"Morning summary\" }\n",
+    )?;
+
+    let mut r = BTreeMap::new();
+    r.insert(
+        "chat_send_message",
+        wire(ChatSendResponse {
+            session_id: sid(),
+            output_text: String::new(),
+            summary: String::new(),
+            final_state: "queued".to_owned(),
+        })?,
+    );
+    r.insert(
+        "group_chat_post",
+        wire(GroupChatPostResponse {
+            msg_id: "msg_1".to_owned(),
+            woken_bots: vec![BotId::new("bot_main")],
+            woken_sessions: vec![sid()],
+            paused_for_turn_limit: false,
+            pause_banner: None,
+            consecutive_bot_turns: 1,
+        })?,
+    );
+    r.insert(
+        "session_spawn_task",
+        wire(SpawnTaskResponse { session_id: sid() })?,
+    );
+    r.insert(
+        "worktree_get_diff",
+        wire(WorktreeSummary {
+            changed_files: vec!["src/tax.rs".to_owned()],
+            porcelain_status: String::new(),
+            unified_diff: "--- a/src/tax.rs\n+++ b/src/tax.rs\n+round_half_up()\n".to_owned(),
+        })?,
+    );
+    r.insert(
+        "worktree_merge",
+        wire(WorktreeMergeView::from_merge(
+            sid(),
+            MergeOutcome::MergedCleanly {
+                commit_sha: "0123456789abcdef0123".to_owned(),
+            },
+            true,
+        ))?,
+    );
+    r.insert(
+        "worktree_discard",
+        wire(WorktreeMergeView {
+            session_id: sid(),
+            outcome: WorktreeActionOutcome::Discarded,
+            commit_sha: None,
+            conflicting_files: Vec::new(),
+            worktree_removed: true,
+            message: "Discarded: worktree and branch bs/main/fix deleted; nothing was merged."
+                .to_owned(),
+        })?,
+    );
+    r.insert(
+        "catalog_list",
+        roundtrip::<Vec<CatalogWithItems>>(serde_json::json!([{
+            "descriptor": {
+                "catalog_id": "workflows",
+                "plugin_id": "plugin-workflows",
+                "title": "Workflows",
+                "launch_schema": [{ "name": "prompt", "label": "Prompt", "kind": "prompt", "required": true }],
+            },
+            "items": [{ "id": "code-review", "title": "Code review", "inputs": [] }],
+            "load_errors": [{ "file": "broken.yaml", "reason": "missing field `name`" }],
+        }]))?,
+    );
+    r.insert(
+        "catalog_launch",
+        wire(CatalogLaunchResponse {
+            session_id: sid(),
+            status: "queued".to_owned(),
+            workflow_id: Some("code-review".to_owned()),
+        })?,
+    );
+    r.insert(
+        "bot_read_workspace",
+        wire(BotWorkspaceView {
+            bot_id: BotId::new("bot_main"),
+            project_id: Some(ProjectId::new("proj_contract")),
+            workspace_path: "/tmp/bots/main".to_owned(),
+            manifest: manifest.clone(),
+            bot_toml: toml::to_string_pretty(&manifest)?,
+            soul_md: "# Soul".to_owned(),
+            agents_md: "# Agents".to_owned(),
+            recent_memories: vec![MemoryEntryView {
+                file_name: "2026-12-01.md".to_owned(),
+                content: "Remember the tax rules".to_owned(),
+                modified_ms: Some(1),
+            }],
+        })?,
+    );
+    r.insert(
+        "bot_save_workspace",
+        wire(BotSaveResponse {
+            bot_id: BotId::new("bot_main"),
+            sha256: "0123456789abcdef0123456789abcdef".to_owned(),
+            workspace_path: "/tmp/bots/main".to_owned(),
+            pending_config_trust: false,
+        })?,
+    );
+    r.insert(
+        "project_save_manifest",
+        wire(ProjectSaveResponse {
+            project_id: ProjectId::new("proj_contract"),
+            sha256: "0123456789abcdef0123456789abcdef".to_owned(),
+            project_toml_path: "/tmp/proj/project.toml".to_owned(),
+            pending_config_trust: true,
+        })?,
+    );
+    r.insert(
+        "plugin_get_settings",
+        roundtrip::<PluginSettingsView>(serde_json::json!({
+            "plugin_id": "skin-iron-hud",
+            "schema": { "eye_idle_color": { "type": "string", "label": "Eye colour" } },
+            "values": { "eye_idle_color": "#22d3ee" },
+        }))?,
+    );
+    let skin = SkinDescriptor {
+        id: "skin-classic-dashboard".to_owned(),
+        name: "Classic Dashboard".to_owned(),
+        description: None,
+        layer: "bundled".to_owned(),
+        active: true,
+        polygon_hit_test: false,
+    };
+    r.insert("skin_list_available", wire(vec![skin.clone()])?);
+    r.insert("skin_activate", wire(skin)?);
+    r.insert(
+        "package_list_all",
+        roundtrip::<Vec<PackageInfoView>>(serde_json::json!([{
+            "id": "skin-classic-dashboard",
+            "name": "Classic Dashboard",
+            "kind": "skin",
+            "version": "0.1.0",
+            "layer": "local",
+            "upgrade_status": { "status": "up_to_date" },
+            "has_snapshots": true,
+        }]))?,
+    );
+    r.insert(
+        "package_rollback",
+        wire(PackageRollbackView {
+            package_id: "skin-classic-dashboard".to_owned(),
+            snapshot_id: "snap_contract_1".to_owned(),
+            restored_at_ms: 1,
+        })?,
+    );
+    r.insert(
+        "package_export_zip",
+        wire(PackageExportView {
+            package_id: "skin-classic-dashboard".to_owned(),
+            version: "0.1.0".to_owned(),
+            layer: "local".to_owned(),
+            out_path: None,
+            bytes_base64: Some("UEs=".to_owned()),
+            size_bytes: 2,
+        })?,
+    );
+
+    let value = serde_json::json!({
+        "_generated": "by apps/bs-desktop/tests/ipc_contract.rs; do not edit",
+        "responses": r,
+    });
+    check_or_update("responses.json", &value)
 }

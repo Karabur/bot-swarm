@@ -1,0 +1,195 @@
+{
+  "_generated": "by apps/bs-desktop/tests/ipc_contract.rs; do not edit",
+  "responses": {
+    "bot_read_workspace": {
+      "agents_md": "# Agents",
+      "bot_id": "bot_main",
+      "bot_toml": "name = \"Main\"\nharness = \"claude\"\nmax_concurrent_sessions = 2\nallowed_secrets = []\n\n[[triggers]]\nkind = \"timer\"\ncron = \"0 9 * * 1-5\"\ncatch_up = \"run_once_on_wake\"\n\n[triggers.action]\nsession_prompt = \"Morning summary\"\n",
+      "manifest": {
+        "allowed_secrets": [],
+        "harness": "claude",
+        "id": null,
+        "max_concurrent_sessions": 2,
+        "name": "Main",
+        "role": null,
+        "triggers": [
+          {
+            "action": {
+              "session_prompt": "Morning summary"
+            },
+            "catch_up": "run_once_on_wake",
+            "cron": "0 9 * * 1-5",
+            "id": null,
+            "interval_sec": null,
+            "kind": "timer"
+          }
+        ]
+      },
+      "project_id": "proj_contract",
+      "recent_memories": [
+        {
+          "content": "Remember the tax rules",
+          "file_name": "2026-12-01.md",
+          "modified_ms": 1
+        }
+      ],
+      "soul_md": "# Soul",
+      "workspace_path": "/tmp/bots/main"
+    },
+    "bot_save_workspace": {
+      "bot_id": "bot_main",
+      "pending_config_trust": false,
+      "sha256": "0123456789abcdef0123456789abcdef",
+      "workspace_path": "/tmp/bots/main"
+    },
+    "catalog_launch": {
+      "session_id": "sess_contract_1",
+      "status": "queued",
+      "workflow_id": "code-review"
+    },
+    "catalog_list": [
+      {
+        "descriptor": {
+          "catalog_id": "workflows",
+          "icon": null,
+          "launch_schema": [
+            {
+              "default": null,
+              "description": null,
+              "kind": "prompt",
+              "label": "Prompt",
+              "name": "prompt",
+              "required": true
+            }
+          ],
+          "plugin_id": "plugin-workflows",
+          "title": "Workflows"
+        },
+        "items": [
+          {
+            "description": null,
+            "id": "code-review",
+            "inputs": [],
+            "metadata": null,
+            "title": "Code review"
+          }
+        ],
+        "load_errors": [
+          {
+            "file": "broken.yaml",
+            "reason": "missing field `name`"
+          }
+        ]
+      }
+    ],
+    "chat_send_message": {
+      "final_state": "queued",
+      "output_text": "",
+      "session_id": "sess_contract_1",
+      "summary": ""
+    },
+    "group_chat_post": {
+      "consecutive_bot_turns": 1,
+      "msg_id": "msg_1",
+      "pause_banner": null,
+      "paused_for_turn_limit": false,
+      "woken_bots": [
+        "bot_main"
+      ],
+      "woken_sessions": [
+        "sess_contract_1"
+      ]
+    },
+    "package_export_zip": {
+      "bytes_base64": "UEs=",
+      "layer": "local",
+      "package_id": "skin-classic-dashboard",
+      "size_bytes": 2,
+      "version": "0.1.0"
+    },
+    "package_list_all": [
+      {
+        "has_snapshots": true,
+        "id": "skin-classic-dashboard",
+        "kind": "skin",
+        "layer": "local",
+        "name": "Classic Dashboard",
+        "upgrade_status": {
+          "status": "up_to_date"
+        },
+        "version": "0.1.0"
+      }
+    ],
+    "package_rollback": {
+      "package_id": "skin-classic-dashboard",
+      "restored_at_ms": 1,
+      "snapshot_id": "snap_contract_1"
+    },
+    "plugin_get_settings": {
+      "plugin_id": "skin-iron-hud",
+      "schema": {
+        "eye_idle_color": {
+          "default": null,
+          "description": null,
+          "label": "Eye colour",
+          "options": [],
+          "required": false,
+          "type": "string"
+        }
+      },
+      "values": {
+        "eye_idle_color": "#22d3ee"
+      }
+    },
+    "project_save_manifest": {
+      "pending_config_trust": true,
+      "project_id": "proj_contract",
+      "project_toml_path": "/tmp/proj/project.toml",
+      "sha256": "0123456789abcdef0123456789abcdef"
+    },
+    "session_spawn_task": {
+      "session_id": "sess_contract_1"
+    },
+    "skin_activate": {
+      "active": true,
+      "description": null,
+      "id": "skin-classic-dashboard",
+      "layer": "bundled",
+      "name": "Classic Dashboard",
+      "polygon_hit_test": false
+    },
+    "skin_list_available": [
+      {
+        "active": true,
+        "description": null,
+        "id": "skin-classic-dashboard",
+        "layer": "bundled",
+        "name": "Classic Dashboard",
+        "polygon_hit_test": false
+      }
+    ],
+    "worktree_discard": {
+      "commit_sha": null,
+      "conflicting_files": [],
+      "message": "Discarded: worktree and branch bs/main/fix deleted; nothing was merged.",
+      "outcome": "discarded",
+      "session_id": "sess_contract_1",
+      "worktree_removed": true
+    },
+    "worktree_get_diff": {
+      "changed_files": [
+        "src/tax.rs"
+      ],
+      "porcelain_status": "",
+      "unified_diff": "--- a/src/tax.rs\n+++ b/src/tax.rs\n+round_half_up()\n"
+    },
+    "worktree_merge": {
+      "commit_sha": "0123456789abcdef0123",
+      "conflicting_files": [],
+      "message": "Merged into HEAD at 0123456789ab",
+      "outcome": "merged",
+      "session_id": "sess_contract_1",
+      "worktree_removed": true
+    }
+  }
+}

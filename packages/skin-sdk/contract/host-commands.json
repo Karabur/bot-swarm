@@ -1,0 +1,862 @@
+{
+  "_generated": "by apps/bs-desktop/tests/ipc_contract.rs; do not edit",
+  "arg_casing": "snake_case",
+  "commands": {
+    "access_grant_add": {
+      "args": {
+        "kind": {
+          "optional": false,
+          "type": "GrantKind"
+        },
+        "scope": {
+          "optional": false,
+          "type": "GrantScope"
+        },
+        "scope_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "value": {
+          "optional": false,
+          "type": "String"
+        },
+        "write": {
+          "optional": true,
+          "type": "Option<bool>"
+        }
+      },
+      "file": "access_commands.rs",
+      "returns": "Result<AccessGrantView>"
+    },
+    "access_grant_revoke": {
+      "args": {
+        "grant_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "access_commands.rs",
+      "returns": "Result<bool>"
+    },
+    "access_resolve": {
+      "args": {
+        "approve": {
+          "optional": false,
+          "type": "bool"
+        },
+        "request_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "scope": {
+          "optional": true,
+          "type": "Option<GrantScope>"
+        }
+      },
+      "file": "access_commands.rs",
+      "returns": "Result<AccessRequestView>"
+    },
+    "access_view": {
+      "args": {},
+      "file": "access_commands.rs",
+      "returns": "Result<AccessWindowView>"
+    },
+    "approval_list_pending": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<Vec<ApprovalQueueItem>>"
+    },
+    "approval_resolve": {
+      "args": {
+        "approved": {
+          "optional": false,
+          "type": "bool"
+        },
+        "note": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "req_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<ApprovalResolution>"
+    },
+    "audit_log_query": {
+      "args": {
+        "query": {
+          "optional": true,
+          "type": "Option<AuditLogQueryInput>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<AuditLogPage>"
+    },
+    "bot_read_workspace": {
+      "args": {
+        "bot_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<BotWorkspaceView>"
+    },
+    "bot_save_workspace": {
+      "args": {
+        "agents_md": {
+          "optional": false,
+          "type": "String"
+        },
+        "bot_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "bot_toml": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "manifest": {
+          "optional": true,
+          "type": "Option<BotManifest>"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "soul_md": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<BotSaveResponse>"
+    },
+    "bot_secret_delete": {
+      "args": {
+        "name": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "access_commands.rs",
+      "returns": "Result<bool>"
+    },
+    "bot_secret_set": {
+      "args": {
+        "input": {
+          "optional": false,
+          "type": "BotSecretSetInput"
+        }
+      },
+      "file": "access_commands.rs",
+      "returns": "Result<bs_runtime::secret_admin::BotSecretView>"
+    },
+    "bot_secrets_list": {
+      "args": {},
+      "file": "access_commands.rs",
+      "returns": "Result<BotSecretsView>"
+    },
+    "catalog_launch": {
+      "args": {
+        "bot_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "catalog_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "item_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "params": {
+          "optional": true,
+          "type": "Option<serde_json::Value>"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<CatalogLaunchResponse>"
+    },
+    "catalog_list": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<Vec<CatalogWithItems>>"
+    },
+    "chat_send_message": {
+      "args": {
+        "body": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "bot_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "message": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "session_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<ChatSendResponse>"
+    },
+    "config_trust_list_pending": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<Vec<PendingConfigTrustItem>>"
+    },
+    "config_trust_resolve": {
+      "args": {
+        "decision": {
+          "optional": false,
+          "type": "ConfigTrustDecisionInput"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<ConfigTrustResolution>"
+    },
+    "extension_secret_delete": {
+      "args": {
+        "name": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "access_commands.rs",
+      "returns": "Result<bool>"
+    },
+    "extension_secret_set": {
+      "args": {
+        "name": {
+          "optional": false,
+          "type": "String"
+        },
+        "value": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "access_commands.rs",
+      "returns": "Result<()>"
+    },
+    "extension_secrets_list": {
+      "args": {},
+      "file": "access_commands.rs",
+      "returns": "Result<ExtensionSecretsView>"
+    },
+    "github_token_delete": {
+      "args": {
+        "scope": {
+          "optional": false,
+          "type": "SshKeyScope"
+        }
+      },
+      "file": "access_commands.rs",
+      "returns": "Result<bool>"
+    },
+    "github_token_set": {
+      "args": {
+        "scope": {
+          "optional": false,
+          "type": "SshKeyScope"
+        },
+        "token": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "access_commands.rs",
+      "returns": "Result<GithubTokenRow>"
+    },
+    "github_tokens_list": {
+      "args": {},
+      "file": "access_commands.rs",
+      "returns": "Result<GithubTokensView>"
+    },
+    "group_chat_post": {
+      "args": {
+        "body": {
+          "optional": false,
+          "type": "String"
+        },
+        "channel_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "reply_to_msg_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "sender_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<GroupChatPostResponse>"
+    },
+    "integrations_hook_add": {
+      "args": {
+        "connector": {
+          "optional": false,
+          "type": "String"
+        },
+        "hook_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "secret": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "integration_commands.rs",
+      "returns": "Result<IntegrationsView>"
+    },
+    "integrations_hook_remove": {
+      "args": {
+        "connector": {
+          "optional": false,
+          "type": "String"
+        },
+        "hook_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "integration_commands.rs",
+      "returns": "Result<IntegrationsView>"
+    },
+    "integrations_set_slack": {
+      "args": {
+        "enabled": {
+          "optional": false,
+          "type": "bool"
+        }
+      },
+      "file": "integration_commands.rs",
+      "returns": "Result<IntegrationsView>"
+    },
+    "integrations_set_webhooks": {
+      "args": {
+        "bind": {
+          "optional": false,
+          "type": "String"
+        },
+        "enabled": {
+          "optional": false,
+          "type": "bool"
+        },
+        "port": {
+          "optional": false,
+          "type": "u16"
+        }
+      },
+      "file": "integration_commands.rs",
+      "returns": "Result<IntegrationsView>"
+    },
+    "integrations_slack_token": {
+      "args": {
+        "token": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "integration_commands.rs",
+      "returns": "Result<IntegrationsView>"
+    },
+    "integrations_view": {
+      "args": {},
+      "file": "integration_commands.rs",
+      "returns": "Result<IntegrationsView>"
+    },
+    "package_export_zip": {
+      "args": {
+        "out_path": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "package_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<PackageExportView>"
+    },
+    "package_graduate_override": {
+      "args": {
+        "package_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
+    "package_import_git": {
+      "args": {
+        "git_ref": {
+          "optional": false,
+          "type": "String"
+        },
+        "url": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<PackageImportOutcome>"
+    },
+    "package_import_zip": {
+      "args": {
+        "bytes_base64": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "filename": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "zip_path": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<PackageImportOutcome>"
+    },
+    "package_list_all": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<Vec<PackageInfoView>>"
+    },
+    "package_rollback": {
+      "args": {
+        "package_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<PackageRollbackView>"
+    },
+    "package_submit_upstream_pr": {
+      "args": {
+        "input": {
+          "optional": false,
+          "type": "UpstreamPrSubmitInput"
+        }
+      },
+      "file": "upstream_pr_commands.rs",
+      "returns": "Result<UpstreamPrStatus>"
+    },
+    "package_upstream_pr_status": {
+      "args": {
+        "request_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "upstream_pr_commands.rs",
+      "returns": "Result<UpstreamPrStatus>"
+    },
+    "plugin_get_settings": {
+      "args": {
+        "plugin_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<PluginSettingsView>"
+    },
+    "plugin_save_settings": {
+      "args": {
+        "plugin_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "values": {
+          "optional": false,
+          "type": "BTreeMap<String, serde_json::Value>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
+    "project_save_manifest": {
+      "args": {
+        "manifest": {
+          "optional": false,
+          "type": "ProjectManifest"
+        },
+        "repo_path": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<ProjectSaveResponse>"
+    },
+    "providers_begin_sign_in": {
+      "args": {
+        "method": {
+          "optional": false,
+          "type": "String"
+        },
+        "provider": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<String>"
+    },
+    "providers_cancel": {
+      "args": {
+        "flow_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
+    "providers_open_url": {
+      "args": {
+        "url": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
+    "providers_open_window": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
+    "providers_sign_out": {
+      "args": {
+        "provider": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
+    "providers_status": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<Vec<ProviderStatus>>"
+    },
+    "providers_submit_input": {
+      "args": {
+        "flow_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "value": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
+    "sandbox_check_path": {
+      "args": {
+        "path": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "settings_commands.rs",
+      "returns": "Result<PathCheck>"
+    },
+    "sandbox_deny_add": {
+      "args": {
+        "input": {
+          "optional": false,
+          "type": "SandboxDenyInput"
+        }
+      },
+      "file": "settings_commands.rs",
+      "returns": "Result<UserDenyView>"
+    },
+    "sandbox_deny_remove": {
+      "args": {
+        "path": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "settings_commands.rs",
+      "returns": "Result<bool>"
+    },
+    "sandbox_set_cli_mode": {
+      "args": {
+        "mode": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "settings_commands.rs",
+      "returns": "Result<CliMode>"
+    },
+    "sandbox_settings_get": {
+      "args": {},
+      "file": "settings_commands.rs",
+      "returns": "Result<SandboxSettingsView>"
+    },
+    "security_settings_get": {
+      "args": {},
+      "file": "access_commands.rs",
+      "returns": "Result<SecuritySettingsView>"
+    },
+    "security_settings_set": {
+      "args": {
+        "settings": {
+          "optional": false,
+          "type": "SecuritySettings"
+        }
+      },
+      "file": "access_commands.rs",
+      "returns": "Result<SecuritySettingsView>"
+    },
+    "session_cancel": {
+      "args": {
+        "session_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
+    "session_spawn_task": {
+      "args": {
+        "bot_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "context_refs": {
+          "optional": true,
+          "type": "Option<Vec<String>>"
+        },
+        "distilled_brief": {
+          "optional": false,
+          "type": "String"
+        },
+        "isolate_worktree": {
+          "optional": true,
+          "type": "Option<bool>"
+        },
+        "origin_session_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "title": {
+          "optional": false,
+          "type": "String"
+        },
+        "workflow_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<SpawnTaskResponse>"
+    },
+    "session_steer": {
+      "args": {
+        "instruction": {
+          "optional": false,
+          "type": "String"
+        },
+        "session_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
+    "settings_open_window": {
+      "args": {},
+      "file": "settings_commands.rs",
+      "returns": "Result<()>"
+    },
+    "skin_activate": {
+      "args": {
+        "skin_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<SkinDescriptor>"
+    },
+    "skin_list_available": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<Vec<SkinDescriptor>>"
+    },
+    "skin_set_hit_regions": {
+      "args": {
+        "polygons": {
+          "optional": false,
+          "type": "Vec<Vec<[f32; 2]>>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
+    "ssh_keys_delete": {
+      "args": {
+        "scope": {
+          "optional": false,
+          "type": "SshKeyScope"
+        }
+      },
+      "file": "ssh_keys_commands.rs",
+      "returns": "Result<bool>"
+    },
+    "ssh_keys_generate": {
+      "args": {
+        "replace": {
+          "optional": true,
+          "type": "Option<bool>"
+        },
+        "scope": {
+          "optional": false,
+          "type": "SshKeyScope"
+        }
+      },
+      "file": "ssh_keys_commands.rs",
+      "returns": "Result<SshKeyRow>"
+    },
+    "ssh_keys_list": {
+      "args": {},
+      "file": "ssh_keys_commands.rs",
+      "returns": "Result<SshKeysView>"
+    },
+    "upstream_pr_resolve": {
+      "args": {
+        "request_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "submit": {
+          "optional": false,
+          "type": "bool"
+        }
+      },
+      "file": "upstream_pr_commands.rs",
+      "returns": "Result<UpstreamPrStatus>"
+    },
+    "upstream_prs_pending": {
+      "args": {},
+      "file": "upstream_pr_commands.rs",
+      "returns": "Result<Vec<UpstreamPrReview>>"
+    },
+    "user_ssh_keys_list": {
+      "args": {},
+      "file": "access_commands.rs",
+      "returns": "Result<UserSshKeysView>"
+    },
+    "workflow_approval_resolve": {
+      "args": {
+        "approved": {
+          "optional": false,
+          "type": "bool"
+        },
+        "session_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "step_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "workflow_approval_commands.rs",
+      "returns": "Result<()>"
+    },
+    "workflow_approvals_list": {
+      "args": {},
+      "file": "workflow_approval_commands.rs",
+      "returns": "Result<Vec<WorkflowApprovalItem>>"
+    },
+    "worktree_discard": {
+      "args": {
+        "session_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<WorktreeMergeView>"
+    },
+    "worktree_get_diff": {
+      "args": {
+        "session_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<WorktreeSummary>"
+    },
+    "worktree_merge": {
+      "args": {
+        "cleanup": {
+          "optional": true,
+          "type": "Option<bool>"
+        },
+        "session_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<WorktreeMergeView>"
+    },
+    "world_get_snapshot": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<WorldSnapshot>"
+    }
+  }
+}
