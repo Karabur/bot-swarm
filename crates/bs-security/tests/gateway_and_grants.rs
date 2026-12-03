@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use bs_proto::{BotId, SessionId, SessionKind};
 use bs_security::{
-    AccessRequest, Applicability, AuthScheme, BaseGrants, BrokerSpec, Ceiling, Contribution,
-    ExtensionError, ExtensionHost, ExtensionManifest, GatewayEndpoint, Grant, GrantScope, GrantSet,
-    HttpRoute, NetRule, NetworkMode, SandboxExtension, SecretOwner, SecretRef, SecurityError,
-    SecurityKernel, SessionSecurityContext, SocketFilterPolicy, SystemExtensionHost,
-    GH_EXTENSION_ID, GH_PLACEHOLDER_TOKEN, GIT_EXTENSION_ID, SECRET_KIND_GITHUB_TOKEN,
+    gh_placeholder_token, AccessRequest, Applicability, AuthScheme, BaseGrants, BrokerSpec,
+    Ceiling, Contribution, ExtensionError, ExtensionHost, ExtensionManifest, GatewayEndpoint,
+    Grant, GrantScope, GrantSet, HttpRoute, NetRule, NetworkMode, SandboxExtension, SecretOwner,
+    SecretRef, SecurityError, SecurityKernel, SessionSecurityContext, SocketFilterPolicy,
+    SystemExtensionHost, GH_EXTENSION_ID, GIT_EXTENSION_ID, SECRET_KIND_GITHUB_TOKEN,
     SECRET_KIND_GIT_HTTPS,
 };
 use tempfile::TempDir;
@@ -200,8 +200,8 @@ fn gh_and_git_route_github_through_the_gateway_and_never_hold_the_token() -> Res
 
     // `gh` gets a placeholder and the socket. The agent may connect to that socket.
     assert_eq!(
-        plan.env.get("GH_TOKEN").map(String::as_str),
-        Some(GH_PLACEHOLDER_TOKEN)
+        plan.env.get("GH_TOKEN").cloned(),
+        Some(gh_placeholder_token("sessiontoken"))
     );
     let gh_config = std::fs::read_to_string(
         PathBuf::from(plan.env.get("GH_CONFIG_DIR").cloned().unwrap_or_default())
@@ -523,6 +523,64 @@ fn proxy_mode_sends_the_network_through_the_gateway_and_grants_widen_the_plan() 
     Ok(())
 }
 
+/// Review-3 S-H4: a deny root (the Bot Swarm home) that the deny list names only in part,
+/// around the session's own paths, still refuses every grant inside or around it, and no
+/// socket directory may contain it.
+#[test]
+fn a_deny_root_refuses_grants_that_the_carved_deny_list_does_not_name() -> Result<()> {
+    let fx = fixture()?;
+    let kernel = SecurityKernel::new(TokenHost::new(SecretOwner::Bot));
+    let bs_home = fx.home.join(".bot-swarm");
+    let run = bs_home.join("run");
+    // Created after the deny list was made, so the list does not name it.
+    let other_session = run.join("s").join("othersession");
+    std::fs::create_dir_all(&other_session)?;
+    let grant = |path: &Path, write: bool| Grant {
+        what: AccessRequest::Path {
+            path: path.to_path_buf(),
+            write,
+        },
+        scope: GrantScope::Bot,
+    };
+    let mut grants = base(&fx);
+    grants.denied.push(run.join("admin.sock"));
+    grants.deny_roots = vec![bs_home.clone()];
+    grants.grants = GrantSet::new(vec![
+        grant(&run, true),
+        grant(&other_session, true),
+        grant(&fx.home, false),
+    ]);
+    let ctx = context(&fx, NetworkMode::Open, None);
+    let plan = kernel.plan_session(&ctx, grants.clone(), &|_| false)?;
+    for path in [&run, &other_session, &fx.home] {
+        assert!(
+            !plan.writable.contains(path) && !plan.readable.contains(path),
+            "a grant for {} must not be applied",
+            path.display()
+        );
+        assert!(
+            !plan.unix_socket_dirs.contains(path),
+            "{} must not become a socket directory",
+            path.display()
+        );
+    }
+    assert_eq!(
+        plan.notices
+            .iter()
+            .filter(|n| n.text.contains("is not applied"))
+            .count(),
+        3
+    );
+
+    // A workspace around the deny root is no socket directory either.
+    let mut wide = context(&fx, NetworkMode::Open, None);
+    wide.workspace_root = fx.home.clone();
+    let plan = kernel.plan_session(&wide, grants, &|_| false)?;
+    assert!(!plan.unix_socket_dirs.contains(&fx.home));
+    assert!(plan.unix_socket_dirs.contains(&fx.session_tmp));
+    Ok(())
+}
+
 /// What the fake upstream saw: request line and `Authorization` header of each request.
 type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
@@ -683,7 +741,7 @@ async fn gh_git_and_the_proxy_work_under_seatbelt_through_the_gateway() -> Resul
     );
     // The agent sees only the placeholder.
     let env = sh("echo \"$GH_TOKEN\"".to_owned()).await?;
-    assert_eq!(env.stdout.trim(), GH_PLACEHOLDER_TOKEN);
+    assert_eq!(env.stdout.trim(), gh_placeholder_token("sessiontoken"));
 
     // 2. Git over HTTPS goes to the gateway's URL door. The fake upstream is no git server,
     //    so git fails after the request; the request itself is what this test checks.

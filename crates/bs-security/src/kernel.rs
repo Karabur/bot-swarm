@@ -75,6 +75,13 @@ pub struct BaseGrants {
     pub writable: Vec<PathBuf>,
     /// Core and user deny list. Nothing can override it.
     pub denied: Vec<PathBuf>,
+    /// Whole deny entries that [`BaseGrants::denied`] lists only in part, because the session's
+    /// own paths inside them (its workspace, its sockets) must stay reachable. For example
+    /// `~/.bot-swarm`, which `denied` lists child by child around the session's own paths.
+    ///
+    /// A grant inside or around one of them is never applied, so a grant cannot open a part
+    /// that `denied` does not list (another session's sockets, a file created later).
+    pub deny_roots: Vec<PathBuf>,
     /// Environment set by the runtime (`PATH`, `HOME`, `TMPDIR`, provider settings).
     pub env: BTreeMap<String, String>,
     /// The session's private temp directory (writable).
@@ -294,6 +301,11 @@ impl SecurityKernel {
             .iter()
             .map(|p| canonicalize_best_effort(p))
             .collect();
+        let deny_roots: Vec<PathBuf> = base
+            .deny_roots
+            .iter()
+            .map(|p| canonicalize_best_effort(p))
+            .collect();
         let mut plan = SessionPlan {
             readable: base.readable.clone(),
             writable: base.writable.clone(),
@@ -323,9 +335,16 @@ impl SecurityKernel {
                 format!("connect to Core socket {}", socket.display()),
             );
         }
-        // The agent may create its own sockets where it may already write.
-        plan.unix_socket_dirs.push(base.session_tmp.clone());
-        plan.unix_socket_dirs.push(ctx.workspace_root.clone());
+        // The agent may create its own sockets where it may already write, but never in a
+        // folder around a deny root: a socket rule is not a file rule, so the deny list would
+        // not stop a connection to another session's broker there.
+        for dir in [&base.session_tmp, &ctx.workspace_root] {
+            let canonical = canonicalize_best_effort(dir);
+            if deny_roots.iter().any(|root| root.starts_with(&canonical)) {
+                continue;
+            }
+            plan.unix_socket_dirs.push(dir.clone());
+        }
         // Generated files are readable (the session temp directory is) but never writable.
         plan.write_denied.push(ctx.session_dir.clone());
         plan.host_services = HostServices::default();
@@ -365,6 +384,7 @@ impl SecurityKernel {
             let canonical = canonicalize_best_effort(&path);
             if let Some(blocked) = denied
                 .iter()
+                .chain(&deny_roots)
                 .find(|d| canonical.starts_with(d) || d.starts_with(&canonical))
             {
                 plan.notices.push(UserNotice {

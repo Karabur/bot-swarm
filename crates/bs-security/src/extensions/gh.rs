@@ -25,9 +25,17 @@ use crate::contract::{
 /// Identifier of the built-in gh extension.
 pub const GH_EXTENSION_ID: &str = "bundled.sandbox.gh";
 
-/// Value of `GH_TOKEN` inside the sandbox. `gh` needs some value to treat itself as signed in.
-/// The gateway replaces it; GitHub never sees it.
+/// Start of `GH_TOKEN` inside the sandbox. `gh` needs some value to treat itself as signed in.
+/// The gateway replaces it; GitHub never sees it. See [`gh_placeholder_token`].
 pub const GH_PLACEHOLDER_TOKEN: &str = "bot-swarm-placeholder-the-gateway-adds-the-real-token";
+
+/// The full `GH_TOKEN` of a session: [`GH_PLACEHOLDER_TOKEN`] and the session gateway token.
+///
+/// The gateway's Unix door serves a route with a stored credential only to a request that
+/// carries the session token, so `gh` sends it as the end of its own placeholder.
+pub fn gh_placeholder_token(gateway_token: &str) -> String {
+    format!("{GH_PLACEHOLDER_TOKEN}-{gateway_token}")
+}
 
 /// GitHub API hosts that get the token.
 const TOKEN_HOSTS: &[&str] = &["api.github.com", "uploads.github.com"];
@@ -139,7 +147,7 @@ impl SandboxExtension for GhExtension {
         );
         contribution
             .env
-            .insert("GH_TOKEN".to_owned(), GH_PLACEHOLDER_TOKEN.to_owned());
+            .insert("GH_TOKEN".to_owned(), gh_placeholder_token(&gateway.token));
         contribution
             .env
             .insert("GH_PROMPT_DISABLED".to_owned(), "1".to_owned());

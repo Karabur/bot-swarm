@@ -178,10 +178,27 @@ pub(crate) async fn apply_security_layer(
         extension_grants: grants.extension_requests(),
     };
     let applied_path_grants = grants.paths();
+    // The Bot Swarm home is denied as a whole. Only what the runtime itself grants this session
+    // stays reachable: its workspace, its readable and writable paths, its own socket
+    // directory (gateway, SSH agent, generated files), the Core MCP socket, and the project's
+    // git directory. A grant can never open another part of it (`deny_roots`).
+    let keep: Vec<PathBuf> = std::iter::once(request.workspace_root.clone())
+        .chain(request.extra_readable_paths.iter().cloned())
+        .chain(request.extra_writable_paths.iter().cloned())
+        .chain(std::iter::once(ctx.socket_dir.clone()))
+        .chain(ctx.trusted_git_common_dir.iter().cloned())
+        .collect();
+    request
+        .denied_paths
+        .extend(crate::config::bot_swarm_home_denies(config, &keep));
+    request
+        .deny_roots
+        .push(bs_sandbox::canonicalize_best_effort(&config.bot_swarm_home));
     let base = bs_security::BaseGrants {
         readable: std::mem::take(&mut request.extra_readable_paths),
         writable: std::mem::take(&mut request.extra_writable_paths),
-        denied: std::mem::take(&mut request.denied_paths),
+        denied: dedup_paths(std::mem::take(&mut request.denied_paths)),
+        deny_roots: dedup_paths(std::mem::take(&mut request.deny_roots)),
         env: std::mem::take(&mut request.extra_env).into_iter().collect(),
         session_tmp,
         core_sockets: config.mcp_socket_path.iter().cloned().collect(),

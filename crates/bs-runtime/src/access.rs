@@ -27,7 +27,7 @@ use bs_storage::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::sandbox_policy::{check_path, SandboxPolicyPaths};
+use crate::sandbox_policy::{check_path, core_deny_entries, SandboxPolicyPaths};
 
 /// Audit `action_kind`: a Bot or a broker asked for access.
 pub const AUDIT_ACCESS_REQUEST: &str = "access.request";
@@ -354,6 +354,17 @@ pub async fn request_access(
                 }
                 Ok(_) => {}
                 Err(err) => return denied(format!("Could not check the deny list: {err}")),
+            }
+            // A folder around a built-in denial (`~` holds `~/.ssh` and `~/.bot-swarm`) is
+            // never applied by the security layer, so do not ask the user for it.
+            if let Some(inner) = core_deny_entries(policy_paths).into_iter().find(|entry| {
+                bs_sandbox::canonicalize_best_effort(Path::new(&entry.path)).starts_with(&path)
+            }) {
+                return denied(format!(
+                    "`{}` contains the protected path {}. Ask for a folder inside it that                      does not hold protected data.",
+                    path.display(),
+                    inner.path
+                ));
             }
             AccessRequest::Path { path, write }
         }
@@ -920,6 +931,36 @@ mod tests {
         )
         .await
         .is_err());
+
+        // Review-3 S-H4: the Bot Swarm home (its run folder with the admin socket and every
+        // session's brokers) cannot be asked for, nor a folder around it.
+        let run = tmp.path().join("home").join(".bot-swarm").join("run");
+        std::fs::create_dir_all(run.join("s").join("other"))?;
+        for path in [
+            run.clone(),
+            run.join("s").join("other"),
+            run.join("admin.sock"),
+            tmp.path().join("home"),
+        ] {
+            let outcome = request_access(
+                &db,
+                None,
+                &policy,
+                &subject(true),
+                folder(&path, true),
+                "",
+                SOURCE_BOT,
+                Duration::ZERO,
+            )
+            .await;
+            assert!(
+                matches!(&outcome, AccessOutcome::Denied { reason }
+                    if reason.contains("deny list") || reason.contains("protected path")),
+                "{}: {outcome:?}",
+                path.display()
+            );
+        }
+        assert!(load_access_view(&db).await?.pending.is_empty());
 
         // A session that no user started gets no prompt.
         let data = tmp.path().join("data");

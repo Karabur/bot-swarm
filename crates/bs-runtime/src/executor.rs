@@ -781,9 +781,8 @@ async fn plan_cli(
         readable.push(dir.to_path_buf());
     }
     // The `internal-mcp-stdio` bridge (a child of the CLI) connects to the Core MCP socket.
-    if let Some(dir) = config.mcp_socket_path.as_ref().and_then(|p| p.parent()) {
-        readable.push(dir.to_path_buf());
-    }
+    // A connection needs only the socket rule the security layer adds for that one file; its
+    // folder (`run/`, with the admin socket and other sessions' brokers) stays denied.
 
     let credential: Option<CliCredential>;
     let runner: Arc<dyn AgentRunner> = if let Some(runner) = &shared.runner_override {

@@ -193,6 +193,10 @@ pub struct TurnRequest {
     pub skip_permission_prompts: bool,
     /// Additional paths explicitly denied inside sandboxed executions.
     pub denied_paths: Vec<PathBuf>,
+    /// Whole deny entries that `denied_paths` lists only in part, child by child around the
+    /// session's own paths inside them. The security layer refuses every grant inside or around
+    /// one of them.
+    pub deny_roots: Vec<PathBuf>,
     /// Extra read-only paths granted to sandboxed CLI harnesses (e.g. the CLI's install dir).
     pub extra_readable_paths: Vec<PathBuf>,
     /// Extra read/write paths granted to sandboxed CLI harnesses (e.g. `~/.claude` state).
@@ -237,6 +241,7 @@ impl TurnRequest {
             env_remove: Vec::new(),
             skip_permission_prompts: false,
             denied_paths: Vec::new(),
+            deny_roots: Vec::new(),
             extra_readable_paths: Vec::new(),
             extra_writable_paths: Vec::new(),
             write_denied_paths: Vec::new(),

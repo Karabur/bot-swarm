@@ -4,7 +4,10 @@
 //! way to the network. It has two doors:
 //!
 //! - **Unix socket.** For tools that can send plain HTTP over a socket (`gh` with
-//!   `http_unix_socket`). The `Host` header names the target.
+//!   `http_unix_socket`). The `Host` header names the target. A host whose route adds a stored
+//!   credential needs the session token here too: in `Proxy-Authorization`, or at the end of
+//!   the placeholder credential that the agent sends (`gh` sends `GH_TOKEN`, which ends with
+//!   the token). A socket path alone never proves which session is calling.
 //! - **Loopback TCP port.** Three request forms arrive there:
 //!   - `/<token>/https/<host>/<path>`: the URL form, for tools that take a base URL (git with an
 //!     `insteadOf` rule). It behaves like the Unix door.
@@ -24,9 +27,9 @@
 //! The proxy forms are open only when the session runs in proxy mode. Then every target is
 //! checked with an [`EgressAuthorizer`], which may hold the connection while the user decides.
 //!
-//! `CONNECT` also works on the Unix door, without the session token: only this session can
-//! reach that socket. `ssh` uses it (through a small `ProxyCommand` helper), because `ssh`
-//! cannot use an HTTP proxy by itself.
+//! `CONNECT` also works on the Unix door, with the session token in `Proxy-Authorization` as on
+//! the TCP door. `ssh` uses it (through a small `ProxyCommand` helper), because `ssh` cannot use
+//! an HTTP proxy by itself.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -166,7 +169,8 @@ pub struct SessionGatewayConfig {
     pub unix_socket: PathBuf,
     /// Bound loopback listener of the TCP door, if the session has one.
     pub tcp_listener: Option<std::net::TcpListener>,
-    /// Session token that guards the TCP door.
+    /// Session token that guards the TCP door, the proxy forms on both doors, and credential
+    /// routes on the Unix door.
     pub token: String,
     /// Hosts served on the Unix door and the URL form.
     pub routes: Vec<GatewayRoute>,
@@ -377,7 +381,7 @@ async fn handle(
     request: Request<Incoming>,
 ) -> Response<GatewayBody> {
     if request.method() == Method::CONNECT {
-        return proxy_connect(&state, door, request).await;
+        return proxy_connect(&state, request).await;
     }
     match door {
         Door::Unix => {
@@ -394,7 +398,7 @@ async fn handle(
                 .path_and_query()
                 .map(|pq| pq.as_str().to_owned())
                 .unwrap_or_else(|| "/".to_owned());
-            routed(&state, &host, &path, request).await
+            routed(&state, door, &host, &path, request).await
         }
         Door::Tcp => {
             if request.uri().scheme().is_some() {
@@ -417,7 +421,7 @@ async fn handle(
             }
             let path = format!("/{}", parts.next().unwrap_or_default());
             let host = host.to_owned();
-            routed(&state, &host, &path, request).await
+            routed(&state, door, &host, &path, request).await
         }
     }
 }
@@ -425,6 +429,7 @@ async fn handle(
 /// Serves a request for a routed host: checks the rules, swaps the credential, forwards.
 async fn routed(
     state: &GatewayState,
+    door: Door,
     host_header: &str,
     path_and_query: &str,
     request: Request<Incoming>,
@@ -438,6 +443,19 @@ async fn routed(
             format!("Bot Swarm gateway: the host {host} is not available to this session"),
         );
     };
+    // The URL form already carried the token. On the Unix door, a route that adds a stored
+    // credential must see it too, so another session that reaches this socket gets nothing.
+    if door == Door::Unix
+        && route.authorization.is_some()
+        && !unix_door_authorized(state, request.headers())
+    {
+        return text(
+            StatusCode::FORBIDDEN,
+            format!(
+                "Bot Swarm gateway: the request for {host} does not carry this session's token"
+            ),
+        );
+    }
     if port != 443 {
         return text(
             StatusCode::FORBIDDEN,
@@ -791,6 +809,42 @@ fn proxy_authorized(state: &GatewayState, headers: &HeaderMap) -> bool {
     constant_time_eq(password.as_bytes(), state.token.as_bytes())
 }
 
+/// The session token in a request on the Unix door: in `Proxy-Authorization`, or as the end of
+/// the credential in `Authorization` (`token X`, `Bearer X`, or the password of `Basic`).
+fn unix_door_authorized(state: &GatewayState, headers: &HeaderMap) -> bool {
+    if proxy_authorized(state, headers) {
+        return true;
+    }
+    let Some(value) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let (scheme, credential) = value.trim().split_once(' ').unwrap_or(("", value));
+    let credential = credential.trim();
+    let credential = if scheme.eq_ignore_ascii_case("basic") {
+        let Some(pair) = base64::engine::general_purpose::STANDARD
+            .decode(credential)
+            .ok()
+            .and_then(|decoded| String::from_utf8(decoded).ok())
+            .map(Zeroizing::new)
+        else {
+            return false;
+        };
+        Zeroizing::new(
+            pair.split_once(':')
+                .map(|(_, p)| p)
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    } else {
+        Zeroizing::new(credential.to_owned())
+    };
+    let token = state.token.as_bytes();
+    let bytes = credential.as_bytes();
+    !token.is_empty()
+        && bytes.len() >= token.len()
+        && constant_time_eq(&bytes[bytes.len() - token.len()..], token)
+}
+
 fn proxy_auth_required() -> Response<GatewayBody> {
     let mut response = text(
         StatusCode::PROXY_AUTHENTICATION_REQUIRED,
@@ -813,12 +867,9 @@ fn host_refused(host: &str) -> Response<GatewayBody> {
     )
 }
 
-/// Gate of both proxy forms: proxy mode on, session token right, host allowed.
-///
-/// The Unix door needs no token: the socket itself is reachable by this session only.
+/// Gate of both proxy forms on both doors: proxy mode on, session token right, host allowed.
 async fn proxy_gate(
     state: &GatewayState,
-    door: Door,
     headers: &HeaderMap,
     host: &str,
     port: u16,
@@ -829,7 +880,7 @@ async fn proxy_gate(
             "Bot Swarm gateway: this session does not use a proxy",
         )));
     };
-    if door == Door::Tcp && !proxy_authorized(state, headers) {
+    if !proxy_authorized(state, headers) {
         return Err(Box::new(proxy_auth_required()));
     }
     if !egress.authorize(host, port).await {
@@ -847,11 +898,7 @@ fn closing(mut response: Response<GatewayBody>) -> Response<GatewayBody> {
     response
 }
 
-async fn proxy_connect(
-    state: &GatewayState,
-    door: Door,
-    request: Request<Incoming>,
-) -> Response<GatewayBody> {
+async fn proxy_connect(state: &GatewayState, request: Request<Incoming>) -> Response<GatewayBody> {
     let authority = request
         .uri()
         .authority()
@@ -863,7 +910,7 @@ async fn proxy_connect(
             "Bot Swarm gateway: bad CONNECT target",
         ));
     };
-    if let Err(refusal) = proxy_gate(state, door, request.headers(), &host, port).await {
+    if let Err(refusal) = proxy_gate(state, request.headers(), &host, port).await {
         return closing(*refusal);
     }
     let target = match tokio::time::timeout(
@@ -917,7 +964,7 @@ async fn proxy_http(state: &GatewayState, request: Request<Incoming>) -> Respons
             "Bot Swarm gateway: bad proxy target",
         );
     };
-    if let Err(refusal) = proxy_gate(state, Door::Tcp, request.headers(), &host, port).await {
+    if let Err(refusal) = proxy_gate(state, request.headers(), &host, port).await {
         return *refusal;
     }
     let url = request.uri().to_string();
@@ -1198,7 +1245,7 @@ mod tests {
         let (status, body) = exchange(
             stream,
             b"GET /user?x=1 HTTP/1.1\r\nHost: api.example.test\r\n\
-              Authorization: token PLACEHOLDER\r\nConnection: close\r\n\r\n",
+              Authorization: token PLACEHOLDER-sess-token\r\nConnection: close\r\n\r\n",
         )
         .await?;
         assert_eq!(status, 200);
@@ -1207,6 +1254,83 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].path, "/user?x=1");
         assert_eq!(seen[0].authorization.as_deref(), Some("token REAL"));
+        Ok(())
+    }
+
+    /// Review-3 S-H4: another session that reaches this socket must not use its credential
+    /// routes or its proxy without the session token.
+    #[tokio::test]
+    async fn the_unix_door_needs_the_session_token_for_credentials_and_tunnels() -> Result<()> {
+        let fx = start(Some(Arc::new(AllowHosts(vec!["127.0.0.1"])))).await?;
+        for auth in [
+            "",
+            "Authorization: token PLACEHOLDER\r\n",
+            "Authorization: token PLACEHOLDER-other-token\r\n",
+            "Authorization: Basic eDp3cm9uZw==\r\n",
+        ] {
+            let stream = UnixStream::connect(fx.gateway.unix_socket()).await?;
+            let (status, body) = exchange(
+                stream,
+                format!(
+                    "GET /user HTTP/1.1\r\nHost: api.example.test\r\n{auth}Connection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+            assert_eq!(status, 403, "{auth}: {body}");
+            assert!(body.contains("token"), "{body}");
+        }
+        assert!(
+            fx.seen.lock().expect("lock").is_empty(),
+            "no request without the token reaches the upstream"
+        );
+
+        // The token as the password of a Basic credential (git's form) or in
+        // Proxy-Authorization is accepted.
+        let basic = base64::engine::general_purpose::STANDARD.encode("x-access-token:sess-token");
+        let proxy = base64::engine::general_purpose::STANDARD.encode("bot-swarm:sess-token");
+        for auth in [
+            format!("Authorization: Basic {basic}\r\n"),
+            format!("Proxy-Authorization: Basic {proxy}\r\n"),
+        ] {
+            let stream = UnixStream::connect(fx.gateway.unix_socket()).await?;
+            let (status, body) = exchange(
+                stream,
+                format!(
+                    "GET /user HTTP/1.1\r\nHost: api.example.test\r\n{auth}Connection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+            assert_eq!(status, 200, "{auth}: {body}");
+        }
+
+        // A tunnel on the Unix door needs the token as on the TCP door.
+        let upstream_addr = fx.upstream_base.trim_start_matches("http://").to_owned();
+        let stream = UnixStream::connect(fx.gateway.unix_socket()).await?;
+        let (status, _) = exchange(
+            stream,
+            format!("CONNECT {upstream_addr} HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n").as_bytes(),
+        )
+        .await?;
+        assert_eq!(status, 407);
+        let mut tunnel = UnixStream::connect(fx.gateway.unix_socket()).await?;
+        tunnel
+            .write_all(
+                format!(
+                    "CONNECT {upstream_addr} HTTP/1.1\r\nHost: {upstream_addr}\r\n\
+                     Proxy-Authorization: Basic {proxy}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut head = [0u8; 256];
+        let n = tunnel.read(&mut head).await?;
+        assert!(
+            String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&head[..n])
+        );
         Ok(())
     }
 

@@ -1042,11 +1042,19 @@ async fn step_sandbox(
         env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
     }
 
+    // The Bot Swarm home is denied except the step's own paths (as for CLI turns).
+    let keep: Vec<PathBuf> = std::iter::once(workspace_root.to_path_buf())
+        .chain(bot_workspace.map(Path::to_path_buf))
+        .chain(std::iter::once(session_tmp.clone()))
+        .collect();
+    let mut denied = scratch.denied_paths;
+    denied.extend(crate::config::bot_swarm_home_denies(config, &keep));
+
     Ok(Arc::new(StepSandbox {
         inner: shared.sandbox.clone(),
         policy_gate: Arc::clone(&shared.policy_gate),
         principal: principal.clone(),
-        denied: scratch.denied_paths,
+        denied: dedup_paths(denied),
         readable: bot_workspace.map(Path::to_path_buf).into_iter().collect(),
         writable: vec![session_tmp],
         env,

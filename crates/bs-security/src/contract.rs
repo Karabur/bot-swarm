@@ -89,15 +89,17 @@ impl NetworkMode {
 /// - a Unix socket for tools that can send plain HTTP over a socket (`gh`), and
 /// - a loopback TCP port for tools that need a URL (git over HTTPS) or a proxy.
 ///
-/// `token` is a random value for this session. It keeps other local processes out of the TCP
-/// door. It is not a vault secret: the agent of this session may know it.
+/// `token` is a random value for this session. It keeps other local processes and other
+/// sessions out of both doors: the TCP door always needs it, and the Unix door needs it for a
+/// route with a stored credential and for a `CONNECT` tunnel. It is not a vault secret: the
+/// agent of this session may know it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayEndpoint {
     /// Unix socket, inside [`SessionSecurityContext::socket_dir`].
     pub socket: PathBuf,
     /// Loopback TCP port.
     pub port: u16,
-    /// Session token for the TCP door.
+    /// Session token for both doors.
     pub token: String,
 }
 
@@ -114,6 +116,16 @@ impl GatewayEndpoint {
     /// Proxy URL for `HTTPS_PROXY` and `HTTP_PROXY`.
     pub fn proxy_url(&self) -> String {
         format!("http://bot-swarm:{}@127.0.0.1:{}", self.token, self.port)
+    }
+
+    /// `Proxy-Authorization` value that carries the session token (for a `CONNECT` on the Unix
+    /// door).
+    pub fn proxy_authorization(&self) -> String {
+        use base64::Engine as _;
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("bot-swarm:{}", self.token))
+        )
     }
 }
 

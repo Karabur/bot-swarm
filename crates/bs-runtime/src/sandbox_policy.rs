@@ -88,8 +88,12 @@ pub struct CoreDenyEntry {
 /// The built-in deny list, with a reason for each entry.
 ///
 /// Matches what [`crate::config`] puts into every CLI turn: [`SandboxSpec::default_denied_paths`],
-/// the `state.db` WAL files, `node.json`, and one denial per sibling Bot workspace. The per-run
+/// the `state.db` WAL files, `node.json`, the admin socket, one denial per sibling Bot
+/// workspace, and the rest of the Bot Swarm home except the session's own paths. The per-run
 /// nono profile directory is added by the sandbox runner itself.
+///
+/// The Bot Swarm home itself comes last, so a path under a more specific entry shows that
+/// entry's reason.
 pub fn core_deny_entries(paths: &SandboxPolicyPaths) -> Vec<CoreDenyEntry> {
     let home = paths.home_or_placeholder();
     let bs = &paths.bot_swarm_home;
@@ -108,6 +112,7 @@ pub fn core_deny_entries(paths: &SandboxPolicyPaths) -> Vec<CoreDenyEntry> {
                 "Bot Swarm database: config trust pins, audit log, and this deny list"
             }
             (_, Some("node.json")) => "This node's identity key",
+            (_, Some("run/admin.sock")) => "Admin socket of this node",
             (_, Some("bots")) => "Other Bots' workspaces (each Bot can reach only its own)",
             (Some(".ssh"), _) => "SSH private keys",
             (Some(".aws"), _) => "AWS credentials",
@@ -121,6 +126,7 @@ pub fn core_deny_entries(paths: &SandboxPolicyPaths) -> Vec<CoreDenyEntry> {
     paths_out.push(bs.join("state.db-wal"));
     paths_out.push(bs.join("state.db-shm"));
     paths_out.push(bs.join("node.json"));
+    paths_out.push(bs.join("run").join("admin.sock"));
     let bots_dir = bs.join("bots");
     let mut out: Vec<CoreDenyEntry> = dedup_paths(paths_out)
         .into_iter()
@@ -133,6 +139,12 @@ pub fn core_deny_entries(paths: &SandboxPolicyPaths) -> Vec<CoreDenyEntry> {
     out.push(CoreDenyEntry {
         path: paths.nono_profile_dir().to_string_lossy().into_owned(),
         reason: "Per-run sandbox profiles written by Bot Swarm".to_owned(),
+        per_bot: false,
+    });
+    out.push(CoreDenyEntry {
+        path: bs.to_string_lossy().into_owned(),
+        reason: "Bot Swarm's own state: other sessions' gateways and SSH agents, provider                  logins, logs. A session reaches only its own workspace and sockets here"
+            .to_owned(),
         per_bot: false,
     });
     out

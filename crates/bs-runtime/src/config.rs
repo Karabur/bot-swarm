@@ -154,12 +154,74 @@ pub(crate) fn binary_readable_paths(binary: &Path, user_home: Option<&Path>) -> 
     dedup_paths(out)
 }
 
+/// Paths inside `root` to deny so that every path in `keep` stays reachable.
+///
+/// Not every sandbox backend can deny a folder and still allow a path inside it (nono and
+/// Landlock refuse that). So a deny entry that contains a path the session needs is listed
+/// child by child: on the way from `root` down to each kept path, every other child is denied.
+/// Symbolic links are skipped, because access through a link is checked at its target. A
+/// folder that cannot be listed is denied whole (fail closed).
+///
+/// `root` and `keep` must be canonical. Children created after this call are not listed, so
+/// the caller also passes `root` to the security kernel as a deny root
+/// (`bs_security::BaseGrants::deny_roots`): no grant can then open a part of it.
+pub(crate) fn carve_deny(root: &Path, keep: &[PathBuf]) -> Vec<PathBuf> {
+    let inner: Vec<PathBuf> = keep
+        .iter()
+        .filter(|k| k.starts_with(root))
+        .cloned()
+        .collect();
+    if inner.is_empty() {
+        return vec![root.to_path_buf()];
+    }
+    if inner.iter().any(|k| k == root) {
+        return Vec::new();
+    }
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        // Nothing there yet, so nothing to deny.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => return vec![root.to_path_buf()],
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return vec![root.to_path_buf()];
+        };
+        if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            continue;
+        }
+        out.extend(carve_deny(&root.join(entry.file_name()), &inner));
+    }
+    out
+}
+
+/// The Bot Swarm home (`~/.bot-swarm`), denied as a whole except the paths in `keep` and the
+/// Core MCP socket file.
+///
+/// `keep` is what the runtime itself grants the session: its workspace, its readable and
+/// writable paths, its broker socket directory. The run directory (`run/`: the admin socket,
+/// other sessions' gateways and SSH agents) and every other part stay denied.
+pub(crate) fn bot_swarm_home_denies(config: &RuntimeConfig, keep: &[PathBuf]) -> Vec<PathBuf> {
+    let root = canonicalize_best_effort(&config.bot_swarm_home);
+    let keep: Vec<PathBuf> = keep
+        .iter()
+        .chain(config.mcp_socket_path.as_ref())
+        .map(|p| canonicalize_best_effort(p))
+        .collect();
+    carve_deny(&root, &keep)
+}
+
 /// Builds the denied-path list for a CLI sandbox.
 ///
 /// Starts from [`SandboxSpec::default_denied_paths`] (`~/.ssh`, `~/.aws`, `~/.gnupg`,
-/// `~/.config/gh`, `~/.bot-swarm/{packages,vault,state.db,bots}`) plus `state.db` WAL files and
-/// `node.json` (node identity key). The blanket `~/.bot-swarm/bots` denial is replaced by one
-/// denial per *sibling* Bot workspace so the running Bot can still read its own workspace.
+/// `~/.config/gh`, `~/.bot-swarm/{packages,vault,state.db,bots}`) plus `state.db` WAL files,
+/// `node.json` (node identity key) and the admin socket. The blanket `~/.bot-swarm/bots` denial
+/// is replaced by one denial per *sibling* Bot workspace so the running Bot can still read its
+/// own workspace.
+///
+/// These are always listed, even before they exist. The rest of the Bot Swarm home is added
+/// by [`bot_swarm_home_denies`] once the session's own paths are known.
 pub(crate) fn denied_paths_for_bot(
     config: &RuntimeConfig,
     own_bot_workspace: Option<&Path>,
@@ -182,6 +244,7 @@ pub(crate) fn denied_paths_for_bot(
     denied.push(bs_home.join("state.db-wal"));
     denied.push(bs_home.join("state.db-shm"));
     denied.push(bs_home.join("node.json"));
+    denied.push(bs_home.join("run").join("admin.sock"));
 
     let mut siblings: Vec<PathBuf> = all_bot_workspaces.to_vec();
     if let Ok(entries) = std::fs::read_dir(&bots_dir) {
@@ -241,6 +304,76 @@ mod tests {
         assert!(denied.contains(&home.join(".aws")));
         assert!(denied.contains(&home.join(".gnupg")));
         assert!(denied.contains(&bs_home.join("packages")));
+    }
+
+    /// Review-3 S-H4: the Bot Swarm home is denied as a whole; only the session's own paths
+    /// stay reachable, never `run/` with the admin socket and other sessions' brokers.
+    #[test]
+    fn bot_swarm_home_is_denied_except_the_sessions_own_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let bs = home.join(".bot-swarm");
+        let own_bot = bs.join("bots").join("main");
+        let own_socks = bs.join("run").join("s").join("mine");
+        let provider = bs.join("providers").join("claude").join("config");
+        for dir in [
+            &own_bot,
+            &own_socks,
+            &bs.join("run").join("s").join("other"),
+            &bs.join("bots").join("reviewer"),
+            &bs.join("providers").join("codex"),
+            &provider,
+            &bs.join("logs"),
+            &bs.join("vault"),
+        ] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        for file in ["run/admin.sock", "run/mcp.sock", "state.db"] {
+            std::fs::write(bs.join(file), "").expect("file");
+        }
+        std::os::unix::fs::symlink(&own_bot, bs.join("link-to-own")).expect("symlink");
+        let config = RuntimeConfig {
+            bot_swarm_home: bs.clone(),
+            user_home: Some(home.clone()),
+            mcp_socket_path: Some(bs.join("run").join("mcp.sock")),
+            bot_swarm_bin: PathBuf::from("/bin/echo"),
+            search_path: Vec::new(),
+            default_harness: DEFAULT_STANDALONE_HARNESS.to_owned(),
+            mcp_config_dir: tmp.path().join("mcp"),
+            session_tmp_root: tmp.path().join("sess"),
+        };
+        let keep = vec![own_bot.clone(), own_socks.clone(), provider.clone()];
+        let denied = bot_swarm_home_denies(&config, &keep);
+        let c = |p: &Path| canonicalize_best_effort(p);
+        for path in [
+            "run/admin.sock",
+            "run/s/other",
+            "bots/reviewer",
+            "providers/codex",
+            "logs",
+            "vault",
+            "state.db",
+        ] {
+            assert!(
+                denied.contains(&c(&bs.join(path))),
+                "{path} must be denied: {denied:?}"
+            );
+        }
+        for reachable in [&own_bot, &own_socks, &provider, &bs.join("run/mcp.sock")] {
+            let reachable = c(reachable);
+            assert!(
+                !denied
+                    .iter()
+                    .any(|d| reachable.starts_with(d) || d.starts_with(&reachable)),
+                "{} must stay reachable: {denied:?}",
+                reachable.display()
+            );
+        }
+
+        // Nothing of the session inside it: the whole home is denied.
+        assert_eq!(carve_deny(&c(&bs), &[c(&home.join("work"))]), vec![c(&bs)]);
+        // Kept as a whole: nothing to deny.
+        assert!(carve_deny(&c(&bs), &[c(&bs)]).is_empty());
     }
 
     #[test]

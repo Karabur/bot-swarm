@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
 bs-proto.workspace = true
 bs-sandbox.workspace = true
 serde.workspace = true
