@@ -198,7 +198,8 @@ base_upstream_rev = "sha256:9f86d08..." # Present when forked into packages/loca
 [window]                             # Optional (for skins)
 transparent = false
 decorations = true
-click_through_transparent = false
+click_through_transparent = false   # Clicks on transparent pixels pass through (same as polygon_hit_test)
+default_size = [1280, 820]           # Optional; same as width + height
 
 [settings.default_max_iterations]    # Rendered skin-agnostically via Skin SDK (FR-U13)
 type = "integer"

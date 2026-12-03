@@ -110,10 +110,10 @@ impl PackageSnapshotManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use crate::overlay::OverlayResolver;
     use anyhow::Result;
     use bs_storage::PluginKvRecord;
+    use std::fs;
     use tempfile::TempDir;
 
     #[tokio::test]

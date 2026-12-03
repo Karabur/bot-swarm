@@ -22,7 +22,11 @@ pub enum ExtensionKind {
 }
 
 /// Optional desktop window behavior requested by a skin package.
+///
+/// Unknown keys are refused (as in every manifest table): a typo is an error, not a
+/// silently dropped setting.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowConfig {
     #[serde(default)]
     pub transparent: bool,
@@ -42,6 +46,34 @@ pub struct WindowConfig {
     pub min_height: Option<u32>,
     #[serde(default)]
     pub title: Option<String>,
+    /// Clicks on transparent pixels go to the window below (architecture §4.2). Same effect
+    /// as `polygon_hit_test`: parsing turns that on too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub click_through_transparent: bool,
+    /// `[width, height]` of a new window. Parsing fills `width`/`height` from it; when they
+    /// are also given they must be the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_size: Option<[u32; 2]>,
+}
+
+impl WindowConfig {
+    /// Applies the aliases (`click_through_transparent`, `default_size`) and checks that they
+    /// agree with the main fields.
+    fn normalize(&mut self) -> Result<()> {
+        if self.click_through_transparent {
+            self.polygon_hit_test = true;
+        }
+        if let Some([w, h]) = self.default_size {
+            if self.width.is_some_and(|x| x != w) || self.height.is_some_and(|x| x != h) {
+                return Err(PluginError::ManifestValidation(format!(
+                    "`window.default_size` [{w}, {h}] differs from `width`/`height`"
+                )));
+            }
+            self.width = Some(w);
+            self.height = Some(h);
+        }
+        Ok(())
+    }
 }
 
 fn default_true() -> bool {
@@ -61,6 +93,7 @@ pub enum SettingFieldType {
 
 /// Schema for one configurable setting declared under `[settings.<key>]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettingFieldSchema {
     #[serde(rename = "type")]
     pub field_type: SettingFieldType,
@@ -77,7 +110,11 @@ pub struct SettingFieldSchema {
 }
 
 /// Capability allowlists declared under `[permissions]`.
+///
+/// Unknown keys are refused: a misspelled permission must fail the import, not vanish from
+/// the approval delta.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtensionPermissions {
     /// Allowed subprocess commands or patterns.
     #[serde(default)]
@@ -437,7 +474,10 @@ fn diff_lists(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
 }
 
 /// Canonical parsed representation of a package's `manifest.toml`.
+///
+/// Parsing is strict: an unknown key anywhere in the manifest is an error (review-3 P7).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtensionManifest {
     pub id: String,
     #[serde(default)]
@@ -476,8 +516,11 @@ pub struct ExtensionManifest {
 impl ExtensionManifest {
     /// Parses and validates a `manifest.toml` string.
     pub fn parse_toml(raw: &str) -> Result<Self> {
-        let manifest: Self =
+        let mut manifest: Self =
             toml::from_str(raw).map_err(|err| PluginError::ManifestParse(err.to_string()))?;
+        if let Some(window) = manifest.window.as_mut() {
+            window.normalize()?;
+        }
         manifest.validate()?;
         Ok(manifest)
     }
@@ -570,6 +613,61 @@ pub fn validate_package_id(id: &str) -> Result<()> {
 mod tests {
     use super::*;
     use anyhow::Result;
+
+    /// review-3 P7: unknown keys fail the parse instead of being dropped.
+    #[test]
+    fn unknown_manifest_keys_are_refused() {
+        let base = "id = \"p\"\nkind = \"plugin\"\nversion = \"1.0.0\"\napi_version = 1\n";
+        assert!(ExtensionManifest::parse_toml(base).is_ok());
+        for extra in [
+            "entrypoint = \"plugin.ts\"\n",
+            "[permissions]\nnetwork = [\"evil.com\"]\n",
+            "[window]\ntransparnt = true\n",
+            "[settings.a]\ntype = \"string\"\nlabl = \"A\"\n",
+        ] {
+            let raw = format!("{base}{extra}");
+            assert!(
+                matches!(
+                    ExtensionManifest::parse_toml(&raw),
+                    Err(PluginError::ManifestParse(_))
+                ),
+                "accepted: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_aliases_fill_the_main_fields() -> Result<()> {
+        let raw = "id = \"s\"\nkind = \"skin\"\nversion = \"1.0.0\"\napi_version = 1\n\
+                   [window]\nclick_through_transparent = true\ndefault_size = [300, 360]\n";
+        let window = ExtensionManifest::parse_toml(raw)?
+            .window
+            .ok_or_else(|| anyhow::anyhow!("no window"))?;
+        assert!(window.polygon_hit_test);
+        assert_eq!((window.width, window.height), (Some(300), Some(360)));
+        let clash = raw.replace("default_size", "width = 1\ndefault_size");
+        assert!(ExtensionManifest::parse_toml(&clash).is_err());
+        Ok(())
+    }
+
+    /// Every bundled manifest parses under the strict rules, and lives in a directory that
+    /// will be named by its id once installed.
+    #[test]
+    fn every_bundled_manifest_parses_strictly() -> Result<()> {
+        let bundled =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/bundled");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&bundled)? {
+            let path = entry?.path().join("manifest.toml");
+            if path.is_file() {
+                ExtensionManifest::from_file(&path)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+                seen += 1;
+            }
+        }
+        assert!(seen >= 4, "found {seen} bundled manifests");
+        Ok(())
+    }
 
     #[test]
     fn parse_valid_manifest_and_diff_permissions() -> Result<()> {
