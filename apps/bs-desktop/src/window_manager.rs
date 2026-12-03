@@ -7,7 +7,7 @@ use crate::hit_test::{
 };
 use bs_plugins::{ExtensionManifest, WindowConfig};
 use serde::Serialize;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
@@ -25,6 +25,44 @@ pub const EVENT_WORLD_DELTA: &str = "bs://world-delta";
 /// Event name emitted with a full `WorldSnapshot` when the delta stream lagged and deltas were
 /// lost; the skin replaces its world state with it (review-3 R21).
 pub const EVENT_WORLD_RESYNC: &str = "bs://world-resync";
+
+/// Skin the `"main-skin"` window loaded last (set by [`open_or_recreate_main_skin_window`]).
+static MAIN_WINDOW_SKIN: Mutex<Option<String>> = Mutex::new(None);
+
+fn loaded_main_skin() -> Option<String> {
+    MAIN_WINDOW_SKIN
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+/// `true` when the main window must load the active skin again: it shows another skin, or
+/// none is known.
+pub fn main_window_needs_reload(loaded_skin: Option<&str>, active_skin: &str) -> bool {
+    loaded_skin != Some(active_skin)
+}
+
+/// Brings the main window back as the user left it: tray *Show* and the Dock icon
+/// (review-3 U19). It keeps the size, position and page (drafts, drawers, scroll) and only
+/// loads the skin again when the active skin changed since the window loaded it, or creates
+/// the window when there is none.
+pub fn show_main_window(app: &AppHandle) -> Result<()> {
+    let Some(state) = app.try_state::<crate::state::DesktopHostState>() else {
+        return Ok(());
+    };
+    let active = state.active_skin_id();
+    if let Some(existing) = app.get_webview_window(crate::ipc_commands::MAIN_SKIN_WINDOW_LABEL) {
+        if !main_window_needs_reload(loaded_main_skin().as_deref(), &active) {
+            let _ = existing.unminimize();
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            clamp_main_window_if_needed(&existing);
+            return Ok(());
+        }
+    }
+    let manifest = state.resolve_skin_manifest(&active).ok().flatten();
+    open_or_recreate_main_skin_window(app, manifest.as_ref(), &state.hit_test_state, None)
+}
 
 /// Logical work-area bounds of an active display monitor.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -358,6 +396,12 @@ pub fn open_or_recreate_main_skin_window(
         .unwrap_or_else(|| "Bot Swarm".to_owned());
     let width = f64::from(win_cfg.width.unwrap_or(1180));
     let height = f64::from(win_cfg.height.unwrap_or(780));
+    // `skin://active/` serves the active skin: that is what the window shows after this call.
+    let loading_skin = manifest.map(|m| m.id.clone()).or_else(|| {
+        app.try_state::<crate::state::DesktopHostState>()
+            .map(|state| state.active_skin_id())
+    });
+    *MAIN_WINDOW_SKIN.lock().unwrap_or_else(|p| p.into_inner()) = loading_skin;
 
     {
         let mut guard = hit_test_state
@@ -413,6 +457,14 @@ pub fn open_or_recreate_main_skin_window(
 
 #[cfg(test)]
 mod tests {
+    use super::main_window_needs_reload;
+
+    #[test]
+    fn show_reloads_only_for_another_skin() {
+        assert!(!main_window_needs_reload(Some("skin.a"), "skin.a"));
+        assert!(main_window_needs_reload(Some("skin.a"), "skin.b"));
+        assert!(main_window_needs_reload(None, "skin.a"));
+    }
 
     #[test]
     fn idle_time_query_returns_a_sane_value() {

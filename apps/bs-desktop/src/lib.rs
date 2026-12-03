@@ -583,12 +583,21 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             Ok(())
         })
         .build(tauri::generate_context!())?
-        .run(|_app, event| {
+        .run(|_app, event| match event {
             // Every exit path (Quit, restart to update, the app menu) ends here. Quit already
             // drained; this kills any agent process group that is still alive.
-            if let tauri::RunEvent::Exit = event {
+            tauri::RunEvent::Exit => {
                 bs_sandbox::kill_all_process_groups();
             }
+            // A click on the Dock icon brings back the closed (hidden) main window, as it was
+            // (review-3 U19).
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => {
+                if let Err(err) = window_manager::show_main_window(_app) {
+                    tracing::warn!(error = %err, "could not show the main window on reopen");
+                }
+            }
+            _ => {}
         });
 
     Ok(())

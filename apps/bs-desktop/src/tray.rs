@@ -11,7 +11,7 @@ use crate::trusted_ui::providers_window::open_or_focus_providers_window;
 use crate::trusted_ui::settings_window::open_or_focus_settings_window;
 use crate::trusted_ui::ssh_keys_window::open_or_focus_ssh_keys_window;
 use crate::trusted_ui::TRUSTED_WINDOW_AUDIT;
-use crate::window_manager::open_or_recreate_main_skin_window;
+use crate::window_manager::{open_or_recreate_main_skin_window, show_main_window};
 use bs_plugins::{ExtensionKind, OverlayResolver};
 use bs_proto::{BotState, SessionId, SessionKind, SessionState, WorldSnapshot};
 use std::fs;
@@ -470,10 +470,9 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
 
     let state = app.state::<DesktopHostState>();
     if menu_id == MENU_ID_SHOW {
-        let active_id = state.active_skin_id();
-        let manifest = state.resolve_skin_manifest(&active_id).ok().flatten();
-        let _ =
-            open_or_recreate_main_skin_window(app, manifest.as_ref(), &state.hit_test_state, None);
+        if let Err(err) = show_main_window(app) {
+            tracing::warn!(error = %err, "could not show the main window");
+        }
         return;
     }
 
