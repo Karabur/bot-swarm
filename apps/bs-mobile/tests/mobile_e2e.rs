@@ -54,7 +54,7 @@ async fn pair_mobile_with_headless(
     client: &MobilePeerClient,
     now_ms: i64,
 ) -> Result<PairedPeerRecord> {
-    let ticket = runtime.issue_pairing_ticket("127.0.0.1", 9443);
+    let ticket = runtime.issue_pairing_ticket("127.0.0.1", 9443, PeerRole::AdminClient);
     let uri = ticket.to_uri();
 
     let (srv_stream, cli_stream) = tokio::io::duplex(65536);

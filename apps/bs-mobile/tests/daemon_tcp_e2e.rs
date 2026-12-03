@@ -191,7 +191,13 @@ async fn shipped_daemon_listener_serves_mobile_pairing_ws_rpc_tasks_and_merges()
 
     // 2. Pairing requires a ticket the daemon actually issued.
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let forged = PairingTicket::generate("127.0.0.1", addr.port(), runtime.identity(), now_ms);
+    let forged = PairingTicket::generate(
+        "127.0.0.1",
+        addr.port(),
+        PeerRole::AdminClient,
+        runtime.identity(),
+        now_ms,
+    );
     assert!(
         client.pair_with_uri(&forged.to_uri()).await.is_err(),
         "a ticket the daemon never issued must not pair"
@@ -224,7 +230,7 @@ async fn shipped_daemon_listener_serves_mobile_pairing_ws_rpc_tasks_and_merges()
 
     // 3. Pair over TCP with a real ticket; it is single-use.
     let uri = runtime
-        .issue_pairing_ticket("127.0.0.1", addr.port())
+        .issue_pairing_ticket("127.0.0.1", addr.port(), PeerRole::AdminClient)
         .to_uri();
     let paired = client.pair_with_uri(&uri).await?;
     assert_eq!(paired.peer_id, node_id);

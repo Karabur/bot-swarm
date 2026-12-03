@@ -262,6 +262,7 @@ net = ["api.example.com"]
             &AdminRequest::Pair {
                 host: "100.64.0.42".to_owned(),
                 port: 9443,
+                role: PeerRole::AdminClient,
             },
         )
         .await?;
@@ -269,6 +270,7 @@ net = ["api.example.com"]
         match pair_resp {
             AdminResponse::Pair { uri, banner, .. } => {
                 assert!(uri.starts_with("bspair://100.64.0.42:9443?fp="));
+                assert!(uri.ends_with("&role=admin_client"), "{uri}");
                 assert!(banner.contains(&uri));
                 assert!(banner.contains('█'), "banner holds a block QR code");
             }

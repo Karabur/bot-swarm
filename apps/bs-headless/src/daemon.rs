@@ -716,10 +716,10 @@ impl HeadlessNodeRuntime {
         self.paused.load(Ordering::SeqCst)
     }
 
-    /// Issues and registers a 5-minute single-use [`PairingTicket`].
-    pub fn issue_pairing_ticket(&self, host: &str, port: u16) -> PairingTicket {
+    /// Issues and registers a 5-minute single-use [`PairingTicket`] that pairs a device as `role`.
+    pub fn issue_pairing_ticket(&self, host: &str, port: u16, role: PeerRole) -> PairingTicket {
         self.ticket_store
-            .issue(host, port, &self.identity, current_unix_ms())
+            .issue(host, port, role, &self.identity, current_unix_ms())
     }
 
     /// Collects a point-in-time [`NodeStatusReport`] for CLI and admin IPC callers.

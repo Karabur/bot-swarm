@@ -47,6 +47,11 @@ issued, that is less than 5 minutes old, and that was not used before.
 
    The command asks the running daemon for the ticket over the admin socket. If the daemon is
    not running, the command fails: only the running daemon can accept its tickets.
+
+   `--role` goes into the ticket. The node records that role for the device, not the role the
+   device claims: a phone needs `admin-client`, another node needs `peer-node`. A device of the
+   other role cannot use the ticket. Pairing never replaces a paired peer: a device that reuses
+   a paired node id or certificate with a different key is refused.
 3. Scan the printed `bspair://` URI in the mobile app, or paste it.
 
 ## Remote tasks and merges

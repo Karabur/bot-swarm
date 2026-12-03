@@ -115,6 +115,77 @@ impl PairedPeersStore {
         Ok(())
     }
 
+    /// Persists a newly paired peer without ever replacing a different trusted peer.
+    ///
+    /// Fails with [`FederationError::PeerConflict`] if `record.peer_id` is already paired with a
+    /// different key, certificate or role, or if another peer already uses its certificate.
+    /// Re-pairing the identical device only refreshes `last_endpoint` and `paired_at_ms`. Check and
+    /// insert run in one write transaction, so concurrent pairings cannot race past the check.
+    pub async fn insert_new_peer(&self, record: &PairedPeerRecord) -> Result<()> {
+        self.ensure_table().await?;
+        let peer_id = record.peer_id.as_str().to_owned();
+        let role = record.role.as_str().to_owned();
+        let pubkey = record.ed25519_pubkey_hex.to_ascii_lowercase();
+        let cert_fp = record.cert_sha256_hex.to_ascii_lowercase();
+        let last_endpoint = record.last_endpoint.clone();
+        let paired_at_ms = record.paired_at_ms;
+
+        let conflict = self
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let existing: Vec<(String, String, String, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT peer_id, role, ed25519_pubkey_hex, cert_sha256_hex
+                         FROM paired_peers
+                         WHERE peer_id = ?1 OR cert_sha256_hex = ?2",
+                    )?;
+                    let rows = stmt.query_map((&peer_id, &cert_fp), |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?;
+                    rows.collect::<std::result::Result<_, _>>()?
+                };
+                for (ex_id, ex_role, ex_key, ex_fp) in &existing {
+                    if ex_id != &peer_id {
+                        return Ok(Some(format!(
+                            "certificate {cert_fp} is already pinned for peer `{ex_id}`"
+                        )));
+                    }
+                    if ex_role != &role
+                        || !ex_key.eq_ignore_ascii_case(&pubkey)
+                        || !ex_fp.eq_ignore_ascii_case(&cert_fp)
+                    {
+                        return Ok(Some(format!(
+                            "peer `{peer_id}` is already paired with a different key or role; \
+                             unpair it first"
+                        )));
+                    }
+                }
+                if existing.is_empty() {
+                    tx.execute(
+                        "INSERT INTO paired_peers (
+                            peer_id, role, ed25519_pubkey_hex, cert_sha256_hex, last_endpoint, paired_at_ms
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        (&peer_id, &role, &pubkey, &cert_fp, &last_endpoint, paired_at_ms),
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE paired_peers
+                         SET last_endpoint = COALESCE(?2, last_endpoint), paired_at_ms = ?3
+                         WHERE peer_id = ?1",
+                        (&peer_id, &last_endpoint, paired_at_ms),
+                    )?;
+                }
+                tx.commit()?;
+                Ok(None)
+            })
+            .await?;
+        match conflict {
+            Some(reason) => Err(FederationError::PeerConflict(reason)),
+            None => Ok(()),
+        }
+    }
+
     /// Fetches a paired peer by `peer_id`.
     pub async fn get_peer(&self, peer_id: &NodeId) -> Result<Option<PairedPeerRecord>> {
         self.ensure_table().await?;
@@ -271,12 +342,17 @@ fn row_tuple_to_record(
     })
 }
 
-/// Short-lived, single-use pairing ticket (`bspair://<host>:<port>?fp=...&secret=...&exp=...`).
+/// Short-lived, single-use pairing ticket
+/// (`bspair://<host>:<port>?fp=...&secret=...&exp=...&role=...`).
+///
+/// `role` is the role the issuing node grants the device that redeems the ticket. The node
+/// records that role, never the one the device claims for itself.
 #[derive(Clone)]
 pub struct PairingTicket {
     pub host: String,
     pub port: u16,
     pub cert_sha256: String,
+    pub role: PeerRole,
     pub secret: Zeroizing<[u8; 32]>,
     pub expires_at_ms: i64,
 }
@@ -287,6 +363,7 @@ impl std::fmt::Debug for PairingTicket {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("cert_sha256", &self.cert_sha256)
+            .field("role", &self.role)
             .field("expires_at_ms", &self.expires_at_ms)
             .field("secret", &"[REDACTED]")
             .finish()
@@ -294,20 +371,23 @@ impl std::fmt::Debug for PairingTicket {
 }
 
 impl PairingTicket {
-    /// Generates a fresh single-use pairing ticket with the default 5-minute TTL.
+    /// Generates a fresh single-use pairing ticket for a device of `role`, with the default
+    /// 5-minute TTL.
     pub fn generate(
         host: impl Into<String>,
         port: u16,
+        role: PeerRole,
         identity: &DeviceIdentity,
         now_ms: i64,
     ) -> Self {
-        Self::with_ttl(host, port, identity, now_ms, PAIRING_TTL_MS)
+        Self::with_ttl(host, port, role, identity, now_ms, PAIRING_TTL_MS)
     }
 
     /// Generates a fresh single-use pairing ticket with a custom TTL in milliseconds.
     pub fn with_ttl(
         host: impl Into<String>,
         port: u16,
+        role: PeerRole,
         identity: &DeviceIdentity,
         now_ms: i64,
         ttl_ms: i64,
@@ -318,6 +398,7 @@ impl PairingTicket {
             host: host.into(),
             port,
             cert_sha256: identity.cert_sha256_hex().to_owned(),
+            role,
             secret,
             expires_at_ms: now_ms.saturating_add(ttl_ms),
         }
@@ -328,7 +409,8 @@ impl PairingTicket {
         now_ms > self.expires_at_ms
     }
 
-    /// Encodes the ticket as a `bspair://<host>:<port>?fp=<cert_sha256>&secret=<base64url>&exp=<unix_ms>` URI.
+    /// Encodes the ticket as a
+    /// `bspair://<host>:<port>?fp=<cert_sha256>&secret=<base64url>&exp=<unix_ms>&role=<role>` URI.
     pub fn to_uri(&self) -> String {
         let secret_b64 = URL_SAFE_NO_PAD.encode(self.secret.as_ref());
         let formatted_host = if self.host.contains(':') && !self.host.starts_with('[') {
@@ -337,8 +419,8 @@ impl PairingTicket {
             self.host.clone()
         };
         format!(
-            "bspair://{formatted_host}:{}?fp={}&secret={secret_b64}&exp={}",
-            self.port, self.cert_sha256, self.expires_at_ms
+            "bspair://{formatted_host}:{}?fp={}&secret={secret_b64}&exp={}&role={}",
+            self.port, self.cert_sha256, self.expires_at_ms, self.role
         )
     }
 
@@ -366,6 +448,7 @@ impl PairingTicket {
         let mut fp: Option<String> = None;
         let mut secret_b64: Option<String> = None;
         let mut exp: Option<i64> = None;
+        let mut role: Option<PeerRole> = None;
 
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
@@ -376,6 +459,11 @@ impl PairingTicket {
                         FederationError::InvalidPairingTicket("invalid exp timestamp".to_owned())
                     })?;
                     exp = Some(ts);
+                }
+                "role" => {
+                    role = Some(v.parse::<PeerRole>().map_err(|_| {
+                        FederationError::InvalidPairingTicket(format!("invalid role `{v}`"))
+                    })?);
                 }
                 _ => {}
             }
@@ -399,11 +487,14 @@ impl PairingTicket {
 
         let expires_at_ms =
             exp.ok_or_else(|| FederationError::InvalidPairingTicket("missing exp".to_owned()))?;
+        let role =
+            role.ok_or_else(|| FederationError::InvalidPairingTicket("missing role".to_owned()))?;
 
         Ok(Self {
             host,
             port,
             cert_sha256,
+            role,
             secret: Zeroizing::new(secret_arr),
             expires_at_ms,
         })
@@ -425,6 +516,7 @@ impl PairingTicket {
         lines.push("Scan the code, or paste this URI into the pairing screen:".to_owned());
         lines.push(format!("URI: {uri}"));
         lines.push(format!("FP : {}", self.cert_sha256));
+        lines.push(format!("FOR: {}", self.role));
         lines.push(format!("EXP: {}", self.expires_at_ms));
         lines.join("\n")
     }
@@ -470,15 +562,16 @@ impl PairingTicketStore {
         });
     }
 
-    /// Generates and registers a new 5-minute single-use [`PairingTicket`].
+    /// Generates and registers a new 5-minute single-use [`PairingTicket`] for a device of `role`.
     pub fn issue(
         &self,
         host: impl Into<String>,
         port: u16,
+        role: PeerRole,
         identity: &DeviceIdentity,
         now_ms: i64,
     ) -> PairingTicket {
-        let ticket = PairingTicket::generate(host, port, identity, now_ms);
+        let ticket = PairingTicket::generate(host, port, role, identity, now_ms);
         self.register(ticket.clone());
         ticket
     }
@@ -688,6 +781,31 @@ where
         )
     })?;
 
+    // The ticket, not the device, decides the role; a device of another role cannot redeem it.
+    if hello.role != consumed_ticket.role {
+        return Err(FederationError::PairingVerificationFailed(format!(
+            "ticket is for a `{}` device, but the device is `{}`",
+            consumed_ticket.role, hello.role
+        )));
+    }
+    if &hello.peer_id == identity.peer_id() {
+        return Err(FederationError::PeerConflict(format!(
+            "device claims this node's own id `{}`",
+            hello.peer_id
+        )));
+    }
+    let record = PairedPeerRecord {
+        peer_id: hello.peer_id,
+        role: consumed_ticket.role,
+        ed25519_pubkey_hex: hello.ed25519_pubkey_hex.to_ascii_lowercase(),
+        cert_sha256_hex: actual_fp,
+        last_endpoint: remote_endpoint,
+        paired_at_ms: now_ms,
+    };
+    // Persist before confirming, so the device never believes it paired when the node refused
+    // (an id or certificate collision with an existing peer).
+    peers.insert_new_peer(&record).await?;
+
     let server_mac_input = build_pairing_mac_input(
         &exporter,
         b"server-pair",
@@ -710,16 +828,6 @@ where
     };
     write_pairing_frame(tls_stream, &accept).await?;
     tls_stream.shutdown().await?;
-
-    let record = PairedPeerRecord {
-        peer_id: hello.peer_id,
-        role: hello.role,
-        ed25519_pubkey_hex: hello.ed25519_pubkey_hex.to_ascii_lowercase(),
-        cert_sha256_hex: actual_fp,
-        last_endpoint: remote_endpoint,
-        paired_at_ms: now_ms,
-    };
-    peers.upsert_peer(&record).await?;
     Ok(record)
 }
 
@@ -761,6 +869,13 @@ where
 {
     if ticket.is_expired(now_ms) {
         return Err(FederationError::PairingTicketExpired);
+    }
+    if ticket.role != client_identity.role() {
+        return Err(FederationError::InvalidPairingTicket(format!(
+            "ticket is for a `{}` device, but this device is `{}`",
+            ticket.role,
+            client_identity.role()
+        )));
     }
 
     ensure_rustls_crypto_provider();
@@ -910,7 +1025,7 @@ where
 {
     let record =
         client_complete_pairing_raw_at(stream, identity, ticket, remote_endpoint, now_ms).await?;
-    peers.upsert_peer(&record).await?;
+    peers.insert_new_peer(&record).await?;
     Ok(record)
 }
 
@@ -1106,7 +1221,8 @@ mod tests {
     fn pairing_ticket_uri_round_trip_and_banner() -> Result<()> {
         let id = DeviceIdentity::generate(NodeId::new("node_alpha"), PeerRole::PeerNode)?;
         let now_ms = 1_764_470_000_000;
-        let ticket = PairingTicket::generate("192.168.1.25", 9443, &id, now_ms);
+        let ticket =
+            PairingTicket::generate("192.168.1.25", 9443, PeerRole::AdminClient, &id, now_ms);
 
         let uri = ticket.to_uri();
         assert!(uri.starts_with("bspair://192.168.1.25:9443?fp="));
@@ -1119,6 +1235,10 @@ mod tests {
         assert_eq!(parsed.cert_sha256, ticket.cert_sha256);
         assert_eq!(parsed.secret.as_ref(), ticket.secret.as_ref());
         assert_eq!(parsed.expires_at_ms, ticket.expires_at_ms);
+        assert_eq!(parsed.role, PeerRole::AdminClient);
+        assert!(uri.ends_with("&role=admin_client"));
+        let no_role = uri.replace("&role=admin_client", "");
+        assert!(PairingTicket::from_uri(&no_role).is_err());
         assert!(!parsed.is_expired(now_ms + PAIRING_TTL_MS));
         assert!(parsed.is_expired(now_ms + PAIRING_TTL_MS + 1));
 
@@ -1142,7 +1262,7 @@ mod tests {
 
         let now_ms = 1_764_470_000_000;
         let store = PairingTicketStore::new();
-        let ticket = store.issue("127.0.0.1", 9443, &server_id, now_ms);
+        let ticket = store.issue("127.0.0.1", 9443, PeerRole::AdminClient, &server_id, now_ms);
         assert_eq!(store.active_count(now_ms), 1);
 
         // 1. Expired ticket fails on client immediately.
@@ -1202,6 +1322,118 @@ mod tests {
             Err(FederationError::PairingTicketUnavailable)
         ));
         assert!(cli_replay.is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "server")]
+    async fn pair_once(
+        server_id: &DeviceIdentity,
+        store: &PairingTicketStore,
+        server_peers: &PairedPeersStore,
+        client_id: &DeviceIdentity,
+        ticket: &PairingTicket,
+        now_ms: i64,
+    ) -> (
+        crate::error::Result<PairedPeerRecord>,
+        crate::error::Result<PairedPeerRecord>,
+    ) {
+        let client_peers = PairedPeersStore::new(
+            StorageDb::open_in_memory()
+                .await
+                .expect("in-memory client db"),
+        );
+        let (s, c) = tokio::io::duplex(65536);
+        let (srv, cli) = tokio::join!(
+            server_accept_pairing_at(s, server_id, store, server_peers, None, now_ms),
+            client_complete_pairing_at(c, client_id, ticket, &client_peers, None, now_ms)
+        );
+        (srv, cli)
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn ticket_role_decides_and_collisions_are_rejected() -> Result<()> {
+        let server_id = DeviceIdentity::generate(NodeId::new("node_server"), PeerRole::PeerNode)?;
+        let server_peers = PairedPeersStore::new(StorageDb::open_in_memory().await?);
+        let store = PairingTicketStore::new();
+        let now_ms = 1_764_470_000_000;
+
+        // A worker node cannot redeem a ticket minted for an admin client (and claim admin).
+        let worker = DeviceIdentity::generate(NodeId::new("node_worker"), PeerRole::PeerNode)?;
+        let admin_ticket =
+            store.issue("127.0.0.1", 9443, PeerRole::AdminClient, &server_id, now_ms);
+        let (srv, cli) = pair_once(
+            &server_id,
+            &store,
+            &server_peers,
+            &worker,
+            &admin_ticket,
+            now_ms,
+        )
+        .await;
+        assert!(matches!(cli, Err(FederationError::InvalidPairingTicket(_))));
+        drop(srv);
+        assert!(server_peers.list_peers().await?.is_empty());
+
+        // A device that lies about its role in the ceremony is refused by the server too.
+        let mut forged = admin_ticket.clone();
+        forged.role = PeerRole::PeerNode;
+        let (srv, _cli) =
+            pair_once(&server_id, &store, &server_peers, &worker, &forged, now_ms).await;
+        assert!(matches!(
+            srv,
+            Err(FederationError::PairingVerificationFailed(_))
+        ));
+        assert!(server_peers.list_peers().await?.is_empty());
+
+        // The legitimate admin client pairs with the ticket's role.
+        let admin = DeviceIdentity::generate(NodeId::new("client_admin"), PeerRole::AdminClient)?;
+        let ticket = store.issue("127.0.0.1", 9443, PeerRole::AdminClient, &server_id, now_ms);
+        let (srv, cli) =
+            pair_once(&server_id, &store, &server_peers, &admin, &ticket, now_ms).await;
+        assert_eq!(srv?.role, PeerRole::AdminClient);
+        cli?;
+
+        // Re-pairing the identical device is allowed (no key change).
+        let ticket = store.issue("127.0.0.1", 9443, PeerRole::AdminClient, &server_id, now_ms);
+        let (srv, _) = pair_once(&server_id, &store, &server_peers, &admin, &ticket, now_ms).await;
+        srv?;
+
+        // A new key claiming the same NodeId must not replace the trusted peer.
+        let impostor =
+            DeviceIdentity::generate(NodeId::new("client_admin"), PeerRole::AdminClient)?;
+        let ticket = store.issue("127.0.0.1", 9443, PeerRole::AdminClient, &server_id, now_ms);
+        let (srv, cli) = pair_once(
+            &server_id,
+            &store,
+            &server_peers,
+            &impostor,
+            &ticket,
+            now_ms,
+        )
+        .await;
+        assert!(matches!(srv, Err(FederationError::PeerConflict(_))));
+        assert!(cli.is_err(), "the device must not believe it paired");
+        let kept = server_peers
+            .get_peer(&NodeId::new("client_admin"))
+            .await?
+            .expect("original peer kept");
+        assert_eq!(kept.cert_sha256_hex, admin.cert_sha256_hex());
+
+        // A device cannot claim the server's own NodeId.
+        let mirror = DeviceIdentity::generate(NodeId::new("node_server"), PeerRole::PeerNode)?;
+        let ticket = store.issue("127.0.0.1", 9443, PeerRole::PeerNode, &server_id, now_ms);
+        let (srv, _) = pair_once(&server_id, &store, &server_peers, &mirror, &ticket, now_ms).await;
+        assert!(matches!(srv, Err(FederationError::PeerConflict(_))));
+
+        // The store refuses a second NodeId for an already pinned certificate.
+        let mut dup_cert = kept.clone();
+        dup_cert.peer_id = NodeId::new("client_other");
+        assert!(matches!(
+            server_peers.insert_new_peer(&dup_cert).await,
+            Err(FederationError::PeerConflict(_))
+        ));
+        assert_eq!(server_peers.list_peers().await?.len(), 1);
         Ok(())
     }
 }

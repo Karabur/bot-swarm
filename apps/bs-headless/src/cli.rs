@@ -321,7 +321,14 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
 
             // Tickets live in the running daemon's memory (single-use, 5 min TTL), so only the
             // running daemon can mint one that its federation listener will accept.
-            let resp = query_admin_uds(&sock_path, &AdminRequest::Pair { host, port })
+            let resp = query_admin_uds(
+                &sock_path,
+                &AdminRequest::Pair {
+                    host,
+                    port,
+                    role: intended_role,
+                },
+            )
                 .await
                 .with_context(|| {
                     format!(
@@ -331,7 +338,7 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
                 })?;
             match resp {
                 AdminResponse::Pair { banner, .. } => {
-                    println!("Expected peer role: {intended_role}");
+                    println!("This ticket pairs a device as: {intended_role}");
                     println!("{banner}");
                     Ok(())
                 }

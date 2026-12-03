@@ -96,6 +96,10 @@ pub enum FederationError {
     #[error("peer identity mismatch: {0}")]
     IdentityMismatch(String),
 
+    /// Pairing would replace or shadow an already trusted peer (same id or same certificate).
+    #[error("pairing conflict: {0}")]
+    PeerConflict(String),
+
     /// A paired peer called an RPC that its pinned role does not allow.
     #[error("peer `{peer_id}` with role `{role}` may not call `{method}`")]
     UnauthorizedRpc {

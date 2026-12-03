@@ -1314,7 +1314,7 @@ mod tests {
         let reg_b = Arc::new(PairedPeersRegistry::load_from_store(store_b.clone()).await?);
         let tickets = PairingTicketStore::new();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let ticket = tickets.issue("127.0.0.1", 9443, &id_b, now_ms);
+        let ticket = tickets.issue("127.0.0.1", 9443, PeerRole::PeerNode, &id_b, now_ms);
 
         // Unpaired framed client is rejected on the shared port.
         let (s0, c0) = tokio::io::duplex(65536);
@@ -1386,7 +1386,7 @@ mod tests {
         let store_c =
             PairedPeersStore::new(StorageDb::open_and_migrate(dir_c.path().join("c.db")).await?);
         let reg_c = Arc::new(PairedPeersRegistry::load_from_store(store_c.clone()).await?);
-        let admin_ticket = tickets.issue("127.0.0.1", 9443, &id_b, now_ms);
+        let admin_ticket = tickets.issue("127.0.0.1", 9443, PeerRole::AdminClient, &id_b, now_ms);
         let (s5, c5) = tokio::io::duplex(65536);
         let (srv5, cli5) = tokio::join!(
             accept_federation_stream(s5, &id_b, &reg_b, &tickets, &store_b, None),
@@ -1558,7 +1558,7 @@ mod tests {
         // 2. Run bspair:// pairing ceremony over TLS (RFC 9266 exporter HMAC proof).
         let now_ms = 1_764_470_000_000;
         let ticket_store = PairingTicketStore::new();
-        let ticket = ticket_store.issue("127.0.0.1", 9443, &id_b, now_ms);
+        let ticket = ticket_store.issue("127.0.0.1", 9443, PeerRole::PeerNode, &id_b, now_ms);
 
         let (s_pair, c_pair) = tokio::io::duplex(65536);
         let (srv_pair, cli_pair) = tokio::join!(

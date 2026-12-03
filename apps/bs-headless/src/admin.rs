@@ -3,6 +3,7 @@
 use crate::daemon::{HeadlessNodeRuntime, NodeStatusReport};
 use crate::sandbox_cmd::HEADLESS_CLI_ACTOR;
 use anyhow::{Context, Result};
+use bs_federation::PeerRole;
 use bs_runtime::integrations::{self, IntegrationsView};
 use bs_runtime::secret_admin::{self, BotSecretInput, BotSecretView};
 use bs_runtime::{ProviderError, ProviderId, ProviderStatus, SignInMethod};
@@ -36,6 +37,8 @@ pub enum AdminRequest {
     Pair {
         host: String,
         port: u16,
+        /// Role the node grants the device that redeems the ticket.
+        role: PeerRole,
     },
     Unseal {
         passphrase: String,
@@ -251,8 +254,8 @@ pub async fn dispatch_admin_request(
                 message: err.to_string(),
             },
         },
-        AdminRequest::Pair { host, port } => {
-            let ticket = runtime.issue_pairing_ticket(&host, port);
+        AdminRequest::Pair { host, port, role } => {
+            let ticket = runtime.issue_pairing_ticket(&host, port, role);
             AdminResponse::Pair {
                 uri: ticket.to_uri(),
                 banner: ticket.render_pairing_banner(),
