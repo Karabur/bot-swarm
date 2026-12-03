@@ -20,6 +20,10 @@ use tokio::sync::broadcast;
 /// Wall-clock vs monotonic-clock divergence threshold indicating OS sleep/wake (`30s`).
 pub const SLEEP_JUMP_THRESHOLD_MS: i64 = 30_000;
 
+/// How long a claimed timer slot is held while its action is dispatched (`2 min`). A slot whose
+/// dispatch failed, or whose process died before it recorded the fire, is due again after this.
+pub const TIMER_CLAIM_LEASE_MS: i64 = 120_000;
+
 /// Controllable clock abstraction for deterministic scheduling & sleep/wake testing.
 pub trait Clock: Send + Sync {
     /// Current wall-clock Unix epoch time in milliseconds.
@@ -359,97 +363,145 @@ impl TriggerScheduler {
 
         let mut spawned = Vec::new();
         for trig in registered {
-            let cursor = match self
-                .db
-                .workflows()
-                .get_timer_cursor(&trig.trigger_key)
-                .await?
-            {
-                Some(c) => c,
-                None => {
-                    let next_fire_ms = trig.schedule.next_fire_after(now_ms)?;
-                    let init = TimerCursorRecord {
-                        trigger_key: trig.trigger_key.clone(),
-                        last_fired_ms: 0,
-                        next_fire_ms,
-                    };
-                    if !self
-                        .db
-                        .workflows()
-                        .insert_timer_cursor_if_absent(&init)
-                        .await?
-                    {
-                        // Another tick seeded it first; evaluate it on the next tick.
-                        continue;
-                    }
-                    init
+            // One timer's failure does not stop the others; a failed dispatch keeps its claim
+            // and is retried once the claim expires.
+            match self.evaluate_timer(&trig, now_ms, wake_detected).await {
+                Ok(Some(session_id)) => spawned.push(session_id),
+                Ok(None) => {}
+                Err(err) => tracing::warn!(
+                    trigger_key = %trig.trigger_key,
+                    error = %err,
+                    "timer trigger evaluation failed"
+                ),
+            }
+        }
+
+        Ok(spawned)
+    }
+
+    /// Evaluates one timer at `now_ms`. A due slot is claimed first: the cursor's
+    /// `next_fire_ms` moves (compare-and-set) to a short claim lease, so a second tick cannot
+    /// fire the same slot. Only after the dispatch succeeds does the cursor advance to the next
+    /// slot and record `last_fired_ms`. If the dispatch fails or the process dies in between,
+    /// the lease slot stays in the cursor and the occurrence fires again when it comes due.
+    async fn evaluate_timer(
+        &self,
+        trig: &RegisteredTimerTrigger,
+        now_ms: i64,
+        wake_detected: bool,
+    ) -> Result<Option<SessionId>> {
+        let workflows = self.db.workflows();
+        let cursor = match workflows.get_timer_cursor(&trig.trigger_key).await? {
+            Some(c) => c,
+            None => {
+                let next_fire_ms = trig.schedule.next_fire_after(now_ms)?;
+                let init = TimerCursorRecord {
+                    trigger_key: trig.trigger_key.clone(),
+                    last_fired_ms: 0,
+                    next_fire_ms,
+                };
+                if !workflows.insert_timer_cursor_if_absent(&init).await? {
+                    // Another tick seeded it first; evaluate it on the next tick.
+                    return Ok(None);
                 }
-            };
-
-            if now_ms < cursor.next_fire_ms {
-                continue;
+                init
             }
+        };
 
-            // Compute next future fire slot strictly > now_ms (never replaying missed back-to-back ticks).
-            let next_future_ms = trig.schedule.next_fire_after(now_ms)?;
+        if now_ms < cursor.next_fire_ms {
+            return Ok(None);
+        }
 
-            let missed_multiple_or_slept = wake_detected
-                || now_ms.saturating_sub(cursor.next_fire_ms) > SLEEP_JUMP_THRESHOLD_MS;
+        // Compute next future fire slot strictly > now_ms (never replaying missed back-to-back ticks).
+        let next_future_ms = trig.schedule.next_fire_after(now_ms)?;
 
-            if trig.catch_up == CatchUpPolicy::SkipMissed && missed_multiple_or_slept {
-                self.db
-                    .workflows()
-                    .advance_timer_cursor(
-                        cursor.next_fire_ms,
-                        &TimerCursorRecord {
-                            trigger_key: trig.trigger_key.clone(),
-                            last_fired_ms: cursor.last_fired_ms,
-                            next_fire_ms: next_future_ms,
-                        },
-                    )
-                    .await?;
-                continue;
-            }
+        let missed_multiple_or_slept =
+            wake_detected || now_ms.saturating_sub(cursor.next_fire_ms) > SLEEP_JUMP_THRESHOLD_MS;
 
-            // CatchUpPolicy::RunOnceOnWake (or normal due tick): fire at most 1 automation session
-            // and advance `next_fire_ms` strictly into the future. The advance is conditional on
-            // the cursor we read, so a slot that another tick already claimed does not fire twice.
-            let claimed = self
-                .db
-                .workflows()
+        if trig.catch_up == CatchUpPolicy::SkipMissed && missed_multiple_or_slept {
+            workflows
                 .advance_timer_cursor(
                     cursor.next_fire_ms,
                     &TimerCursorRecord {
                         trigger_key: trig.trigger_key.clone(),
-                        last_fired_ms: now_ms,
+                        last_fired_ms: cursor.last_fired_ms,
                         next_fire_ms: next_future_ms,
                     },
                 )
                 .await?;
-            if !claimed {
-                continue;
-            }
-
-            let summary = trig.schedule.summary();
-            let session_id = dispatch_trigger_action(
-                &self.node_id,
-                &self.scheduler,
-                self.policy_gate.as_ref(),
-                Some(&self.workflow_tx),
-                trig.project_id,
-                trig.bot_id,
-                summary.clone(),
-                format!("Scheduled: {summary}"),
-                TriggerProvenance::Timer,
-                &trig.action,
-                None,
-            )
-            .await?;
-
-            spawned.push(session_id);
+            return Ok(None);
         }
 
-        Ok(spawned)
+        // CatchUpPolicy::RunOnceOnWake (or normal due tick): fire at most 1 automation session.
+        // Claim the slot: the compare-and-set on the cursor we read means a slot that another
+        // tick already claimed does not fire twice. `last_fired_ms` is kept until the dispatch
+        // succeeds.
+        let lease_ms = now_ms.saturating_add(TIMER_CLAIM_LEASE_MS);
+        let claimed = workflows
+            .advance_timer_cursor(
+                cursor.next_fire_ms,
+                &TimerCursorRecord {
+                    trigger_key: trig.trigger_key.clone(),
+                    last_fired_ms: cursor.last_fired_ms,
+                    next_fire_ms: lease_ms,
+                },
+            )
+            .await?;
+        if !claimed {
+            return Ok(None);
+        }
+
+        let summary = trig.schedule.summary();
+        let dispatched = dispatch_trigger_action(
+            &self.node_id,
+            &self.scheduler,
+            self.policy_gate.as_ref(),
+            Some(&self.workflow_tx),
+            trig.project_id.clone(),
+            trig.bot_id.clone(),
+            summary.clone(),
+            format!("Scheduled: {summary}"),
+            TriggerProvenance::Timer,
+            &trig.action,
+            None,
+        )
+        .await;
+
+        let (session_id, last_fired_ms) = match dispatched {
+            Ok(session_id) => (Some(session_id), now_ms),
+            // The policy gate decided this occurrence: it is done, not retried.
+            Err(
+                err @ (CoreError::PolicyDenied { .. } | CoreError::PolicyRequiresApproval { .. }),
+            ) => {
+                tracing::warn!(
+                    trigger_key = %trig.trigger_key,
+                    error = %err,
+                    "timer trigger refused by policy"
+                );
+                (None, cursor.last_fired_ms)
+            }
+            // Keep the claim: the slot fires again when the lease comes due.
+            Err(err) => return Err(err),
+        };
+
+        // Commit: advance from our lease slot to the next real slot.
+        let committed = workflows
+            .advance_timer_cursor(
+                lease_ms,
+                &TimerCursorRecord {
+                    trigger_key: trig.trigger_key.clone(),
+                    last_fired_ms,
+                    next_fire_ms: next_future_ms,
+                },
+            )
+            .await?;
+        if !committed {
+            tracing::warn!(
+                trigger_key = %trig.trigger_key,
+                "timer cursor changed while its slot was being dispatched"
+            );
+        }
+        Ok(session_id)
     }
 
     /// Runs a periodic background polling loop checking timers every `poll_interval`.
@@ -689,6 +741,85 @@ action = { session_prompt = "Run 15m check" }
             .await?
             .expect("cursor exists");
         assert!(cursor.next_fire_ms > clock.now_ms());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_dispatch_keeps_the_slot_and_concurrent_ticks_fire_once() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let sess_sched = Arc::new(SessionScheduler::new(
+            node_id.clone(),
+            db.clone(),
+            hub,
+            gate.clone(),
+            Arc::new(NoopExecutor),
+            Arc::new(WorktreeManager::new()),
+        ));
+        let start_ms = 1_767_225_600_000;
+        let clock = Arc::new(ManualTestClock::new(start_ms));
+        let trig_sched = TriggerScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&sess_sched),
+            gate,
+            clock.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let manifest = BotManifest {
+            id: Some(BotId::new("bot_retry")),
+            name: "RetryBot".to_owned(),
+            role: None,
+            harness: "claude".to_owned(),
+            max_concurrent_sessions: 2,
+            triggers: vec![TriggerSpec::Timer {
+                id: Some("hourly".to_owned()),
+                cron: None,
+                interval_sec: Some(3_600),
+                catch_up: CatchUpPolicy::RunOnceOnWake,
+                action: TriggerAction::SessionPrompt {
+                    session_prompt: "ping".to_owned(),
+                },
+            }],
+            allowed_secrets: Vec::new(),
+            cli_mode: None,
+        };
+        trig_sched
+            .register_trusted_manifest(None, BotId::new("bot_retry"), &manifest)
+            .await?;
+        let key = "timer:global:bot_retry:hourly";
+
+        // The slot comes due while the session scheduler refuses new sessions: nothing fires,
+        // and the occurrence is not lost.
+        clock.advance_ms(3_600_000);
+        sess_sched.set_paused(true);
+        assert!(trig_sched.tick().await?.is_empty());
+        let cursor = db
+            .workflows()
+            .get_timer_cursor(key)
+            .await?
+            .expect("cursor exists");
+        assert_eq!(cursor.last_fired_ms, 0, "a failed dispatch is not a fire");
+        assert_eq!(cursor.next_fire_ms, clock.now_ms() + TIMER_CLAIM_LEASE_MS);
+
+        // While the claim is held, no tick fires the slot.
+        sess_sched.set_paused(false);
+        assert!(trig_sched.tick().await?.is_empty());
+
+        // Once the claim expires the occurrence fires, exactly once even with two ticks racing.
+        clock.advance_ms(TIMER_CLAIM_LEASE_MS);
+        let (a, b) = tokio::join!(trig_sched.tick(), trig_sched.tick());
+        assert_eq!(a?.len() + b?.len(), 1);
+        let cursor = db
+            .workflows()
+            .get_timer_cursor(key)
+            .await?
+            .expect("cursor exists");
+        assert_eq!(cursor.last_fired_ms, clock.now_ms());
+        assert_eq!(cursor.next_fire_ms, clock.now_ms() + 3_600_000);
         Ok(())
     }
 }
