@@ -45,7 +45,7 @@ pub use scheduler::{
     BackgroundSessionRequest, BoxFuture, CancellationToken, ChatTurnOrigin, PendingGroupWake,
     RecoveryReport, RegisteredBotInfo, RegisteredProject, ResumeClaim, SessionExecutor,
     SessionScheduler, SessionTurnContext, SessionTurnResult, TaskCallbackEvent,
-    INTERRUPTED_BY_RESTART,
+    INTERRUPTED_BY_RESTART, WORKTREE_UNAVAILABLE,
 };
 pub use session_events::SessionEventSink;
 #[cfg(target_os = "linux")]

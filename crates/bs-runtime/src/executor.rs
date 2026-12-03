@@ -761,8 +761,22 @@ pub(crate) async fn resolve_workspace_root(
     ctx: &SessionTurnContext,
     bot_workspace: Option<&Path>,
 ) -> std::result::Result<PathBuf, Blocked> {
-    if let Some(wt) = ctx.worktree_path.as_ref().filter(|p| p.is_dir()) {
-        return Ok(wt.clone());
+    // A task isolated in a worktree runs there or not at all, never in the shared checkout.
+    match (&ctx.worktree_path, &ctx.worktree_branch) {
+        (Some(wt), _) if wt.is_dir() => return Ok(wt.clone()),
+        (Some(wt), _) => {
+            return Err(Blocked(format!(
+                "The task worktree `{}` is missing; the task was not run in the shared checkout",
+                wt.display()
+            )))
+        }
+        (None, Some(branch)) => {
+            return Err(Blocked(format!(
+                "The task asked for an isolated worktree (branch `{branch}`) but has none; the \
+                 task was not run in the shared checkout"
+            )))
+        }
+        (None, None) => {}
     }
     if let Some(project_id) = &ctx.project_id {
         if let Some(repo) = project_repo_root(shared, project_id).await {

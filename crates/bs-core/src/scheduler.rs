@@ -224,12 +224,15 @@ pub struct TaskCallbackEvent {
 /// Failure text recorded for sessions whose turn was cut off by a host restart.
 pub const INTERRUPTED_BY_RESTART: &str = "interrupted by restart";
 
+/// Failure text for a task isolated in a git worktree that cannot be checked out again.
+pub const WORKTREE_UNAVAILABLE: &str = "task worktree unavailable";
+
 /// Outcome of [`SessionScheduler::recover_interrupted_sessions`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     /// `task` / `automation` sessions put back on their Bot lane.
     pub requeued: Vec<SessionId>,
-    /// Sessions marked `Failed` with [`INTERRUPTED_BY_RESTART`].
+    /// Sessions marked `Failed` with [`INTERRUPTED_BY_RESTART`] (or [`WORKTREE_UNAVAILABLE`]).
     pub failed: Vec<SessionId>,
     /// Queued chat turns (user messages) put back on their session's FIFO. Group chat wakes
     /// are left for [`crate::GroupChatRouter::replay_pending_wakes`].
@@ -1107,7 +1110,12 @@ impl SessionScheduler {
             )
             .await;
         drop(claim);
-        result
+        match result? {
+            true => Ok(()),
+            false => Err(CoreError::InvalidOperation(format!(
+                "session `{session_id}` failed: {WORKTREE_UNAVAILABLE}"
+            ))),
+        }
     }
 
     /// Spawns an isolated `SessionKind::Task` from an active `SessionKind::Chat` session (`FR-U3`, `FR-S2`).
@@ -1309,14 +1317,18 @@ impl SessionScheduler {
             &PolicyAction::SessionStart { kind: req.kind },
         )?;
 
+        // A task that asked for isolation never runs in the shared checkout: no repository to
+        // isolate from is an error, not a silent fallback.
         let worktree = if req.isolate_worktree {
-            self.maybe_create_worktree(
-                req.project_id.as_ref(),
-                req.bot_id.as_ref(),
-                &session_id,
-                &req.title,
+            Some(
+                self.create_task_worktree(
+                    req.project_id.as_ref(),
+                    req.bot_id.as_ref(),
+                    &session_id,
+                    &req.title,
+                )
+                .await?,
             )
-            .await?
         } else {
             None
         };
@@ -1478,8 +1490,11 @@ impl SessionScheduler {
                 // its workflow journal checkpoint instead of starting over.
                 Some(seed) => {
                     let session_id = record.session_id.clone();
-                    self.requeue_recovered_session(record, seed).await?;
-                    report.requeued.push(session_id);
+                    if self.requeue_recovered_session(record, seed).await? {
+                        report.requeued.push(session_id);
+                    } else {
+                        report.failed.push(session_id);
+                    }
                 }
                 None => {
                     let session_id = record.session_id.clone();
@@ -1583,7 +1598,11 @@ impl SessionScheduler {
         }))
     }
 
-    async fn requeue_recovered_session(&self, record: SessionRecord, seed: TaskSeed) -> Result<()> {
+    async fn requeue_recovered_session(
+        &self,
+        record: SessionRecord,
+        seed: TaskSeed,
+    ) -> Result<bool> {
         self.requeue_session(
             record,
             seed,
@@ -1600,13 +1619,16 @@ impl SessionScheduler {
     /// Puts a persisted background session back on its Bot lane with the same `SessionId`.
     /// The state moves to `Queued` only from one of `from`; otherwise another caller got there
     /// first and this returns [`CoreError::InvalidOperation`].
+    ///
+    /// Returns `false` when the session was failed instead, because the task worktree it was
+    /// isolated in cannot be restored.
     async fn requeue_session(
         &self,
         mut record: SessionRecord,
         seed: TaskSeed,
         event: &str,
         from: &[SessionState],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let now = now_ms_i64();
         let moved = self
             .db
@@ -1645,18 +1667,70 @@ impl SessionScheduler {
                 &seed.context_refs,
             )
             .await;
-        // Reuse the task worktree only if it survived the restart.
-        let worktree_path = record
-            .worktree_path
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir());
+        let worktree_path = match self.restore_session_worktree(&mut record).await {
+            Ok(path) => path,
+            Err(err) => {
+                // Running without the worktree would put the task in the shared checkout.
+                let reason = format!(
+                    "{WORKTREE_UNAVAILABLE}: {err}. The task was not run in the shared checkout."
+                );
+                tracing::warn!(session_id = %record.session_id, error = %err, "task worktree cannot be restored");
+                self.fail_session_with(record, &reason).await?;
+                return Ok(false);
+            }
+        };
 
         self.dispatch_to_background_lane(record, seed, system_context, worktree_path)
-            .await
+            .await?;
+        Ok(true)
     }
 
-    async fn fail_interrupted_session(&self, mut record: SessionRecord) -> Result<()> {
+    /// The worktree a requeued task must run in, checked out again if it went missing.
+    ///
+    /// `Ok(None)` when the session never had one. A new path (a session recorded only with its
+    /// branch) is written back to the session row.
+    async fn restore_session_worktree(
+        &self,
+        record: &mut SessionRecord,
+    ) -> Result<Option<PathBuf>> {
+        let (path, branch) = (record.worktree_path.clone(), record.worktree_branch.clone());
+        let Some(branch) = branch else {
+            return match path.map(PathBuf::from) {
+                None => Ok(None),
+                Some(p) if p.is_dir() => Ok(Some(p)),
+                Some(p) => Err(CoreError::InvalidOperation(format!(
+                    "task worktree `{}` is missing and its branch is unknown",
+                    p.display()
+                ))),
+            };
+        };
+        let (repo_root, base_dir) = self.worktree_repo(record.project_id.as_ref())?;
+        let wt_path = path
+            .map(PathBuf::from)
+            .unwrap_or_else(|| base_dir.join(record.session_id.as_str()));
+        let bot_id = record
+            .bot_id
+            .clone()
+            .unwrap_or_else(|| BotId::new("bot_contractor"));
+        let wt = self
+            .worktree_manager
+            .restore_task_worktree(&repo_root, &record.session_id, &bot_id, &branch, &wt_path)
+            .await?;
+        let wt_path_str = wt.worktree_path.to_string_lossy().into_owned();
+        if record.worktree_path.as_deref() != Some(wt_path_str.as_str()) {
+            record.worktree_path = Some(wt_path_str);
+            self.db.sessions().upsert_session(record).await?;
+        }
+        Ok(Some(wt.worktree_path))
+    }
+
+    async fn fail_interrupted_session(&self, record: SessionRecord) -> Result<()> {
+        self.fail_session_with(record, INTERRUPTED_BY_RESTART).await
+    }
+
+    /// Fails a background session that cannot run, with `reason` as its final message, and
+    /// tells the chat that spawned it.
+    async fn fail_session_with(&self, mut record: SessionRecord, reason: &str) -> Result<()> {
         let now = now_ms_i64();
         record.state = SessionState::Failed;
         record.updated_at_ms = now;
@@ -1667,8 +1741,8 @@ impl SessionScheduler {
                 seq: None,
                 role: "assistant".to_owned(),
                 payload: serde_json::json!({
-                    "text": INTERRUPTED_BY_RESTART,
-                    "summary": INTERRUPTED_BY_RESTART,
+                    "text": reason,
+                    "summary": reason,
                     "final_state": SessionState::Failed,
                 }),
                 created_at_ms: now,
@@ -1684,28 +1758,29 @@ impl SessionScheduler {
             ActivityKind::Idle,
         ));
         SessionEventSink::new(Arc::clone(&self.world_hub), record.session_id.clone())
-            .turn_finished(SessionState::Failed, INTERRUPTED_BY_RESTART);
+            .turn_finished(SessionState::Failed, reason);
         deliver_task_callback(
             &self.chat,
             &self.callback_tx,
             &record,
             SessionState::Failed,
-            INTERRUPTED_BY_RESTART.to_owned(),
+            reason.to_owned(),
             now,
         )
         .await;
         Ok(())
     }
 
-    async fn maybe_create_worktree(
-        &self,
-        project_id: Option<&ProjectId>,
-        bot_id: Option<&BotId>,
-        session_id: &SessionId,
-        slug: &str,
-    ) -> Result<Option<TaskWorktree>> {
+    /// The repository a project's task worktrees are made from, and the directory they go in.
+    ///
+    /// Errors when there is nothing to isolate from: no project, a project not registered with
+    /// this scheduler (unknown or untrusted), or a project without a local repository.
+    fn worktree_repo(&self, project_id: Option<&ProjectId>) -> Result<(PathBuf, PathBuf)> {
         let Some(proj_id) = project_id else {
-            return Ok(None);
+            return Err(CoreError::InvalidOperation(
+                "worktree isolation needs a project with a git repository; the task has no project"
+                    .to_owned(),
+            ));
         };
         let proj = {
             let guard = self
@@ -1715,7 +1790,10 @@ impl SessionScheduler {
             guard.get(proj_id).cloned()
         };
         let Some(proj) = proj else {
-            return Ok(None);
+            return Err(CoreError::InvalidOperation(format!(
+                "worktree isolation needs a project with a git repository; project `{proj_id}` is \
+                 not registered (unknown or not trusted)"
+            )));
         };
 
         let repo_root = proj.repo_root.or_else(|| {
@@ -1725,12 +1803,26 @@ impl SessionScheduler {
             })
         });
         let Some(repo_root) = repo_root else {
-            return Ok(None);
+            return Err(CoreError::InvalidOperation(format!(
+                "worktree isolation needs a project with a git repository; project `{proj_id}` \
+                 has no local repository"
+            )));
         };
 
         let worktrees_base = proj
             .worktrees_base_dir
             .unwrap_or_else(|| repo_root.join(".bot-swarm").join("worktrees"));
+        Ok((repo_root, worktrees_base))
+    }
+
+    async fn create_task_worktree(
+        &self,
+        project_id: Option<&ProjectId>,
+        bot_id: Option<&BotId>,
+        session_id: &SessionId,
+        slug: &str,
+    ) -> Result<TaskWorktree> {
+        let (repo_root, worktrees_base) = self.worktree_repo(project_id)?;
         let effective_bot = bot_id
             .cloned()
             .unwrap_or_else(|| BotId::new("bot_contractor"));
@@ -1745,7 +1837,7 @@ impl SessionScheduler {
                 slug,
             )
             .await?;
-        Ok(Some(wt))
+        Ok(wt)
     }
 
     /// Builds the canonical system preamble (`FR-U5`); see [`PromptSources`].
@@ -3296,6 +3388,135 @@ mod tests {
             .filter(|e| e.role == "assistant")
             .count();
         assert_eq!(replies, 1);
+        Ok(())
+    }
+
+    /// R3: a task that asked for a worktree never runs in the shared checkout. Without a
+    /// repository the launch fails; a worktree lost over a restart is checked out again, and a
+    /// task whose worktree cannot come back is failed instead of run.
+    #[tokio::test]
+    async fn isolated_task_never_falls_back_to_the_shared_checkout() -> Result<()> {
+        let dir = TempDir::new()?;
+        let repo = init_temp_git_repo().await?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            hub,
+            Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+            Arc::clone(&exec) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        );
+        let project_id = ProjectId::new("proj_repo");
+        let wt_base = dir.path().join("worktrees");
+        scheduler.register_project(RegisteredProject {
+            project_id: project_id.clone(),
+            name: "Repo".to_owned(),
+            manifest: ProjectManifest {
+                project_id: project_id.clone(),
+                name: "Repo".to_owned(),
+                context: Vec::new(),
+            },
+            repo_root: Some(repo.path().to_path_buf()),
+            worktrees_base_dir: Some(wt_base.clone()),
+        });
+
+        let isolated = |project_id: Option<ProjectId>| BackgroundSessionRequest {
+            project_id,
+            bot_id: None,
+            kind: SessionKind::Task,
+            title: "Isolated".to_owned(),
+            prompt: "work".to_owned(),
+            distilled_brief: None,
+            context_refs: Vec::new(),
+            workflow_id: None,
+            isolate_worktree: true,
+            trigger_provenance: Some(TriggerProvenance::UserInteractive),
+        };
+        for missing in [None, Some(ProjectId::new("proj_unknown"))] {
+            let err = scheduler
+                .start_background_session(isolated(missing))
+                .await
+                .expect_err("isolation without a repository must fail");
+            assert!(err.to_string().contains("worktree isolation"), "{err}");
+        }
+        assert!(db.sessions().list_sessions(None, None).await?.is_empty());
+
+        // Two tasks interrupted by a restart: one lost its worktree directory and branch, the
+        // other belongs to a project this host no longer knows.
+        let interrupted = |project: &str, path: PathBuf, branch: &str| SessionRecord {
+            session_id: SessionId::new_ulid(),
+            project_id: Some(ProjectId::new(project)),
+            bot_id: None,
+            kind: SessionKind::Task,
+            channel_key: None,
+            origin_session_id: None,
+            title: "Interrupted".to_owned(),
+            state: SessionState::Acting,
+            worktree_path: Some(path.to_string_lossy().into_owned()),
+            worktree_branch: Some(branch.to_owned()),
+            trigger_provenance: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let lost = interrupted("proj_repo", wt_base.join("lost"), "bs/contractor/lost-1");
+        let orphan = interrupted(
+            "proj_gone",
+            wt_base.join("orphan"),
+            "bs/contractor/orphan-1",
+        );
+        for rec in [&lost, &orphan] {
+            db.sessions().upsert_session(rec).await?;
+            db.sessions()
+                .append_session_event(&NewSessionEvent {
+                    session_id: rec.session_id.clone(),
+                    seq: None,
+                    role: "task_seed".to_owned(),
+                    payload: serde_json::json!({ "prompt": "work" }),
+                    created_at_ms: 1,
+                })
+                .await?;
+        }
+
+        let report = scheduler.recover_interrupted_sessions().await?;
+        assert_eq!(report.requeued, vec![lost.session_id.clone()]);
+        assert_eq!(report.failed, vec![orphan.session_id.clone()]);
+
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        let ran_in = loop {
+            let ran = {
+                let guard = exec
+                    .recorded_contexts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                guard
+                    .iter()
+                    .find(|c| c.session_id == lost.session_id)
+                    .map(|c| c.worktree_path.clone())
+            };
+            if let Some(path) = ran {
+                break path;
+            }
+            assert!(Instant::now() < wait_until, "recovered task did not run");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(ran_in, Some(wt_base.join("lost")));
+        assert!(wt_base.join("lost").join("README.md").is_file());
+        assert!(!exec
+            .recorded_contexts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|c| c.session_id == orphan.session_id));
+        let orphan_rec = db
+            .sessions()
+            .get_session(&orphan.session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("orphan row missing"))?;
+        assert_eq!(orphan_rec.state, SessionState::Failed);
         Ok(())
     }
 

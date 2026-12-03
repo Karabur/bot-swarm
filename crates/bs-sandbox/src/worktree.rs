@@ -235,6 +235,59 @@ impl WorktreeManager {
         })
     }
 
+    /// Makes sure the worktree of a persisted task session exists, then returns its handle.
+    ///
+    /// An existing directory is reopened as with [`Self::reopen_task_worktree`]. A missing one
+    /// (deleted by hand or by a cleaner while the host was down) is checked out again at
+    /// `worktree_path`: on `branch_name` when the branch still exists, else on a new branch of
+    /// that name made from `HEAD`. The task must never fall back to the shared checkout.
+    pub async fn restore_task_worktree(
+        &self,
+        repo_root: &Path,
+        session_id: &SessionId,
+        bot_id: &BotId,
+        branch_name: &str,
+        worktree_path: &Path,
+    ) -> Result<TaskWorktree, WorktreeError> {
+        let is_dir = tokio::fs::metadata(worktree_path)
+            .await
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        if !is_dir {
+            if let Some(parent) = worktree_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            // Forget the metadata of the deleted checkout, so git lets the branch be checked out
+            // again.
+            self.run_git_checked(repo_root, &["worktree", "prune"])
+                .await?;
+            let branch_ref = format!("refs/heads/{branch_name}");
+            let branch_exists = self
+                .run_git_raw(repo_root, &["rev-parse", "-q", "--verify", &branch_ref])
+                .await?
+                .status
+                .success();
+            let wt_path_str = worktree_path.to_string_lossy().into_owned();
+            if branch_exists {
+                self.run_git_checked(repo_root, &["worktree", "add", &wt_path_str, branch_name])
+                    .await?;
+            } else {
+                self.run_git_checked(
+                    repo_root,
+                    &["worktree", "add", "-b", branch_name, &wt_path_str, "HEAD"],
+                )
+                .await?;
+            }
+            tracing::warn!(
+                branch = %branch_name,
+                worktree = %worktree_path.display(),
+                "recreated a missing task git worktree"
+            );
+        }
+        self.reopen_task_worktree(repo_root, session_id, bot_id, branch_name, worktree_path)
+            .await
+    }
+
     /// Inspects committed and uncommitted changes in `wt` relative to `wt.base_commit`.
     pub async fn inspect_worktree_diff(
         &self,
@@ -714,6 +767,75 @@ mod tests {
 
         manager
             .cleanup_worktree(repo_dir.path(), &created, true)
+            .await?;
+        Ok(())
+    }
+
+    /// A worktree deleted while the host was down is checked out again on its branch, with the
+    /// task's commits; a deleted branch is made again from `HEAD` (review-3 R3).
+    #[tokio::test]
+    async fn restore_task_worktree_recreates_a_missing_checkout() -> Result<()> {
+        let repo_dir = init_temp_repo().await?;
+        let wt_base_dir = TempDir::new()?;
+        let manager = WorktreeManager::new();
+        let bot = BotId::new("bot_main");
+        let sess = SessionId::new_ulid();
+
+        let created = manager
+            .create_task_worktree(repo_dir.path(), wt_base_dir.path(), &bot, &sess, "restore")
+            .await?;
+        tokio::fs::write(created.worktree_path.join("kept.txt"), "kept\n").await?;
+        git(&created.worktree_path, &["add", "kept.txt"]).await?;
+        git(&created.worktree_path, &["commit", "-m", "add kept"]).await?;
+        tokio::fs::remove_dir_all(&created.worktree_path).await?;
+
+        let restored = manager
+            .restore_task_worktree(
+                repo_dir.path(),
+                &sess,
+                &bot,
+                &created.branch_name,
+                &created.worktree_path,
+            )
+            .await?;
+        assert_eq!(restored, created);
+        assert!(created.worktree_path.join("kept.txt").is_file());
+        let head = git(
+            &created.worktree_path,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+        )
+        .await?;
+        assert_eq!(head.trim(), created.branch_name);
+
+        // An existing checkout is reopened as it is.
+        let again = manager
+            .restore_task_worktree(
+                repo_dir.path(),
+                &sess,
+                &bot,
+                &created.branch_name,
+                &created.worktree_path,
+            )
+            .await?;
+        assert_eq!(again, created);
+
+        // Branch and checkout both gone: a fresh branch from HEAD.
+        manager
+            .cleanup_worktree(repo_dir.path(), &created, true)
+            .await?;
+        let fresh = manager
+            .restore_task_worktree(
+                repo_dir.path(),
+                &sess,
+                &bot,
+                &created.branch_name,
+                &created.worktree_path,
+            )
+            .await?;
+        assert!(fresh.worktree_path.join("README.md").is_file());
+        assert!(!fresh.worktree_path.join("kept.txt").exists());
+        manager
+            .cleanup_worktree(repo_dir.path(), &fresh, true)
             .await?;
         Ok(())
     }
