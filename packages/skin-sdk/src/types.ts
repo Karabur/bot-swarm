@@ -304,6 +304,8 @@ export type TriggerSpec =
       kind: "timer";
       id?: string | null;
       cron?: string | null;
+      /** IANA time zone for `cron`; omitted means the node's local time zone. */
+      tz?: string | null;
       interval_sec?: number | null;
       catch_up?: CatchUpPolicy;
       action: TriggerAction;

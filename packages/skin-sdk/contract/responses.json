@@ -21,7 +21,8 @@
             "cron": "0 9 * * 1-5",
             "id": null,
             "interval_sec": null,
-            "kind": "timer"
+            "kind": "timer",
+            "tz": null
           }
         ]
       },

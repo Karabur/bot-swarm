@@ -15,6 +15,7 @@ bs-sandbox.workspace = true
 bs-storage.workspace = true
 bs-vault.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 croner.workspace = true
 diffy.workspace = true
 futures-util.workspace = true

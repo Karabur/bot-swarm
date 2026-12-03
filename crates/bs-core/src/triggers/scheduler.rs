@@ -8,7 +8,8 @@ use bs_proto::{
     TriggerProvenance, TriggerSpec,
 };
 use bs_storage::{StorageDb, TimerCursorRecord};
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Local, TimeZone, Utc};
+use chrono_tz::Tz;
 use croner::Cron;
 use std::collections::HashMap;
 use std::path::Path;
@@ -114,24 +115,48 @@ impl Clock for ManualTestClock {
     }
 }
 
+/// Time zone a cron expression is evaluated in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduleTz {
+    /// This machine's local time zone (the default).
+    Local,
+    /// A named IANA zone from the trigger's `tz`.
+    Named(Tz),
+}
+
 #[derive(Debug, Clone)]
 enum ParsedSchedule {
-    Cron { expr: String, parsed: Box<Cron> },
-    Interval { interval_ms: i64 },
+    Cron {
+        expr: String,
+        parsed: Box<Cron>,
+        tz: ScheduleTz,
+    },
+    Interval {
+        interval_ms: i64,
+    },
 }
 
 impl ParsedSchedule {
+    /// The first fire time strictly after `after_ms`. Cron fields are matched against the wall
+    /// clock of the schedule's time zone, so DST changes move the UTC instant: a time that the
+    /// spring-forward gap skips fires at the first valid time after it, and a time that the
+    /// fall-back overlap repeats fires once.
     fn next_fire_after(&self, after_ms: i64) -> Result<i64> {
         match self {
-            Self::Cron { parsed, .. } => {
+            Self::Cron { parsed, tz, .. } => {
                 let dt: DateTime<Utc> =
                     Utc.timestamp_millis_opt(after_ms).single().ok_or_else(|| {
                         CoreError::InvalidSchedule(format!("invalid timestamp {after_ms}"))
                     })?;
-                let next = parsed
-                    .find_next_occurrence(&dt, false)
-                    .map_err(|err| CoreError::InvalidSchedule(err.to_string()))?;
-                Ok(next.timestamp_millis())
+                let next_ms = match tz {
+                    ScheduleTz::Local => parsed
+                        .find_next_occurrence(&dt.with_timezone(&Local), false)
+                        .map(|next| next.timestamp_millis()),
+                    ScheduleTz::Named(zone) => parsed
+                        .find_next_occurrence(&dt.with_timezone(zone), false)
+                        .map(|next| next.timestamp_millis()),
+                };
+                next_ms.map_err(|err| CoreError::InvalidSchedule(err.to_string()))
             }
             Self::Interval { interval_ms } => Ok(after_ms.saturating_add(*interval_ms)),
         }
@@ -139,6 +164,11 @@ impl ParsedSchedule {
 
     fn summary(&self) -> String {
         match self {
+            Self::Cron {
+                expr,
+                tz: ScheduleTz::Named(zone),
+                ..
+            } => format!("cron:{expr} ({})", zone.name()),
             Self::Cron { expr, .. } => format!("cron:{expr}"),
             Self::Interval { interval_ms } => format!("interval:{}s", interval_ms / 1000),
         }
@@ -263,12 +293,13 @@ impl TriggerScheduler {
             if let TriggerSpec::Timer {
                 id,
                 cron,
+                tz,
                 interval_sec,
                 catch_up,
                 action,
             } = spec
             {
-                let schedule = parse_timer_schedule(cron.as_deref(), *interval_sec)?;
+                let schedule = parse_timer_schedule(cron.as_deref(), tz.as_deref(), *interval_sec)?;
                 let suffix = id.clone().unwrap_or_else(|| format!("timer_{idx}"));
                 let scope = project_id.as_ref().map(|p| p.as_str()).unwrap_or("global");
                 let trigger_key = format!("timer:{scope}:{bot_id}:{suffix}");
@@ -522,15 +553,33 @@ impl TriggerScheduler {
     }
 }
 
-fn parse_timer_schedule(cron: Option<&str>, interval_sec: Option<u64>) -> Result<ParsedSchedule> {
+fn parse_timer_schedule(
+    cron: Option<&str>,
+    tz: Option<&str>,
+    interval_sec: Option<u64>,
+) -> Result<ParsedSchedule> {
     if let Some(expr) = cron {
         let parsed = Cron::new(expr)
             .parse()
             .map_err(|err| CoreError::InvalidSchedule(format!("invalid cron `{expr}`: {err}")))?;
+        let tz = match tz.map(str::trim) {
+            None => ScheduleTz::Local,
+            Some(name) => ScheduleTz::Named(name.parse::<Tz>().map_err(|_| {
+                CoreError::InvalidSchedule(format!(
+                    "unknown time zone `{name}`; use an IANA name such as `Europe/Berlin`"
+                ))
+            })?),
+        };
         return Ok(ParsedSchedule::Cron {
             expr: expr.to_owned(),
             parsed: Box::new(parsed),
+            tz,
         });
+    }
+    if tz.is_some() {
+        return Err(CoreError::InvalidSchedule(
+            "`tz` applies only to `cron` timers".to_owned(),
+        ));
     }
     if let Some(sec) = interval_sec {
         if sec == 0 {
@@ -714,6 +763,7 @@ action = { session_prompt = "Run 15m check" }
             triggers: vec![TriggerSpec::Timer {
                 id: Some("interval_5m".to_owned()),
                 cron: None,
+                tz: None,
                 interval_sec: Some(300),
                 catch_up: CatchUpPolicy::SkipMissed,
                 action: TriggerAction::SessionPrompt {
@@ -778,6 +828,7 @@ action = { session_prompt = "Run 15m check" }
             triggers: vec![TriggerSpec::Timer {
                 id: Some("hourly".to_owned()),
                 cron: None,
+                tz: None,
                 interval_sec: Some(3_600),
                 catch_up: CatchUpPolicy::RunOnceOnWake,
                 action: TriggerAction::SessionPrompt {
@@ -820,6 +871,66 @@ action = { session_prompt = "Run 15m check" }
             .expect("cursor exists");
         assert_eq!(cursor.last_fired_ms, clock.now_ms());
         assert_eq!(cursor.next_fire_ms, clock.now_ms() + 3_600_000);
+        Ok(())
+    }
+
+    fn utc_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, 0)
+            .single()
+            .map(|dt| dt.timestamp_millis())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn cron_runs_in_its_time_zone_across_dst() -> Result<()> {
+        // 09:00 New York is 14:00 UTC in winter and 13:00 UTC in summer.
+        let nine_am = parse_timer_schedule(Some("0 9 * * *"), Some("America/New_York"), None)?;
+        assert_eq!(
+            nine_am.next_fire_after(utc_ms(2026, 3, 7, 12, 0))?,
+            utc_ms(2026, 3, 7, 14, 0)
+        );
+        assert_eq!(
+            nine_am.next_fire_after(utc_ms(2026, 3, 7, 15, 0))?,
+            utc_ms(2026, 3, 8, 13, 0),
+            "the first fire after the spring-forward change keeps 09:00 local"
+        );
+        assert_eq!(
+            nine_am.next_fire_after(utc_ms(2026, 11, 1, 12, 0))?,
+            utc_ms(2026, 11, 1, 14, 0),
+            "the first fire after the fall-back change keeps 09:00 local"
+        );
+
+        // 02:30 does not exist on 2026-03-08 in New York: it fires once at the first valid
+        // time after the gap and does not skip the day.
+        let gap = parse_timer_schedule(Some("30 2 * * *"), Some("America/New_York"), None)?;
+        let in_gap = gap.next_fire_after(utc_ms(2026, 3, 8, 5, 0))?;
+        assert!(
+            in_gap >= utc_ms(2026, 3, 8, 7, 0) && in_gap < utc_ms(2026, 3, 8, 8, 0),
+            "fired at {in_gap}"
+        );
+
+        // 01:30 happens twice on 2026-11-01 in New York: it fires once.
+        let overlap = parse_timer_schedule(Some("30 1 * * *"), Some("America/New_York"), None)?;
+        let first = overlap.next_fire_after(utc_ms(2026, 11, 1, 4, 0))?;
+        assert_eq!(first, utc_ms(2026, 11, 1, 5, 30));
+        assert_eq!(
+            overlap.next_fire_after(first)?,
+            utc_ms(2026, 11, 2, 6, 30),
+            "the repeated 01:30 must not fire a second time"
+        );
+
+        // A zone name that is not IANA, or `tz` on an interval timer, is refused.
+        assert!(parse_timer_schedule(Some("0 9 * * *"), Some("Mars/Olympus"), None).is_err());
+        assert!(parse_timer_schedule(None, Some("UTC"), Some(60)).is_err());
+
+        // Without `tz`, cron follows the local wall clock.
+        let local = parse_timer_schedule(Some("0 9 * * *"), None, None)?;
+        let next = local.next_fire_after(utc_ms(2026, 6, 1, 0, 0))?;
+        let local_next = Local
+            .timestamp_millis_opt(next)
+            .single()
+            .map(|dt| dt.format("%H:%M").to_string());
+        assert_eq!(local_next.as_deref(), Some("09:00"));
         Ok(())
     }
 }

@@ -92,6 +92,7 @@ max_concurrent_sessions = 4          # Caps background task + automation pool (c
 [[triggers]]
 kind = "timer"
 cron = "0 9 * * 1-5"
+tz = "America/New_York"              # Optional IANA zone; default is this machine's local time zone (DST-aware)
 action = { session_prompt = "Check overnight Linear blockers and post summary to group chat." }
 
 [[triggers]]

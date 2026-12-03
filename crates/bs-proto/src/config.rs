@@ -176,6 +176,10 @@ pub enum TriggerSpec {
         id: Option<String>,
         #[serde(default)]
         cron: Option<String>,
+        /// IANA time zone for `cron` (for example `"Europe/Berlin"`). Without it the cron
+        /// expression runs in this machine's local time zone. Not valid with `interval_sec`.
+        #[serde(default)]
+        tz: Option<String>,
         #[serde(default)]
         interval_sec: Option<u64>,
         #[serde(default)]

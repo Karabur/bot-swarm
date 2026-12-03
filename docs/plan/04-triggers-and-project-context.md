@@ -17,7 +17,8 @@
 - **Implementation Details (`FR-U4`, `FR-U14`, `FR-S4`):**
   - Dependencies: `cron` (or `tokio-cron-scheduler` / `croner`) + `chrono`.
   - **Only load `[[triggers]]` from `BotManifest`s whose `ConfigTrustVerifier` status (`T1.5`) is `Trusted`!** Untrusted `bot.toml` files never register background triggers (`SEC-S2`).
-  - Persist `(trigger_key, last_fired_ms, next_fire_ms)` in `timer_cursors` (`bs-storage`).
+  - Persist `(trigger_key, last_fired_ms, next_fire_ms)` in `timer_cursors` (`bs-storage`). A due slot is claimed (compare-and-set to a 2-minute lease), dispatched, then advanced, so a failed or interrupted dispatch fires again after the lease (review-3 R14).
+  - Cron runs in the trigger's optional IANA `tz` (for example `tz = "Europe/Berlin"`), or in the node's local time zone when `tz` is omitted. Evaluation follows DST: a time skipped by spring-forward fires at the first valid time after the gap, and a time repeated by fall-back fires once (review-3 R15).
   - **OS Sleep/Wake Detection & Catch-Up:**
     - Detect wall-clock jumps (`actual_elapsed_ms - monotonic_tick_ms > 30_000`) or explicit OS wake signals (`T4.2`).
     - Apply `CatchUpPolicy`: `RunOnceOnWake` (default—even if 12 hourly ticks were missed overnight while laptop lid was closed, fire **at most 1** catch-up `automation` session, never 12 back-to-back!) or `SkipMissed` (advance `next_fire_ms` to next future slot).

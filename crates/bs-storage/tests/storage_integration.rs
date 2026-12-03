@@ -38,6 +38,7 @@ fn sample_bot_manifest(name: &str) -> BotManifest {
         triggers: vec![TriggerSpec::Timer {
             id: Some("daily".to_owned()),
             cron: Some("0 9 * * 1-5".to_owned()),
+            tz: None,
             interval_sec: None,
             catch_up: Default::default(),
             action: TriggerAction::SessionPrompt {

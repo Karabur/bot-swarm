@@ -75,6 +75,7 @@ fn bot_manifest_with_timer(name: &str) -> BotManifest {
         triggers: vec![TriggerSpec::Timer {
             id: Some("nightly".to_owned()),
             cron: Some("0 3 * * *".to_owned()),
+            tz: None,
             interval_sec: None,
             catch_up: CatchUpPolicy::SkipMissed,
             action: TriggerAction::SessionPrompt {
