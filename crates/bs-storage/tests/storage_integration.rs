@@ -513,6 +513,37 @@ async fn crud_round_trips_for_all_repositories() -> Result<()> {
             .as_ref(),
         Some(&kv)
     );
+    // A restore replaces the whole set in one transaction; a row of another plugin is
+    // refused and changes nothing (review-3 P5).
+    let restored = PluginKvRecord {
+        key: "theme".to_owned(),
+        value: serde_json::json!("dark"),
+        ..kv.clone()
+    };
+    let foreign = PluginKvRecord {
+        plugin_id: "other".to_owned(),
+        ..kv.clone()
+    };
+    assert!(db
+        .packages()
+        .replace_plugin_kv("plugin.linear", &[restored.clone(), foreign])
+        .await
+        .is_err());
+    assert_eq!(
+        db.packages().list_plugin_kv("plugin.linear").await?,
+        vec![kv.clone()]
+    );
+    db.packages()
+        .replace_plugin_kv("plugin.linear", std::slice::from_ref(&restored))
+        .await?;
+    assert_eq!(
+        db.packages().list_plugin_kv("plugin.linear").await?,
+        vec![restored]
+    );
+    db.packages().upsert_plugin_kv(&kv).await?;
+    db.packages()
+        .delete_plugin_kv("plugin.linear", "theme")
+        .await?;
 
     let snap1 = PackageSnapshotRecord {
         snapshot_id: "snap_1".to_owned(),

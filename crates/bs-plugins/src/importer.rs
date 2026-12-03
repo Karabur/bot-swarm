@@ -2,7 +2,7 @@
 
 use crate::error::{PluginError, Result};
 use crate::manifest::ExtensionManifest;
-use crate::overlay::{collect_relative_files, copy_dir_recursive};
+use crate::overlay::{collect_relative_files, replace_dir_with_copy};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
@@ -75,12 +75,8 @@ pub fn import_zip(zip_path: &Path, installed_dir: &Path) -> Result<ExtensionMani
     let pkg_root = locate_manifest_root(staging.path())?;
     let manifest = ExtensionManifest::from_file(&pkg_root.join("manifest.toml"))?;
 
-    fs::create_dir_all(installed_dir)?;
-    let target_dir = installed_dir.join(&manifest.id);
-    if target_dir.exists() {
-        fs::remove_dir_all(&target_dir)?;
-    }
-    copy_dir_recursive(&pkg_root, &target_dir)?;
+    // Copied next to the target, then renamed into place: never a partial install.
+    replace_dir_with_copy(&pkg_root, installed_dir, &manifest.id)?;
 
     Ok(manifest)
 }

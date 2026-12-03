@@ -743,23 +743,7 @@ fn change_resolution_text(
 
 /// Atomically replaces `<parent_dir>/<pkg_id>/` with a copy of `content_dir`.
 fn swap_dir_into(content_dir: &Path, parent_dir: &Path, pkg_id: &str) -> Result<()> {
-    fs::create_dir_all(parent_dir)?;
-    let target = parent_dir.join(pkg_id);
-    let swap_tmp = parent_dir.join(format!(
-        ".tmp-{pkg_id}-{}",
-        Ulid::new().to_string().to_lowercase()
-    ));
-    if let Err(err) = copy_dir_recursive(content_dir, &swap_tmp) {
-        let _ = fs::remove_dir_all(&swap_tmp);
-        return Err(err.into());
-    }
-    if target.exists() {
-        fs::remove_dir_all(&target)?;
-    }
-    if let Err(err) = fs::rename(&swap_tmp, &target) {
-        let _ = fs::remove_dir_all(&swap_tmp);
-        return Err(err.into());
-    }
+    bs_plugins::overlay::replace_dir_with_copy(content_dir, parent_dir, pkg_id)?;
     Ok(())
 }
 

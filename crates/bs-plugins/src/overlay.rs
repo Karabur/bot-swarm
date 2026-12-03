@@ -256,12 +256,21 @@ impl OverlayResolver {
 
         let tree_hash = compute_dir_tree_hash(&source.path)?;
         fs::create_dir_all(&self.local_dir)?;
-        copy_dir_recursive(&source.path, &local_target)?;
-
-        let mut forked_manifest = source.manifest;
-        forked_manifest.base_upstream_rev = Some(format!("sha256:{tree_hash}"));
-        let toml_out = forked_manifest.to_toml_string()?;
-        fs::write(local_target.join("manifest.toml"), toml_out)?;
+        // Build the whole fork in a hidden sibling, then rename it into place: a crash never
+        // leaves a partial local override that would mask the working copy.
+        let staged = new_staging_path(&self.local_dir, package_id);
+        let result = (|| -> Result<()> {
+            copy_dir_recursive(&source.path, &staged)?;
+            let mut forked_manifest = source.manifest;
+            forked_manifest.base_upstream_rev = Some(format!("sha256:{tree_hash}"));
+            let toml_out = forked_manifest.to_toml_string()?;
+            fs::write(staged.join("manifest.toml"), toml_out)?;
+            swap_staged_dir(&staged, &local_target)
+        })();
+        if let Err(err) = result {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err);
+        }
 
         Ok(local_target)
     }
@@ -354,6 +363,67 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         fs::copy(&src_file, &target)?;
     }
     Ok(())
+}
+
+/// A new hidden staging path next to `<parent_dir>/<name>/` (same file system, so it can be
+/// renamed into place). The overlay ignores directories whose name starts with `.`.
+pub fn new_staging_path(parent_dir: &Path, name: &str) -> PathBuf {
+    parent_dir.join(format!(
+        ".tmp-{name}-{}",
+        ulid::Ulid::new().to_string().to_lowercase()
+    ))
+}
+
+/// Moves the complete directory `staged` (a sibling made by [`new_staging_path`]) to
+/// `target` by rename. An existing `target` is first renamed aside and removed afterwards,
+/// so `target` is never a partial copy: it is the old tree, the new tree, or (only if the
+/// process dies between the two renames) absent, with the old tree kept in `.old-*`.
+pub fn swap_staged_dir(staged: &Path, target: &Path) -> Result<()> {
+    if fs::symlink_metadata(target).is_err() {
+        fs::rename(staged, target)?;
+        return Ok(());
+    }
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pkg")
+        .to_owned();
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let old = parent.join(format!(
+        ".old-{name}-{}",
+        ulid::Ulid::new().to_string().to_lowercase()
+    ));
+    fs::rename(target, &old)?;
+    if let Err(err) = fs::rename(staged, target) {
+        // Put the old tree back.
+        let _ = fs::rename(&old, target);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::remove_dir_all(&old) {
+        tracing::warn!(path = %old.display(), error = %err, "could not remove the replaced package copy");
+    }
+    Ok(())
+}
+
+/// Replaces `<parent_dir>/<name>/` with a copy of `content_dir` atomically: the copy is
+/// made in a hidden sibling and renamed into place ([`swap_staged_dir`]). A failed copy
+/// leaves the old directory untouched.
+pub fn replace_dir_with_copy(content_dir: &Path, parent_dir: &Path, name: &str) -> Result<PathBuf> {
+    if !content_dir.is_dir() {
+        return Err(PluginError::PackageNotFound(
+            content_dir.display().to_string(),
+        ));
+    }
+    fs::create_dir_all(parent_dir)?;
+    let target = parent_dir.join(name);
+    let staged = new_staging_path(parent_dir, name);
+    let result =
+        copy_dir_recursive(content_dir, &staged).and_then(|()| swap_staged_dir(&staged, &target));
+    if let Err(err) = result {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(err);
+    }
+    Ok(target)
 }
 
 /// Computes a deterministic SHA-256 hex digest over all files in `dir`.
@@ -488,6 +558,55 @@ mod tests {
 
         let all = resolver.resolve_all()?;
         assert_eq!(all.len(), 2);
+        Ok(())
+    }
+
+    /// review-3 P5: a replace either fully happens or leaves the old tree as it was, and no
+    /// staging directory is left behind.
+    #[cfg(unix)]
+    #[test]
+    fn replace_dir_with_copy_is_all_or_nothing() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new()?;
+        let layer = tmp.path().join("installed");
+        let old = write_pkg(&layer, "alpha", "1.0.0", "const v = 1;")?;
+        fs::write(old.join("stale.txt"), "only in v1")?;
+
+        // A copy that fails half-way (an unreadable file) changes nothing.
+        let bad = write_pkg(
+            &tmp.path().join("src-bad"),
+            "alpha",
+            "2.0.0",
+            "const v = 2;",
+        )?;
+        let unreadable = bad.join("z-unreadable.txt");
+        fs::write(&unreadable, "x")?;
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))?;
+        assert!(replace_dir_with_copy(&bad, &layer, "alpha").is_err());
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(fs::read_to_string(old.join("plugin.ts"))?, "const v = 1;");
+        assert!(old.join("stale.txt").is_file());
+
+        // A good copy replaces the whole tree: no stale files.
+        let good = write_pkg(
+            &tmp.path().join("src-good"),
+            "alpha",
+            "2.0.0",
+            "const v = 2;",
+        )?;
+        replace_dir_with_copy(&good, &layer, "alpha")?;
+        assert_eq!(fs::read_to_string(old.join("plugin.ts"))?, "const v = 2;");
+        assert!(!old.join("stale.txt").exists());
+
+        // A missing source never replaces the target with an empty directory.
+        assert!(replace_dir_with_copy(&tmp.path().join("nope"), &layer, "alpha").is_err());
+        assert!(old.join("plugin.ts").is_file());
+
+        let names: Vec<String> = fs::read_dir(&layer)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["alpha".to_owned()]);
         Ok(())
     }
 

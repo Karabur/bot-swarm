@@ -272,6 +272,45 @@ impl PackagesRepo {
             .await
     }
 
+    /// Replaces every KV entry of `plugin_id` with `records` in one transaction: readers see
+    /// either the old set or the new one, never a mix. Records of other plugins are refused.
+    pub async fn replace_plugin_kv(
+        &self,
+        plugin_id: &str,
+        records: &[PluginKvRecord],
+    ) -> Result<()> {
+        let pid = plugin_id.to_owned();
+        let mut rows = Vec::with_capacity(records.len());
+        for record in records {
+            if record.plugin_id != plugin_id {
+                return Err(StorageError::InvalidArgument(format!(
+                    "plugin_kv row of `{}` in a restore of `{plugin_id}`",
+                    record.plugin_id
+                )));
+            }
+            rows.push((
+                record.key.clone(),
+                serde_json::to_string(&record.value)?,
+                record.updated_at_ms,
+            ));
+        }
+        self.db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute("DELETE FROM plugin_kv WHERE plugin_id = ?1", params![pid])?;
+                for (key, value_json, updated_at_ms) in rows {
+                    tx.execute(
+                        "INSERT INTO plugin_kv (plugin_id, key, value_json, updated_at_ms)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![pid, key, value_json, updated_at_ms],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
     /// Deletes a plugin key-value entry, returning `true` if removed.
     pub async fn delete_plugin_kv(&self, plugin_id: &str, key: &str) -> Result<bool> {
         let pid = plugin_id.to_owned();

@@ -33,7 +33,7 @@ use crate::window_manager::{
     clamp_main_window_if_needed, open_or_recreate_main_skin_window, EVENT_WORLD_DELTA,
     EVENT_WORLD_RESYNC,
 };
-use bs_plugins::overlay::copy_dir_recursive;
+use bs_plugins::overlay::replace_dir_with_copy;
 use bs_plugins::register_workflows_catalog;
 use bs_proto::{BotManifest, ProjectId, ProjectManifest, WorldDelta};
 use bs_storage::AppPaths;
@@ -105,8 +105,10 @@ fn sync_bundled_packages(src_bundled: &Path, dst_bundled: &Path) {
             .map(|m| m.id)
             .or_else(|| entry.file_name().to_str().map(ToOwned::to_owned));
         if let Some(target_name) = dir_name {
-            let dst_pkg = dst_bundled.join(target_name);
-            let _ = copy_dir_recursive(&src_pkg, &dst_pkg);
+            // Swapped in by rename: no stale or partial files from an earlier version.
+            if let Err(err) = replace_dir_with_copy(&src_pkg, dst_bundled, &target_name) {
+                tracing::warn!(package = %target_name, error = %err, "could not update a bundled package");
+            }
         }
     }
 }

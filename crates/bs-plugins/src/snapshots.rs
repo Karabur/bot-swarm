@@ -3,11 +3,10 @@
 use crate::error::{PluginError, Result};
 use crate::importer::{extract_zip_bytes_safely, zip_dir_to_bytes, TempStagingDir};
 use crate::manifest::{validate_package_id, ExtensionManifest};
-use crate::overlay::copy_dir_recursive;
+use crate::overlay::replace_dir_with_copy;
 use bs_storage::{PackageSnapshotRecord, PluginKvRecord, StorageDb};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::PathBuf;
 use ulid::Ulid;
 
@@ -69,8 +68,10 @@ impl PackageSnapshotManager {
         Ok(record)
     }
 
-    /// Atomically restores both `packages/local/<package_id>/` files and all `plugin_kv` rows
-    /// from the most recent snapshot.
+    /// Restores `packages/local/<package_id>/` and all `plugin_kv` rows from the most recent
+    /// snapshot. The files are swapped in by rename (never a partial tree) and the KV rows are
+    /// replaced in one transaction. The KV rows are restored first: if that fails, nothing
+    /// changed.
     pub async fn rollback_latest(&self, package_id: &str) -> Result<PackageSnapshotRecord> {
         validate_package_id(package_id)?;
         let snapshot = self
@@ -86,27 +87,21 @@ impl PackageSnapshotManager {
         let staging = TempStagingDir::new("bs_rollback")?;
         extract_zip_bytes_safely(&snapshot.archive_blob, staging.path())?;
 
-        let target_dir = self.local_dir.join(package_id);
-        if target_dir.exists() {
-            fs::remove_dir_all(&target_dir)?;
-        }
-        copy_dir_recursive(staging.path(), &target_dir)?;
-
-        // Restore `plugin_kv` rows via `PackagesRepo`.
-        let repo = self.db.packages();
-        let existing = repo.list_plugin_kv(package_id).await?;
-        for item in existing {
-            repo.delete_plugin_kv(package_id, &item.key).await?;
-        }
-        for entry in entries {
-            repo.upsert_plugin_kv(&PluginKvRecord {
+        let rows: Vec<PluginKvRecord> = entries
+            .into_iter()
+            .map(|entry| PluginKvRecord {
                 plugin_id: package_id.to_owned(),
                 key: entry.key,
                 value: entry.value,
                 updated_at_ms: entry.updated_at_ms,
             })
+            .collect();
+        self.db
+            .packages()
+            .replace_plugin_kv(package_id, &rows)
             .await?;
-        }
+
+        replace_dir_with_copy(staging.path(), &self.local_dir, package_id)?;
 
         Ok(snapshot)
     }
@@ -115,6 +110,7 @@ impl PackageSnapshotManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use crate::overlay::OverlayResolver;
     use anyhow::Result;
     use bs_storage::PluginKvRecord;

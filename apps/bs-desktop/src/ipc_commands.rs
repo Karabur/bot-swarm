@@ -2293,13 +2293,14 @@ async fn package_import_direct(
         });
     }
     let staged_pkg = staging_installed.join(&manifest.id);
-    let target = state.overlay.installed_dir.join(&manifest.id);
-    fs::create_dir_all(&state.overlay.installed_dir)?;
-    if target.exists() {
-        fs::remove_dir_all(&target)?;
-    }
-    bs_plugins::overlay::copy_dir_recursive(&staged_pkg, &target)?;
+    // Copied next to the target and renamed into place: never a partial install.
+    let swapped = bs_plugins::overlay::replace_dir_with_copy(
+        &staged_pkg,
+        &state.overlay.installed_dir,
+        &manifest.id,
+    );
     let _ = fs::remove_dir_all(&staging_installed);
+    swapped?;
     audit_best_effort(
         state,
         caller.audit_actor(),
