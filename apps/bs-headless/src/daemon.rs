@@ -448,11 +448,11 @@ impl HeadlessNodeRuntime {
         let ticket_store = Arc::new(PairingTicketStore::new());
         // One persisted HLC per node: sync observes every ingested message on the clock that
         // stamps local posts (review-3 F4).
-        let causal_sync = Arc::new(CausalSyncEngine::with_clock(
-            node_id,
-            db.clone(),
-            group_chat.node_clock(),
-        ));
+        // It signs the messages this node originates, so peers can relay them (review-3 F5).
+        let causal_sync = Arc::new(
+            CausalSyncEngine::with_clock(node_id, db.clone(), group_chat.node_clock())
+                .with_signing_identity(&identity),
+        );
         wire_remote_mentions(&causal_sync, &group_chat, &db);
 
         let workflows_dir = paths.home_dir().join("workflows");

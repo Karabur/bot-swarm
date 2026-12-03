@@ -16,9 +16,12 @@ pub mod remote_world;
 pub mod signed_approvals;
 pub mod transport;
 
+pub use causal_sync::{
+    group_message_signing_bytes, sign_group_message, verify_group_message, ContextSnippetHandoff,
+    OriginFrontier, WireGroupMessage, GROUP_MESSAGE_SIG_DOMAIN,
+};
 #[cfg(feature = "server")]
 pub use causal_sync::{BotMentionWakeup, CausalSyncEngine, ParticipantSource, SyncIngestResult};
-pub use causal_sync::{ContextSnippetHandoff, OriginFrontier, WireGroupMessage};
 pub use discovery::{
     parse_tailscale_status_json, DiscoveryBoxFuture, InMemoryLanDiscoveryBackend,
     LanDiscoveryBackend, MdnsServiceAnnouncement, MockTailscaleTransport,

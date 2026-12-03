@@ -26,6 +26,13 @@ pub struct GroupMessageRecord {
 /// Hold reason: the message's HLC is too far ahead of the local wall clock.
 pub const HOLD_REASON_CLOCK_SKEW: &str = "clock_skew";
 
+/// Hold reason: the origin node is not a paired peer node, so the message cannot be verified
+/// (held with `authentic = false`; re-checked once the origin is paired).
+pub const HOLD_REASON_UNVERIFIED_ORIGIN: &str = "unverified_origin";
+
+/// Hold reason: an authentic message whose Project does not match its channel (never stored).
+pub const HOLD_REASON_INVALID_PROJECT: &str = "invalid_project";
+
 /// A synced message that sync could not store yet (`group_message_holds`, review-3 F6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupMessageHoldRecord {
@@ -340,6 +347,73 @@ impl GroupChatRepo {
                         message_json: json,
                         held_at_ms: at,
                     });
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// Returns, per origin, the highest HLC among held messages that are not known to be
+    /// authentic (`authentic = 0`) in `channel_id`.
+    pub async fn unverified_hold_frontier(
+        &self,
+        channel_id: &str,
+    ) -> Result<Vec<(NodeId, HlcTimestamp)>> {
+        let channel = channel_id.to_owned();
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT origin_node_id, MAX(hlc)
+                     FROM group_message_holds
+                     WHERE channel_id = ?1 AND authentic = 0
+                     GROUP BY origin_node_id
+                     ORDER BY origin_node_id ASC",
+                )?;
+                let rows = stmt.query_map(params![channel], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (origin, hlc) = row?;
+                    out.push((NodeId::from_str(&origin)?, HlcTimestamp::from_str(&hlc)?));
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// Stores the origin signature of a group message (first one wins).
+    pub async fn put_group_message_sig(&self, msg_id: &str, origin_sig: &str) -> Result<()> {
+        let id = msg_id.to_owned();
+        let sig = origin_sig.to_owned();
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO group_message_sigs (msg_id, origin_sig) VALUES (?1, ?2)",
+                    params![id, sig],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Returns the stored origin signatures of `msg_ids` (missing ids are left out).
+    pub async fn list_group_message_sigs(
+        &self,
+        msg_ids: &[String],
+    ) -> Result<HashMap<String, String>> {
+        let ids = msg_ids.to_vec();
+        self.db
+            .read(move |conn| {
+                let mut stmt =
+                    conn.prepare("SELECT origin_sig FROM group_message_sigs WHERE msg_id = ?1")?;
+                let mut out = HashMap::new();
+                for id in ids {
+                    let sig: Option<String> =
+                        stmt.query_row(params![id], |row| row.get(0)).optional()?;
+                    if let Some(sig) = sig {
+                        out.insert(id, sig);
+                    }
                 }
                 Ok(out)
             })

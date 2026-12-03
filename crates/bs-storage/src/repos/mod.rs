@@ -22,7 +22,7 @@ pub use audit::{AuditLogQuery, AuditLogRecord, AuditRepo, NewAuditLog, MAX_AUDIT
 pub use bots::{BotRecord, BotsRepo};
 pub use group_chat::{
     GroupChatRepo, GroupMessageHoldRecord, GroupMessageRecord, PeerSyncCursorRecord,
-    HOLD_REASON_CLOCK_SKEW,
+    HOLD_REASON_CLOCK_SKEW, HOLD_REASON_INVALID_PROJECT, HOLD_REASON_UNVERIFIED_ORIGIN,
 };
 pub use packages::{
     ChangeRequestRecord, ChangeRequestStatus, PackageSnapshotRecord, PackagesRepo, PluginKvRecord,
