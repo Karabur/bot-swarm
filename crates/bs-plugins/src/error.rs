@@ -81,6 +81,10 @@ pub enum PluginError {
     #[error("workflow run went over its time budget of {timeout_sec}s")]
     RunDeadlineExceeded { timeout_sec: u64 },
 
+    /// A human decision was given for a run that does not wait for it.
+    #[error("workflow run is not waiting for this decision: {0}")]
+    WorkflowNotWaiting(String),
+
     /// Another executor holds the run lease and keeps renewing it.
     #[error("workflow run is busy: {0}")]
     WorkflowRunBusy(String),

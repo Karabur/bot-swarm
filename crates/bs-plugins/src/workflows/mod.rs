@@ -11,7 +11,8 @@ pub use engine::{
     DEFAULT_RUN_LEASE_TTL,
 };
 pub use journal::{
-    LeaseAttempt, RunLease, StepCheckpoints, WorkflowJournal, WorkflowRunState, WorkflowRunStatus,
+    approval_key, ApprovalDecision, LeaseAttempt, RunLease, StepCheckpoints, WaitingStep,
+    WorkflowJournal, WorkflowRunState, WorkflowRunStatus,
 };
 pub use schema::{
     ConditionExpr, StepExecutionOutput, WorkflowEvalContext, WorkflowSpec, WorkflowStepSpec,

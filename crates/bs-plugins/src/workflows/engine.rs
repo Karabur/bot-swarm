@@ -9,7 +9,8 @@ use crate::registry::{
     CatalogItem, CatalogSpec, ExtensionRegistry, LaunchParamField, LaunchParamFieldType,
 };
 use crate::workflows::journal::{
-    LeaseAttempt, RunLease, StepCheckpoints, WorkflowJournal, WorkflowRunState, WorkflowRunStatus,
+    LeaseAttempt, RunLease, StepCheckpoints, WaitingStep, WorkflowJournal, WorkflowRunState,
+    WorkflowRunStatus,
 };
 use crate::workflows::schema::{
     StepExecutionOutput, WorkflowEvalContext, WorkflowSpec, WorkflowStepSpec,
@@ -620,6 +621,10 @@ impl WorkflowEngine {
                 ..Default::default()
             },
         );
+        state.waiting = Some(WaitingStep {
+            step_id: step_id.to_owned(),
+            iteration,
+        });
         self.journal
             .checkpoint_run(
                 d.lease,
@@ -732,7 +737,7 @@ impl WorkflowEngine {
                 self.complete_step(d, id, iteration, &out, state).await?;
                 Ok(Some(None))
             }
-            Recovery::Ask => match state.approval_granted.remove(id) {
+            Recovery::Ask => match state.take_approval(id, iteration) {
                 // The user approved a re-run; the decision is used once.
                 Some(true) => Ok(None),
                 Some(false) => Err(PluginError::PermissionDenied(format!(
@@ -1185,7 +1190,7 @@ impl WorkflowEngine {
                     id,
                     prompt_template,
                     ..
-                } => match state.approval_granted.get(id).copied() {
+                } => match state.approval(id, iteration) {
                     Some(true) => {
                         let step_out = StepExecutionOutput {
                             exit_code: Some(0),
@@ -1539,6 +1544,7 @@ pub fn register_workflows_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workflows::journal::approval_key;
     use anyhow::Result;
     use bs_harnesses::TurnOutcome;
     use bs_proto::{BotId, NodeId, SessionKind, TriggerProvenance};
@@ -2435,6 +2441,94 @@ steps:
         let steps = engine.journal().list_steps(&run_id).await?;
         let ticks = steps.iter().filter(|s| s.step_id == "tick").count();
         assert_eq!(ticks, 1, "only the one pass left in the budget ran");
+        Ok(())
+    }
+
+    /// Review-3 P12: an approval inside a loop asks again on every pass, and a decision is
+    /// only accepted while the run waits at that step.
+    #[tokio::test]
+    async fn loop_approval_asks_on_every_pass_and_needs_a_waiting_run() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let counter = tmp.path().join("ticks.txt");
+        let spec = WorkflowSpec::from_yaml(&format!(
+            r#"
+id: gated
+name: Gated
+steps:
+  - type: loop
+    id: rounds
+    until_expr: {{ op: equals, left: "{{{{steps.gate.iteration}}}}", right: 2 }}
+    max_iterations: 3
+    body:
+      - type: exec
+        id: tick
+        title: Tick
+        program: sh
+        args: ["-c", {script}]
+      - type: human_approval
+        id: gate
+        prompt_template: "Go on?"
+"#,
+            script = serde_json::to_string(&format!("echo x >> '{}'", counter.display()))?
+        ))?;
+        let db = StorageDb::open_in_memory().await?;
+        db.run_migrations().await?;
+        let engine = WorkflowEngine::new(db.workflows());
+        let session_id = SessionId::new_ulid();
+        let ctx = plain_ctx(&session_id, tmp.path(), mock_agent());
+
+        let first = engine
+            .run_workflow(&spec, &session_id, serde_json::json!({}), &ctx)
+            .await?;
+        assert_eq!(first.status, WorkflowRunStatus::WaitingInput);
+        let run_id = first.run_id;
+        assert_eq!(
+            first.state.waiting,
+            Some(WaitingStep {
+                step_id: "gate".to_owned(),
+                iteration: 1
+            })
+        );
+        // A decision for another step is refused.
+        assert!(matches!(
+            engine.approve_human_step(&run_id, "tick", true).await,
+            Err(PluginError::WorkflowNotWaiting(_))
+        ));
+        engine.approve_human_step(&run_id, "gate", true).await?;
+        // A second answer is refused: the run no longer waits.
+        assert!(matches!(
+            engine.approve_human_step(&run_id, "gate", false).await,
+            Err(PluginError::WorkflowNotWaiting(_))
+        ));
+
+        // The second pass asks again instead of reusing the first decision.
+        let second = engine.resume_workflow_run(&spec, &run_id, &ctx).await?;
+        assert_eq!(second.status, WorkflowRunStatus::WaitingInput, "{second:?}");
+        assert_eq!(
+            second.state.waiting,
+            Some(WaitingStep {
+                step_id: "gate".to_owned(),
+                iteration: 2
+            })
+        );
+        assert_eq!(std::fs::read_to_string(&counter)?.lines().count(), 2);
+        let decision = second
+            .state
+            .approvals
+            .get(&approval_key("gate", 1))
+            .copied();
+        assert!(decision.is_some_and(|d| d.approved && d.decided_at_ms > 0));
+
+        engine.approve_human_step(&run_id, "gate", true).await?;
+        let done = engine.resume_workflow_run(&spec, &run_id, &ctx).await?;
+        assert_eq!(done.status, WorkflowRunStatus::Completed);
+        assert_eq!(std::fs::read_to_string(&counter)?.lines().count(), 2);
+
+        // A finished run takes no decision.
+        assert!(matches!(
+            engine.approve_human_step(&run_id, "gate", true).await,
+            Err(PluginError::WorkflowNotWaiting(_))
+        ));
         Ok(())
     }
 }

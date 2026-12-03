@@ -47,14 +47,41 @@ impl WorkflowRunStatus {
     }
 }
 
+/// The step a paused run waits at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingStep {
+    pub step_id: String,
+    pub iteration: u32,
+}
+
+/// A recorded human decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalDecision {
+    pub approved: bool,
+    pub decided_at_ms: i64,
+}
+
+/// Key of a decision in [`WorkflowRunState::approvals`]: one per step and iteration, so a
+/// loop asks again on every pass (review-3 P12).
+pub fn approval_key(step_id: &str, iteration: u32) -> String {
+    format!("{step_id}#{iteration}")
+}
+
 /// Serializable run checkpoint stored in `workflow_runs.state_json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowRunState {
     pub eval: WorkflowEvalContext,
     #[serde(default)]
     pub loop_iterations: BTreeMap<String, u32>,
-    #[serde(default)]
+    /// Decisions recorded before review-3 P12, keyed by step id only. Read for iteration 0.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub approval_granted: BTreeMap<String, bool>,
+    /// Human decisions keyed by [`approval_key`].
+    #[serde(default)]
+    pub approvals: BTreeMap<String, ApprovalDecision>,
+    /// The step the run waits at, while it is `waiting_input`.
+    #[serde(default)]
+    pub waiting: Option<WaitingStep>,
     #[serde(default)]
     pub last_error: Option<String>,
     /// Execution time used so far, in milliseconds, over every executor that ran the run
@@ -65,6 +92,31 @@ pub struct WorkflowRunState {
     /// Loop body passes run so far, over all loops (review-3 P11).
     #[serde(default)]
     pub loop_passes: u32,
+}
+
+impl WorkflowRunState {
+    /// The decision for `step_id` at `iteration`, if one was recorded.
+    pub fn approval(&self, step_id: &str, iteration: u32) -> Option<bool> {
+        self.approvals
+            .get(&approval_key(step_id, iteration))
+            .map(|d| d.approved)
+            .or_else(|| {
+                (iteration == 0)
+                    .then(|| self.approval_granted.get(step_id).copied())
+                    .flatten()
+            })
+    }
+
+    /// Removes and returns the decision for `step_id` at `iteration` (a decision that is used
+    /// once, like the approval to re-run an interrupted step).
+    pub fn take_approval(&mut self, step_id: &str, iteration: u32) -> Option<bool> {
+        let decision = self.approval(step_id, iteration);
+        self.approvals.remove(&approval_key(step_id, iteration));
+        if iteration == 0 {
+            self.approval_granted.remove(step_id);
+        }
+        decision
+    }
 }
 
 /// The run lease one executor holds while it drives a run (review-3 P2).
@@ -410,7 +462,12 @@ impl WorkflowJournal {
             .collect())
     }
 
-    /// Records a human approval decision for a paused `HumanApproval` step.
+    /// Records a human decision for the step a paused run waits at (review-3 P12).
+    ///
+    /// The run must be `waiting_input` at `step_id`. The decision is keyed by the step and the
+    /// iteration it waits in, so a loop asks again on its next pass, and it is written with a
+    /// compare-and-set on the waiting state: a second answer, or an answer for a run that moved
+    /// on, is refused.
     pub async fn record_human_approval(
         &self,
         run_id: &WorkflowRunId,
@@ -418,7 +475,38 @@ impl WorkflowJournal {
         approved: bool,
     ) -> Result<()> {
         let (run, mut state, _) = self.load_checkpoint(run_id).await?;
-        state.approval_granted.insert(step_id.to_owned(), approved);
+        if WorkflowRunStatus::from_db_str(&run.status) != WorkflowRunStatus::WaitingInput
+            || run.current_step_id.as_deref() != Some(step_id)
+        {
+            return Err(PluginError::WorkflowNotWaiting(format!(
+                "run {run_id} is not waiting for a decision at step `{step_id}`"
+            )));
+        }
+        let iteration = match &state.waiting {
+            Some(waiting) if waiting.step_id == step_id => waiting.iteration,
+            Some(waiting) => {
+                return Err(PluginError::WorkflowNotWaiting(format!(
+                    "run {run_id} waits at step `{}`, not `{step_id}`",
+                    waiting.step_id
+                )))
+            }
+            // A run paused before decisions had iterations.
+            None => state.eval.steps.get(step_id).map_or(0, |s| s.iteration),
+        };
+        if state.approval(step_id, iteration).is_some() {
+            return Err(PluginError::WorkflowNotWaiting(format!(
+                "step `{step_id}` of run {run_id} already has a decision"
+            )));
+        }
+        let now = now_ms();
+        state.approvals.insert(
+            approval_key(step_id, iteration),
+            ApprovalDecision {
+                approved,
+                decided_at_ms: now,
+            },
+        );
+        state.waiting = None;
         let next_status = if approved {
             WorkflowRunStatus::Running
         } else {
@@ -427,13 +515,12 @@ impl WorkflowJournal {
         if !approved {
             state.last_error = Some(format!("human approval denied at step `{step_id}`"));
         }
-        let now = now_ms();
         let written = self
             .repo
             .update_workflow_run_if(
                 run_id,
-                &run.status,
-                run.current_step_id.as_deref(),
+                WorkflowRunStatus::WaitingInput.as_str(),
+                Some(step_id),
                 now,
                 &WorkflowRunUpdate {
                     status: next_status.as_str().to_owned(),
@@ -444,8 +531,8 @@ impl WorkflowJournal {
             )
             .await?;
         if !written {
-            return Err(PluginError::WorkflowRunBusy(format!(
-                "run {run_id} changed while the approval was recorded"
+            return Err(PluginError::WorkflowNotWaiting(format!(
+                "run {run_id} changed while the decision was recorded"
             )));
         }
         Ok(())
