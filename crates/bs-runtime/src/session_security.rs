@@ -481,6 +481,8 @@ fn start_brokers(
                     session_label,
                     writable_mounts,
                     readable_mounts,
+                    denied_paths,
+                    write_denied_paths,
                 } = policy;
                 let filter = bs_vault::SocketFilter::start(
                     runtime,
@@ -490,6 +492,8 @@ fn start_brokers(
                         session_label: session_label.clone(),
                         writable_mounts: writable_mounts.clone(),
                         readable_mounts: readable_mounts.clone(),
+                        denied_paths: denied_paths.clone(),
+                        write_denied_paths: write_denied_paths.clone(),
                     },
                 )
                 .map_err(|e| format!("Could not start the Docker filter: {e}"))?;

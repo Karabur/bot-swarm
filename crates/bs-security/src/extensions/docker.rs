@@ -6,7 +6,8 @@
 //! the daemon socket, and `DOCKER_HOST` points to the filter.
 //!
 //! What the filter lets a session do (see `bs_vault::socket_filter` for the rules):
-//! - Run containers that mount only the workspace and the session's temp directory.
+//! - Run containers that mount only the workspace and the session's temp directory, never a
+//!   denied path, and a path that is read-only for the agent (`.git/hooks`) only read-only.
 //! - See and control only the containers, networks and volumes it created itself.
 //! - Pull images and build with the classic builder.
 //!
@@ -152,6 +153,9 @@ impl SandboxExtension for DockerExtension {
                 session_label: ctx.session_id.as_str().to_owned(),
                 writable_mounts: vec![ctx.workspace_root.clone(), ctx.session_tmp.clone()],
                 readable_mounts: Vec::new(),
+                // The kernel fills both in from the final plan.
+                denied_paths: Vec::new(),
+                write_denied_paths: Vec::new(),
             },
         });
         contribution.notices.push(UserNotice {
@@ -163,7 +167,9 @@ impl SandboxExtension for DockerExtension {
         contribution.preamble = Some(
             "Docker: `docker` works through a filter. You see and control only the containers, \
              networks and volumes that you created in this session. A container can mount only \
-             your workspace and $TMPDIR. Not available: privileged mode, added capabilities, \
+             your workspace and $TMPDIR, and a folder that is read-only for you (such as the \
+             repository's `.git/hooks`) only read-only: mount the workspace with `:ro`, or mount \
+             a subfolder. Not available: privileged mode, added capabilities, \
              devices, the host network, ports published on other addresses than 127.0.0.1, \
              BuildKit (builds use the classic builder), image removal and swarm. Create a named \
              volume with `docker volume create` before you mount it. A refused request answers \

@@ -510,6 +510,25 @@ impl SecurityKernel {
             );
         }
         plan.preamble = preambles.join("\n\n");
+        // A container daemon runs outside the agent's sandbox. Its filter gets the final deny
+        // and write-deny lists, so a container cannot write where the agent may not.
+        let denied = plan.denied.clone();
+        let write_denied = plan.write_denied.clone();
+        for broker in &mut plan.brokers {
+            if let BrokerSpec::SocketFilter {
+                policy:
+                    SocketFilterPolicy::Docker {
+                        denied_paths,
+                        write_denied_paths,
+                        ..
+                    },
+                ..
+            } = broker
+            {
+                denied_paths.clone_from(&denied);
+                write_denied_paths.clone_from(&write_denied);
+            }
+        }
         Ok(plan)
     }
 

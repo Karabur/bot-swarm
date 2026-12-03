@@ -12,7 +12,10 @@
 //!   an object without it is refused.
 //! - **Mounts.** A container may mount only host paths that the agent itself can already
 //!   reach. The path is resolved first, so a symlink cannot lead outside. A socket is never
-//!   mounted.
+//!   mounted. A mount may not contain or sit inside a path the agent is denied, and a writable
+//!   mount may not contain or sit inside a path that is read-only for the agent (such as the
+//!   repository's `.git/hooks`): the daemon runs outside the agent's sandbox, so it would
+//!   otherwise write there for it.
 //! - **No extra power.** No `privileged`, no added capabilities, no devices, no host network,
 //!   host PID or host IPC, no security options. Published ports bind to 127.0.0.1.
 //! - **No swarm, plugins, image removal, system-wide prune or BuildKit sessions.** Builds use
@@ -60,6 +63,29 @@ pub struct DockerFilterPolicy {
     pub writable_mounts: Vec<PathBuf>,
     /// Host paths a container may mount read-only.
     pub readable_mounts: Vec<PathBuf>,
+    /// Paths the agent can neither read nor write. No mount may contain or sit inside one.
+    pub denied_paths: Vec<PathBuf>,
+    /// Paths the agent can read but not write. No writable mount may contain or sit inside one.
+    pub write_denied_paths: Vec<PathBuf>,
+}
+
+/// Resolves `path` like the daemon would: symlinks of the part that exists are followed, a
+/// missing tail is kept as written.
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(current) {
+            return tail.iter().rev().fold(resolved, |acc, part| acc.join(part));
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_owned());
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 impl DockerFilterPolicy {
@@ -90,6 +116,27 @@ impl DockerFilterPolicy {
                     .unwrap_or(false)
             })
         };
+        let overlaps = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|p| resolve_existing_prefix(p))
+                .find(|p| resolved.starts_with(p) || p.starts_with(&resolved))
+        };
+        if let Some(denied) = overlaps(&self.denied_paths) {
+            return Err(format!(
+                "`{raw}` overlaps `{}`, which this sandbox denies",
+                denied.display()
+            ));
+        }
+        if !read_only {
+            if let Some(locked) = overlaps(&self.write_denied_paths) {
+                return Err(format!(
+                    "`{raw}` overlaps `{}`, which is read-only in this sandbox. Mount it \
+                     read-only (add `:ro`), or mount a subfolder that does not contain it.",
+                    locked.display()
+                ));
+            }
+        }
         if within(&self.writable_mounts) || (read_only && within(&self.readable_mounts)) {
             return Ok(resolved);
         }
@@ -1204,6 +1251,8 @@ mod tests {
                 session_label: LABEL.to_owned(),
                 writable_mounts: vec![workspace.clone()],
                 readable_mounts: vec![readable],
+                denied_paths: Vec::new(),
+                write_denied_paths: Vec::new(),
             },
             dir,
             workspace,
@@ -1332,6 +1381,71 @@ mod tests {
         let ro = fx.policy.readable_mounts[0].to_string_lossy().into_owned();
         assert!(create(&fx.policy, json!({ "Binds": [format!("{ro}:/ref:ro")] })).is_ok());
         assert!(refused(json!({ "Binds": [format!("{ro}:/ref")] })).contains("read-only"));
+        drop(fx.dir);
+        Ok(())
+    }
+
+    #[test]
+    fn mounts_never_reach_paths_the_agent_may_not_write() -> Result<()> {
+        let mut fx = fixture()?;
+        let ws = fx.workspace.to_string_lossy().into_owned();
+        let hooks = fx.workspace.join(".git/hooks");
+        let secret = fx.workspace.join("secret");
+        std::fs::create_dir_all(&hooks)?;
+        std::fs::create_dir_all(&secret)?;
+        std::fs::create_dir_all(fx.workspace.join("target"))?;
+        fx.policy.write_denied_paths.push(hooks.clone());
+        let refused =
+            |policy: &DockerFilterPolicy, host_config: Value| match create(policy, host_config) {
+                Ok(_) => "accepted".to_owned(),
+                Err(reason) => reason,
+            };
+
+        // A writable mount of the workspace would let the daemon write `.git/hooks`.
+        for host_config in [
+            json!({ "Binds": [format!("{ws}:/app")] }),
+            json!({ "Binds": [format!("{ws}/.git:/g")] }),
+            json!({ "Binds": [format!("{ws}/.git/hooks:/h")] }),
+            json!({ "Mounts": [{ "Type": "bind", "Source": ws, "Target": "/app" }] }),
+        ] {
+            let reason = refused(&fx.policy, host_config.clone());
+            assert!(
+                reason.contains("read-only in this sandbox"),
+                "{host_config}: {reason}"
+            );
+        }
+        // A symlink that leads into the read-only path is resolved first.
+        std::os::unix::fs::symlink(&hooks, fx.workspace.join("link"))?;
+        assert!(
+            refused(&fx.policy, json!({ "Binds": [format!("{ws}/link:/h")] }))
+                .contains("read-only")
+        );
+
+        // Read-only is fine, and so is a writable subfolder without a read-only path in it.
+        let secret_free = fx.workspace.join("target").to_string_lossy().into_owned();
+        assert!(create(&fx.policy, json!({ "Binds": [format!("{ws}/.git:/g:ro")] })).is_ok());
+        assert!(create(
+            &fx.policy,
+            json!({ "Binds": [format!("{secret_free}:/out")] })
+        )
+        .is_ok());
+        assert!(create(
+            &fx.policy,
+            json!({ "Mounts": [{ "Type": "bind", "Source": format!("{ws}/.git"), "Target": "/g",
+                                 "ReadOnly": true }] })
+        )
+        .is_ok());
+
+        // A denied path cannot be mounted at all, not even read-only or as part of its parent.
+        fx.policy.write_denied_paths.clear();
+        fx.policy.denied_paths.push(secret.clone());
+        for host_config in [
+            json!({ "Binds": [format!("{ws}:/app:ro")] }),
+            json!({ "Binds": [format!("{}:/s:ro", secret.display())] }),
+        ] {
+            let reason = refused(&fx.policy, host_config.clone());
+            assert!(reason.contains("denies"), "{host_config}: {reason}");
+        }
         drop(fx.dir);
         Ok(())
     }

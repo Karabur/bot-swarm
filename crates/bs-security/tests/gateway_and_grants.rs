@@ -410,6 +410,8 @@ fn the_ceiling_limits_gateway_hosts_secrets_network_rules_and_filters() -> Resul
                 session_label: "sess_gw".to_owned(),
                 writable_mounts: vec![mount.to_path_buf()],
                 readable_mounts: Vec::new(),
+                denied_paths: Vec::new(),
+                write_denied_paths: Vec::new(),
             },
         }],
         ..Contribution::default()

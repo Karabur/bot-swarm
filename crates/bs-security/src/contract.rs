@@ -429,6 +429,15 @@ pub enum SocketFilterPolicy {
         writable_mounts: Vec<PathBuf>,
         /// Host paths a container may mount read-only.
         readable_mounts: Vec<PathBuf>,
+        /// The session's denied paths. The kernel fills this in from the final plan; what an
+        /// extension puts here is replaced.
+        #[serde(default)]
+        denied_paths: Vec<PathBuf>,
+        /// The session's write-denied paths (such as `.git/hooks` and the kernel session
+        /// directory). The kernel fills this in from the final plan; what an extension puts
+        /// here is replaced.
+        #[serde(default)]
+        write_denied_paths: Vec<PathBuf>,
     },
 }
 

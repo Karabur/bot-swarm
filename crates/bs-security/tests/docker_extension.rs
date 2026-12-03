@@ -173,6 +173,8 @@ fn docker_is_off_by_default_and_the_session_gets_only_the_filter() -> Result<()>
                 session_label,
                 writable_mounts,
                 readable_mounts,
+                denied_paths,
+                write_denied_paths,
             },
     }] = plan.brokers.as_slice()
     else {
@@ -186,6 +188,11 @@ fn docker_is_off_by_default_and_the_session_gets_only_the_filter() -> Result<()>
         &vec![fx.workspace.clone(), fx.session_tmp.clone()]
     );
     assert!(readable_mounts.is_empty());
+    // The kernel hands the filter the final deny lists: a container may not write where the
+    // agent may not (the kernel session directory, `.git/hooks`).
+    assert_eq!(denied_paths, &plan.denied);
+    assert_eq!(write_denied_paths, &plan.write_denied);
+    assert!(write_denied_paths.contains(&ctx.session_dir));
     assert!(plan.notices.iter().any(|n| n.text.contains("Docker")));
 
     // Without a daemon socket the extension steps aside. (A machine with a system-wide Docker
@@ -239,6 +246,8 @@ async fn real_docker_cli_works_through_the_filter_under_seatbelt() -> Result<()>
                 session_label,
                 writable_mounts,
                 readable_mounts,
+                denied_paths,
+                write_denied_paths,
             },
     }) = plan.brokers.first()
     else {
@@ -256,6 +265,8 @@ async fn real_docker_cli_works_through_the_filter_under_seatbelt() -> Result<()>
             session_label: session_label.clone(),
             writable_mounts: writable_mounts.clone(),
             readable_mounts: readable_mounts.clone(),
+            denied_paths: denied_paths.clone(),
+            write_denied_paths: write_denied_paths.clone(),
         },
     )?;
 
