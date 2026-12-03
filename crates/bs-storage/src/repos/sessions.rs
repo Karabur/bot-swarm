@@ -212,6 +212,26 @@ impl SessionsRepo {
             .await
     }
 
+    /// Forgets a session's task worktree (path and branch) once it was removed, without
+    /// touching its state. Returns `true` if the row changed.
+    pub async fn clear_session_worktree(
+        &self,
+        session_id: &SessionId,
+        updated_at_ms: i64,
+    ) -> Result<bool> {
+        let id = session_id.as_str().to_owned();
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE sessions SET worktree_path = NULL, worktree_branch = NULL,
+                     updated_at_ms = ?2 WHERE session_id = ?1",
+                    params![id, updated_at_ms],
+                )?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
     /// Compare-and-set: moves the session to `state` only if its current state is one of
     /// `from`. Returns `true` if the row changed. Use it for transitions that must not overwrite
     /// a concurrent one (a late turn result after `Cancelled`, a second resume).

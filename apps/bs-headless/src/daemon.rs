@@ -1942,12 +1942,9 @@ fn registered_project(
     project: ProjectRecord,
     repo_root: Option<PathBuf>,
 ) -> RegisteredProject {
-    let worktrees_base_dir = repo_root.as_ref().map(|_| {
-        paths
-            .home_dir()
-            .join("worktrees")
-            .join(project.project_id.as_str())
-    });
+    let worktrees_base_dir = repo_root
+        .as_ref()
+        .map(|_| paths.project_worktrees_dir(&project.project_id));
     RegisteredProject {
         project_id: project.project_id,
         name: project.name,

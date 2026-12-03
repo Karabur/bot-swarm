@@ -31,7 +31,7 @@ use bs_proto::{
 use bs_runtime::{ProviderId, ProviderStatus, SignInMethod, StepSink};
 use bs_sandbox::{MergeOutcome, TaskWorktree, WorktreeSummary};
 use bs_storage::{
-    init_bot_workspace, load_bot_context, AuditLogQuery, BotRecord, ChangeRequestStatus,
+    init_bot_workspace, load_bot_context, AppPaths, AuditLogQuery, BotRecord, ChangeRequestStatus,
     ConfigTrustVerifier, NewAuditLog, PluginKvRecord, ProjectPaths, ProjectRecord, SessionRecord,
     StoredTrustStatus, TrustStatus,
 };
@@ -1573,8 +1573,10 @@ pub async fn project_save_manifest_impl(
     project_save_manifest_as(state, &IpcCaller::Core, repo_path, manifest).await
 }
 
+/// Scheduler registration of a trusted Project. Task worktrees go under
+/// `<home>/worktrees/<project_id>`, the same place the headless daemon uses.
 fn registered_project(
-    project_paths: &ProjectPaths,
+    paths: &AppPaths,
     repo_path: Option<String>,
     manifest: &ProjectManifest,
 ) -> RegisteredProject {
@@ -1583,7 +1585,7 @@ fn registered_project(
         name: manifest.name.clone(),
         manifest: manifest.clone(),
         repo_root: repo_path.map(PathBuf::from),
-        worktrees_base_dir: Some(project_paths.worktrees_dir()),
+        worktrees_base_dir: Some(paths.project_worktrees_dir(&manifest.project_id)),
     }
 }
 
@@ -1637,7 +1639,7 @@ pub async fn project_save_manifest_as(
     if trusted {
         state
             .scheduler
-            .register_project(registered_project(&project_paths, repo_path, &manifest));
+            .register_project(registered_project(&state.paths, repo_path, &manifest));
     }
 
     state.world_hub.upsert_project(WorldProject {
@@ -1920,12 +1922,8 @@ pub async fn config_trust_resolve_impl(
                     updated_at_ms: now_ms_i64(),
                 })
                 .await?;
-            let project_paths = match &rec.repo_path {
-                Some(repo) => ProjectPaths::for_repo(repo),
-                None => ProjectPaths::for_cloud(&state.paths, &proj_id)?,
-            };
             state.scheduler.register_project(registered_project(
-                &project_paths,
+                &state.paths,
                 rec.repo_path.clone(),
                 &manifest,
             ));

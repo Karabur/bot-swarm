@@ -237,6 +237,8 @@ pub struct RecoveryReport {
     /// Queued chat turns (user messages) put back on their session's FIFO. Group chat wakes
     /// are left for [`crate::GroupChatRouter::replay_pending_wakes`].
     pub replayed_chat_turns: usize,
+    /// Worktrees of finished sessions removed by the startup sweep because they held no work.
+    pub pruned_worktrees: usize,
 }
 
 /// A claimed resume of a `WaitingInput` session (see
@@ -465,6 +467,8 @@ struct ChatLane {
     world_hub: Arc<WorldHub>,
     executor: Arc<dyn SessionExecutor>,
     prompts: PromptSources,
+    /// Prunes the worktree of a background session that ended without work (`FR-S13`).
+    worktree_manager: Arc<WorktreeManager>,
     active_sessions: Arc<RwLock<HashMap<SessionId, ActiveSessionHandle>>>,
     workers: Mutex<HashMap<SessionId, ChatSessionWorker>>,
     limits: TurnLimits,
@@ -562,6 +566,7 @@ impl SessionScheduler {
             world_hub: Arc::clone(&world_hub),
             executor,
             prompts: prompts.clone(),
+            worktree_manager: Arc::clone(&worktree_manager),
             active_sessions: Arc::clone(&active_sessions),
             workers: Mutex::new(HashMap::new()),
             limits: turn_limits.clone(),
@@ -1505,6 +1510,7 @@ impl SessionScheduler {
         }
 
         report.replayed_chat_turns = self.replay_queued_chat_turns(queued_chat_turns).await?;
+        report.pruned_worktrees = self.sweep_task_worktrees().await;
 
         if !report.requeued.is_empty()
             || !report.failed.is_empty()
@@ -1518,6 +1524,54 @@ impl SessionScheduler {
             );
         }
         Ok(report)
+    }
+
+    /// Startup sweep (`FR-S13`): drops git's records of worktree directories that are gone,
+    /// then removes the worktree and branch of every finished session that left no work (see
+    /// [`settle_task_worktree`]). Returns how many were removed.
+    async fn sweep_task_worktrees(&self) -> usize {
+        let project_ids: Vec<ProjectId> = {
+            let guard = self
+                .projects
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.keys().cloned().collect()
+        };
+        let mut repos: Vec<PathBuf> = project_ids
+            .iter()
+            .filter_map(|id| registered_worktree_repo(&self.projects, Some(id)).ok())
+            .map(|(repo, _)| repo)
+            .filter(|repo| repo.is_dir())
+            .collect();
+        repos.sort();
+        repos.dedup();
+        for repo in repos {
+            if let Err(err) = self.worktree_manager.prune_stale_worktrees(&repo).await {
+                tracing::debug!(repo = %repo.display(), error = %err, "git worktree prune failed");
+            }
+        }
+        let sessions = match self.db.sessions().list_sessions(None, None).await {
+            Ok(sessions) => sessions,
+            Err(err) => {
+                tracing::warn!(error = %err, "cannot list sessions for the worktree sweep");
+                return 0;
+            }
+        };
+        let mut pruned = 0;
+        for mut record in sessions {
+            if record.worktree_branch.is_none() || !record.state.is_terminal() {
+                continue;
+            }
+            if settle_task_worktree(&self.chat, &mut record).await {
+                self.world_hub.upsert_session(session_record_to_world(
+                    &self.node_id,
+                    &record,
+                    activity_for_final_state(record.state),
+                ));
+                pruned += 1;
+            }
+        }
+        pruned
     }
 
     /// Restart recovery for the chat lane: a turn that had started died with the old process
@@ -1752,6 +1806,7 @@ impl SessionScheduler {
             .sessions()
             .update_session_state(&record.session_id, SessionState::Failed, now)
             .await?;
+        settle_task_worktree(&self.chat, &mut record).await;
         self.world_hub.upsert_session(session_record_to_world(
             &self.node_id,
             &record,
@@ -1776,43 +1831,7 @@ impl SessionScheduler {
     /// Errors when there is nothing to isolate from: no project, a project not registered with
     /// this scheduler (unknown or untrusted), or a project without a local repository.
     fn worktree_repo(&self, project_id: Option<&ProjectId>) -> Result<(PathBuf, PathBuf)> {
-        let Some(proj_id) = project_id else {
-            return Err(CoreError::InvalidOperation(
-                "worktree isolation needs a project with a git repository; the task has no project"
-                    .to_owned(),
-            ));
-        };
-        let proj = {
-            let guard = self
-                .projects
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.get(proj_id).cloned()
-        };
-        let Some(proj) = proj else {
-            return Err(CoreError::InvalidOperation(format!(
-                "worktree isolation needs a project with a git repository; project `{proj_id}` is \
-                 not registered (unknown or not trusted)"
-            )));
-        };
-
-        let repo_root = proj.repo_root.or_else(|| {
-            proj.manifest.context.iter().find_map(|mount| match mount {
-                ContextMountSpec::LocalDir { path, .. } => Some(path.clone()),
-                _ => None,
-            })
-        });
-        let Some(repo_root) = repo_root else {
-            return Err(CoreError::InvalidOperation(format!(
-                "worktree isolation needs a project with a git repository; project `{proj_id}` \
-                 has no local repository"
-            )));
-        };
-
-        let worktrees_base = proj
-            .worktrees_base_dir
-            .unwrap_or_else(|| repo_root.join(".bot-swarm").join("worktrees"));
-        Ok((repo_root, worktrees_base))
+        registered_worktree_repo(&self.projects, project_id)
     }
 
     async fn create_task_worktree(
@@ -1984,20 +2003,26 @@ impl SessionScheduler {
         tokio::spawn(async move {
             while let Some(job) = queue_rx.recv().await {
                 if job.cancel.is_cancelled() {
-                    let mut active = active_sessions
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    active.remove(&job.session_id);
+                    {
+                        let mut active = active_sessions
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        active.remove(&job.session_id);
+                    }
+                    settle_task_worktree_by_id(&chat, &job.session_id).await;
                     continue;
                 }
 
                 let permit = tokio::select! {
                     biased;
                     _ = job.cancel.cancelled() => {
-                        let mut active = active_sessions
-                            .write()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        active.remove(&job.session_id);
+                        {
+                            let mut active = active_sessions
+                                .write()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            active.remove(&job.session_id);
+                        }
+                        settle_task_worktree_by_id(&chat, &job.session_id).await;
                         continue;
                     }
                     acquired = sem_clone.clone().acquire_owned() => {
@@ -2010,10 +2035,13 @@ impl SessionScheduler {
 
                 if job.cancel.is_cancelled() {
                     release_lane_permit(permit, &debt_c);
-                    let mut active = active_sessions
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    active.remove(&job.session_id);
+                    {
+                        let mut active = active_sessions
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        active.remove(&job.session_id);
+                    }
+                    settle_task_worktree_by_id(&chat, &job.session_id).await;
                     continue;
                 }
 
@@ -2506,6 +2534,50 @@ impl PromptSources {
     }
 }
 
+/// The repository a registered project's task worktrees are made from, and the directory they
+/// go in (see [`SessionScheduler::create_task_worktree`]).
+fn registered_worktree_repo(
+    projects: &ProjectRegistry,
+    project_id: Option<&ProjectId>,
+) -> Result<(PathBuf, PathBuf)> {
+    let Some(proj_id) = project_id else {
+        return Err(CoreError::InvalidOperation(
+            "worktree isolation needs a project with a git repository; the task has no project"
+                .to_owned(),
+        ));
+    };
+    let proj = {
+        let guard = projects
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(proj_id).cloned()
+    };
+    let Some(proj) = proj else {
+        return Err(CoreError::InvalidOperation(format!(
+            "worktree isolation needs a project with a git repository; project `{proj_id}` is \
+             not registered (unknown or not trusted)"
+        )));
+    };
+
+    let repo_root = proj.repo_root.or_else(|| {
+        proj.manifest.context.iter().find_map(|mount| match mount {
+            ContextMountSpec::LocalDir { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+    });
+    let Some(repo_root) = repo_root else {
+        return Err(CoreError::InvalidOperation(format!(
+            "worktree isolation needs a project with a git repository; project `{proj_id}` \
+             has no local repository"
+        )));
+    };
+
+    let worktrees_base = proj
+        .worktrees_base_dir
+        .unwrap_or_else(|| repo_root.join(".bot-swarm").join("worktrees"));
+    Ok((repo_root, worktrees_base))
+}
+
 /// Runs one turn, but gives up on it `cancel_deadline` after `cancel` fires: a turn that ignores
 /// cancellation must not hold its lane slot (or the chat FIFO) forever. Dropping the turn future
 /// drops the executor's harness task with it.
@@ -2560,6 +2632,7 @@ async fn execute_background_job(
         .unwrap_or(false);
     if !started {
         tracing::debug!(session_id = %job.session_id, "background session left the queue before it started");
+        settle_task_worktree_by_id(chat, &job.session_id).await;
         return;
     }
     job.record.state = SessionState::Thinking;
@@ -2645,11 +2718,14 @@ async fn execute_background_job(
         .await
         .unwrap_or(false);
     if !applied {
+        // Cancelled meanwhile; the turn has returned, so nothing writes to the worktree now.
+        settle_task_worktree_by_id(chat, &job.session_id).await;
         return;
     }
 
     job.record.state = final_state;
     job.record.updated_at_ms = end_now;
+    settle_task_worktree(chat, &mut job.record).await;
     world_hub.upsert_session(session_record_to_world(
         &node_id,
         &job.record,
@@ -2665,6 +2741,84 @@ async fn execute_background_job(
         end_now,
     )
     .await;
+}
+
+/// `FR-S13`: once a background session has ended (completed, failed or cancelled), removes its
+/// worktree and branch if they hold no work. A worktree with commits or uncommitted files is
+/// kept, and the session keeps its branch: that is the mark skins offer Merge / Discard on.
+///
+/// Returns `true` when the worktree was removed and `record` no longer names it.
+async fn settle_task_worktree(chat: &ChatLane, record: &mut SessionRecord) -> bool {
+    if !record.state.is_terminal() {
+        return false;
+    }
+    let (Some(path), Some(branch)) = (record.worktree_path.clone(), record.worktree_branch.clone())
+    else {
+        return false;
+    };
+    let wt_path = PathBuf::from(&path);
+    if !wt_path.is_dir() {
+        return false;
+    }
+    let Ok((repo_root, _)) =
+        registered_worktree_repo(&chat.prompts.projects, record.project_id.as_ref())
+    else {
+        return false;
+    };
+    let bot_id = record
+        .bot_id
+        .clone()
+        .unwrap_or_else(|| BotId::new("bot_contractor"));
+    let removed = async {
+        let wt = chat
+            .worktree_manager
+            .reopen_task_worktree(&repo_root, &record.session_id, &bot_id, &branch, &wt_path)
+            .await?;
+        chat.worktree_manager
+            .remove_if_no_work(&repo_root, &wt)
+            .await
+    }
+    .await;
+    match removed {
+        Ok(true) => {
+            let now = now_ms_i64();
+            if let Err(err) = chat
+                .db
+                .sessions()
+                .clear_session_worktree(&record.session_id, now)
+                .await
+            {
+                tracing::warn!(session_id = %record.session_id, error = %err, "removed the task worktree but cannot record it");
+            }
+            record.worktree_path = None;
+            record.worktree_branch = None;
+            record.updated_at_ms = now;
+            tracing::debug!(session_id = %record.session_id, %branch, "removed the task worktree: no work to review");
+            true
+        }
+        Ok(false) => {
+            tracing::info!(session_id = %record.session_id, %branch, worktree = %path, "task worktree kept for review");
+            false
+        }
+        Err(err) => {
+            tracing::warn!(session_id = %record.session_id, %branch, error = %err, "cannot check the task worktree for pruning");
+            false
+        }
+    }
+}
+
+/// [`settle_task_worktree`] for a session known by id; updates the World when it removed one.
+async fn settle_task_worktree_by_id(chat: &ChatLane, session_id: &SessionId) {
+    let Ok(Some(mut record)) = chat.db.sessions().get_session(session_id).await else {
+        return;
+    };
+    if settle_task_worktree(chat, &mut record).await {
+        chat.world_hub.upsert_session(session_record_to_world(
+            &chat.node_id,
+            &record,
+            activity_for_final_state(record.state),
+        ));
+    }
 }
 
 /// Injects a [`TaskCallbackEvent`] into the origin chat session (if any) when a background
@@ -2944,6 +3098,14 @@ mod tests {
                         )))
                     }
                     SessionKind::Task | SessionKind::Automation => {
+                        // A task in a worktree leaves work there unless told not to.
+                        if let Some(wt) = ctx
+                            .worktree_path
+                            .as_ref()
+                            .filter(|_| !ctx.input_prompt.contains("no_edit"))
+                        {
+                            let _ = std::fs::write(wt.join("task-output.txt"), "work\n");
+                        }
                         if ctx.input_prompt.contains("ask_input") {
                             return Ok(SessionTurnResult::waiting_input("need input"));
                         }
@@ -3517,6 +3679,162 @@ mod tests {
             .await?
             .ok_or_else(|| anyhow::anyhow!("orphan row missing"))?;
         assert_eq!(orphan_rec.state, SessionState::Failed);
+        Ok(())
+    }
+
+    /// R6: a finished task's worktree is removed with its branch when it holds no work, kept
+    /// for review when it does, and swept at startup.
+    #[tokio::test]
+    async fn finished_task_worktrees_are_pruned_unless_they_hold_work() -> Result<()> {
+        let dir = TempDir::new()?;
+        let repo = init_temp_git_repo().await?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let wt_mgr = Arc::new(WorktreeManager::new());
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&hub),
+            Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+            Arc::clone(&exec) as Arc<dyn SessionExecutor>,
+            Arc::clone(&wt_mgr),
+        );
+        let project_id = ProjectId::new("proj_repo");
+        let wt_base = dir.path().join("worktrees");
+        scheduler.register_project(RegisteredProject {
+            project_id: project_id.clone(),
+            name: "Repo".to_owned(),
+            manifest: ProjectManifest {
+                project_id: project_id.clone(),
+                name: "Repo".to_owned(),
+                context: Vec::new(),
+            },
+            repo_root: Some(repo.path().to_path_buf()),
+            worktrees_base_dir: Some(wt_base.clone()),
+        });
+        let start = |title: &str, prompt: &str| {
+            scheduler.start_background_session(BackgroundSessionRequest {
+                project_id: Some(project_id.clone()),
+                bot_id: None,
+                kind: SessionKind::Task,
+                title: title.to_owned(),
+                prompt: prompt.to_owned(),
+                distilled_brief: None,
+                context_refs: Vec::new(),
+                workflow_id: None,
+                isolate_worktree: true,
+                trigger_provenance: Some(TriggerProvenance::UserInteractive),
+            })
+        };
+        let wait_for = |sid: SessionId, done: fn(&SessionRecord) -> bool| {
+            let db = db.clone();
+            async move {
+                let wait_until = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let rec = db
+                        .sessions()
+                        .get_session(&sid)
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("session row missing"))?;
+                    if done(&rec) {
+                        return Ok::<_, anyhow::Error>(rec);
+                    }
+                    assert!(Instant::now() < wait_until, "session {sid} stuck: {rec:?}");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        let branch_exists = |branch: String| {
+            let repo = repo.path().to_path_buf();
+            async move {
+                let out = Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["branch", "--list", &branch])
+                    .output()
+                    .await?;
+                Ok::<_, anyhow::Error>(!String::from_utf8_lossy(&out.stdout).trim().is_empty())
+            }
+        };
+
+        // No work: the worktree and the branch go away, and the session forgets them.
+        let idle = start("Idle", "no_edit").await?;
+        let idle_branch = db
+            .sessions()
+            .get_session(&idle)
+            .await?
+            .and_then(|r| r.worktree_branch)
+            .ok_or_else(|| anyhow::anyhow!("isolated task has a branch"))?;
+        let rec = wait_for(idle.clone(), |r| {
+            r.state == SessionState::Completed && r.worktree_branch.is_none()
+        })
+        .await?;
+        assert!(rec.worktree_path.is_none());
+        assert!(!wt_base.join(idle.as_str()).exists());
+        assert!(!branch_exists(idle_branch).await?);
+        assert!(hub
+            .snapshot()
+            .sessions
+            .iter()
+            .any(|s| s.id == idle && s.worktree_branch.is_none()));
+
+        // Work left behind: kept for review.
+        let busy = start("Busy", "edit").await?;
+        let rec = wait_for(busy.clone(), |r| r.state == SessionState::Completed).await?;
+        let busy_branch = rec
+            .worktree_branch
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("a task with work keeps its branch"))?;
+        assert!(wt_base
+            .join(busy.as_str())
+            .join("task-output.txt")
+            .is_file());
+        assert!(branch_exists(busy_branch).await?);
+
+        // Cancelled before it did anything: pruned too.
+        let held = start("Held", "no_edit hold").await?;
+        wait_for(held.clone(), |r| r.state == SessionState::Thinking).await?;
+        scheduler.cancel_session(&held).await?;
+        wait_for(held.clone(), |r| {
+            r.state == SessionState::Cancelled && r.worktree_branch.is_none()
+        })
+        .await?;
+        assert!(!wt_base.join(held.as_str()).exists());
+
+        // Startup sweep: a finished session whose worktree holds no work.
+        let swept = SessionId::new_ulid();
+        let wt = wt_mgr
+            .create_task_worktree(
+                repo.path(),
+                &wt_base,
+                &BotId::new("bot_contractor"),
+                &swept,
+                "swept",
+            )
+            .await?;
+        db.sessions()
+            .upsert_session(&SessionRecord {
+                session_id: swept.clone(),
+                project_id: Some(project_id.clone()),
+                bot_id: None,
+                kind: SessionKind::Task,
+                channel_key: None,
+                origin_session_id: None,
+                title: "Swept".to_owned(),
+                state: SessionState::Failed,
+                worktree_path: Some(wt.worktree_path.to_string_lossy().into_owned()),
+                worktree_branch: Some(wt.branch_name.clone()),
+                trigger_provenance: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            })
+            .await?;
+        let report = scheduler.recover_interrupted_sessions().await?;
+        assert_eq!(report.pruned_worktrees, 1);
+        assert!(!wt.worktree_path.exists());
+        assert!(wt_base.join(busy.as_str()).exists(), "work is never swept");
         Ok(())
     }
 

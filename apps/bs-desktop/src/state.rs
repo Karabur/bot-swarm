@@ -33,12 +33,14 @@ fn now_ms_u64() -> u64 {
         .unwrap_or(0)
 }
 
-/// Scheduler registration of a trusted Project loaded from `state.db`.
-fn hydrated_project_registration(proj: ProjectRecord) -> bs_core::RegisteredProject {
+/// Scheduler registration of a trusted Project loaded from `state.db`. Task worktrees go under
+/// `<home>/worktrees/<project_id>`, the same place the headless daemon uses.
+fn hydrated_project_registration(
+    paths: &AppPaths,
+    proj: ProjectRecord,
+) -> bs_core::RegisteredProject {
     let repo_root = proj.repo_path.as_ref().map(PathBuf::from);
-    let worktrees_base_dir = repo_root
-        .as_ref()
-        .map(|r| r.join(".bot-swarm").join("worktrees"));
+    let worktrees_base_dir = Some(paths.project_worktrees_dir(&proj.project_id));
     bs_core::RegisteredProject {
         project_id: proj.project_id,
         name: proj.name,
@@ -281,7 +283,7 @@ impl DesktopHostState {
             if proj.trust_status != StoredTrustStatus::Trusted {
                 continue;
             }
-            scheduler.register_project(hydrated_project_registration(proj));
+            scheduler.register_project(hydrated_project_registration(&paths, proj));
         }
         for bot in db.bots().list_all_bots().await? {
             if bot.trust_status != StoredTrustStatus::Trusted {
@@ -297,8 +299,11 @@ impl DesktopHostState {
 
         // Checks every pinned config now (it can change while the app is closed), then follows
         // edits made outside Bot Swarm (`SEC-S2`, `T1.5`).
-        let register_project: ProjectRegistrar =
-            Arc::new(|proj| Box::pin(async move { hydrated_project_registration(proj) }));
+        let registrar_paths = paths.clone();
+        let register_project: ProjectRegistrar = Arc::new(move |proj| {
+            let paths = registrar_paths.clone();
+            Box::pin(async move { hydrated_project_registration(&paths, proj) })
+        });
         let config_monitor = match ConfigTrustMonitor::start(
             db.clone(),
             Arc::clone(&world_hub),

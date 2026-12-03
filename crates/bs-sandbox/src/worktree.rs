@@ -499,6 +499,43 @@ impl WorktreeManager {
         Ok(())
     }
 
+    /// Removes the worktree of a finished task, and its branch, when they hold no work: nothing
+    /// uncommitted (untracked files included) and no commit that `HEAD` of `repo_root` lacks.
+    ///
+    /// Returns `true` when they were removed, `false` when the task left work to review (merge
+    /// or discard). Never forced (see [`Self::remove_clean_worktree`]).
+    pub async fn remove_if_no_work(
+        &self,
+        repo_root: &Path,
+        wt: &TaskWorktree,
+    ) -> Result<bool, WorktreeError> {
+        let status = self
+            .run_git_checked(&wt.worktree_path, &["status", "--porcelain"])
+            .await?;
+        if !status.trim().is_empty() {
+            return Ok(false);
+        }
+        let rev_range = format!("HEAD..{}", wt.branch_name);
+        let ahead: u64 = self
+            .run_git_checked(repo_root, &["rev-list", "--count", &rev_range])
+            .await?
+            .trim()
+            .parse()
+            .unwrap_or(u64::MAX);
+        if ahead > 0 {
+            return Ok(false);
+        }
+        self.remove_clean_worktree(repo_root, wt, true).await?;
+        Ok(true)
+    }
+
+    /// Drops git's records of worktrees whose directories are gone (`git worktree prune`).
+    pub async fn prune_stale_worktrees(&self, repo_root: &Path) -> Result<(), WorktreeError> {
+        self.run_git_checked(repo_root, &["worktree", "prune"])
+            .await?;
+        Ok(())
+    }
+
     async fn run_git_checked(&self, cwd: &Path, args: &[&str]) -> Result<String, WorktreeError> {
         let output = self.run_git_raw(cwd, args).await?;
         if !output.status.success() {
@@ -917,6 +954,65 @@ mod tests {
         assert!(!wt.worktree_path.exists());
         let branches = git(repo_dir.path(), &["branch", "--list", &wt.branch_name]).await?;
         assert!(branches.trim().is_empty());
+        Ok(())
+    }
+
+    /// A finished task without work loses its worktree and branch; one with commits or
+    /// uncommitted files keeps them for review (review-3 R6).
+    #[tokio::test]
+    async fn remove_if_no_work_keeps_worktrees_with_work() -> Result<()> {
+        let repo_dir = init_temp_repo().await?;
+        let wt_base_dir = TempDir::new()?;
+        let manager = WorktreeManager::new();
+        let bot = BotId::new("bot_main");
+        let make = |slug: &'static str| {
+            let manager = &manager;
+            let repo = repo_dir.path().to_path_buf();
+            let base = wt_base_dir.path().to_path_buf();
+            let bot = bot.clone();
+            async move {
+                manager
+                    .create_task_worktree(&repo, &base, &bot, &SessionId::new_ulid(), slug)
+                    .await
+            }
+        };
+
+        let idle = make("idle").await?;
+        assert!(manager.remove_if_no_work(repo_dir.path(), &idle).await?);
+        assert!(!idle.worktree_path.exists());
+        let branches = git(repo_dir.path(), &["branch", "--list", &idle.branch_name]).await?;
+        assert!(branches.trim().is_empty());
+
+        let committed = make("committed").await?;
+        tokio::fs::write(committed.worktree_path.join("c.txt"), "c\n").await?;
+        git(&committed.worktree_path, &["add", "c.txt"]).await?;
+        git(&committed.worktree_path, &["commit", "-m", "c"]).await?;
+        assert!(
+            !manager
+                .remove_if_no_work(repo_dir.path(), &committed)
+                .await?
+        );
+        assert!(committed.worktree_path.join("c.txt").is_file());
+
+        let untracked = make("untracked").await?;
+        tokio::fs::write(untracked.worktree_path.join("u.txt"), "u\n").await?;
+        assert!(
+            !manager
+                .remove_if_no_work(repo_dir.path(), &untracked)
+                .await?
+        );
+        assert!(untracked.worktree_path.join("u.txt").is_file());
+
+        // Once its commits are merged, the task has no work left outside HEAD.
+        manager
+            .merge_worktree_fast_forward_or_check(repo_dir.path(), &committed)
+            .await?;
+        assert!(
+            manager
+                .remove_if_no_work(repo_dir.path(), &committed)
+                .await?
+        );
+        assert!(!committed.worktree_path.exists());
         Ok(())
     }
 

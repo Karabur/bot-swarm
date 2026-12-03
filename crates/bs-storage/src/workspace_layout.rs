@@ -78,6 +78,17 @@ impl AppPaths {
         Ok(self.projects_dir().join(project_id.as_str()))
     }
 
+    /// Root of all task git worktrees (`<home>/worktrees/`), outside any user repository.
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.home_dir.join("worktrees")
+    }
+
+    /// Directory of a project's task git worktrees (`<home>/worktrees/<project_id>/`). The
+    /// desktop app and the headless daemon both use it, so either finds the other's worktrees.
+    pub fn project_worktrees_dir(&self, project_id: &ProjectId) -> PathBuf {
+        self.worktrees_dir().join(project_id.as_str())
+    }
+
     /// Root directory for extension packages (`<home>/packages/`).
     pub fn packages_dir(&self) -> PathBuf {
         self.home_dir.join("packages")
