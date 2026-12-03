@@ -1077,4 +1077,61 @@ mod tests {
         ));
         Ok(())
     }
+
+    /// review-3 S-TESTS: every KDF field read from the header is bounded, below and above, and
+    /// an unknown algorithm is refused. Each case is refused before any key derivation runs, so
+    /// the absurd costs never cost anything here.
+    #[test]
+    fn every_out_of_bounds_kdf_header_field_is_refused() -> Result<()> {
+        let temp = TempDir::new()?;
+        let passphrase = "correct-horse-battery-staple-99";
+        let vault_file = temp.path().join(VAULT_FILE_NAME);
+        rewrite_with_kdf(&vault_file, passphrase, &KdfParamsJson::default())?;
+        let good: EncryptedVaultFile = serde_json::from_slice(&fs::read(&vault_file)?)?;
+
+        type Tamper = fn(&mut KdfParamsJson);
+        let cases: [(&str, Tamper); 8] = [
+            ("m below min", |k| k.m_cost_kib = MIN_ARGON2_M_COST_KIB - 1),
+            ("m zero", |k| k.m_cost_kib = 0),
+            ("m above max", |k| k.m_cost_kib = MAX_ARGON2_M_COST_KIB + 1),
+            ("t zero", |k| k.t_cost = 0),
+            ("t above max", |k| k.t_cost = MAX_ARGON2_T_COST + 1),
+            ("p zero", |k| k.p_cost = 0),
+            ("p above max", |k| k.p_cost = MAX_ARGON2_P_COST + 1),
+            ("p huge", |k| k.p_cost = u32::MAX),
+        ];
+        for (name, tamper) in cases {
+            let mut disk = good.clone();
+            tamper(&mut disk.kdf);
+            fs::write(&vault_file, serde_json::to_vec(&disk)?)?;
+            let vault = EncryptedFileVault::open_with_systemd_cred_dir(temp.path(), None)?;
+            let started = std::time::Instant::now();
+            let res = vault.unseal(passphrase);
+            assert!(
+                matches!(&res, Err(VaultError::Backend(msg)) if msg.contains("out of bounds")),
+                "{name}: {res:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{name}: refused only after deriving a key"
+            );
+            assert_eq!(vault.lock_state()?, VaultLockState::Locked, "{name}");
+        }
+
+        let mut disk = good.clone();
+        disk.kdf.algorithm = "pbkdf2".to_owned();
+        fs::write(&vault_file, serde_json::to_vec(&disk)?)?;
+        let vault = EncryptedFileVault::open_with_systemd_cred_dir(temp.path(), None)?;
+        assert!(matches!(
+            vault.unseal(passphrase),
+            Err(VaultError::Backend(msg)) if msg.contains("unsupported vault KDF algorithm")
+        ));
+
+        // The untouched header still opens.
+        fs::write(&vault_file, serde_json::to_vec(&good)?)?;
+        let vault = EncryptedFileVault::open_with_systemd_cred_dir(temp.path(), None)?;
+        vault.unseal(passphrase)?;
+        assert_eq!(vault.get_secret("api_key")?.as_str(), "value-123456");
+        Ok(())
+    }
 }

@@ -89,7 +89,17 @@ jobs:
           -p bs-harnesses -p bs-plugins -p bs-core -p bs-federation -p bs-headless
           -- -D warnings
 
+      # The live bwrap sandbox test in bs-sandbox needs bubblewrap and unprivileged user
+      # namespaces (Ubuntu 24.04 blocks them through AppArmor by default).
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: cargo test (core + headless)
+        env:
+          BS_REQUIRE_BWRAP_TEST: "1"
         run: >-
           cargo test --locked
           -p bs-proto -p bs-storage -p bs-vault -p bs-sandbox -p bs-mcp

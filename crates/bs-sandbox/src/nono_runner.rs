@@ -2285,4 +2285,199 @@ mod tests {
 
         Ok(())
     }
+
+    fn test_profile(path: PathBuf) -> NonoRunProfile {
+        NonoRunProfile {
+            path,
+            json: serde_json::json!({ "extends": "default", "filesystem": { "deny": ["/x"] } }),
+        }
+    }
+
+    /// review-3 S-TESTS: the per-run `nono` profile is written `0600` with `O_EXCL` into a
+    /// directory that is tightened to `0700`, and removed when its guard drops.
+    #[tokio::test]
+    async fn nono_profile_is_private_exclusive_and_removed_on_drop() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new()?;
+        let dir = tmp.path().join("profiles");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+        let path = dir.join("run-1.json");
+
+        let guard = write_nono_profile(&test_profile(path.clone())).await?;
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&dir)?.permissions().mode() & 0o777,
+            0o700,
+            "a group/world-accessible profile directory is tightened"
+        );
+        let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(written["extends"], "default");
+
+        // A second write to the same path (or a file planted there) is refused, not followed.
+        assert!(write_nono_profile(&test_profile(path.clone()))
+            .await
+            .is_err());
+        drop(guard);
+        assert!(!path.exists(), "the profile is removed with its guard");
+
+        // A symlink planted at the profile path is not followed.
+        let target = tmp.path().join("elsewhere.json");
+        std::os::unix::fs::symlink(&target, &path)?;
+        assert!(write_nono_profile(&test_profile(path.clone()))
+            .await
+            .is_err());
+        assert!(!target.exists());
+        Ok(())
+    }
+
+    /// review-3 S-TESTS: a profile directory owned by another user is refused, and the file
+    /// already created in it is removed. `/tmp` belongs to root, so this runs as any other user.
+    #[tokio::test]
+    async fn nono_profile_in_a_directory_owned_by_another_user_is_refused() -> Result<()> {
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: running as root, /tmp is our own directory");
+            return Ok(());
+        }
+        let dir = Path::new("/tmp");
+        let dir_uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir)?);
+        // SAFETY: `geteuid` has no preconditions.
+        if dir_uid == unsafe { libc::geteuid() } {
+            eprintln!("skipping: /tmp is owned by this user");
+            return Ok(());
+        }
+        let path = dir.join(format!(
+            "bs-nono-owner-test-{}.json",
+            ulid::Ulid::new().to_string().to_lowercase()
+        ));
+        match write_nono_profile(&test_profile(path.clone())).await {
+            Ok(_) => anyhow::bail!("a profile in another user's directory must be refused"),
+            Err(SandboxError::InvalidSpec(msg)) => {
+                assert!(msg.contains("owned by another user"), "{msg}");
+            }
+            Err(other) => anyhow::bail!("unexpected error: {other}"),
+        }
+        assert!(!path.exists(), "the refused profile file is removed");
+        Ok(())
+    }
+
+    /// Finds a `bwrap` that can create namespaces here, or explains why not.
+    #[cfg(target_os = "linux")]
+    fn usable_bwrap() -> std::result::Result<PathBuf, String> {
+        let path = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+            .ok_or_else(|| "bwrap is not installed".to_owned())?;
+        let probe = std::process::Command::new(&path)
+            .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+            .output()
+            .map_err(|e| format!("cannot run bwrap: {e}"))?;
+        if probe.status.success() {
+            Ok(path)
+        } else {
+            Err(format!(
+                "bwrap cannot create a namespace here: {}",
+                String::from_utf8_lossy(&probe.stderr).trim()
+            ))
+        }
+    }
+
+    /// review-3 S-TESTS: runs real commands under the Linux `bwrap` backend and checks what it
+    /// enforces: the worktree is writable, a write-denied path inside it is not, a host path
+    /// that is not granted does not exist for the child, and `allow_network = false` leaves
+    /// only loopback. Skips where `bwrap` cannot run, unless `BS_REQUIRE_BWRAP_TEST=1` (CI).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_bwrap_enforces_grants_write_denies_and_network_at_runtime() -> Result<()> {
+        let bwrap = match usable_bwrap() {
+            Ok(path) => path,
+            Err(reason) if std::env::var_os("BS_REQUIRE_BWRAP_TEST").is_none() => {
+                eprintln!("skipping live bwrap assertions: {reason}");
+                return Ok(());
+            }
+            Err(reason) => anyhow::bail!("BS_REQUIRE_BWRAP_TEST is set but {reason}"),
+        };
+        let tmp = TempDir::new()?;
+        let worktree = tmp.path().join("worktree");
+        let hooks = worktree.join(".git/hooks");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&hooks)?;
+        std::fs::create_dir_all(&outside)?;
+        std::fs::write(outside.join("id_rsa"), "PRIVATE KEY")?;
+
+        let mut spec = SandboxSpec::new(&worktree);
+        spec.writable_paths.push(worktree.clone());
+        spec.write_denied_paths.push(hooks.clone());
+        spec.allow_network = false;
+
+        let runner = KernelSandboxRunner::linux_bwrap(bwrap);
+        let gaps = runner.capabilities().gaps(&spec);
+        assert!(gaps.is_empty(), "bwrap must cover this spec: {gaps:?}");
+        let scrubber: Arc<dyn TextScrubber> = Arc::new(crate::policy::NoopScrubber);
+        let sh = |script: String| {
+            let runner = runner.clone();
+            let spec = spec.clone();
+            let scrubber = Arc::clone(&scrubber);
+            async move {
+                runner
+                    .run_captured(
+                        &spec,
+                        Path::new("/bin/sh"),
+                        &["-c".to_owned(), script],
+                        scrubber,
+                    )
+                    .await
+            }
+        };
+
+        let wt = canonicalize_best_effort(&worktree);
+        let ok = sh(format!("echo ok > {}/hello.txt", wt.display())).await?;
+        assert_eq!(ok.exit_code, Some(0), "stderr={}", ok.stderr);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("hello.txt"))?.trim(),
+            "ok"
+        );
+
+        let hook = canonicalize_best_effort(&hooks).join("pre-commit");
+        let denied = sh(format!("echo pwn > {}", hook.display())).await?;
+        assert_ne!(denied.exit_code, Some(0), "write into .git/hooks must fail");
+        assert!(
+            denied.stderr.contains("Read-only file system"),
+            "stderr={}",
+            denied.stderr
+        );
+        assert!(!hooks.join("pre-commit").exists());
+
+        let secret = canonicalize_best_effort(&outside).join("id_rsa");
+        let read = sh(format!("cat {}", secret.display())).await?;
+        assert_ne!(
+            read.exit_code,
+            Some(0),
+            "a path outside the grants must not be readable"
+        );
+        assert!(!read.stdout.contains("PRIVATE KEY"));
+
+        let escape = sh(format!("echo x > {}/dropped", outside.display())).await?;
+        assert_ne!(escape.exit_code, Some(0));
+        assert!(!outside.join("dropped").exists());
+
+        // `--unshare-net`: only a loopback interface exists in the child.
+        let net = sh("cat /proc/net/dev".to_owned()).await?;
+        assert_eq!(net.exit_code, Some(0), "stderr={}", net.stderr);
+        let ifaces: Vec<&str> = net
+            .stdout
+            .lines()
+            .skip(2)
+            .filter_map(|l| l.split(':').next())
+            .map(str::trim)
+            .collect();
+        assert_eq!(ifaces, ["lo"], "{}", net.stdout);
+        Ok(())
+    }
 }
