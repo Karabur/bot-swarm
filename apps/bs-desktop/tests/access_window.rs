@@ -155,6 +155,7 @@ fn subject(session: &str, bot: Option<&str>, project: Option<&str>) -> AccessSub
         bot_id: bot.map(BotId::new),
         project_id: project.map(ProjectId::new),
         interactive: true,
+        cancel: None,
     }
 }
 

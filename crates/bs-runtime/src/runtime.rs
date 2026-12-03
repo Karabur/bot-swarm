@@ -91,6 +91,9 @@ pub(crate) struct RuntimeShared {
     pub github_tokens: Option<Arc<bs_vault::GithubTokenStore>>,
     /// Running CLI turns that can be restarted with new sandbox grants, keyed by session.
     pub turn_restarts: Mutex<HashMap<SessionId, tokio::sync::mpsc::UnboundedSender<String>>>,
+    /// Cancel token of the running turn of each session. Access requests made during the turn
+    /// stop waiting when it fires (review-3 R17).
+    pub turn_cancels: Mutex<HashMap<SessionId, bs_core::CancellationToken>>,
     /// Security notices already shown, so that each one is shown once per Bot and app run.
     pub notices_shown: Mutex<std::collections::HashSet<String>>,
     /// The secret store, for secrets that the user stored for package sandbox extensions.
@@ -278,6 +281,7 @@ impl AgentRuntime {
             ssh_keys,
             github_tokens,
             turn_restarts: Mutex::new(HashMap::new()),
+            turn_cancels: Mutex::new(HashMap::new()),
             notices_shown: Mutex::new(std::collections::HashSet::new()),
             linked_ssh_keys,
             secret_store,

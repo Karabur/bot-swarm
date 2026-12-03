@@ -436,6 +436,7 @@ mod tests {
             bot_id: Some(BotId::new("bot_main")),
             project_id: Some(ProjectId::new("proj_app")),
             interactive: true,
+            cancel: None,
         };
         let request = AccessRequest::NetworkHost {
             host: host.to_owned(),

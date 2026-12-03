@@ -213,7 +213,8 @@ pub(crate) async fn apply_security_layer(
         bot_id,
         project_id,
         &request.principal.trigger_provenance,
-    );
+    )
+    .with_cancel(shared.turn_cancel(&session_id));
 
     // Planning reads the vault and writes small files; brokers start processes. Keep all of it
     // off the async workers.

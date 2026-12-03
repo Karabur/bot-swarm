@@ -885,7 +885,8 @@ impl CoreRuntimeMcpBackend {
             principal.bot_id.clone(),
             principal.project_id.clone(),
             &principal.trigger_provenance,
-        );
+        )
+        .with_cancel(shared.turn_cancel(&principal.session_id));
         let policy_paths = crate::sandbox_policy::SandboxPolicyPaths::from_config(&shared.config);
         let outcome = request_access(
             &shared.db,

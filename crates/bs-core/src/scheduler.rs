@@ -240,6 +240,8 @@ pub struct RecoveryReport {
     pub replayed_chat_turns: usize,
     /// Worktrees of finished sessions removed by the startup sweep because they held no work.
     pub pruned_worktrees: usize,
+    /// Open access requests of ended sessions that were expired (review-3 R17).
+    pub expired_access_requests: usize,
 }
 
 /// A claimed resume of a `WaitingInput` session (see
@@ -1330,6 +1332,7 @@ impl SessionScheduler {
                 &record,
                 ActivityKind::Idle,
             ));
+            expire_access_requests(&self.db, session_id).await;
         }
 
         Ok(())
@@ -1544,6 +1547,9 @@ impl SessionScheduler {
 
         report.replayed_chat_turns = self.replay_queued_chat_turns(queued_chat_turns).await?;
         report.pruned_worktrees = self.sweep_task_worktrees().await;
+        // After the sessions above were failed: requests of every ended session expire.
+        report.expired_access_requests =
+            self.db.access().expire_pending_for_ended_sessions().await?;
 
         if !report.requeued.is_empty()
             || !report.failed.is_empty()
@@ -2755,6 +2761,9 @@ async fn execute_background_job(
 
     job.record.state = final_state;
     job.record.updated_at_ms = end_now;
+    if final_state.is_terminal() {
+        expire_access_requests(&db, &job.session_id).await;
+    }
     settle_task_worktree(chat, &mut job.record).await;
     world_hub.upsert_session(session_record_to_world(
         &node_id,
@@ -2771,6 +2780,18 @@ async fn execute_background_job(
         end_now,
     )
     .await;
+}
+
+/// Expires the open access requests of a session that ended, so they cannot be approved later
+/// and create grants for a session that no longer runs (review-3 R17).
+async fn expire_access_requests(db: &StorageDb, session_id: &SessionId) {
+    if let Err(err) = db
+        .access()
+        .expire_pending_for_session(session_id.as_str())
+        .await
+    {
+        tracing::warn!(session_id = %session_id, error = %err, "cannot expire access requests of an ended session");
+    }
 }
 
 /// `FR-S13`: once a background session has ended (completed, failed or cancelled), removes its
@@ -3209,6 +3230,76 @@ mod tests {
         git(root, &["add", "README.md"]).await?;
         git(root, &["commit", "-m", "init"]).await?;
         Ok(dir)
+    }
+
+    /// Cancelling a session and the startup recovery expire open access requests of ended
+    /// sessions (review-3 R17).
+    #[tokio::test]
+    async fn ended_sessions_lose_their_open_access_requests() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&hub),
+            gate,
+            Arc::new(ControlledMockExecutor::new()) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        );
+        let ask = |session: &SessionId| bs_storage::NewAccessRequest {
+            session_id: session.as_str().to_owned(),
+            bot_id: None,
+            project_id: None,
+            source: "bot".to_owned(),
+            request_json: "{}".to_owned(),
+            what_key: "net:example.com".to_owned(),
+            summary: "net".to_owned(),
+            reason: String::new(),
+        };
+        let status = |id: String| {
+            let db = db.clone();
+            async move {
+                db.access()
+                    .get_request(&id)
+                    .await
+                    .map(|r| r.map(|r| r.status))
+            }
+        };
+
+        let chat = scheduler
+            .start_chat_session(None, None, None, "Chat".to_owned(), None)
+            .await?;
+        let cancelled_req = db.access().create_request(ask(&chat)).await?;
+        scheduler.cancel_session(&chat).await?;
+        assert_eq!(
+            status(cancelled_req.id).await?.as_deref(),
+            Some(bs_storage::ACCESS_STATUS_EXPIRED)
+        );
+
+        // A request of a session that no longer exists expires at startup recovery; one of a
+        // live chat session stays.
+        let live = scheduler
+            .start_chat_session(None, None, None, "Live".to_owned(), None)
+            .await?;
+        let live_req = db.access().create_request(ask(&live)).await?;
+        let orphan_req = db
+            .access()
+            .create_request(ask(&SessionId::new_ulid()))
+            .await?;
+        let report = scheduler.recover_interrupted_sessions().await?;
+        assert_eq!(report.expired_access_requests, 1);
+        assert_eq!(
+            status(orphan_req.id).await?.as_deref(),
+            Some(bs_storage::ACCESS_STATUS_EXPIRED)
+        );
+        assert_eq!(
+            status(live_req.id).await?.as_deref(),
+            Some(bs_storage::ACCESS_STATUS_PENDING)
+        );
+        Ok(())
     }
 
     /// Pause All Bots & Triggers refuses new turns until it is turned off (review-3 R22).

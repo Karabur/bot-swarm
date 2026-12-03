@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use bs_core::CancellationToken;
 use bs_proto::{BotId, ProjectId, SessionId, TriggerProvenance};
 use bs_security::{
     describe_request, grant_key, AccessRequest, Decision, Grant, GrantScope, GrantSet,
@@ -51,7 +52,7 @@ pub const SOURCE_SSH_AGENT: &str = "ssh_agent";
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
 
 /// Who asks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AccessSubject {
     /// Session that asks.
     pub session_id: SessionId,
@@ -61,6 +62,9 @@ pub struct AccessSubject {
     pub project_id: Option<ProjectId>,
     /// Whether a user started the session. Only then can the user be asked.
     pub interactive: bool,
+    /// Cancel token of the turn that asks. When it fires, the wait for the user's answer ends
+    /// and the session's open requests expire (review-3 R17).
+    pub cancel: Option<CancellationToken>,
 }
 
 impl AccessSubject {
@@ -76,7 +80,14 @@ impl AccessSubject {
             bot_id,
             project_id,
             interactive: matches!(provenance, TriggerProvenance::UserInteractive),
+            cancel: None,
         }
+    }
+
+    /// Ties the wait for the user's answer to the turn's cancel token.
+    pub fn with_cancel(mut self, cancel: Option<CancellationToken>) -> Self {
+        self.cancel = cancel;
+        self
     }
 }
 
@@ -501,7 +512,28 @@ pub async fn request_access(
                 request_id: record.id,
             };
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
+        let cancelled = match &subject.cancel {
+            Some(cancel) => tokio::select! {
+                _ = cancel.cancelled() => true,
+                _ = tokio::time::sleep(POLL_INTERVAL) => false,
+            },
+            None => {
+                tokio::time::sleep(POLL_INTERVAL).await;
+                false
+            }
+        };
+        if cancelled {
+            // The turn is gone, so nothing will use an answer: the request must not be
+            // approvable any more.
+            if let Err(err) = db
+                .access()
+                .expire_pending_for_session(subject.session_id.as_str())
+                .await
+            {
+                tracing::warn!(session_id = %subject.session_id, error = %err, "cannot expire access requests of a cancelled turn");
+            }
+            return denied("The turn was cancelled.".to_owned());
+        }
     }
 }
 
@@ -771,6 +803,7 @@ mod tests {
             bot_id: Some(BotId::new("bot_main")),
             project_id: Some(ProjectId::new("proj_app")),
             interactive,
+            cancel: None,
         }
     }
 
@@ -779,6 +812,55 @@ mod tests {
             path: path.to_path_buf(),
             write,
         }
+    }
+
+    /// A cancelled turn stops waiting and its request can no longer be approved (review-3 R17).
+    #[tokio::test]
+    async fn a_cancelled_turn_stops_the_wait_and_expires_the_request() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = StorageDb::open_in_memory().await?;
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data)?;
+        let policy = paths(tmp.path());
+        let cancel = CancellationToken::new();
+        let waiter = {
+            let (db, policy, data) = (db.clone(), policy.clone(), data.clone());
+            let subject = subject(true).with_cancel(Some(cancel.clone()));
+            tokio::spawn(async move {
+                request_access(
+                    &db,
+                    None,
+                    &policy,
+                    &subject,
+                    folder(&data, false),
+                    "",
+                    SOURCE_BOT,
+                    Duration::from_secs(60),
+                )
+                .await
+            })
+        };
+        let started = tokio::time::Instant::now();
+        while load_access_view(&db).await?.pending.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "no request");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let request_id = load_access_view(&db).await?.pending[0].id.clone();
+        cancel.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), waiter).await??;
+        assert_eq!(
+            outcome,
+            AccessOutcome::Denied {
+                reason: "The turn was cancelled.".to_owned()
+            }
+        );
+        assert!(load_access_view(&db).await?.pending.is_empty());
+        assert!(
+            resolve_request(&db, &request_id, true, GrantScope::Bot, "user")
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 
     #[tokio::test]

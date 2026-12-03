@@ -242,6 +242,52 @@ fn show_notices(shared: &RuntimeShared, ctx: &SessionTurnContext, notices: &[Str
     }
 }
 
+/// Publishes the cancel token of a running turn in [`RuntimeShared::turn_cancels`] while the
+/// turn lives, so access requests made during the turn can stop waiting when it is cancelled.
+struct TurnCancelGuard {
+    shared: Arc<RuntimeShared>,
+    session_id: SessionId,
+}
+
+impl TurnCancelGuard {
+    fn register(
+        shared: &Arc<RuntimeShared>,
+        session_id: &SessionId,
+        cancel: &CancellationToken,
+    ) -> Self {
+        shared
+            .turn_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_id.clone(), cancel.clone());
+        Self {
+            shared: Arc::clone(shared),
+            session_id: session_id.clone(),
+        }
+    }
+}
+
+impl Drop for TurnCancelGuard {
+    fn drop(&mut self) {
+        self.shared
+            .turn_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.session_id);
+    }
+}
+
+impl RuntimeShared {
+    /// Cancel token of the session's running turn, if one runs.
+    pub(crate) fn turn_cancel(&self, session_id: &SessionId) -> Option<CancellationToken> {
+        self.turn_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_id)
+            .cloned()
+    }
+}
+
 /// A user-visible reason the turn cannot run (becomes a `Failed` result, never an `Err`).
 pub(crate) struct Blocked(pub(crate) String);
 
@@ -254,6 +300,7 @@ async fn run_turn(
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
+    let _cancel_guard = TurnCancelGuard::register(&shared, &ctx.session_id, &cancel);
 
     // The steering channel leaves the context, so that the context can be borrowed again when
     // the turn is planned a second time (after a folder grant).

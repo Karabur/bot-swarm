@@ -318,6 +318,33 @@ impl AccessRepo {
             .await
     }
 
+    /// Marks as expired every pending request whose session has ended: the session is gone,
+    /// was cancelled, or is a task or automation that completed or failed. A chat session that
+    /// completed a turn has not ended. Returns how many changed (review-3 R17).
+    pub async fn expire_pending_for_ended_sessions(&self) -> Result<usize> {
+        self.db.ensure_migrated().await?;
+        self.db
+            .write(move |conn| {
+                Ok(conn.execute(
+                    "UPDATE access_requests
+                     SET status = ?1, resolved_at_ms = ?2, resolved_by = 'core'
+                     WHERE status = ?3
+                       AND NOT EXISTS (
+                           SELECT 1 FROM sessions s
+                           WHERE s.session_id = access_requests.session_id
+                             AND s.state <> 'cancelled'
+                             AND (s.kind = 'chat' OR s.state NOT IN ('completed', 'failed'))
+                       )",
+                    params![
+                        ACCESS_STATUS_EXPIRED,
+                        Utc::now().timestamp_millis(),
+                        ACCESS_STATUS_PENDING
+                    ],
+                )?)
+            })
+            .await
+    }
+
     /// Stores a grant. A grant for the same thing in the same scope is kept, not duplicated.
     pub async fn insert_grant(&self, new: NewAccessGrant) -> Result<AccessGrantRecord> {
         if !valid_scope(&new.scope_kind) {
@@ -525,6 +552,67 @@ mod tests {
         assert!(repo.delete_grant(&dup.id).await?.is_some());
         assert!(repo.delete_grant(&dup.id).await?.is_none());
         assert!(repo.insert_grant(grant("everyone", "", "x")).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requests_of_ended_sessions_expire_and_live_ones_stay() -> Result<()> {
+        use crate::repos::sessions::SessionRecord;
+        use bs_proto::{SessionId, SessionKind, SessionState};
+        let dir = tempfile::tempdir()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let repo = AccessRepo::new(db.clone());
+        let sessions = crate::repos::sessions::SessionsRepo::new(db.clone());
+        let session = |id: &str, kind: SessionKind, state: SessionState| SessionRecord {
+            session_id: SessionId::new(id),
+            project_id: None,
+            bot_id: None,
+            kind,
+            channel_key: None,
+            origin_session_id: None,
+            title: id.to_owned(),
+            state,
+            worktree_path: None,
+            worktree_branch: None,
+            trigger_provenance: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        for rec in [
+            session("chat_done", SessionKind::Chat, SessionState::Completed),
+            session("chat_cancelled", SessionKind::Chat, SessionState::Cancelled),
+            session("task_running", SessionKind::Task, SessionState::Thinking),
+            session(
+                "task_waiting",
+                SessionKind::Task,
+                SessionState::WaitingInput,
+            ),
+            session("task_done", SessionKind::Task, SessionState::Completed),
+            session("task_failed", SessionKind::Automation, SessionState::Failed),
+        ] {
+            sessions.upsert_session(&rec).await?;
+        }
+        for id in [
+            "chat_done",
+            "chat_cancelled",
+            "task_running",
+            "task_waiting",
+            "task_done",
+            "task_failed",
+            "gone",
+        ] {
+            repo.create_request(request(id, "net:example.com")).await?;
+        }
+
+        assert_eq!(repo.expire_pending_for_ended_sessions().await?, 4);
+        let mut still: Vec<String> = repo
+            .list_requests(Some(ACCESS_STATUS_PENDING), 100)
+            .await?
+            .into_iter()
+            .map(|r| r.session_id)
+            .collect();
+        still.sort();
+        assert_eq!(still, vec!["chat_done", "task_running", "task_waiting"]);
         Ok(())
     }
 }

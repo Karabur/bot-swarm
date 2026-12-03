@@ -304,6 +304,7 @@ mod tests {
                 bot_id: Some(BotId::new("bot_main")),
                 project_id: None,
                 interactive: true,
+                cancel: None,
             },
             ask,
             user_known_hosts: None,
