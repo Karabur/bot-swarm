@@ -61,6 +61,10 @@ export class BsDrawerHost extends BsElement {
   private drawerTitle = "";
   private activeKind?: DrawerKind;
   private activeChild: HTMLElement | null = null;
+  /** Close/replace held back because the open panel has unsaved edits (review-3 U12). */
+  private pendingAction: (() => void) | null = null;
+  /** Holds the unsaved-changes prompt; updated alone so the open panel is not re-mounted. */
+  private guardSlot: HTMLElement | null = null;
   private keyListener = (ev: KeyboardEvent): void => {
     if (ev.key === "Escape" && this.isOpen) {
       this.close();
@@ -87,7 +91,30 @@ export class BsDrawerHost extends BsElement {
     };
   }
 
+  /** True when the open panel says it holds unsaved edits (`hasUnsavedChanges()`). */
+  private childHasUnsavedChanges(): boolean {
+    const child = this.activeChild as
+      | (HTMLElement & { hasUnsavedChanges?: () => boolean })
+      | null;
+    return typeof child?.hasUnsavedChanges === "function" && child.hasUnsavedChanges();
+  }
+
+  /** Runs `action` now, or after the user agrees to drop the open panel's unsaved edits. */
+  private guardUnsaved(action: () => void): void {
+    if (this.isOpen && this.childHasUnsavedChanges()) {
+      this.pendingAction = action;
+      this.renderGuard();
+      return;
+    }
+    this.pendingAction = null;
+    action();
+  }
+
   private openWith(kind: DrawerKind, title: string, content: BsElement): void {
+    this.guardUnsaved(() => this.mount(kind, title, content));
+  }
+
+  private mount(kind: DrawerKind, title: string, content: BsElement): void {
     content.store = this.store;
     content.client = this.client;
     this.isOpen = true;
@@ -157,8 +184,16 @@ export class BsDrawerHost extends BsElement {
     return form;
   }
 
+  /** Closes the drawer; asks first when the open panel has unsaved edits. */
   close(): void {
     if (!this.isOpen) return;
+    this.guardUnsaved(() => this.forceClose());
+  }
+
+  /** Closes the drawer without asking (unsaved edits in the open panel are dropped). */
+  forceClose(): void {
+    if (!this.isOpen) return;
+    this.pendingAction = null;
     const prevKind = this.activeKind;
     this.isOpen = false;
     this.activeKind = undefined;
@@ -172,8 +207,47 @@ export class BsDrawerHost extends BsElement {
     // Do not wipe mounted child element when store updates; child subscribes on its own.
   }
 
+  private renderGuard(): void {
+    const slot = this.guardSlot;
+    if (!slot) return;
+    clearElement(slot);
+    const action = this.pendingAction;
+    if (!action) return;
+    slot.appendChild(
+      el(
+        "div",
+        {
+          className: "bs-row",
+          attrs: { role: "alert", "data-testid": "drawer-unsaved-guard" },
+        },
+        [
+          el("span", { text: "This panel has unsaved changes. Discard them?" }),
+          el("button", {
+            className: "bs-btn",
+            text: "Discard",
+            attrs: { type: "button", "data-action": "discard-unsaved" },
+            onClick: () => {
+              this.pendingAction = null;
+              action();
+            },
+          }),
+          el("button", {
+            className: "bs-btn bs-btn-primary",
+            text: "Keep editing",
+            attrs: { type: "button", "data-action": "keep-editing" },
+            onClick: () => {
+              this.pendingAction = null;
+              this.renderGuard();
+            },
+          }),
+        ],
+      ),
+    );
+  }
+
   protected render(): void {
     clearElement(this.bodyEl);
+    this.guardSlot = null;
     if (!this.isOpen) {
       return;
     }
@@ -203,6 +277,10 @@ export class BsDrawerHost extends BsElement {
         }),
       ]),
     );
+
+    this.guardSlot = el("div", { className: "bs-drawer-guard" });
+    drawer.appendChild(this.guardSlot);
+    this.renderGuard();
 
     const content = el("div", { className: "bs-drawer-content" });
     if (this.activeChild) {

@@ -8,6 +8,7 @@ import type {
   TriggerSpec,
 } from "../types.js";
 import { clearElement, el } from "../utils/dom.js";
+import { replaceTriggersInToml } from "../utils/toml.js";
 
 const EXTRA_CSS = `
 .bs-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--bs-border, #2c3344); padding-bottom: 8px; }
@@ -21,6 +22,15 @@ const EXTRA_CSS = `
   border: 1px solid var(--bs-border, #2c3344);
   border-radius: 6px;
   background: var(--bs-surface-elevated, #1f2430);
+}
+.bs-dirty-guard {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 8px;
+  border: 1px solid var(--bs-warning, #f5a623);
+  border-radius: 6px;
 }
 .bs-memory-item {
   border: 1px solid var(--bs-border, #2c3344);
@@ -49,6 +59,12 @@ export class BsBotWorkspaceEditor extends BsElement {
   private saving = false;
   private statusMsg: string | null = null;
   private errorMsg: string | null = null;
+  /** Unsaved edits since the last load or save. */
+  private dirty = false;
+  /** `bot.toml` was typed into by hand, so the trigger list may no longer match it. */
+  private tomlHandEdited = false;
+  /** A Bot switch waiting for the user to save or discard unsaved edits. */
+  private pendingBotId: BotId | null = null;
 
   // Trigger quick-add draft
   private triggerKind: "timer" | "environment" | "integration" = "timer";
@@ -64,14 +80,51 @@ export class BsBotWorkspaceEditor extends BsElement {
     return this._botId;
   }
 
+  /**
+   * Switching to another Bot with unsaved edits does not drop them: the editor asks first
+   * (Save / Discard / Keep editing) and switches after the answer (review-3 U12).
+   */
   set botId(val: BotId) {
-    if (this._botId === val) return;
+    if (this._botId === val) {
+      this.pendingBotId = null;
+      return;
+    }
+    if (this.dirty) {
+      this.pendingBotId = val;
+      this.render();
+      return;
+    }
+    this.switchTo(val);
+  }
+
+  /** True while edits have not been saved. */
+  get isDirty(): boolean {
+    return this.dirty;
+  }
+
+  /** Used by `<bs-drawer-host>` before it closes or replaces this editor. */
+  hasUnsavedChanges(): boolean {
+    return this.dirty;
+  }
+
+  private switchTo(val: BotId): void {
     this._botId = val;
+    this.pendingBotId = null;
+    this.dirty = false;
+    this.tomlHandEdited = false;
+    this.statusMsg = null;
     if (val && this.isConnected) {
       void this.loadWorkspace();
     } else {
       this.render();
     }
+  }
+
+  private markDirty(): void {
+    if (this.dirty) return;
+    this.dirty = true;
+    this.statusMsg = null;
+    this.emitEvent("bs-workspace-dirty", { botId: this._botId });
   }
 
   protected onConnect(): void {
@@ -104,11 +157,21 @@ export class BsBotWorkspaceEditor extends BsElement {
     this.botToml = files.bot_toml;
     this.triggers = files.manifest?.triggers ? [...files.manifest.triggers] : [];
     this.memoryEntries = [...(files.recent_memories ?? [])];
+    this.dirty = false;
+    this.tomlHandEdited = false;
     this.render();
   }
 
-  async saveWorkspace(): Promise<void> {
-    if (!this._botId) return;
+  /** Trigger list changed: write it back into `bot.toml` so the file is what is shown. */
+  private setTriggers(next: TriggerSpec[]): void {
+    this.triggers = next;
+    this.botToml = replaceTriggersInToml(this.botToml, next);
+    this.markDirty();
+    this.render();
+  }
+
+  async saveWorkspace(): Promise<boolean> {
+    if (!this._botId) return false;
     this.saving = true;
     this.errorMsg = null;
     this.statusMsg = null;
@@ -127,34 +190,26 @@ export class BsBotWorkspaceEditor extends BsElement {
         : hash
           ? `Saved & trusted (${hash.slice(0, 12)})`
           : "Workspace saved.";
+      this.dirty = false;
       this.emitEvent("bs-workspace-saved", { botId: this._botId });
     } catch (err) {
       this.errorMsg = err instanceof Error ? err.message : String(err);
+      return false;
     } finally {
       this.saving = false;
       this.render();
     }
+    if (this.pendingBotId !== null) {
+      this.switchTo(this.pendingBotId);
+    } else if (this.tomlHandEdited) {
+      // The host parsed the hand-edited file: reload so the trigger list matches it.
+      await this.loadWorkspace();
+    }
+    return true;
   }
 
-  private appendTriggerToToml(spec: TriggerSpec): void {
-    this.triggers = [...this.triggers, spec];
-    const lines: string[] = ["", "[[triggers]]", `kind = "${spec.kind}"`];
-    if (spec.kind === "timer" && spec.cron) {
-      lines.push(`cron = "${spec.cron}"`);
-    } else if (spec.kind === "environment") {
-      lines.push(`event = "${spec.event}"`);
-    } else if (spec.kind === "integration") {
-      lines.push(`connector = "${spec.connector}"`);
-      lines.push(`event = "${spec.event}"`);
-    }
-    if ("session_prompt" in spec.action) {
-      const escaped = spec.action.session_prompt.replace(/"/g, '\\"');
-      lines.push(`action = { session_prompt = "${escaped}" }`);
-    } else {
-      lines.push(`action = { workflow = "${spec.action.workflow}" }`);
-    }
-    this.botToml = `${this.botToml.trimEnd()}\n${lines.join("\n")}\n`;
-    this.render();
+  private appendTrigger(spec: TriggerSpec): void {
+    this.setTriggers([...this.triggers, spec]);
   }
 
   protected render(): void {
@@ -174,6 +229,45 @@ export class BsBotWorkspaceEditor extends BsElement {
         }),
       ]),
     );
+
+    if (this.pendingBotId !== null) {
+      const target = this.pendingBotId;
+      panel.appendChild(
+        el(
+          "div",
+          {
+            className: "bs-dirty-guard",
+            attrs: { role: "alertdialog", "data-testid": "dirty-guard" },
+          },
+          [
+            el("span", {
+              text: `Unsaved changes to ${this._botId}. Save them before opening ${target}?`,
+            }),
+            el("button", {
+              className: "bs-btn bs-btn-primary",
+              text: "Save",
+              attrs: { type: "button", "data-action": "guard-save" },
+              onClick: () => void this.saveWorkspace(),
+            }),
+            el("button", {
+              className: "bs-btn",
+              text: "Discard",
+              attrs: { type: "button", "data-action": "guard-discard" },
+              onClick: () => this.switchTo(target),
+            }),
+            el("button", {
+              className: "bs-btn",
+              text: "Keep editing",
+              attrs: { type: "button", "data-action": "guard-keep" },
+              onClick: () => {
+                this.pendingBotId = null;
+                this.render();
+              },
+            }),
+          ],
+        ),
+      );
+    }
 
     const tabs: Array<{ id: EditorTab; label: string }> = [
       { id: "soul", label: "SOUL.md" },
@@ -218,10 +312,26 @@ export class BsBotWorkspaceEditor extends BsElement {
       ta.addEventListener("input", () => {
         if (this.activeTab === "soul") this.soulMd = ta.value;
         else if (this.activeTab === "agents") this.agentsMd = ta.value;
-        else this.botToml = ta.value;
+        else {
+          this.botToml = ta.value;
+          this.tomlHandEdited = true;
+        }
+        this.markDirty();
       });
       panel.appendChild(ta);
     } else if (this.activeTab === "triggers") {
+      // After a hand edit of bot.toml this list may be stale; rewriting the file from it would
+      // undo the edit. Save first: the host parses the file and the list reloads.
+      const locked = this.tomlHandEdited;
+      if (locked) {
+        panel.appendChild(
+          el("div", {
+            className: "bs-muted",
+            attrs: { "data-testid": "triggers-locked" },
+            text: "bot.toml was edited by hand. Save the workspace to refresh this list before adding or removing triggers.",
+          }),
+        );
+      }
       for (let i = 0; i < this.triggers.length; i++) {
         const tr = this.triggers[i];
         const summary =
@@ -236,10 +346,14 @@ export class BsBotWorkspaceEditor extends BsElement {
             el("button", {
               className: "bs-btn",
               text: "Remove",
-              attrs: { type: "button", "data-remove-trigger": String(i) },
+              attrs: {
+                type: "button",
+                "data-remove-trigger": String(i),
+                ...(locked ? { disabled: "true" } : {}),
+              },
               onClick: () => {
-                this.triggers = this.triggers.filter((_, idx) => idx !== i);
-                this.render();
+                if (this.tomlHandEdited) return;
+                this.setTriggers(this.triggers.filter((_, idx) => idx !== i));
               },
             }),
           ]),
@@ -317,23 +431,28 @@ export class BsBotWorkspaceEditor extends BsElement {
         el("button", {
           className: "bs-btn",
           text: "+ Add Trigger",
-          attrs: { type: "button", "data-action": "add-trigger" },
+          attrs: {
+            type: "button",
+            "data-action": "add-trigger",
+            ...(locked ? { disabled: "true" } : {}),
+          },
           onClick: () => {
+            if (this.tomlHandEdited) return;
             const prompt = this.triggerPrompt.trim() || "Run scheduled check.";
             if (this.triggerKind === "timer") {
-              this.appendTriggerToToml({
+              this.appendTrigger({
                 kind: "timer",
                 cron: this.triggerPrimary.trim(),
                 action: { session_prompt: prompt },
               });
             } else if (this.triggerKind === "environment") {
-              this.appendTriggerToToml({
+              this.appendTrigger({
                 kind: "environment",
                 event: (this.triggerPrimary.trim() || "screen.unlocked") as "screen.unlocked",
                 action: { session_prompt: prompt },
               });
             } else {
-              this.appendTriggerToToml({
+              this.appendTrigger({
                 kind: "integration",
                 connector: this.triggerPrimary.trim() || "github",
                 event: this.triggerSecondary.trim() || "pull_request.merged",
