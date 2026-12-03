@@ -1994,7 +1994,7 @@ fn layer_name(layer: PackageLayer) -> &'static str {
 // Tauri v2 #[tauri::command] wrappers
 // ============================================================================
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn world_get_snapshot(state: State<'_, DesktopHostState>) -> Result<WorldSnapshot> {
     Ok(world_get_snapshot_impl(state.inner()))
 }
@@ -2014,7 +2014,7 @@ pub async fn chat_send_message(
     chat_send_message_impl(state.inner(), bot_id, project_id, session_id, text).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn group_chat_post(
     state: State<'_, DesktopHostState>,
     channel_id: String,
@@ -2034,7 +2034,7 @@ pub async fn group_chat_post(
     .await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn session_spawn_task(
     state: State<'_, DesktopHostState>,
     origin_session_id: String,
@@ -2056,7 +2056,7 @@ pub async fn session_spawn_task(
     .await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn session_steer(
     state: State<'_, DesktopHostState>,
     session_id: String,
@@ -2065,12 +2065,12 @@ pub async fn session_steer(
     session_steer_impl(state.inner(), session_id, instruction).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn session_cancel(state: State<'_, DesktopHostState>, session_id: String) -> Result<()> {
     session_cancel_impl(state.inner(), session_id).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn worktree_get_diff(
     state: State<'_, DesktopHostState>,
     session_id: String,
@@ -2078,7 +2078,7 @@ pub async fn worktree_get_diff(
     worktree_get_diff_impl(state.inner(), session_id).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn worktree_merge(
     state: State<'_, DesktopHostState>,
     session_id: String,
@@ -2087,12 +2087,12 @@ pub async fn worktree_merge(
     worktree_merge_impl(state.inner(), session_id, cleanup).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn catalog_list(state: State<'_, DesktopHostState>) -> Result<Vec<CatalogWithItems>> {
     catalog_list_impl(state.inner()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn catalog_launch(
     state: State<'_, DesktopHostState>,
     catalog_id: String,
@@ -2112,7 +2112,7 @@ pub async fn catalog_launch(
     .await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn bot_read_workspace(
     state: State<'_, DesktopHostState>,
     bot_id: String,
@@ -2128,7 +2128,7 @@ fn surface_pending_config_trust(app: &AppHandle) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn bot_save_workspace(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -2155,7 +2155,7 @@ pub async fn bot_save_workspace(
     Ok(resp)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn project_save_manifest(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -2170,7 +2170,7 @@ pub async fn project_save_manifest(
     Ok(resp)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn plugin_get_settings(
     state: State<'_, DesktopHostState>,
     plugin_id: String,
@@ -2178,7 +2178,7 @@ pub async fn plugin_get_settings(
     plugin_get_settings_impl(state.inner(), plugin_id).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn plugin_save_settings(
     state: State<'_, DesktopHostState>,
     plugin_id: String,
@@ -2187,7 +2187,7 @@ pub async fn plugin_save_settings(
     plugin_save_settings_impl(state.inner(), plugin_id, values).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn skin_set_hit_regions(
     state: State<'_, DesktopHostState>,
     polygons: Vec<Vec<[f32; 2]>>,
@@ -2195,14 +2195,14 @@ pub async fn skin_set_hit_regions(
     skin_set_hit_regions_impl(state.inner(), polygons)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn skin_list_available(
     state: State<'_, DesktopHostState>,
 ) -> Result<Vec<SkinDescriptor>> {
     skin_list_available_impl(state.inner())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn skin_activate(
     app: AppHandle,
     state: State<'_, DesktopHostState>,
@@ -2220,7 +2220,7 @@ pub async fn skin_activate(
     Ok(desc)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn package_list_all(state: State<'_, DesktopHostState>) -> Result<Vec<PackageInfoView>> {
     package_list_all_impl(state.inner()).await
 }
@@ -2287,7 +2287,7 @@ pub async fn package_export_zip(
     package_export_zip_as(state.inner(), &caller, &package_id, out.as_deref()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn package_rollback(
     app: AppHandle,
     state: State<'_, DesktopHostState>,
@@ -2302,7 +2302,7 @@ pub async fn package_rollback(
     Ok(res)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn package_graduate_override(
     state: State<'_, DesktopHostState>,
     package_id: String,
@@ -2310,7 +2310,7 @@ pub async fn package_graduate_override(
     package_graduate_override_impl(state.inner(), &package_id)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn approval_list_pending(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -2318,7 +2318,7 @@ pub async fn approval_list_pending(
     approval_list_pending_impl(state.inner(), window.label()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn approval_resolve(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -2329,7 +2329,7 @@ pub async fn approval_resolve(
     approval_resolve_impl(state.inner(), window.label(), req_id, approved, note).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn config_trust_list_pending(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -2337,7 +2337,7 @@ pub async fn config_trust_list_pending(
     config_trust_list_pending_impl(state.inner(), window.label()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn config_trust_resolve(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -2346,7 +2346,7 @@ pub async fn config_trust_resolve(
     config_trust_resolve_impl(state.inner(), window.label(), decision).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn audit_log_query(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -2458,7 +2458,7 @@ pub fn providers_open_url_impl(caller_window_label: &str, raw: &str) -> Result<(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn providers_status(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -2466,7 +2466,7 @@ pub async fn providers_status(
     providers_status_impl(state.inner(), window.label()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn providers_begin_sign_in(
     window: WebviewWindow,
     app: AppHandle,
@@ -2478,7 +2478,7 @@ pub async fn providers_begin_sign_in(
     providers_begin_sign_in_impl(state.inner(), window.label(), &provider, &method, sink)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn providers_submit_input(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -2488,7 +2488,7 @@ pub async fn providers_submit_input(
     providers_submit_input_impl(state.inner(), window.label(), &flow_id, value).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn providers_cancel(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -2497,7 +2497,7 @@ pub async fn providers_cancel(
     providers_cancel_impl(state.inner(), window.label(), &flow_id)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn providers_sign_out(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -2506,14 +2506,14 @@ pub async fn providers_sign_out(
     providers_sign_out_impl(state.inner(), window.label(), &provider).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn providers_open_url(window: WebviewWindow, url: String) -> Result<()> {
     providers_open_url_impl(window.label(), &url)
 }
 
 /// Skin-callable: only opens (or focuses) the trusted Providers & Sign-in window. Returns no
 /// status, so any skin may call it.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn providers_open_window(app: AppHandle) -> Result<()> {
     open_or_focus_providers_window(&app)
 }

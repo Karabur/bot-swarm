@@ -296,7 +296,7 @@ pub async fn ssh_keys_delete_impl(
     Ok(true)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn ssh_keys_list(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -304,7 +304,7 @@ pub async fn ssh_keys_list(
     ssh_keys_list_impl(state.inner(), window.label()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn ssh_keys_generate(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -320,7 +320,7 @@ pub async fn ssh_keys_generate(
     .await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn ssh_keys_delete(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,

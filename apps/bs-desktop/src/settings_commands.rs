@@ -133,12 +133,12 @@ pub async fn sandbox_set_cli_mode_impl(
 
 /// Opens (or focuses) the trusted Settings window. Any window may call this: it only shows
 /// the Core-owned window, which then reads its data through its own trusted label.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn settings_open_window(app: AppHandle) -> Result<()> {
     open_or_focus_settings_window(&app)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn sandbox_settings_get(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -146,7 +146,7 @@ pub async fn sandbox_settings_get(
     sandbox_settings_get_impl(state.inner(), window.label()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn sandbox_deny_add(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -155,7 +155,7 @@ pub async fn sandbox_deny_add(
     sandbox_deny_add_impl(state.inner(), window.label(), input).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn sandbox_deny_remove(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -164,7 +164,7 @@ pub async fn sandbox_deny_remove(
     sandbox_deny_remove_impl(state.inner(), window.label(), &path).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn sandbox_check_path(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -173,7 +173,7 @@ pub async fn sandbox_check_path(
     sandbox_check_path_impl(state.inner(), window.label(), &path).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn sandbox_set_cli_mode(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,

@@ -261,7 +261,7 @@
     async function resolveReq(reqId, approved) {
       const noteEl = document.getElementById(`note-${reqId}`);
       const note = noteEl ? noteEl.value.trim() || null : null;
-      await invoke("approval_resolve", { reqId, approved, note });
+      await invoke("approval_resolve", { req_id: reqId, approved, note });
       await loadQueue();
     }
 
@@ -400,8 +400,8 @@
       errEl.textContent = "";
       try {
         await invoke("workflow_approval_resolve", {
-          sessionId: item.session_id,
-          stepId: item.step_id,
+          session_id: item.session_id,
+          step_id: item.step_id,
           approved,
         });
         await loadWorkflowApprovals();
@@ -462,7 +462,7 @@
       buttons.forEach((b) => { b.disabled = true; });
       errEl.textContent = submit ? "Submitting…" : "";
       try {
-        const status = await invoke("upstream_pr_resolve", { requestId: item.request_id, submit });
+        const status = await invoke("upstream_pr_resolve", { request_id: item.request_id, submit });
         if (status.state === "failed") {
           errEl.textContent = "Not submitted: " + status.error;
           return;

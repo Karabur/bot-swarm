@@ -117,7 +117,7 @@ pub async fn integrations_slack_token_impl(
     Ok(state.integrations.view().await)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn integrations_view(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -125,7 +125,7 @@ pub async fn integrations_view(
     integrations_view_impl(state.inner(), window.label()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn integrations_set_webhooks(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -136,7 +136,7 @@ pub async fn integrations_set_webhooks(
     integrations_set_webhooks_impl(state.inner(), window.label(), enabled, bind, port).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn integrations_hook_add(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -154,7 +154,7 @@ pub async fn integrations_hook_add(
     .await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn integrations_hook_remove(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -164,7 +164,7 @@ pub async fn integrations_hook_remove(
     integrations_hook_remove_impl(state.inner(), window.label(), &connector, &hook_id).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn integrations_set_slack(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -173,7 +173,7 @@ pub async fn integrations_set_slack(
     integrations_set_slack_impl(state.inner(), window.label(), enabled).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn integrations_slack_token(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,

@@ -271,7 +271,7 @@ pub async fn upstream_pr_resolve_impl(
 }
 
 /// Queues a PR for approval and brings up the approval window. Any window may call it.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn package_submit_upstream_pr(
     app: AppHandle,
     state: State<'_, DesktopHostState>,
@@ -284,7 +284,7 @@ pub async fn package_submit_upstream_pr(
     Ok(status)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn package_upstream_pr_status(
     state: State<'_, DesktopHostState>,
     request_id: String,
@@ -292,7 +292,7 @@ pub async fn package_upstream_pr_status(
     upstream_pr_status_impl(state.inner(), &request_id)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn upstream_prs_pending(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -300,7 +300,7 @@ pub async fn upstream_prs_pending(
     upstream_prs_pending_impl(state.inner(), window.label())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn upstream_pr_resolve(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,

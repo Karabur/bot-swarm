@@ -180,7 +180,13 @@ export interface BotSaveWorkspaceArgs {
   bot_toml: string;
 }
 
-/** Typed RPC & event client wrapping the Tauri `skin://` IPC contract. */
+/**
+ * Typed RPC & event client wrapping the Tauri `skin://` IPC contract.
+ *
+ * Casing convention: every host command takes snake_case argument names (each Rust
+ * `#[tauri::command]` carries `rename_all = "snake_case"`), so the keys sent here match the
+ * Rust parameter names exactly.
+ */
 export class SkinSdkClient {
   private readonly overrideTransport?: SkinIpcTransport;
 
@@ -370,7 +376,7 @@ export class SkinSdkClient {
   /** State of a queued PR (no content, no token). */
   package_upstream_pr_status(requestId: string): Promise<UpstreamPrStatus> {
     return this.transport.invoke<UpstreamPrStatus>("package_upstream_pr_status", {
-      requestId,
+      request_id: requestId,
     });
   }
 

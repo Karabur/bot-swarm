@@ -112,10 +112,10 @@
             title: item.title,
             subtitle: `${cat.title} · ${item.id}`,
             action: () => invoke("catalog_launch", {
-              catalogId: cat.descriptor.catalog_id,
-              itemId: item.id,
-              projectId: null,
-              botId: null,
+              catalog_id: cat.descriptor.catalog_id,
+              item_id: item.id,
+              project_id: null,
+              bot_id: null,
               params: {},
             }),
           });
@@ -126,7 +126,7 @@
           kind: "skin",
           title: skin.name || skin.id,
           subtitle: skin.active ? "Active skin" : `Switch to ${skin.layer} skin`,
-          action: () => invoke("skin_activate", { skinId: skin.id }),
+          action: () => invoke("skin_activate", { skin_id: skin.id }),
         });
       }
       for (const bot of snapshot?.bots || []) {
@@ -138,9 +138,9 @@
             const msg = window.prompt(`Send message to ${bot.name}:`);
             if (msg && msg.trim()) {
               await invoke("chat_send_message", {
-                botId: bot.id,
-                projectId: bot.project_id || null,
-                sessionId: null,
+                bot_id: bot.id,
+                project_id: bot.project_id || null,
+                session_id: null,
                 message: msg.trim(),
               });
             }

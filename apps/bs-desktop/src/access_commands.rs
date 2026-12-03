@@ -871,7 +871,7 @@ pub async fn github_token_delete_impl(
 
 // --- Tauri commands ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn access_view(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -919,7 +919,7 @@ pub async fn access_grant_revoke(
     access_grant_revoke_impl(state.inner(), window.label(), &grant_id).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn security_settings_get(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -927,7 +927,7 @@ pub async fn security_settings_get(
     security_settings_get_impl(state.inner(), window.label()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn security_settings_set(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -936,7 +936,7 @@ pub async fn security_settings_set(
     security_settings_set_impl(state.inner(), window.label(), settings).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn github_tokens_list(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -944,7 +944,7 @@ pub async fn github_tokens_list(
     github_tokens_list_impl(state.inner(), window.label()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn github_token_set(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -954,7 +954,7 @@ pub async fn github_token_set(
     github_token_set_impl(state.inner(), window.label(), scope, Zeroizing::new(token)).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn github_token_delete(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -963,7 +963,7 @@ pub async fn github_token_delete(
     github_token_delete_impl(state.inner(), window.label(), scope).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn user_ssh_keys_list(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -971,7 +971,7 @@ pub async fn user_ssh_keys_list(
     user_ssh_keys_list_impl(state.inner(), window.label()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn extension_secrets_list(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -979,7 +979,7 @@ pub async fn extension_secrets_list(
     extension_secrets_list_impl(state.inner(), window.label()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn extension_secret_set(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -989,7 +989,7 @@ pub async fn extension_secret_set(
     extension_secret_set_impl(state.inner(), window.label(), &name, Zeroizing::new(value)).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn extension_secret_delete(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -998,7 +998,7 @@ pub async fn extension_secret_delete(
     extension_secret_delete_impl(state.inner(), window.label(), &name).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn bot_secrets_list(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -1006,7 +1006,7 @@ pub async fn bot_secrets_list(
     bot_secrets_list_impl(state.inner(), window.label()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn bot_secret_set(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -1015,7 +1015,7 @@ pub async fn bot_secret_set(
     bot_secret_set_impl(state.inner(), window.label(), input).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn bot_secret_delete(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,

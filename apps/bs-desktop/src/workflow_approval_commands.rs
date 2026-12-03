@@ -94,7 +94,7 @@ pub fn spawn_waiting_approval_watcher(app: &AppHandle) {
     });
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn workflow_approvals_list(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
@@ -102,7 +102,7 @@ pub async fn workflow_approvals_list(
     workflow_approvals_list_impl(state.inner(), window.label()).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn workflow_approval_resolve(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,

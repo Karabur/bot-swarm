@@ -331,7 +331,7 @@
               input.value = "";
               if (!value.trim()) return;
               try {
-                await invoke("providers_submit_input", { flowId: flow.flowId, value });
+                await invoke("providers_submit_input", { flow_id: flow.flowId, value });
                 flow.inputSubmitted = step;
                 render();
               } catch (err) {
@@ -385,7 +385,7 @@
     async function cancelFlow(provider) {
       const flow = flows.get(provider);
       if (!flow || !flow.flowId) return;
-      try { await invoke("providers_cancel", { flowId: flow.flowId }); } catch (_) { /* already finished */ }
+      try { await invoke("providers_cancel", { flow_id: flow.flowId }); } catch (_) { /* already finished */ }
     }
 
     async function signOut(provider) {
