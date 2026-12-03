@@ -99,7 +99,7 @@ export function parseBsPairUri(rawInput: string): BsPairParseResult {
 
 /**
  * Finds the first `bspair://` URI in pasted text, so a whole terminal line such as
- * `URI: bspair://...` (from `bot-swarm-daemon pair`) also works.
+ * `URI: bspair://...` (from `bot-swarm-daemon pair --role admin-client`) also works.
  */
 export function extractBsPairUri(text: string): string | null {
   const match = /bspair:\/\/[^\s"'<>`]+/i.exec(text);
@@ -236,7 +236,7 @@ export function renderPairingView(
           <button type="button" class="btn btn-sm" data-action="close-pairing">Close</button>
         </div>
         <p class="muted" style="margin-top:0">
-          Run <span class="mono">bot-swarm-daemon pair</span> on the node, then ${canScan ? "scan its QR code or " : ""}paste the <span class="mono">bspair://</span> URI it prints.
+          Run <span class="mono">bot-swarm-daemon pair --role admin-client</span> on the node, then ${canScan ? "scan its QR code or " : ""}paste the <span class="mono">bspair://</span> URI it prints.
         </p>
         ${
           canScan

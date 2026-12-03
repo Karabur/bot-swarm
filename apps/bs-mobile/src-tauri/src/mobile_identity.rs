@@ -62,7 +62,8 @@ pub trait BiometricAuthGate: Send + Sync {
     fn verify_user_presence(&self, prompt: &str) -> Result<()>;
 }
 
-/// Native platform biometric adapter (`LocalAuthentication` on iOS/macOS, `BiometricPrompt` on Android).
+/// Platform biometric adapter. Meant for `LocalAuthentication` (iOS/macOS) and `BiometricPrompt`
+/// (Android); today it only rejects an empty prompt and does not show a native prompt.
 #[derive(Debug, Default)]
 pub struct PlatformBiometricGate;
 
@@ -80,9 +81,10 @@ impl BiometricAuthGate for PlatformBiometricGate {
                 "biometric prompt cannot be empty".to_owned(),
             ));
         }
-        // On iOS/Android production builds this delegates to LocalAuthentication / BiometricPrompt
-        // via the native Tauri mobile bridge before releasing the signing operation.
-        tracing::debug!(prompt, "platform biometric presence verified");
+        // No native LocalAuthentication / BiometricPrompt bridge exists yet, so this does not
+        // ask for FaceID or a fingerprint: approvals are signed by the device key without a
+        // biometric check (a declared gap, see docs/plan/09).
+        tracing::debug!(prompt, "no platform biometric prompt; signing without one");
         Ok(())
     }
 }

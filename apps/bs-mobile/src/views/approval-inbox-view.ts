@@ -152,7 +152,7 @@ export function renderApprovalInboxView(
               data-sha256="${escapeHtml(req.payload_sha256)}"
               ${disabledAttr}
             >
-              ${pending === "approve" ? "Approving…" : "Approve (FaceID / Biometric)"}
+              ${pending === "approve" ? "Approving…" : "Approve &amp; Sign"}
             </button>
           </div>
         </article>

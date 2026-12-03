@@ -209,6 +209,8 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
       '[data-action="submit-pair"]',
     )!;
     expect(submitBtn.disabled).toBe(true);
+    // The hint names the command as it must be typed: `pair` needs `--role`.
+    expect(container.textContent).toContain("bot-swarm-daemon pair --role admin-client");
 
     // Invalid scheme shows error and keeps submit disabled
     input.value = "http://bad-scheme:7443?fp=123";
@@ -536,6 +538,13 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
     expect(
       container.querySelector('[data-askpass-prompt="ask_1"]')?.textContent,
     ).toContain("sudo apt-get update");
+
+    // Approvals are signed by the device key but not biometric-gated: the label says so.
+    const approveLabel = req1
+      .querySelector('[data-action="approve-change"]')
+      ?.textContent?.trim();
+    expect(approveLabel).toBe("Approve & Sign");
+    expect(container.textContent).not.toMatch(/FaceID|Biometric/i);
 
     // Add note and Approve chg_01
     const noteInput = req1.querySelector<HTMLInputElement>(

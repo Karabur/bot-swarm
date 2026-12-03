@@ -105,7 +105,8 @@ impl NodeWsSession {
 /// Thin remote-only Mobile peer client (`T9.1`–`T9.4`).
 ///
 /// Manages pinned node pairing persistence (`paired_nodes.json`), mTLS WebSocket connections,
-/// multi-node [`FederatedWorldAggregator`] streaming, biometric-gated `SEC-S3` approval signing,
+/// multi-node [`FederatedWorldAggregator`] streaming, `SEC-S3` approval signing through a
+/// [`BiometricAuthGate`] (the platform gate shows no native prompt yet),
 /// and all remote control/chat/task/catalog RPCs.
 pub struct MobilePeerClient {
     storage_dir: PathBuf,
@@ -451,7 +452,8 @@ impl MobilePeerClient {
         Ok(bundles)
     }
 
-    /// Signs and submits a biometric-gated `SEC-S3` approval decision to `node_id` (`T9.2`).
+    /// Signs and submits a `SEC-S3` approval decision to `node_id` (`T9.2`), after the
+    /// [`BiometricAuthGate`] check.
     #[allow(clippy::too_many_arguments)]
     pub async fn submit_signed_approval(
         &self,
