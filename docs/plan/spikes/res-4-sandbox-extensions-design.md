@@ -328,11 +328,11 @@ A purely declarative form (manifest only, with a static `[contribute]` table) co
 
 ### Choices made during implementation
 
-- **Linux:** the backends there cannot filter Unix sockets, host services or loopback-only traffic yet. On Linux the gap is logged on every run and does not block the run. On macOS a gap blocks the run.
+- **Linux:** a gap blocks the run, as on macOS (review-3 S-H2). `bwrap` enforces write-denied paths and limits Unix sockets through its mount namespace; Landlock through `nono` cannot, so turns on it are refused. Loopback-only traffic (proxy mode) is not available on Linux yet.
 - **Backend setting:** the environment variable `BOT_SWARM_SANDBOX_BACKEND` (`seatbelt` or `nono`, macOS). The separate-user fallback was removed on 2026-12-02; the kernel sandbox is the only guard.
 - **Temp directory:** the shared `/private/tmp` is not granted. Each session has its own temp directory, and `CLAUDE_CODE_TMPDIR` points `claude` at it.
 - **SSH in proxy mode.** `ssh` cannot use an HTTP proxy. The `ssh` extension adds a `ProxyCommand` helper that opens a tunnel through the gateway's Unix socket, so SSH targets pass the same network rules. The helper is a small Perl script (one process); a shell pipeline could not stop cleanly when the gateway refuses a host. Without `perl`, SSH is not available in proxy mode, and the Bot is told so. A new SSH host then asks twice: once for the network host, once for the use of the key.
-- **Proxy mode keeps the loopback interface open.** A Bot must reach its own local servers (tests do this all the time). So it can also reach other services on 127.0.0.1. The proxy needs the session token, so one session cannot use the proxy of another.
+- **Proxy mode opens only the gateway port on loopback** (review-3 S-M3). Earlier the whole loopback interface was open, so a Bot could reach the user's local databases, dev servers and model servers. Now the sandbox allows the gateway's TCP port and the ports of local services the user granted (`localhost:<port>`); `NO_PROXY` is `127.0.0.1` only, so `localhost` requests go through the gateway, which asks the user. Trade-off: a test that starts its own server on loopback fails in proxy mode. The proxy needs the session token, so one session cannot use the proxy of another.
 - **Socket paths:** `~/.bot-swarm/run/s/<end of the session id>/`. With a very long home path they move to `/private/tmp/bot-swarm-s-<uid>/`.
 - **The user's `gh` token** is read with `gh auth token` when a turn starts, outside the sandbox, and kept in memory only (open point 2).
 - **Left in the runtime:** the workspace, CLI binary and provider paths are still computed in `executor.rs` and passed to the kernel as base grants.
@@ -343,7 +343,7 @@ A purely declarative form (manifest only, with a static `[contribute]` table) co
 - Real `git` under Seatbelt: commit, branch, merge, `git worktree add`, a commit from a linked worktree.
 - The real `gh` under Seatbelt: `gh api user` over the Unix socket. A local fake upstream sees the real token; the sandbox holds a placeholder.
 - Real `git` over HTTPS: the request goes to the gateway and arrives upstream with the credential.
-- Proxy mode with real `curl`: a direct outside connection fails, a refused host gets 403, an allowed host passes, loopback stays direct.
+- Proxy mode with real `curl`: a direct outside connection fails, a refused host gets 403, an allowed host passes, an ungranted loopback port is closed and a granted one is open.
 - In proxy mode, `ssh` and `git push` over SSH reach the test `sshd` through the gateway tunnel; a host that the network rules refuse fails with a clear message.
 - A Bot pushes over SSH to a local test `sshd` through the agent proxy. The proxy saw the server's real host key. A refused host fails. Signing a file through the agent fails.
 - The real `docker` CLI against the real daemon (29.10.1) through the filter: `version`, `ps`, and refusals of `--privileged`, a host mount, the host network, host PID, an added capability and swarm. The real socket is not reachable from the sandbox.

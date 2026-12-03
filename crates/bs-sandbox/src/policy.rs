@@ -120,6 +120,11 @@ pub struct SandboxSpec {
     /// other hosts only through a proxy that listens there. Name lookups are closed too.
     #[serde(default)]
     pub local_network_only: bool,
+    /// With `local_network_only`: the loopback TCP ports the child may use (the session
+    /// gateway, a local service the user granted). Every other loopback port stays closed, so
+    /// local databases, dev servers and other services of the user are not reachable.
+    #[serde(default)]
+    pub loopback_ports: Vec<u16>,
 }
 
 /// Host services outside the filesystem and the network that a sandboxed child may use.
@@ -239,6 +244,7 @@ impl SandboxSpec {
             write_denied_paths: Vec::new(),
             host_services: HostServices::default(),
             local_network_only: false,
+            loopback_ports: Vec::new(),
         }
     }
 

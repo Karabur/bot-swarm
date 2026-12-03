@@ -278,6 +278,8 @@ impl AgentRunner for CliHarnessRunner {
                 .extend(req.unix_socket_dirs.iter().cloned());
             spec.clear_env = req.clear_env;
             spec.local_network_only = req.local_network_only;
+            spec.loopback_ports
+                .extend(req.loopback_ports.iter().copied());
             spec.allow_network = req.allow_network_in_sandbox;
             spec.env
                 .extend(req.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));

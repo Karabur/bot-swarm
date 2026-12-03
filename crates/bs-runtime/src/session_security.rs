@@ -256,6 +256,7 @@ pub(crate) async fn apply_security_layer(
         unix_socket_connect,
         unix_socket_dirs,
         network,
+        loopback_ports,
         preamble,
         notices,
         brokers,
@@ -297,6 +298,7 @@ pub(crate) async fn apply_security_layer(
         _ => {}
     }
     request.local_network_only = network == NetworkMode::Proxy;
+    request.loopback_ports = loopback_ports;
     // The plan's environment is complete: nothing is inherited from the app's own environment.
     request.clear_env = true;
     request.env_remove.clear();

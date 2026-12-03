@@ -211,6 +211,9 @@ pub struct TurnRequest {
     pub clear_env: bool,
     /// Limit the sandbox's network to the loopback interface (proxy mode).
     pub local_network_only: bool,
+    /// With `local_network_only`: the loopback ports the CLI may connect to (the session
+    /// gateway, granted local services). Every other loopback port is closed.
+    pub loopback_ports: Vec<u16>,
     /// Whether sandboxed subprocesses may access the network.
     pub allow_network_in_sandbox: bool,
     /// Safety cap on sequential tool-calling iterations in a single turn.
@@ -249,6 +252,7 @@ impl TurnRequest {
             unix_socket_dirs: Vec::new(),
             clear_env: false,
             local_network_only: false,
+            loopback_ports: Vec::new(),
             allow_network_in_sandbox: false,
             max_tool_turns: 16,
         }

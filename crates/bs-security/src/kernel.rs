@@ -34,9 +34,11 @@ pub const PROVENANCE_GRANT: &str = "grant";
 
 /// Proxy variables the kernel sets in [`NetworkMode::Proxy`].
 const PROXY_ENV: &[&str] = &["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"];
-/// "No proxy" variables: loopback addresses are reached directly, also the gateway itself.
+/// "No proxy" variables: only the gateway's own address is reached directly (its URLs, such as
+/// the git `insteadOf` base, use `127.0.0.1`). Any other loopback port is closed by the sandbox
+/// unless granted, so `localhost` goes through the gateway, which asks the user.
 const NO_PROXY_ENV: &[&str] = &["NO_PROXY", "no_proxy"];
-const NO_PROXY_VALUE: &str = "127.0.0.1,localhost,::1";
+const NO_PROXY_VALUE: &str = "127.0.0.1";
 
 /// Host environment variables that pass into an otherwise empty agent environment.
 ///
@@ -137,6 +139,9 @@ pub struct SessionPlan {
     pub host_services: HostServices,
     /// How the session reaches the network.
     pub network: NetworkMode,
+    /// In [`NetworkMode::Proxy`]: the loopback ports the agent may connect to directly (the
+    /// gateway's TCP door, local services the user granted).
+    pub loopback_ports: Vec<u16>,
     /// Broker primitives that Core must start before the agent runs, and keep until it ends.
     pub brokers: Vec<BrokerSpec>,
     /// Text for the agent about what works in this sandbox.
@@ -166,6 +171,8 @@ impl SessionPlan {
             .extend(self.unix_socket_dirs.iter().cloned());
         spec.host_services = self.host_services;
         spec.local_network_only = self.network == NetworkMode::Proxy;
+        spec.loopback_ports
+            .extend(self.loopback_ports.iter().copied());
         spec.clear_env = true;
         spec.env
             .extend(self.env.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -376,6 +383,7 @@ impl SecurityKernel {
             }
             plan.env.remove("ALL_PROXY");
             plan.env.remove("all_proxy");
+            plan.loopback_ports.push(gateway.port);
             note(
                 &mut plan,
                 PROVENANCE_BASE,
@@ -420,6 +428,13 @@ impl SecurityKernel {
             );
         }
         for (host, port) in base.grants.hosts() {
+            // A granted local service on a fixed port is reached directly; without a port it
+            // goes through the gateway.
+            if let Some(port) = port.filter(|_| is_loopback_host(&host)) {
+                if ctx.network == NetworkMode::Proxy && !plan.loopback_ports.contains(&port) {
+                    plan.loopback_ports.push(port);
+                }
+            }
             note(&mut plan, PROVENANCE_GRANT, format!("reach {host}"));
             net_rules.push(NetRule { host, port });
         }
@@ -909,6 +924,15 @@ impl SecurityKernel {
             PathScope::Absolute(path) => Some(path.clone()),
         }
     }
+}
+
+/// Whether `host` names the loopback interface.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn note(plan: &mut SessionPlan, source: &str, rule: String) {

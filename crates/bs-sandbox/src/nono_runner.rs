@@ -720,13 +720,17 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxEr
     // cannot close because `connect()` is not a file operation.
     lines.push(";; Network policy".to_owned());
     if spec.allow_network && spec.local_network_only {
-        // Proxy mode: the loopback interface only. The child reaches other hosts through a
-        // proxy that listens there. No name lookups: the proxy resolves names, so a name
-        // cannot carry data out.
+        // Proxy mode: the listed loopback ports only (the session gateway, granted local
+        // services). The child reaches other hosts through the gateway. No name lookups: the
+        // proxy resolves names, so a name cannot carry data out. Other loopback ports (the
+        // user's databases, dev servers, local model servers) stay closed.
         lines.push("(deny network*)".to_owned());
-        lines.push("(allow network-outbound (remote ip \"localhost:*\"))".to_owned());
-        lines.push("(allow network-inbound (local ip \"localhost:*\"))".to_owned());
-        lines.push("(allow network-bind (local ip \"localhost:*\"))".to_owned());
+        let ports: BTreeSet<u16> = spec.loopback_ports.iter().copied().collect();
+        for port in ports {
+            lines.push(format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))"
+            ));
+        }
     } else if spec.allow_network {
         lines.push("(allow network-outbound (remote ip \"*:*\"))".to_owned());
         lines.push("(allow network-inbound (local ip \"*:*\"))".to_owned());
@@ -1429,6 +1433,27 @@ mod tests {
             canon.display()
         )));
         assert!(!open.contains("(deny mach-lookup"));
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_proxy_mode_opens_only_listed_loopback_ports() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let mut spec = SandboxSpec::new(tmp.path());
+        spec.allow_network = true;
+        spec.local_network_only = true;
+        spec.loopback_ports = vec![45678, 5432, 45678];
+        let sbpl = generate_seatbelt_profile(&spec)?;
+        assert!(sbpl.contains("(allow network-outbound (remote ip \"localhost:45678\"))"));
+        assert!(sbpl.contains("(allow network-outbound (remote ip \"localhost:5432\"))"));
+        assert_eq!(sbpl.matches("localhost:45678").count(), 1);
+        assert!(
+            !sbpl.contains("localhost:*"),
+            "all of loopback must not be open"
+        );
+        assert!(!sbpl.contains("network-bind (local ip"));
+        assert!(!sbpl.contains("network-inbound (local ip"));
+        assert!(!sbpl.contains("mDNSResponder"));
         Ok(())
     }
 

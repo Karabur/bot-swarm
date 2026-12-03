@@ -466,6 +466,11 @@ fn proxy_mode_sends_the_network_through_the_gateway_and_grants_widen_the_plan() 
             host: "internal.example.com".to_owned(),
             port: Some(8443),
         }),
+        // A local service the user granted on a fixed port.
+        grant(AccessRequest::NetworkHost {
+            host: "localhost".to_owned(),
+            port: Some(5432),
+        }),
     ]);
 
     let ctx = context(&fx, NetworkMode::Proxy, Some(endpoint(&fx, 45678)));
@@ -478,10 +483,14 @@ fn proxy_mode_sends_the_network_through_the_gateway_and_grants_widen_the_plan() 
             "{name}"
         );
     }
+    // Only the gateway's own address bypasses the proxy; other local services go through it.
     assert_eq!(
         plan.env.get("NO_PROXY").map(String::as_str),
-        Some("127.0.0.1,localhost,::1")
+        Some("127.0.0.1")
     );
+    // Review-3 S-M3: the sandbox opens the gateway port and granted local ports, not all of
+    // loopback.
+    assert_eq!(plan.loopback_ports, vec![45678, 5432]);
     let (_, egress) = gateway_of(&plan).expect("a gateway");
     let allowed: Vec<(String, Option<u16>)> = egress
         .expect("proxy mode has an allow list")
@@ -512,6 +521,7 @@ fn proxy_mode_sends_the_network_through_the_gateway_and_grants_widen_the_plan() 
     spec.allow_network = true;
     plan.apply_to_spec(&mut spec);
     assert!(spec.local_network_only);
+    assert_eq!(spec.loopback_ports, vec![45678, 5432]);
 
     // Proxy mode without a gateway cannot work, so the session does not start.
     let without = context(&fx, NetworkMode::Proxy, None);
@@ -777,12 +787,32 @@ async fn gh_git_and_the_proxy_work_under_seatbelt_through_the_gateway() -> Resul
         allowed.stdout,
         allowed.stderr
     );
-    // Loopback stays direct: a Bot can reach its own local servers.
-    let loopback = sh(format!(
-        "curl -s --max-time 10 http://127.0.0.1:{upstream_port}/direct-loopback"
-    ))
-    .await?;
-    assert!(loopback.stdout.contains("from-the-fake-upstream"));
+    // Review-3 S-M3: other loopback ports are closed. A local service is not reachable
+    // directly unless the user granted its port.
+    let direct_loopback =
+        format!("curl -s --max-time 10 http://127.0.0.1:{upstream_port}/direct-loopback");
+    let loopback = sh(direct_loopback.clone()).await?;
+    assert!(
+        !loopback.stdout.contains("from-the-fake-upstream"),
+        "an ungranted loopback port must be closed: {}",
+        loopback.stdout
+    );
+    let mut granted = spec.clone();
+    granted.loopback_ports.push(upstream_port);
+    let loopback = runner
+        .run_captured(
+            &granted,
+            Path::new("/bin/sh"),
+            &["-c".to_owned(), direct_loopback],
+            Arc::clone(&scrubber),
+        )
+        .await?;
+    assert!(
+        loopback.stdout.contains("from-the-fake-upstream"),
+        "a granted loopback port is reachable: {} {}",
+        loopback.stdout,
+        loopback.stderr
+    );
 
     let seen = seen.lock().expect("lock").clone();
     let find = |needle: &str| seen.iter().find(|(line, _)| line.contains(needle));
