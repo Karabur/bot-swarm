@@ -323,15 +323,30 @@ impl<R: AsyncRead + Unpin> ScrubbedReader<R> {
 }
 
 /// Handle to a running sandboxed child process with scrubbed `stdout` and `stderr` readers.
+///
+/// When the child leads its own process group ([`SandboxedChild::from_group_leader`]),
+/// [`SandboxedChild::kill`] and dropping the handle kill the whole group, so no descendant of
+/// the child outlives it.
 pub struct SandboxedChild {
     child: Child,
     stdout: Option<ScrubbedReader<ChildStdout>>,
     stderr: Option<ScrubbedReader<ChildStderr>>,
+    /// Process group the child leads, killed on [`Self::kill`] and on drop.
+    process_group: Option<u32>,
     /// Resources that must outlive the child (e.g. a per-run `nono` profile file).
     keep_alive: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl SandboxedChild {
+    /// Wraps a child spawned with [`crate::process_group::spawn_in_own_group`]. Killing or
+    /// dropping the handle kills the child's whole process group.
+    pub fn from_group_leader(child: Child, scrubber: Arc<dyn TextScrubber>) -> Self {
+        let pgid = child.id();
+        let mut sandboxed = Self::from_child(child, scrubber);
+        sandboxed.process_group = pgid;
+        sandboxed
+    }
+
     /// Wraps a spawned `tokio::process::Child`, attaching `scrubber` to its `stdout` and `stderr`.
     pub fn from_child(mut child: Child, scrubber: Arc<dyn TextScrubber>) -> Self {
         let stdout = child
@@ -346,8 +361,14 @@ impl SandboxedChild {
             child,
             stdout,
             stderr,
+            process_group: None,
             keep_alive: Vec::new(),
         }
+    }
+
+    /// Process group the child leads, if it was spawned as a group leader.
+    pub fn process_group(&self) -> Option<u32> {
+        self.process_group
     }
 
     /// Keeps `resource` alive until this handle is dropped (after the child is waited on).
@@ -383,8 +404,11 @@ impl SandboxedChild {
             .map_err(SandboxError::ProcessControl)
     }
 
-    /// Terminates the child process forcefully.
+    /// Terminates the child process (and its process group) forcefully.
     pub async fn kill(&mut self) -> Result<(), SandboxError> {
+        if let Some(pgid) = self.process_group {
+            crate::process_group::kill_process_group(pgid);
+        }
         self.child
             .kill()
             .await
@@ -419,6 +443,16 @@ impl SandboxedChild {
             stdout,
             stderr,
         })
+    }
+}
+
+impl Drop for SandboxedChild {
+    fn drop(&mut self) {
+        // Like `kill_on_drop`, for the whole group: a dropped handle (a cancelled turn, an
+        // aborted task) must not leave the agent or its descendants running unsupervised.
+        if let Some(pgid) = self.process_group {
+            crate::process_group::kill_process_group(pgid);
+        }
     }
 }
 

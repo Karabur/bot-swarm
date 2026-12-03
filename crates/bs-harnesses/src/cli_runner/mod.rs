@@ -17,8 +17,12 @@ use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use ulid::Ulid;
+
+/// How long stderr may stay open after the CLI exited (a descendant can hold the pipe).
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Supported external CLI harness adapters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,7 +378,16 @@ impl AgentRunner for CliHarnessRunner {
                 }
                 res = child.wait() => res?,
             };
-            let stderr_text = stderr_task.await.unwrap_or_default();
+            // A descendant that inherited stderr can keep the pipe open after the CLI exited.
+            let mut stderr_task = stderr_task;
+            let stderr_text =
+                match tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut stderr_task).await {
+                    Ok(joined) => joined.unwrap_or_default(),
+                    Err(_) => {
+                        stderr_task.abort();
+                        String::new()
+                    }
+                };
 
             for (_call_id, sub_id) in parse_state.active_subagents.drain() {
                 let _ = events_tx

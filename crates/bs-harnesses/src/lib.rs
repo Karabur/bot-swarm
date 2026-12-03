@@ -721,6 +721,95 @@ mod tests {
         Ok(())
     }
 
+    /// R1: a cancelled turn whose `exec` tool would run forever ends promptly, and the command's
+    /// whole process group is killed.
+    #[tokio::test]
+    async fn api_runner_cancel_kills_a_hung_exec_and_its_descendants() -> Result<()> {
+        let workspace = TempDir::new()?;
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put_secret("anthropic_api", "sk-ant-cancel-test".to_owned().into())?;
+        let leases = Arc::new(SecretLeaseManager::new(store.clone()));
+        let scrubber = Arc::new(SecretScrubber::from_store(store.as_ref())?);
+        let principal = test_principal(SessionKind::Task);
+        let lease = leases.mint_lease(
+            &principal.session_id,
+            "anthropic_api",
+            SecretSinkPolicy {
+                allowed_domains: vec!["api.anthropic.com".to_owned()],
+                allow_sudo_askpass: false,
+                allow_ssh_key: false,
+                require_per_use_approval: false,
+            },
+            Duration::from_secs(60),
+        )?;
+        let transport = Arc::new(ScriptedTransport::new(vec![json_ok_response(json!({
+            "content": [
+                { "type": "tool_use", "id": "t1", "name": "exec", "input": {
+                    "program": "sh",
+                    "args": ["-c", "sleep 1000 & echo $! > sleep.pid; wait"]
+                }}
+            ]
+        }))]));
+        let runner = ApiAgentRunner::new(
+            Arc::new(VaultHttpClient::new(leases, scrubber.clone(), transport)),
+            Arc::new(AllowAllPolicy),
+            Arc::new(DirectUnsandboxedTestRunner::new_for_tests()),
+            scrubber,
+            Arc::new(MockMcpBackend::default()),
+        );
+        let mut req = TurnRequest::new(
+            principal,
+            "api:anthropic/claude-sonnet-4-5",
+            workspace.path(),
+            "run it",
+        );
+        req.api_secret_lease = Some(lease.as_str().to_owned());
+
+        let cancel = HarnessCancelToken::new();
+        let (tx, _rx) = mpsc::channel(64);
+        let turn = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { runner.run_turn(req, tx, cancel).await }
+        });
+
+        let pid_file = workspace.path().join("sleep.pid");
+        let mut sleep_pid = None;
+        for _ in 0..250 {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            {
+                sleep_pid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let sleep_pid = sleep_pid.ok_or_else(|| anyhow::anyhow!("exec never started"))?;
+
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), turn).await??;
+        assert!(matches!(result, Err(HarnessError::Cancelled)), "{result:?}");
+
+        let mut gone = false;
+        for _ in 0..250 {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &sleep_pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()?
+                .success();
+            if !alive {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            gone,
+            "the exec's background sleep {sleep_pid} survived the cancel"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn api_runner_supports_openai_ollama_and_gemini_formats() -> Result<()> {
         let workspace = TempDir::new()?;

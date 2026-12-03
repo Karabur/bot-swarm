@@ -622,12 +622,13 @@ impl SandboxRunner for KernelSandboxRunner {
                 "spawning kernel-sandboxed child process"
             );
 
+            crate::process_group::spawn_in_own_group(&mut cmd);
             let child = cmd.spawn().map_err(|source| SandboxError::SpawnFailed {
                 program: invocation.executable.display().to_string(),
                 source,
             })?;
 
-            let mut sandboxed = SandboxedChild::from_child(child, scrubber);
+            let mut sandboxed = SandboxedChild::from_group_leader(child, scrubber);
             if let Some(guard) = profile_guard {
                 sandboxed.keep_alive(Box::new(guard));
             }

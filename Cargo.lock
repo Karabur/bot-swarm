@@ -718,6 +718,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bs-proto",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

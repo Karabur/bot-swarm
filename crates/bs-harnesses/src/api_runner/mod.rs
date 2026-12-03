@@ -172,6 +172,7 @@ impl ApiAgentRunner {
                 denied_paths: &req.denied_paths,
                 extra_env: &req.extra_env,
                 allow_network: req.allow_network_in_sandbox,
+                cancel: cancel.clone(),
             };
             return execute_builtin_tool(&ctx, &call.name, call.arguments.clone()).await;
         }
@@ -425,7 +426,14 @@ impl AgentRunner for ApiAgentRunner {
                         })
                         .await;
 
-                    let outcome = self.execute_tool(&req, call, &events_tx, &cancel).await;
+                    // A tool that ignores cancellation (an MCP call, a hung `exec`) must not
+                    // keep the turn alive: the tool future is dropped on cancel.
+                    let mut tool_cancel = cancel.clone();
+                    let outcome = tokio::select! {
+                        biased;
+                        () = tool_cancel.cancelled() => Err(HarnessError::Cancelled),
+                        outcome = self.execute_tool(&req, call, &events_tx, &cancel) => outcome,
+                    };
                     tool_calls_executed += 1;
 
                     let (content, is_error) = match outcome {

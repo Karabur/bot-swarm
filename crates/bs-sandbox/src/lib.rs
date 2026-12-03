@@ -3,6 +3,7 @@
 pub mod host_git;
 pub mod nono_runner;
 pub mod policy;
+pub mod process_group;
 pub mod test_runner;
 pub mod worktree;
 
@@ -19,5 +20,6 @@ pub use policy::{
     new_sandbox_run_id, BackendCapabilities, BoxFuture, HostServices, NoopScrubber, SandboxError,
     SandboxRunner, SandboxSpec, SandboxedChild, SandboxedOutput, ScrubbedReader, TextScrubber,
 };
+pub use process_group::{kill_process_group, process_group_alive, spawn_in_own_group};
 pub use test_runner::DirectUnsandboxedTestRunner;
 pub use worktree::{MergeOutcome, TaskWorktree, WorktreeError, WorktreeManager, WorktreeSummary};

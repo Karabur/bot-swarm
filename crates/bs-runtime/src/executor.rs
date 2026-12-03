@@ -36,6 +36,37 @@ const MAX_API_HISTORY: usize = 40;
 const API_LEASE_TTL: Duration = Duration::from_secs(60 * 60);
 /// Session event role used to persist external CLI session IDs (`--resume`).
 pub const HARNESS_SESSION_EVENT_ROLE: &str = "harness_session";
+/// Time a cancelled, steered or restarted harness gets to stop before its task is aborted.
+/// Aborting drops the harness future, and with it the agent's process group.
+const HARNESS_STOP_GRACE: Duration = Duration::from_secs(5);
+/// Upper bound for the event forwarder to drain after the harness ended.
+const FORWARDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A spawned task that is aborted when the handle is dropped, so a dropped turn future (the
+/// scheduler gave up on it) does not leave its harness running.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Waits up to [`HARNESS_STOP_GRACE`] for a harness that was told to stop, then aborts it.
+async fn stop_harness<T>(handle: &mut AbortOnDrop<T>, session_id: &SessionId) {
+    if tokio::time::timeout(HARNESS_STOP_GRACE, &mut handle.0)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            session_id = %session_id,
+            grace_secs = HARNESS_STOP_GRACE.as_secs(),
+            "harness did not stop after cancel; aborting it"
+        );
+        handle.0.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut handle.0).await;
+    }
+}
 
 /// Runs real agent harnesses for scheduler turns.
 pub struct HarnessSessionExecutor {
@@ -270,7 +301,7 @@ async fn run_turn(
     for _attempt in 0..=MAX_STEER_RESTARTS {
         let harness_cancel = HarnessCancelToken::new();
         let (events_tx, events_rx) = mpsc::channel::<HarnessEvent>(256);
-        let forwarder = tokio::spawn(forward_events(
+        let mut forwarder = AbortOnDrop(tokio::spawn(forward_events(
             Arc::clone(&shared),
             ctx.events.clone(),
             UsageScope {
@@ -279,7 +310,7 @@ async fn run_turn(
                 project_id: request.principal.project_id.clone(),
             },
             events_rx,
-        ));
+        )));
 
         // Subagents spawned during this attempt run with its runner and request, and end
         // with it (the guard cancels and forgets them).
@@ -297,26 +328,27 @@ async fn run_turn(
         let turn_runner = Arc::clone(&runner);
         let run_req = request.clone();
         let run_cancel = harness_cancel.clone();
-        let mut run_handle =
-            tokio::spawn(async move { turn_runner.run_turn(run_req, events_tx, run_cancel).await });
+        let mut run_handle = AbortOnDrop(tokio::spawn(async move {
+            turn_runner.run_turn(run_req, events_tx, run_cancel).await
+        }));
 
         let step = loop {
             tokio::select! {
-                joined = &mut run_handle => {
+                joined = &mut run_handle.0 => {
                     break Step::Finished(joined.unwrap_or_else(|join_err| {
                         Err(HarnessError::ToolExecution(format!("harness task aborted: {join_err}")))
                     }));
                 }
                 _ = cancel.cancelled() => {
                     harness_cancel.cancel();
-                    let _ = (&mut run_handle).await;
+                    stop_harness(&mut run_handle, &ctx.session_id).await;
                     break Step::Cancelled;
                 }
                 steer = steer_rx.recv(), if steer_open => {
                     match steer {
                         Some(instruction) => {
                             harness_cancel.cancel();
-                            let _ = (&mut run_handle).await;
+                            stop_harness(&mut run_handle, &ctx.session_id).await;
                             break Step::Steered(instruction);
                         }
                         None => steer_open = false,
@@ -324,14 +356,27 @@ async fn run_turn(
                 }
                 Some(note) = restart_rx.recv() => {
                     harness_cancel.cancel();
-                    let _ = (&mut run_handle).await;
+                    stop_harness(&mut run_handle, &ctx.session_id).await;
                     break Step::Regranted(note);
                 }
             }
         };
 
         drop(active_turn);
-        let captured_external_id = forwarder.await.unwrap_or(None);
+        drop(run_handle);
+        let captured_external_id = match tokio::time::timeout(
+            FORWARDER_DRAIN_TIMEOUT,
+            &mut forwarder.0,
+        )
+        .await
+        {
+            Ok(joined) => joined.unwrap_or(None),
+            Err(_) => {
+                tracing::warn!(session_id = %ctx.session_id, "event forwarder did not drain; aborting it");
+                None
+            }
+        };
+        drop(forwarder);
         if let Some(ext) = captured_external_id {
             request.external_session_id = Some(ext);
         }

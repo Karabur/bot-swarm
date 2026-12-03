@@ -1,6 +1,7 @@
 //! Sandboxed built-in workspace tools (`fs_read`, `fs_edit`, `glob`, `grep`, `exec`) (`T3.6`).
 
 use crate::error::{HarnessError, Result};
+use crate::runner::HarnessCancelToken;
 use bs_mcp::{CallToolResult, McpSessionPrincipal, McpToolDefinition};
 use bs_proto::{PolicyAction, PolicyDecision, PolicyGate};
 use bs_sandbox::{SandboxRunner, SandboxSpec, TextScrubber};
@@ -121,6 +122,8 @@ pub struct BuiltinToolContext<'a> {
     pub denied_paths: &'a [PathBuf],
     pub extra_env: &'a HashMap<String, String>,
     pub allow_network: bool,
+    /// Cancels a running `exec`: its whole process group is killed.
+    pub cancel: HarnessCancelToken,
 }
 
 #[derive(Debug, Deserialize)]
@@ -516,10 +519,21 @@ async fn run_exec(ctx: &BuiltinToolContext<'_>, args: ExecArgs) -> Result<CallTo
         .extend(ctx.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
 
     let scrubber: Arc<dyn TextScrubber> = Arc::new(SecretScrubberAdapter(Arc::clone(ctx.scrubber)));
-    let output = ctx
+    let mut cancel = ctx.cancel.clone();
+    if cancel.is_cancelled() {
+        return Err(HarnessError::Cancelled);
+    }
+    let child = ctx
         .sandbox_runner
-        .run_captured(&spec, Path::new(&args.program), &args.args, scrubber)
+        .spawn(&spec, Path::new(&args.program), &args.args, scrubber)
         .await?;
+    // On cancel the output future is dropped with the child handle, which kills the child's
+    // whole process group (a `sleep` or a server the command started included).
+    let output = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(HarnessError::Cancelled),
+        output = child.wait_with_output() => output?,
+    };
 
     let payload = json!({
         "exit_code": output.exit_code,

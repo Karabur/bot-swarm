@@ -21,12 +21,18 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 
 /// Boxed `Send` future returned by [`SessionExecutor`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const CALLBACK_CHANNEL_CAPACITY: usize = 512;
+
+/// How long the scheduler waits for a cancelled turn to return before it drops the turn and
+/// frees its lane slot. The executor's own stop grace is shorter, so this is the backstop for an
+/// executor that ignores cancellation.
+pub const DEFAULT_TURN_CANCEL_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Lightweight cooperative cancellation token built on `tokio::sync::watch`
 /// with hierarchical child propagation.
@@ -324,6 +330,7 @@ pub struct SessionScheduler {
     chat_workers: Mutex<HashMap<SessionId, ChatSessionWorker>>,
     active_sessions: Arc<RwLock<HashMap<SessionId, ActiveSessionHandle>>>,
     callback_tx: broadcast::Sender<(SessionId, TaskCallbackEvent)>,
+    turn_cancel_deadline: Duration,
 }
 
 impl std::fmt::Debug for SessionScheduler {
@@ -358,7 +365,15 @@ impl SessionScheduler {
             chat_workers: Mutex::new(HashMap::new()),
             active_sessions: Arc::new(RwLock::new(HashMap::new())),
             callback_tx,
+            turn_cancel_deadline: DEFAULT_TURN_CANCEL_DEADLINE,
         }
+    }
+
+    /// Sets how long a cancelled turn may run on before the scheduler drops it and frees its
+    /// lane slot (default [`DEFAULT_TURN_CANCEL_DEADLINE`]).
+    pub fn with_turn_cancel_deadline(mut self, deadline: Duration) -> Self {
+        self.turn_cancel_deadline = deadline;
+        self
     }
 
     /// Registers a persistent Bot manifest and optional workspace directory for system context loading
@@ -1460,6 +1475,7 @@ impl SessionScheduler {
         let executor = Arc::clone(&self.executor);
         let active_sessions = Arc::clone(&self.active_sessions);
         let callback_tx = self.callback_tx.clone();
+        let cancel_deadline = self.turn_cancel_deadline;
 
         tokio::spawn(async move {
             while let Some(job) = queue_rx.recv().await {
@@ -1507,7 +1523,16 @@ impl SessionScheduler {
                 tokio::spawn(async move {
                     let _permit = permit;
                     let sid = job.session_id.clone();
-                    execute_background_job(node_c, db_c, hub_c, exec_c, cb_tx, job).await;
+                    execute_background_job(
+                        node_c,
+                        db_c,
+                        hub_c,
+                        exec_c,
+                        cb_tx,
+                        job,
+                        cancel_deadline,
+                    )
+                    .await;
                     let mut active = active_c
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1554,6 +1579,7 @@ impl SessionScheduler {
         let world_hub = Arc::clone(&self.world_hub);
         let executor = Arc::clone(&self.executor);
         let active_cancel_c = Arc::clone(&active_cancel);
+        let cancel_deadline = self.turn_cancel_deadline;
 
         tokio::spawn(async move {
             let mut steer_rx = Some(steer_rx);
@@ -1608,7 +1634,13 @@ impl SessionScheduler {
                 };
                 let turn_events = ctx.events.clone();
 
-                let exec_res = executor.execute_turn(ctx, turn_cancel.clone()).await;
+                let exec_res = execute_turn_bounded(
+                    executor.as_ref(),
+                    ctx,
+                    turn_cancel.clone(),
+                    cancel_deadline,
+                )
+                .await;
 
                 // Install a fresh steer channel for the next sequential turn on this chat session.
                 let (next_tx, next_rx) = mpsc::unbounded_channel();
@@ -1715,6 +1747,34 @@ impl SessionScheduler {
     }
 }
 
+/// Runs one turn, but gives up on it `cancel_deadline` after `cancel` fires: a turn that ignores
+/// cancellation must not hold its lane slot (or the chat FIFO) forever. Dropping the turn future
+/// drops the executor's harness task with it.
+async fn execute_turn_bounded(
+    executor: &dyn SessionExecutor,
+    ctx: SessionTurnContext,
+    cancel: CancellationToken,
+    cancel_deadline: Duration,
+) -> Result<SessionTurnResult> {
+    let session_id = ctx.session_id.clone();
+    let turn = executor.execute_turn(ctx, cancel.clone());
+    let give_up = async {
+        cancel.cancelled().await;
+        tokio::time::sleep(cancel_deadline).await;
+    };
+    tokio::select! {
+        result = turn => result,
+        () = give_up => {
+            tracing::warn!(
+                session_id = %session_id,
+                deadline_ms = u64::try_from(cancel_deadline.as_millis()).unwrap_or(u64::MAX),
+                "cancelled turn did not return in time; dropping it"
+            );
+            Err(CoreError::Cancelled)
+        }
+    }
+}
+
 async fn execute_background_job(
     node_id: NodeId,
     db: StorageDb,
@@ -1722,6 +1782,7 @@ async fn execute_background_job(
     executor: Arc<dyn SessionExecutor>,
     callback_tx: broadcast::Sender<(SessionId, TaskCallbackEvent)>,
     mut job: QueuedBackgroundJob,
+    cancel_deadline: Duration,
 ) {
     let start_now = now_ms_i64();
     let _ = db
@@ -1756,7 +1817,8 @@ async fn execute_background_job(
     };
     let turn_events = ctx.events.clone();
 
-    let result = executor.execute_turn(ctx, job.cancel.clone()).await;
+    let result =
+        execute_turn_bounded(executor.as_ref(), ctx, job.cancel.clone(), cancel_deadline).await;
     let end_now = now_ms_i64();
 
     let (final_state, summary, output_text) = match result {
@@ -2003,7 +2065,10 @@ mod tests {
                         )))
                     }
                     SessionKind::Task | SessionKind::Automation => {
-                        if ctx.input_prompt.contains("hold") {
+                        if ctx.input_prompt.contains("ignore_cancel") {
+                            // A turn whose tool never returns and never looks at `cancel`.
+                            std::future::pending::<()>().await;
+                        } else if ctx.input_prompt.contains("hold") {
                             tokio::select! {
                                 _ = self.task_release.notified() => {}
                                 _ = cancel.cancelled() => {
@@ -2358,6 +2423,90 @@ mod tests {
                 && f.from_id == task_id.to_string()
                 && f.to_id == chat_id.to_string()
         }));
+        Ok(())
+    }
+
+    /// R1: a cancelled turn that never returns gives its lane slot back within the deadline.
+    #[tokio::test]
+    async fn cancelled_turn_that_ignores_cancel_releases_its_lane_slot() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let deadline = Duration::from_millis(200);
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&hub),
+            gate,
+            Arc::clone(&exec) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        )
+        .with_turn_cancel_deadline(deadline);
+
+        let bot_id = BotId::new("bot_single");
+        scheduler.register_bot(
+            None,
+            bot_id.clone(),
+            BotManifest {
+                id: Some(bot_id.clone()),
+                name: "Single".to_owned(),
+                role: None,
+                harness: "claude".to_owned(),
+                max_concurrent_sessions: 1,
+                triggers: Vec::new(),
+                allowed_secrets: Vec::new(),
+                cli_mode: None,
+            },
+            None,
+        );
+        let request = |title: &str, prompt: &str| BackgroundSessionRequest {
+            project_id: None,
+            bot_id: Some(bot_id.clone()),
+            kind: SessionKind::Task,
+            title: title.to_owned(),
+            prompt: prompt.to_owned(),
+            distilled_brief: None,
+            context_refs: Vec::new(),
+            workflow_id: None,
+            isolate_worktree: false,
+            trigger_provenance: Some(TriggerProvenance::UserInteractive),
+        };
+
+        let stuck = scheduler
+            .start_background_session(request("Stuck", "ignore_cancel"))
+            .await?;
+        let state_of = |id: &SessionId| {
+            hub.snapshot()
+                .sessions
+                .iter()
+                .find(|s| &s.id == id)
+                .map(|s| s.state)
+        };
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while state_of(&stuck) != Some(SessionState::Thinking) {
+            assert!(Instant::now() < wait_until, "stuck task never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let next = scheduler
+            .start_background_session(request("Next", "quick"))
+            .await?;
+
+        scheduler.cancel_session(&stuck).await?;
+        let cancelled_at = Instant::now();
+        loop {
+            if state_of(&next) == Some(SessionState::Completed) {
+                break;
+            }
+            assert!(
+                cancelled_at.elapsed() < deadline + Duration::from_secs(2),
+                "the lane slot was not released after the cancel deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state_of(&stuck), Some(SessionState::Cancelled));
         Ok(())
     }
 
