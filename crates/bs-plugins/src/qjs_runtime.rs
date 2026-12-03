@@ -351,8 +351,6 @@ pub struct PluginRuntime {
     manifest: Arc<ExtensionManifest>,
     deps: Option<PluginHostDeps>,
     config: PluginRuntimeConfig,
-    /// Serializes invocations when calling back into registered JS tool/catalog handlers.
-    loaded_source: Arc<Mutex<Option<String>>>,
     /// Call slots ([`MAX_CONCURRENT_PLUGIN_CALLS`]), shared by the clones of this runtime.
     call_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -368,7 +366,6 @@ impl PluginRuntime {
             manifest: Arc::new(manifest),
             deps: Some(deps),
             config,
-            loaded_source: Arc::new(Mutex::new(None)),
             call_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PLUGIN_CALLS)),
         }
     }
@@ -382,7 +379,6 @@ impl PluginRuntime {
                 memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
                 execution_budget,
             },
-            loaded_source: Arc::new(Mutex::new(None)),
             call_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PLUGIN_CALLS)),
         }
     }
@@ -470,12 +466,9 @@ impl PluginRuntime {
         .await
         .map_err(|err| PluginError::QuickJs(format!("sandbox thread panicked: {err}")))??;
 
-        if let Ok(mut guard) = self.loaded_source.lock() {
-            *guard = Some(js_source.to_owned());
-        }
-
         if let Some(reg) = self.deps.as_ref().and_then(|d| d.registry.as_ref()) {
-            self.commit_registrations(reg, pending_tools, pending_catalogs)?;
+            let source: Arc<str> = Arc::from(js_source);
+            self.commit_registrations(reg, &source, pending_tools, pending_catalogs)?;
         }
 
         Ok(result)
@@ -485,8 +478,10 @@ impl PluginRuntime {
     /// every tool and catalog this plugin had in the registry with the ones it registered
     /// now, in one step. Tool names are namespaced `<plugin_id>.<name>`.
     ///
-    /// When the source fails (syntax error, exception, time or memory budget), the registry
-    /// keeps the previous registrations and the error is returned.
+    /// When the source fails (syntax error, exception, time or memory budget) or the registry
+    /// refuses the new registrations, the registry keeps the previous registrations and the
+    /// error is returned. Each handler runs the source it was registered with, so the old
+    /// handlers keep running the old source.
     pub async fn load(&self, filename: &str, source: &str) -> Result<PluginLoadReport> {
         let js_source = if filename.ends_with(".ts") || filename.ends_with(".tsx") {
             strip_typescript(source)?
@@ -515,12 +510,11 @@ impl PluginRuntime {
         .await
         .map_err(|err| PluginError::QuickJs(format!("sandbox thread panicked: {err}")))??;
 
-        // From here on, handlers of this runtime run the new source.
-        if let Ok(mut guard) = self.loaded_source.lock() {
-            *guard = Some(js_source);
-        }
+        // The new handlers carry the new source; the old ones keep theirs. Nothing is
+        // published until the registry accepts the whole set.
         let plugin_id = self.manifest.id.clone();
-        let (tools, catalogs) = self.build_specs(pending_tools, pending_catalogs, true);
+        let source: Arc<str> = Arc::from(js_source);
+        let (tools, catalogs) = self.build_specs(&source, pending_tools, pending_catalogs, true);
         let report = PluginLoadReport {
             tools: tools.iter().map(|t| t.tool_name.clone()).collect(),
             catalogs: catalogs.iter().map(|c| c.catalog_id.clone()).collect(),
@@ -536,8 +530,10 @@ impl PluginRuntime {
         &self.manifest
     }
 
+    /// Builds registry entries whose handlers run `source` (the source that registered them).
     fn build_specs(
         &self,
+        source: &Arc<str>,
         tools: Vec<JsToolReg>,
         catalogs: Vec<JsCatalogReg>,
         namespaced: bool,
@@ -547,6 +543,7 @@ impl PluginRuntime {
             .into_iter()
             .map(|tool| {
                 let runtime = self.clone();
+                let source = Arc::clone(source);
                 let handler_name = tool.tool_name.clone();
                 let tool_name = if namespaced {
                     namespaced_tool_name(&plugin_id, &tool.tool_name)
@@ -560,10 +557,11 @@ impl PluginRuntime {
                     input_schema: tool.input_schema,
                     handler: Arc::new(move |principal: bs_mcp::McpSessionPrincipal, args| {
                         let rt = runtime.clone();
+                        let source = Arc::clone(&source);
                         let tname = handler_name.clone();
                         Box::pin(async move {
                             let value = rt
-                                .invoke_tool_handler(&tname, args, Some(principal))
+                                .invoke_tool_handler(&source, &tname, args, Some(principal))
                                 .await?;
                             CallToolResult::json(&value).map_err(PluginError::from)
                         })
@@ -575,6 +573,7 @@ impl PluginRuntime {
             .into_iter()
             .map(|cat| {
                 let runtime = self.clone();
+                let source = Arc::clone(source);
                 let cat_id = cat.catalog_id.clone();
                 CatalogSpec {
                     catalog_id: cat.catalog_id,
@@ -584,8 +583,9 @@ impl PluginRuntime {
                     launch_schema: cat.launch_schema,
                     list_items_fn: Arc::new(move || {
                         let rt = runtime.clone();
+                        let source = Arc::clone(&source);
                         let cid = cat_id.clone();
-                        Box::pin(async move { rt.invoke_catalog_handler(&cid).await })
+                        Box::pin(async move { rt.invoke_catalog_handler(&source, &cid).await })
                     }),
                 }
             })
@@ -596,10 +596,11 @@ impl PluginRuntime {
     fn commit_registrations(
         &self,
         registry: &ExtensionRegistry,
+        source: &Arc<str>,
         tools: Vec<JsToolReg>,
         catalogs: Vec<JsCatalogReg>,
     ) -> Result<()> {
-        let (tools, catalogs) = self.build_specs(tools, catalogs, false);
+        let (tools, catalogs) = self.build_specs(source, tools, catalogs, false);
         for tool in tools {
             registry.register_tool(tool)?;
         }
@@ -611,16 +612,12 @@ impl PluginRuntime {
 
     async fn invoke_tool_handler(
         &self,
+        source: &Arc<str>,
         tool_name: &str,
         args: serde_json::Value,
         caller: Option<McpSessionPrincipal>,
     ) -> Result<serde_json::Value> {
-        let base_source = self
-            .loaded_source
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .ok_or_else(|| PluginError::QuickJs("plugin source not loaded".to_owned()))?;
+        let base_source = Arc::clone(source);
         let args_json = serde_json::to_string(&args)?;
         let tool_name_json = serde_json::to_string(tool_name)?;
         let call = format!(
@@ -657,13 +654,12 @@ impl PluginRuntime {
         Ok(val)
     }
 
-    async fn invoke_catalog_handler(&self, catalog_id: &str) -> Result<Vec<CatalogItem>> {
-        let base_source = self
-            .loaded_source
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .ok_or_else(|| PluginError::QuickJs("plugin source not loaded".to_owned()))?;
+    async fn invoke_catalog_handler(
+        &self,
+        source: &Arc<str>,
+        catalog_id: &str,
+    ) -> Result<Vec<CatalogItem>> {
+        let base_source = Arc::clone(source);
         let cat_json = serde_json::to_string(catalog_id)?;
         let call = format!(
             "(function(){{ const fn = globalThis.__bs_catalog_handlers[{cat_json}]; if (typeof fn !== 'function') throw new Error('missing catalog handler'); return fn(); }})()"
@@ -2216,6 +2212,52 @@ bs.registerTool("extra.ping", "extra", {}, () => ({ extra: true }));"#,
             matches!(clash, Err(PluginError::DuplicateRegistration(_))),
             "{clash:?}"
         );
+        Ok(())
+    }
+
+    /// review-3 P3: when the registry refuses a reload, the tools that stay registered keep
+    /// running the source they were registered with, not the refused one.
+    #[tokio::test]
+    async fn a_refused_reload_does_not_change_what_old_tools_run() -> Result<()> {
+        let reg = ExtensionRegistry::new();
+        let deps = test_deps(Some(reg.clone())).await?;
+        let rt = PluginRuntime::new(
+            sample_manifest()?,
+            deps.clone(),
+            PluginRuntimeConfig::default(),
+        );
+        rt.load(
+            "plugin.js",
+            r#"bs.registerTool("ping", "", {}, () => ({ v: 1 }));"#,
+        )
+        .await?;
+        // Another plugin owns `sample-checks.extra.ping`.
+        let other = ExtensionManifest::parse_toml(
+            "id = \"sample-checks.extra\"\nkind = \"plugin\"\nversion = \"0.1.0\"\napi_version = 1\n",
+        )?;
+        PluginRuntime::new(other, deps, PluginRuntimeConfig::default())
+            .load("plugin.js", r#"bs.registerTool("ping", "", {}, () => 0);"#)
+            .await?;
+        // The same runtime loads v2; its source runs, but the registry refuses it.
+        let refused = rt
+            .load(
+                "plugin.js",
+                r#"bs.registerTool("ping", "", {}, () => ({ v: 2 }));
+bs.registerTool("extra.ping", "", {}, () => 2);"#,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(PluginError::DuplicateRegistration(_))),
+            "{refused:?}"
+        );
+        let res = reg
+            .call_extra_tool(
+                &test_principal("sess_01j9x9a1b2c3d4e5f6g7h8j9k0"),
+                "sample-checks.ping",
+                serde_json::json!({}),
+            )
+            .await?;
+        assert_eq!(result_text(&res), r#"{"v":1}"#);
         Ok(())
     }
 

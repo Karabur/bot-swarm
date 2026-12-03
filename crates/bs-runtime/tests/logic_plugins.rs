@@ -597,6 +597,31 @@ async fn approved_logic_plugin_tools_run_end_to_end_and_reload_within_a_second()
     assert!(reload_ms < 1000, "reload took {reload_ms} ms");
     eprintln!("approved update answered after {reload_ms} ms");
     assert!(node.overlay.local_dir.join("checks/plugin.ts").is_file());
+
+    // A package whose code does not load is `Failed`: none of its tools stay callable
+    // (review-3 P3).
+    std::fs::write(
+        node.overlay.local_dir.join("checks/plugin.ts"),
+        "bs.registerTool(\"ping\", ",
+    )?;
+    let status = node.runtime.logic_plugins().sync(&node.overlay).await;
+    let checks = status
+        .iter()
+        .find(|p| p.id == "checks")
+        .ok_or_else(|| anyhow!("checks missing: {status:?}"))?;
+    assert!(
+        matches!(checks.state, LogicPluginState::Failed { .. }) && checks.tools.is_empty(),
+        "{checks:?}"
+    );
+    assert!(list_tools_for_principal(backend.as_ref(), &main)
+        .iter()
+        .all(|t| !t.name.starts_with("checks.")));
+    let failed = node
+        .runtime
+        .logic_plugins()
+        .call(&main, "checks.ping", serde_json::json!({}))
+        .await;
+    assert!(failed.is_err(), "{failed:?}");
     Ok(())
 }
 

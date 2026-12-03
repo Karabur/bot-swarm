@@ -38,7 +38,8 @@ pub const MAX_BUDGET_STRIKES: u32 = 3;
 pub enum LogicPluginState {
     /// Loaded; its tools and catalogs are registered.
     Loaded,
-    /// The entry file failed to load. Tools of an earlier version stay registered.
+    /// The entry file failed to load. The plugin has no tools or catalogs until its package
+    /// changes and loads.
     Failed { error: String },
     /// Stopped after going over its budget; no tools until the package changes.
     Stopped { reason: String },
@@ -268,18 +269,15 @@ impl LogicPluginHost {
                     }
                     Err(err) => {
                         tracing::warn!(plugin = %id, error = %err, "logic plugin failed to load");
-                        let previous = self
-                            .plugins
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(&id)
-                            .map(|e| e.tools.clone())
-                            .unwrap_or_default();
+                        // The approved package is not the code that is loaded: run neither.
+                        if let Err(err) = self.registry.unregister_plugin(&id) {
+                            tracing::warn!(plugin = %id, error = %err, "could not remove plugin tools");
+                        }
                         (
                             LogicPluginState::Failed {
                                 error: err.to_string(),
                             },
-                            previous,
+                            Vec::new(),
                         )
                     }
                 }
@@ -305,7 +303,7 @@ impl LogicPluginHost {
     fn allows(&self, plugin_id: &str, principal: &McpSessionPrincipal) -> bool {
         let plugins = self.plugins.lock().unwrap_or_else(|p| p.into_inner());
         plugins.get(plugin_id).is_some_and(|entry| {
-            !matches!(entry.state, LogicPluginState::Stopped { .. })
+            matches!(entry.state, LogicPluginState::Loaded)
                 && entry.manifest.permissions.allows_agent(
                     principal.bot_id.as_ref().map(|b| b.as_str()),
                     principal.project_id.as_ref().map(|p| p.as_str()),
