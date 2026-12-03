@@ -682,6 +682,16 @@ impl VaultHttpClient {
         let mut cache: HashMap<String, Zeroizing<String>> = HashMap::new();
 
         let resolved_url = substitute_str(&req.url, session_id, &sink, &self.leases, &mut cache)?;
+        // The sink was checked on the URL with the placeholders. A secret value with `/`, `@`,
+        // `#` or `?` could move the resolved URL to another host, so it must still name the
+        // same destination.
+        if !cache.is_empty() && !same_destination(&parsed, resolved_url.as_str()) {
+            return Err(VaultError::InvalidHttpUrl(
+                "a secret placeholder in the URL changes its destination; put it in the path, \
+                 the query, a header or the body"
+                    .to_owned(),
+            ));
+        }
 
         let mut resolved_headers = Vec::with_capacity(req.headers.len());
         for (name, value) in &req.headers {
@@ -781,6 +791,15 @@ fn encoded_answer() -> VaultError {
          checked for the secret"
             .to_owned(),
     )
+}
+
+/// `true` when `resolved` parses to the scheme, host and port of `checked`.
+fn same_destination(checked: &Url, resolved: &str) -> bool {
+    Url::parse(resolved).is_ok_and(|url| {
+        url.scheme() == checked.scheme()
+            && url.host_str() == checked.host_str()
+            && url.port_or_known_default() == checked.port_or_known_default()
+    })
 }
 
 fn is_localhost_host(host: &str) -> bool {
@@ -1720,6 +1739,28 @@ mod tests {
         let err = client.send(&session_id, req).await;
         assert!(matches!(err, Err(VaultError::HttpTransport(_))), "{err:?}");
         assert_eq!(pulled.load(std::sync::atomic::Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    /// Review-3 OPS-TESTS-B: the domain check runs on the URL with the placeholders, so the
+    /// URL with the secret in it must name the same scheme, host and port.
+    #[test]
+    fn a_resolved_url_must_keep_its_destination() -> Result<()> {
+        let checked = Url::parse("https://{{BS_SECRET:pw:abc}}@api.example.com/v1")?;
+        assert!(!same_destination(
+            &checked,
+            "https://evil.example/x@api.example.com/v1"
+        ));
+        assert!(!same_destination(&checked, "http://api.example.com/v1"));
+        assert!(!same_destination(
+            &checked,
+            "https://api.example.com:8443/v1"
+        ));
+        assert!(!same_destination(&checked, "not a url"));
+        assert!(same_destination(
+            &checked,
+            "https://user:p%40ss@api.example.com:443/other?q=1"
+        ));
         Ok(())
     }
 }
