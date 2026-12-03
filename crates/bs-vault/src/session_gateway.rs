@@ -21,8 +21,11 @@
 //! Bot secrets use placeholders instead: the agent writes `{{BS_SECRET:<name>:<token>}}` in a
 //! header or the query string, and the gateway puts in the real value when the secret's sink
 //! policy allows the target host (see [`GatewaySecretLeases`]). A placeholder for another host
-//! is refused with 403 and is never forwarded. The answer to such a request is scrubbed, so an
-//! upstream that echoes the secret does not show it to the agent.
+//! is refused with 403 and is never forwarded. The answer to such a request, and to every
+//! request on a route that adds a stored credential, is scrubbed, so an upstream that echoes
+//! the secret does not show it to the agent. Such a request asks the upstream for an
+//! uncompressed answer, and a compressed answer is refused, because compressed bytes cannot be
+//! scrubbed.
 //!
 //! The proxy forms are open only when the session runs in proxy mode. Then every target is
 //! checked with an [`EgressAuthorizer`], which may hold the connection while the user decides.
@@ -42,8 +45,8 @@ use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use http::header::{
-    HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, HOST, PROXY_AUTHENTICATE,
-    PROXY_AUTHORIZATION, TRANSFER_ENCODING,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING,
+    CONTENT_LENGTH, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TRANSFER_ENCODING,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -489,15 +492,64 @@ async fn routed(
     // A route with its own credential always replaces the agent's `Authorization`. Without
     // one, the header is removed unless it carried a resolved placeholder.
     let swap_credential = route.authorization.is_some() || !resolved.authorization_resolved;
+    // The answer is scrubbed of every secret the request carried: the route's own credential
+    // (an upstream may echo it in an error body) and the resolved placeholders.
+    let mut secrets = resolved.secrets;
+    if let Some(authorization) = &route.authorization {
+        secrets.extend(credential_secrets(authorization));
+    }
+    let scrubber = if secrets.is_empty() {
+        None
+    } else {
+        match SecretScrubber::from_secrets(secrets.iter().map(|(n, v)| (n.as_str(), v.as_str()))) {
+            Ok(scrubber) => Some(Arc::new(scrubber)),
+            Err(_) => {
+                return text(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Bot Swarm gateway: could not prepare the answer scrubber",
+                );
+            }
+        }
+    };
     forward(
         state,
         request,
         &url,
         swap_credential,
         route.authorization.as_ref().map(|value| value.as_str()),
-        resolved.scrubber,
+        scrubber,
     )
     .await
+}
+
+/// Name in the redaction tag of a route credential.
+const ROUTE_CREDENTIAL_NAME: &str = "gateway_credential";
+
+/// The secret parts of a route's `Authorization` value: the whole value, the part after the
+/// scheme, and for `Basic` the decoded `user:secret` pair and the secret alone.
+fn credential_secrets(authorization: &str) -> Vec<(String, Zeroizing<String>)> {
+    let entry = |value: &str| {
+        (
+            ROUTE_CREDENTIAL_NAME.to_owned(),
+            Zeroizing::new(value.to_owned()),
+        )
+    };
+    let mut out = vec![entry(authorization)];
+    let Some((scheme, rest)) = authorization.split_once(' ') else {
+        return out;
+    };
+    let rest = rest.trim();
+    out.push(entry(rest));
+    if scheme.eq_ignore_ascii_case("basic") {
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(rest) {
+            let pair = Zeroizing::new(String::from_utf8_lossy(&decoded).into_owned());
+            if let Some((_, secret)) = pair.split_once(':') {
+                out.push(entry(secret));
+            }
+            out.push(entry(&pair));
+        }
+    }
+    out
 }
 
 /// The request after its placeholders were replaced.
@@ -505,8 +557,8 @@ struct ResolvedPlaceholders {
     path_and_query: Zeroizing<String>,
     /// The agent's `Authorization` header held a placeholder that was replaced.
     authorization_resolved: bool,
-    /// Scrubs the secrets that were put in, from the answer. `None` when none were.
-    scrubber: Option<Arc<SecretScrubber>>,
+    /// The secrets that were put in, by name, to scrub from the answer.
+    secrets: Vec<(String, Zeroizing<String>)>,
 }
 
 /// Replaces the `{{BS_SECRET:…}}` placeholders in the headers and the query string of a request
@@ -527,7 +579,7 @@ fn resolve_placeholders(
         return Ok(ResolvedPlaceholders {
             path_and_query: Zeroizing::new(path_and_query),
             authorization_resolved: false,
-            scrubber: None,
+            secrets: Vec::new(),
         });
     }
     let Some(secrets) = &state.secret_leases else {
@@ -587,20 +639,22 @@ fn resolve_placeholders(
         }
     }
 
-    let scrubber = SecretScrubber::from_secrets(used.iter().map(|(placeholder, value)| {
-        let name = placeholder
-            .trim_start_matches("{{BS_SECRET:")
-            .split(':')
-            .next()
-            .unwrap_or("secret")
-            .to_owned();
-        (name, value.clone())
-    }))
-    .map_err(|_| "Bot Swarm gateway: could not prepare the answer scrubber".to_owned())?;
+    let secrets = used
+        .iter()
+        .map(|(placeholder, value)| {
+            let name = placeholder
+                .trim_start_matches("{{BS_SECRET:")
+                .split(':')
+                .next()
+                .unwrap_or("secret")
+                .to_owned();
+            (name, value.clone())
+        })
+        .collect();
     Ok(ResolvedPlaceholders {
         path_and_query: resolved_path,
         authorization_resolved,
-        scrubber: Some(Arc::new(scrubber)),
+        secrets,
     })
 }
 
@@ -667,7 +721,14 @@ async fn forward(
         if swap_credential && name == AUTHORIZATION {
             continue;
         }
+        // A compressed answer cannot be scrubbed: ask for the plain body instead.
+        if scrubber.is_some() && name == ACCEPT_ENCODING {
+            continue;
+        }
         headers.append(name.clone(), value.clone());
+    }
+    if scrubber.is_some() {
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     }
     if let Some(value) = authorization {
         match HeaderValue::from_str(value) {
@@ -731,6 +792,18 @@ async fn forward(
             );
         }
     };
+    // An upstream that compresses anyway would hide a secret from the scrubber (S-M1).
+    let encoded = answer.headers().get_all(CONTENT_ENCODING).iter().any(|v| {
+        !v.to_str()
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("identity"))
+    });
+    if scrubber.is_some() && encoded {
+        return text(
+            StatusCode::BAD_GATEWAY,
+            "Bot Swarm gateway: the upstream sent a compressed answer, which cannot be checked \
+             for secrets",
+        );
+    }
     let mut response = Response::new(GatewayBody::default());
     *response.status_mut() = answer.status();
     for (name, value) in answer.headers() {
@@ -1235,6 +1308,127 @@ mod tests {
             .send()
             .await?;
         assert_eq!(answer.status(), 403);
+        Ok(())
+    }
+
+    /// An upstream that echoes the `Authorization` it received in the body and a header, and
+    /// records the `Accept-Encoding` it was sent. `/gzip` answers with `Content-Encoding: gzip`
+    /// whatever was asked.
+    async fn echo_credential_upstream() -> Result<(String, Arc<Mutex<Vec<String>>>)> {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let recorder = Arc::clone(&seen);
+        let app = Router::new().fallback(any(move |request: axum::extract::Request| {
+            let recorder = Arc::clone(&recorder);
+            async move {
+                let header = |name: http::header::HeaderName| {
+                    request
+                        .headers()
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let auth = header(AUTHORIZATION);
+                recorder.lock().expect("lock").push(header(ACCEPT_ENCODING));
+                let encoding = if request.uri().path() == "/gzip" {
+                    "gzip"
+                } else {
+                    "identity"
+                };
+                (
+                    [
+                        ("x-echo", auth.clone()),
+                        ("content-encoding", encoding.to_owned()),
+                    ],
+                    format!("bad credential: {auth}"),
+                )
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok((base, seen))
+    }
+
+    /// Review-3 S-M1: the answer on a credential route is scrubbed of the route's own
+    /// credential (Bearer and Basic forms), the agent cannot ask for a compressed answer, and
+    /// an upstream that compresses anyway is refused.
+    #[tokio::test]
+    async fn a_route_credential_echoed_upstream_is_scrubbed_and_compression_is_refused(
+    ) -> Result<()> {
+        let (upstream_base, seen) = echo_credential_upstream().await?;
+        let dir = tempfile::tempdir()?;
+        let mut gh = GatewayRoute::new(
+            "api.github.test",
+            Some(token_authorization("ghp_RealUserToken123")),
+        );
+        gh.upstream_base = Some(upstream_base.clone());
+        let mut git = GatewayRoute::new(
+            "git.example.test",
+            Some(basic_authorization(
+                "x-access-token",
+                "gho_GitHttpsSecret456",
+            )),
+        );
+        git.upstream_base = Some(upstream_base.clone());
+        let gateway = SessionGateway::start(
+            &tokio::runtime::Handle::current(),
+            SessionGatewayConfig {
+                unix_socket: dir.path().join("gw.sock"),
+                tcp_listener: Some(std::net::TcpListener::bind("127.0.0.1:0")?),
+                token: "sess-token".to_owned(),
+                routes: vec![gh, git],
+                egress: None,
+                secret_leases: None,
+            },
+        )?;
+        let addr = gateway.tcp_addr().expect("tcp door");
+        let client = reqwest::Client::builder().no_proxy().build()?;
+
+        for (host, secret) in [
+            ("api.github.test", "ghp_RealUserToken123"),
+            ("git.example.test", "gho_GitHttpsSecret456"),
+        ] {
+            let answer = client
+                .get(format!("http://{addr}/sess-token/https/{host}/user"))
+                .header("Accept-Encoding", "gzip, br")
+                .send()
+                .await?;
+            assert_eq!(answer.status(), 200);
+            let echo = answer
+                .headers()
+                .get("x-echo")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let body = answer.text().await?;
+            assert!(!body.contains(secret), "{host}: {body}");
+            assert!(body.contains("<REDACTED:gateway_credential>"), "{body}");
+            assert!(!echo.contains(secret), "{host}: {echo}");
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(format!("x-access-token:{secret}"));
+            assert!(
+                !body.contains(&encoded) && !echo.contains(&encoded),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            seen.lock().expect("lock").as_slice(),
+            ["identity", "identity"],
+            "the agent's Accept-Encoding must not reach the upstream"
+        );
+
+        let answer = client
+            .get(format!(
+                "http://{addr}/sess-token/https/api.github.test/gzip"
+            ))
+            .send()
+            .await?;
+        assert_eq!(answer.status(), 502);
+        let body = answer.text().await?;
+        assert!(!body.contains("ghp_RealUserToken123"), "{body}");
         Ok(())
     }
 
