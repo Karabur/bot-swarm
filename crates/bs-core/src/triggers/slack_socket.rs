@@ -169,9 +169,14 @@ impl SlackSocketClient {
                 Message::Text(text) => {
                     let outcome = self.process_text_frame(&text).await?;
                     if let Some(ack) = outcome.ack_json {
-                        stream.send(Message::Text(ack)).await.map_err(|err| {
-                            CoreError::InvalidOperation(format!("websocket ack send failed: {err}"))
-                        })?;
+                        stream
+                            .send(Message::Text(ack.into()))
+                            .await
+                            .map_err(|err| {
+                                CoreError::InvalidOperation(format!(
+                                    "websocket ack send failed: {err}"
+                                ))
+                            })?;
                     }
                     processed += 1;
                     if outcome.disconnect_requested {
@@ -341,8 +346,8 @@ mod tests {
         })
         .to_string();
 
-        in_tx.send(Ok(Message::Text(event_frame)))?;
-        in_tx.send(Ok(Message::Text(disconnect_frame)))?;
+        in_tx.send(Ok(Message::Text(event_frame.into())))?;
+        in_tx.send(Ok(Message::Text(disconnect_frame.into())))?;
         drop(in_tx);
 
         let count = client.run_stream(channel).await?;
@@ -351,7 +356,7 @@ mod tests {
         let ack_msg = out_rx.recv().await.expect("ack sent");
         assert_eq!(
             ack_msg,
-            Message::Text("{\"envelope_id\":\"env_001\"}".to_owned())
+            Message::Text("{\"envelope_id\":\"env_001\"}".into())
         );
 
         let sessions = db.sessions().list_sessions(None, None).await?;

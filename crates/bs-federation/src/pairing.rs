@@ -14,7 +14,7 @@ use bs_storage::StorageDb;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::{RngCore, TryRngCore};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 #[cfg(feature = "server")]
@@ -397,7 +397,7 @@ impl PairingTicket {
         ttl_ms: i64,
     ) -> Self {
         let mut secret = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(secret.as_mut());
+        OsRng.unwrap_err().fill_bytes(secret.as_mut());
         Self {
             host: host.into(),
             port,

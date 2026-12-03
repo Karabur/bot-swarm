@@ -6,6 +6,7 @@ use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
+use rand::{RngCore, TryRngCore};
 use rcgen::{CertificateParams, DnType, Ia5String, KeyPair, SanType, PKCS_ED25519};
 use rustls_pki_types::PrivatePkcs8KeyDer;
 use serde::{Deserialize, Serialize};
@@ -111,7 +112,10 @@ impl DeviceIdentity {
     /// Generates a fresh Ed25519 keypair and self-signed X.509 certificate embedding
     /// `URI:botswarm://<peer_id>` and `DNS:localhost` in its Subject Alternative Names.
     pub fn generate(peer_id: NodeId, role: PeerRole) -> Result<Self> {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        // Same as `SigningKey::generate`, without tying ed25519-dalek to rand_core 0.6.
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        OsRng.unwrap_err().fill_bytes(seed.as_mut());
+        let signing_key = SigningKey::from_bytes(&seed);
         Self::from_signing_key(peer_id, role, signing_key)
     }
 

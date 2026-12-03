@@ -87,7 +87,7 @@ impl WebhookState {
 /// Builds the Axum webhook router handling `POST /webhooks/:connector/:hook_id`.
 pub fn webhook_router(state: Arc<WebhookState>) -> Router {
     Router::new()
-        .route("/webhooks/:connector/:hook_id", post(handle_webhook))
+        .route("/webhooks/{connector}/{hook_id}", post(handle_webhook))
         .with_state(state)
 }
 

@@ -562,7 +562,7 @@ where
     /// Serializes `msg` as a JSON text WebSocket frame and flushes it.
     pub async fn send(&mut self, msg: &PeerRpcMessage) -> Result<()> {
         let payload = encode_ws_rpc_text(msg)?;
-        self.ws.send(WsMessage::Text(payload)).await?;
+        self.ws.send(WsMessage::Text(payload.into())).await?;
         Ok(())
     }
 
@@ -625,7 +625,7 @@ where
     /// Serializes and sends a [`PeerRpcMessage`] over the WebSocket sink.
     pub async fn send(&mut self, msg: &PeerRpcMessage) -> Result<()> {
         let payload = encode_ws_rpc_text(msg)?;
-        self.sink.send(WsMessage::Text(payload)).await?;
+        self.sink.send(WsMessage::Text(payload.into())).await?;
         Ok(())
     }
 

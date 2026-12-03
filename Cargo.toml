@@ -65,13 +65,13 @@ notify = "7"
 # Vault, secrets, crypto, HTTP & utilities
 aho-corasick = "1"
 argon2 = "0.5"
-axum = { version = "0.7", features = ["ws"] }
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive"] }
 croner = "2"
 diffy = "0.4"
-ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem"] }
+ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
 futures-util = "0.3"
 globset = "0.4"
 hmac = "0.12"
@@ -80,7 +80,6 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 bytes = "1"
-keyring = { version = "3", features = ["apple-native"] }
 security-framework = "3"
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
@@ -88,7 +87,7 @@ libc = "0.2"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 oxc = { version = "0.161", default-features = false, features = ["codegen", "semantic", "transformer"] }
 qrcode = { version = "0.15", default-features = false }
-rand = "0.8"
+rand = "0.9"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
@@ -107,7 +106,7 @@ objc2-local-authentication = { version = "0.3", default-features = false, featur
 block2 = "0.6"
 tempfile = "3"
 tokio-rustls = "0.26"
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"
 tower = { version = "0.5", features = ["util"] }
 tracing-journald = "0.3"

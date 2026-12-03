@@ -12,7 +12,7 @@ use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::{RngCore, TryRngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
@@ -332,7 +332,7 @@ impl EncryptedFileVault {
         }
 
         let mut salt = [0u8; SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        OsRng.unwrap_err().fill_bytes(&mut salt);
         let kdf = KdfParamsJson::default();
         let master_key = derive_key_argon2id(passphrase, &salt, &kdf)?;
         let empty_secrets: HashMap<String, Zeroizing<String>> = HashMap::new();
@@ -487,7 +487,7 @@ impl EncryptedFileVault {
         secrets: &HashMap<String, Zeroizing<String>>,
     ) -> Option<(Zeroizing<[u8; KEY_LEN]>, [u8; SALT_LEN], KdfParamsJson)> {
         let mut salt = [0u8; SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        OsRng.unwrap_err().fill_bytes(&mut salt);
         let kdf = KdfParamsJson::default();
         let upgraded = derive_key_argon2id(passphrase, &salt, &kdf).and_then(|key| {
             write_encrypted_vault_atomic(&self.vault_file, &key, &salt, &kdf, secrets)?;
@@ -667,7 +667,7 @@ fn write_encrypted_vault_atomic(
     }
 
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    OsRng.unwrap_err().fill_bytes(&mut nonce_bytes);
 
     let mut secret_map = BTreeMap::new();
     for (name, val) in secrets {
@@ -1029,7 +1029,7 @@ mod tests {
     /// Rewrites the vault header with other KDF costs (re-encrypting so the AEAD still matches).
     fn rewrite_with_kdf(vault_file: &Path, passphrase: &str, kdf: &KdfParamsJson) -> Result<()> {
         let mut salt = [0u8; SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        OsRng.unwrap_err().fill_bytes(&mut salt);
         let key = derive_key_argon2id(passphrase, &salt, kdf)?;
         let mut secrets = HashMap::new();
         secrets.insert(

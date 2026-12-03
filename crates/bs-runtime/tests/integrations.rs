@@ -327,9 +327,11 @@ async fn slack_socket_mode_events_start_the_bots_automation() -> Result<()> {
                                 "event": { "type": "app_mention", "text": "<@bot> hi" }
                             }
                         });
-                        let _ = socket.send(WsMessage::Text(envelope.to_string())).await;
+                        let _ = socket
+                            .send(WsMessage::Text(envelope.to_string().into()))
+                            .await;
                         if let Some(Ok(WsMessage::Text(ack))) = socket.next().await {
-                            let _ = ack_tx.send(ack);
+                            let _ = ack_tx.send(ack.to_string());
                         }
                         // Stay open, like Slack, until the client goes.
                         while socket.next().await.is_some() {}

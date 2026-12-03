@@ -1541,8 +1541,8 @@ fn js_value_to_json<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<serde_json::
 }
 
 /// A random (version 4) UUID, from the operating system's random source.
-fn random_uuid_v4() -> std::result::Result<String, rand::Error> {
-    use rand::RngCore;
+fn random_uuid_v4() -> std::result::Result<String, rand::rand_core::OsError> {
+    use rand::TryRngCore;
     let mut bytes = [0u8; 16];
     rand::rngs::OsRng.try_fill_bytes(&mut bytes)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;

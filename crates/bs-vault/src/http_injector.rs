@@ -18,7 +18,7 @@ use bs_proto::SessionId;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::{RngCore, TryRngCore};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -880,7 +880,7 @@ impl CredentialGatewayState {
         session_id: &SessionId,
     ) -> Result<Zeroizing<String>, VaultError> {
         let mut bytes = [0u8; 16];
-        OsRng.fill_bytes(&mut bytes);
+        OsRng.unwrap_err().fill_bytes(&mut bytes);
         let token = Zeroizing::new(hex::encode(bytes));
         let mut guard = self
             .sessions
@@ -922,7 +922,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Builds the Axum router handling `/proxy/https/*rest` credential injection requests.
 pub fn credential_gateway_router(state: CredentialGatewayState) -> Router {
     Router::new()
-        .route("/proxy/https/*rest", any(handle_proxy_https))
+        .route("/proxy/https/{*rest}", any(handle_proxy_https))
         .with_state(state)
 }
 

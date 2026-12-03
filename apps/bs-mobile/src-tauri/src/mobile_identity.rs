@@ -4,7 +4,7 @@ use bs_federation::{DeviceIdentity, FederationError, PeerRole, SignedApprovalEnv
 use bs_proto::{ChangeReqId, NodeId};
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::{RngCore, TryRngCore};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -165,7 +165,7 @@ impl Drop for StoredSeedPayload {
     }
 }
 
-/// OS Keychain / Secure Enclave-backed store via `keyring`.
+/// Apple Keychain-backed store (generic password item, `security-framework`).
 #[derive(Debug, Clone)]
 pub struct OsKeychainKeyStore {
     service: String,
@@ -189,27 +189,47 @@ impl Default for OsKeychainKeyStore {
 }
 
 impl MobileSecureKeyStore for OsKeychainKeyStore {
+    #[cfg(target_vendor = "apple")]
     fn load_seed(&self) -> Result<Option<(NodeId, Zeroizing<[u8; 32]>)>> {
-        let entry = keyring::Entry::new(&self.service, &self.account)
-            .map_err(|e| MobileError::KeyStore(e.to_string()))?;
-        match entry.get_password() {
+        /// `errSecItemNotFound`.
+        const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+        match security_framework::passwords::get_generic_password(&self.service, &self.account) {
             Ok(raw) => {
-                let raw_z = Zeroizing::new(raw);
-                decode_stored_seed(raw_z.as_str()).map(Some)
+                let raw = Zeroizing::new(raw);
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|_| MobileError::KeyStore("Keychain seed is not UTF-8".to_owned()))?;
+                decode_stored_seed(text).map(Some)
             }
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
             Err(err) => Err(MobileError::KeyStore(err.to_string())),
         }
     }
 
+    #[cfg(target_vendor = "apple")]
     fn store_seed(&self, client_id: &NodeId, seed: &Zeroizing<[u8; 32]>) -> Result<()> {
-        let entry = keyring::Entry::new(&self.service, &self.account)
-            .map_err(|e| MobileError::KeyStore(e.to_string()))?;
         let encoded = encode_stored_seed(client_id, seed)?;
-        entry
-            .set_password(encoded.as_str())
-            .map_err(|e| MobileError::KeyStore(e.to_string()))?;
-        Ok(())
+        security_framework::passwords::set_generic_password(
+            &self.service,
+            &self.account,
+            encoded.as_bytes(),
+        )
+        .map_err(|e| MobileError::KeyStore(e.to_string()))
+    }
+
+    // No OS keychain backend off Apple platforms: the caller falls back to the `0600` file
+    // keystore instead of keeping the seed only in memory.
+    #[cfg(not(target_vendor = "apple"))]
+    fn load_seed(&self) -> Result<Option<(NodeId, Zeroizing<[u8; 32]>)>> {
+        Err(MobileError::KeyStore(
+            "no OS keychain on this platform".to_owned(),
+        ))
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    fn store_seed(&self, _client_id: &NodeId, _seed: &Zeroizing<[u8; 32]>) -> Result<()> {
+        Err(MobileError::KeyStore(
+            "no OS keychain on this platform".to_owned(),
+        ))
     }
 }
 
@@ -310,7 +330,7 @@ impl MobileAdminIdentity {
                 let client_id =
                     NodeId::new(format!("client_{}", Ulid::new().to_string().to_lowercase()));
                 let mut seed = Zeroizing::new([0u8; 32]);
-                OsRng.fill_bytes(seed.as_mut());
+                OsRng.unwrap_err().fill_bytes(seed.as_mut());
                 store.store_seed(&client_id, &seed)?;
                 (client_id, seed)
             }

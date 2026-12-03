@@ -3,8 +3,10 @@
 #[cfg(target_os = "macos")]
 mod inner {
     use crate::store::{validate_secret_name, SecretStore, VaultError};
-    use keyring::Entry;
     use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
+    use security_framework::passwords::{
+        delete_generic_password, get_generic_password, set_generic_password,
+    };
     use std::collections::BTreeSet;
     use zeroize::Zeroizing;
 
@@ -23,39 +25,41 @@ mod inner {
         pub fn new() -> Self {
             Self::default()
         }
+    }
 
-        fn entry(name: &str) -> Result<Entry, VaultError> {
-            Entry::new(KEYCHAIN_SERVICE, name).map_err(|err| VaultError::Backend(err.to_string()))
+    /// Maps a Keychain error: "item not found" becomes [`VaultError::SecretNotFound`].
+    fn keychain_error(name: &str, err: security_framework::base::Error) -> VaultError {
+        if err.code() == ERR_SEC_ITEM_NOT_FOUND {
+            VaultError::SecretNotFound(name.to_owned())
+        } else {
+            VaultError::Backend(err.to_string())
         }
     }
 
+    // Items are generic passwords (service `KEYCHAIN_SERVICE`, account = secret name) holding
+    // UTF-8 bytes, the same items the earlier `keyring` backend wrote, so they stay readable.
     impl SecretStore for MacOsKeychainStore {
         fn put_secret(&self, name: &str, value: Zeroizing<String>) -> Result<(), VaultError> {
             validate_secret_name(name)?;
-            let entry = Self::entry(name)?;
-            entry
-                .set_password(value.as_str())
+            set_generic_password(KEYCHAIN_SERVICE, name, value.as_bytes())
                 .map_err(|err| VaultError::Backend(err.to_string()))
         }
 
         fn get_secret(&self, name: &str) -> Result<Zeroizing<String>, VaultError> {
             validate_secret_name(name)?;
-            let entry = Self::entry(name)?;
-            match entry.get_password() {
-                Ok(secret) => Ok(Zeroizing::new(secret)),
-                Err(keyring::Error::NoEntry) => Err(VaultError::SecretNotFound(name.to_owned())),
-                Err(err) => Err(VaultError::Backend(err.to_string())),
-            }
+            let bytes = Zeroizing::new(
+                get_generic_password(KEYCHAIN_SERVICE, name)
+                    .map_err(|err| keychain_error(name, err))?,
+            );
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
+                VaultError::Backend(format!("Keychain item `{name}` is not valid UTF-8"))
+            })?;
+            Ok(Zeroizing::new(text.to_owned()))
         }
 
         fn delete_secret(&self, name: &str) -> Result<(), VaultError> {
             validate_secret_name(name)?;
-            let entry = Self::entry(name)?;
-            match entry.delete_credential() {
-                Ok(()) => Ok(()),
-                Err(keyring::Error::NoEntry) => Err(VaultError::SecretNotFound(name.to_owned())),
-                Err(err) => Err(VaultError::Backend(err.to_string())),
-            }
+            delete_generic_password(KEYCHAIN_SERVICE, name).map_err(|err| keychain_error(name, err))
         }
 
         /// Lists the items of the Bot Swarm service in the Keychain.

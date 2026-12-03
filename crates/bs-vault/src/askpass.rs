@@ -32,7 +32,7 @@ use crate::leases::SecretLeaseManager;
 use crate::store::{SinkTarget, VaultError};
 use bs_proto::SessionId;
 use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::{RngCore, TryRngCore};
 use std::future::Future;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -148,7 +148,7 @@ impl AskpassBroker {
         check: PeerCheck,
     ) -> Result<Self, VaultError> {
         let mut dir_bytes = [0u8; 8];
-        OsRng.fill_bytes(&mut dir_bytes);
+        OsRng.unwrap_err().fill_bytes(&mut dir_bytes);
         let socket_dir =
             std::env::temp_dir().join(format!("bs-askpass-{}", hex::encode(dir_bytes)));
         // Created exclusively and private: no other user can have prepared or can enter it.
@@ -168,7 +168,7 @@ impl AskpassBroker {
         };
 
         let mut nonce_bytes = [0u8; 16];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        OsRng.unwrap_err().fill_bytes(&mut nonce_bytes);
         let nonce = Zeroizing::new(hex::encode(nonce_bytes));
 
         let listener = UnixListener::bind(&socket_path)

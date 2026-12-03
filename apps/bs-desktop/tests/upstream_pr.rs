@@ -45,41 +45,41 @@ async fn fake_github() -> Result<(String, Arc<Mutex<Vec<String>>>)> {
             }),
         )
         .route(
-            "/repos/:owner/:repo/forks",
+            "/repos/{owner}/{repo}/forks",
             post(|AxState(s): AxState<Arc<Mutex<Vec<String>>>>, h: HeaderMap| async move {
                 record(&s, &h, "POST forks".to_owned());
                 Json(serde_json::json!({}))
             }),
         )
         .route(
-            "/repos/:owner/:repo/git/ref/heads/:branch",
+            "/repos/{owner}/{repo}/git/ref/heads/{branch}",
             get(|| async { Json(serde_json::json!({ "object": { "sha": "base1" } })) }),
         )
         .route(
-            "/repos/:owner/:repo/git/commits/:sha",
+            "/repos/{owner}/{repo}/git/commits/{sha}",
             get(|| async { Json(serde_json::json!({ "tree": { "sha": "tree1" } })) }),
         )
         .route(
-            "/repos/:owner/:repo/git/blobs",
+            "/repos/{owner}/{repo}/git/blobs",
             post(|AxState(s): AxState<Arc<Mutex<Vec<String>>>>, h: HeaderMap, body: String| async move {
                 record(&s, &h, format!("POST blob {body}"));
                 Json(serde_json::json!({ "sha": "blob1" }))
             }),
         )
         .route(
-            "/repos/:owner/:repo/git/trees",
+            "/repos/{owner}/{repo}/git/trees",
             post(|| async { Json(serde_json::json!({ "sha": "tree2" })) }),
         )
         .route(
-            "/repos/:owner/:repo/git/commits",
+            "/repos/{owner}/{repo}/git/commits",
             post(|| async { Json(serde_json::json!({ "sha": "commit2" })) }),
         )
         .route(
-            "/repos/:owner/:repo/git/refs",
+            "/repos/{owner}/{repo}/git/refs",
             post(|| async { Json(serde_json::json!({})) }),
         )
         .route(
-            "/repos/:owner/:repo/pulls",
+            "/repos/{owner}/{repo}/pulls",
             post(
                 |AxState(s): AxState<Arc<Mutex<Vec<String>>>>,
                  h: HeaderMap,

@@ -800,7 +800,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_fetch_is_stopped_when_the_repository_is_too_large() -> Result<()> {
-        use rand::RngCore;
+        use rand::{RngCore, TryRngCore};
         let tmp = TempDir::new()?;
         let repo = tmp.path().join("repo");
         fs::create_dir_all(&repo)?;
@@ -811,7 +811,7 @@ mod tests {
         )?;
         // Random bytes do not compress, so the pack is as large as the file.
         let mut blob = vec![0u8; 2 * 1024 * 1024];
-        rand::rngs::OsRng.fill_bytes(&mut blob);
+        rand::rngs::OsRng.unwrap_err().fill_bytes(&mut blob);
         fs::write(repo.join("blob.bin"), &blob)?;
         git_in(&repo, &["add", "."])?;
         git_in(&repo, &["commit", "--quiet", "-m", "big"])?;

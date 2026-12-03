@@ -3,7 +3,7 @@
 use crate::store::{validate_secret_name, SecretSinkPolicy, SecretStore, SinkTarget, VaultError};
 use bs_proto::{SecretLeaseId, SessionId};
 use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::{RngCore, TryRngCore};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -119,7 +119,7 @@ impl SecretLeaseManager {
             .ok_or_else(|| VaultError::Backend("lease TTL duration overflow".to_owned()))?;
 
         let mut token_bytes = [0u8; 6];
-        OsRng.fill_bytes(&mut token_bytes);
+        OsRng.unwrap_err().fill_bytes(&mut token_bytes);
         let token = hex::encode(token_bytes);
         let lease_id = SecretLeaseId::format_placeholder(secret_name, &token);
 

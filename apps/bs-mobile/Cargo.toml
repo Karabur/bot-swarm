@@ -25,7 +25,6 @@ bs-proto.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
-keyring.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -38,6 +37,9 @@ tracing-subscriber.workspace = true
 ulid.workspace = true
 url.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+security-framework.workspace = true
 
 [dev-dependencies]
 bs-core.workspace = true
