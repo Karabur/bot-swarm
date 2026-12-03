@@ -1547,11 +1547,11 @@ impl HeadlessNodeRuntime {
                     updated.worktree_path = None;
                 }
                 self.db.sessions().upsert_session(&updated).await?;
-                if let Some(mut sess) = self.world_hub.session(session_id) {
+                self.world_hub.modify_session(session_id, |sess| {
                     sess.worktree_branch = None;
                     sess.updated_at_ms = now_ms.max(0) as u64;
-                    self.world_hub.upsert_session(sess);
-                }
+                    true
+                });
 
                 let detail = format!("Merged {branch} into HEAD at {commit_sha}{cleanup_note}");
                 info!(session_id = %session_id, %branch, %commit_sha, "merged task worktree");

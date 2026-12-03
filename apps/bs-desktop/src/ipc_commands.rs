@@ -1184,11 +1184,11 @@ async fn detach_session_worktree(
         rec.updated_at_ms = now_ms_i64();
         state.db.sessions().upsert_session(&rec).await?;
     }
-    if let Some(mut sess) = state.world_hub.session(sid) {
+    state.world_hub.modify_session(sid, |sess| {
         sess.worktree_branch = None;
         sess.updated_at_ms = now_ms_i64().max(0) as u64;
-        state.world_hub.upsert_session(sess);
-    }
+        true
+    });
     Ok(())
 }
 

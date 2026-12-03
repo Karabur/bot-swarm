@@ -592,21 +592,34 @@ impl WorldHub {
         if usage.is_empty() {
             return true;
         }
-        let current = {
-            let guard = self
-                .state
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.sessions.get(session_id).cloned()
-        };
-        let Some(mut session) = current else {
+        self.modify_session(session_id, |session| {
+            let mut total = session.token_usage.unwrap_or_default();
+            total += usage;
+            session.token_usage = Some(total);
+            session.updated_at_ms = now_ms_u64();
+            true
+        })
+    }
+
+    /// Changes one session in place under the write lock and broadcasts it, so concurrent
+    /// helpers cannot overwrite each other's fields (review-3 R24). `change` returns `false`
+    /// when it changed nothing; then nothing is broadcast. Returns `false` when the session
+    /// is unknown.
+    pub fn modify_session(
+        &self,
+        session_id: &SessionId,
+        change: impl FnOnce(&mut WorldSession) -> bool,
+    ) -> bool {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(mut session) = guard.sessions.get(session_id).cloned() else {
             return false;
         };
-        let mut total = session.token_usage.unwrap_or_default();
-        total += usage;
-        session.token_usage = Some(total);
-        session.updated_at_ms = now_ms_u64();
-        self.upsert_session(session);
+        if change(&mut session) {
+            self.upsert_session_locked(&mut guard, session);
+        }
         true
     }
 
@@ -634,25 +647,16 @@ impl WorldHub {
         activity: ActivityKind,
         state: Option<SessionState>,
     ) -> bool {
-        let updated = {
-            let guard = self
-                .state
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.sessions.get(session_id).cloned()
-        };
-        let Some(mut session) = updated else {
-            return false;
-        };
-        let next_state = state.unwrap_or(session.state);
-        if session.activity == activity && session.state == next_state {
-            return true;
-        }
-        session.activity = activity;
-        session.state = next_state;
-        session.updated_at_ms = now_ms_u64();
-        self.upsert_session(session);
-        true
+        self.modify_session(session_id, |session| {
+            let next_state = state.unwrap_or(session.state);
+            if session.activity == activity && session.state == next_state {
+                return false;
+            }
+            session.activity = activity;
+            session.state = next_state;
+            session.updated_at_ms = now_ms_u64();
+            true
+        })
     }
 
     /// Replaces the workflow DAG (`dag_steps`) and `progress` of an existing session and
@@ -663,21 +667,12 @@ impl WorldHub {
         dag_steps: Vec<DagStepView>,
         progress: Option<f32>,
     ) -> bool {
-        let current = {
-            let guard = self
-                .state
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.sessions.get(session_id).cloned()
-        };
-        let Some(mut session) = current else {
-            return false;
-        };
-        session.dag_steps = dag_steps;
-        session.progress = progress;
-        session.updated_at_ms = now_ms_u64();
-        self.upsert_session(session);
-        true
+        self.modify_session(session_id, |session| {
+            session.dag_steps = dag_steps;
+            session.progress = progress;
+            session.updated_at_ms = now_ms_u64();
+            true
+        })
     }
 
     /// Computes a Bot's deterministic aggregate [`BotState`] across its sessions in every scope
@@ -1446,5 +1441,47 @@ mod tests {
         assert!(hub.session(&terminal[4]).is_none());
         assert!(hub.session(&terminal[5]).is_some());
         Ok(())
+    }
+
+    #[test]
+    fn concurrent_helpers_do_not_lose_updates() {
+        let hub = std::sync::Arc::new(WorldHub::with_local_node_id(NodeId::new("node_local")));
+        let id = SessionId::new_ulid();
+        hub.upsert_session(test_session(
+            id.clone(),
+            None,
+            None,
+            SessionState::Acting,
+            ActivityKind::Editing,
+            1,
+        ));
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let hub = std::sync::Arc::clone(&hub);
+                let id = id.clone();
+                std::thread::spawn(move || {
+                    for i in 0..200u64 {
+                        assert!(hub.add_session_token_usage(
+                            &id,
+                            TokenUsage {
+                                input_tokens: 1,
+                                ..TokenUsage::default()
+                            },
+                        ));
+                        let activity = if (t + i) % 2 == 0 {
+                            ActivityKind::Reading
+                        } else {
+                            ActivityKind::Editing
+                        };
+                        assert!(hub.update_session_activity(&id, activity, None));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            assert!(thread.join().is_ok());
+        }
+        let total = hub.session(&id).and_then(|s| s.token_usage);
+        assert_eq!(total.map(|u| u.input_tokens), Some(8 * 200));
     }
 }
