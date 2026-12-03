@@ -34,3 +34,8 @@ The fixes below close the findings of the third design review (review-3). Each c
 - `LICENSE-MIT` and `LICENSE-APACHE`, matching `MIT OR Apache-2.0` in `Cargo.toml` (OPS).
 - `SECURITY.md`, `CONTRIBUTING.md`, `RELEASING.md` and this changelog (OPS).
 - `rustfmt.toml`, `.editorconfig` and `.nvmrc`. The build needs Node.js 22 or newer (`engines` in `package.json`), and CI reads the version from `.nvmrc` (OPS).
+- Supply-chain checks: `deny.toml` for `cargo-deny` (licenses, advisories, duplicate versions, sources), a CI workflow that runs `cargo deny check` and `npm audit --audit-level=high` on dependency changes and every day, and Dependabot for Cargo, npm and GitHub Actions (OPS).
+
+### Changed
+
+- Test tooling: `vitest` 3 to 4.1, `happy-dom` 17 to 21, and `vite` 7 pinned. The old versions had critical advisories (`happy-dom` VM escape, `tinypool` prototype pollution) (OPS).

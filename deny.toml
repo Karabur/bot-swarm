@@ -1,0 +1,66 @@
+# cargo-deny configuration (https://embarkstudios.github.io/cargo-deny/).
+# CI runs `cargo deny check` (.github/workflows/supply-chain.yml).
+# Run it locally with `cargo install cargo-deny --locked` and `cargo deny check`.
+
+# No [graph] targets: the check covers every target, so macOS, Linux and the
+# mobile targets are all included.
+
+# Security advisories from the RustSec database.
+[advisories]
+version = 2
+# A known vulnerability or unsound API in any crate is an error. To accept one
+# for a time, add its ID here with a reason and a date to look at it again:
+# { id = "RUSTSEC-YYYY-NNNN", reason = "..." },
+ignore = []
+# An unmaintained crate is an error only when a workspace crate uses it
+# directly. Tauri and the GTK stack pull in some unmaintained crates that we
+# cannot replace ourselves.
+unmaintained = "workspace"
+yanked = "warn"
+
+# Licenses. The project is MIT OR Apache-2.0, so every dependency must have a
+# permissive license that allows that. Copyleft licenses (GPL, LGPL, AGPL) are
+# not in the list; a crate offered under "GPL OR MIT" passes through MIT.
+# A license that only appears next to MIT or Apache-2.0 in an OR expression
+# does not need to be in the list.
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+    # webpki-roots: the Mozilla CA list.
+    "CDLA-Permissive-2.0",
+    # cssparser and selectors (Tauri HTML tooling). File-level copyleft: we
+    # use them unchanged.
+    "MPL-2.0",
+]
+
+# Banned crates and duplicate versions.
+[bans]
+# Duplicate major versions exist today (security-framework, reqwest, rand,
+# base64, sha2, thiserror). Show them, but do not fail the build.
+multiple-versions = "warn"
+# Workspace crates use path dependencies without a version. Those count as
+# wildcards, so allow them.
+wildcards = "allow"
+highlight = "all"
+deny = [
+    # The project uses rustls with ring. OpenSSL would add a system library
+    # and a second TLS stack.
+    { crate = "openssl-sys", reason = "use rustls" },
+    { crate = "openssl", reason = "use rustls" },
+]
+
+# Where crates may come from.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

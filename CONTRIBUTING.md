@@ -53,6 +53,13 @@ BS_REQUIRE_BWRAP_TEST=1 cargo test --locked \
 
 To test one crate, use `cargo test -p <crate>`.
 
+To check dependencies (licenses, advisories, sources), install `cargo-deny` and run:
+
+```sh
+cargo deny check
+npm audit --audit-level=high
+```
+
 To run the app on macOS, use `./run.sh`. See the [README](./README.md#build-and-run-macos).
 
 ## Rules for code
