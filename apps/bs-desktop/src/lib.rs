@@ -5,6 +5,7 @@
 //! opening an OS GUI window.
 
 pub mod access_commands;
+pub mod approval_inbox;
 pub mod error;
 pub mod hit_test;
 pub mod integration_commands;
@@ -448,8 +449,10 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             live_update::start(&app_handle);
             // A new access request brings up the Access & Security window.
             trusted_ui::access_window::spawn_pending_request_watcher(&app_handle);
-            // A workflow that pauses for approval brings up the approval window.
-            workflow_approval_commands::spawn_waiting_approval_watcher(&app_handle);
+            // The tray counts what waits in the approval window, and the window opens for new
+            // items: at startup, for a config an outside edit made untrusted, for a paused
+            // workflow step (review-3 U9).
+            approval_inbox::spawn_approval_inbox_watcher(&app_handle);
 
             let _poller =
                 hit_test::spawn_cursor_hit_test_poller(app_handle.clone(), hit_test_state.clone());

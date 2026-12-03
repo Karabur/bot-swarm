@@ -4,6 +4,7 @@
 //! All tests run headlessly in `TempDir`; no OS windows or real `~/.bot-swarm`.
 
 use anyhow::Result;
+use bs_desktop::approval_inbox::{pending_approval_keys, ApprovalInboxWatcher};
 use bs_desktop::ipc_commands::{
     approval_list_pending_impl, approval_resolve_impl, audit_log_query_impl, bot_save_workspace_as,
     catalog_list_impl, classify_ipc_caller, config_trust_list_pending_impl,
@@ -953,6 +954,9 @@ async fn external_bot_toml_edit_is_noticed_and_waits_for_approval() -> Result<()
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The tray's approval inbox has looked once and seen nothing waiting.
+    let mut inbox = ApprovalInboxWatcher::default();
+    assert!(!inbox.observe(&pending_approval_keys(&state).await?));
     let mut text = fs::read_to_string(&bot_toml)?;
     text.push_str("\n[[triggers]]\nkind = \"timer\"\ncron = \"* * * * *\"\n");
     fs::write(&bot_toml, text)?;
@@ -975,5 +979,14 @@ async fn external_bot_toml_edit_is_noticed_and_waits_for_approval() -> Result<()
         .find(|p| p.bot_id.as_ref() == Some(&bot_id))
         .expect("edited bot is listed for approval");
     assert!(item.previously_trusted);
+    // The pending config is counted for the tray and opens the approval window (review-3 U9).
+    let keys = pending_approval_keys(&state).await?;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert!(keys[0].starts_with("config:"), "{keys:?}");
+    assert!(inbox.observe(&keys));
+    assert!(
+        !inbox.observe(&keys),
+        "the same item does not take the focus again"
+    );
     Ok(())
 }

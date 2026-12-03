@@ -5,6 +5,7 @@ use crate::ipc_commands::skin_activate_impl;
 use crate::live_update::{self, LiveUpdateState, PendingUpdate};
 use crate::state::{DesktopHostState, DEFAULT_SKIN_ID};
 use crate::trusted_ui::access_window::open_or_focus_access_window;
+use crate::trusted_ui::approval_window::open_or_focus_approval_window;
 use crate::trusted_ui::palette_window::open_or_focus_palette_window;
 use crate::trusted_ui::providers_window::open_or_focus_providers_window;
 use crate::trusted_ui::settings_window::open_or_focus_settings_window;
@@ -14,6 +15,7 @@ use crate::window_manager::open_or_recreate_main_skin_window;
 use bs_plugins::{ExtensionKind, OverlayResolver};
 use bs_proto::{BotState, SessionId, SessionKind, SessionState, WorldSnapshot};
 use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
@@ -22,6 +24,7 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
 
 const MENU_ID_SHOW: &str = "tray_show";
 const MENU_ID_PALETTE: &str = "tray_palette";
+const MENU_ID_APPROVALS: &str = "tray_approvals";
 const MENU_ID_ROLLBACK: &str = "tray_emergency_rollback";
 const MENU_ID_PAUSE: &str = "tray_toggle_pause";
 const MENU_ID_AUDIT: &str = "tray_audit_log";
@@ -43,6 +46,28 @@ const QUIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Set by a first *Quit* click while tasks run; a second click before it passes quits.
 static QUIT_ARMED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Items the approval window lists now; kept by the approval inbox watcher.
+static PENDING_APPROVALS: AtomicUsize = AtomicUsize::new(0);
+
+/// Stores the number of waiting approvals. Returns `true` when it changed.
+pub fn set_pending_approvals(count: usize) -> bool {
+    PENDING_APPROVALS.swap(count, Ordering::Relaxed) != count
+}
+
+/// Number of items the approval window lists, as of the last look.
+pub fn pending_approvals() -> usize {
+    PENDING_APPROVALS.load(Ordering::Relaxed)
+}
+
+/// Label of the tray item that reopens the approval window.
+pub fn approvals_label(pending: usize) -> String {
+    if pending == 0 {
+        "Approvals…".to_owned()
+    } else {
+        format!("Approvals ({pending} waiting)…")
+    }
+}
 
 fn quit_armed() -> bool {
     QUIT_ARMED_UNTIL
@@ -261,6 +286,9 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
         .transpose()?;
 
     let show_item = MenuItemBuilder::with_id(MENU_ID_SHOW, "Show Bot Swarm").build(app)?;
+    let approvals_item =
+        MenuItemBuilder::with_id(MENU_ID_APPROVALS, approvals_label(pending_approvals()))
+            .build(app)?;
     let palette_item =
         MenuItemBuilder::with_id(MENU_ID_PALETTE, "Command Palette (Cmd+Shift+Space)")
             .build(app)?;
@@ -300,6 +328,7 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
     let menu = menu
         .separator()
         .item(&show_item)
+        .item(&approvals_item)
         .item(&palette_item)
         .item(&providers_item)
         .item(&ssh_keys_item)
@@ -389,6 +418,13 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
         let manifest = state.resolve_skin_manifest(&active_id).ok().flatten();
         let _ =
             open_or_recreate_main_skin_window(app, manifest.as_ref(), &state.hit_test_state, None);
+        return;
+    }
+
+    if menu_id == MENU_ID_APPROVALS {
+        if let Err(err) = open_or_focus_approval_window(app) {
+            tracing::warn!(error = %err, "could not open the approval window");
+        }
         return;
     }
 
@@ -538,6 +574,12 @@ mod tests {
             tray_title_for_status(TrayAggregateStatus::NeedsAttention),
             "!"
         );
+    }
+
+    #[test]
+    fn approvals_label_shows_the_waiting_count() {
+        assert_eq!(approvals_label(0), "Approvals…");
+        assert_eq!(approvals_label(3), "Approvals (3 waiting)…");
     }
 
     #[test]
