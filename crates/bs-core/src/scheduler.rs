@@ -310,8 +310,66 @@ struct RegisteredBot {
     workspace_dir: Option<PathBuf>,
 }
 
+/// One Bot's bounded background pool (`task` + `automation`).
 struct BotBackgroundLane {
     queue_tx: mpsc::UnboundedSender<QueuedBackgroundJob>,
+    semaphore: Arc<Semaphore>,
+    /// The configured `max_concurrent_sessions`.
+    capacity: usize,
+    /// Permits still to retire after the cap was lowered while they were in use: a finished
+    /// job forgets its permit instead of returning it while this is above 0.
+    debt: Arc<AtomicUsize>,
+}
+
+impl BotBackgroundLane {
+    /// Applies a changed `max_concurrent_sessions` at once: raising adds permits, lowering
+    /// retires free permits now and busy ones as their jobs end (review-3 R9).
+    fn resize(&mut self, capacity: usize) {
+        let capacity = capacity.max(1);
+        if capacity > self.capacity {
+            let mut grow = capacity - self.capacity;
+            // Cancel retirements that are still pending before adding permits.
+            let mut debt = self.debt.load(Ordering::SeqCst);
+            while debt > 0 && grow > 0 {
+                let pay = debt.min(grow);
+                match self.debt.compare_exchange(
+                    debt,
+                    debt - pay,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => {
+                        grow -= pay;
+                        break;
+                    }
+                    Err(actual) => debt = actual,
+                }
+            }
+            if grow > 0 {
+                self.semaphore.add_permits(grow);
+            }
+        } else if capacity < self.capacity {
+            let shrink = self.capacity - capacity;
+            let forgotten = self.semaphore.forget_permits(shrink);
+            self.debt.fetch_add(shrink - forgotten, Ordering::SeqCst);
+        }
+        self.capacity = capacity;
+    }
+}
+
+/// Returns a finished job's permit to its lane, or retires it if the lane was shrunk.
+fn release_lane_permit(permit: tokio::sync::OwnedSemaphorePermit, debt: &AtomicUsize) {
+    let mut current = debt.load(Ordering::SeqCst);
+    while current > 0 {
+        match debt.compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => {
+                permit.forget();
+                return;
+            }
+            Err(actual) => current = actual,
+        }
+    }
+    drop(permit);
 }
 
 struct QueuedBackgroundJob {
@@ -620,15 +678,21 @@ impl SessionScheduler {
             guard.insert((scope_project_id.clone(), bot_id.clone()), registered);
         }
 
-        // Ensure the background lane exists with the configured concurrency cap.
+        // Ensure the background lane exists with the configured concurrency cap; a changed
+        // cap applies to the existing lane at once.
         let lane_key = bot_lane_key(scope_project_id.as_ref(), &bot_id);
-        let mut lanes = self
-            .background_lanes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        lanes
-            .entry(lane_key)
-            .or_insert_with(|| self.spawn_background_lane(max_conc));
+        {
+            let mut lanes = self
+                .background_lanes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match lanes.get_mut(&lane_key) {
+                Some(lane) => lane.resize(max_conc),
+                None => {
+                    lanes.insert(lane_key, self.spawn_background_lane(max_conc));
+                }
+            }
+        }
 
         // Ensure Bot exists in WorldHub.
         let existing_in_world = self
@@ -1759,33 +1823,26 @@ impl SessionScheduler {
             return lane.queue_tx.clone();
         };
 
-        let lane_key = bot_lane_key(project_id, bot_id);
-        {
-            let lanes = self
-                .background_lanes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(existing) = lanes.get(&lane_key) {
-                return existing.queue_tx.clone();
-            }
-        }
-
-        // Look up configured concurrency from registered bot or persisted DB record.
-        let mut max_conc = {
+        // One lane per Bot: a session of a global Bot in a Project uses the global Bot's lane,
+        // so the Bot's cap is not multiplied by the Projects it works in (review-3 R9).
+        let registered = {
             let guard = self
                 .bots
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard
-                .get(&(project_id.cloned(), bot_id.clone()))
-                .or_else(|| guard.get(&(None, bot_id.clone())))
-                .map(|b| b.manifest.max_concurrent_sessions)
-        };
-        if max_conc.is_none() {
-            if let Ok(Some(rec)) = self.db.bots().get_bot(project_id, bot_id).await {
-                max_conc = Some(rec.manifest.max_concurrent_sessions);
+            if let Some(bot) = guard.get(&(project_id.cloned(), bot_id.clone())) {
+                Some((project_id.cloned(), bot.manifest.max_concurrent_sessions))
+            } else {
+                guard
+                    .get(&(None, bot_id.clone()))
+                    .map(|bot| (None, bot.manifest.max_concurrent_sessions))
             }
-        }
+        };
+        let (scope, max_conc) = match registered {
+            Some((scope, max)) => (scope, Some(max)),
+            None => self.persisted_bot_cap(project_id, bot_id).await,
+        };
+        let lane_key = bot_lane_key(scope.as_ref(), bot_id);
         let permit_count = max_conc.unwrap_or(DEFAULT_MAX_CONCURRENT_SESSIONS).max(1);
 
         let mut lanes = self
@@ -1798,11 +1855,35 @@ impl SessionScheduler {
         lane.queue_tx.clone()
     }
 
+    /// Scope and cap of a Bot that is not registered (yet), from its persisted record: the
+    /// Project's own Bot first, then a global Bot of that id.
+    async fn persisted_bot_cap(
+        &self,
+        project_id: Option<&ProjectId>,
+        bot_id: &BotId,
+    ) -> (Option<ProjectId>, Option<usize>) {
+        if let Ok(Some(rec)) = self.db.bots().get_bot(project_id, bot_id).await {
+            return (
+                project_id.cloned(),
+                Some(rec.manifest.max_concurrent_sessions),
+            );
+        }
+        if project_id.is_some() {
+            if let Ok(Some(rec)) = self.db.bots().get_bot(None, bot_id).await {
+                return (None, Some(rec.manifest.max_concurrent_sessions));
+            }
+        }
+        (project_id.cloned(), None)
+    }
+
     fn spawn_background_lane(&self, max_concurrent_sessions: usize) -> BotBackgroundLane {
-        let semaphore = Arc::new(Semaphore::new(max_concurrent_sessions.max(1)));
+        let capacity = max_concurrent_sessions.max(1);
+        let semaphore = Arc::new(Semaphore::new(capacity));
+        let debt = Arc::new(AtomicUsize::new(0));
         let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueuedBackgroundJob>();
 
         let sem_clone = Arc::clone(&semaphore);
+        let debt_c = Arc::clone(&debt);
         let chat = Arc::clone(&self.chat);
         let active_sessions = Arc::clone(&self.active_sessions);
         let callback_tx = self.callback_tx.clone();
@@ -1836,7 +1917,7 @@ impl SessionScheduler {
                 };
 
                 if job.cancel.is_cancelled() {
-                    drop(permit);
+                    release_lane_permit(permit, &debt_c);
                     let mut active = active_sessions
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1849,19 +1930,27 @@ impl SessionScheduler {
                 let cb_tx = callback_tx.clone();
                 let limits_c = limits.clone();
 
+                let job_debt = Arc::clone(&debt_c);
                 tokio::spawn(async move {
-                    let _permit = permit;
                     let sid = job.session_id.clone();
                     execute_background_job(&chat_c, cb_tx, job, &limits_c).await;
-                    let mut active = active_c
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    active.remove(&sid);
+                    {
+                        let mut active = active_c
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        active.remove(&sid);
+                    }
+                    release_lane_permit(permit, &job_debt);
                 });
             }
         });
 
-        BotBackgroundLane { queue_tx }
+        BotBackgroundLane {
+            queue_tx,
+            semaphore,
+            capacity,
+            debt,
+        }
     }
 }
 
@@ -3695,6 +3784,99 @@ mod tests {
             Err(CoreError::InvalidOperation(_))
         ));
         assert_eq!(runs(), 2);
+        Ok(())
+    }
+
+    /// R9: a changed `max_concurrent_sessions` applies at once (up and down), and a global
+    /// Bot has one pool across Projects.
+    #[tokio::test]
+    async fn bot_pool_resizes_live_and_is_shared_across_projects() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&hub),
+            Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+            Arc::clone(&exec) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        );
+        let bot_id = BotId::new("bot_pool");
+        let manifest = |max: usize| BotManifest {
+            id: Some(bot_id.clone()),
+            name: "Pool".to_owned(),
+            role: None,
+            harness: "claude".to_owned(),
+            max_concurrent_sessions: max,
+            triggers: Vec::new(),
+            allowed_secrets: Vec::new(),
+            cli_mode: None,
+        };
+        scheduler.register_bot(None, bot_id.clone(), manifest(1), None);
+        let start = |project: &str| {
+            scheduler.start_background_session(BackgroundSessionRequest {
+                project_id: Some(ProjectId::new(project)),
+                bot_id: Some(bot_id.clone()),
+                kind: SessionKind::Task,
+                title: format!("in {project}"),
+                prompt: "hold".to_owned(),
+                distilled_brief: None,
+                context_refs: Vec::new(),
+                workflow_id: None,
+                isolate_worktree: false,
+                trigger_provenance: Some(TriggerProvenance::UserInteractive),
+            })
+        };
+        let state_of = |id: &SessionId| {
+            hub.snapshot()
+                .sessions
+                .iter()
+                .find(|s| &s.id == id)
+                .map(|s| s.state)
+        };
+        let wait_for = |id: SessionId, want: SessionState| {
+            let state_of = &state_of;
+            async move {
+                let wait_until = Instant::now() + Duration::from_secs(2);
+                while state_of(&id) != Some(want) {
+                    assert!(Instant::now() < wait_until, "{id} never became {want}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+
+        // The global Bot's cap of 1 holds across two Projects.
+        let a = start("proj_a").await?;
+        let b = start("proj_b").await?;
+        wait_for(a.clone(), SessionState::Thinking).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state_of(&b), Some(SessionState::Queued));
+
+        // Raising the cap starts the queued task at once.
+        scheduler.register_bot(None, bot_id.clone(), manifest(2), None);
+        wait_for(b.clone(), SessionState::Thinking).await;
+
+        // Lowering it while both run: after one ends, a new task still waits.
+        scheduler.register_bot(None, bot_id.clone(), manifest(1), None);
+        exec.task_release.notify_one();
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while scheduler.running_turn_count() != 1 {
+            assert!(Instant::now() < wait_until, "one task should have finished");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let c = start("proj_a").await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(state_of(&c), Some(SessionState::Queued));
+        assert_eq!(scheduler.running_turn_count(), 1);
+
+        // When the last old task ends, the new one runs.
+        exec.task_release.notify_one();
+        wait_for(c.clone(), SessionState::Thinking).await;
+        exec.task_release.notify_one();
+        wait_for(c, SessionState::Completed).await;
         Ok(())
     }
 
