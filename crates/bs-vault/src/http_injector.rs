@@ -5,7 +5,7 @@
 //! appear in CLI arguments, environment variables, or unredacted responses.
 
 use crate::leases::SecretLeaseManager;
-use crate::scrubber::SecretScrubber;
+use crate::scrubber::{ChunkScrubber, SecretScrubber};
 use crate::store::{SinkTarget, VaultError};
 use crate::tracked::ScrubberSource;
 use axum::body::{to_bytes, Body};
@@ -152,8 +152,8 @@ pub struct RawHttpStreamResponse {
 /// HTTP response returned from [`VaultHttpClient::send_streaming`].
 ///
 /// For a non-2xx status the body is read in full (up to a limit), scrubbed, and delivered as one
-/// chunk. Stream errors are scrubbed. A 2xx body is passed through unchanged, as in
-/// [`VaultHttpClient::send`]; the caller scrubs what it shows.
+/// chunk. Stream errors are scrubbed. A 2xx body is scrubbed as it streams when the request
+/// carried a resolved secret, and passed through unchanged otherwise.
 pub struct StreamingHttpResponse {
     /// HTTP response status code.
     pub status: StatusCode,
@@ -421,6 +421,9 @@ impl VaultHttpClient {
 
     /// Resolves placeholders in `req` for `session_id`, verifies destination domain policy,
     /// executes the upstream request, and scrubs error payloads if configured.
+    ///
+    /// The answer to a request that carried a resolved secret is always scrubbed, 2xx included.
+    /// Such a request asks for an uncompressed answer, and a compressed one fails the request.
     pub async fn send(
         &self,
         session_id: &SessionId,
@@ -439,7 +442,7 @@ impl VaultHttpClient {
         req: OutgoingHttpRequest,
         max_body_bytes: usize,
     ) -> Result<ScrubbedHttpResponse, VaultError> {
-        let resolved_req = self.resolve(session_id, req)?;
+        let (resolved_req, carried) = self.resolve(session_id, req)?;
         let limit = max_body_bytes.min(self.config.max_response_bytes);
 
         let exchange = async {
@@ -471,14 +474,20 @@ impl VaultHttpClient {
             Err(_) => return Err(self.timed_out()),
         };
 
-        if self.config.scrub_response_errors && !raw_resp.status.is_success() {
-            let scrubber = self.scrubber.current();
+        // Every answer to a request that carried a secret is scrubbed, 2xx included (S-M12): an
+        // upstream may echo the credential in a success body too.
+        if carried.is_some() && is_encoded(&raw_resp.headers) {
+            return Err(encoded_answer());
+        }
+        if carried.is_some() || (self.config.scrub_response_errors && !raw_resp.status.is_success())
+        {
+            let scrubbers = self.answer_scrubbers(carried.as_ref());
             let scrubbed_headers = raw_resp
                 .headers
                 .into_iter()
-                .map(|(k, v)| (k, scrubber.scrub_str(&v)))
+                .map(|(k, v)| (k, scrub_all_str(&scrubbers, &v)))
                 .collect();
-            let scrubbed_body = scrubber.scrub_bytes(&raw_resp.body);
+            let scrubbed_body = scrub_all_bytes(&scrubbers, &raw_resp.body);
             return Ok(ScrubbedHttpResponse {
                 status: raw_resp.status,
                 headers: scrubbed_headers,
@@ -498,13 +507,14 @@ impl VaultHttpClient {
     ///
     /// Placeholders are resolved and the destination is checked exactly as in [`Self::send`].
     /// Transport and stream errors are scrubbed. For a non-2xx status the body is read (up to
-    /// 1 MiB), scrubbed, and returned as one chunk.
+    /// 1 MiB), scrubbed, and returned as one chunk. A 2xx answer to a request that carried a
+    /// resolved secret is scrubbed chunk by chunk.
     pub async fn send_streaming(
         &self,
         session_id: &SessionId,
         req: OutgoingHttpRequest,
     ) -> Result<StreamingHttpResponse, VaultError> {
-        let resolved_req = self.resolve(session_id, req)?;
+        let (resolved_req, carried) = self.resolve(session_id, req)?;
 
         let exchange = self.transport.execute_streaming(resolved_req);
         let raw_resp = match tokio::time::timeout(self.config.request_timeout, exchange).await {
@@ -512,8 +522,11 @@ impl VaultHttpClient {
             Ok(Err(err)) => return Err(self.scrub_error(err)),
             Err(_) => return Err(self.timed_out()),
         };
+        if carried.is_some() && is_encoded(&raw_resp.headers) {
+            return Err(encoded_answer());
+        }
 
-        if !self.config.scrub_response_errors {
+        if !self.config.scrub_response_errors && carried.is_none() {
             return Ok(StreamingHttpResponse {
                 status: raw_resp.status,
                 headers: raw_resp.headers,
@@ -534,13 +547,13 @@ impl VaultHttpClient {
                     break;
                 }
             }
-            let scrubber = self.scrubber.current();
+            let scrubbers = self.answer_scrubbers(carried.as_ref());
             let headers = raw_resp
                 .headers
                 .into_iter()
-                .map(|(k, v)| (k, scrubber.scrub_str(&v)))
+                .map(|(k, v)| (k, scrub_all_str(&scrubbers, &v)))
                 .collect();
-            let scrubbed = Bytes::from(scrubber.scrub_bytes(&collected));
+            let scrubbed = Bytes::from(scrub_all_bytes(&scrubbers, &collected));
             let body: HttpByteStream =
                 Box::pin(futures_util::stream::once(async move { Ok(scrubbed) }));
             return Ok(StreamingHttpResponse {
@@ -551,14 +564,63 @@ impl VaultHttpClient {
         }
 
         let scrubber_source = Arc::clone(&self.scrubber);
-        let body: HttpByteStream = Box::pin(raw_resp.body.map(move |chunk| {
-            chunk.map_err(|err| {
-                VaultError::HttpTransport(scrubber_source.current().scrub_str(&err.to_string()))
-            })
-        }));
+        let scrub_errors = move |err: VaultError| {
+            VaultError::HttpTransport(scrubber_source.current().scrub_str(&err.to_string()))
+        };
+        let Some(carried) = carried else {
+            let body: HttpByteStream =
+                Box::pin(raw_resp.body.map(move |chunk| chunk.map_err(&scrub_errors)));
+            return Ok(StreamingHttpResponse {
+                status: raw_resp.status,
+                headers: raw_resp.headers,
+                body,
+            });
+        };
+
+        // A 2xx answer to a request that carried a secret is scrubbed as it streams (S-M12).
+        let scrubbers = self.answer_scrubbers(Some(&carried));
+        let headers = raw_resp
+            .headers
+            .into_iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("content-length"))
+            .map(|(k, v)| (k, scrub_all_str(&scrubbers, &v)))
+            .collect();
+        let stages = Arc::new(std::sync::Mutex::new(
+            scrubbers
+                .into_iter()
+                .map(ChunkScrubber::new)
+                .collect::<Vec<_>>(),
+        ));
+        let tail = Arc::clone(&stages);
+        let body: HttpByteStream = Box::pin(
+            raw_resp
+                .body
+                .map(move |chunk| {
+                    let chunk = chunk.map_err(&scrub_errors)?;
+                    let mut stages = stages.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut data = chunk.to_vec();
+                    for stage in stages.iter_mut() {
+                        data = stage.push(&data);
+                    }
+                    Ok(Bytes::from(data))
+                })
+                .chain(futures_util::stream::once(async move {
+                    let mut stages = tail.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut carry = Vec::new();
+                    for stage in stages.iter_mut() {
+                        let mut out = stage.push(&carry);
+                        out.extend(stage.finish());
+                        carry = out;
+                    }
+                    Ok(Bytes::from(carry))
+                }))
+                .filter(|chunk| {
+                    futures_util::future::ready(!matches!(chunk, Ok(bytes) if bytes.is_empty()))
+                }),
+        );
         Ok(StreamingHttpResponse {
             status: raw_resp.status,
-            headers: raw_resp.headers,
+            headers,
             body,
         })
     }
@@ -579,11 +641,12 @@ impl VaultHttpClient {
     }
 
     /// Resolves placeholders in `req` for `session_id` after checking the destination policy.
+    /// Also returns a scrubber for the secret values that were put in, when there were any.
     fn resolve(
         &self,
         session_id: &SessionId,
         req: OutgoingHttpRequest,
-    ) -> Result<ResolvedHttpRequest, VaultError> {
+    ) -> Result<(ResolvedHttpRequest, Option<Arc<SecretScrubber>>), VaultError> {
         let parsed =
             Url::parse(&req.url).map_err(|err| VaultError::InvalidHttpUrl(err.to_string()))?;
         let host = parsed
@@ -647,13 +710,77 @@ impl VaultHttpClient {
             None => None,
         };
 
-        Ok(ResolvedHttpRequest {
-            method: req.method,
-            url: resolved_url,
-            headers: resolved_headers,
-            body: resolved_body,
-        })
+        let carried = if cache.is_empty() {
+            None
+        } else {
+            // The answer is scrubbed, so it must come uncompressed (S-M12).
+            resolved_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("accept-encoding"));
+            resolved_headers.push((
+                "accept-encoding".to_owned(),
+                Zeroizing::new("identity".to_owned()),
+            ));
+            let scrubber =
+                SecretScrubber::from_secrets(cache.iter().map(|(placeholder, value)| {
+                    let name = placeholder
+                        .trim_start_matches(PLACEHOLDER_PREFIX)
+                        .split(':')
+                        .next()
+                        .unwrap_or("secret")
+                        .to_owned();
+                    (name, value.clone())
+                }))?;
+            Some(Arc::new(scrubber))
+        };
+
+        Ok((
+            ResolvedHttpRequest {
+                method: req.method,
+                url: resolved_url,
+                headers: resolved_headers,
+                body: resolved_body,
+            },
+            carried,
+        ))
     }
+
+    /// The scrubbers for the answer to a request: the vault's current one and, when the request
+    /// carried resolved secrets, one for exactly those values (so they are redacted even if the
+    /// vault scrubber does not know them).
+    fn answer_scrubbers(&self, carried: Option<&Arc<SecretScrubber>>) -> Vec<Arc<SecretScrubber>> {
+        std::iter::once(self.scrubber.current())
+            .chain(carried.cloned())
+            .collect()
+    }
+}
+
+/// Scrubs `text` with every scrubber in turn.
+fn scrub_all_str(scrubbers: &[Arc<SecretScrubber>], text: &str) -> String {
+    scrubbers
+        .iter()
+        .fold(text.to_owned(), |text, scrubber| scrubber.scrub_str(&text))
+}
+
+/// Scrubs `bytes` with every scrubber in turn.
+fn scrub_all_bytes(scrubbers: &[Arc<SecretScrubber>], bytes: &[u8]) -> Vec<u8> {
+    scrubbers.iter().fold(bytes.to_vec(), |bytes, scrubber| {
+        scrubber.scrub_bytes(&bytes)
+    })
+}
+
+/// `true` when the response body is compressed (and so cannot be scrubbed).
+fn is_encoded(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-encoding")
+            && !value.trim().eq_ignore_ascii_case("identity")
+    })
+}
+
+fn encoded_answer() -> VaultError {
+    VaultError::HttpTransport(
+        "the server sent a compressed answer to a request that carried a secret; it cannot be \
+         checked for the secret"
+            .to_owned(),
+    )
 }
 
 fn is_localhost_host(host: &str) -> bool {
@@ -1312,8 +1439,10 @@ mod tests {
             chunks > 3,
             "body must arrive in several chunks, got {chunks}"
         );
-        // A 2xx body passes through unchanged (the caller scrubs what it shows).
-        assert_eq!(body, b"data: Bearer sk_live_test123456\n\n");
+        // Review-3 S-M12: the request carried a secret, so even a 2xx body is scrubbed, while
+        // it streams.
+        assert_eq!(body, b"data: Bearer <REDACTED:stripe>\n\n");
+        assert_eq!(resp.header("x-echo"), Some("Bearer <REDACTED:stripe>"));
         let err = stream_err.unwrap_or_default();
         assert!(err.contains("<REDACTED:stripe>"), "{err}");
         assert!(!err.contains("sk_live_test123456"), "{err}");
@@ -1331,6 +1460,80 @@ mod tests {
             .with_header("authorization", format!("Bearer {placeholder}"));
         assert!(client.send_streaming(&session_id, bad).await.is_err());
         assert_eq!(transport.seen_auth.lock().map(|g| g.len()).unwrap_or(0), 1);
+        Ok(())
+    }
+
+    /// Review-3 S-M12: `send` scrubs a 2xx answer to a request that carried a secret, asks
+    /// for it uncompressed, and refuses a compressed one. A request without a secret is not
+    /// touched.
+    #[tokio::test]
+    async fn send_scrubs_a_success_answer_to_a_request_that_carried_a_secret() -> Result<()> {
+        let fx = setup_fixture(true)?;
+        let req = OutgoingHttpRequest::new(Method::GET, "https://api.stripe.com/v1/charges")
+            .with_header("authorization", format!("Bearer {}", fx.lease_placeholder))
+            .with_header("Accept-Encoding", "gzip");
+        let resp = fx.client.send(&fx.session_id, req).await?;
+        assert_eq!(resp.status, StatusCode::OK);
+        let body = String::from_utf8(resp.body)?;
+        assert_eq!(body, "echoed_auth=Bearer <REDACTED:stripe>");
+        let calls = fx.transport.calls();
+        let encodings: Vec<&str> = calls[0]
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(encodings, ["identity"]);
+
+        // No secret in the request: the answer passes as it came.
+        let req = OutgoingHttpRequest::new(Method::GET, "https://api.stripe.com/v1/charges")
+            .with_header("authorization", "Bearer public-value-sk_live_test123456");
+        let resp = fx.client.send(&fx.session_id, req).await?;
+        assert_eq!(
+            String::from_utf8(resp.body)?,
+            "echoed_auth=Bearer public-value-sk_live_test123456"
+        );
+
+        struct GzipTransport;
+        impl HttpExchangeTransport for GzipTransport {
+            fn execute<'a>(
+                &'a self,
+                _req: ResolvedHttpRequest,
+            ) -> HttpBoxFuture<'a, Result<RawHttpResponse, VaultError>> {
+                Box::pin(async {
+                    Ok(RawHttpResponse {
+                        status: StatusCode::OK,
+                        headers: vec![("Content-Encoding".to_owned(), "gzip".to_owned())],
+                        body: vec![0x1f, 0x8b, 0x08],
+                    })
+                })
+            }
+        }
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put_secret("stripe", Zeroizing::new("sk_live_test123456".to_owned()))?;
+        let leases = Arc::new(SecretLeaseManager::new(store.clone()));
+        let scrubber = Arc::new(SecretScrubber::from_store(store.as_ref())?);
+        let lease = leases.mint_lease(
+            &fx.session_id,
+            "stripe",
+            SecretSinkPolicy {
+                allowed_domains: vec!["api.stripe.com".to_owned()],
+                ..SecretSinkPolicy::default()
+            },
+            Duration::from_secs(60),
+        )?;
+        let client = VaultHttpClient::new(leases, scrubber, Arc::new(GzipTransport));
+        for streaming in [false, true] {
+            let req = OutgoingHttpRequest::new(Method::GET, "https://api.stripe.com/v1/x")
+                .with_header("authorization", format!("Bearer {}", lease.as_str()));
+            let refused = if streaming {
+                client.send_streaming(&fx.session_id, req).await.err()
+            } else {
+                client.send(&fx.session_id, req).await.err()
+            };
+            let message = refused.map(|e| e.to_string()).unwrap_or_default();
+            assert!(message.contains("compressed"), "{message}");
+        }
         Ok(())
     }
 
