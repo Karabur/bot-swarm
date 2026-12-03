@@ -365,7 +365,7 @@ impl PackageSandboxExtension {
             return Ok(None);
         };
         let call = format!(
-            "{source}\n;(typeof {function} === \"function\") \
+            "(typeof {function} === \"function\") \
              ? {{ defined: true, value: {function}({input}) }} : {{ defined: false }}"
         );
         let runtime = PluginRuntime::verification_only(self.package.clone(), SCRIPT_BUDGET);
@@ -381,7 +381,7 @@ impl PackageSandboxExtension {
                         .build()
                         .map_err(|e| e.to_string())?;
                     runtime_thread
-                        .block_on(runtime.eval_ts(&file_name, &call))
+                        .block_on(runtime.eval_ts_with_call(&file_name, source, &call))
                         .map_err(|e| e.to_string())
                 })
                 .join()

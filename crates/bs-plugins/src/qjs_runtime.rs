@@ -388,18 +388,58 @@ impl PluginRuntime {
         self.eval_js(filename, &stripped).await
     }
 
+    /// Runs a TypeScript or JavaScript source, then the JavaScript expression `call` after it,
+    /// in the same scope, and returns the value of `call` (awaited when it is a Promise).
+    ///
+    /// Works for a script and for an ES module: in a module, `call` sees the module's own
+    /// top-level declarations.
+    pub async fn eval_ts_with_call(
+        &self,
+        filename: &str,
+        source: &str,
+        call: &str,
+    ) -> Result<serde_json::Value> {
+        let stripped = if filename.ends_with(".ts") || filename.ends_with(".tsx") {
+            strip_typescript(source)?
+        } else {
+            source.to_owned()
+        };
+        self.run_source(filename, &stripped, Some(call)).await
+    }
+
     /// Evaluates already-stripped JavaScript inside an isolated QuickJS runtime with
     /// memory and CPU wall-time limits enforced.
+    ///
+    /// The result is the completion value of a script, or the `default` export of an ES module
+    /// (both awaited when they are a Promise).
     pub async fn eval_js(&self, filename: &str, js_source: &str) -> Result<serde_json::Value> {
+        self.run_source(filename, js_source, None).await
+    }
+
+    async fn run_source(
+        &self,
+        filename: &str,
+        js_source: &str,
+        call: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let handle = tokio::runtime::Handle::current();
         let manifest = Arc::clone(&self.manifest);
         let deps = self.deps.clone();
         let config = self.config.clone();
         let code = js_source.to_owned();
+        let call = call.map(str::to_owned);
         let fname = filename.to_owned();
 
         let (result, pending_tools, pending_catalogs) = tokio::task::spawn_blocking(move || {
-            execute_in_qjs(&manifest, deps.as_ref(), &config, &fname, &code, &handle)
+            execute_in_qjs(
+                &manifest,
+                deps.as_ref(),
+                &config,
+                &fname,
+                &code,
+                call.as_deref(),
+                &handle,
+            )
         })
         .await
         .map_err(|err| PluginError::QuickJs(format!("sandbox thread panicked: {err}")))??;
@@ -434,7 +474,15 @@ impl PluginRuntime {
         let code = js_source.clone();
         let fname = filename.to_owned();
         let (_, pending_tools, pending_catalogs) = tokio::task::spawn_blocking(move || {
-            execute_in_qjs(&manifest, deps.as_ref(), &config, &fname, &code, &handle)
+            execute_in_qjs(
+                &manifest,
+                deps.as_ref(),
+                &config,
+                &fname,
+                &code,
+                None,
+                &handle,
+            )
         })
         .await
         .map_err(|err| PluginError::QuickJs(format!("sandbox thread panicked: {err}")))??;
@@ -547,8 +595,8 @@ impl PluginRuntime {
             .ok_or_else(|| PluginError::QuickJs("plugin source not loaded".to_owned()))?;
         let args_json = serde_json::to_string(&args)?;
         let tool_name_json = serde_json::to_string(tool_name)?;
-        let invocation = format!(
-            "{base_source}\n;(function(){{ const fn = globalThis.__bs_tool_handlers[{tool_name_json}]; if (typeof fn !== 'function') throw new Error('missing tool handler'); return fn({args_json}); }})();"
+        let call = format!(
+            "(function(){{ const fn = globalThis.__bs_tool_handlers[{tool_name_json}]; if (typeof fn !== 'function') throw new Error('missing tool handler'); return fn({args_json}); }})()"
         );
         let handle = tokio::runtime::Handle::current();
         let manifest = Arc::clone(&self.manifest);
@@ -569,7 +617,8 @@ impl PluginRuntime {
                 deps.as_ref(),
                 &config,
                 "tool_call.js",
-                &invocation,
+                &base_source,
+                Some(&call),
                 &handle,
             )
         })
@@ -586,8 +635,8 @@ impl PluginRuntime {
             .and_then(|g| g.clone())
             .ok_or_else(|| PluginError::QuickJs("plugin source not loaded".to_owned()))?;
         let cat_json = serde_json::to_string(catalog_id)?;
-        let invocation = format!(
-            "{base_source}\n;(function(){{ const fn = globalThis.__bs_catalog_handlers[{cat_json}]; if (typeof fn !== 'function') throw new Error('missing catalog handler'); return fn(); }})();"
+        let call = format!(
+            "(function(){{ const fn = globalThis.__bs_catalog_handlers[{cat_json}]; if (typeof fn !== 'function') throw new Error('missing catalog handler'); return fn(); }})()"
         );
         let handle = tokio::runtime::Handle::current();
         let manifest = Arc::clone(&self.manifest);
@@ -600,7 +649,8 @@ impl PluginRuntime {
                 deps.as_ref(),
                 &config,
                 "catalog_list.js",
-                &invocation,
+                &base_source,
+                Some(&call),
                 &handle,
             )
         })
@@ -714,6 +764,7 @@ fn execute_in_qjs(
     config: &PluginRuntimeConfig,
     filename: &str,
     js_source: &str,
+    call: Option<&str>,
     tokio_handle: &tokio::runtime::Handle,
 ) -> Result<(serde_json::Value, Vec<JsToolReg>, Vec<JsCatalogReg>)> {
     let minted: MintedLeases = Arc::default();
@@ -748,10 +799,30 @@ fn execute_in_qjs(
         budget: config.execution_budget,
         memory_limit_bytes: config.memory_limit_bytes,
     };
-    let is_module = looks_like_es_module(js_source);
+    let is_module = is_es_module(js_source);
+    // The caller's expression runs after the source, in the same scope. A script's result is
+    // its completion value. A module has none: its result is an export, read after the module
+    // has finished evaluating (the call's own export, else `default`).
+    let source = match (call, is_module) {
+        (None, _) => js_source.to_owned(),
+        (Some(call), false) => format!("{js_source}\n;({call});"),
+        (Some(call), true) => {
+            format!("{js_source}\n;export const {MODULE_CALL_EXPORT} = ({call});")
+        }
+    };
+    let module_result_export = if call.is_some() {
+        MODULE_CALL_EXPORT
+    } else {
+        "default"
+    };
 
-    // Run the source and keep its completion value (for a module: its evaluation Promise).
-    let completion: Result<Persistent<Value<'static>>> = ctx.with(|ctx| {
+    // Run the source and keep its completion value (for a module: its evaluation Promise, and
+    // its namespace).
+    type Completion = (
+        Persistent<Value<'static>>,
+        Option<Persistent<rquickjs::Object<'static>>>,
+    );
+    let completion: Result<Completion> = ctx.with(|ctx| {
         install_host_bindings(
             &ctx,
             manifest,
@@ -769,21 +840,44 @@ fn execute_in_qjs(
             .catch(&ctx)
             .map_err(|err| PluginError::QuickJs(format!("bootstrap failed: {err}")))?;
 
-        let value: Value<'_> = if is_module {
-            Module::evaluate(ctx.clone(), filename, js_source)
+        if is_module {
+            let (module, promise) = Module::declare(ctx.clone(), filename, source)
                 .catch(&ctx)
                 .map_err(|err| limits.classify(err))?
-                .into_value()
+                .eval()
+                .catch(&ctx)
+                .map_err(|err| limits.classify(err))?;
+            let namespace = module
+                .namespace()
+                .catch(&ctx)
+                .map_err(|err| limits.classify(err))?;
+            Ok((
+                Persistent::save(&ctx, promise.into_value()),
+                Some(Persistent::save(&ctx, namespace)),
+            ))
         } else {
-            ctx.eval(js_source)
+            let value: Value<'_> = ctx
+                .eval(source)
                 .catch(&ctx)
-                .map_err(|err| limits.classify(err))?
-        };
-        Ok(Persistent::save(&ctx, value))
+                .map_err(|err| limits.classify(err))?;
+            Ok((Persistent::save(&ctx, value), None))
+        }
     });
 
-    let result = completion.and_then(|completion| {
-        run_event_loop(&rt, &ctx, completion, &timers, deadline, &limits, config)
+    let result = completion.and_then(|(completion, namespace)| {
+        let value = run_event_loop(&rt, &ctx, completion, &timers, deadline, &limits, config)?;
+        let Some(namespace) = namespace else {
+            return Ok(value);
+        };
+        let export = ctx.with(|ctx| -> Result<Persistent<Value<'static>>> {
+            let value: Value<'_> = namespace
+                .restore(&ctx)
+                .and_then(|ns| ns.get(module_result_export))
+                .catch(&ctx)
+                .map_err(|err| limits.classify(err))?;
+            Ok(Persistent::save(&ctx, value))
+        })?;
+        run_event_loop(&rt, &ctx, export, &timers, deadline, &limits, config)
     });
 
     if timed_out.load(Ordering::Relaxed) {
@@ -792,12 +886,7 @@ fn execute_in_qjs(
         });
     }
 
-    let value = result?;
-    let value = if is_module {
-        serde_json::Value::Null
-    } else {
-        redact_placeholders(value, &minted)
-    };
+    let value = redact_placeholders(result?, &minted);
     let tools = pending_tools.lock().map(|g| g.clone()).unwrap_or_default();
     let catalogs = pending_catalogs
         .lock()
@@ -1328,14 +1417,21 @@ fn js_value_to_json<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<serde_json::
     }
 }
 
-fn looks_like_es_module(js: &str) -> bool {
-    js.lines().any(|line| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with("export ")
-            || trimmed.starts_with("export{")
-            || trimmed.starts_with("import ")
-            || trimmed.starts_with("import{")
-    })
+/// The export that holds the value of a caller's expression run after an ES module.
+const MODULE_CALL_EXPORT: &str = "__bs_call_result";
+
+/// Whether `js` is an ES module: it has `import` / `export` declarations or `import.meta`.
+///
+/// Decided by a JavaScript parser, so `import` or `export` inside a string, a template
+/// literal, a comment or a dynamic `import()` call does not count. For source that does not
+/// parse, the module syntax found before the error decides; QuickJS then reports the error.
+fn is_es_module(js: &str) -> bool {
+    let allocator = oxc::allocator::Allocator::default();
+    oxc::parser::Parser::new(&allocator, js, oxc::span::SourceType::unambiguous())
+        .parse()
+        .program
+        .source_type
+        .is_module()
 }
 
 /// Validates a staged or on-disk extension package directory (`T5.1`, `T5.5`):
@@ -1408,7 +1504,7 @@ async fn syntax_check_js(filename: &str, js_source: &str, timeout: Duration) -> 
         rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
         let ctx = Context::full(&rt).map_err(|err| PluginError::QuickJs(err.to_string()))?;
         ctx.with(|ctx| {
-            if looks_like_es_module(&code) {
+            if is_es_module(&code) {
                 Module::declare(ctx.clone(), fname, code)
                     .catch(&ctx)
                     .map_err(|err| PluginError::QuickJs(format!("syntax error: {err}")))?;
@@ -1628,6 +1724,95 @@ bs_register_tool(
         let items = reg.list_catalog_items("custom_checks").await?;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "chk_1");
+        Ok(())
+    }
+
+    #[test]
+    fn module_detection_uses_the_parser_not_line_prefixes() {
+        assert!(is_es_module("export const x = 1;"));
+        assert!(is_es_module("import { a } from 'b';\na;"));
+        assert!(is_es_module("export{ x };\nconst x = 1;"));
+        assert!(is_es_module("const u = import.meta.url;"));
+        // Module words inside strings, templates, comments and dynamic imports.
+        assert!(!is_es_module("const t = `\nexport const x = 1;\n`;\nt;"));
+        assert!(!is_es_module("const s = 'import x from \"y\"';"));
+        assert!(!is_es_module(
+            "// export default 1\n/*\nimport a from 'b';\n*/\n1;"
+        ));
+        assert!(!is_es_module("const p = import('x');"));
+        assert!(!is_es_module("const exported = 1; const important = 2;"));
+    }
+
+    #[tokio::test]
+    async fn script_with_module_words_in_a_template_keeps_its_result() -> Result<()> {
+        let deps = test_deps(None).await?;
+        let rt = PluginRuntime::new(sample_manifest()?, deps, PluginRuntimeConfig::default());
+        let out = rt
+            .eval_js(
+                "tpl.js",
+                "const help = `\nexport FOO=1\nimport this\n`;\n({ lines: help.split('\\n').length });",
+            )
+            .await?;
+        assert_eq!(out, serde_json::json!({ "lines": 4 }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn module_results_are_not_lost() -> Result<()> {
+        let reg = ExtensionRegistry::new();
+        let deps = test_deps(Some(reg.clone())).await?;
+        let rt = PluginRuntime::new(sample_manifest()?, deps, PluginRuntimeConfig::default());
+
+        // A module's result is its `default` export, awaited.
+        let out = rt
+            .eval_ts(
+                "mod.ts",
+                "export const n: number = 2;\nexport default Promise.resolve({ n: n * 3 });",
+            )
+            .await?;
+        assert_eq!(out, serde_json::json!({ "n": 6 }));
+
+        // A call after a module sees the module's own declarations.
+        let out = rt
+            .eval_ts_with_call(
+                "ext.ts",
+                "export function check(x: { n: number }): number { return x.n + 1; }",
+                "(typeof check === 'function') ? check({ n: 41 }) : null",
+            )
+            .await?;
+        assert_eq!(out, serde_json::json!(42));
+
+        // A plugin written as a module: its tool result comes back.
+        let plugin_ts = r#"
+export function pong(target: string): { pong: string } {
+    return { pong: target };
+}
+bs.registerTool("mod.ping", "Ping", { type: "object", properties: {} },
+    (args: { target: string }) => pong(args.target));
+"#;
+        rt.load("plugin.ts", plugin_ts).await?;
+        let principal = bs_mcp::McpSessionPrincipal {
+            node_id: bs_proto::NodeId::new("node_1"),
+            project_id: None,
+            bot_id: Some(bs_proto::BotId::new("bot_main")),
+            session_id: bs_proto::SessionId::new("sess_01j9x9a1b2c3d4e5f6g7h8j9k0"),
+            session_kind: bs_proto::SessionKind::Chat,
+            trigger_provenance: bs_proto::TriggerProvenance::UserInteractive,
+            subagent_id: None,
+        };
+        let tool = reg
+            .extra_tools()
+            .into_iter()
+            .find(|t| t.name.ends_with("mod.ping"))
+            .ok_or_else(|| anyhow::anyhow!("mod.ping not registered"))?;
+        let res = reg
+            .call_extra_tool(&principal, &tool.name, serde_json::json!({ "target": "m" }))
+            .await?;
+        let text = match &res.content[0] {
+            bs_mcp::McpContent::Text { text } => text,
+        };
+        let parsed: serde_json::Value = serde_json::from_str(text)?;
+        assert_eq!(parsed, serde_json::json!({ "pong": "m" }));
         Ok(())
     }
 
