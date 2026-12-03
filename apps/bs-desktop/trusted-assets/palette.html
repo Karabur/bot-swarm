@@ -84,25 +84,117 @@
       font-size: 12px;
     }
     .trust-notice[hidden] { display: none; }
+    .error {
+      margin: 0 0 10px;
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid #e05252;
+      color: #e05252;
+      font-size: 12px;
+      white-space: pre-wrap;
+    }
+    .error[hidden], #form[hidden], #results[hidden] { display: none; }
+    form { display: flex; flex-direction: column; gap: 8px; }
+    form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+    form label.check { flex-direction: row; align-items: center; gap: 6px; }
+    form input, form select, form textarea {
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      font: inherit;
+    }
+    form input[type="checkbox"] { width: auto; }
+    .form-title { font-weight: 600; }
+    .form-actions { display: flex; gap: 8px; justify-content: flex-end; }
+    button {
+      padding: 7px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      font: inherit;
+      cursor: pointer;
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button:disabled { opacity: 0.6; cursor: default; }
   </style>
 </head>
 <body>
   <div class="search-wrap">
-    <input id="query" type="text" autofocus placeholder="Search workflows, skins, or bots (Cmd+K)..." />
+    <input id="query" type="text" autofocus placeholder="Search workflows, skins, or bots (Cmd+K)... Esc closes" />
   </div>
   <p id="trust-notice" class="trust-notice" role="status" hidden></p>
-  <ul id="results"></ul>
+  <p id="error" class="error" role="alert" hidden></p>
+  <ul id="results" role="listbox" aria-label="Commands"></ul>
+  <form id="form" hidden></form>
 
   <script>
     const invoke = window.__TAURI__?.core?.invoke;
     let items = [];
     let selectedIdx = 0;
+    let busy = false;
+    let projects = [];
+    let bots = [];
+    /** Open parameter form, or null while the command list shows (review-3 U16). */
+    let openForm = null;
 
     function esc(s) {
       return String(s ?? "")
         .replaceAll("&", "&amp;")
         .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;");
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
+
+    function errorText(err) {
+      if (err instanceof Error) return err.message;
+      if (typeof err === "string") return err;
+      try {
+        return JSON.stringify(err);
+      } catch {
+        return String(err);
+      }
+    }
+
+    function showError(message) {
+      const box = document.getElementById("error");
+      box.textContent = message || "";
+      box.hidden = !message;
+    }
+
+    /** Hides the palette window and resets it for next time (Esc, or after an action). */
+    async function closePalette() {
+      openForm = null;
+      showError("");
+      document.getElementById("query").value = "";
+      selectedIdx = 0;
+      render();
+      if (invoke) {
+        try {
+          await invoke("palette_hide");
+        } catch (err) {
+          showError(`Could not close the palette: ${errorText(err)}`);
+        }
+      }
+    }
+
+    /** Runs an action; closes on success, shows the error and stays open on failure. */
+    async function run(action) {
+      if (busy) return;
+      busy = true;
+      showError("");
+      setFormBusy(true);
+      try {
+        await action();
+        busy = false;
+        await closePalette();
+      } catch (err) {
+        busy = false;
+        setFormBusy(false);
+        showError(errorText(err));
+      }
     }
 
     const TRUST_LABELS = {
@@ -123,12 +215,53 @@
       return parts.join(" · ");
     }
 
+    /** Launch fields of a catalog item: the catalog's schema, then the item's own inputs. */
+    function launchFields(cat, item) {
+      const byName = new Map();
+      for (const f of cat.descriptor?.launch_schema || []) byName.set(f.name, f);
+      for (const f of item.inputs || []) byName.set(f.name, f);
+      return [...byName.values()];
+    }
+
+    function defaultValue(f) {
+      if (f.default !== undefined && f.default !== null) return f.default;
+      if (f.kind === "boolean") return false;
+      if (f.kind === "file_list" || f.kind === "context_items") return [];
+      return "";
+    }
+
+    function isEmpty(v) {
+      return v === undefined || v === null || v === "" || (Array.isArray(v) && v.length === 0);
+    }
+
+    function launchWorkflow(cat, item) {
+      const fields = launchFields(cat, item);
+      const params = {};
+      for (const f of fields) {
+        const v = defaultValue(f);
+        if (!isEmpty(v)) params[f.name] = v;
+      }
+      // A required input without a default needs the user: ask instead of launching with {}.
+      if (fields.some((f) => f.required && isEmpty(params[f.name]))) {
+        openForm = { kind: "launch", cat, item, fields, values: { ...params } };
+        render();
+        return;
+      }
+      void run(() => invoke("catalog_launch", {
+        catalog_id: cat.descriptor.catalog_id,
+        item_id: item.id,
+        project_id: null,
+        bot_id: null,
+        params,
+      }));
+    }
+
     async function hydrate() {
       if (!invoke) return;
       const [catalogs, skins, snapshot, trust] = await Promise.all([
         invoke("catalog_list").catch(() => []),
         invoke("skin_list_available").catch(() => []),
-        invoke("world_get_snapshot").catch(() => ({ bots: [] })),
+        invoke("world_get_snapshot").catch(() => ({ bots: [], projects: [] })),
         invoke("skin_trust_status").catch(() => null),
       ]);
       // Why config saves from the main window now need approval (review-3 U13).
@@ -139,21 +272,20 @@
       } else {
         notice.hidden = true;
       }
+      projects = snapshot?.projects || [];
+      bots = snapshot?.bots || [];
 
       items = [];
       for (const cat of catalogs || []) {
         for (const item of cat.items || []) {
+          const needsInput = launchFields(cat, item).some(
+            (f) => f.required && isEmpty(defaultValue(f)),
+          );
           items.push({
             kind: "workflow",
             title: item.title,
-            subtitle: `${cat.title} · ${item.id}`,
-            action: () => invoke("catalog_launch", {
-              catalog_id: cat.descriptor.catalog_id,
-              item_id: item.id,
-              project_id: null,
-              bot_id: null,
-              params: {},
-            }),
+            subtitle: `${cat.descriptor?.title || cat.title || ""} · ${item.id}${needsInput ? " · needs input" : ""}`,
+            action: () => launchWorkflow(cat, item),
           });
         }
       }
@@ -162,24 +294,17 @@
           kind: "skin",
           title: `${skin.active ? "✓ " : ""}${skin.name || skin.id}`,
           subtitle: skinSubtitle(skin),
-          action: () => invoke("skin_activate", { skin_id: skin.id }),
+          action: () => run(() => invoke("skin_activate", { skin_id: skin.id })),
         });
       }
-      for (const bot of snapshot?.bots || []) {
+      for (const bot of bots) {
         items.push({
           kind: "bot",
           title: `Message ${bot.name}`,
           subtitle: `${bot.id} · ${bot.state}`,
-          action: async () => {
-            const msg = window.prompt(`Send message to ${bot.name}:`);
-            if (msg && msg.trim()) {
-              await invoke("chat_send_message", {
-                bot_id: bot.id,
-                project_id: bot.project_id || null,
-                session_id: null,
-                message: msg.trim(),
-              });
-            }
+          action: () => {
+            openForm = { kind: "message", bot, values: { body: "" } };
+            render();
           },
         });
       }
@@ -196,34 +321,178 @@
       );
     }
 
+    function fieldHtml(f, value) {
+      const name = esc(f.name);
+      const label = `${esc(f.label || f.name)}${f.required ? " *" : ""}`;
+      const hint = f.description ? ` <span class="sub">${esc(f.description)}</span>` : "";
+      if (f.kind === "boolean") {
+        return `<label class="check"><input type="checkbox" name="${name}" ${value ? "checked" : ""} /> ${label}${hint}</label>`;
+      }
+      let control;
+      if (f.kind === "select" || f.kind === "project" || f.kind === "bot") {
+        const opts = f.kind === "select"
+          ? (f.options || []).map((o) => ({ v: o, t: o }))
+          : (f.kind === "project" ? projects : bots).map((x) => ({ v: x.id, t: x.name || x.id }));
+        const blank = f.required ? "" : `<option value="">(none)</option>`;
+        control = `<select name="${name}">${blank}${opts.map((o) =>
+          `<option value="${esc(o.v)}" ${o.v === value ? "selected" : ""}>${esc(o.t)}</option>`).join("")}</select>`;
+      } else if (f.kind === "prompt") {
+        control = `<textarea name="${name}" rows="4">${esc(value)}</textarea>`;
+      } else if (f.kind === "number") {
+        control = `<input type="number" step="any" name="${name}" value="${esc(value)}" />`;
+      } else if (f.kind === "file_list" || f.kind === "context_items") {
+        const text = Array.isArray(value) ? value.join("\n") : String(value ?? "");
+        control = `<textarea name="${name}" rows="3" placeholder="One per line">${esc(text)}</textarea>`;
+      } else {
+        control = `<input type="text" name="${name}" value="${esc(value)}" />`;
+      }
+      return `<label>${label}${hint}${control}</label>`;
+    }
+
+    function readForm(form) {
+      const values = {};
+      for (const f of openForm.fields) {
+        const input = form.elements.namedItem(f.name);
+        if (!input) continue;
+        if (f.kind === "boolean") values[f.name] = input.checked;
+        else if (f.kind === "number") values[f.name] = input.value === "" ? "" : Number(input.value);
+        else if (f.kind === "file_list" || f.kind === "context_items") {
+          values[f.name] = input.value.split("\n").map((x) => x.trim()).filter(Boolean);
+        } else values[f.name] = input.value;
+      }
+      return values;
+    }
+
+    function setFormBusy(on) {
+      for (const b of document.querySelectorAll("#form button")) b.disabled = on;
+    }
+
+    function renderForm() {
+      const form = document.getElementById("form");
+      if (openForm.kind === "message") {
+        form.innerHTML = `
+          <div class="form-title">Message ${esc(openForm.bot.name)}</div>
+          <label>Message<textarea name="body" rows="4" required></textarea></label>
+          <div class="form-actions">
+            <button type="button" data-action="back">Back</button>
+            <button type="submit" class="primary" data-action="submit">Send</button>
+          </div>`;
+      } else {
+        form.innerHTML = `
+          <div class="form-title">${esc(openForm.item.title)}</div>
+          ${openForm.fields.map((f) => fieldHtml(f, openForm.values[f.name])).join("")}
+          <div class="form-actions">
+            <button type="button" data-action="back">Back</button>
+            <button type="submit" class="primary" data-action="submit">Launch</button>
+          </div>`;
+      }
+      form.querySelector('[data-action="back"]').addEventListener("click", () => {
+        openForm = null;
+        showError("");
+        render();
+      });
+      const first = form.querySelector("textarea, input, select");
+      if (first) first.focus();
+    }
+
+    function submitForm() {
+      const form = document.getElementById("form");
+      if (!openForm) return;
+      if (openForm.kind === "message") {
+        const body = form.elements.namedItem("body").value.trim();
+        if (!body) {
+          showError("Type a message first.");
+          return;
+        }
+        const bot = openForm.bot;
+        void run(() => invoke("chat_send_message", {
+          bot_id: bot.id,
+          project_id: bot.project_id || null,
+          session_id: null,
+          body,
+        }));
+        return;
+      }
+      const values = readForm(form);
+      const missing = openForm.fields.find((f) => f.required && isEmpty(values[f.name]));
+      if (missing) {
+        showError(`"${missing.label || missing.name}" is required.`);
+        return;
+      }
+      const params = {};
+      for (const [k, v] of Object.entries(values)) if (!isEmpty(v)) params[k] = v;
+      const { cat, item } = openForm;
+      void run(() => invoke("catalog_launch", {
+        catalog_id: cat.descriptor.catalog_id,
+        item_id: item.id,
+        project_id: null,
+        bot_id: null,
+        params,
+      }));
+    }
+
     function render() {
+      const ul = document.getElementById("results");
+      const form = document.getElementById("form");
+      if (openForm) {
+        ul.hidden = true;
+        form.hidden = false;
+        renderForm();
+        return;
+      }
+      form.hidden = true;
+      form.innerHTML = "";
+      ul.hidden = false;
       const list = filtered();
       if (selectedIdx >= list.length) selectedIdx = Math.max(0, list.length - 1);
-      const ul = document.getElementById("results");
       if (list.length === 0) {
         ul.innerHTML = `<li class="sub">No matching commands</li>`;
         return;
       }
       ul.innerHTML = list.map((it, idx) => `
-        <li class="${idx === selectedIdx ? "selected" : ""}" data-idx="${idx}">
+        <li class="${idx === selectedIdx ? "selected" : ""}" data-idx="${idx}" role="option" aria-selected="${idx === selectedIdx}">
           <div><span class="kind">${esc(it.kind)}</span>${esc(it.title)}</div>
           <div class="sub">${esc(it.subtitle)}</div>
         </li>
       `).join("");
 
       for (const li of ul.querySelectorAll("li[data-idx]")) {
-        li.addEventListener("click", async () => {
+        li.addEventListener("click", () => {
           const idx = Number(li.getAttribute("data-idx"));
-          await list[idx]?.action();
+          list[idx]?.action();
         });
       }
     }
 
+    document.getElementById("form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      submitForm();
+    });
     document.getElementById("query").addEventListener("input", () => {
       selectedIdx = 0;
       render();
     });
-    window.addEventListener("keydown", async (ev) => {
+    function onKeydown(ev) {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        if (openForm) {
+          openForm = null;
+          showError("");
+          render();
+          document.getElementById("query").focus();
+        } else {
+          void closePalette();
+        }
+        return;
+      }
+      if (openForm) {
+        // Cmd/Ctrl+Enter submits from a textarea.
+        if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
+          ev.preventDefault();
+          submitForm();
+        }
+        return;
+      }
       const list = filtered();
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
@@ -235,9 +504,22 @@
         render();
       } else if (ev.key === "Enter" && list[selectedIdx]) {
         ev.preventDefault();
-        await list[selectedIdx].action();
+        list[selectedIdx].action();
       }
-    });
+    }
+    // The window is hidden, not closed: refresh the lists each time it comes back.
+    function onFocus() {
+      if (!openForm && !busy) void hydrate();
+    }
+    // A reloaded page replaces its handlers instead of stacking them.
+    const prev = window.__bsPaletteHandlers;
+    if (prev) {
+      window.removeEventListener("keydown", prev.onKeydown);
+      window.removeEventListener("focus", prev.onFocus);
+    }
+    window.__bsPaletteHandlers = { onKeydown, onFocus };
+    window.addEventListener("keydown", onKeydown);
+    window.addEventListener("focus", onFocus);
 
     hydrate();
   </script>

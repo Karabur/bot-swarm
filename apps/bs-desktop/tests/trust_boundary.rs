@@ -11,9 +11,9 @@ use bs_desktop::ipc_commands::{
     config_trust_resolve_impl, desktop_workflow_dirs, package_export_zip_as,
     package_graduate_override_as, package_import_git_as, package_import_zip_as,
     package_rollback_as, plugin_save_settings_as, project_save_manifest_as,
-    require_main_skin_window, skin_activate_impl, skin_list_available_impl, skin_trust_status_impl,
-    AuditLogQueryInput, ConfigTrustDecisionInput, ConfigTrustKind, IpcCaller, PackageImportOutcome,
-    PackageImportSource, SkinTrust, WORKFLOWS_CATALOG_ID,
+    require_main_skin_window, require_window_label, skin_activate_impl, skin_list_available_impl,
+    skin_trust_status_impl, AuditLogQueryInput, ConfigTrustDecisionInput, ConfigTrustKind,
+    IpcCaller, PackageImportOutcome, PackageImportSource, SkinTrust, WORKFLOWS_CATALOG_ID,
 };
 use bs_desktop::state::{AckTestExecutor, DesktopHostState, DEFAULT_SKIN_ID};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
@@ -118,6 +118,9 @@ fn window_controls_are_limited_to_the_main_skin_window() {
             "{label} must be refused"
         );
     }
+    // Only the palette may hide itself (review-3 U16).
+    assert!(require_window_label("core-palette", "core-palette").is_ok());
+    assert!(require_window_label("main-skin", "core-palette").is_err());
 }
 
 #[tokio::test]

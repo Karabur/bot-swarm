@@ -363,6 +363,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::providers_sign_out,
             ipc_commands::providers_open_url,
             ipc_commands::providers_open_window,
+            ipc_commands::palette_hide,
             settings_commands::settings_open_window,
             settings_commands::sandbox_settings_get,
             settings_commands::sandbox_deny_add,

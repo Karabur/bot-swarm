@@ -525,6 +525,11 @@
       "file": "upstream_pr_commands.rs",
       "returns": "Result<UpstreamPrStatus>"
     },
+    "palette_hide": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
     "plugin_get_settings": {
       "args": {
         "plugin_id": {

@@ -8,7 +8,7 @@ use crate::trusted_ui::approval_window::{
 use crate::trusted_ui::providers_window::{open_or_focus_providers_window, providers_window_sink};
 use crate::trusted_ui::touchid_macos::{requires_biometric_confirmation, BiometricOutcome};
 use crate::trusted_ui::{
-    is_trusted_window_label, TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_AUDIT,
+    is_trusted_window_label, TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_AUDIT, TRUSTED_WINDOW_PALETTE,
     TRUSTED_WINDOW_PROVIDERS,
 };
 use crate::window_manager::open_or_recreate_main_skin_window;
@@ -3205,7 +3205,21 @@ pub async fn skin_set_hit_regions(
 
 /// Refuses a window-control command from anything but the main skin window (review-3 U11).
 pub fn require_main_skin_window(label: &str) -> Result<()> {
-    if label == MAIN_SKIN_WINDOW_LABEL {
+    require_window_label(label, MAIN_SKIN_WINDOW_LABEL)
+}
+
+/// Hides the Command Palette when it asks (Escape, or after an action ran). Only the palette
+/// window itself may call it (review-3 U16); the tray or the shortcut shows it again.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn palette_hide(window: WebviewWindow) -> Result<()> {
+    require_window_label(window.label(), TRUSTED_WINDOW_PALETTE)?;
+    window.hide()?;
+    Ok(())
+}
+
+/// Refuses a command meant for one window when another window calls it.
+pub fn require_window_label(label: &str, expected: &str) -> Result<()> {
+    if label == expected {
         Ok(())
     } else {
         Err(DesktopError::UntrustedWindowCaller {
