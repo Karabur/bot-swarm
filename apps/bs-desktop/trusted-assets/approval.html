@@ -494,7 +494,7 @@
       }
       card.appendChild(meta);
       const hint = el("div", null, "This is published on GitHub under your account. Everything below is "
-        + "exactly what is sent; secrets, keys, e-mail addresses and home paths were replaced.");
+        + "exactly what is sent; secrets, keys, tokens, passwords, e-mail addresses and home paths were replaced.");
       hint.style.cssText = "font-size:12px;color:var(--muted);margin-bottom:6px;";
       card.appendChild(hint);
       card.appendChild(el("pre", "config", req.body));
