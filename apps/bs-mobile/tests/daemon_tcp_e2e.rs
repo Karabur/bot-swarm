@@ -18,6 +18,7 @@ use bs_mobile::mobile_identity::{
     DeterministicBiometricGate, FileProtectedKeyStore, MobileAdminIdentity,
 };
 use bs_mobile::peer_client::MobilePeerClient;
+use bs_plugins::{CatalogItem, CatalogSpec};
 use bs_proto::{
     BotId, NodeId, ProjectId, ProjectManifest, RemoteSessionControlAction, SessionId, SessionState,
 };
@@ -351,6 +352,67 @@ async fn shipped_daemon_listener_serves_mobile_pairing_ws_rpc_tasks_and_merges()
         .await?
         .trim()
         .is_empty());
+
+    // 8. Catalog launch (review-3 R20): a non-workflow catalog item runs a real turn in its own
+    // worktree, with its seed persisted, and finishes; no phantom `Acting` session.
+    runtime.extension_registry().register_catalog(CatalogSpec {
+        catalog_id: "chores".to_owned(),
+        plugin_id: "chores-plugin".to_owned(),
+        title: "Chores".to_owned(),
+        icon: None,
+        launch_schema: Vec::new(),
+        list_items_fn: Arc::new(|| {
+            Box::pin(async {
+                Ok(vec![CatalogItem {
+                    id: "notes".to_owned(),
+                    title: "Write notes".to_owned(),
+                    description: None,
+                    metadata: serde_json::Value::Null,
+                    inputs: Vec::new(),
+                }])
+            })
+        }),
+    })?;
+    let (catalog_session, run_id) = client
+        .launch_catalog_item(
+            &node_id,
+            "chores".to_owned(),
+            "notes".to_owned(),
+            Some(proj_id.clone()),
+            Some(BotId::new("bot_main")),
+            serde_json::json!({
+                "prompt": "write notes.txt\nfrom the catalog\n",
+                "isolate_worktree": true
+            }),
+        )
+        .await?;
+    assert!(run_id.is_none());
+    let catalog_turn = next_turn(&mut turn_rx).await?;
+    assert_eq!(catalog_turn.session_id, catalog_session);
+    assert!(catalog_turn.prompt.starts_with("write notes.txt"));
+    let catalog_wt = catalog_turn
+        .worktree_path
+        .context("an isolated catalog task runs in a worktree")?;
+    assert!(catalog_wt.starts_with(headless_dir.path().join("worktrees")));
+    wait_for_session_state(&client, &catalog_session, SessionState::Completed).await?;
+    let events = runtime
+        .db()
+        .sessions()
+        .list_session_events(&catalog_session, None, None)
+        .await?;
+    assert!(events.iter().any(|e| e.role == "task_seed"));
+    let record = runtime
+        .db()
+        .sessions()
+        .get_session(&catalog_session)
+        .await?
+        .context("catalog session row")?;
+    assert_eq!(record.title, "Write notes");
+    assert_eq!(
+        record.worktree_path.as_deref(),
+        Some(catalog_wt.to_string_lossy().as_ref())
+    );
+    assert!(record.worktree_branch.is_some());
 
     client.disconnect_node(&node_id).await;
     runtime.shutdown_token().cancel();

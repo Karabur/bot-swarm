@@ -20,20 +20,17 @@ use bs_federation::{
 };
 use bs_plugins::{register_workflows_catalog, ExtensionRegistry, OverlayResolver};
 use bs_proto::{
-    ActivityKind, BotId, FlowEdge, FlowKind, NodeId, PolicyCheckContext, PolicyGate, ProjectId,
+    BotId, FlowEdge, FlowKind, NodeId, PolicyCheckContext, PolicyGate, ProjectId,
     RemoteCatalogDescriptor, RemoteCatalogItem, RemoteCatalogWithItems, RemoteNodeStatus,
     RemotePendingApprovalsBundle, RemotePendingChangeRequest, RemoteSessionControlAction,
-    SessionId, SessionKind, SessionState, TriggerProvenance, VaultLockState, WorkflowRunId,
-    WorldSession,
+    SessionId, SessionKind, SessionState, TriggerProvenance, VaultLockState,
 };
 use bs_runtime::{
     AgentRuntime, ApiHarnessDeps, ConfigTrustMonitor, ProjectContext, ProjectRegistrar,
     ProviderAuth, ProviderAuthConfig, RuntimeConfig, RuntimeDeps, SandboxChoice, ScrubberProvider,
 };
 use bs_sandbox::{MergeOutcome, WorktreeError, WorktreeManager};
-use bs_storage::{
-    AppPaths, ChangeRequestStatus, ProjectRecord, SessionRecord, StorageDb, StoredTrustStatus,
-};
+use bs_storage::{AppPaths, ChangeRequestStatus, ProjectRecord, StorageDb, StoredTrustStatus};
 use bs_vault::{
     EncryptedFileVault, ReqwestTransport, ScrubberSource, SecretLeaseManager, SecretStore,
     TrackedSecretStore, VaultHttpClient,
@@ -1156,7 +1153,6 @@ impl HeadlessNodeRuntime {
                 bot_id,
                 params,
             } => {
-                let now_u64 = now_ms.max(0) as u64;
                 if catalog_id == bs_runtime::workflows::WORKFLOWS_CATALOG_ID {
                     let started = self
                         .launch_workflow(item_id, project_id, bot_id, params)
@@ -1166,100 +1162,12 @@ impl HeadlessNodeRuntime {
                         workflow_run_id: Some(started.run_id),
                     }));
                 }
-                let (title, dag_steps) = {
-                    let items = self
-                        .extension_registry
-                        .list_catalog_items(&catalog_id)
-                        .await
-                        .map_err(|err| anyhow::anyhow!("catalog `{catalog_id}` error: {err}"))?;
-                    let item = items
-                        .into_iter()
-                        .find(|i| i.id == item_id)
-                        .with_context(|| {
-                            format!("catalog item `{item_id}` not found in `{catalog_id}`")
-                        })?;
-                    (item.title, Vec::new())
-                };
-
-                let resolved_project_id = project_id.or_else(|| {
-                    params
-                        .get("project_id")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(ProjectId::new)
-                });
-                let resolved_bot_id = bot_id.or_else(|| {
-                    params
-                        .get("bot_id")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(BotId::new)
-                });
-                let use_worktree = params
-                    .get("isolate_worktree")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                let session_id = SessionId::new_ulid();
-                let workflow_run_id: Option<WorkflowRunId> = None;
-                let worktree_branch = if use_worktree {
-                    Some(format!("task/{}", session_id.as_str()))
-                } else {
-                    None
-                };
-
-                self.db
-                    .sessions()
-                    .upsert_session(&SessionRecord {
-                        session_id: session_id.clone(),
-                        project_id: resolved_project_id.clone(),
-                        bot_id: resolved_bot_id.clone(),
-                        kind: SessionKind::Task,
-                        channel_key: None,
-                        origin_session_id: None,
-                        title: title.clone(),
-                        state: SessionState::Acting,
-                        worktree_path: None,
-                        worktree_branch: worktree_branch.clone(),
-                        trigger_provenance: None,
-                        created_at_ms: now_ms,
-                        updated_at_ms: now_ms,
-                    })
+                let session_id = self
+                    .launch_catalog_task(catalog_id, item_id, project_id, bot_id, params)
                     .await?;
-
-                self.world_hub.upsert_session(WorldSession {
-                    id: session_id.clone(),
-                    kind: SessionKind::Task,
-                    node_id: self.identity.peer_id().clone(),
-                    project_id: resolved_project_id,
-                    bot_id: resolved_bot_id.clone(),
-                    origin_session_id: None,
-                    title: title.clone(),
-                    state: SessionState::Acting,
-                    activity: ActivityKind::Thinking,
-                    worktree_branch,
-                    progress: Some(0.0),
-                    complexity: None,
-                    dag_steps,
-                    token_usage: None,
-                    created_at_ms: now_u64,
-                    updated_at_ms: now_u64,
-                });
-
-                self.world_hub.emit_flow(FlowEdge {
-                    id: format!("flow_{}", Ulid::new().to_string().to_lowercase()),
-                    timestamp_ms: now_u64,
-                    from_id: self.identity.peer_id().as_str().to_owned(),
-                    to_id: resolved_bot_id
-                        .map(|b| b.into_inner())
-                        .unwrap_or_else(|| session_id.as_str().to_owned()),
-                    kind: FlowKind::TaskSpawned,
-                    summary: title,
-                });
-
                 Ok(Some(PeerRpcMessage::CatalogLaunchResp {
                     session_id,
-                    workflow_run_id,
+                    workflow_run_id: None,
                 }))
             }
             PeerRpcMessage::ContextSearchReq {
@@ -1296,6 +1204,84 @@ impl HeadlessNodeRuntime {
                 Ok(None)
             }
         }
+    }
+
+    /// Launches an item of a non-workflow catalog as a `task` session, the same way the desktop
+    /// does: through [`SessionScheduler::start_background_session`], so the seed is persisted
+    /// and a real turn runs on the Bot's lane.
+    ///
+    /// `params.prompt` is the task's prompt and the whole `params` its brief. With
+    /// `params.isolate_worktree`, the task gets a worktree of its project's repository, or the
+    /// launch fails.
+    async fn launch_catalog_task(
+        &self,
+        catalog_id: String,
+        item_id: String,
+        project_id: Option<ProjectId>,
+        bot_id: Option<BotId>,
+        params: serde_json::Value,
+    ) -> Result<SessionId> {
+        let items = self
+            .extension_registry
+            .list_catalog_items(&catalog_id)
+            .await
+            .map_err(|err| anyhow::anyhow!("catalog `{catalog_id}` error: {err}"))?;
+        let item = items
+            .into_iter()
+            .find(|i| i.id == item_id)
+            .with_context(|| format!("catalog item `{item_id}` not found in `{catalog_id}`"))?;
+
+        let param_str = |key: &str| {
+            params
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        let project_id = project_id.or_else(|| param_str("project_id").map(ProjectId::new));
+        let bot_id = bot_id.or_else(|| param_str("bot_id").map(BotId::new));
+        let isolate_worktree = params
+            .get("isolate_worktree")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if isolate_worktree {
+            let pid = project_id
+                .as_ref()
+                .context("isolate_worktree requires a project_id")?;
+            self.register_project_for_worktrees(pid).await?;
+        }
+        let prompt = param_str("prompt")
+            .unwrap_or_else(|| format!("Run catalog `{catalog_id}` item `{item_id}`"));
+        let distilled_brief = (!params.is_null()).then(|| params.to_string());
+
+        let session_id = self
+            .session_scheduler
+            .start_background_session(BackgroundSessionRequest {
+                project_id,
+                bot_id: bot_id.clone(),
+                kind: SessionKind::Task,
+                title: item.title.clone(),
+                prompt,
+                distilled_brief,
+                context_refs: Vec::new(),
+                workflow_id: None,
+                isolate_worktree,
+                trigger_provenance: Some(TriggerProvenance::UserInteractive),
+            })
+            .await?;
+
+        self.world_hub.emit_flow(FlowEdge {
+            id: format!("flow_{}", Ulid::new().to_string().to_lowercase()),
+            timestamp_ms: current_unix_ms().max(0) as u64,
+            from_id: self.identity.peer_id().as_str().to_owned(),
+            to_id: bot_id
+                .map(|b| b.into_inner())
+                .unwrap_or_else(|| session_id.as_str().to_owned()),
+            kind: FlowKind::TaskSpawned,
+            summary: item.title,
+        });
+        info!(session_id = %session_id, %catalog_id, %item_id, isolate_worktree, "launched catalog task session");
+        Ok(session_id)
     }
 
     /// Starts a real workflow run (`T5.3`) for a remote catalog launch. The `workflows`
