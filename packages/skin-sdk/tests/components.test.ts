@@ -968,4 +968,89 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     expect(chat.shadowRoot?.querySelectorAll(".bs-msg").length).toBe(2);
     store.disconnect();
   });
+
+  it("keeps a separate session and transcript per bot and project in <bs-chat-pane> (review-3 U4)", async () => {
+    let n = 0;
+    transport.onInvoke("chat_send_message", (args) => ({
+      session_id: `sess_${String(args?.bot_id)}_${++n}`,
+      output_text: "",
+      summary: "",
+      final_state: "queued",
+    }));
+    const chat = new BsChatPane();
+    chat.store = store;
+    chat.client = client;
+    chat.mode = "dm";
+    chat.projectId = "proj_acme";
+    chat.botId = "bot_main";
+    document.body.appendChild(chat);
+
+    const send = async (text: string): Promise<void> => {
+      const input = chat.shadowRoot?.querySelector<HTMLTextAreaElement>(
+        '[data-field="chat-input"]',
+      );
+      if (!input) throw new Error("missing input");
+      input.value = text;
+      input.dispatchEvent(new Event("input"));
+      await chat.sendCurrentDraft();
+    };
+    const sendArgs = (): Record<string, unknown> | undefined =>
+      transport.calls.filter((c) => c.cmd === "chat_send_message").at(-1)?.args;
+
+    await send("Secret for main");
+    expect(chat.sessionId).toBe("sess_bot_main_1");
+    expect(chat.shadowRoot?.textContent).toContain("Secret for main");
+
+    // Switching Bot shows an empty transcript and starts a new session.
+    chat.botId = "bot_reviewer";
+    expect(chat.sessionId).toBeUndefined();
+    expect(chat.messages).toEqual([]);
+    expect(chat.shadowRoot?.textContent).not.toContain("Secret for main");
+    await send("Hi reviewer");
+    expect(sendArgs()).toMatchObject({ bot_id: "bot_reviewer", session_id: null });
+    expect(chat.sessionId).toBe("sess_bot_reviewer_2");
+
+    // Switching Project does the same for the same Bot.
+    chat.projectId = "proj_other";
+    expect(chat.sessionId).toBeUndefined();
+    expect(chat.messages).toEqual([]);
+
+    // Coming back restores the first conversation and continues its session.
+    chat.projectId = "proj_acme";
+    chat.botId = "bot_main";
+    expect(chat.sessionId).toBe("sess_bot_main_1");
+    expect(chat.shadowRoot?.textContent).toContain("Secret for main");
+    await send("More for main");
+    expect(sendArgs()).toMatchObject({ bot_id: "bot_main", session_id: "sess_bot_main_1" });
+  });
+
+  it("files a reply under the conversation it was sent from when the bot changes mid-send", async () => {
+    let release: (v: unknown) => void = () => {};
+    transport.onInvoke(
+      "chat_send_message",
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const chat = new BsChatPane();
+    chat.store = store;
+    chat.client = client;
+    chat.projectId = "proj_acme";
+    chat.botId = "bot_main";
+    document.body.appendChild(chat);
+    const input = chat.shadowRoot?.querySelector<HTMLTextAreaElement>(
+      '[data-field="chat-input"]',
+    );
+    if (!input) throw new Error("missing input");
+    input.value = "Slow message";
+    input.dispatchEvent(new Event("input"));
+    const pending = chat.sendCurrentDraft();
+    chat.botId = "bot_reviewer";
+    release({ session_id: "sess_main_late", output_text: "", summary: "", final_state: "queued" });
+    await pending;
+    expect(chat.sessionId).toBeUndefined();
+    chat.botId = "bot_main";
+    expect(chat.sessionId).toBe("sess_main_late");
+  });
 });

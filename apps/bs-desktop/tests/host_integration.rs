@@ -246,6 +246,76 @@ async fn biometric_denial_blocks_high_risk_exec_approval() -> Result<()> {
     Ok(())
 }
 
+/// A chat pane that switched Bots must not send into the previous Bot's session (review-3 U4).
+#[tokio::test]
+async fn chat_send_rejects_a_session_of_another_bot_or_project() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::new(tmp.path());
+    let sdk_dir = tmp.path().join("sdk-dist");
+    fs::create_dir_all(&sdk_dir)?;
+    let state = DesktopHostState::init_with_deps(
+        paths,
+        sdk_dir,
+        Arc::new(AckTestExecutor),
+        Arc::new(MockBiometricVerifier::allow()),
+    )
+    .await?;
+
+    let first = chat_send_message_impl(
+        &state,
+        Some("bot_a".to_owned()),
+        Some("proj_x".to_owned()),
+        None,
+        "Hello A".to_owned(),
+    )
+    .await?;
+    let session = first.session_id.to_string();
+
+    // The same Bot and Project may continue the session.
+    let again = chat_send_message_impl(
+        &state,
+        Some("bot_a".to_owned()),
+        Some("proj_x".to_owned()),
+        Some(session.clone()),
+        "Still A".to_owned(),
+    )
+    .await?;
+    assert_eq!(again.session_id, first.session_id);
+
+    for (bot, project) in [
+        (Some("bot_b"), Some("proj_x")),
+        (Some("bot_a"), Some("proj_y")),
+        (Some("bot_a"), None),
+        (None, Some("proj_y")),
+    ] {
+        let err = chat_send_message_impl(
+            &state,
+            bot.map(str::to_owned),
+            project.map(str::to_owned),
+            Some(session.clone()),
+            "Wrong target".to_owned(),
+        )
+        .await
+        .expect_err("a session of another bot or project must be rejected");
+        assert!(
+            matches!(err, DesktopError::InvalidArgument(_)),
+            "{bot:?}/{project:?}: {err:?}"
+        );
+    }
+
+    let err = chat_send_message_impl(
+        &state,
+        Some("bot_a".to_owned()),
+        Some("proj_x".to_owned()),
+        Some("sess_missing".to_owned()),
+        "Nobody".to_owned(),
+    )
+    .await
+    .expect_err("an unknown session must be rejected");
+    assert!(matches!(err, DesktopError::InvalidArgument(_)));
+    Ok(())
+}
+
 #[tokio::test]
 async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() -> Result<()> {
     let tmp = TempDir::new()?;

@@ -320,6 +320,12 @@ const EXTRA_CSS = `
 
 export type ChatMode = "dm" | "group";
 
+/** The session and transcript of one conversation (one Bot DM or one group channel). */
+interface Conversation {
+  sessionId?: SessionId;
+  messages: ChatMessage[];
+}
+
 /** `<bs-chat-pane>` — full-height minimalist conversation & command bar with 1-keystroke task spin-off. */
 export class BsChatPane extends BsElement {
   static readonly tagName = "bs-chat-pane";
@@ -327,9 +333,15 @@ export class BsChatPane extends BsElement {
   private _mode: ChatMode = "dm";
   private _botId?: BotId;
   private _projectId?: ProjectId;
-  private _sessionId?: SessionId;
   private _channelId = "workspace";
-  private _messages: ChatMessage[] = [];
+  /**
+   * Conversations keyed by mode, Project and Bot (or channel). Switching Bot or Project swaps
+   * the session and transcript, so Bot A's messages never show or send under Bot B
+   * (review-3 U4).
+   */
+  private conversations = new Map<string, Conversation>();
+  private conv: Conversation = { messages: [] };
+  private convKey = this.conversationKey();
   private draft = "";
   private mentionPrefix: string | null = null;
   private sending = false;
@@ -345,7 +357,7 @@ export class BsChatPane extends BsElement {
 
   set mode(val: ChatMode) {
     this._mode = val;
-    this.render();
+    this.switchConversation();
   }
 
   get botId(): BotId | undefined {
@@ -354,7 +366,7 @@ export class BsChatPane extends BsElement {
 
   set botId(val: BotId | undefined) {
     this._botId = val;
-    this.render();
+    this.switchConversation();
   }
 
   get projectId(): ProjectId | undefined {
@@ -363,15 +375,15 @@ export class BsChatPane extends BsElement {
 
   set projectId(val: ProjectId | undefined) {
     this._projectId = val;
-    this.render();
+    this.switchConversation();
   }
 
   get sessionId(): SessionId | undefined {
-    return this._sessionId;
+    return this.conv.sessionId;
   }
 
   set sessionId(val: SessionId | undefined) {
-    this._sessionId = val;
+    this.conv.sessionId = val;
     this.render();
   }
 
@@ -381,15 +393,34 @@ export class BsChatPane extends BsElement {
 
   set channelId(val: string) {
     this._channelId = val;
-    this.render();
+    this.switchConversation();
   }
 
   get messages(): ChatMessage[] {
-    return [...this._messages];
+    return [...this.conv.messages];
   }
 
   set messages(val: ChatMessage[]) {
-    this._messages = [...val];
+    this.conv.messages = [...val];
+    this.render();
+  }
+
+  private conversationKey(): string {
+    const target = this._mode === "group" ? `#${this._channelId}` : (this._botId ?? "");
+    return JSON.stringify([this._mode, this._projectId ?? null, target]);
+  }
+
+  /** Swaps in the conversation of the current mode, Project and Bot (or channel). */
+  private switchConversation(): void {
+    const key = this.conversationKey();
+    if (key !== this.convKey) {
+      this.conversations.set(this.convKey, this.conv);
+      this.convKey = key;
+      this.conv = this.conversations.get(key) ?? { messages: [] };
+      this.conversations.set(key, this.conv);
+      this.errorMsg = null;
+      this.mentionPrefix = null;
+    }
     this.render();
   }
 
@@ -400,7 +431,7 @@ export class BsChatPane extends BsElement {
   }
 
   addMessage(msg: ChatMessage): void {
-    this._messages = [...this._messages, msg];
+    this.conv.messages = [...this.conv.messages, msg];
     this.render();
   }
 
@@ -411,12 +442,13 @@ export class BsChatPane extends BsElement {
   }
 
   private syncStreamingTurns(): void {
-    if (this._mode !== "dm" || !this._sessionId) return;
-    const turns = this.store.getSessionTurns(this._sessionId);
+    const sessionId = this.conv.sessionId;
+    if (this._mode !== "dm" || !sessionId) return;
+    const turns = this.store.getSessionTurns(sessionId);
     if (turns.length === 0) return;
     const botName = this.resolveActiveBot()?.name ?? this._botId ?? "Bot";
     let changed = false;
-    const next = [...this._messages];
+    const next = [...this.conv.messages];
     for (const turn of turns) {
       const msgId = `turn_${turn.turn_id}`;
       const failed = turn.final_state === "failed" || turn.final_state === "cancelled";
@@ -446,7 +478,7 @@ export class BsChatPane extends BsElement {
       }
     }
     if (changed) {
-      this._messages = next;
+      this.conv.messages = next;
     }
   }
 
@@ -523,7 +555,10 @@ export class BsChatPane extends BsElement {
       body,
       created_at_ms: Date.now(),
     };
-    this._messages = [...this._messages, optimistic];
+    // The reply belongs to the conversation the message was sent from, even if the user
+    // switches Bot or Project before the host answers.
+    const conv = this.conv;
+    conv.messages = [...conv.messages, optimistic];
     this.draft = "";
     this.render();
 
@@ -540,16 +575,16 @@ export class BsChatPane extends BsElement {
         const res = await this.client.chat_send_message({
           bot_id: targetBot,
           project_id: this._projectId ?? null,
-          session_id: this._sessionId ?? null,
+          session_id: conv.sessionId ?? null,
           body,
         });
-        this._sessionId = res.session_id;
+        conv.sessionId = res.session_id;
         // Replies normally stream in as `session_output_delta` / `session_turn_finished`
         // World deltas (rendered via `onStoreUpdate`); older hosts may still return `reply`.
         if (res.reply) {
-          this._messages = [...this._messages, res.reply];
+          conv.messages = [...conv.messages, res.reply];
         }
-        this.syncStreamingTurns();
+        if (conv === this.conv) this.syncStreamingTurns();
       }
       this.emitEvent("bs-message-sent", { body, mode: this._mode });
     } catch (err) {
@@ -573,7 +608,7 @@ export class BsChatPane extends BsElement {
       const res = await this.client.session_spawn_task({
         bot_id: this._botId ?? this.store.getBots(this._projectId)[0]?.id ?? "bot_main",
         project_id: this._projectId ?? null,
-        origin_session_id: this._sessionId ?? null,
+        origin_session_id: this.conv.sessionId ?? null,
         title,
         distilled_brief: prompt,
         isolate_worktree: true,
@@ -593,7 +628,7 @@ export class BsChatPane extends BsElement {
       const res = await this.client.session_spawn_task({
         bot_id: this._botId ?? null,
         project_id: this._projectId ?? null,
-        origin_session_id: this._sessionId ?? null,
+        origin_session_id: this.conv.sessionId ?? null,
         title,
         distilled_brief: msg.body,
         isolate_worktree: true,
@@ -644,7 +679,7 @@ export class BsChatPane extends BsElement {
     const scrollArea = el("div", { className: "bs-chat-scroll" });
     const col = el("div", { className: "bs-chat-column" });
 
-    if (this._messages.length === 0) {
+    if (this.conv.messages.length === 0) {
       const monogram = (heading.replace(/^#\s*/, "")[0] ?? "B").toUpperCase();
       col.appendChild(
         el("div", { className: "bs-empty-stage" }, [
@@ -683,7 +718,7 @@ export class BsChatPane extends BsElement {
       );
     }
 
-    for (const msg of this._messages) {
+    for (const msg of this.conv.messages) {
       const msgEl = el("div", {
         className: "bs-msg",
         attrs: {

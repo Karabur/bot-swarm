@@ -548,7 +548,12 @@ pub async fn chat_send_message_impl(
         .transpose()?;
 
     let sess_id = match session_id {
-        Some(raw) if !raw.trim().is_empty() => raw.parse::<SessionId>()?,
+        Some(raw) if !raw.trim().is_empty() => {
+            let id = raw.parse::<SessionId>()?;
+            ensure_chat_session_matches(state, &id, parsed_bot.as_ref(), parsed_proj.as_ref())
+                .await?;
+            id
+        }
         _ => {
             let title = parsed_bot
                 .as_ref()
@@ -577,6 +582,41 @@ pub async fn chat_send_message_impl(
         summary: String::new(),
         final_state: bs_proto::SessionState::Queued.as_str().to_owned(),
     })
+}
+
+/// Checks that `session_id` is a `chat` session of the Bot and Project the caller named, so a
+/// pane that switched Bots cannot send into the previous Bot's session (review-3 U4).
+///
+/// When the caller names a Bot, the session must belong to that Bot and to exactly the named
+/// Project (`None` included). When it names only a Project, the session must be in it.
+pub(crate) async fn ensure_chat_session_matches(
+    state: &DesktopHostState,
+    session_id: &SessionId,
+    bot_id: Option<&BotId>,
+    project_id: Option<&ProjectId>,
+) -> Result<SessionRecord> {
+    let record = state
+        .db
+        .sessions()
+        .get_session(session_id)
+        .await?
+        .ok_or_else(|| {
+            DesktopError::InvalidArgument(format!("chat session `{session_id}` does not exist"))
+        })?;
+    if record.kind != SessionKind::Chat {
+        return Err(DesktopError::InvalidArgument(format!(
+            "session `{session_id}` is not a chat session"
+        )));
+    }
+    let bot_mismatch = bot_id.is_some() && record.bot_id.as_ref() != bot_id;
+    let project_mismatch =
+        (bot_id.is_some() || project_id.is_some()) && record.project_id.as_ref() != project_id;
+    if bot_mismatch || project_mismatch {
+        return Err(DesktopError::InvalidArgument(format!(
+            "chat session `{session_id}` belongs to another bot or project"
+        )));
+    }
+    Ok(record)
 }
 
 pub async fn group_chat_post_impl(
