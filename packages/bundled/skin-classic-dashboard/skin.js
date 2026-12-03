@@ -5,6 +5,8 @@ import {
   BsChatPane,
   BsDrawerHost,
   BsNodeProjectSwitcher,
+  PROJECT_WORKSPACE_TOPIC,
+  canonicalChannelId,
   createSkinSdk
 } from "skin://sdk/index.js";
 function mountClassicDashboard(container, opts) {
@@ -104,9 +106,10 @@ function mountClassicDashboard(container, opts) {
     syncTasksDrawer();
     chat.focusInput();
   });
-  roster.addEventListener("bs-group-select", () => {
+  roster.addEventListener("bs-group-select", (ev) => {
+    const detail = ev.detail;
     chat.mode = "group";
-    chat.channelId = "workspace";
+    chat.channelId = detail?.channelId ?? canonicalChannelId(PROJECT_WORKSPACE_TOPIC, activeProjectId);
     chat.focusInput();
   });
   roster.addEventListener("bs-bot-select", (ev) => {
@@ -139,7 +142,7 @@ function mountClassicDashboard(container, opts) {
       ev.preventDefault();
       roster.groupActive = true;
       chat.mode = "group";
-      chat.channelId = "workspace";
+      chat.channelId = canonicalChannelId(PROJECT_WORKSPACE_TOPIC, activeProjectId);
       chat.focusInput();
       return;
     }

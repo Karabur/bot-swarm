@@ -1,5 +1,6 @@
 import { BsElement } from "../base-element.js";
 import type { BotId, ProjectId } from "../types.js";
+import { PROJECT_WORKSPACE_TOPIC, canonicalChannelId } from "../utils/channels.js";
 import { clearElement, el } from "../utils/dom.js";
 
 const EXTRA_CSS = `
@@ -135,7 +136,7 @@ const EXTRA_CSS = `
 }
 `;
 
-/** `<bs-bot-roster>` — unified 1-click channel & persistent agents navigation list. */
+/** `<bs-bot-roster>` — the Project's group chat and its Bots, one click each. */
 export class BsBotRoster extends BsElement {
   static readonly tagName = "bs-bot-roster";
 
@@ -182,11 +183,11 @@ export class BsBotRoster extends BsElement {
 
     panel.appendChild(
       el("div", { className: "bs-section-head" }, [
-        el("span", { className: "bs-section-label", text: "Channels" }),
+        el("span", { className: "bs-section-label", text: "Group chat" }),
       ]),
     );
 
-    // 1-click Workspace Group Chat channel
+    // The Project's group chat: one channel id on every client (review-3 U24).
     panel.appendChild(
       el(
         "button",
@@ -199,14 +200,16 @@ export class BsBotRoster extends BsElement {
           },
           onClick: () => {
             this._groupActive = true;
-            this.emitEvent("bs-group-select", { channelId: "workspace" });
+            this.emitEvent("bs-group-select", {
+              channelId: canonicalChannelId(PROJECT_WORKSPACE_TOPIC, this._projectId),
+            });
             this.render();
           },
         },
         [
           el("div", { className: "bs-nav-left" }, [
             el("span", { className: "bs-hash", text: "#" }),
-            el("span", { className: "bs-bot-name", text: "workspace" }),
+            el("span", { className: "bs-bot-name", text: PROJECT_WORKSPACE_TOPIC }),
           ]),
         ],
       ),
@@ -214,7 +217,7 @@ export class BsBotRoster extends BsElement {
 
     panel.appendChild(
       el("div", { className: "bs-section-head" }, [
-        el("span", { className: "bs-section-label", text: "Agents" }),
+        el("span", { className: "bs-section-label", text: "Bots" }),
       ]),
     );
 
@@ -223,7 +226,7 @@ export class BsBotRoster extends BsElement {
         el("div", {
           className: "bs-muted",
           attrs: { style: "padding: 4px 8px;" },
-          text: "No agents configured.",
+          text: "No Bots in this Project yet.",
         }),
       );
     }

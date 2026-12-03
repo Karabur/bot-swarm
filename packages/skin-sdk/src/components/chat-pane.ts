@@ -8,6 +8,12 @@ import type {
   WorldBot,
 } from "../types.js";
 import { clearElement, el } from "../utils/dom.js";
+import {
+  PROJECT_WORKSPACE_TOPIC,
+  canonicalChannelId,
+  channelDisplayName,
+  projectWorkspaceChannelId,
+} from "../utils/channels.js";
 import { renderSafeMarkdown } from "../utils/markdown.js";
 
 const EXTRA_CSS = `
@@ -429,6 +435,10 @@ export class BsChatPane extends BsElement {
   }
 
   set projectId(val: ProjectId | undefined) {
+    // The previous Project's group chat follows the switch to the new Project's.
+    if (this._projectId && this._channelId === projectWorkspaceChannelId(this._projectId)) {
+      this._channelId = PROJECT_WORKSPACE_TOPIC;
+    }
     this._projectId = val;
     this.switchConversation();
   }
@@ -442,8 +452,17 @@ export class BsChatPane extends BsElement {
     this.render();
   }
 
+  /**
+   * The group chat channel: `proj:<project>:workspace` for a Project's group chat (review-3
+   * U24). A legacy short name (`workspace`, `group`) is resolved with the current Project.
+   */
   get channelId(): string {
-    return this._channelId;
+    return canonicalChannelId(this._channelId, this._projectId);
+  }
+
+  /** Short name shown to the user (`#workspace`). */
+  private channelLabel(): string {
+    return channelDisplayName(this.channelId);
   }
 
   set channelId(val: string) {
@@ -461,7 +480,7 @@ export class BsChatPane extends BsElement {
   }
 
   private conversationKey(): string {
-    const target = this._mode === "group" ? `#${this._channelId}` : (this._botId ?? "");
+    const target = this._mode === "group" ? `#${this.channelId}` : (this._botId ?? "");
     return JSON.stringify([this._mode, this._projectId ?? null, target]);
   }
 
@@ -514,7 +533,7 @@ export class BsChatPane extends BsElement {
       if (this._mode === "group") {
         conv.lastGroupFlowId = this.latestGroupFlowId();
         history = await this.client.group_chat_history({
-          channel_id: this._channelId,
+          channel_id: this.channelId,
           project_id: this._projectId ?? null,
         });
       } else {
@@ -573,7 +592,7 @@ export class BsChatPane extends BsElement {
   private refreshGroupOnNewMessage(): void {
     if (this._mode !== "group") return;
     const latest = this.store
-      .getRecentFlows({ kind: "group_message", entityId: this._channelId, limit: 1 })
+      .getRecentFlows({ kind: "group_message", entityId: this.channelId, limit: 1 })
       .at(0);
     // `undefined` until the first history load has noted the latest message flow.
     if (this.conv.lastGroupFlowId === undefined) return;
@@ -585,7 +604,7 @@ export class BsChatPane extends BsElement {
   private latestGroupFlowId(): string | null {
     return (
       this.store
-        .getRecentFlows({ kind: "group_message", entityId: this._channelId, limit: 1 })
+        .getRecentFlows({ kind: "group_message", entityId: this.channelId, limit: 1 })
         .at(0)?.id ?? null
     );
   }
@@ -733,7 +752,7 @@ export class BsChatPane extends BsElement {
     try {
       if (mode === "group") {
         const res = await this.client.group_chat_post({
-          channel_id: this._channelId,
+          channel_id: this.channelId,
           project_id: projectId ?? null,
           body,
         });
@@ -836,11 +855,11 @@ export class BsChatPane extends BsElement {
 
     const heading =
       this._mode === "group"
-        ? `# ${this._channelId}`
+        ? `# ${this.channelLabel()}`
         : (activeBot?.name ?? this._botId ?? "Main Coordinator");
     const roleLabel =
       this._mode === "group"
-        ? `${bots.length} agents listening`
+        ? `${bots.length} ${bots.length === 1 ? "Bot" : "Bots"} listening`
         : (activeBot?.role ?? "");
 
     panel.appendChild(
@@ -871,7 +890,7 @@ export class BsChatPane extends BsElement {
             className: "bs-empty-title",
             text:
               this._mode === "group"
-                ? `Collaborate in #${this._channelId}`
+                ? `Collaborate in #${this.channelLabel()}`
                 : `Ask ${heading} anything`,
           }),
           el("p", {
@@ -881,10 +900,10 @@ export class BsChatPane extends BsElement {
           el("div", { className: "bs-starter-row" }, [
             el("button", {
               className: "bs-starter-chip",
-              text: "Summarize workspace status",
+              text: "Summarize project status",
               attrs: { type: "button" },
               onClick: () => {
-                this.draft = "Summarize the current workspace status and next priorities.";
+                this.draft = "Summarize the current project status and next priorities.";
                 void this.sendCurrentDraft();
               },
             }),
@@ -1032,7 +1051,7 @@ export class BsChatPane extends BsElement {
         rows: "1",
         placeholder:
           this._mode === "group"
-            ? `Message #${this._channelId} (@ to mention an agent)…`
+            ? `Message #${this.channelLabel()} (@ to mention a Bot)…`
             : `Message ${heading}…`,
         "data-field": "chat-input",
       },

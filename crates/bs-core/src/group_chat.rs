@@ -36,6 +36,35 @@ pub fn project_channel_id(project_id: &ProjectId, topic: &str) -> String {
     format!("proj:{project_id}:{topic}")
 }
 
+/// Topic of a Project's own group chat channel (`proj:<project_id>:workspace`, review-3 U24).
+pub const PROJECT_WORKSPACE_TOPIC: &str = "workspace";
+
+/// Short channel names older clients posted for a Project's group chat: desktop sent
+/// `workspace`, mobile sent `group`. They all mean [`project_workspace_channel_id`].
+pub const LEGACY_PROJECT_CHANNEL_ALIASES: [&str; 2] = ["workspace", "group"];
+
+/// The canonical group chat channel of a Project: `proj:<project_id>:workspace`.
+pub fn project_workspace_channel_id(project_id: &ProjectId) -> String {
+    project_channel_id(project_id, PROJECT_WORKSPACE_TOPIC)
+}
+
+/// One id per conversation (review-3 U24): a legacy alias (`workspace`, `group`) or an empty id
+/// with a Project becomes `proj:<project_id>:workspace`. Every other id is returned unchanged.
+pub fn canonical_channel_id(channel_id: &str, project_id: Option<&ProjectId>) -> String {
+    let trimmed = channel_id.trim().trim_start_matches('#');
+    match project_id {
+        Some(project)
+            if trimmed.is_empty()
+                || LEGACY_PROJECT_CHANNEL_ALIASES
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(trimmed)) =>
+        {
+            project_workspace_channel_id(project)
+        }
+        _ => channel_id.to_owned(),
+    }
+}
+
 /// Returns the Project of a `proj:<project_id>:<topic>` channel, or `None` for other channels.
 pub fn project_from_channel_id(channel_id: &str) -> Option<ProjectId> {
     let rest = channel_id.strip_prefix("proj:")?;
@@ -473,6 +502,8 @@ impl GroupChatRouter {
         if post.project_id.is_none() {
             post.project_id = project_from_channel_id(&post.channel_id);
         }
+        // Desktop and mobile share one conversation per Project (review-3 U24).
+        post.channel_id = canonical_channel_id(&post.channel_id, post.project_id.as_ref());
         if let Some(session_id) = &options.from_session {
             self.note_session_replied(session_id);
         }
@@ -1275,6 +1306,57 @@ mod tests {
         let parsed =
             parse_mentions("Hey @alice, please sync with @bot_bob and @all (cc dev@example.com)!");
         assert_eq!(parsed, vec!["alice", "bot_bob", "all"]);
+    }
+
+    #[test]
+    fn legacy_project_channel_names_map_to_one_canonical_id() {
+        let proj = ProjectId::new("proj_acme");
+        for alias in ["workspace", "group", "#workspace", "Group", ""] {
+            assert_eq!(
+                canonical_channel_id(alias, Some(&proj)),
+                "proj:proj_acme:workspace",
+                "{alias:?}"
+            );
+        }
+        // Other ids, and aliases without a Project, stay as they are.
+        assert_eq!(
+            canonical_channel_id("proj:proj_acme:design", Some(&proj)),
+            "proj:proj_acme:design"
+        );
+        assert_eq!(
+            canonical_channel_id("global:general", Some(&proj)),
+            "global:general"
+        );
+        assert_eq!(canonical_channel_id("workspace", None), "workspace");
+    }
+
+    #[tokio::test]
+    async fn desktop_and_mobile_posts_land_in_one_channel() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let router = GroupChatRouter::new(node_id, db.clone(), hub, gate);
+        let proj = ProjectId::new("proj_acme");
+        for (channel, body) in [("workspace", "from desktop"), ("group", "from mobile")] {
+            router
+                .post_message(GroupChatPost {
+                    channel_id: channel.to_owned(),
+                    project_id: Some(proj.clone()),
+                    sender_kind: SenderKind::User,
+                    sender_id: "user".to_owned(),
+                    body: body.to_owned(),
+                    reply_to_msg_id: None,
+                })
+                .await?;
+        }
+        let stored = db
+            .group_chat()
+            .list_group_messages_since_hlc("proj:proj_acme:workspace", None, None)
+            .await?;
+        assert_eq!(stored.len(), 2);
+        Ok(())
     }
 
     #[tokio::test]

@@ -1041,12 +1041,35 @@ pub async fn group_chat_history_impl(
     let effective_proj = parsed_proj
         .clone()
         .or_else(|| bs_core::project_from_channel_id(&channel_id));
+    // One conversation per Project (review-3 U24): `workspace` / `group` mean
+    // `proj:<id>:workspace`, and messages stored under those old names before still show.
+    let canonical = bs_core::canonical_channel_id(&channel_id, effective_proj.as_ref());
+    let mut channels = vec![canonical.clone()];
+    if effective_proj
+        .as_ref()
+        .is_some_and(|p| canonical == bs_core::project_workspace_channel_id(p))
+    {
+        channels.extend(
+            bs_core::LEGACY_PROJECT_CHANNEL_ALIASES
+                .iter()
+                .map(|alias| (*alias).to_owned()),
+        );
+    }
+    let mut stored = Vec::new();
+    for channel in &channels {
+        stored.extend(
+            state
+                .db
+                .group_chat()
+                .list_group_messages_since_hlc(channel, None, None)
+                .await?,
+        );
+    }
+    if channels.len() > 1 {
+        stored.sort_by_key(|m| m.created_at_ms);
+    }
     let bot_names = bot_display_names(state);
-    let messages: Vec<ChatHistoryMessage> = state
-        .db
-        .group_chat()
-        .list_group_messages_since_hlc(&channel_id, None, None)
-        .await?
+    let messages: Vec<ChatHistoryMessage> = stored
         .into_iter()
         .filter(|m| m.project_id == effective_proj)
         .map(|m| {

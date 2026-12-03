@@ -4,6 +4,8 @@ import {
   BsChatPane,
   BsDrawerHost,
   BsNodeProjectSwitcher,
+  PROJECT_WORKSPACE_TOPIC,
+  canonicalChannelId,
   createSkinSdk,
   type SkinSdkHandle,
 } from "@bot-swarm/skin-sdk";
@@ -150,9 +152,11 @@ export function mountClassicDashboard(
     chat.focusInput();
   });
 
-  roster.addEventListener("bs-group-select", () => {
+  roster.addEventListener("bs-group-select", (ev) => {
+    const detail = (ev as CustomEvent<{ channelId?: string }>).detail;
     chat.mode = "group";
-    chat.channelId = "workspace";
+    chat.channelId =
+      detail?.channelId ?? canonicalChannelId(PROJECT_WORKSPACE_TOPIC, activeProjectId);
     chat.focusInput();
   });
 
@@ -192,7 +196,7 @@ export function mountClassicDashboard(
       ev.preventDefault();
       roster.groupActive = true;
       chat.mode = "group";
-      chat.channelId = "workspace";
+      chat.channelId = canonicalChannelId(PROJECT_WORKSPACE_TOPIC, activeProjectId);
       chat.focusInput();
       return;
     }

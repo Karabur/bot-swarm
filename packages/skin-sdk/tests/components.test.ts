@@ -1221,7 +1221,7 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
         id: "flow_reply",
         timestamp_ms: 3,
         from_id: "bot_main",
-        to_id: "workspace",
+        to_id: "proj:proj_acme:workspace",
         kind: "group_message",
         summary: "table",
       },

@@ -370,28 +370,32 @@ function mountRpgIslands(container, opts) {
   bar.className = "rpg-island-bar";
   const islandsTabs = document.createElement("div");
   islandsTabs.className = "rpg-islands-tabs";
+  islandsTabs.setAttribute("role", "group");
+  islandsTabs.setAttribute("aria-label", "Projects");
   const quickActions = document.createElement("div");
   quickActions.className = "rpg-quick-actions";
-  const addQuickBtn = (label, action, fn) => {
+  const addQuickBtn = (label, meaning, action, fn) => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "rpg-btn";
     btn.textContent = label;
+    btn.title = meaning;
+    btn.setAttribute("aria-label", `${label}: ${meaning}`);
     btn.dataset.action = action;
     btn.addEventListener("click", fn);
     quickActions.appendChild(btn);
   };
-  addQuickBtn("Quest Board", "open-quest-board", () => {
+  addQuickBtn("Quest Board", "Workflows", "open-quest-board", () => {
     drawer.openWorkflowLauncher(activeProjectId);
   });
-  addQuickBtn("Portals", "open-portals", () => {
+  addQuickBtn("Portals", "Project context mounts", "open-portals", () => {
     drawer.openContextManager(activeProjectId ?? "proj_default");
   });
-  addQuickBtn("Hero Sheet", "open-hero-editor", () => {
+  addQuickBtn("Hero Sheet", "Edit Bot", "open-hero-editor", () => {
     const botId = store.getBots(activeProjectId)[0]?.id ?? "bot_main";
     drawer.openBotEditor(botId);
   });
-  addQuickBtn("Packages", "open-packages", () => {
+  addQuickBtn("Packages", "Packages and skins", "open-packages", () => {
     drawer.openPackageManager();
   });
   bar.append(islandsTabs, quickActions);
@@ -470,6 +474,8 @@ function mountRpgIslands(container, opts) {
       btn.dataset.islandProjectId = proj.id;
       btn.dataset.active = String(proj.id === activeProjectId);
       btn.textContent = `\u{1F3DD} ${proj.name}`;
+      btn.title = `Project: ${proj.name}`;
+      btn.setAttribute("aria-pressed", String(proj.id === activeProjectId));
       btn.addEventListener("click", () => {
         selectProject(proj.id);
       });

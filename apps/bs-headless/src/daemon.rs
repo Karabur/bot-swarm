@@ -2058,7 +2058,7 @@ fn wire_remote_mentions(sync: &CausalSyncEngine, router: &Arc<GroupChatRouter>, 
     }));
 }
 
-/// Channels the gossip loop pulls: the `general` channel of every trusted Project,
+/// Channels the gossip loop pulls: the `workspace` and `general` channels of every trusted Project,
 /// `global:general`, and every channel that already has messages here.
 fn gossip_channel_source(db: StorageDb) -> GossipChannelSource {
     Arc::new(move || {
@@ -2079,6 +2079,12 @@ fn gossip_channel_source(db: StorageDb) -> GossipChannelSource {
                         .into_iter()
                         .filter(|p| p.trust_status == StoredTrustStatus::Trusted)
                     {
+                        // The Project's group chat (review-3 U24), and `general` that
+                        // earlier nodes used.
+                        push(
+                            bs_core::project_workspace_channel_id(&project.project_id),
+                            Some(project.project_id.clone()),
+                        );
                         push(
                             bs_core::project_channel_id(&project.project_id, "general"),
                             Some(project.project_id),

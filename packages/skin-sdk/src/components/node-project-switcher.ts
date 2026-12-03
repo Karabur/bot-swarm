@@ -194,14 +194,15 @@ export class BsNodeProjectSwitcher extends BsElement {
 
     panel.appendChild(
       el("div", { className: "bs-section-head" }, [
-        el("span", { className: "bs-section-label", text: "Workspace" }),
+        el("span", { className: "bs-section-label", text: "Projects" }),
         el("button", {
           className: "bs-icon-btn",
           text: this.creating ? "×" : "+",
           attrs: {
             type: "button",
             "data-action": "toggle-create",
-            title: this.creating ? "Cancel" : "New Workspace",
+            title: this.creating ? "Cancel" : "New Project",
+            "aria-label": this.creating ? "Cancel" : "New Project",
           },
           onClick: () => {
             this.creating = !this.creating;
@@ -252,7 +253,7 @@ export class BsNodeProjectSwitcher extends BsElement {
         el("span", {
           className: "bs-muted",
           attrs: { style: "padding: 4px 8px;" },
-          text: "No workspaces yet.",
+          text: "No Projects yet.",
         }),
       );
     }
@@ -263,7 +264,7 @@ export class BsNodeProjectSwitcher extends BsElement {
         className: "bs-input",
         attrs: {
           type: "text",
-          placeholder: "Workspace name…",
+          placeholder: "Project name…",
           "data-field": "new-project-name",
         },
       });

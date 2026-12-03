@@ -430,6 +430,45 @@ async fn chat_and_group_history_reload_stored_messages() -> Result<()> {
     let bodies: Vec<&str> = group.iter().map(|m| m.body.as_str()).collect();
     assert_eq!(bodies, vec!["Hi team X"]);
     assert_eq!(group[0].sender_kind, "user");
+
+    // review-3 U24: one conversation per Project. Mobile's `group`, desktop's `workspace` and
+    // the canonical `proj:<id>:workspace` are the same channel, and a message stored under the
+    // old short name before this change still shows.
+    let node = bs_proto::NodeId::new("node_old");
+    state
+        .db
+        .group_chat()
+        .insert_group_message_idempotent(&bs_storage::GroupMessageRecord {
+            msg_id: "msg_legacy".to_owned(),
+            channel_id: "workspace".to_owned(),
+            project_id: Some(bs_proto::ProjectId::new("proj_x")),
+            hlc: bs_proto::HlcTimestamp {
+                wall_ms: 1,
+                logical: 0,
+                node_id: node.clone(),
+            },
+            origin_node_id: node,
+            sender_kind: "user".to_owned(),
+            sender_id: "user".to_owned(),
+            body: "Stored before".to_owned(),
+            mentions: Vec::new(),
+            reply_to_msg_id: None,
+            created_at_ms: 1,
+        })
+        .await?;
+    group_chat_post_impl(
+        &state,
+        "group".to_owned(),
+        Some("proj_x".to_owned()),
+        None,
+        "From mobile".to_owned(),
+        None,
+    )
+    .await?;
+    let canonical =
+        group_chat_history_impl(&state, "proj:proj_x:workspace".to_owned(), None, None).await?;
+    let bodies: Vec<&str> = canonical.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(bodies, vec!["Stored before", "Hi team X", "From mobile"]);
     Ok(())
 }
 
