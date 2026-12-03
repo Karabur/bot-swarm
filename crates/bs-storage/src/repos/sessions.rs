@@ -359,6 +359,102 @@ impl SessionsRepo {
             })
             .await
     }
+
+    /// The newest `limit` events of `session_id` whose role is one of `roles` (any role
+    /// when `roles` is empty), returned oldest first. Reads only the tail of the log
+    /// through the `(session_id, seq)` index, so its cost does not grow with the age
+    /// of the session (review-3 R11).
+    pub async fn list_session_events_tail(
+        &self,
+        session_id: &SessionId,
+        roles: &[&str],
+        limit: usize,
+    ) -> Result<Vec<SessionEventRecord>> {
+        let id = session_id.as_str().to_owned();
+        let roles_json = serde_json::to_string(roles)?;
+        let any_role = roles.is_empty();
+        let limit_val = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, seq, role, payload_json, created_at_ms
+                     FROM session_events
+                     WHERE session_id = ?1
+                       AND (?2 OR role IN (SELECT value FROM json_each(?3)))
+                     ORDER BY seq DESC
+                     LIMIT ?4",
+                )?;
+                let rows = stmt.query_map(
+                    params![id, any_role, roles_json, limit_val],
+                    RawSessionEventRow::from_row,
+                )?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?.into_record()?);
+                }
+                out.reverse();
+                Ok(out)
+            })
+            .await
+    }
+
+    /// The first (lowest `seq`) event of `session_id` with `role`, if any.
+    pub async fn first_session_event_with_role(
+        &self,
+        session_id: &SessionId,
+        role: &str,
+    ) -> Result<Option<SessionEventRecord>> {
+        let id = session_id.as_str().to_owned();
+        let role = role.to_owned();
+        self.db
+            .read(move |conn| {
+                let row = conn
+                    .query_row(
+                        "SELECT id, session_id, seq, role, payload_json, created_at_ms
+                         FROM session_events
+                         WHERE session_id = ?1 AND role = ?2
+                         ORDER BY seq ASC
+                         LIMIT 1",
+                        params![id, role],
+                        RawSessionEventRow::from_row,
+                    )
+                    .optional()?;
+                row.map(RawSessionEventRow::into_record).transpose()
+            })
+            .await
+    }
+
+    /// The newest event of `session_id` with `role` whose JSON payload has
+    /// `payload_key` equal to the string `payload_value`, if any.
+    pub async fn latest_session_event_with_role_and_field(
+        &self,
+        session_id: &SessionId,
+        role: &str,
+        payload_key: &str,
+        payload_value: &str,
+    ) -> Result<Option<SessionEventRecord>> {
+        let id = session_id.as_str().to_owned();
+        let role = role.to_owned();
+        let path = format!("$.{payload_key}");
+        let value = payload_value.to_owned();
+        self.db
+            .read(move |conn| {
+                let row = conn
+                    .query_row(
+                        "SELECT id, session_id, seq, role, payload_json, created_at_ms
+                         FROM session_events
+                         WHERE session_id = ?1 AND role = ?2
+                           AND json_extract(payload_json, ?3) = ?4
+                         ORDER BY seq DESC
+                         LIMIT 1",
+                        params![id, role, path, value],
+                        RawSessionEventRow::from_row,
+                    )
+                    .optional()?;
+                row.map(RawSessionEventRow::into_record).transpose()
+            })
+            .await
+    }
 }
 
 impl SessionsRepo {

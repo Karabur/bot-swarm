@@ -1,4 +1,5 @@
-//! Periodic storage maintenance: snapshots of `state.db` (review-3 F3).
+//! Periodic storage maintenance: snapshots of `state.db` (review-3 F3), retention of the
+//! append-only tables and space reclamation (review-3 F9).
 //!
 //! The desktop app and the headless daemon run [`run_maintenance_loop`] while they own
 //! the home. Settings come from `<home>/storage.toml`; every key is optional:
@@ -9,11 +10,21 @@
 //! keep = 7                # newest `auto` snapshots kept
 //! pre_migration_keep = 5  # newest `pre-migration` snapshots kept
 //! pre_restore_keep = 5    # newest `pre-restore` snapshots kept
+//!
+//! [retention]             # days; 0 keeps rows forever (rules: crate::retention)
+//! session_events_days = 180
+//! session_events_keep_tail = 200
+//! group_messages_days = 365
+//! audit_logs_days = 365
+//! token_usage_days = 365
+//! consumed_signed_approvals_days = 30
+//! workflow_runs_days = 90
 //! ```
 
 use crate::backup::{backups_dir, list_snapshots, prune_snapshots, SnapshotKind};
 use crate::db::StorageDb;
 use crate::error::Result;
+use crate::retention::{RetentionPolicy, RetentionReport};
 use serde::Deserialize;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -21,6 +32,9 @@ use tracing::{info, warn};
 
 /// File name of the storage settings in the home directory.
 pub const STORAGE_POLICY_FILE: &str = "storage.toml";
+
+/// Delay before the first maintenance pass after start-up.
+pub const FIRST_PASS_DELAY: Duration = Duration::from_secs(120);
 
 /// How often the maintenance loop wakes up.
 pub const MAINTENANCE_TICK: Duration = Duration::from_secs(60 * 60);
@@ -31,6 +45,8 @@ pub const MAINTENANCE_TICK: Duration = Duration::from_secs(60 * 60);
 pub struct StoragePolicy {
     /// Snapshot settings.
     pub snapshots: SnapshotPolicy,
+    /// Retention limits of the append-only tables.
+    pub retention: RetentionPolicy,
 }
 
 /// Snapshot settings (`[snapshots]`).
@@ -86,6 +102,8 @@ pub struct MaintenanceReport {
     pub snapshot: Option<std::path::PathBuf>,
     /// Old snapshots deleted.
     pub snapshots_pruned: usize,
+    /// Rows deleted by retention.
+    pub retention: RetentionReport,
 }
 
 fn newest_snapshot_age(dir: &Path, kind: SnapshotKind) -> Result<Option<Duration>> {
@@ -101,7 +119,8 @@ fn newest_snapshot_age(dir: &Path, kind: SnapshotKind) -> Result<Option<Duration
 }
 
 impl StorageDb {
-    /// One maintenance pass: a periodic snapshot when one is due, then snapshot pruning.
+    /// One maintenance pass: a periodic snapshot when one is due (taken before anything is
+    /// deleted), snapshot pruning, retention, then space reclamation.
     pub async fn run_maintenance(&self, policy: &StoragePolicy) -> Result<MaintenanceReport> {
         let mut report = MaintenanceReport::default();
         let Some(db_path) = self.path().map(Path::to_path_buf) else {
@@ -126,23 +145,35 @@ impl StorageDb {
         ] {
             report.snapshots_pruned += prune_snapshots(&dir, kind, keep)?;
         }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        report.retention = self.apply_retention(&policy.retention, now_ms).await?;
+        self.reclaim_space().await?;
         Ok(report)
     }
 }
 
-/// Runs [`StorageDb::run_maintenance`] now and then every [`MAINTENANCE_TICK`], for as
+/// Runs [`StorageDb::run_maintenance`] after [`FIRST_PASS_DELAY`] and then every
+/// [`MAINTENANCE_TICK`], for as
 /// long as the returned future is polled. Errors are logged, never fatal.
 pub async fn run_maintenance_loop(db: StorageDb, policy: StoragePolicy) {
-    let mut ticker = tokio::time::interval(MAINTENANCE_TICK);
+    // The first pass waits a little, so it does not compete with start-up work.
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + FIRST_PASS_DELAY,
+        MAINTENANCE_TICK,
+    );
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
         match db.run_maintenance(&policy).await {
             Ok(report) => {
-                if report.snapshot.is_some() || report.snapshots_pruned > 0 {
+                if report.snapshot.is_some()
+                    || report.snapshots_pruned > 0
+                    || report.retention.total() > 0
+                {
                     info!(
                         snapshot = ?report.snapshot,
                         pruned = report.snapshots_pruned,
+                        rows_deleted = report.retention.total(),
                         "storage maintenance pass"
                     );
                 }

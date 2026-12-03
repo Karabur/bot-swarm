@@ -11,6 +11,7 @@ pub mod home_lock;
 pub mod maintenance;
 pub mod migrate;
 pub mod repos;
+pub mod retention;
 pub mod workspace_layout;
 
 pub use backup::{restore_database, RestoreReport, SnapshotKind};
@@ -52,6 +53,7 @@ pub use repos::{
 pub use repos::{
     NewTokenUsage, TokenUsageQuery, TokenUsageRecord, TokenUsageRepo, TokenUsageTotal,
 };
+pub use retention::{RetentionPolicy, RetentionReport};
 pub use workspace_layout::{
     init_bot_workspace, load_bot_context, AppPaths, BotContext, BotWorkspacePaths, ProjectBacking,
     ProjectPaths,

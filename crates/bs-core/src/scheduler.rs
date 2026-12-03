@@ -13,6 +13,7 @@ use bs_proto::{
     SessionState, TriggerProvenance, WorldBot, WorldSession, DEFAULT_MAX_CONCURRENT_SESSIONS,
 };
 use bs_sandbox::{TaskWorktree, WorktreeManager};
+use bs_storage::retention::TASK_SEED_EVENT_ROLE;
 use bs_storage::{load_bot_context, NewSessionEvent, SessionRecord, StorageDb};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -1372,7 +1373,7 @@ impl SessionScheduler {
             .append_session_event(&NewSessionEvent {
                 session_id: session_id.clone(),
                 seq: None,
-                role: "task_seed".to_owned(),
+                role: TASK_SEED_EVENT_ROLE.to_owned(),
                 payload: serde_json::json!({
                     "prompt": req.prompt,
                     "distilled_brief": req.distilled_brief,
@@ -1614,12 +1615,12 @@ impl SessionScheduler {
     }
 
     async fn load_task_seed(&self, session_id: &SessionId) -> Result<Option<TaskSeed>> {
-        let events = self
+        let Some(seed_event) = self
             .db
             .sessions()
-            .list_session_events(session_id, None, None)
-            .await?;
-        let Some(seed_event) = events.into_iter().find(|ev| ev.role == "task_seed") else {
+            .first_session_event_with_role(session_id, TASK_SEED_EVENT_ROLE)
+            .await?
+        else {
             return Ok(None);
         };
         let payload = seed_event.payload;
@@ -3636,7 +3637,7 @@ mod tests {
                 .append_session_event(&NewSessionEvent {
                     session_id: rec.session_id.clone(),
                     seq: None,
-                    role: "task_seed".to_owned(),
+                    role: TASK_SEED_EVENT_ROLE.to_owned(),
                     payload: serde_json::json!({ "prompt": "work" }),
                     created_at_ms: 1,
                 })

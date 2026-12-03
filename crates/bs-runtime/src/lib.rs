@@ -41,6 +41,7 @@ pub mod sandbox_policy;
 pub mod secret_admin;
 pub mod security_host;
 mod session_security;
+pub mod session_tmp;
 pub mod ssh_broker;
 mod subagents;
 pub mod trigger_host;

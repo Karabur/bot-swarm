@@ -864,10 +864,16 @@ pub async fn chat_history_impl(
             messages: Vec::new(),
         });
     };
+    // Each of these roles is one message, so the tail query reads only what is shown
+    // (review-3 R11).
     let events = state
         .db
         .sessions()
-        .list_session_events(&record.session_id, None, None)
+        .list_session_events_tail(
+            &record.session_id,
+            &["user", "assistant", bs_core::TASK_CALLBACK_EVENT_ROLE],
+            history_limit(limit),
+        )
         .await?;
     let messages = chat_messages_from_events(&record, events, &bot_display_names(state));
     Ok(ChatHistoryResponse {

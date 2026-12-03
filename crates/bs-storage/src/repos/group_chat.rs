@@ -173,6 +173,43 @@ impl GroupChatRepo {
             .await
     }
 
+    /// The newest `limit` messages of `channel_id` with `hlc <= up_to` (or the newest
+    /// overall when `up_to` is `None`), returned in `hlc ASC` order. Reads only the tail
+    /// of the channel, so its cost does not grow with the channel's age (review-3 R11).
+    pub async fn list_group_messages_tail(
+        &self,
+        channel_id: &str,
+        up_to: Option<&HlcTimestamp>,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRecord>> {
+        let channel = channel_id.to_owned();
+        let up_to = up_to.map(ToString::to_string);
+        let limit_val = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT msg_id, channel_id, project_id, hlc, origin_node_id,
+                            sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms
+                     FROM group_messages
+                     WHERE channel_id = ?1
+                       AND (?2 IS NULL OR hlc <= ?2)
+                     ORDER BY hlc DESC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![channel, up_to, limit_val],
+                    RawGroupMessageRow::from_row,
+                )?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?.into_record()?);
+                }
+                out.reverse();
+                Ok(out)
+            })
+            .await
+    }
+
     /// Returns the per-origin frontier of `channel_id`: for every origin node, the highest HLC
     /// stored from it (ordered by origin).
     ///

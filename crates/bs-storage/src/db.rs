@@ -270,6 +270,12 @@ fn open_writer_connection(path: &Path) -> Result<Connection> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let open = || -> Result<Connection> {
         let conn = Connection::open_with_flags(path, flags)?;
+        // A new, empty database gets incremental vacuum before any table exists, so
+        // retention can give space back without a full VACUUM (review-3 F9).
+        let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        if page_count == 0 {
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;

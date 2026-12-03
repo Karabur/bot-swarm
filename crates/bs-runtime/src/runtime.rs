@@ -477,6 +477,11 @@ impl AgentRuntime {
         }
 
         let report = scheduler.recover_interrupted_sessions().await?;
+        // Per-session TMPDIRs of finished sessions are removed (review-3 R11).
+        tokio::spawn(crate::session_tmp::run_session_tmp_sweeper(
+            self.shared.db.clone(),
+            self.shared.config.session_tmp_root.clone(),
+        ));
         // Group chat wakes queued before the restart: replay them and post their answers.
         let router = self
             .shared

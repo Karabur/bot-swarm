@@ -1200,6 +1200,7 @@ async fn snapshot_restore_and_corruption_check() -> Result<()> {
             keep: 2,
             ..SnapshotPolicy::default()
         },
+        ..StoragePolicy::default()
     };
     db.run_maintenance(&tight).await?;
     assert_eq!(list_snapshots(&backups, SnapshotKind::Auto)?.len(), 2);
@@ -1255,5 +1256,294 @@ async fn pending_migrations_on_existing_db_take_a_snapshot_first() -> Result<()>
     let _db = StorageDb::open_and_migrate(&db_path).await?;
     let saved = list_snapshots(&backups_dir(&db_path), SnapshotKind::PreMigration)?;
     assert_eq!(saved.len(), 1);
+    Ok(())
+}
+
+/// Retention keeps what resume and federation sync need (review-3 F9).
+#[tokio::test]
+async fn retention_deletes_old_rows_but_keeps_resume_and_sync_anchors() -> Result<()> {
+    use bs_storage::RetentionPolicy;
+    let dir = TempDir::new()?;
+    let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+    let now_ms: i64 = 1_000 * 24 * 60 * 60 * 1000;
+    let old = 1;
+
+    // Session log: 10 old events, task_seed first, two harness_session events.
+    let session_id = SessionId::new("ses_retention");
+    db.sessions()
+        .upsert_session(&SessionRecord {
+            session_id: session_id.clone(),
+            project_id: None,
+            bot_id: None,
+            kind: SessionKind::Task,
+            channel_key: None,
+            origin_session_id: None,
+            title: "r".to_owned(),
+            state: SessionState::Completed,
+            worktree_path: None,
+            worktree_branch: None,
+            trigger_provenance: None,
+            created_at_ms: old,
+            updated_at_ms: old,
+        })
+        .await?;
+    for seq in 1..=10i64 {
+        let (role, payload) = match seq {
+            1 => ("task_seed", serde_json::json!({ "prompt": "p" })),
+            2 | 5 => (
+                "harness_session",
+                serde_json::json!({ "harness": "cli:claude", "external_session_id": format!("x{seq}") }),
+            ),
+            _ => (
+                "assistant",
+                serde_json::json!({ "text": format!("m{seq}") }),
+            ),
+        };
+        db.sessions()
+            .append_session_event(&NewSessionEvent {
+                session_id: session_id.clone(),
+                seq: Some(seq),
+                role: role.to_owned(),
+                payload,
+                created_at_ms: old,
+            })
+            .await?;
+    }
+
+    // Group chat: origin A has three old messages, origin B one.
+    let msg = |id: &str, origin: &str, wall: u64| GroupMessageRecord {
+        msg_id: id.to_owned(),
+        channel_id: "global:general".to_owned(),
+        project_id: None,
+        hlc: HlcTimestamp {
+            wall_ms: wall,
+            logical: 0,
+            node_id: NodeId::new(origin),
+        },
+        origin_node_id: NodeId::new(origin),
+        sender_kind: "user".to_owned(),
+        sender_id: "u".to_owned(),
+        body: id.to_owned(),
+        mentions: Vec::new(),
+        reply_to_msg_id: None,
+        created_at_ms: old,
+    };
+    for m in [
+        msg("a1", "node_a", 10),
+        msg("a2", "node_a", 20),
+        msg("a3", "node_a", 30),
+        msg("b1", "node_b", 15),
+    ] {
+        db.group_chat().insert_group_message_idempotent(&m).await?;
+    }
+    db.group_chat().put_group_message_sig("a1", "sig").await?;
+    let frontier_before = db.group_chat().channel_frontier("global:general").await?;
+
+    db.write(move |conn| {
+        conn.execute_batch(&format!(
+            "INSERT INTO audit_logs (timestamp_ms, actor, action_kind, target, decision, details_json)
+                 VALUES ({old}, 'a', 'k', 't', 'd', '{{}}'), ({now_ms}, 'a', 'k', 't', 'd', '{{}}');
+             INSERT INTO token_usage (session_id, turn_id, harness, created_at_ms)
+                 VALUES ('s', 't1', 'h', {old}), ('s', 't2', 'h', {now_ms});
+             INSERT INTO consumed_signed_approvals (target_node_id, req_id, signer_id, verified_at_ms)
+                 VALUES ('n', 'old', 's', {old}), ('n', 'new', 's', {now_ms});
+             INSERT INTO workflow_runs (run_id, session_id, workflow_id, status, state_json, updated_at_ms)
+                 VALUES ('run_done', 's', 'w', 'completed', '{{}}', {old}),
+                        ('run_waiting', 's', 'w', 'waiting_input', '{{}}', {old}),
+                        ('run_recent', 's', 'w', 'failed', '{{}}', {now_ms});"
+        ))?;
+        Ok(())
+    })
+    .await?;
+
+    let policy = RetentionPolicy {
+        session_events_keep_tail: 3,
+        ..RetentionPolicy::default()
+    };
+    let report = db.apply_retention(&policy, now_ms).await?;
+
+    let seqs: Vec<i64> = db
+        .sessions()
+        .list_session_events(&session_id, None, None)
+        .await?
+        .iter()
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(seqs, vec![1, 5, 8, 9, 10]);
+    assert_eq!(report.session_events, 5);
+    let seed = db
+        .sessions()
+        .first_session_event_with_role(&session_id, "task_seed")
+        .await?;
+    assert!(seed.is_some(), "task_seed must survive");
+    let harness = db
+        .sessions()
+        .latest_session_event_with_role_and_field(
+            &session_id,
+            "harness_session",
+            "harness",
+            "cli:claude",
+        )
+        .await?
+        .context("newest harness_session must survive")?;
+    assert_eq!(harness.payload["external_session_id"], "x5");
+
+    let kept: Vec<String> = db
+        .group_chat()
+        .list_group_messages_since_hlc("global:general", None, None)
+        .await?
+        .into_iter()
+        .map(|m| m.msg_id)
+        .collect();
+    assert_eq!(kept, vec!["b1".to_owned(), "a3".to_owned()]);
+    assert_eq!(
+        db.group_chat().channel_frontier("global:general").await?,
+        frontier_before,
+        "the sync frontier must not move"
+    );
+    let counts = db
+        .read(|conn| {
+            let count =
+                |sql: &str| -> rusqlite::Result<i64> { conn.query_row(sql, [], |r| r.get(0)) };
+            Ok((
+                count("SELECT COUNT(*) FROM group_message_sigs")?,
+                count("SELECT COUNT(*) FROM audit_logs")?,
+                count("SELECT COUNT(*) FROM token_usage")?,
+                count("SELECT COUNT(*) FROM consumed_signed_approvals")?,
+            ))
+        })
+        .await?;
+    assert_eq!(counts, (0, 1, 1, 1));
+    let runs: Vec<String> = db
+        .read(|conn| {
+            let mut stmt = conn.prepare("SELECT run_id FROM workflow_runs ORDER BY run_id")?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    assert_eq!(
+        runs,
+        vec!["run_recent".to_owned(), "run_waiting".to_owned()]
+    );
+
+    // A second pass has nothing left to delete.
+    assert_eq!(db.apply_retention(&policy, now_ms).await?.total(), 0);
+    Ok(())
+}
+
+/// Tail queries return the newest rows in ascending order (review-3 R11).
+#[tokio::test]
+async fn tail_queries_return_the_newest_rows_oldest_first() -> Result<()> {
+    let db = StorageDb::open_in_memory().await?;
+    db.run_migrations().await?;
+    let session_id = SessionId::new("ses_tail");
+    db.sessions()
+        .upsert_session(&SessionRecord {
+            session_id: session_id.clone(),
+            project_id: None,
+            bot_id: None,
+            kind: SessionKind::Chat,
+            channel_key: None,
+            origin_session_id: None,
+            title: "t".to_owned(),
+            state: SessionState::WaitingInput,
+            worktree_path: None,
+            worktree_branch: None,
+            trigger_provenance: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .await?;
+    for n in 0..10 {
+        db.sessions()
+            .append_session_event(&NewSessionEvent {
+                session_id: session_id.clone(),
+                seq: None,
+                role: if n % 2 == 0 { "user" } else { "tool" }.to_owned(),
+                payload: serde_json::json!({ "n": n }),
+                created_at_ms: 1,
+            })
+            .await?;
+    }
+    let tail = db
+        .sessions()
+        .list_session_events_tail(&session_id, &["user"], 2)
+        .await?;
+    assert_eq!(tail.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![7, 9]);
+    let any = db
+        .sessions()
+        .list_session_events_tail(&session_id, &[], 3)
+        .await?;
+    assert_eq!(
+        any.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![8, 9, 10]
+    );
+
+    let node = NodeId::new("node_a");
+    for wall in 1..=5u64 {
+        db.group_chat()
+            .insert_group_message_idempotent(&GroupMessageRecord {
+                msg_id: format!("m{wall}"),
+                channel_id: "c".to_owned(),
+                project_id: None,
+                hlc: HlcTimestamp {
+                    wall_ms: wall,
+                    logical: 0,
+                    node_id: node.clone(),
+                },
+                origin_node_id: node.clone(),
+                sender_kind: "user".to_owned(),
+                sender_id: "u".to_owned(),
+                body: String::new(),
+                mentions: Vec::new(),
+                reply_to_msg_id: None,
+                created_at_ms: 1,
+            })
+            .await?;
+    }
+    let up_to = HlcTimestamp {
+        wall_ms: 4,
+        logical: 0,
+        node_id: node.clone(),
+    };
+    let tail = db
+        .group_chat()
+        .list_group_messages_tail("c", Some(&up_to), 2)
+        .await?;
+    assert_eq!(
+        tail.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+        vec!["m3", "m4"]
+    );
+    Ok(())
+}
+
+/// A database made before incremental vacuum is converted once; new ones start with it
+/// (review-3 F9).
+#[tokio::test]
+async fn reclaim_space_turns_on_incremental_vacuum() -> Result<()> {
+    let dir = TempDir::new()?;
+    let fresh = StorageDb::open_and_migrate(dir.path().join("fresh.db")).await?;
+    let mode = |db: StorageDb| async move {
+        db.read(|conn| Ok(conn.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))?))
+            .await
+    };
+    assert_eq!(mode(fresh.clone()).await?, 2);
+
+    let legacy_path = dir.path().join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&legacy_path)?;
+        conn.execute_batch("PRAGMA auto_vacuum = NONE; CREATE TABLE t (x);")?;
+    }
+    let legacy = StorageDb::open_and_migrate(&legacy_path).await?;
+    assert_eq!(mode(legacy.clone()).await?, 0);
+    legacy.reclaim_space().await?;
+    // Pooled readers may cache the old header value; ask a fresh connection.
+    let converted: i64 =
+        rusqlite::Connection::open(&legacy_path)?
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    assert_eq!(converted, 2);
+    legacy.reclaim_space().await?;
     Ok(())
 }

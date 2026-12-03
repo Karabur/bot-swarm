@@ -901,10 +901,16 @@ impl GroupChatRouter {
         let Some((router, scheduler)) = self.scheduler() else {
             return Vec::new();
         };
+        // `wake_prompt` shows the last WAKE_CONTEXT_MESSAGES up to the trigger: read just
+        // those (review-3 R11).
         let prompt_source = match self
             .db
             .group_chat()
-            .list_group_messages_since_hlc(&trigger.channel_id, None, None)
+            .list_group_messages_tail(
+                &trigger.channel_id,
+                Some(&trigger.hlc),
+                WAKE_CONTEXT_MESSAGES + 1,
+            )
             .await
         {
             Ok(messages) => messages,

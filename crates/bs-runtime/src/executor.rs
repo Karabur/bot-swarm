@@ -32,10 +32,14 @@ use tokio::sync::mpsc;
 const MAX_STEER_RESTARTS: usize = 8;
 /// Maximum prior messages replayed to API harnesses.
 const MAX_API_HISTORY: usize = 40;
+/// Events read per history message: same-role messages merge and some events (streaming
+/// leftovers, other system notices) are skipped, so read more events than messages.
+const HISTORY_EVENTS_PER_MESSAGE: usize = 8;
 /// Lifetime of an API key lease minted for one turn.
 const API_LEASE_TTL: Duration = Duration::from_secs(60 * 60);
 /// Session event role used to persist external CLI session IDs (`--resume`).
-pub const HARNESS_SESSION_EVENT_ROLE: &str = "harness_session";
+/// Retention keeps the newest event of this role per harness (`bs_storage::retention`).
+pub const HARNESS_SESSION_EVENT_ROLE: &str = bs_storage::retention::HARNESS_SESSION_EVENT_ROLE;
 /// Time a cancelled, steered or restarted harness gets to stop before its task is aborted.
 /// Aborting drops the harness future, and with it the agent's process group.
 const HARNESS_STOP_GRACE: Duration = Duration::from_secs(5);
@@ -1066,10 +1070,21 @@ async fn load_chat_history(shared: &RuntimeShared, ctx: &SessionTurnContext) -> 
     if ctx.kind != SessionKind::Chat {
         return Vec::new();
     }
+    // Only the tail of the log can reach the prompt (at most MAX_API_HISTORY messages after
+    // merging), so read only the tail (review-3 R11).
     let Ok(events) = shared
         .db
         .sessions()
-        .list_session_events(&ctx.session_id, None, None)
+        .list_session_events_tail(
+            &ctx.session_id,
+            &[
+                "user",
+                "assistant",
+                "system",
+                bs_core::TASK_CALLBACK_EVENT_ROLE,
+            ],
+            MAX_API_HISTORY * HISTORY_EVENTS_PER_MESSAGE,
+        )
         .await
     else {
         return Vec::new();
@@ -1151,23 +1166,22 @@ async fn previous_external_session(
             return (h == harness).then(|| id.clone());
         }
     }
-    let events = shared
+    let event = shared
         .db
         .sessions()
-        .list_session_events(session_id, None, None)
+        .latest_session_event_with_role_and_field(
+            session_id,
+            HARNESS_SESSION_EVENT_ROLE,
+            "harness",
+            harness,
+        )
         .await
-        .ok()?;
-    events
-        .iter()
-        .rev()
-        .filter(|ev| ev.role == HARNESS_SESSION_EVENT_ROLE)
-        .find(|ev| ev.payload.get("harness").and_then(|v| v.as_str()) == Some(harness))
-        .and_then(|ev| {
-            ev.payload
-                .get("external_session_id")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned)
-        })
+        .ok()??;
+    event
+        .payload
+        .get("external_session_id")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
 }
 
 /// Labels that token usage of one turn is stored under.
