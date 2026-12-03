@@ -21,7 +21,7 @@
 
 ## Build and run (macOS)
 
-Prerequisites: Rust (rustup; the toolchain is pinned in `rust-toolchain.toml`) and Node.js 20+. `./run.sh` runs `npm ci` if `node_modules` is missing.
+Prerequisites: Rust (rustup; the toolchain is pinned in `rust-toolchain.toml`) and Node.js 22 or newer (`.nvmrc` holds the version that CI uses). `./run.sh` runs `npm ci` if `node_modules` is missing.
 
 ```sh
 ./run.sh              # build, install as a new version, start the app if it is not running

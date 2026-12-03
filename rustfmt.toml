@@ -1,0 +1,5 @@
+# rustfmt settings for the whole workspace. They keep the rustfmt defaults that
+# the code already uses; CI runs `cargo fmt --all -- --check`.
+# Only stable options: the pinned toolchain in rust-toolchain.toml is stable.
+edition = "2021"
+newline_style = "Unix"

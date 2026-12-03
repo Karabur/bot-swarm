@@ -13,7 +13,7 @@ Thank you for your help. This file tells you how to build, test and submit a cha
 You need:
 
 - Rust through `rustup`. `rust-toolchain.toml` pins the version, `rustfmt` and `clippy`. Run `rustup toolchain install` in the repository.
-- Node.js 22 and npm.
+- Node.js 22 or newer, and npm. `.nvmrc` holds the version that CI uses (`nvm use` or `fnm use` reads it).
 - macOS 13 or later for the desktop app (`apps/bs-desktop`). On Linux, you can build and test the core crates and the headless daemon.
 - Linux tests of the sandbox need `bubblewrap` and unprivileged user namespaces.
 
@@ -58,7 +58,7 @@ To run the app on macOS, use `./run.sh`. See the [README](./README.md#build-and-
 ## Rules for code
 
 - Production code must not panic. `clippy::unwrap_used` is `deny` in the workspace. Tests can use `unwrap()` and `expect()`.
-- Format Rust code with `cargo fmt --all`.
+- Format Rust code with `cargo fmt --all`. `rustfmt.toml` holds the settings. `.editorconfig` sets indentation and line endings for other files.
 - Clippy must pass with `-D warnings`.
 - Add a test for each bug fix where you can. Put a regression test next to the code it covers, or in the crate's `tests/` folder.
 - Do not commit generated build output, `target/`, `node_modules/` or secrets.

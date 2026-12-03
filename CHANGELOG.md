@@ -33,3 +33,4 @@ The fixes below close the findings of the third design review (review-3). Each c
 - Tests for `nono` profile checks, the live `bwrap` sandbox and KDF header bounds (S-TESTS).
 - `LICENSE-MIT` and `LICENSE-APACHE`, matching `MIT OR Apache-2.0` in `Cargo.toml` (OPS).
 - `SECURITY.md`, `CONTRIBUTING.md`, `RELEASING.md` and this changelog (OPS).
+- `rustfmt.toml`, `.editorconfig` and `.nvmrc`. The build needs Node.js 22 or newer (`engines` in `package.json`), and CI reads the version from `.nvmrc` (OPS).

@@ -86,7 +86,7 @@ check_cargo() {
 check_app_build_prereqs() {
   require_macos
   check_cargo
-  need_cmd node "Install Node.js 20 or newer (https://nodejs.org or a version manager such as fnm)."
+  need_cmd node "Install Node.js 22 or newer (https://nodejs.org or a version manager such as fnm)."
   need_cmd npm "npm ships with Node.js; reinstall Node.js."
   if [[ ! -x "${REPO_ROOT}/node_modules/.bin/esbuild" ]]; then
     say "node_modules is missing or incomplete; running npm ci"
