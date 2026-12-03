@@ -18,6 +18,8 @@
 - **Verification:**
   - Linux CI / VM test suite verifying `NonoSandboxRunner` Landlock denials on `~/.ssh` & `~/.bot-swarm/packages`, `zbus` mock `Unlock` signal triggering `EnvEvent::ScreenUnlocked`, and clean Wayland fallback mode detection.
 
+> **Status (2026-12-03): partial. The Linux desktop is not shipped.** The code paths exist: X11 cursor polling and the Wayland fallback in `apps/bs-desktop/src/hit_test.rs` and `window_manager.rs`, `logind`/`UPower` signals through `gdbus monitor` in `crates/bs-core/src/triggers/linux_events.rs` (not `zbus`), and the `bwrap`/`nono` sandbox. Nobody has run the desktop app on a Linux desktop. There is no Linux desktop package. CI builds and tests `bs-desktop` and `bs-mobile` on Ubuntu 24.04 in the `linux-desktop` job, but that job does not block yet. The supported Linux target is the headless daemon (`T8.2`). Its crates, including `bs-runtime` and `bs-security`, are linted and tested on Linux in the `linux` CI job, with `bwrap`.
+
 ---
 
 ## Task `T8.2`: UI-Less Headless Daemon Binary & Syslog / `journald` Integration (`apps/bs-headless`)

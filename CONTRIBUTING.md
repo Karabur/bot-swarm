@@ -43,13 +43,15 @@ On Linux (the core crates and the headless daemon):
 
 ```sh
 cargo clippy --locked --all-targets \
-  -p bs-proto -p bs-storage -p bs-vault -p bs-sandbox -p bs-mcp \
-  -p bs-harnesses -p bs-plugins -p bs-core -p bs-federation -p bs-headless \
+  -p bs-proto -p bs-storage -p bs-vault -p bs-sandbox -p bs-security -p bs-mcp \
+  -p bs-harnesses -p bs-plugins -p bs-core -p bs-runtime -p bs-federation -p bs-headless \
   -- -D warnings
 BS_REQUIRE_BWRAP_TEST=1 cargo test --locked \
-  -p bs-proto -p bs-storage -p bs-vault -p bs-sandbox -p bs-mcp \
-  -p bs-harnesses -p bs-plugins -p bs-core -p bs-federation -p bs-headless
+  -p bs-proto -p bs-storage -p bs-vault -p bs-sandbox -p bs-security -p bs-mcp \
+  -p bs-harnesses -p bs-plugins -p bs-core -p bs-runtime -p bs-federation -p bs-headless
 ```
+
+To build the desktop and mobile shells on Linux, install the Tauri dependencies first (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `libxdo-dev`; see the `linux-desktop` job in `.github/workflows/ci.yml`). Then run `npm ci`, `npm run build` and `cargo build -p bs-desktop -p bs-mobile`. CI runs this job, but it does not block yet.
 
 To test one crate, use `cargo test -p <crate>`.
 

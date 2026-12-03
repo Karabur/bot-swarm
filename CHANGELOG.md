@@ -39,3 +39,4 @@ The fixes below close the findings of the third design review (review-3). Each c
 ### Changed
 
 - Test tooling: `vitest` 3 to 4.1, `happy-dom` 17 to 21, and `vite` 7 pinned. The old versions had critical advisories (`happy-dom` VM escape, `tinypool` prototype pollution) (OPS).
+- CI on Linux now lints and tests `bs-runtime` and `bs-security` too, with `bwrap`. A new `linux-desktop` job builds and tests `bs-desktop` and `bs-mobile` against WebKitGTK; it does not block yet. The plan no longer reads as if the Linux desktop shipped (OPS).
