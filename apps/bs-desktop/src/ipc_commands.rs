@@ -15,7 +15,7 @@ use crate::window_manager::open_or_recreate_main_skin_window;
 use base64::Engine as _;
 use bs_core::{
     ApprovalResolution, BackgroundSessionRequest, ChangeSubmissionOutcome, GroupChatPost,
-    GroupChatRouteOutcome, RegisteredProject, SenderKind, UserApprovalDecision,
+    GroupChatRouteOutcome, RegisteredProject, SenderKind, TaskCallbackEvent, UserApprovalDecision,
     RESERVED_BUNDLED_PREFIX,
 };
 use bs_plugins::overlay::collect_relative_files;
@@ -182,6 +182,32 @@ pub struct GroupChatPostResponse {
     pub paused_for_turn_limit: bool,
     pub pause_banner: Option<String>,
     pub consecutive_bot_turns: u32,
+}
+
+/// One stored chat message, shaped like the Skin SDK's `ChatMessage` (review-3 U5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatHistoryMessage {
+    pub msg_id: String,
+    /// `"user"`, `"bot"` or `"system"`.
+    pub sender_kind: String,
+    pub sender_id: String,
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    pub body: String,
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    /// Set on the card a finished background task posts back into its origin chat.
+    #[serde(default)]
+    pub task_callback: Option<TaskCallbackEvent>,
+}
+
+/// Result of `chat_history`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatHistoryResponse {
+    /// The chat session the messages come from; `None` when the Bot has no direct chat yet.
+    pub session_id: Option<SessionId>,
+    pub messages: Vec<ChatHistoryMessage>,
 }
 
 /// Result of `session_spawn_task`.
@@ -651,6 +677,230 @@ pub async fn group_chat_post_impl(
         pause_banner: outcome.pause_banner,
         consecutive_bot_turns: outcome.consecutive_bot_turns,
     })
+}
+
+/// Most messages `chat_history` / `group_chat_history` return when the caller sets no limit.
+pub const DEFAULT_CHAT_HISTORY_LIMIT: usize = 200;
+
+/// Display name of a Bot from the World snapshot, if it is known.
+fn bot_display_names(state: &DesktopHostState) -> BTreeMap<String, String> {
+    state
+        .world_hub
+        .snapshot()
+        .bots
+        .into_iter()
+        .map(|b| (b.id.to_string(), b.name))
+        .collect()
+}
+
+fn history_limit(limit: Option<u32>) -> usize {
+    limit
+        .map(|l| l as usize)
+        .filter(|l| *l > 0)
+        .unwrap_or(DEFAULT_CHAT_HISTORY_LIMIT)
+}
+
+fn keep_last<T>(mut items: Vec<T>, limit: usize) -> Vec<T> {
+    if items.len() > limit {
+        items.drain(..items.len() - limit);
+    }
+    items
+}
+
+/// Turns stored `session_events` of a chat session into transcript messages: user messages,
+/// assistant answers (failed or cancelled turns as system notes) and task callbacks.
+fn chat_messages_from_events(
+    record: &SessionRecord,
+    events: Vec<bs_storage::SessionEventRecord>,
+    bot_names: &BTreeMap<String, String>,
+) -> Vec<ChatHistoryMessage> {
+    let bot_id = record
+        .bot_id
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "bot".to_owned());
+    let bot_name = bot_names
+        .get(&bot_id)
+        .cloned()
+        .unwrap_or_else(|| bot_id.clone());
+    let text_of = |payload: &serde_json::Value| {
+        payload
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut out = Vec::new();
+    for ev in events {
+        let msg_id = format!("ev_{}", ev.id);
+        match ev.role.as_str() {
+            "user" => out.push(ChatHistoryMessage {
+                msg_id,
+                sender_kind: "user".to_owned(),
+                sender_id: "user".to_owned(),
+                sender_name: Some("You".to_owned()),
+                body: text_of(&ev.payload),
+                created_at_ms: ev.created_at_ms,
+                mentions: Vec::new(),
+                task_callback: None,
+            }),
+            "assistant" => {
+                let final_state = ev
+                    .payload
+                    .get("final_state")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<SessionState>(v).ok());
+                let failed = matches!(
+                    final_state,
+                    Some(SessionState::Failed | SessionState::Cancelled)
+                );
+                out.push(ChatHistoryMessage {
+                    msg_id,
+                    sender_kind: if failed { "system" } else { "bot" }.to_owned(),
+                    sender_id: bot_id.clone(),
+                    sender_name: Some(match (failed, final_state) {
+                        (true, Some(s)) => format!("{bot_name} ({s})"),
+                        _ => bot_name.clone(),
+                    }),
+                    body: text_of(&ev.payload),
+                    created_at_ms: ev.created_at_ms,
+                    mentions: Vec::new(),
+                    task_callback: None,
+                });
+            }
+            "system_task_callback" => {
+                if let Ok(cb) = serde_json::from_value::<TaskCallbackEvent>(ev.payload) {
+                    out.push(ChatHistoryMessage {
+                        msg_id,
+                        sender_kind: "system".to_owned(),
+                        sender_id: cb.task_session_id.to_string(),
+                        sender_name: Some("Task Completed".to_owned()),
+                        body: cb.summary.clone(),
+                        created_at_ms: ev.created_at_ms,
+                        mentions: Vec::new(),
+                        task_callback: Some(cb),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Stored transcript of a Bot's direct chat (review-3 U5).
+///
+/// With `session_id`, reads that session after the same Bot/Project check as
+/// `chat_send_message`. Without it, picks the Bot's most recently used direct chat session in
+/// exactly that Project (group chat sessions are not direct chats), so a restarted app
+/// continues the conversation. Returns the last `limit` messages, oldest first.
+pub async fn chat_history_impl(
+    state: &DesktopHostState,
+    bot_id: Option<String>,
+    project_id: Option<String>,
+    session_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<ChatHistoryResponse> {
+    let parsed_bot = bot_id.as_deref().map(str::parse::<BotId>).transpose()?;
+    let parsed_proj = project_id
+        .as_deref()
+        .map(str::parse::<ProjectId>)
+        .transpose()?;
+    let record = match session_id {
+        Some(raw) if !raw.trim().is_empty() => {
+            let id = raw.parse::<SessionId>()?;
+            Some(
+                ensure_chat_session_matches(state, &id, parsed_bot.as_ref(), parsed_proj.as_ref())
+                    .await?,
+            )
+        }
+        _ => {
+            let Some(bot) = parsed_bot.as_ref() else {
+                return Err(DesktopError::InvalidArgument(
+                    "chat_history needs a bot_id or a session_id".to_owned(),
+                ));
+            };
+            state
+                .db
+                .sessions()
+                .list_sessions(parsed_proj.as_ref(), Some(bot))
+                .await?
+                .into_iter()
+                .filter(|s| {
+                    s.kind == SessionKind::Chat
+                        && s.channel_key.is_none()
+                        && s.project_id == parsed_proj
+                        && s.bot_id.as_ref() == Some(bot)
+                })
+                .max_by_key(|s| (s.updated_at_ms, s.created_at_ms))
+        }
+    };
+    let Some(record) = record else {
+        return Ok(ChatHistoryResponse {
+            session_id: None,
+            messages: Vec::new(),
+        });
+    };
+    let events = state
+        .db
+        .sessions()
+        .list_session_events(&record.session_id, None, None)
+        .await?;
+    let messages = chat_messages_from_events(&record, events, &bot_display_names(state));
+    Ok(ChatHistoryResponse {
+        session_id: Some(record.session_id),
+        messages: keep_last(messages, history_limit(limit)),
+    })
+}
+
+/// Stored messages of a group chat channel in one Project (or in none), oldest first, including
+/// the answers of woken Bots (review-3 U5).
+pub async fn group_chat_history_impl(
+    state: &DesktopHostState,
+    channel_id: String,
+    project_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<ChatHistoryMessage>> {
+    let parsed_proj = project_id
+        .as_deref()
+        .map(str::parse::<ProjectId>)
+        .transpose()?;
+    // `group_chat_post` stores a message under the Project named by the post, or by a
+    // `proj:<id>:<topic>` channel when the post names none.
+    let effective_proj = parsed_proj
+        .clone()
+        .or_else(|| bs_core::project_from_channel_id(&channel_id));
+    let bot_names = bot_display_names(state);
+    let messages: Vec<ChatHistoryMessage> = state
+        .db
+        .group_chat()
+        .list_group_messages_since_hlc(&channel_id, None, None)
+        .await?
+        .into_iter()
+        .filter(|m| m.project_id == effective_proj)
+        .map(|m| {
+            let sender_name = match m.sender_kind.as_str() {
+                "user" => Some("You".to_owned()),
+                _ => bot_names.get(&m.sender_id).cloned(),
+            };
+            ChatHistoryMessage {
+                msg_id: m.msg_id,
+                sender_kind: match m.sender_kind.as_str() {
+                    "user" => "user",
+                    "bot" => "bot",
+                    _ => "system",
+                }
+                .to_owned(),
+                sender_id: m.sender_id,
+                sender_name,
+                body: m.body,
+                created_at_ms: m.created_at_ms,
+                mentions: m.mentions,
+                task_callback: None,
+            }
+        })
+        .collect();
+    Ok(keep_last(messages, history_limit(limit)))
 }
 
 pub async fn session_spawn_task_impl(
@@ -2291,6 +2541,29 @@ pub async fn group_chat_post(
         reply_to_msg_id,
     )
     .await
+}
+
+/// Stored transcript of a Bot's direct chat; see [`chat_history_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn chat_history(
+    state: State<'_, DesktopHostState>,
+    bot_id: Option<String>,
+    project_id: Option<String>,
+    session_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<ChatHistoryResponse> {
+    chat_history_impl(state.inner(), bot_id, project_id, session_id, limit).await
+}
+
+/// Stored messages of a group chat channel; see [`group_chat_history_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn group_chat_history(
+    state: State<'_, DesktopHostState>,
+    channel_id: String,
+    project_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<ChatHistoryMessage>> {
+    group_chat_history_impl(state.inner(), channel_id, project_id, limit).await
 }
 
 /// Spawns a task. With `origin_session_id` it branches off that chat session (and inherits

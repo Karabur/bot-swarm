@@ -348,6 +348,42 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             consecutive_bot_turns: 1,
         })?,
     );
+    let history_msg = |kind: &str, body: &str| ChatHistoryMessage {
+        msg_id: format!("ev_{kind}"),
+        sender_kind: kind.to_owned(),
+        sender_id: if kind == "user" { "user" } else { "bot_main" }.to_owned(),
+        sender_name: Some("Main".to_owned()),
+        body: body.to_owned(),
+        created_at_ms: 1,
+        mentions: Vec::new(),
+        task_callback: None,
+    };
+    r.insert(
+        "chat_history",
+        wire(ChatHistoryResponse {
+            session_id: Some(sid()),
+            messages: vec![
+                history_msg("user", "Hello"),
+                ChatHistoryMessage {
+                    task_callback: Some(bs_core::TaskCallbackEvent {
+                        task_session_id: SessionId::new("sess_task_1"),
+                        title: "Fix tax".to_owned(),
+                        status: bs_proto::SessionState::Completed,
+                        summary: "Done".to_owned(),
+                        worktree_branch: Some("bs/main/fix".to_owned()),
+                    }),
+                    ..history_msg("system", "Done")
+                },
+            ],
+        })?,
+    );
+    r.insert(
+        "group_chat_history",
+        wire(vec![ChatHistoryMessage {
+            mentions: vec!["reviewer".to_owned()],
+            ..history_msg("bot", "Looks good @reviewer")
+        }])?,
+    );
     r.insert(
         "session_spawn_task",
         wire(SpawnTaskResponse { session_id: sid() })?,

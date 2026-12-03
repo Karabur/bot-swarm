@@ -35,6 +35,8 @@ import type {
   BotWorkspaceFiles,
   CatalogLaunchResult,
   CatalogWithItems,
+  ChatHistoryResult,
+  ChatMessage,
   ChatSendResult,
   GroupChatPostResult,
   MemoryEntrySummary,
@@ -110,6 +112,8 @@ const SAMPLE_MANIFEST: BotManifest = {
 const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = {
   world_get_snapshot: [],
   chat_send_message: [{ bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", body: "hi" }],
+  chat_history: [{ bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", limit: 50 }],
+  group_chat_history: [{ channel_id: "workspace", project_id: "proj_a", limit: 50 }],
   group_chat_post: [
     { channel_id: "workspace", project_id: "proj_a", body: "hi", reply_to_msg_id: "msg_0" },
   ],
@@ -341,6 +345,19 @@ const MANIFEST_SPEC: Spec<BotManifest> = {
   triggers: "required",
   allowed_secrets: "required",
 };
+const CHAT_MESSAGE_SPEC: Spec<ChatMessage> = {
+  msg_id: "required",
+  sender_kind: "required",
+  sender_id: "required",
+  sender_name: "optional",
+  body: "required",
+  created_at_ms: "required",
+  mentions: "optional",
+  task_callback: "optional",
+  // Client-side only.
+  streaming: "optional",
+  failed: "optional",
+};
 const SKIN_SPEC: Spec<SkinInfo> = {
   id: "required",
   name: "required",
@@ -368,6 +385,11 @@ const RESULT_SPECS: Record<
       reply: "optional",
     } satisfies Spec<ChatSendResult>,
   },
+  chat_history: {
+    spec: { session_id: "required", messages: "required" } satisfies Spec<ChatHistoryResult>,
+    nested: { messages: { spec: CHAT_MESSAGE_SPEC, many: true } },
+  },
+  group_chat_history: { many: true, spec: CHAT_MESSAGE_SPEC },
   group_chat_post: {
     spec: {
       msg_id: "required",

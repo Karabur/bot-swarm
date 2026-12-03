@@ -158,7 +158,28 @@ export const SHARED_COMPONENT_CSS = `
   font-family: var(--bs-font-mono, ui-monospace, monospace);
   font-size: 11px;
 }
-.bs-md-ul { margin: 4px 0; padding-left: 18px; }
+.bs-md-ul, .bs-md-ol { margin: 4px 0; padding-left: 18px; }
+.bs-md-h { margin: 8px 0 4px; font-weight: 600; line-height: 1.3; }
+h1.bs-md-h { font-size: 1.3em; }
+h2.bs-md-h { font-size: 1.18em; }
+h3.bs-md-h { font-size: 1.08em; }
+h4.bs-md-h, h5.bs-md-h, h6.bs-md-h { font-size: 1em; }
+.bs-md-h:first-child { margin-top: 0; }
+.bs-md-table {
+  border-collapse: collapse;
+  margin: 6px 0;
+  font-size: 0.95em;
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+.bs-md-table th, .bs-md-table td {
+  border: 1px solid var(--bs-border, #2c3344);
+  padding: 4px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+.bs-md-table th { font-weight: 600; background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04); }
 `;
 
 /** Base class for all `@bot-swarm/skin-sdk` Shadow DOM custom elements. */

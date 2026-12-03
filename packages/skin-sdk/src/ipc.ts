@@ -129,6 +129,32 @@ export interface GroupChatPostArgs {
   reply_to_msg_id?: string | null;
 }
 
+/**
+ * Arguments of `chat_history`. With `session_id` the host reads that session (it must belong
+ * to `bot_id` / `project_id`); without it, the Bot's latest direct chat in that Project.
+ */
+export interface ChatHistoryArgs {
+  bot_id?: BotId | null;
+  project_id?: ProjectId | null;
+  session_id?: SessionId | null;
+  /** Newest messages to return (host default 200). */
+  limit?: number | null;
+}
+
+/** Result of `chat_history`: stored messages, oldest first. */
+export interface ChatHistoryResult {
+  /** The chat session the messages come from; `null` when the Bot has no direct chat yet. */
+  session_id: SessionId | null;
+  messages: ChatMessage[];
+}
+
+export interface GroupChatHistoryArgs {
+  channel_id: string;
+  project_id?: ProjectId | null;
+  /** Newest messages to return (host default 200). */
+  limit?: number | null;
+}
+
 export interface GroupChatPostResult {
   msg_id: string;
   woken_bots: BotId[];
@@ -245,6 +271,16 @@ export class SkinSdkClient {
     return this.transport.invoke<GroupChatPostResult>("group_chat_post", {
       ...args,
     });
+  }
+
+  /** Stored transcript of a Bot's direct chat (survives restarts). */
+  chat_history(args: ChatHistoryArgs): Promise<ChatHistoryResult> {
+    return this.transport.invoke<ChatHistoryResult>("chat_history", { ...args });
+  }
+
+  /** Stored messages of a group chat channel, including the woken Bots' answers. */
+  group_chat_history(args: GroupChatHistoryArgs): Promise<ChatMessage[]> {
+    return this.transport.invoke<ChatMessage[]>("group_chat_history", { ...args });
   }
 
   session_spawn_task(args: SessionSpawnTaskArgs): Promise<SessionSpawnTaskResult> {

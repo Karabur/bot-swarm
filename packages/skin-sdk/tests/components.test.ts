@@ -16,6 +16,7 @@ import {
   SkinSdkClient,
   WorldStore,
   registerAllSkinSdkElements,
+  renderSafeMarkdown,
   setSkinIpcTransport,
 } from "../src/index.js";
 import { MockIpcTransport, createSampleSnapshot } from "./mock-ipc.js";
@@ -1064,6 +1065,199 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     // Retry sent the restored draft, so the composer is empty again.
     expect(input()?.value).toBe("");
     expect(chat.shadowRoot?.querySelector(".bs-error")).toBeNull();
+  });
+
+  it("loads a bot's stored chat and continues its session (review-3 U5)", async () => {
+    transport.onInvoke("chat_history", (args) =>
+      args?.bot_id === "bot_main"
+        ? {
+            session_id: "sess_old",
+            messages: [
+              {
+                msg_id: "ev_1",
+                sender_kind: "user",
+                sender_id: "user",
+                sender_name: "You",
+                body: "Yesterday's question",
+                created_at_ms: 1,
+                mentions: [],
+                task_callback: null,
+              },
+              {
+                msg_id: "ev_2",
+                sender_kind: "bot",
+                sender_id: "bot_main",
+                sender_name: "Main",
+                body: "## Answer\n1. first\n2. second",
+                created_at_ms: 2,
+                mentions: [],
+                task_callback: null,
+              },
+            ],
+          }
+        : { session_id: null, messages: [] },
+    );
+    transport.onInvoke("chat_send_message", () => ({
+      session_id: "sess_old",
+      output_text: "",
+      summary: "",
+      final_state: "queued",
+    }));
+    const chat = new BsChatPane();
+    chat.store = store;
+    chat.client = client;
+    chat.mode = "dm";
+    chat.projectId = "proj_acme";
+    chat.botId = "bot_main";
+    document.body.appendChild(chat);
+
+    await vi.waitFor(() => {
+      expect(chat.sessionId).toBe("sess_old");
+      expect(chat.shadowRoot?.querySelector('[data-msg-id="ev_2"] h2')?.textContent).toBe(
+        "Answer",
+      );
+    });
+    expect(chat.shadowRoot?.querySelectorAll('[data-msg-id="ev_2"] ol li').length).toBe(2);
+    expect(
+      transport.calls.filter((c) => c.cmd === "chat_history").map((c) => c.args),
+    ).toEqual([{ bot_id: "bot_main", project_id: "proj_acme", session_id: null }]);
+
+    const input = chat.shadowRoot?.querySelector<HTMLTextAreaElement>(
+      '[data-field="chat-input"]',
+    );
+    if (!input) throw new Error("missing input");
+    input.value = "Follow-up";
+    input.dispatchEvent(new Event("input"));
+    await chat.sendCurrentDraft();
+    expect(
+      transport.calls.filter((c) => c.cmd === "chat_send_message").at(-1)?.args,
+    ).toMatchObject({ session_id: "sess_old" });
+
+    // Another Bot loads its own (empty) history.
+    chat.botId = "bot_reviewer";
+    await vi.waitFor(() => {
+      expect(transport.calls.filter((c) => c.cmd === "chat_history")).toHaveLength(2);
+    });
+    expect(chat.sessionId).toBeUndefined();
+    expect(chat.messages).toEqual([]);
+  });
+
+  it("shows group chat history and the woken bots' replies (review-3 U5)", async () => {
+    const stored = [
+      {
+        msg_id: "msg_1",
+        sender_kind: "user",
+        sender_id: "user",
+        sender_name: "You",
+        body: "Earlier hello",
+        created_at_ms: 1,
+        mentions: [],
+        task_callback: null,
+      },
+    ];
+    transport.onInvoke("group_chat_history", () => structuredClone(stored));
+    transport.onInvoke("group_chat_post", (args) => {
+      stored.push({ ...stored[0], msg_id: "msg_2", body: String(args?.body), created_at_ms: 2 });
+      return {
+        msg_id: "msg_2",
+        woken_bots: ["bot_main"],
+        woken_sessions: [],
+        paused_for_turn_limit: false,
+        consecutive_bot_turns: 0,
+      };
+    });
+    transport.onInvoke("world_get_snapshot", () => createSampleSnapshot());
+    await store.connect();
+
+    const chat = new BsChatPane();
+    chat.store = store;
+    chat.client = client;
+    chat.mode = "group";
+    chat.projectId = "proj_acme";
+    chat.channelId = "workspace";
+    document.body.appendChild(chat);
+    await vi.waitFor(() => {
+      expect(chat.shadowRoot?.querySelector('[data-msg-id="msg_1"]')?.textContent).toContain(
+        "Earlier hello",
+      );
+    });
+
+    const input = chat.shadowRoot?.querySelector<HTMLTextAreaElement>(
+      '[data-field="chat-input"]',
+    );
+    if (!input) throw new Error("missing input");
+    input.value = "@main what changed?";
+    input.dispatchEvent(new Event("input"));
+    await chat.sendCurrentDraft();
+    await vi.waitFor(() => {
+      expect(chat.shadowRoot?.querySelectorAll('.bs-msg[data-msg-id="msg_2"]').length).toBe(1);
+    });
+
+    // The woken Bot answers in the channel; the host reports it as a group_message flow.
+    stored.push({
+      msg_id: "msg_3",
+      sender_kind: "bot",
+      sender_id: "bot_main",
+      sender_name: "Main",
+      body: "| file | change |\n| --- | ---: |\n| tax.rs | <b>round</b> |",
+      created_at_ms: 3,
+      mentions: [],
+      task_callback: null,
+    });
+    transport.emitEvent("bs://world-delta", {
+      type: "flow_emitted",
+      flow: {
+        id: "flow_reply",
+        timestamp_ms: 3,
+        from_id: "bot_main",
+        to_id: "workspace",
+        kind: "group_message",
+        summary: "table",
+      },
+    });
+    await vi.waitFor(() => {
+      const reply = chat.shadowRoot?.querySelector('[data-msg-id="msg_3"]');
+      expect(reply?.querySelector("table td")?.textContent).toBe("tax.rs");
+    });
+    const cell = chat.shadowRoot?.querySelectorAll('[data-msg-id="msg_3"] td')[1];
+    expect(cell?.textContent).toBe("<b>round</b>");
+    expect(cell?.querySelector("b")).toBeNull();
+    expect(chat.messages.map((m) => m.msg_id)).toEqual(["msg_1", "msg_2", "msg_3"]);
+    store.disconnect();
+  });
+
+  it("renders headings, numbered lists and tables as text-only DOM", () => {
+    const frag = renderSafeMarkdown(
+      [
+        "# Title <img src=x onerror=alert(1)>",
+        "### Sub",
+        "3. three",
+        "4) four",
+        "- bullet",
+        "",
+        "| a | b |",
+        "|:--|:-:|",
+        "| [x](javascript:alert(1)) | `c\\|d` |",
+        "| only one |",
+      ].join("\n"),
+    );
+    const host = document.createElement("div");
+    host.appendChild(frag);
+    expect(host.querySelector("h1")?.textContent).toBe("Title <img src=x onerror=alert(1)>");
+    expect(host.querySelector("img")).toBeNull();
+    expect(host.querySelector("h3")?.textContent).toBe("Sub");
+    const ol = host.querySelector("ol");
+    expect(ol?.getAttribute("start")).toBe("3");
+    expect(ol?.querySelectorAll("li").length).toBe(2);
+    expect(host.querySelector("ul li")?.textContent).toBe("bullet");
+    const rows = host.querySelectorAll("table tbody tr");
+    expect(rows.length).toBe(2);
+    expect(host.querySelector("a")).toBeNull();
+    expect(rows[0].querySelectorAll("td")[0].textContent).toBe("[x](javascript:alert(1))");
+    expect(rows[0].querySelector("td code")?.textContent).toBe("c|d");
+    expect(rows[1].querySelectorAll("td").length).toBe(2);
+    expect(host.querySelector("th")?.style.textAlign).toBe("left");
+    expect(host.querySelectorAll("th")[1].style.textAlign).toBe("center");
   });
 
   it("files a reply under the conversation it was sent from when the bot changes mid-send", async () => {

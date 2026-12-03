@@ -82,12 +82,57 @@
         ]
       }
     ],
+    "chat_history": {
+      "messages": [
+        {
+          "body": "Hello",
+          "created_at_ms": 1,
+          "mentions": [],
+          "msg_id": "ev_user",
+          "sender_id": "user",
+          "sender_kind": "user",
+          "sender_name": "Main",
+          "task_callback": null
+        },
+        {
+          "body": "Done",
+          "created_at_ms": 1,
+          "mentions": [],
+          "msg_id": "ev_system",
+          "sender_id": "bot_main",
+          "sender_kind": "system",
+          "sender_name": "Main",
+          "task_callback": {
+            "status": "completed",
+            "summary": "Done",
+            "task_session_id": "sess_task_1",
+            "title": "Fix tax",
+            "worktree_branch": "bs/main/fix"
+          }
+        }
+      ],
+      "session_id": "sess_contract_1"
+    },
     "chat_send_message": {
       "final_state": "queued",
       "output_text": "",
       "session_id": "sess_contract_1",
       "summary": ""
     },
+    "group_chat_history": [
+      {
+        "body": "Looks good @reviewer",
+        "created_at_ms": 1,
+        "mentions": [
+          "reviewer"
+        ],
+        "msg_id": "ev_bot",
+        "sender_id": "bot_main",
+        "sender_kind": "bot",
+        "sender_name": "Main",
+        "task_callback": null
+      }
+    ],
     "group_chat_post": {
       "consecutive_bot_turns": 1,
       "msg_id": "msg_1",

@@ -194,6 +194,28 @@
       "file": "ipc_commands.rs",
       "returns": "Result<Vec<CatalogWithItems>>"
     },
+    "chat_history": {
+      "args": {
+        "bot_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "limit": {
+          "optional": true,
+          "type": "Option<u32>"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "session_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<ChatHistoryResponse>"
+    },
     "chat_send_message": {
       "args": {
         "body": {
@@ -292,6 +314,24 @@
       "args": {},
       "file": "access_commands.rs",
       "returns": "Result<GithubTokensView>"
+    },
+    "group_chat_history": {
+      "args": {
+        "channel_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "limit": {
+          "optional": true,
+          "type": "Option<u32>"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<Vec<ChatHistoryMessage>>"
     },
     "group_chat_post": {
       "args": {

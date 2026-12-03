@@ -315,6 +315,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::world_get_snapshot,
             ipc_commands::chat_send_message,
             ipc_commands::group_chat_post,
+            ipc_commands::chat_history,
+            ipc_commands::group_chat_history,
             ipc_commands::session_spawn_task,
             ipc_commands::session_steer,
             ipc_commands::session_cancel,

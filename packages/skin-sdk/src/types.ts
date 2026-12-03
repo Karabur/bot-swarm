@@ -541,11 +541,11 @@ export interface ChatMessage {
   msg_id: string;
   sender_kind: "user" | "bot" | "system";
   sender_id: string;
-  sender_name?: string;
+  sender_name?: string | null;
   body: string;
   created_at_ms: number;
   mentions?: string[];
-  task_callback?: TaskCallbackEvent;
+  task_callback?: TaskCallbackEvent | null;
   streaming?: boolean;
   /** Client-side only: the host did not accept this message; the pane offers Retry. */
   failed?: boolean;

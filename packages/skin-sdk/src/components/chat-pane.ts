@@ -339,6 +339,44 @@ let localMessageSeq = 0;
 interface Conversation {
   sessionId?: SessionId;
   messages: ChatMessage[];
+  /** The stored history was requested (it is requested once per conversation). */
+  historyLoaded?: boolean;
+  historyError?: string;
+  /** Streamed turns that the loaded history already holds as stored messages. */
+  hiddenTurnIds: Set<string>;
+  /** Newest `group_message` flow of the channel seen at the last load (group mode). */
+  lastGroupFlowId?: string | null;
+}
+
+function newConversation(): Conversation {
+  return { messages: [], hiddenTurnIds: new Set() };
+}
+
+/**
+ * Stored history first, then the pane's own messages that the history does not hold: a send
+ * still in flight, a failed send, or a streamed turn not stored yet. An optimistic message
+ * that the host stored meanwhile (same text, stored no earlier than 2 s before it was sent)
+ * is dropped.
+ */
+function mergeHistory(
+  history: ChatMessage[],
+  current: ChatMessage[],
+  hiddenTurnIds: Set<string>,
+): ChatMessage[] {
+  const ids = new Set(history.map((m) => m.msg_id));
+  const storedUser = history.filter((m) => m.sender_kind === "user");
+  const rest = current.filter((m) => {
+    if (ids.has(m.msg_id) || hiddenTurnIds.has(m.msg_id)) return false;
+    if (
+      m.msg_id.startsWith("local_") &&
+      !m.failed &&
+      storedUser.some((h) => h.body === m.body && h.created_at_ms >= m.created_at_ms - 2000)
+    ) {
+      return false;
+    }
+    return true;
+  });
+  return [...history, ...rest];
 }
 
 /** `<bs-chat-pane>` — full-height minimalist conversation & command bar with 1-keystroke task spin-off. */
@@ -355,12 +393,14 @@ export class BsChatPane extends BsElement {
    * (review-3 U4).
    */
   private conversations = new Map<string, Conversation>();
-  private conv: Conversation = { messages: [] };
+  private conv: Conversation = newConversation();
   private convKey = this.conversationKey();
   private draft = "";
   private mentionPrefix: string | null = null;
   private sending = false;
   private errorMsg: string | null = null;
+  private historyScheduled = false;
+  private historyForce = false;
 
   constructor() {
     super(EXTRA_CSS);
@@ -431,12 +471,84 @@ export class BsChatPane extends BsElement {
     if (key !== this.convKey) {
       this.conversations.set(this.convKey, this.conv);
       this.convKey = key;
-      this.conv = this.conversations.get(key) ?? { messages: [] };
+      this.conv = this.conversations.get(key) ?? newConversation();
       this.conversations.set(key, this.conv);
       this.errorMsg = null;
       this.mentionPrefix = null;
     }
+    if (!this.conv.historyLoaded) this.scheduleHistoryLoad();
     this.render();
+  }
+
+  protected onConnect(): void {
+    if (!this.conv.historyLoaded) this.scheduleHistoryLoad();
+  }
+
+  /**
+   * Loads stored messages once the current batch of property changes is done (a skin sets
+   * `mode`, `projectId` and `botId` one after another; only the final conversation loads).
+   */
+  private scheduleHistoryLoad(force = false): void {
+    if (force) this.historyForce = true;
+    if (this.historyScheduled) return;
+    this.historyScheduled = true;
+    queueMicrotask(() => {
+      this.historyScheduled = false;
+      const forced = this.historyForce;
+      this.historyForce = false;
+      if (!this.isConnected || (this.conv.historyLoaded && !forced)) return;
+      void this.loadHistory();
+    });
+  }
+
+  /**
+   * Loads the stored transcript of the current conversation (review-3 U5): a Bot's direct chat
+   * (which also resumes its session after a restart) or a group channel with the Bots' answers.
+   * Messages already in the pane that the history does not hold are kept after it.
+   */
+  async loadHistory(): Promise<void> {
+    const conv = this.conv;
+    conv.historyLoaded = true;
+    try {
+      let history: ChatMessage[] | undefined;
+      if (this._mode === "group") {
+        conv.lastGroupFlowId = this.latestGroupFlowId();
+        history = await this.client.group_chat_history({
+          channel_id: this._channelId,
+          project_id: this._projectId ?? null,
+        });
+      } else {
+        const botId = this._botId ?? this.store.getBots(this._projectId)[0]?.id;
+        if (!botId) {
+          conv.historyLoaded = false;
+          return;
+        }
+        const res = await this.client.chat_history({
+          bot_id: botId,
+          project_id: this._projectId ?? null,
+          session_id: conv.sessionId ?? null,
+        });
+        history = res?.messages;
+        if (res?.session_id && !conv.sessionId) conv.sessionId = res.session_id;
+        // Turns this pane already saw streaming are in the history now; don't show them twice.
+        if (conv.sessionId) {
+          for (const turn of this.store.getSessionTurns(conv.sessionId)) {
+            if (turn.finished) conv.hiddenTurnIds.add(`turn_${turn.turn_id}`);
+          }
+        }
+      }
+      if (!Array.isArray(history)) return;
+      conv.historyError = undefined;
+      conv.messages = mergeHistory(history, conv.messages, conv.hiddenTurnIds);
+    } catch (err) {
+      conv.historyLoaded = false;
+      conv.historyError = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (conv === this.conv) {
+        this.syncStreamingTurns();
+        this.render();
+      }
+    }
   }
 
   focusInput(): void {
@@ -453,7 +565,29 @@ export class BsChatPane extends BsElement {
   /** Mirrors streamed agent turns of the active DM session into the message list. */
   protected onStoreUpdate(): void {
     this.syncStreamingTurns();
+    this.refreshGroupOnNewMessage();
     this.render();
+  }
+
+  /** Reloads the group channel when the host reports a new message in it (a Bot's answer). */
+  private refreshGroupOnNewMessage(): void {
+    if (this._mode !== "group") return;
+    const latest = this.store
+      .getRecentFlows({ kind: "group_message", entityId: this._channelId, limit: 1 })
+      .at(0);
+    // `undefined` until the first history load has noted the latest message flow.
+    if (this.conv.lastGroupFlowId === undefined) return;
+    if (!latest || latest.id === this.conv.lastGroupFlowId) return;
+    this.conv.lastGroupFlowId = latest.id;
+    this.scheduleHistoryLoad(true);
+  }
+
+  private latestGroupFlowId(): string | null {
+    return (
+      this.store
+        .getRecentFlows({ kind: "group_message", entityId: this._channelId, limit: 1 })
+        .at(0)?.id ?? null
+    );
   }
 
   private syncStreamingTurns(): void {
@@ -466,6 +600,7 @@ export class BsChatPane extends BsElement {
     const next = [...this.conv.messages];
     for (const turn of turns) {
       const msgId = `turn_${turn.turn_id}`;
+      if (this.conv.hiddenTurnIds.has(msgId)) continue;
       const failed = turn.final_state === "failed" || turn.final_state === "cancelled";
       const body =
         turn.assistant_text ||
@@ -597,11 +732,19 @@ export class BsChatPane extends BsElement {
 
     try {
       if (mode === "group") {
-        await this.client.group_chat_post({
+        const res = await this.client.group_chat_post({
           channel_id: this._channelId,
           project_id: projectId ?? null,
           body,
         });
+        // The stored message replaces the optimistic one; the woken Bots answer in the
+        // channel, and the pane reloads it when their messages arrive (review-3 U5).
+        if (res?.msg_id) {
+          conv.messages = conv.messages.map((m) =>
+            m.msg_id === optimistic.msg_id ? { ...m, msg_id: res.msg_id } : m,
+          );
+        }
+        if (conv === this.conv) this.scheduleHistoryLoad(true);
       } else {
         const targetBot =
           this._botId ?? this.store.getBots(projectId)[0]?.id ?? "bot_main";
@@ -992,6 +1135,15 @@ export class BsChatPane extends BsElement {
     if (this.errorMsg) {
       composerWrap.appendChild(
         el("div", { className: "bs-error", text: this.errorMsg }),
+      );
+    }
+    if (this.conv.historyError) {
+      composerWrap.appendChild(
+        el("div", {
+          className: "bs-muted",
+          attrs: { "data-testid": "history-error" },
+          text: `Earlier messages could not be loaded: ${this.conv.historyError}`,
+        }),
       );
     }
 

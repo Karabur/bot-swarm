@@ -8,7 +8,8 @@ use bs_desktop::hit_test::Rect;
 use bs_desktop::hit_test::{point_in_polygon, should_ignore_cursor};
 use bs_desktop::ipc_commands::{
     approval_list_pending_impl, approval_resolve_impl, bot_read_workspace_impl,
-    bot_save_workspace_impl, chat_send_message_impl, ensure_trusted_approval_caller,
+    bot_save_workspace_impl, chat_history_impl, chat_send_message_impl,
+    ensure_trusted_approval_caller, group_chat_history_impl, group_chat_post_impl,
     package_rollback_impl, plugin_get_settings_impl, plugin_save_settings_impl,
     prepare_upstream_pr, project_save_manifest_impl, session_spawn_detached_task_impl,
     session_spawn_task_impl, skin_activate_impl, skin_list_available_impl,
@@ -313,6 +314,121 @@ async fn chat_send_rejects_a_session_of_another_bot_or_project() -> Result<()> {
     .await
     .expect_err("an unknown session must be rejected");
     assert!(matches!(err, DesktopError::InvalidArgument(_)));
+    Ok(())
+}
+
+/// The desktop can reload a Bot's chat and a group channel after a restart (review-3 U5).
+#[tokio::test]
+async fn chat_and_group_history_reload_stored_messages() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::new(tmp.path());
+    let sdk_dir = tmp.path().join("sdk-dist");
+    fs::create_dir_all(&sdk_dir)?;
+    let state = DesktopHostState::init_with_deps(
+        paths,
+        sdk_dir,
+        Arc::new(AckTestExecutor),
+        Arc::new(MockBiometricVerifier::allow()),
+    )
+    .await?;
+
+    let empty = chat_history_impl(
+        &state,
+        Some("bot_a".to_owned()),
+        Some("proj_x".to_owned()),
+        None,
+        None,
+    )
+    .await?;
+    assert!(empty.session_id.is_none() && empty.messages.is_empty());
+
+    let sent = chat_send_message_impl(
+        &state,
+        Some("bot_a".to_owned()),
+        Some("proj_x".to_owned()),
+        None,
+        "Hello A".to_owned(),
+    )
+    .await?;
+    let history = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let h = chat_history_impl(
+                &state,
+                Some("bot_a".to_owned()),
+                Some("proj_x".to_owned()),
+                None,
+                None,
+            )
+            .await?;
+            if h.messages.len() >= 2 {
+                return Ok::<_, DesktopError>(h);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert_eq!(history.session_id.as_ref(), Some(&sent.session_id));
+    assert_eq!(history.messages[0].sender_kind, "user");
+    assert_eq!(history.messages[0].body, "Hello A");
+    assert_eq!(history.messages[1].sender_kind, "bot");
+    assert!(!history.messages[1].body.is_empty());
+
+    // The limit keeps the newest messages.
+    let last = chat_history_impl(
+        &state,
+        None,
+        None,
+        Some(sent.session_id.to_string()),
+        Some(1),
+    )
+    .await?;
+    assert_eq!(last.messages.len(), 1);
+    assert_eq!(last.messages[0].sender_kind, "bot");
+
+    // Another Bot or Project has its own (empty) history and cannot read this session.
+    for (bot, project) in [("bot_b", "proj_x"), ("bot_a", "proj_y")] {
+        let other = chat_history_impl(
+            &state,
+            Some(bot.to_owned()),
+            Some(project.to_owned()),
+            None,
+            None,
+        )
+        .await?;
+        assert!(other.session_id.is_none(), "{bot}/{project}");
+        let err = chat_history_impl(
+            &state,
+            Some(bot.to_owned()),
+            Some(project.to_owned()),
+            Some(sent.session_id.to_string()),
+            None,
+        )
+        .await
+        .expect_err("a session of another bot or project must be refused");
+        assert!(matches!(err, DesktopError::InvalidArgument(_)));
+    }
+
+    for (project, body) in [("proj_x", "Hi team X"), ("proj_y", "Hi team Y")] {
+        group_chat_post_impl(
+            &state,
+            "workspace".to_owned(),
+            Some(project.to_owned()),
+            None,
+            body.to_owned(),
+            None,
+        )
+        .await?;
+    }
+    let group = group_chat_history_impl(
+        &state,
+        "workspace".to_owned(),
+        Some("proj_x".to_owned()),
+        None,
+    )
+    .await?;
+    let bodies: Vec<&str> = group.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(bodies, vec!["Hi team X"]);
+    assert_eq!(group[0].sender_kind, "user");
     Ok(())
 }
 
