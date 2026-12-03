@@ -84,6 +84,7 @@ core-foundation = "0.10"
 core-foundation-sys = "0.8"
 libc = "0.2"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
+oxc = { version = "0.161", default-features = false, features = ["codegen", "semantic", "transformer"] }
 qrcode = { version = "0.15", default-features = false }
 rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }

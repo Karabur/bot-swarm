@@ -18,6 +18,7 @@ bs-vault.workspace = true
 chrono.workspace = true
 diffy.workspace = true
 hex.workspace = true
+oxc.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rquickjs.workspace = true

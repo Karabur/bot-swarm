@@ -38,7 +38,7 @@ pub enum PluginError {
     #[error("QuickJS error: {0}")]
     QuickJs(String),
 
-    /// Lexical TypeScript stripping failed.
+    /// TypeScript could not be parsed or turned into JavaScript.
     #[error("TypeScript strip error: {0}")]
     TsStrip(String),
 
