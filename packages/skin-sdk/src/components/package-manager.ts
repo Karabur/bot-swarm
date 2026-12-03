@@ -99,17 +99,13 @@ export class BsPackageManager extends BsElement {
     }
   }
 
-  async rollback(packageId: string, snapshotId?: string): Promise<void> {
+  /** Restores the latest snapshot of `packageId`. */
+  async rollback(packageId: string): Promise<void> {
     this.errorMsg = null;
     this.statusMsg = null;
     try {
-      const res = await this.client.package_rollback({
-        package_id: packageId,
-        snapshot_id: snapshotId,
-      });
-      this.statusMsg = res.rolled_back
-        ? `Rolled back ${packageId}`
-        : `No rollback performed for ${packageId}`;
+      const res = await this.client.package_rollback({ package_id: packageId });
+      this.statusMsg = `Rolled back ${res.package_id} to snapshot ${res.snapshot_id}`;
       await this.loadPackages();
     } catch (err) {
       this.errorMsg = err instanceof Error ? err.message : String(err);
@@ -256,13 +252,12 @@ export class BsPackageManager extends BsElement {
                   onClick: () => void this.client.skin_activate({ skin_id: pkg.id }),
                 })
               : null,
-            pkg.layer === "local"
+            pkg.layer === "local" && pkg.has_snapshots
               ? el("button", {
                   className: "bs-btn",
                   text: "Rollback",
                   attrs: { type: "button", "data-action": "rollback-package" },
-                  onClick: () =>
-                    void this.rollback(pkg.id, pkg.snapshots?.[0]?.snapshot_id),
+                  onClick: () => void this.rollback(pkg.id),
                 })
               : null,
             pkg.layer === "local"

@@ -335,19 +335,25 @@ export interface BotManifest {
   allowed_secrets: string[];
 }
 
+/** One `memory/` file of a Bot workspace (`bot_read_workspace`). */
 export interface MemoryEntrySummary {
-  name: string;
+  file_name: string;
   content: string;
-  updated_at_ms?: number;
+  modified_ms?: number | null;
 }
 
+/** Result of `bot_read_workspace` (host `BotWorkspaceView`). */
 export interface BotWorkspaceFiles {
   bot_id: BotId;
+  /** The Bot's project (inferred by the host when the call did not name one). */
+  project_id?: ProjectId | null;
+  workspace_path: string;
+  manifest: BotManifest;
+  /** `bot.toml` as it is on disk. */
+  bot_toml: string;
   soul_md: string;
   agents_md: string;
-  bot_toml: string;
-  manifest?: BotManifest;
-  memory_entries: MemoryEntrySummary[];
+  recent_memories: MemoryEntrySummary[];
 }
 
 /** Semantic UI primitive kind for typed catalog/workflow launcher inputs (`crates/bs-plugins/src/registry.rs`). */
@@ -393,10 +399,16 @@ export interface CatalogLoadError {
   reason: string;
 }
 
+/** Wire shape of one `catalog_list` row (host `CatalogWithItems`). */
+export interface CatalogWithItems {
+  descriptor: CatalogDescriptor;
+  items: CatalogItem[];
+  load_errors: CatalogLoadError[];
+}
+
+/** A catalog as `<bs-catalog-launcher>` uses it (see `normalizeCatalogEntries`). */
 export interface CatalogListEntry {
   catalog: CatalogDescriptor;
-  /** Desktop host wire name for `catalog`; normalized away by `<bs-catalog-launcher>`. */
-  descriptor?: CatalogDescriptor;
   items: CatalogItem[];
   /** Sources that could not be loaded; valid `items` are still listed. */
   load_errors?: CatalogLoadError[];
@@ -461,16 +473,23 @@ export type UpgradeStatus =
     }
   | { status: "local_only"; package_id: string };
 
+/** One row of `package_list_all` (host `PackageInfoView`). */
 export interface PackageSummary {
   id: string;
   name?: string | null;
-  description?: string | null;
   kind: ExtensionKind;
   version: string;
   layer: PackageLayer;
   upgrade_status: UpgradeStatus;
-  snapshots?: Array<{ snapshot_id: string; created_at_ms: number }>;
-  base_upstream_rev?: string | null;
+  /** `true` when `package_rollback` has a snapshot to restore. */
+  has_snapshots: boolean;
+}
+
+/** Result of `package_rollback`: the latest snapshot was restored. */
+export interface PackageRollbackResult {
+  package_id: string;
+  snapshot_id: string;
+  restored_at_ms: number;
 }
 
 export interface UpstreamPrRequest {
@@ -500,14 +519,14 @@ export type UpstreamPrStatus = {
   | { state: "discarded" }
 );
 
+/** One skin of `skin_list_available` / the result of `skin_activate` (host `SkinDescriptor`). */
 export interface SkinInfo {
   id: string;
   name: string;
   description?: string | null;
-  version: string;
   layer: PackageLayer;
   active: boolean;
-  form_factors?: string[];
+  polygon_hit_test: boolean;
 }
 
 export interface TaskCallbackEvent {
@@ -530,22 +549,30 @@ export interface ChatMessage {
   streaming?: boolean;
 }
 
+/** Result of `worktree_get_diff` (host `WorktreeSummary`). */
 export interface WorktreeDiffResponse {
-  session_id: SessionId;
-  branch: string;
-  diff_text: string;
-  files_changed?: number;
-  insertions?: number;
-  deletions?: number;
+  /** Files changed against the task's base commit, sorted. */
+  changed_files: string[];
+  /** `git status --porcelain` of the worktree (uncommitted changes). */
+  porcelain_status: string;
+  /** Unified diff of committed and tracked changes against the base commit. */
+  unified_diff: string;
 }
 
+/** What `worktree_merge` did. */
+export type WorktreeActionOutcome = "merged" | "no_changes" | "conflict";
+
+/** Result of `worktree_merge` (host `WorktreeMergeView`). */
 export interface WorktreeMergeResponse {
   session_id: SessionId;
-  merged: boolean;
-  target_branch?: string;
-  commit_sha?: string;
-  conflict_files?: string[];
-  message?: string;
+  outcome: WorktreeActionOutcome;
+  /** `HEAD` after a merge. */
+  commit_sha?: string | null;
+  conflicting_files: string[];
+  /** `true` when the worktree directory was removed. */
+  worktree_removed: boolean;
+  /** One line for the user. */
+  message: string;
 }
 
 export interface SubagentTreeNode {

@@ -570,15 +570,15 @@ export class BsChatPane extends BsElement {
     }
     const title = prompt.split("\n")[0].slice(0, 64) || "Background task";
     try {
-      const session = await this.client.session_spawn_task({
+      const res = await this.client.session_spawn_task({
         bot_id: this._botId ?? this.store.getBots(this._projectId)[0]?.id ?? "bot_main",
         project_id: this._projectId ?? null,
         origin_session_id: this._sessionId ?? null,
         title,
-        prompt,
+        distilled_brief: prompt,
         isolate_worktree: true,
       });
-      this.emitEvent("bs-task-spawned", { session });
+      this.emitEvent("bs-task-spawned", { sessionId: res.session_id });
       this.render();
     } catch (err) {
       this.errorMsg = err instanceof Error ? err.message : String(err);
@@ -590,15 +590,15 @@ export class BsChatPane extends BsElement {
     this.errorMsg = null;
     const title = msg.body.split("\n")[0].slice(0, 64) || "Follow-up task";
     try {
-      const session = await this.client.session_spawn_task({
+      const res = await this.client.session_spawn_task({
         bot_id: this._botId ?? null,
         project_id: this._projectId ?? null,
         origin_session_id: this._sessionId ?? null,
         title,
-        prompt: msg.body,
+        distilled_brief: msg.body,
         isolate_worktree: true,
       });
-      this.emitEvent("bs-task-spawned", { session });
+      this.emitEvent("bs-task-spawned", { sessionId: res.session_id });
     } catch (err) {
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.render();

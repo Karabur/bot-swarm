@@ -62,3 +62,26 @@ fn every_command_uses_snake_case_argument_names() {
         offenders.join("\n")
     );
 }
+
+/// `bot_save_workspace` takes the raw `bot.toml` the SDK editor sends (review-3 U2).
+#[test]
+fn bot_save_accepts_raw_bot_toml_or_a_parsed_manifest() -> anyhow::Result<()> {
+    use bs_desktop::ipc_commands::resolve_bot_manifest_arg;
+
+    let raw = "name = \"Helper\"\nharness = \"claude\"\nmax_concurrent_sessions = 2\n";
+    let parsed = resolve_bot_manifest_arg(None, Some(raw.to_owned()))?;
+    assert_eq!(parsed.name, "Helper");
+    assert_eq!(parsed.max_concurrent_sessions, 2);
+
+    let again = resolve_bot_manifest_arg(Some(parsed.clone()), None)?;
+    assert_eq!(again.name, parsed.name);
+
+    let bad = resolve_bot_manifest_arg(None, Some("name = ".to_owned()));
+    assert!(
+        bad.is_err_and(|e| e.to_string().contains("bot.toml is not valid")),
+        "invalid TOML must be refused with a clear error"
+    );
+    assert!(resolve_bot_manifest_arg(None, None).is_err());
+    assert!(resolve_bot_manifest_arg(Some(parsed), Some(raw.to_owned())).is_err());
+    Ok(())
+}

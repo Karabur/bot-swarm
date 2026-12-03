@@ -2,6 +2,7 @@ import { BsElement } from "../base-element.js";
 import type {
   CatalogItem,
   CatalogListEntry,
+  CatalogWithItems,
   CatalogLoadError,
   LaunchParamField,
   ProjectId,
@@ -40,7 +41,7 @@ const EXTRA_CSS = `
 export function normalizeCatalogEntries(raw: unknown): CatalogListEntry[] {
   if (!Array.isArray(raw)) return [];
   const out: CatalogListEntry[] = [];
-  for (const entry of raw as Array<Partial<CatalogListEntry>>) {
+  for (const entry of raw as Array<Partial<CatalogListEntry> & Partial<CatalogWithItems>>) {
     const catalog = entry?.catalog ?? entry?.descriptor;
     if (!catalog) continue;
     out.push({
@@ -116,9 +117,7 @@ export class BsCatalogLauncher extends BsElement {
     this.errorMsg = null;
     this.render();
     try {
-      const result = await this.client.catalog_list(
-        this._projectId ? { project_id: this._projectId } : undefined,
-      );
+      const result = await this.client.catalog_list();
       this._catalogs = normalizeCatalogEntries(result);
       this.ensureSelection();
     } catch (err) {
@@ -237,7 +236,7 @@ export class BsCatalogLauncher extends BsElement {
         item_id: this.selectedItemId,
         params: { ...this.formValues },
       });
-      this.launchMessage = `Launched (${result.status})${result.session_id ? `: ${result.session_id}` : ""}`;
+      this.launchMessage = `Launched (${result.status}): ${result.session_id}`;
       this.emitEvent("bs-catalog-launched", {
         catalogId: this.selectedCatalogId,
         itemId: this.selectedItemId,

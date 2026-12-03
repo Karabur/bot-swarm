@@ -5,11 +5,13 @@
 //! made zero commits or several.
 
 use anyhow::Result;
-use bs_desktop::ipc_commands::{worktree_get_diff_impl, worktree_merge_impl};
+use bs_desktop::ipc_commands::{
+    worktree_get_diff_impl, worktree_merge_impl, WorktreeActionOutcome,
+};
 use bs_desktop::state::{AckTestExecutor, DesktopHostState};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
 use bs_proto::{BotId, ProjectId, ProjectManifest, SessionId, SessionKind, SessionState};
-use bs_sandbox::{MergeOutcome, TaskWorktree};
+use bs_sandbox::TaskWorktree;
 use bs_storage::{AppPaths, ProjectRecord, SessionRecord, StoredTrustStatus};
 use std::path::Path;
 use std::process::Command;
@@ -139,8 +141,10 @@ async fn task_with_zero_commits_diffs_and_merges_against_its_true_base() -> Resu
     );
     assert!(summary.unified_diff.is_empty());
 
-    let outcome = worktree_merge_impl(&state, wt.session_id.to_string(), Some(false)).await?;
-    assert_eq!(outcome, MergeOutcome::NoChanges);
+    let view = worktree_merge_impl(&state, wt.session_id.to_string(), Some(false)).await?;
+    assert_eq!(view.outcome, WorktreeActionOutcome::NoChanges);
+    assert!(view.commit_sha.is_none());
+    assert!(!view.worktree_removed);
     assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, head_before);
     Ok(())
 }
@@ -164,11 +168,14 @@ async fn task_with_two_commits_diffs_and_merges_against_its_true_base() -> Resul
     assert!(summary.unified_diff.contains("+two"));
     assert!(!summary.unified_diff.contains("base.txt"));
 
-    let outcome = worktree_merge_impl(&state, wt.session_id.to_string(), Some(true)).await?;
-    assert!(
-        matches!(outcome, MergeOutcome::MergedCleanly { .. }),
-        "expected a clean merge, got {outcome:?}"
+    let view = worktree_merge_impl(&state, wt.session_id.to_string(), Some(true)).await?;
+    assert_eq!(
+        view.outcome,
+        WorktreeActionOutcome::Merged,
+        "expected a clean merge, got {view:?}"
     );
+    assert_eq!(view.commit_sha, Some(git(&repo, &["rev-parse", "HEAD"])?));
+    assert!(view.worktree_removed);
     for name in ["first.txt", "second.txt", "unrelated.txt", "base.txt"] {
         assert!(repo.join(name).is_file(), "{name} missing after merge");
     }

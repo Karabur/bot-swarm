@@ -40,7 +40,7 @@ describe("Bundled v1 skins (T7.1 - T7.3)", () => {
       soul_md: "# Soul",
       agents_md: "# Agents",
       bot_toml: 'name = "Main"\nharness = "claude"\n',
-      memory_entries: [],
+      recent_memories: [],
     }));
     host = new BsDrawerHost();
   });

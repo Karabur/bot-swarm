@@ -1,7 +1,8 @@
 import type {
   BotId,
+  BotManifest,
   BotWorkspaceFiles,
-  CatalogListEntry,
+  CatalogWithItems,
   ChatMessage,
   PluginSettingsPayload,
   PowerThrottleEvent,
@@ -9,6 +10,7 @@ import type {
   ProjectManifest,
   PackageExportResult,
   PackageImportOutcome,
+  PackageRollbackResult,
   PackageSummary,
   SessionId,
   SkinInfo,
@@ -16,7 +18,6 @@ import type {
   UpstreamPrRequest,
   UpstreamPrStatus,
   WorldDelta,
-  WorldSession,
   WorldSnapshot,
   WorktreeDiffResponse,
   WorktreeMergeResponse,
@@ -131,53 +132,85 @@ export interface GroupChatPostArgs {
 export interface GroupChatPostResult {
   msg_id: string;
   woken_bots: BotId[];
+  /** `chat` sessions that received a turn for the woken Bots. */
+  woken_sessions: SessionId[];
   paused_for_turn_limit: boolean;
   pause_banner?: string | null;
+  consecutive_bot_turns: number;
 }
 
+/**
+ * With `origin_session_id`, the task branches off that chat session and inherits its Bot and
+ * Project; without it, the task starts for `bot_id` / `project_id`.
+ */
 export interface SessionSpawnTaskArgs {
+  origin_session_id?: SessionId | null;
   bot_id?: BotId | null;
   project_id?: ProjectId | null;
-  origin_session_id?: SessionId | null;
   title: string;
-  prompt: string;
-  isolate_worktree?: boolean;
+  /** The task brief the agent receives as its prompt. */
+  distilled_brief: string;
   context_refs?: string[];
+  isolate_worktree?: boolean;
+  workflow_id?: string | null;
+}
+
+export interface SessionSpawnTaskResult {
+  session_id: SessionId;
 }
 
 export interface CatalogLaunchArgs {
   catalog_id: string;
   item_id: string;
-  params: Record<string, unknown>;
+  project_id?: ProjectId | null;
+  bot_id?: BotId | null;
+  params?: Record<string, unknown>;
 }
 
 export interface CatalogLaunchResult {
-  session_id?: SessionId | null;
-  workflow_run_id?: string | null;
+  /** The task or workflow session that was started. */
+  session_id: SessionId;
+  /** Session state at launch (`"queued"`). */
   status: string;
+  /** Set when the launch started a workflow run. */
+  workflow_id?: string | null;
 }
 
-/** Result of saving `bot.toml` / `project.toml`. */
+/** Fields shared by the results of saving `bot.toml` / `project.toml`. */
 export interface ConfigSaveResult {
-  saved?: boolean;
-  config_hash?: string;
-  sha256?: string;
+  /** Canonical SHA-256 of the saved file. */
+  sha256: string;
   /**
    * `true` when the host saved the file but did not trust it: the user must confirm it in the
    * Core approval window before its triggers / context mounts activate (`SEC-S2`).
    */
-  pending_config_trust?: boolean;
+  pending_config_trust: boolean;
+}
+
+/** Result of `bot_save_workspace`. */
+export interface BotSaveResult extends ConfigSaveResult {
+  bot_id: BotId;
+  workspace_path: string;
+}
+
+/** Result of `project_save_manifest`. */
+export interface ProjectSaveResult extends ConfigSaveResult {
+  project_id: ProjectId;
+  project_toml_path: string;
 }
 
 /** User-facing notice for a config save that waits for Core approval. */
 export const PENDING_CONFIG_TRUST_NOTICE =
   "Saved. Confirm this change in the Bot Swarm approval window to activate it.";
 
+/** Saves a Bot workspace. Send the manifest as raw `bot_toml` text or as a parsed `manifest`. */
 export interface BotSaveWorkspaceArgs {
   bot_id: BotId;
+  project_id?: ProjectId | null;
   soul_md: string;
   agents_md: string;
-  bot_toml: string;
+  bot_toml?: string;
+  manifest?: BotManifest;
 }
 
 /**
@@ -214,8 +247,8 @@ export class SkinSdkClient {
     });
   }
 
-  session_spawn_task(args: SessionSpawnTaskArgs): Promise<WorldSession> {
-    return this.transport.invoke<WorldSession>("session_spawn_task", {
+  session_spawn_task(args: SessionSpawnTaskArgs): Promise<SessionSpawnTaskResult> {
+    return this.transport.invoke<SessionSpawnTaskResult>("session_spawn_task", {
       ...args,
     });
   }
@@ -247,14 +280,9 @@ export class SkinSdkClient {
     return this.transport.invoke<WorktreeMergeResponse>("worktree_merge", args);
   }
 
-  catalog_list(args?: {
-    catalog_id?: string;
-    project_id?: ProjectId | null;
-  }): Promise<CatalogListEntry[]> {
-    return this.transport.invoke<CatalogListEntry[]>(
-      "catalog_list",
-      args ? { ...args } : undefined,
-    );
+  /** Every catalog with its items (host `CatalogWithItems`: `descriptor`, `items`, `load_errors`). */
+  catalog_list(): Promise<CatalogWithItems[]> {
+    return this.transport.invoke<CatalogWithItems[]>("catalog_list");
   }
 
   catalog_launch(args: CatalogLaunchArgs): Promise<CatalogLaunchResult> {
@@ -263,25 +291,24 @@ export class SkinSdkClient {
     });
   }
 
-  bot_read_workspace(args: { bot_id: BotId }): Promise<BotWorkspaceFiles> {
+  bot_read_workspace(args: {
+    bot_id: BotId;
+    project_id?: ProjectId | null;
+  }): Promise<BotWorkspaceFiles> {
     return this.transport.invoke<BotWorkspaceFiles>("bot_read_workspace", args);
   }
 
-  bot_save_workspace(
-    args: BotSaveWorkspaceArgs,
-  ): Promise<ConfigSaveResult> {
-    return this.transport.invoke<ConfigSaveResult>("bot_save_workspace", {
+  bot_save_workspace(args: BotSaveWorkspaceArgs): Promise<BotSaveResult> {
+    return this.transport.invoke<BotSaveResult>("bot_save_workspace", {
       ...args,
     });
   }
 
   project_save_manifest(args: {
     manifest: ProjectManifest;
-  }): Promise<ConfigSaveResult & { project_id?: ProjectId }> {
-    return this.transport.invoke<ConfigSaveResult & { project_id?: ProjectId }>(
-      "project_save_manifest",
-      args,
-    );
+    repo_path?: string | null;
+  }): Promise<ProjectSaveResult> {
+    return this.transport.invoke<ProjectSaveResult>("project_save_manifest", args);
   }
 
   plugin_get_settings(args: {
@@ -296,11 +323,8 @@ export class SkinSdkClient {
   plugin_save_settings(args: {
     plugin_id: string;
     values: Record<string, unknown>;
-  }): Promise<{ saved: boolean }> {
-    return this.transport.invoke<{ saved: boolean }>(
-      "plugin_save_settings",
-      args,
-    );
+  }): Promise<void> {
+    return this.transport.invoke<void>("plugin_save_settings", args);
   }
 
   skin_set_hit_regions(args: {
@@ -313,8 +337,8 @@ export class SkinSdkClient {
     return this.transport.invoke<SkinInfo[]>("skin_list_available");
   }
 
-  skin_activate(args: { skin_id: string }): Promise<void> {
-    return this.transport.invoke<void>("skin_activate", args);
+  skin_activate(args: { skin_id: string }): Promise<SkinInfo> {
+    return this.transport.invoke<SkinInfo>("skin_activate", args);
   }
 
   package_list_all(): Promise<PackageSummary[]> {
@@ -342,23 +366,13 @@ export class SkinSdkClient {
     return this.transport.invoke<PackageExportResult>("package_export_zip", args);
   }
 
-  package_rollback(args: {
-    package_id: string;
-    snapshot_id?: string;
-  }): Promise<{ rolled_back: boolean; snapshot_id?: string }> {
-    return this.transport.invoke<{ rolled_back: boolean; snapshot_id?: string }>(
-      "package_rollback",
-      args,
-    );
+  /** Restores the package's latest snapshot. Fails when it has none (`has_snapshots`). */
+  package_rollback(args: { package_id: string }): Promise<PackageRollbackResult> {
+    return this.transport.invoke<PackageRollbackResult>("package_rollback", args);
   }
 
-  package_graduate_override(args: {
-    package_id: string;
-  }): Promise<{ graduated: boolean; package_id: string }> {
-    return this.transport.invoke<{ graduated: boolean; package_id: string }>(
-      "package_graduate_override",
-      args,
-    );
+  package_graduate_override(args: { package_id: string }): Promise<void> {
+    return this.transport.invoke<void>("package_graduate_override", args);
   }
 
   /**

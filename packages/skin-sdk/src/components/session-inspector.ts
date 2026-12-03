@@ -265,10 +265,21 @@ export class BsSessionInspector extends BsElement {
       );
 
       if (this.diffData) {
+        const files = this.diffData.changed_files;
+        panel.appendChild(
+          el("div", {
+            className: "bs-muted",
+            text:
+              files.length === 0
+                ? "No changed files."
+                : `${files.length} changed: ${files.join(", ")}`,
+            attrs: { "data-testid": "worktree-changed-files" },
+          }),
+        );
         panel.appendChild(
           el("pre", {
             className: "bs-diff-box",
-            text: this.diffData.diff_text || "(empty diff)",
+            text: this.diffData.unified_diff || "(empty diff)",
             attrs: { "data-testid": "worktree-diff" },
           }),
         );
@@ -277,10 +288,11 @@ export class BsSessionInspector extends BsElement {
         panel.appendChild(
           el("div", {
             className: "bs-badge",
-            text: this.mergeResult.merged
-              ? `Merged into ${this.mergeResult.target_branch ?? "main"}`
-              : this.mergeResult.message ?? "Worktree discarded / not merged",
-            attrs: { "data-testid": "merge-status" },
+            text: this.mergeResult.message,
+            attrs: {
+              "data-testid": "merge-status",
+              "data-outcome": this.mergeResult.outcome,
+            },
           }),
         );
       }

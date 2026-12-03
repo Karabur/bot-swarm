@@ -54,19 +54,7 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
         created_at_ms: 101,
       },
     }));
-    transport.onInvoke("session_spawn_task", (args) => ({
-      id: "sess_spawned_1",
-      kind: "task",
-      node_id: "node_local",
-      project_id: "proj_acme",
-      bot_id: "bot_main",
-      title: String(args?.title ?? ""),
-      state: "queued",
-      activity: "idle",
-      dag_steps: [],
-      created_at_ms: 200,
-      updated_at_ms: 200,
-    }));
+    transport.onInvoke("session_spawn_task", () => ({ session_id: "sess_spawned_1" }));
 
     const chat = new BsChatPane();
     chat.store = store;
@@ -124,9 +112,9 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     spinBtn?.click();
 
     await vi.waitFor(() => {
-      expect(
-        transport.calls.some((c) => c.cmd === "session_spawn_task"),
-      ).toBe(true);
+      const spawn = transport.calls.find((c) => c.cmd === "session_spawn_task");
+      expect(spawn?.args?.distilled_brief).toContain("Here is a fix");
+      expect(spawn?.args).not.toHaveProperty("prompt");
     });
 
     // Inline task_callback card
@@ -144,15 +132,17 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
 
   it("renders <bs-session-inspector> subagent tree, steer/cancel, and worktree diff/merge", async () => {
     transport.onInvoke("worktree_get_diff", () => ({
-      session_id: "sess_task_1",
-      branch: "bs/main/billing-tax-fix",
-      diff_text: "--- a/tax.rs\n+++ b/tax.rs\n+round_half_up()",
+      changed_files: ["tax.rs"],
+      porcelain_status: "",
+      unified_diff: "--- a/tax.rs\n+++ b/tax.rs\n+round_half_up()",
     }));
     transport.onInvoke("worktree_merge", () => ({
       session_id: "sess_task_1",
-      merged: true,
-      target_branch: "main",
+      outcome: "merged",
       commit_sha: "abc1234",
+      conflicting_files: [],
+      worktree_removed: true,
+      message: "Merged into HEAD at abc1234",
     }));
 
     const inspector = new BsSessionInspector();
@@ -222,7 +212,7 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
       expect(
         inspector.shadowRoot?.querySelector('[data-testid="merge-status"]')
           ?.textContent,
-      ).toContain("Merged into main");
+      ).toContain("Merged into HEAD at abc1234");
     });
   });
 
@@ -297,11 +287,12 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
       soul_md: "# Soul",
       agents_md: "# Agents",
       bot_toml: 'name = "Main"\nharness = "claude"\n',
-      memory_entries: [],
+      recent_memories: [],
     }));
     transport.onInvoke("bot_save_workspace", () => ({
       bot_id: "bot_main",
       sha256: "abc",
+      workspace_path: "/tmp/bot_main",
       pending_config_trust: true,
     }));
     const editor = new BsBotWorkspaceEditor();
@@ -367,8 +358,8 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     ]);
     transport.onInvoke("catalog_launch", () => ({
       session_id: "sess_wf_1",
-      workflow_run_id: "wfr_1",
-      status: "started",
+      status: "queued",
+      workflow_id: "code-review",
     }));
 
     const launcher = new BsCatalogLauncher();
@@ -470,11 +461,15 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
         triggers: [],
         allowed_secrets: [],
       },
-      memory_entries: [{ name: "notes.md", content: "Remember tax rules" }],
+      project_id: "proj_acme",
+      workspace_path: "/tmp/bot_main",
+      recent_memories: [{ file_name: "notes.md", content: "Remember tax rules", modified_ms: 1 }],
     }));
     transport.onInvoke("bot_save_workspace", () => ({
-      saved: true,
-      config_hash: "sha256:1234567890abcdef",
+      bot_id: "bot_main",
+      sha256: "1234567890abcdef",
+      workspace_path: "/tmp/bot_main",
+      pending_config_trust: false,
     }));
 
     const editor = new BsBotWorkspaceEditor();
@@ -516,11 +511,20 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
       );
       expect(saveCall?.args?.soul_md).toBe("# Updated Soul");
       expect(String(saveCall?.args?.bot_toml)).toContain("[[triggers]]");
+      expect(saveCall?.args?.project_id).toBe("proj_acme");
     });
+    await vi.waitFor(() => {
+      expect(editor.shadowRoot?.textContent).toContain("Saved & trusted (1234567890ab)");
+    });
+    editor.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-tab="memory"]')
+      ?.click();
+    expect(editor.shadowRoot?.textContent).toContain("notes.md");
+    expect(editor.shadowRoot?.textContent).toContain("Remember tax rules");
   });
 
   it("renders <bs-plugin-settings-form> and saves values", async () => {
-    transport.onInvoke("plugin_save_settings", () => ({ saved: true }));
+    transport.onInvoke("plugin_save_settings", () => null);
 
     const form = new BsPluginSettingsForm();
     form.store = store;
@@ -605,8 +609,10 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
 
   it("supports switcher, context mounts, roster, and package manager graduation/PR", async () => {
     transport.onInvoke("project_save_manifest", (args) => ({
-      saved: true,
       project_id: (args?.manifest as { project_id: string }).project_id,
+      sha256: "abc",
+      project_toml_path: "/tmp/project.toml",
+      pending_config_trust: false,
     }));
     transport.onInvoke("package_list_all", () => [
       {
@@ -621,13 +627,10 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
           local_hash: "abc",
           bundled_hash: "abc",
         },
-        snapshots: [{ snapshot_id: "snap_1", created_at_ms: 100 }],
+        has_snapshots: true,
       },
     ]);
-    transport.onInvoke("package_graduate_override", () => ({
-      graduated: true,
-      package_id: "skin-classic-dashboard",
-    }));
+    transport.onInvoke("package_graduate_override", () => null);
     transport.onInvoke("package_submit_upstream_pr", () => ({
       request_id: "req_1",
       package_id: "skin-classic-dashboard",

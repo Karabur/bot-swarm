@@ -184,6 +184,94 @@ pub struct GroupChatPostResponse {
     pub consecutive_bot_turns: u32,
 }
 
+/// Result of `session_spawn_task`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnTaskResponse {
+    pub session_id: SessionId,
+}
+
+/// Result of `catalog_launch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogLaunchResponse {
+    /// The task or workflow session that was started.
+    pub session_id: SessionId,
+    /// Session state at launch (`"queued"`); progress streams as World deltas.
+    pub status: String,
+    /// The workflow id when the launch started a workflow run (`workflows` catalog).
+    pub workflow_id: Option<String>,
+}
+
+/// What a worktree action did (`worktree_merge`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeActionOutcome {
+    /// The task branch was merged into the repository `HEAD`.
+    Merged,
+    /// The task branch had no commits ahead of `HEAD`; nothing changed.
+    NoChanges,
+    /// The merge hit conflicts and was aborted; `HEAD` and the worktree are untouched.
+    Conflict,
+}
+
+/// Result of `worktree_merge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeMergeView {
+    pub session_id: SessionId,
+    pub outcome: WorktreeActionOutcome,
+    /// `HEAD` after a merge.
+    pub commit_sha: Option<String>,
+    /// Files in conflict when `outcome` is `conflict`.
+    pub conflicting_files: Vec<String>,
+    /// `true` when the worktree directory was removed.
+    pub worktree_removed: bool,
+    /// One line for the user.
+    pub message: String,
+}
+
+impl WorktreeMergeView {
+    /// Maps a merge result to the view returned to skins.
+    pub fn from_merge(
+        session_id: SessionId,
+        outcome: MergeOutcome,
+        worktree_removed: bool,
+    ) -> Self {
+        match outcome {
+            MergeOutcome::MergedCleanly { commit_sha } => Self {
+                message: format!("Merged into HEAD at {}", short_sha(&commit_sha)),
+                session_id,
+                outcome: WorktreeActionOutcome::Merged,
+                commit_sha: Some(commit_sha),
+                conflicting_files: Vec::new(),
+                worktree_removed,
+            },
+            MergeOutcome::NoChanges => Self {
+                session_id,
+                outcome: WorktreeActionOutcome::NoChanges,
+                commit_sha: None,
+                conflicting_files: Vec::new(),
+                worktree_removed,
+                message: "Nothing to merge: the task branch has no commits ahead of HEAD."
+                    .to_owned(),
+            },
+            MergeOutcome::ConflictDetected { conflicting_files } => Self {
+                message: format!(
+                    "Not merged: conflict in {}. The merge was aborted; the worktree is kept.",
+                    conflicting_files.join(", ")
+                ),
+                session_id,
+                outcome: WorktreeActionOutcome::Conflict,
+                commit_sha: None,
+                conflicting_files,
+                worktree_removed,
+            },
+        }
+    }
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
 /// A catalog source (e.g. one workflow file) that could not be loaded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogLoadError {
@@ -214,6 +302,8 @@ pub struct BotWorkspaceView {
     pub project_id: Option<ProjectId>,
     pub workspace_path: String,
     pub manifest: BotManifest,
+    /// `bot.toml` exactly as it is on disk (comments included), for raw editing.
+    pub bot_toml: String,
     pub soul_md: String,
     pub agents_md: String,
     pub recent_memories: Vec<MemoryEntryView>,
@@ -545,6 +635,41 @@ pub async fn session_spawn_task_impl(
     Ok(spawned)
 }
 
+/// Starts a task with no origin chat session (for example from a skin's composer before any
+/// chat turn). The task runs for `bot_id` in `project_id` as a user-interactive launch.
+#[allow(clippy::too_many_arguments)]
+pub async fn session_spawn_detached_task_impl(
+    state: &DesktopHostState,
+    project_id: Option<String>,
+    bot_id: Option<String>,
+    title: String,
+    distilled_brief: String,
+    context_refs: Vec<String>,
+    isolate_worktree: bool,
+    workflow_id: Option<String>,
+) -> Result<SessionId> {
+    let parsed_proj = project_id
+        .as_deref()
+        .map(str::parse::<ProjectId>)
+        .transpose()?;
+    let parsed_bot = bot_id.as_deref().map(str::parse::<BotId>).transpose()?;
+    Ok(state
+        .scheduler
+        .start_background_session(BackgroundSessionRequest {
+            project_id: parsed_proj,
+            bot_id: parsed_bot,
+            kind: SessionKind::Task,
+            title,
+            prompt: distilled_brief.clone(),
+            distilled_brief: Some(distilled_brief),
+            context_refs,
+            workflow_id,
+            isolate_worktree,
+            trigger_provenance: Some(TriggerProvenance::UserInteractive),
+        })
+        .await?)
+}
+
 pub async fn session_steer_impl(
     state: &DesktopHostState,
     session_id: String,
@@ -635,7 +760,7 @@ pub async fn worktree_merge_impl(
     state: &DesktopHostState,
     session_id: String,
     cleanup: Option<bool>,
-) -> Result<MergeOutcome> {
+) -> Result<WorktreeMergeView> {
     let sid = session_id.parse::<SessionId>()?;
     let (repo_root, wt) = resolve_session_worktree(state, &sid).await?;
     let outcome = state
@@ -643,13 +768,15 @@ pub async fn worktree_merge_impl(
         .merge_worktree_fast_forward_or_check(&repo_root, &wt)
         .await?;
 
+    let mut removed = false;
     if cleanup.unwrap_or(false) && matches!(outcome, MergeOutcome::MergedCleanly { .. }) {
-        let _ = state
+        removed = state
             .worktree_manager
             .cleanup_worktree(&repo_root, &wt, false)
-            .await;
+            .await
+            .is_ok();
     }
-    Ok(outcome)
+    Ok(WorktreeMergeView::from_merge(sid, outcome, removed))
 }
 
 pub async fn catalog_list_impl(state: &DesktopHostState) -> Result<Vec<CatalogWithItems>> {
@@ -800,10 +927,20 @@ pub async fn bot_read_workspace_impl(
     project_id: Option<String>,
 ) -> Result<BotWorkspaceView> {
     let bid = bot_id.parse::<BotId>()?;
-    let pid = project_id
+    let mut pid = project_id
         .as_deref()
         .map(str::parse::<ProjectId>)
         .transpose()?;
+    // A skin often knows only the Bot id; take its project from the World when not given.
+    if pid.is_none() {
+        pid = state
+            .world_hub
+            .snapshot()
+            .bots
+            .into_iter()
+            .find(|b| b.id == bid)
+            .and_then(|b| b.project_id);
+    }
 
     let rec = state
         .db
@@ -812,12 +949,15 @@ pub async fn bot_read_workspace_impl(
         .await?
         .ok_or_else(|| DesktopError::NotFound(format!("bot `{bid}`")))?;
 
-    let ctx = load_bot_context(&PathBuf::from(&rec.workspace_path), 10).await?;
+    let workspace = PathBuf::from(&rec.workspace_path);
+    let ctx = load_bot_context(&workspace, 10).await?;
+    let bot_toml = tokio::fs::read_to_string(workspace.join("bot.toml")).await?;
     Ok(BotWorkspaceView {
         bot_id: bid,
         project_id: pid,
         workspace_path: rec.workspace_path,
         manifest: ctx.manifest,
+        bot_toml,
         soul_md: ctx.soul_md,
         agents_md: ctx.agents_md,
         recent_memories: ctx
@@ -2034,26 +2174,51 @@ pub async fn group_chat_post(
     .await
 }
 
+/// Spawns a task. With `origin_session_id` it branches off that chat session (and inherits
+/// its Bot and Project); without it, it starts for `bot_id` / `project_id`.
 #[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 pub async fn session_spawn_task(
     state: State<'_, DesktopHostState>,
-    origin_session_id: String,
+    origin_session_id: Option<String>,
+    bot_id: Option<String>,
+    project_id: Option<String>,
     title: String,
     distilled_brief: String,
-    context_refs: Vec<String>,
-    isolate_worktree: bool,
+    context_refs: Option<Vec<String>>,
+    isolate_worktree: Option<bool>,
     workflow_id: Option<String>,
-) -> Result<SessionId> {
-    session_spawn_task_impl(
-        state.inner(),
-        origin_session_id,
-        title,
-        distilled_brief,
-        context_refs,
-        isolate_worktree,
-        workflow_id,
-    )
-    .await
+) -> Result<SpawnTaskResponse> {
+    let context_refs = context_refs.unwrap_or_default();
+    let isolate_worktree = isolate_worktree.unwrap_or(false);
+    let session_id = match origin_session_id.filter(|s| !s.trim().is_empty()) {
+        Some(origin) => {
+            session_spawn_task_impl(
+                state.inner(),
+                origin,
+                title,
+                distilled_brief,
+                context_refs,
+                isolate_worktree,
+                workflow_id,
+            )
+            .await?
+        }
+        None => {
+            session_spawn_detached_task_impl(
+                state.inner(),
+                project_id,
+                bot_id,
+                title,
+                distilled_brief,
+                context_refs,
+                isolate_worktree,
+                workflow_id,
+            )
+            .await?
+        }
+    };
+    Ok(SpawnTaskResponse { session_id })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2083,7 +2248,7 @@ pub async fn worktree_merge(
     state: State<'_, DesktopHostState>,
     session_id: String,
     cleanup: Option<bool>,
-) -> Result<MergeOutcome> {
+) -> Result<WorktreeMergeView> {
     worktree_merge_impl(state.inner(), session_id, cleanup).await
 }
 
@@ -2100,8 +2265,9 @@ pub async fn catalog_launch(
     project_id: Option<String>,
     bot_id: Option<String>,
     params: Option<serde_json::Value>,
-) -> Result<SessionId> {
-    catalog_launch_impl(
+) -> Result<CatalogLaunchResponse> {
+    let workflow_id = (catalog_id == WORKFLOWS_CATALOG_ID).then(|| item_id.clone());
+    let session_id = catalog_launch_impl(
         state.inner(),
         catalog_id,
         item_id,
@@ -2109,7 +2275,12 @@ pub async fn catalog_launch(
         bot_id,
         params,
     )
-    .await
+    .await?;
+    Ok(CatalogLaunchResponse {
+        session_id,
+        status: bs_proto::SessionState::Queued.as_str().to_owned(),
+        workflow_id,
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2128,16 +2299,39 @@ fn surface_pending_config_trust(app: &AppHandle) {
     }
 }
 
+/// `bot_save_workspace` takes the manifest either parsed (`manifest`) or as the raw text the
+/// editor shows (`bot_toml`). The raw form is parsed here; the file is written from the parsed
+/// manifest, so TOML comments are not kept.
+pub fn resolve_bot_manifest_arg(
+    manifest: Option<BotManifest>,
+    bot_toml: Option<String>,
+) -> Result<BotManifest> {
+    match (manifest, bot_toml) {
+        (Some(manifest), None) => Ok(manifest),
+        (None, Some(raw)) => toml::from_str::<BotManifest>(&raw)
+            .map_err(|e| DesktopError::InvalidArgument(format!("bot.toml is not valid: {e}"))),
+        (Some(_), Some(_)) => Err(DesktopError::InvalidArgument(
+            "bot_save_workspace takes `manifest` or `bot_toml`, not both".to_owned(),
+        )),
+        (None, None) => Err(DesktopError::InvalidArgument(
+            "bot_save_workspace needs `manifest` or `bot_toml`".to_owned(),
+        )),
+    }
+}
+
 #[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 pub async fn bot_save_workspace(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
     bot_id: String,
     project_id: Option<String>,
-    manifest: BotManifest,
+    manifest: Option<BotManifest>,
+    bot_toml: Option<String>,
     soul_md: String,
     agents_md: String,
 ) -> Result<BotSaveResponse> {
+    let manifest = resolve_bot_manifest_arg(manifest, bot_toml)?;
     let caller = classify_ipc_caller(state.inner(), window.label());
     let resp = bot_save_workspace_as(
         state.inner(),

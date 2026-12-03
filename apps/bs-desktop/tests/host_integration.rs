@@ -10,9 +10,9 @@ use bs_desktop::ipc_commands::{
     approval_list_pending_impl, approval_resolve_impl, bot_read_workspace_impl,
     bot_save_workspace_impl, chat_send_message_impl, ensure_trusted_approval_caller,
     package_rollback_impl, plugin_get_settings_impl, plugin_save_settings_impl,
-    prepare_upstream_pr, project_save_manifest_impl, session_spawn_task_impl, skin_activate_impl,
-    skin_list_available_impl, skin_set_hit_regions_impl, world_get_snapshot_impl,
-    UpstreamPrSubmitInput,
+    prepare_upstream_pr, project_save_manifest_impl, session_spawn_detached_task_impl,
+    session_spawn_task_impl, skin_activate_impl, skin_list_available_impl,
+    skin_set_hit_regions_impl, world_get_snapshot_impl, UpstreamPrSubmitInput,
 };
 use bs_desktop::skin_protocol::{
     error_to_http_response, resolve_skin_request_for_window, resolve_skin_uri,
@@ -308,6 +308,17 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
         bot_read_workspace_impl(&state, "bot_main".to_owned(), Some("proj_demo".to_owned()))
             .await?;
     assert_eq!(ws_view.soul_md, "# Soul");
+    assert!(
+        ws_view.bot_toml.contains("name = "),
+        "raw bot.toml: {}",
+        ws_view.bot_toml
+    );
+    // A skin that knows only the Bot id still finds a project-scoped Bot (review-3 U2).
+    let by_bot_only = bot_read_workspace_impl(&state, "bot_main".to_owned(), None).await?;
+    assert_eq!(
+        by_bot_only.project_id.as_ref().map(|p| p.as_str()),
+        Some("proj_demo")
+    );
 
     // Chat + spawn task + WorldSnapshot check.
     // chat_send_message returns right after enqueue; the reply arrives as World deltas.
@@ -356,7 +367,28 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
         None,
     )
     .await?;
+    // A task without an origin chat session runs for the given Bot (review-3 U2).
+    let detached_id = session_spawn_detached_task_impl(
+        &state,
+        Some("proj_demo".to_owned()),
+        Some("bot_main".to_owned()),
+        "Detached".to_owned(),
+        "Check the build".to_owned(),
+        Vec::new(),
+        false,
+        None,
+    )
+    .await?;
     let snap = world_get_snapshot_impl(&state);
+    let detached = snap
+        .sessions
+        .iter()
+        .find(|s| s.id == detached_id)
+        .ok_or_else(|| anyhow::anyhow!("detached task missing from the World"))?;
+    assert_eq!(
+        detached.bot_id.as_ref().map(|b| b.as_str()),
+        Some("bot_main")
+    );
     assert!(snap.projects.iter().any(|p| p.id.as_str() == "proj_demo"));
     assert!(snap.bots.iter().any(|b| b.id.as_str() == "bot_main"));
     assert!(snap.sessions.iter().any(|s| s.id == task_id));

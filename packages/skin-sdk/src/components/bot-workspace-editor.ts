@@ -1,6 +1,12 @@
 import { BsElement } from "../base-element.js";
 import { PENDING_CONFIG_TRUST_NOTICE } from "../ipc.js";
-import type { BotId, BotWorkspaceFiles, TriggerSpec } from "../types.js";
+import type {
+  BotId,
+  BotWorkspaceFiles,
+  MemoryEntrySummary,
+  ProjectId,
+  TriggerSpec,
+} from "../types.js";
 import { clearElement, el } from "../utils/dom.js";
 
 const EXTRA_CSS = `
@@ -31,12 +37,14 @@ export class BsBotWorkspaceEditor extends BsElement {
   static readonly tagName = "bs-bot-workspace-editor";
 
   private _botId: BotId = "";
+  /** Project of the Bot, from the last read (sent back on save). */
+  private projectId: ProjectId | null = null;
   private activeTab: EditorTab = "soul";
   private soulMd = "";
   private agentsMd = "";
   private botToml = "";
   private triggers: TriggerSpec[] = [];
-  private memoryEntries: BotWorkspaceFiles["memory_entries"] = [];
+  private memoryEntries: MemoryEntrySummary[] = [];
   private loading = false;
   private saving = false;
   private statusMsg: string | null = null;
@@ -90,11 +98,12 @@ export class BsBotWorkspaceEditor extends BsElement {
 
   applyWorkspaceFiles(files: BotWorkspaceFiles): void {
     this._botId = files.bot_id;
+    this.projectId = files.project_id ?? null;
     this.soulMd = files.soul_md;
     this.agentsMd = files.agents_md;
     this.botToml = files.bot_toml;
     this.triggers = files.manifest?.triggers ? [...files.manifest.triggers] : [];
-    this.memoryEntries = [...files.memory_entries];
+    this.memoryEntries = [...(files.recent_memories ?? [])];
     this.render();
   }
 
@@ -107,11 +116,12 @@ export class BsBotWorkspaceEditor extends BsElement {
     try {
       const res = await this.client.bot_save_workspace({
         bot_id: this._botId,
+        project_id: this.projectId,
         soul_md: this.soulMd,
         agents_md: this.agentsMd,
         bot_toml: this.botToml,
       });
-      const hash = res.config_hash ?? res.sha256;
+      const hash = res.sha256;
       this.statusMsg = res.pending_config_trust
         ? PENDING_CONFIG_TRUST_NOTICE
         : hash
@@ -340,7 +350,7 @@ export class BsBotWorkspaceEditor extends BsElement {
       for (const entry of this.memoryEntries) {
         panel.appendChild(
           el("div", { className: "bs-memory-item" }, [
-            el("div", { className: "bs-title", text: entry.name }),
+            el("div", { className: "bs-title", text: entry.file_name }),
             el("pre", { className: "bs-md-pre", text: entry.content }),
           ]),
         );
