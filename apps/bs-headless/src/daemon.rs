@@ -1678,8 +1678,13 @@ impl HeadlessNodeRuntime {
                                     delta,
                                 }).await?;
                             }
-                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                let snapshot = self.world_hub.snapshot();
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                // Resubscribe with the snapshot, so the deltas still queued
+                                // in the old receiver (older than the snapshot) are not sent
+                                // after it (review-3 R21).
+                                warn!(peer_id = %peer.peer_id, skipped, "world delta relay lagged; resyncing peer");
+                                let (snapshot, sub_rx) = self.world_hub.snapshot_and_subscribe();
+                                *rx = sub_rx;
                                 conn.send(&PeerRpcMessage::WorldSnapshot {
                                     node_id: self.identity.peer_id().clone(),
                                     snapshot,

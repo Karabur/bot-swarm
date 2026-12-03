@@ -94,20 +94,24 @@ export class WorldStore {
     this.emit();
   }
 
-  /** Hydrates and attaches live `bs://world-delta`, `bs://power-throttle`, and `bs://skin-reload` listeners. */
+  /**
+   * Hydrates and attaches live `bs://world-delta`, `bs://world-resync`, `bs://power-throttle`,
+   * and `bs://skin-reload` listeners.
+   */
   async connect(): Promise<void> {
     if (this.connected) {
       return;
     }
     this.connected = true;
-    const [unsubDelta, unsubThrottle, unsubReload] = await Promise.all([
+    const [unsubDelta, unsubResync, unsubThrottle, unsubReload] = await Promise.all([
       this.client.onWorldDelta((delta) => this.applyDelta(delta)),
+      this.client.onWorldResync((snapshot) => this.loadSnapshot(snapshot)),
       this.client.onPowerThrottle((ev) => this.applyPowerThrottle(ev)),
       this.client.onSkinReload(() => {
         void this.hydrate();
       }),
     ]);
-    this.unsubs = [unsubDelta, unsubThrottle, unsubReload];
+    this.unsubs = [unsubDelta, unsubResync, unsubThrottle, unsubReload];
     await this.hydrate();
   }
 

@@ -909,6 +909,17 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
       transport.calls.find((c) => c.cmd === "providers_open_window")?.args,
     ).toBeUndefined();
   });
+  it("replaces world state on a bs://world-resync snapshot (review-3 R21)", async () => {
+    transport.onInvoke("world_get_snapshot", () => createSampleSnapshot());
+    await store.connect();
+    expect(store.getSessions().length).toBeGreaterThan(0);
+
+    const resync = createSampleSnapshot();
+    resync.sessions = [];
+    transport.emitEvent("bs://world-resync", resync);
+    expect(store.getSessions()).toEqual([]);
+    store.disconnect();
+  });
   it("streams the bot reply into <bs-chat-pane> from World deltas after an enqueue-only send", async () => {
     transport.onInvoke("chat_send_message", () => ({
       session_id: "sess_stream_1",

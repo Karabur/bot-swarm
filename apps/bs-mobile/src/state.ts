@@ -219,9 +219,14 @@ export class MobileStore {
 
     try {
       if (!this.unlistenDeltas) {
-        this.unlistenDeltas = await this.rpc.subscribeWorldDeltas((delta) => {
-          this.applyWorldDelta(delta);
-        });
+        this.unlistenDeltas = await this.rpc.subscribeWorldDeltas(
+          (delta) => {
+            this.applyWorldDelta(delta);
+          },
+          (snapshot) => {
+            this.applySnapshot(snapshot);
+          },
+        );
       }
 
       const [snapshot, nodeStatuses, approvals] = await Promise.all([

@@ -22,6 +22,10 @@ pub const EVENT_POWER_THROTTLE: &str = "bs://power-throttle";
 /// Event name emitted when World Graph deltas arrive.
 pub const EVENT_WORLD_DELTA: &str = "bs://world-delta";
 
+/// Event name emitted with a full `WorldSnapshot` when the delta stream lagged and deltas were
+/// lost; the skin replaces its world state with it (review-3 R21).
+pub const EVENT_WORLD_RESYNC: &str = "bs://world-resync";
+
 /// Logical work-area bounds of an active display monitor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonitorWorkArea {

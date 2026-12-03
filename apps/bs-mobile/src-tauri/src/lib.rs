@@ -398,9 +398,24 @@ pub fn run_mobile_app() -> anyhow::Result<()> {
 
             let mut delta_rx = client.subscribe_world_deltas();
             let app_handle = app.handle().clone();
+            let relay_client = Arc::clone(&client);
             tauri::async_runtime::spawn(async move {
-                while let Ok(delta) = delta_rx.recv().await {
-                    let _ = app_handle.emit("bs://world-delta", &delta);
+                loop {
+                    match delta_rx.recv().await {
+                        Ok(delta) => {
+                            let _ = app_handle.emit("bs://world-delta", &delta);
+                        }
+                        // Deltas were lost: subscribe again first, then send the merged
+                        // snapshot so the UI replaces its state (review-3 R21). A delta that
+                        // lands in between is in the snapshot too; applying it again is a no-op.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "world delta relay lagged; resyncing UI");
+                            delta_rx = relay_client.subscribe_world_deltas();
+                            let snapshot = relay_client.world_snapshot();
+                            let _ = app_handle.emit("bs://world-resync", &snapshot);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
 

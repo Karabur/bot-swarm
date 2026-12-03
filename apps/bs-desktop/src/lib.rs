@@ -31,6 +31,7 @@ use crate::trusted_ui::approval_window::open_or_focus_approval_window;
 use crate::trusted_ui::{resolve_trusted_asset, TRUSTED_WINDOW_APPROVAL};
 use crate::window_manager::{
     clamp_main_window_if_needed, open_or_recreate_main_skin_window, EVENT_WORLD_DELTA,
+    EVENT_WORLD_RESYNC,
 };
 use bs_plugins::overlay::copy_dir_recursive;
 use bs_plugins::register_workflows_catalog;
@@ -533,9 +534,18 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 loop {
                     let delta = match delta_rx.recv().await {
                         Ok(delta) => delta,
-                        // A burst of streaming deltas outran the skin: drop the backlog, keep going.
+                        // A burst of deltas outran the forwarder and some were lost. Take a new
+                        // snapshot and subscription together and send the snapshot, so the skin
+                        // does not keep stale entities (review-3 R21).
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(skipped, "world delta forwarder lagged");
+                            tracing::warn!(skipped, "world delta forwarder lagged; resyncing skin");
+                            let state = delta_app.state::<DesktopHostState>();
+                            let (snapshot, fresh_rx) = state.world_hub.snapshot_and_subscribe();
+                            delta_rx = fresh_rx;
+                            tray::refresh_tray_status(&delta_app, &mut tray_status);
+                            if let Some(win) = delta_app.get_webview_window("main-skin") {
+                                let _ = win.emit(EVENT_WORLD_RESYNC, &snapshot);
+                            }
                             continue;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

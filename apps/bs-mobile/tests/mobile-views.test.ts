@@ -801,6 +801,11 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
     await transport.searchProjectContext("node_1", "proj_1", "tax", 10);
     const unsub = await transport.subscribeWorldDeltas(() => undefined);
     unsub();
+    const unsubBoth = await transport.subscribeWorldDeltas(
+      () => undefined,
+      () => undefined,
+    );
+    unsubBoth();
 
     expect(invoke).toHaveBeenCalledWith("mobile_get_world_snapshot", undefined);
     expect(invoke).toHaveBeenCalledWith("mobile_pair_node", {
@@ -818,6 +823,10 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
     });
     expect(listen).toHaveBeenCalledWith(
       "bs://world-delta",
+      expect.any(Function),
+    );
+    expect(listen).toHaveBeenCalledWith(
+      "bs://world-resync",
       expect.any(Function),
     );
 

@@ -63,8 +63,42 @@ impl FederatedWorldAggregator {
         guard.nodes.remove(source_node_id);
         guard.projects.retain(|(nid, _), _| nid != source_node_id);
         guard.bots.retain(|(nid, _, _), _| nid != source_node_id);
+        // Sessions and subagents the new snapshot no longer has get an `EntityRemoved`, so a
+        // resync snapshot (sent after a lagged stream) also clears what was removed meanwhile
+        // (review-3 R21).
+        let stale_sessions: Vec<SessionId> = guard
+            .sessions
+            .keys()
+            .filter(|(nid, _)| nid == source_node_id)
+            .map(|(_, id)| id.clone())
+            .collect();
+        let stale_subagents: Vec<SubagentId> = guard
+            .subagents
+            .keys()
+            .filter(|(nid, _)| nid == source_node_id)
+            .map(|(_, id)| id.clone())
+            .collect();
         guard.sessions.retain(|(nid, _), _| nid != source_node_id);
         guard.subagents.retain(|(nid, _), _| nid != source_node_id);
+        let kept_sessions: HashSet<&SessionId> = snapshot.sessions.iter().map(|s| &s.id).collect();
+        let kept_subagents: HashSet<&SubagentId> =
+            snapshot.subagents.iter().map(|s| &s.id).collect();
+        for id in stale_subagents {
+            if !kept_subagents.contains(&id) {
+                let _ = self.deltas_tx.send(WorldDelta::EntityRemoved {
+                    entity_kind: WorldEntityKind::Subagent,
+                    id: id.as_str().to_owned(),
+                });
+            }
+        }
+        for id in stale_sessions {
+            if !kept_sessions.contains(&id) {
+                let _ = self.deltas_tx.send(WorldDelta::EntityRemoved {
+                    entity_kind: WorldEntityKind::Session,
+                    id: id.as_str().to_owned(),
+                });
+            }
+        }
 
         for mut node in snapshot.nodes {
             if &node.id == source_node_id || guard.nodes.is_empty() || node.id == *source_node_id {
@@ -499,5 +533,53 @@ mod tests {
             }
         }
         assert!(saw_offline_node);
+    }
+
+    #[test]
+    fn resync_snapshot_removes_sessions_it_no_longer_has() {
+        let agg = FederatedWorldAggregator::new();
+        let node = NodeId::new("node_mac");
+        let session = |id: &SessionId| WorldSession {
+            id: id.clone(),
+            kind: SessionKind::Task,
+            node_id: node.clone(),
+            project_id: None,
+            bot_id: None,
+            origin_session_id: None,
+            title: "t".to_owned(),
+            state: SessionState::Completed,
+            activity: ActivityKind::Idle,
+            worktree_branch: None,
+            progress: None,
+            complexity: None,
+            dag_steps: Vec::new(),
+            token_usage: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let gone = SessionId::new_ulid();
+        let kept = SessionId::new_ulid();
+        let snap = |sessions: Vec<WorldSession>| WorldSnapshot {
+            generated_at_ms: 1,
+            nodes: Vec::new(),
+            projects: Vec::new(),
+            bots: Vec::new(),
+            sessions,
+            subagents: Vec::new(),
+            recent_flows: Vec::new(),
+        };
+        agg.upsert_snapshot(&node, snap(vec![session(&gone), session(&kept)]));
+        let mut rx = agg.subscribe();
+        agg.upsert_snapshot(&node, snap(vec![session(&kept)]));
+
+        let mut removed = Vec::new();
+        while let Ok(delta) = rx.try_recv() {
+            if let WorldDelta::EntityRemoved { entity_kind, id } = delta {
+                assert_eq!(entity_kind, WorldEntityKind::Session);
+                removed.push(id);
+            }
+        }
+        assert_eq!(removed, vec![gone.as_str().to_owned()]);
+        assert_eq!(agg.merged_snapshot().sessions.len(), 1);
     }
 }

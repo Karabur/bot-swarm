@@ -489,6 +489,14 @@ export class SkinSdkClient {
     return this.transport.listen<WorldDelta>("bs://world-delta", cb);
   }
 
+  /**
+   * Fires with a full `WorldSnapshot` when Core's delta stream lagged and some deltas were
+   * lost. Replace the world state with it; deltas after it apply on top.
+   */
+  onWorldResync(cb: (snapshot: WorldSnapshot) => void): Promise<() => void> {
+    return this.transport.listen<WorldSnapshot>("bs://world-resync", cb);
+  }
+
   onPowerThrottle(
     cb: (ev: PowerThrottleEvent) => void,
   ): Promise<() => void> {

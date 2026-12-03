@@ -89,8 +89,13 @@ export interface MobileRpcTransport {
     query: string,
     limit?: number,
   ): Promise<string[]>;
+  /**
+   * `onResync` gets a full merged snapshot when the relay lagged and lost deltas; the caller
+   * replaces its world state with it.
+   */
   subscribeWorldDeltas(
     listener: (delta: WorldDelta) => void,
+    onResync?: (snapshot: WorldSnapshot) => void,
   ): Promise<() => void>;
 }
 
@@ -221,14 +226,28 @@ export class TauriMobileRpcTransport implements MobileRpcTransport {
 
   async subscribeWorldDeltas(
     listener: (delta: WorldDelta) => void,
+    onResync?: (snapshot: WorldSnapshot) => void,
   ): Promise<() => void> {
     const tauri = getTauriGlobal();
     if (!tauri?.event?.listen) {
       return () => undefined;
     }
-    return tauri.event.listen<WorldDelta>("bs://world-delta", (ev) => {
+    const unlistenDelta = await tauri.event.listen<WorldDelta>("bs://world-delta", (ev) => {
       listener(ev.payload);
     });
+    if (!onResync) {
+      return unlistenDelta;
+    }
+    const unlistenResync = await tauri.event.listen<WorldSnapshot>(
+      "bs://world-resync",
+      (ev) => {
+        onResync(ev.payload);
+      },
+    );
+    return () => {
+      unlistenDelta();
+      unlistenResync();
+    };
   }
 }
 
