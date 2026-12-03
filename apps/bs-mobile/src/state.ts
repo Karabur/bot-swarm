@@ -81,6 +81,21 @@ export function renderSafeMarkdown(raw: string): string {
   });
 }
 
+/**
+ * The UI selection for a Project's shared group chat. The wire channel id is
+ * `groupChannelId(projectId)`; other selections are Bot ids (a direct channel with that Bot).
+ */
+export const WORKSPACE_CHANNEL = "workspace";
+
+/**
+ * Canonical group chat channel id, the same one the desktop uses, so both clients share one
+ * conversation: `proj:<project_id>:workspace` (bs-core `project_channel_id`), or
+ * `global:workspace` when no Project is selected (review-3 U24).
+ */
+export function groupChannelId(projectId: string | null | undefined): string {
+  return projectId ? `proj:${projectId}:${WORKSPACE_CHANNEL}` : `global:${WORKSPACE_CHANNEL}`;
+}
+
 export function slugFromBot(bot: WorldBot): string {
   const base = bot.name.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
   return base.replace(/^-+|-+$/g, "") || bot.id;
@@ -186,7 +201,7 @@ export class MobileStore {
       approvals: [],
       selectedNodeId: null,
       selectedProjectId: null,
-      selectedChannel: "group",
+      selectedChannel: WORKSPACE_CHANNEL,
       messagesByChannel: {},
       loading: false,
       errorMessage: null,
@@ -511,7 +526,7 @@ export class MobileStore {
       ...this.state,
       selectedNodeId: nodeId,
       selectedProjectId: projects[0]?.id ?? null,
-      selectedChannel: "group",
+      selectedChannel: WORKSPACE_CHANNEL,
     };
     this.notify();
     await this.syncActiveChat();
@@ -521,7 +536,7 @@ export class MobileStore {
     this.state = {
       ...this.state,
       selectedProjectId: projectId,
-      selectedChannel: "group",
+      selectedChannel: WORKSPACE_CHANNEL,
     };
     this.notify();
     await this.syncActiveChat();
@@ -567,6 +582,15 @@ export class MobileStore {
     });
   }
 
+  /** The wire channel id of the current selection (a canonical group id, or a Bot id). */
+  getActiveChannelId(): string {
+    return this.wireChannelId(this.state.selectedProjectId, this.state.selectedChannel);
+  }
+
+  private wireChannelId(projectId: string | null, selection: string): string {
+    return selection === WORKSPACE_CHANNEL ? groupChannelId(projectId) : selection;
+  }
+
   getChannelMessages(
     nodeId?: string | null,
     projectId?: string | null,
@@ -578,7 +602,7 @@ export class MobileStore {
     }
     const p =
       projectId === undefined ? this.state.selectedProjectId : projectId;
-    const ch = channel ?? this.state.selectedChannel;
+    const ch = this.wireChannelId(p, channel ?? this.state.selectedChannel);
     return this.state.messagesByChannel[this.channelCacheKey(n, p, ch)] ?? [];
   }
 
@@ -612,7 +636,7 @@ export class MobileStore {
       return;
     }
     const projectId = this.state.selectedProjectId;
-    const channelId = this.state.selectedChannel;
+    const channelId = this.getActiveChannelId();
     const messages = await this.rpc.syncChatMessages(
       nodeId,
       channelId,
@@ -639,8 +663,9 @@ export class MobileStore {
       return;
     }
     const projectId = this.state.selectedProjectId;
-    const channelId = this.state.selectedChannel;
-    const botId = channelId === "group" ? null : channelId;
+    const selection = this.state.selectedChannel;
+    const channelId = this.getActiveChannelId();
+    const botId = selection === WORKSPACE_CHANNEL ? null : selection;
     const parsedMentions = mentions ?? extractMentions(body);
 
     const res = await this.rpc.sendChatMessage({

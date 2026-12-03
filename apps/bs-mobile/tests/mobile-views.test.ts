@@ -589,10 +589,10 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
     const rpc = new MockMobileRpcTransport({
       snapshot: makeSeedSnapshot(),
       messages: {
-        "node_desktop::proj_billing::group": [
+        "node_desktop::proj_billing::proj:proj_billing:workspace": [
           {
             msg_id: "msg_seed_1",
-            channel_id: "group",
+            channel_id: "proj:proj_billing:workspace",
             project_id: "proj_billing",
             hlc: { wall_ms: 1_764_470_000_000, logical: 1, node_id: "node_desktop" },
             origin_node_id: "node_desktop",
@@ -643,7 +643,7 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
 
     expect(sendSpy).toHaveBeenCalledWith({
       nodeId: "node_desktop",
-      channelId: "group",
+      channelId: "proj:proj_billing:workspace",
       projectId: "proj_billing",
       botId: null,
       body: "@code-reviewer Please inspect invoice totals",
@@ -789,10 +789,10 @@ describe("Mobile Remote Client Views (T9.1 - T9.3)", () => {
       approved: true,
       note: "ok",
     });
-    await transport.syncChatMessages("node_1", "group", "proj_1");
+    await transport.syncChatMessages("node_1", "proj:proj_1:workspace", "proj_1");
     await transport.sendChatMessage({
       nodeId: "node_1",
-      channelId: "group",
+      channelId: "proj:proj_1:workspace",
       projectId: "proj_1",
       botId: null,
       body: "hi",

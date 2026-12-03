@@ -108,7 +108,7 @@ describe("mobile repaint keeps the user's place (review-3 U15)", () => {
     // A new message arrives in the channel: the message list must repaint.
     await rpc.sendChatMessage({
       nodeId: "node_a",
-      channelId: "group",
+      channelId: store.getActiveChannelId(),
       projectId: "proj_a",
       botId: null,
       body: "from another device",

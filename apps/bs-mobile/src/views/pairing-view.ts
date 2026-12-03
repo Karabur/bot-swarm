@@ -230,9 +230,9 @@ export function renderPairingView(
 
   container.innerHTML = `
     <div class="sheet-backdrop" data-modal="pairing">
-      <div class="sheet-panel" role="dialog" aria-label="Pair Swarm Node">
+      <div class="sheet-panel" role="dialog" aria-label="Pair Node">
         <div class="row-between" style="margin-bottom:12px">
-          <h2 style="margin:0;font-size:18px">Pair Swarm Node</h2>
+          <h2 style="margin:0;font-size:18px">Pair Node</h2>
           <button type="button" class="btn btn-sm" data-action="close-pairing">Close</button>
         </div>
         <p class="muted" style="margin-top:0">

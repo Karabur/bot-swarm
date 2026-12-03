@@ -5,6 +5,7 @@ import {
   renderSafeMarkdown,
   slugFromBot,
   type MobileStore,
+  WORKSPACE_CHANNEL,
 } from "../state.js";
 import { errorText, markView, rerenderIfShown } from "./view-utils.js";
 
@@ -73,7 +74,7 @@ export function renderProjectChatView(
 
   const projectOptions =
     projects.length === 0
-      ? `<option value="">All Node Activity</option>`
+      ? `<option value="">No Project</option>`
       : projects
           .map(
             (p) =>
@@ -82,7 +83,7 @@ export function renderProjectChatView(
           .join("");
 
   const channelTabsHtml = [
-    `<button type="button" class="pill-btn ${state.selectedChannel === "group" ? "active" : ""}" data-action="select-channel" data-channel-id="group">#group</button>`,
+    `<button type="button" class="pill-btn ${state.selectedChannel === WORKSPACE_CHANNEL ? "active" : ""}" data-action="select-channel" data-channel-id="${WORKSPACE_CHANNEL}">#${WORKSPACE_CHANNEL}</button>`,
     ...bots.map(
       (bot) =>
         `<button type="button" class="pill-btn ${state.selectedChannel === bot.id ? "active" : ""}" data-action="select-channel" data-channel-id="${escapeHtml(bot.id)}">@${escapeHtml(bot.name)}</button>`,
@@ -98,7 +99,7 @@ export function renderProjectChatView(
 
   const messagesHtml =
     messages.length === 0
-      ? `<div class="card" data-role="chat-empty"><p class="muted" style="margin:0">No messages in this channel yet. Mention a bot or send a prompt below.</p></div>`
+      ? `<div class="card" data-role="chat-empty"><p class="muted" style="margin:0">No messages in this channel yet. Mention a Bot or send a prompt below.</p></div>`
       : messages
           .map((msg) => {
             const isUser = msg.sender_kind === "human";
@@ -180,7 +181,7 @@ export function renderProjectChatView(
               ? `<select class="select" data-role="node-select" aria-label="Select node" style="max-width:42%">${nodeOptions}</select>`
               : ""
           }
-          <select class="select" data-role="project-select" aria-label="Select project">
+          <select class="select" data-role="project-select" aria-label="Select Project">
             ${projectOptions}
           </select>
         </div>
@@ -213,11 +214,11 @@ export function renderProjectChatView(
       <textarea
         class="textarea"
         data-role="chat-input"
-        placeholder="Message ${state.selectedChannel === "group" ? "#group" : `@${escapeHtml(state.selectedChannel)}`} (use @bot to route)…"
+        placeholder="Message ${state.selectedChannel === WORKSPACE_CHANNEL ? `#${WORKSPACE_CHANNEL}` : `@${escapeHtml(bots.find((b) => b.id === state.selectedChannel)?.name ?? state.selectedChannel)}`} (@ to mention a Bot)…"
       >${escapeHtml(draft.composerText)}</textarea>
       ${draft.sendError ? `<div class="error-banner" data-role="send-error">Not sent: ${escapeHtml(draft.sendError)}. Your message is kept; tap Send to retry.</div>` : ""}
       <div class="row-between">
-        <span class="muted">Tap @bot pills above to mention</span>
+        <span class="muted">Tap a Bot above to mention it</span>
         <button
           type="submit"
           class="btn btn-primary btn-sm"
@@ -338,7 +339,7 @@ export function renderProjectChatView(
           (msg.sender_kind === "bot"
             ? bots.find((b) => b.id === msg.sender_id)?.id
             : undefined) ??
-          (state.selectedChannel !== "group" ? state.selectedChannel : undefined) ??
+          (state.selectedChannel !== WORKSPACE_CHANNEL ? state.selectedChannel : undefined) ??
           bots[0]?.id ??
           "bot_main";
         draft.spinOffUseWorktree = true;

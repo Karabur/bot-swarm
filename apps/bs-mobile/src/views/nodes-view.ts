@@ -206,7 +206,7 @@ export function renderNodesView(
   container.innerHTML = `
     <div class="row-between" style="margin-bottom:10px">
       <div>
-        <h2 style="margin:0;font-size:18px">Swarm Nodes</h2>
+        <h2 style="margin:0;font-size:18px">Nodes</h2>
         <div class="muted">${nodes.length} paired ${nodes.length === 1 ? "node" : "nodes"}</div>
       </div>
       <button type="button" class="btn btn-primary btn-sm" data-action="open-pairing">

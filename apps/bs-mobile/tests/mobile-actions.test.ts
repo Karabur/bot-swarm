@@ -144,10 +144,10 @@ describe("mobile actions keep input and report failures (review-3 U14)", () => {
   it("the spin-off form stays open with its inputs until the task is created", async () => {
     const { rpc, store, container } = await setup({
       messages: {
-        "node_a::proj_a::group": [
+        "node_a::proj_a::proj:proj_a:workspace": [
           {
             msg_id: "m1",
-            channel_id: "group",
+            channel_id: "proj:proj_a:workspace",
             project_id: "proj_a",
             hlc: { wall_ms: 1, logical: 1, node_id: "node_a" },
             origin_node_id: "node_a",
