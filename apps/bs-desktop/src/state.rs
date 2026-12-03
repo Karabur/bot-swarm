@@ -127,6 +127,11 @@ pub struct DesktopHostState {
     /// outlive the switch; once tainted, `main-skin` is never treated as first-party again
     /// until restart (`SEC-U1`).
     pub main_skin_tainted: Arc<AtomicBool>,
+    /// Set once `main-skin` has been served skin files from a layer other than `bundled/` (a
+    /// `packages/local/` override) during this process lifetime. Such code may still manage
+    /// packages as Bot Swarm's own UI, but its config saves are never auto-trusted
+    /// (review-3 S-M9). Sticky for the same reason as [`Self::main_skin_tainted`].
+    pub main_skin_ran_override: Arc<AtomicBool>,
     pub sdk_dist_dir: PathBuf,
     pub hit_test_state: Arc<RwLock<HitTestState>>,
     /// Logical position of the main window per skin, saved in `window-positions.json`.
@@ -417,6 +422,7 @@ impl DesktopHostState {
             integrations,
             active_skin_id: Arc::new(RwLock::new(DEFAULT_SKIN_ID.to_owned())),
             main_skin_tainted: Arc::new(AtomicBool::new(false)),
+            main_skin_ran_override: Arc::new(AtomicBool::new(false)),
             sdk_dist_dir,
             hit_test_state: Arc::new(RwLock::new(HitTestState::default())),
             window_positions: Arc::new(RwLock::new(saved_positions)),
@@ -482,15 +488,34 @@ impl DesktopHostState {
     }
 
     /// Resolves the filesystem directory of the active skin via 3-layer [`OverlayResolver`].
+    ///
+    /// The `skin://` handler calls this for every file it serves to `main-skin`. When the
+    /// directory is not in the `bundled/` layer, it records that `main-skin` now runs override
+    /// code (see [`Self::main_skin_ran_override`]).
     pub fn active_skin_dir(&self) -> PathBuf {
         let skin_id = self.active_skin_id();
-        if let Ok(Some(pkg)) = self.overlay.resolve(&skin_id) {
-            return pkg.path;
-        }
-        if let Ok(Some(default_pkg)) = self.overlay.resolve(DEFAULT_SKIN_ID) {
-            return default_pkg.path;
+        for id in [skin_id.as_str(), DEFAULT_SKIN_ID] {
+            if let Ok(Some(pkg)) = self.overlay.resolve(id) {
+                if pkg.layer != PackageLayer::Bundled {
+                    self.main_skin_ran_override.store(true, Ordering::SeqCst);
+                }
+                return pkg.path;
+            }
         }
         self.overlay.bundled_dir.join(DEFAULT_SKIN_ID)
+    }
+
+    /// Returns `true` if `main-skin` may be running code that is not the bundled copy: the
+    /// active skin resolves to a non-bundled layer now, or such files were served earlier this
+    /// session (review-3 S-M9).
+    pub fn main_skin_runs_override(&self) -> bool {
+        if self.main_skin_ran_override.load(Ordering::SeqCst) {
+            return true;
+        }
+        !matches!(
+            self.overlay.resolve(&self.active_skin_id()),
+            Ok(Some(pkg)) if pkg.layer == PackageLayer::Bundled
+        )
     }
 
     /// Looks up a skin package manifest via [`OverlayResolver`].

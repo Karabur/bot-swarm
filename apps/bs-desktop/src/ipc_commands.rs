@@ -106,9 +106,13 @@ pub enum IpcCaller {
     Core,
     /// A compiled-in Core trusted window (`core-approval`, `core-palette`, `core-audit`).
     TrustedWindow { label: String },
-    /// `main-skin` running a first-party bundled skin (or a user-approved local override of one)
-    /// and never tainted by a third-party skin during this session.
+    /// `main-skin` running a first-party bundled skin, served only from `bundled/`, and never
+    /// tainted by a third-party skin during this session.
     FirstPartySkin { skin_id: String },
+    /// `main-skin` running a user-approved `packages/local/` override of a bundled skin (or
+    /// having run one earlier this session). It is Bot Swarm's own UI for package management,
+    /// but its config saves are not auto-trusted (review-3 S-M9).
+    LocalSkinOverride { skin_id: String },
     /// `main-skin` running any other skin, or tainted by one earlier this session.
     ThirdPartySkin { skin_id: String },
     /// Any other WebView label.
@@ -117,6 +121,10 @@ pub enum IpcCaller {
 
 impl IpcCaller {
     /// Edits from Bot Swarm's own UI auto-update the trusted config hash (architecture §5.2).
+    ///
+    /// Only Core, Core trusted windows and the bundled skin code qualify. A local override of a
+    /// bundled skin is user-changed code, so a `bot.toml` it saves (allowed secrets, triggers,
+    /// harness) waits for the user in `core-approval` like any other edit (review-3 S-M9).
     pub fn may_auto_trust_config(&self) -> bool {
         matches!(
             self,
@@ -135,7 +143,10 @@ impl IpcCaller {
     pub fn may_manage_installed_packages(&self) -> bool {
         matches!(
             self,
-            Self::Core | Self::TrustedWindow { .. } | Self::FirstPartySkin { .. }
+            Self::Core
+                | Self::TrustedWindow { .. }
+                | Self::FirstPartySkin { .. }
+                | Self::LocalSkinOverride { .. }
         )
     }
 
@@ -145,6 +156,7 @@ impl IpcCaller {
             Self::Core => "core".to_owned(),
             Self::TrustedWindow { label } => format!("trusted_window:{label}"),
             Self::FirstPartySkin { skin_id } => format!("skin:{skin_id}"),
+            Self::LocalSkinOverride { skin_id } => format!("local_skin:{skin_id}"),
             Self::ThirdPartySkin { skin_id } => format!("untrusted_skin:{skin_id}"),
             Self::UnknownWindow { label } => format!("window:{label}"),
         }
@@ -159,10 +171,12 @@ pub fn classify_ipc_caller(state: &DesktopHostState, window_label: &str) -> IpcC
         },
         MAIN_SKIN_WINDOW_LABEL => {
             let skin_id = state.active_skin_id();
-            if !state.main_skin_tainted() && state.is_first_party_skin(&skin_id) {
-                IpcCaller::FirstPartySkin { skin_id }
-            } else {
+            if state.main_skin_tainted() || !state.is_first_party_skin(&skin_id) {
                 IpcCaller::ThirdPartySkin { skin_id }
+            } else if state.main_skin_runs_override() {
+                IpcCaller::LocalSkinOverride { skin_id }
+            } else {
+                IpcCaller::FirstPartySkin { skin_id }
             }
         }
         other => IpcCaller::UnknownWindow {

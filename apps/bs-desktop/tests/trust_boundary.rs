@@ -130,13 +130,23 @@ async fn caller_classification_uses_window_label_active_skin_layer_and_taint() -
     assert!(first.may_auto_trust_config());
     assert!(!first.may_install_packages_directly());
 
-    // A user-approved local override of a bundled skin stays first-party.
+    // A user-approved local override of a bundled skin stays first-party for package
+    // management, but it is classified apart and never auto-trusts configs (review-3 S-M9).
     write_skin(
         &paths.packages_local_dir().join(DEFAULT_SKIN_ID),
         DEFAULT_SKIN_ID,
         "<html>classic (local)</html>",
     )?;
     assert!(state.is_first_party_skin(DEFAULT_SKIN_ID));
+    let local = classify_ipc_caller(&state, "main-skin");
+    assert_eq!(
+        local,
+        IpcCaller::LocalSkinOverride {
+            skin_id: DEFAULT_SKIN_ID.to_owned()
+        }
+    );
+    assert!(!local.may_auto_trust_config());
+    assert!(local.may_manage_installed_packages());
 
     // An installed package claiming a `bundled.*` id is never first-party.
     write_skin(
@@ -159,6 +169,52 @@ async fn caller_classification_uses_window_label_active_skin_layer_and_taint() -
         classify_ipc_caller(&state, "main-skin"),
         IpcCaller::ThirdPartySkin { .. }
     ));
+    Ok(())
+}
+
+/// review-3 S-M9: a `packages/local/` override of a bundled skin never auto-pins a `bot.toml`
+/// hash, and once `main-skin` has been served override files it stays that way, even after the
+/// override is removed.
+#[tokio::test]
+async fn local_override_of_bundled_skin_never_auto_trusts_bot_config() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (state, paths) = new_state(&tmp).await?;
+    let local_dir = paths.packages_local_dir().join(DEFAULT_SKIN_ID);
+    write_skin(&local_dir, DEFAULT_SKIN_ID, "<html>classic (local)</html>")?;
+
+    let caller = classify_ipc_caller(&state, "main-skin");
+    assert!(matches!(caller, IpcCaller::LocalSkinOverride { .. }));
+    let resp = bot_save_workspace_as(
+        &state,
+        &caller,
+        "bot_helper".to_owned(),
+        None,
+        bot_manifest_with_timer("Helper"),
+        "# Soul".to_owned(),
+        "# Agents".to_owned(),
+    )
+    .await?;
+    assert!(resp.pending_config_trust);
+    let bot_toml = PathBuf::from(&resp.workspace_path).join("bot.toml");
+    assert!(!ConfigTrustVerifier::verify_file(&state.db, &bot_toml)
+        .await?
+        .is_trusted());
+    let rec = state
+        .db
+        .bots()
+        .get_bot(None, &BotId::new("bot_helper"))
+        .await?
+        .expect("bot record");
+    assert_eq!(rec.trust_status, StoredTrustStatus::PendingConfigTrust);
+
+    // The skin:// handler serves the override's files to main-skin ...
+    assert_eq!(state.active_skin_dir(), local_dir);
+    // ... so removing the override later does not restore auto-trust: the old document can
+    // still be running in the same WebView.
+    fs::remove_dir_all(&local_dir)?;
+    let after = classify_ipc_caller(&state, "main-skin");
+    assert!(matches!(after, IpcCaller::LocalSkinOverride { .. }));
+    assert!(!after.may_auto_trust_config());
     Ok(())
 }
 
