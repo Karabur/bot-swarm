@@ -294,6 +294,17 @@ pub const GIT_IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// Most bytes a fetched Git package may hold (files of the checked-out tree).
 pub const MAX_GIT_PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Most bytes the staging directory of a Git import may hold while `git` fetches and checks
+/// out (objects plus the checked-out tree). It is watched while `git` runs, and `git` is
+/// stopped as soon as it goes over, so a hostile repository cannot fill the disk.
+pub const MAX_GIT_FETCH_BYTES: u64 = 3 * MAX_GIT_PACKAGE_BYTES;
+
+/// How often the staging directory is measured while `git` runs.
+const GIT_SIZE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Most bytes of `git` output kept (the rest is read and dropped).
+const MAX_GIT_OUTPUT_BYTES: u64 = 64 * 1024;
+
 /// Global `git` options for a package fetch, on top of
 /// [`bs_sandbox::HOST_GIT_HARDENING`] (no `core.fsmonitor`, no hooks):
 /// no `ext::`/`fd::` transports (they run commands), no submodules, no credential prompt
@@ -305,6 +316,8 @@ const GIT_IMPORT_HARDENING: &[&str] = &[
     "protocol.fd.allow=never",
     "-c",
     "protocol.file.allow=always",
+    "-c",
+    "protocol.http.allow=never",
     "-c",
     "submodule.recurse=false",
     "-c",
@@ -322,9 +335,9 @@ const GIT_IMPORT_HARDENING: &[&str] = &[
 ];
 
 /// Checks that `url` names a Git repository Bot Swarm may fetch a package from:
-/// `https://`, `http://`, `ssh://`, `git://`, `file://`, `user@host:path`, or an absolute
-/// local path. Anything that could be read as a `git` option or a command transport is
-/// rejected.
+/// `https://`, `ssh://`, `git://`, `file://`, `user@host:path`, or an absolute local path.
+/// Plain `http://` is rejected (anyone on the path could change the package), and so is
+/// anything that could be read as a `git` option or a command transport.
 pub fn validate_git_source(url: &str) -> Result<()> {
     let url = url.trim();
     let bad = |why: &str| Err(PluginError::GitImport(format!("`{url}`: {why}")));
@@ -340,7 +353,10 @@ pub fn validate_git_source(url: &str) -> Result<()> {
     if url.contains("::") {
         return bad("transport helpers (`<transport>::<address>`) are not allowed");
     }
-    let allowed_scheme = ["https://", "http://", "ssh://", "git://", "file://"]
+    if url.to_ascii_lowercase().starts_with("http://") {
+        return bad("plain http:// is not allowed; use https://");
+    }
+    let allowed_scheme = ["https://", "ssh://", "git://", "file://"]
         .iter()
         .any(|scheme| url.to_ascii_lowercase().starts_with(scheme));
     let scp_like = !url.contains("://")
@@ -383,9 +399,20 @@ pub fn validate_git_ref(git_ref: &str) -> Result<()> {
 /// Runs `git` on the host (not in an agent sandbox) with hardened options
 /// ([`bs_sandbox::HOST_GIT_HARDENING`] plus no command transports, no submodules, no
 /// filters), no terminal prompts, and no system or global git config, so neither the fetched
-/// repository nor the user's config can run code. After the checkout the `.git` directory is
-/// removed. A tree with symbolic links, or over [`MAX_GIT_PACKAGE_BYTES`], is rejected.
+/// repository nor the user's config can run code. While `git` fetches and checks out, `dest`
+/// is measured, and `git` is stopped once it holds more than [`MAX_GIT_FETCH_BYTES`]. After
+/// the checkout the `.git` directory is removed. A tree with symbolic links, or over
+/// [`MAX_GIT_PACKAGE_BYTES`], is rejected.
 pub async fn clone_git_package(url: &str, git_ref: &str, dest: &Path) -> Result<String> {
+    clone_git_package_within(url, git_ref, dest, MAX_GIT_FETCH_BYTES).await
+}
+
+async fn clone_git_package_within(
+    url: &str,
+    git_ref: &str,
+    dest: &Path,
+    fetch_limit: u64,
+) -> Result<String> {
     validate_git_source(url)?;
     validate_git_ref(git_ref)?;
     fs::create_dir_all(dest)?;
@@ -416,19 +443,8 @@ pub async fn clone_git_package(url: &str, git_ref: &str, dest: &Path) -> Result<
             .kill_on_drop(true);
         cmd
     };
-    let run = |mut cmd: tokio::process::Command, what: &'static str| async move {
-        let output = tokio::time::timeout(GIT_IMPORT_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| PluginError::GitImport(format!("`git {what}` took too long")))?
-            .map_err(|err| PluginError::GitImport(format!("cannot run git: {err}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail: String = stderr.trim().chars().take(600).collect();
-            return Err(PluginError::GitImport(format!(
-                "`git {what}` failed: {detail}"
-            )));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let run = |cmd: tokio::process::Command, what: &'static str| {
+        run_git_watched(cmd, what, dest, fetch_limit)
     };
 
     run(git(&["init", "--quiet"]), "init").await?;
@@ -456,6 +472,106 @@ pub async fn clone_git_package(url: &str, git_ref: &str, dest: &Path) -> Result<
     fs::remove_dir_all(dest.join(".git"))?;
     check_fetched_tree(dest)?;
     Ok(commit)
+}
+
+/// Runs one `git` command with [`GIT_IMPORT_TIMEOUT`], and stops it as soon as `watch`
+/// holds more than `limit` bytes (measured every [`GIT_SIZE_POLL`] and once more at the end).
+/// Returns its trimmed standard output.
+async fn run_git_watched(
+    mut cmd: tokio::process::Command,
+    what: &'static str,
+    watch: &Path,
+    limit: u64,
+) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+
+    async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = reader {
+            let _ = (&mut reader)
+                .take(MAX_GIT_OUTPUT_BYTES)
+                .read_to_end(&mut buf)
+                .await;
+            let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+        }
+        buf
+    }
+
+    let too_large = || {
+        PluginError::GitImport(format!(
+            "the repository is larger than {limit} bytes (stopped during `git {what}`)"
+        ))
+    };
+    let measure = |dir: std::path::PathBuf| async move {
+        tokio::task::spawn_blocking(move || dir_size(&dir))
+            .await
+            .unwrap_or(0)
+    };
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| PluginError::GitImport(format!("cannot run git: {err}")))?;
+    let stdout = tokio::spawn(read_capped(child.stdout.take()));
+    let stderr = tokio::spawn(read_capped(child.stderr.take()));
+
+    let deadline = tokio::time::sleep(GIT_IMPORT_TIMEOUT);
+    tokio::pin!(deadline);
+    let mut poll = tokio::time::interval(GIT_SIZE_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => {
+                break status
+                    .map_err(|err| PluginError::GitImport(format!("cannot run git: {err}")))?;
+            }
+            () = &mut deadline => {
+                let _ = child.kill().await;
+                return Err(PluginError::GitImport(format!("`git {what}` took too long")));
+            }
+            _ = poll.tick() => {
+                if measure(watch.to_path_buf()).await > limit {
+                    let _ = child.kill().await;
+                    return Err(too_large());
+                }
+            }
+        }
+    };
+    if measure(watch.to_path_buf()).await > limit {
+        return Err(too_large());
+    }
+    let stdout = stdout.await.unwrap_or_default();
+    let stderr = stderr.await.unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        let detail: String = stderr.trim().chars().take(600).collect();
+        return Err(PluginError::GitImport(format!(
+            "`git {what}` failed: {detail}"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+}
+
+/// Bytes of the regular files under `root` (symbolic links are not followed). Entries that
+/// vanish while it walks (git renames temporary files) are skipped.
+fn dir_size(root: &Path) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 /// Rejects symbolic links and trees over [`MAX_GIT_PACKAGE_BYTES`].
@@ -664,6 +780,63 @@ mod tests {
         Ok(())
     }
 
+    /// Runs `git` with `args` in `dir` (test helper).
+    fn git_in(dir: &Path, args: &[&str]) -> Result<()> {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?} failed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn git_fetch_is_stopped_when_the_repository_is_too_large() -> Result<()> {
+        use rand::RngCore;
+        let tmp = TempDir::new()?;
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo)?;
+        git_in(&repo, &["init", "--quiet"])?;
+        fs::write(
+            repo.join("manifest.toml"),
+            "id = \"big\"\nkind = \"skin\"\nversion = \"0.1.0\"\napi_version = 1\n",
+        )?;
+        // Random bytes do not compress, so the pack is as large as the file.
+        let mut blob = vec![0u8; 2 * 1024 * 1024];
+        rand::rngs::OsRng.fill_bytes(&mut blob);
+        fs::write(repo.join("blob.bin"), &blob)?;
+        git_in(&repo, &["add", "."])?;
+        git_in(&repo, &["commit", "--quiet", "-m", "big"])?;
+        let url = format!("file://{}", repo.display());
+
+        let dest = tmp.path().join("small");
+        let err = clone_git_package_within(&url, "main", &dest, 512 * 1024).await;
+        match err {
+            Err(PluginError::GitImport(msg)) => assert!(msg.contains("larger than"), "{msg}"),
+            other => anyhow::bail!("expected a size error, got {other:?}"),
+        }
+        assert!(!dest.join("blob.bin").exists());
+
+        // The same repository fits the default limit.
+        let dest = tmp.path().join("fits");
+        clone_git_package(&url, "main", &dest).await?;
+        assert!(dest.join("blob.bin").is_file());
+        assert!(!dest.join(".git").exists());
+        Ok(())
+    }
+
     #[test]
     fn git_sources_and_refs_are_checked() {
         for ok in [
@@ -677,6 +850,8 @@ mod tests {
         }
         for bad in [
             "",
+            "http://github.com/acme/skin.git",
+            "HTTP://github.com/acme/skin.git",
             "--upload-pack=touch /tmp/x",
             "ext::sh -c touch% /tmp/pwned",
             "fd::17",

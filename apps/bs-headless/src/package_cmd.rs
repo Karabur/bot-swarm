@@ -31,7 +31,8 @@ pub enum PackageCommand {
     /// Fetch a package from a Git repository at a tag, branch or commit and queue it for
     /// approval. Approve it from a paired device; nothing is installed before that.
     ImportGit {
-        /// Repository: https://, ssh://, git://, file://, user@host:path, or an absolute path.
+        /// Repository: https://, ssh://, git://, file://, user@host:path, or an absolute path
+        /// (plain http:// is refused).
         url: String,
         /// Tag, branch or commit to fetch.
         #[arg(long = "ref", default_value = "main")]
