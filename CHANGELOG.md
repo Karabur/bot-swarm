@@ -36,6 +36,7 @@ The fixes below close the findings of the third design review (review-3). Each c
 - `rustfmt.toml`, `.editorconfig` and `.nvmrc`. The build needs Node.js 22 or newer (`engines` in `package.json`), and CI reads the version from `.nvmrc` (OPS).
 - Supply-chain checks: `deny.toml` for `cargo-deny` (licenses, advisories, duplicate versions, sources), a CI workflow that runs `cargo deny check` and `npm audit --audit-level=high` on dependency changes and every day, and Dependabot for Cargo, npm and GitHub Actions (OPS).
 - Release workflow (`.github/workflows/release.yml`): a `v*` tag builds the macOS app and the Linux headless daemon and attaches them to a draft GitHub release. It signs and notarizes the app only when the Apple secrets exist; otherwise the app keeps an ad-hoc signature and the run warns (OPS).
+- Linux packaging: a hardened systemd unit (`packaging/linux/bot-swarm.service`), a `sysusers.d` file for the `botswarm` user, and install steps, including unattended unseal with `systemd-creds` (OPS).
 
 ### Changed
 

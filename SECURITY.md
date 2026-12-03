@@ -55,4 +55,4 @@ Out of scope:
 ## Hardening notes
 
 - [`docs/security-hardening-ideas.md`](./docs/security-hardening-ideas.md) lists known limits and ideas.
-- On Linux, run the daemon as its own system user. See [Run a headless node as a dedicated user](./README.md#run-a-headless-node-as-a-dedicated-user).
+- On Linux, run the daemon as its own system user with the hardened unit. See [`packaging/linux/README.md`](./packaging/linux/README.md).

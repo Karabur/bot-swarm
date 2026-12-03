@@ -1,0 +1,81 @@
+# Bot Swarm headless daemon (bot-swarm-daemon), hardened system service.
+# Install steps: packaging/linux/README.md.
+#
+# Layout:
+#   /usr/local/bin/bot-swarm-daemon   the binary
+#   /var/lib/bot-swarm                HOME of the botswarm user (agent CLI
+#                                     logins and caches live here)
+#   /var/lib/bot-swarm/.bot-swarm     the Bot Swarm home (state.db, vault,
+#                                     bots, projects, worktrees, run/admin.sock)
+# Keep the Bot Swarm home below HOME, not equal to it: agents may not read the
+# Bot Swarm home, but they must read their own CLI config in HOME.
+#
+# Change settings with a drop-in, not by editing this file:
+#   sudo systemctl edit bot-swarm
+
+[Unit]
+Description=Bot Swarm headless daemon
+Documentation=https://github.com/Karabur/bot-swarm/blob/main/packaging/linux/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=botswarm
+Group=botswarm
+Environment=HOME=/var/lib/bot-swarm
+Environment=BOT_SWARM_HOME=/var/lib/bot-swarm/.bot-swarm
+# Agent CLIs (claude, codex, ...) installed for the botswarm user go in
+# ~/.local/bin. bwrap must be on this PATH.
+Environment=PATH=/var/lib/bot-swarm/.local/bin:/usr/local/bin:/usr/bin:/bin
+# --listen opens the pairing, mobile and peer port. Remote unseal needs it.
+# For no remote access, remove --listen and unseal through the admin socket.
+ExecStart=/usr/local/bin/bot-swarm-daemon run --home /var/lib/bot-swarm/.bot-swarm --listen 0.0.0.0:9443
+# Unattended unseal (optional). See "Unseal at boot" in the README.
+#LoadCredentialEncrypted=bs_vault_key:/var/lib/bot-swarm/.bot-swarm/vault/bs_vault_key.cred
+Restart=on-failure
+RestartSec=5
+# SIGTERM goes to the daemon first, so it can cancel turns and stop its agents.
+# Whatever is left after TimeoutStopSec gets SIGKILL.
+KillMode=mixed
+TimeoutStopSec=60
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bot-swarm-daemon
+
+# Files. /var/lib/bot-swarm is the only writable place besides a private /tmp.
+# systemd creates it, owned by botswarm, with mode 0700.
+StateDirectory=bot-swarm
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# Projects outside /var/lib/bot-swarm need a drop-in, for example:
+#   [Service]
+#   ReadWritePaths=/srv/repos
+
+# Privileges and kernel.
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+SystemCallArchitectures=native
+# AF_NETLINK: bwrap brings up loopback in the agent's network namespace.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+# Not set on purpose. Each one can break the agent sandbox or the agents:
+# - RestrictNamespaces, CapabilityBoundingSet=, SystemCallFilter=@system-service:
+#   bwrap needs user, mount, PID and network namespaces and the mount syscalls.
+# - ProtectKernelTunables, ProtectKernelLogs, ProtectProc: they mount over parts
+#   of /proc. The kernel then refuses the fresh /proc that bwrap mounts for
+#   each agent (a user namespace may only mount proc if /proc is fully visible).
+# - ProtectHostname: blocks sethostname, also inside sandbox namespaces.
+# - MemoryDenyWriteExecute: agent CLIs run on Node.js, which needs a JIT.
+
+[Install]
+WantedBy=multi-user.target

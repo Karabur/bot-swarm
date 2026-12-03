@@ -171,13 +171,11 @@ The OS kernel sandbox is the only guard for agents. If it is not available, agen
 
 On a server, run the daemon as its own system user. Unix permissions then keep the daemon and every agent it starts out of all other accounts, on top of the kernel sandbox.
 
-1. Create the user and its home, for example `sudo useradd --system --create-home --home-dir /var/lib/bot-swarm botswarm`.
-2. Write a system unit that runs as that user:
+Use the hardened systemd unit in [`packaging/linux/`](./packaging/linux/). [`packaging/linux/README.md`](./packaging/linux/README.md) gives the steps: make the `botswarm` user, install the binary and the unit, make the vault, start and unseal.
 
-   ```sh
-   sudo bot-swarm-daemon install-service --home /var/lib/bot-swarm --run-as botswarm
-   sudo systemctl enable --now bot-swarm
-   ```
+The service user's `HOME` is `/var/lib/bot-swarm`, and the Bot Swarm home is `/var/lib/bot-swarm/.bot-swarm`. Keep the Bot Swarm home below `HOME`, not equal to it: agents may not read the Bot Swarm home, but they must read their own CLI config in `HOME`.
+
+`bot-swarm-daemon install-service --run-as <user>` writes a simpler unit for the same purpose. See [`apps/bs-headless/README.md`](./apps/bs-headless/README.md).
 
 ## Rollout Roadmap (User-Specified)
 
