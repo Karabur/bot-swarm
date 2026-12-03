@@ -784,6 +784,12 @@ fn execute_in_qjs(
         }
     })));
 
+    let call_deadline = CallDeadline {
+        at: deadline,
+        timed_out: Arc::clone(&timed_out),
+        handle: tokio_handle.clone(),
+    };
+
     let ctx = Context::full(&rt).map_err(|err| PluginError::QuickJs(err.to_string()))?;
     let pending_tools: Arc<Mutex<Vec<JsToolReg>>> = Arc::new(Mutex::new(Vec::new()));
     let pending_catalogs: Arc<Mutex<Vec<JsCatalogReg>>> = Arc::new(Mutex::new(Vec::new()));
@@ -821,12 +827,12 @@ fn execute_in_qjs(
             &ctx,
             manifest,
             deps,
-            tokio_handle,
             &HostState {
                 pending_tools: &pending_tools,
                 pending_catalogs: &pending_catalogs,
                 timers: &timers,
                 minted: &minted,
+                deadline: &call_deadline,
             },
         )?;
 
@@ -1031,13 +1037,53 @@ struct HostState<'a> {
     pending_catalogs: &'a Arc<Mutex<Vec<JsCatalogReg>>>,
     timers: &'a Arc<Mutex<TimerQueue>>,
     minted: &'a MintedLeases,
+    deadline: &'a CallDeadline,
+}
+
+/// Message of the exception a host call throws when the call's time budget runs out.
+const HOST_CALL_TIMEOUT_MESSAGE: &str = "the plugin's time budget ran out during a host call";
+
+/// The time budget of one call, for host calls (`bs.kv`, `bs.fetch`, `bs.secrets.lease`).
+///
+/// The QuickJS interrupt handler only runs while bytecode runs, so a host future that waits
+/// (a hung server, slow DNS, a locked database) would hold the call past its budget. Every
+/// host future runs through [`Self::block_on`], which gives up at the deadline and marks the
+/// call as timed out, so it ends with [`PluginError::ExecutionTimeout`].
+#[derive(Clone)]
+struct CallDeadline {
+    at: Instant,
+    timed_out: Arc<AtomicBool>,
+    handle: tokio::runtime::Handle,
+}
+
+impl CallDeadline {
+    /// Runs `fut` to completion, or until the deadline. `None` when the deadline came first
+    /// (the future is dropped, which cancels it).
+    fn block_on<F: Future>(&self, fut: F) -> Option<F::Output> {
+        let remaining = self.at.saturating_duration_since(Instant::now());
+        let out = if remaining.is_zero() {
+            None
+        } else {
+            self.handle
+                .block_on(async { tokio::time::timeout(remaining, fut).await.ok() })
+        };
+        if out.is_none() {
+            self.timed_out.store(true, Ordering::Relaxed);
+        }
+        out
+    }
+
+    /// Like [`Self::block_on`], but throws the timeout as a JS exception.
+    fn block_on_js<F: Future>(&self, ctx: &Ctx<'_>, fut: F) -> rquickjs::Result<F::Output> {
+        self.block_on(fut)
+            .ok_or_else(|| Exception::throw_message(ctx, HOST_CALL_TIMEOUT_MESSAGE))
+    }
 }
 
 fn install_host_bindings<'js>(
     ctx: &Ctx<'js>,
     manifest: &ExtensionManifest,
     deps: Option<&PluginHostDeps>,
-    tokio_handle: &tokio::runtime::Handle,
     state: &HostState<'_>,
 ) -> Result<()> {
     let HostState {
@@ -1045,6 +1091,7 @@ fn install_host_bindings<'js>(
         pending_catalogs,
         timers,
         minted,
+        deadline,
     } = state;
     let globals = ctx.globals();
     let plugin_id = manifest.id.clone();
@@ -1070,14 +1117,14 @@ fn install_host_bindings<'js>(
     {
         let deps_opt = deps.cloned();
         let pid = plugin_id.clone();
-        let handle = tokio_handle.clone();
+        let deadline = (*deadline).clone();
         let mem_kv = Arc::clone(&fallback_kv);
         let get_fn = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'_>, key: String| -> rquickjs::Result<Option<String>> {
                 if let Some(d) = &deps_opt {
                     let repo = d.db.packages();
-                    let res = handle.block_on(repo.get_plugin_kv(&pid, &key));
+                    let res = deadline.block_on_js(&ctx, repo.get_plugin_kv(&pid, &key))?;
                     match res {
                         Ok(Some(rec)) => serde_json::to_string(&rec.value)
                             .map(Some)
@@ -1107,7 +1154,7 @@ fn install_host_bindings<'js>(
     {
         let deps_opt = deps.cloned();
         let pid = plugin_id.clone();
-        let handle = tokio_handle.clone();
+        let deadline = (*deadline).clone();
         let mem_kv = Arc::clone(&fallback_kv);
         let set_fn = Function::new(
             ctx.clone(),
@@ -1122,8 +1169,8 @@ fn install_host_bindings<'js>(
                         value,
                         updated_at_ms: Utc::now().timestamp_millis(),
                     };
-                    handle
-                        .block_on(repo.upsert_plugin_kv(&rec))
+                    deadline
+                        .block_on_js(&ctx, repo.upsert_plugin_kv(&rec))?
                         .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
                     Ok(true)
                 } else {
@@ -1144,15 +1191,15 @@ fn install_host_bindings<'js>(
     {
         let deps_opt = deps.cloned();
         let pid = plugin_id.clone();
-        let handle = tokio_handle.clone();
+        let deadline = (*deadline).clone();
         let mem_kv = Arc::clone(&fallback_kv);
         let del_fn = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'_>, key: String| -> rquickjs::Result<bool> {
                 if let Some(d) = &deps_opt {
                     let repo = d.db.packages();
-                    handle
-                        .block_on(repo.delete_plugin_kv(&pid, &key))
+                    deadline
+                        .block_on_js(&ctx, repo.delete_plugin_kv(&pid, &key))?
                         .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))
                 } else {
                     let mut guard = mem_kv
@@ -1172,7 +1219,7 @@ fn install_host_bindings<'js>(
     {
         let perms = manifest.permissions.clone();
         let deps_opt = deps.cloned();
-        let handle = tokio_handle.clone();
+        let deadline = (*deadline).clone();
         let fetch_fn = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'_>, url_str: String, opts_json: String| -> rquickjs::Result<String> {
@@ -1221,8 +1268,8 @@ fn install_host_bindings<'js>(
                     req = req.with_body(body.into_bytes());
                 }
 
-                let resp = handle
-                    .block_on(vault_http.send(&d.session_id, req))
+                let resp = deadline
+                    .block_on_js(&ctx, vault_http.send(&d.session_id, req))?
                     .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
 
                 // An upstream may echo a secret back: the plugin gets the scrubbed answer only.
@@ -1258,7 +1305,7 @@ fn install_host_bindings<'js>(
         let plugin_id = plugin_id.clone();
         let leaser = deps.and_then(|d| d.secrets.clone());
         let caller = deps.and_then(|d| d.caller.clone());
-        let handle = tokio_handle.clone();
+        let deadline = (*deadline).clone();
         let minted = Arc::clone(minted);
         let lease_fn = Function::new(
             ctx.clone(),
@@ -1294,8 +1341,8 @@ fn install_host_bindings<'js>(
                 if let Some(placeholder) = known {
                     return Ok(placeholder);
                 }
-                let placeholder = handle
-                    .block_on(leaser.lease(&plugin_id, caller, &name))
+                let placeholder = deadline
+                    .block_on_js(&ctx, leaser.lease(&plugin_id, caller, &name))?
                     .map_err(|reason| {
                         Exception::throw_message(&ctx, &format!("PermissionDenied: {reason}"))
                     })?;
@@ -1674,6 +1721,74 @@ runCheck("last_status");
         assert!(
             matches!(err, Err(PluginError::ExecutionTimeout { .. })),
             "expected ExecutionTimeout, got {err:?}"
+        );
+        Ok(())
+    }
+
+    /// An upstream that never answers.
+    struct HangingTransport;
+
+    impl HttpExchangeTransport for HangingTransport {
+        fn execute<'a>(
+            &'a self,
+            _req: ResolvedHttpRequest,
+        ) -> HttpBoxFuture<'a, std::result::Result<RawHttpResponse, VaultError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hanging_fetch_is_cut_off_by_the_budget() -> Result<()> {
+        let mut deps = test_deps(None).await?;
+        deps.vault_http = Some(Arc::new(VaultHttpClient::with_config(
+            Arc::new(SecretLeaseManager::new(Arc::new(
+                bs_vault::InMemorySecretStore::new(),
+            ))),
+            Arc::new(SecretScrubber::empty()),
+            Arc::new(HangingTransport),
+            VaultHttpClientConfig::default(),
+        )));
+        let rt = PluginRuntime::new(
+            sample_manifest()?,
+            deps,
+            PluginRuntimeConfig {
+                memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+                execution_budget: Duration::from_millis(100),
+            },
+        );
+        let started = Instant::now();
+        let err = rt
+            .eval_js(
+                "hang.js",
+                r#"bs_fetch("https://api.example.com/status"); "done""#,
+            )
+            .await;
+        assert!(
+            matches!(err, Err(PluginError::ExecutionTimeout { limit_ms: 100 })),
+            "expected ExecutionTimeout, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // Catching the exception does not buy more time.
+        let started = Instant::now();
+        let err = rt
+            .eval_js(
+                "hang_caught.js",
+                r#"let r = "x"; try { bs_fetch("https://api.example.com/status"); } catch (e) { r = "caught"; } r"#,
+            )
+            .await;
+        assert!(
+            matches!(err, Err(PluginError::ExecutionTimeout { .. })),
+            "expected ExecutionTimeout, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
         );
         Ok(())
     }

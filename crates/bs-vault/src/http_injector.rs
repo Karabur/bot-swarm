@@ -36,6 +36,15 @@ const PLACEHOLDER_PREFIX: &str = "{{BS_SECRET:";
 const PLACEHOLDER_SUFFIX: &str = "}}";
 const MAX_GATEWAY_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// Longest time [`ReqwestTransport`] waits to open a connection (TCP and TLS).
+pub const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Longest time [`ReqwestTransport`] waits for the next bytes of a response.
+pub const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Longest time one [`VaultHttpClient::send`] exchange may take, body included.
+pub const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Object-safe boxed future returned by [`HttpExchangeTransport::execute`].
 pub type HttpBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -204,10 +213,14 @@ pub struct ReqwestTransport {
 
 impl ReqwestTransport {
     /// Builds a `ReqwestTransport` with automatic HTTP redirects disabled so credentials
-    /// cannot be forwarded to an unvalidated redirect target.
+    /// cannot be forwarded to an unvalidated redirect target, and with a connect timeout
+    /// ([`DEFAULT_CONNECT_TIMEOUT`]) and a read timeout ([`DEFAULT_READ_TIMEOUT`]) so a hung
+    /// server cannot hold a request forever.
     pub fn new() -> Result<Self, VaultError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .read_timeout(DEFAULT_READ_TIMEOUT)
             .build()
             .map_err(|err| VaultError::HttpTransport(err.to_string()))?;
         Ok(Self { client })
@@ -315,6 +328,9 @@ pub struct VaultHttpClientConfig {
     pub allow_insecure_localhost_for_tests: bool,
     /// Scrubs transport error strings and non-2xx error response headers/bodies via [`SecretScrubber`].
     pub scrub_response_errors: bool,
+    /// Longest time one [`VaultHttpClient::send`] exchange may take, body included, and the
+    /// longest time [`VaultHttpClient::send_streaming`] waits for the response headers.
+    pub request_timeout: std::time::Duration,
 }
 
 impl Default for VaultHttpClientConfig {
@@ -322,6 +338,7 @@ impl Default for VaultHttpClientConfig {
         Self {
             allow_insecure_localhost_for_tests: false,
             scrub_response_errors: true,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
     }
 }
@@ -379,9 +396,11 @@ impl VaultHttpClient {
     ) -> Result<ScrubbedHttpResponse, VaultError> {
         let resolved_req = self.resolve(session_id, req)?;
 
-        let raw_resp = match self.transport.execute(resolved_req).await {
-            Ok(resp) => resp,
-            Err(err) => return Err(self.scrub_error(err)),
+        let exchange = self.transport.execute(resolved_req);
+        let raw_resp = match tokio::time::timeout(self.config.request_timeout, exchange).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => return Err(self.scrub_error(err)),
+            Err(_) => return Err(self.timed_out()),
         };
 
         if self.config.scrub_response_errors && !raw_resp.status.is_success() {
@@ -419,9 +438,11 @@ impl VaultHttpClient {
     ) -> Result<StreamingHttpResponse, VaultError> {
         let resolved_req = self.resolve(session_id, req)?;
 
-        let raw_resp = match self.transport.execute_streaming(resolved_req).await {
-            Ok(resp) => resp,
-            Err(err) => return Err(self.scrub_error(err)),
+        let exchange = self.transport.execute_streaming(resolved_req);
+        let raw_resp = match tokio::time::timeout(self.config.request_timeout, exchange).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => return Err(self.scrub_error(err)),
+            Err(_) => return Err(self.timed_out()),
         };
 
         if !self.config.scrub_response_errors {
@@ -472,6 +493,13 @@ impl VaultHttpClient {
             headers: raw_resp.headers,
             body,
         })
+    }
+
+    fn timed_out(&self) -> VaultError {
+        VaultError::HttpTransport(format!(
+            "the request took longer than {} ms",
+            self.config.request_timeout.as_millis()
+        ))
     }
 
     fn scrub_error(&self, err: VaultError) -> VaultError {
@@ -1300,6 +1328,40 @@ mod tests {
             }
             other => anyhow::bail!("expected scrubbed HttpTransport error, got {other:?}"),
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vault_http_client_gives_up_on_a_hung_upstream() -> Result<()> {
+        struct HangingTransport;
+        impl HttpExchangeTransport for HangingTransport {
+            fn execute<'a>(
+                &'a self,
+                _req: ResolvedHttpRequest,
+            ) -> HttpBoxFuture<'a, Result<RawHttpResponse, VaultError>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let store = Arc::new(InMemorySecretStore::new());
+        let client = VaultHttpClient::with_config(
+            Arc::new(SecretLeaseManager::new(store)),
+            Arc::new(SecretScrubber::empty()),
+            Arc::new(HangingTransport),
+            VaultHttpClientConfig {
+                request_timeout: std::time::Duration::from_millis(50),
+                ..VaultHttpClientConfig::default()
+            },
+        );
+        let session_id = SessionId::new_ulid();
+        let started = std::time::Instant::now();
+        let req = OutgoingHttpRequest::new(Method::GET, "https://example.com/slow");
+        let err = client.send(&session_id, req).await;
+        assert!(matches!(err, Err(VaultError::HttpTransport(_))), "{err:?}");
+        let req = OutgoingHttpRequest::new(Method::GET, "https://example.com/slow");
+        let err = client.send_streaming(&session_id, req).await;
+        assert!(matches!(err, Err(VaultError::HttpTransport(_))), "{err:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
         Ok(())
     }
 }
