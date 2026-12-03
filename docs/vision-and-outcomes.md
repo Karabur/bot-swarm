@@ -27,6 +27,12 @@ Build a **blazing-fast, lightweight native Rust desktop application, headless no
 - **Built-in Workflows & Deep Logic Extensibility:** Ships with **deterministic workflow pipelines** (steps, conditional branches, loops, and steps like *"run `claude` agent with this prompt"* or *"commit changes"*), runnable as `task` or `automation` sessions with initial context (prompts, files, event payloads).
 - **Update-Safe & Shareable:** Local customizations survive official app updates and can be contributed back upstream as fix/feature suggestions.
 
+#### Full User Control & Tamper-Proof Action Record (Future Improvement)
+- **The User Always Knows What Agents Did:** Bot Swarm gives the user full control over, and full visibility into, what Bots, sessions and subagents do.
+- **Protected Action Record:** The Core records the actions of Bots and agents in a protected place that Bots and agents cannot change or delete. After an incident, the user can use this record to find out what happened, step by step.
+- **Layered Retention (Detail Level TBD):** The level of detail is not defined yet. One possible model: keep everything for 1 week, then compact older records step by step into shorter summaries.
+- **Status:** Design principle only. Not planned for implementation now. Today's `audit_logs` cover security and access changes only (sandbox, keys, secrets), not every agent action.
+
 ### Phased Rollout Strategy (User-Specified)
 1. **Phase 1 — macOS Desktop + Core Foundation:** Native Rust daemon + GUI on macOS, persistent Bots (`SOUL.md`, `AGENTS.md`, `memory`) with typed concurrent sessions (`chat`, `task`, `automation`), Event Triggers (timers, macOS environment hooks, integrations), Group Chat, multi-source Project Context foundations, Default Skin + Skin SDK, built-in Workflows, OS Keychain + host secret placeholders, deterministic Core approval gate, and CLI sandboxing (`nono` spike / separate-user fallback).
 2. **Phase 2 — Linux + Distributed Federated Nodes:** Linux Desktop & Headless syslog daemon, leaderless LAN/Tailscale node federation, shared `Project ID` coordination, and headless vault unlock (remote unlock default + optional `systemd-creds`).
@@ -57,6 +63,7 @@ Build a **blazing-fast, lightweight native Rust desktop application, headless no
 - **Voice Input & Output (STT / TTS)** (postponed).
 - **LLM Spend & Token Cost Controls** (postponed).
 - **Custom Skins & Background Push Notifications on Mobile** (postponed; mobile v1 uses a fixed, straightforward UI).
+- **Tamper-Proof Record of All Agent Actions** (future improvement; detail level and layered retention to be defined).
 - **Windows Support** (deferred unless future demand justifies it).
 
 ### AI-Suggested Success Criteria & Measurable Outcomes
