@@ -4,7 +4,7 @@ use crate::error::{Result, StorageError};
 use crate::fs_perms;
 use crate::repos::{
     AccessRepo, AuditRepo, BotsRepo, GroupChatRepo, PackagesRepo, ProjectsRepo, SandboxPolicyRepo,
-    SessionsRepo, TokenUsageRepo, VaultSecretsRepo, WorkflowsRepo,
+    SessionsRepo, TokenUsageRepo, TriggersRepo, VaultSecretsRepo, WorkflowsRepo,
 };
 use rusqlite::{Connection, OpenFlags};
 use std::any::Any;
@@ -223,6 +223,11 @@ impl StorageDb {
     /// Returns a handle to the `timer_cursors`, `workflow_runs`, and `workflow_steps` repository.
     pub fn workflows(&self) -> WorkflowsRepo {
         WorkflowsRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the `trigger_cooldowns` and `trigger_deliveries` repository.
+    pub fn triggers(&self) -> TriggersRepo {
+        TriggersRepo::new(self.clone())
     }
 
     /// Returns a handle to the `plugin_kv`, `package_snapshots`, and `change_requests` repository.

@@ -88,7 +88,7 @@ async fn migrations_are_idempotent_and_configure_wal_and_foreign_keys() -> Resul
     assert_eq!(foreign_keys, 1);
     assert_eq!(
         migration_versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     );
 
     for expected in [
@@ -185,7 +185,10 @@ async fn legacy_ensure_table_database_migrates_to_version_2() -> Result<()> {
         })
         .await?;
 
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert_eq!(
+        versions,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    );
     assert_eq!(peers, 1, "existing paired peer must survive the upgrade");
     assert_eq!(approvals, 1, "existing consumed approval must survive");
     assert_eq!(index_count, 1);
@@ -215,7 +218,10 @@ async fn ensure_migrated_creates_federation_tables_on_unmigrated_handle() -> Res
             Ok(versions)
         })
         .await?;
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert_eq!(
+        versions,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    );
     Ok(())
 }
 

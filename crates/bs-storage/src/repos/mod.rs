@@ -9,6 +9,7 @@ pub mod projects;
 pub mod sandbox_policy;
 pub mod sessions;
 pub mod token_usage;
+pub mod triggers;
 pub mod vault_secrets;
 pub mod workflows;
 
@@ -39,6 +40,7 @@ pub use sessions::{
 pub use token_usage::{
     NewTokenUsage, TokenUsageQuery, TokenUsageRecord, TokenUsageRepo, TokenUsageTotal,
 };
+pub use triggers::TriggersRepo;
 pub use vault_secrets::{
     bot_secret_vault_name, normalize_secret_domain, validate_bot_secret_name, VaultSecretRecord,
     VaultSecretsRepo, BOT_SECRET_NAME_PREFIX,

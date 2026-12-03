@@ -3,7 +3,9 @@
 use crate::error::Result;
 use crate::scheduler::SessionScheduler;
 use crate::triggers::scheduler::Clock;
-use crate::triggers::{dispatch_trigger_action, load_trusted_bot_manifest, WorkflowTriggerEvent};
+use crate::triggers::{
+    dispatch_trigger_action, isolated_outcome, load_trusted_bot_manifest, WorkflowTriggerEvent,
+};
 use bs_proto::{
     BotId, BotManifest, EnvEventKind, NodeId, PolicyGate, ProjectId, SessionId, TriggerAction,
     TriggerProvenance, TriggerSpec,
@@ -53,7 +55,8 @@ impl EnvEvent {
 struct RegisteredEnvTrigger {
     project_id: Option<ProjectId>,
     bot_id: BotId,
-    trigger_idx: usize,
+    /// Stable key of the trigger, used for its persisted cooldown.
+    trigger_key: String,
     trigger_id: Option<String>,
     event: EnvEventKind,
     cooldown_sec: Option<u64>,
@@ -66,8 +69,6 @@ struct PendingFsBurst {
     due_ms: i64,
 }
 
-type TriggerCooldownKey = (Option<ProjectId>, BotId, usize);
-
 /// Evaluates [`EnvEvent`]s against trusted Bot `[[triggers]]` (`kind = "environment"`),
 /// enforcing per-trigger `cooldown_sec` and coalescing `FsChanged` bursts over a quiet window.
 pub struct EnvTriggerEngine {
@@ -79,7 +80,6 @@ pub struct EnvTriggerEngine {
     paused: Arc<AtomicBool>,
     fs_debounce_ms: i64,
     triggers: RwLock<Vec<RegisteredEnvTrigger>>,
-    last_triggered_ms: Mutex<HashMap<TriggerCooldownKey, i64>>,
     pending_fs: Mutex<HashMap<Option<ProjectId>, PendingFsBurst>>,
     workflow_tx: broadcast::Sender<WorkflowTriggerEvent>,
 }
@@ -134,7 +134,6 @@ impl EnvTriggerEngine {
             paused,
             fs_debounce_ms: fs_debounce_ms.max(0),
             triggers: RwLock::new(Vec::new()),
-            last_triggered_ms: Mutex::new(HashMap::new()),
             pending_fs: Mutex::new(HashMap::new()),
             workflow_tx,
         }
@@ -172,10 +171,12 @@ impl EnvTriggerEngine {
                 action,
             } = spec
             {
+                let suffix = id.clone().unwrap_or_else(|| format!("env_{idx}"));
+                let scope = project_id.as_ref().map(|p| p.as_str()).unwrap_or("global");
                 added.push(RegisteredEnvTrigger {
                     project_id: project_id.clone(),
                     bot_id: bot_id.clone(),
-                    trigger_idx: idx,
+                    trigger_key: format!("env:{scope}:{bot_id}:{suffix}"),
                     trigger_id: id.clone(),
                     event: *event,
                     cooldown_sec: *cooldown_sec,
@@ -337,59 +338,65 @@ impl EnvTriggerEngine {
         };
 
         let mut spawned = Vec::new();
+        let mut first_err = None;
         for trig in candidates {
-            if let Some(cooldown_sec) = trig.cooldown_sec {
-                let cooldown_ms = (cooldown_sec as i64).saturating_mul(1000);
-                let key = (
-                    trig.project_id.clone(),
-                    trig.bot_id.clone(),
-                    trig.trigger_idx,
-                );
-                let mut guard = self
-                    .last_triggered_ms
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(&prev) = guard.get(&key) {
-                    if now_ms.saturating_sub(prev) < cooldown_ms {
-                        continue;
-                    }
+            // One failing trigger does not stop the others for the same event.
+            match self.fire_trigger(&trig, kind, payload, now_ms).await {
+                Ok(Some(session_id)) => spawned.push(session_id),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        trigger_key = %trig.trigger_key,
+                        error = %err,
+                        "environment trigger dispatch failed"
+                    );
+                    first_err.get_or_insert(err);
                 }
-                guard.insert(key, now_ms);
-            } else {
-                let key = (
-                    trig.project_id.clone(),
-                    trig.bot_id.clone(),
-                    trig.trigger_idx,
-                );
-                let mut guard = self
-                    .last_triggered_ms
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.insert(key, now_ms);
             }
+        }
+        isolated_outcome(spawned, first_err)
+    }
 
-            let label = trig
-                .trigger_id
-                .clone()
-                .unwrap_or_else(|| format!("{kind:?}"));
-            let session_id = dispatch_trigger_action(
-                &self.node_id,
-                &self.scheduler,
-                self.policy_gate.as_ref(),
-                Some(&self.workflow_tx),
-                trig.project_id,
-                trig.bot_id,
-                format!("env:{label}"),
-                format!("Env Trigger: {label}"),
-                TriggerProvenance::LocalEnvironment,
-                &trig.action,
-                Some(payload),
-            )
-            .await?;
-            spawned.push(session_id);
+    /// Fires one trigger unless its persisted cooldown is still running. The cooldown lives in
+    /// SQLite, so an `app.started` trigger does not fire on every boot of a crash loop.
+    async fn fire_trigger(
+        &self,
+        trig: &RegisteredEnvTrigger,
+        kind: EnvEventKind,
+        payload: &serde_json::Value,
+        now_ms: i64,
+    ) -> Result<Option<SessionId>> {
+        if let Some(cooldown_sec) = trig.cooldown_sec {
+            let cooldown_ms = (cooldown_sec as i64).saturating_mul(1000);
+            if !self
+                .db
+                .triggers()
+                .try_take_cooldown(&trig.trigger_key, now_ms, cooldown_ms)
+                .await?
+            {
+                return Ok(None);
+            }
         }
 
-        Ok(spawned)
+        let label = trig
+            .trigger_id
+            .clone()
+            .unwrap_or_else(|| format!("{kind:?}"));
+        dispatch_trigger_action(
+            &self.node_id,
+            &self.scheduler,
+            self.policy_gate.as_ref(),
+            Some(&self.workflow_tx),
+            trig.project_id.clone(),
+            trig.bot_id.clone(),
+            format!("env:{label}"),
+            format!("Env Trigger: {label}"),
+            TriggerProvenance::LocalEnvironment,
+            &trig.action,
+            Some(payload),
+        )
+        .await
+        .map(Some)
     }
 }
 

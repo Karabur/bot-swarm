@@ -42,7 +42,7 @@
   - **macOS Implementation (`macos_events.rs` via `objc2` / `objc2-app-kit` or CoreFoundation `CFNotificationCenterGetDistributedCenter`):**
     - Subscribe to `com.apple.screenIsUnlocked`, `com.apple.screenIsLocked`, `NSWorkspaceDidWakeNotification`, and `IOPSCopyPowerSourcesInfo` changes (emitting battery state both to `TriggerBus` and to Desktop Skin FPS throttler `NFR-S3`).
   - **Cooldown & Debounce Coalescer:**
-    - Track `last_triggered_ms` per `(bot_id, trigger_id)`; suppress duplicate triggers within `cooldown_sec` (e.g., `1800s` on `screen.unlocked`), and debounce `fs.changed` bursts over a `1000ms` quiet window before firing a single `automation` session with batched changed paths.
+    - Track `last_triggered_ms` per `(bot_id, trigger_id)` (persisted in `trigger_cooldowns`); suppress duplicate triggers within `cooldown_sec` (e.g., `1800s` on `screen.unlocked`), and debounce `fs.changed` bursts over a `1000ms` quiet window before firing a single `automation` session with batched changed paths.
 - **Verification:**
   - Unit tests injecting synthetic `ScreenUnlocked` events 5 times within 10 seconds (`cooldown_sec = 60`) -> assert exactly 1 `automation` session fires; test `FsChanged` burst of 25 files -> assert 1 coalesced `automation` session containing all 25 paths.
   - `cargo test -p bs-core`
@@ -52,6 +52,8 @@
 ## Task `T4.3`: Zero-Hub Integration Trigger Bus (HMAC Webhooks, Socket Streams, & Polling) (`crates/bs-core`)
 
 > **Status (2026-12-02).** Wired in both apps by `IntegrationService` (`crates/bs-runtime/src/integrations.rs`). Settings are in `state.db` (key `integrations`); signing secrets and the Slack app-level token are in the secret store under `integration.*`, which Bot secrets cannot name. The webhook listener is off by default and binds `127.0.0.1:8787`; it serves only registered hooks and stops with graceful shutdown (kept-alive connections close too). Slack Socket Mode leases the token for `slack.com` only, sends it through `VaultHttpClient`, and reconnects with backoff (5 s to 5 min). Managed in the Access & Security window and with `bot-swarm-daemon integration`. Not done: Slack replies from a Bot back into Slack. Linear polling is postponed (decided 2026-12-02); Linear webhooks work.
+
+> Dedupe and cooldowns (review-3 R16): each trigger records the event's delivery id (`X-GitHub-Delivery`, `Linear-Delivery`, Slack `event_id`) in `trigger_deliveries` for 72 h, so a provider retry does not start a second automation; a failed dispatch gives the id back. `cooldown_sec` of integration and environment triggers is kept in `trigger_cooldowns`, so it holds across restarts (an `app.started` trigger with a cooldown does not fire on every boot of a crash loop). A trigger that fails does not stop the other triggers that match the same event.
 
 - **Depends On:** `T1.6`, `T2.3`, `T4.1`
 - **Files to Create:**

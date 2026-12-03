@@ -32,10 +32,9 @@ use bs_proto::{
 };
 use bs_storage::{ConfigTrustVerifier, StorageDb};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 
 /// Notification emitted when a trigger action targets a deterministic workflow (`workflow = "..."`)
@@ -216,7 +215,6 @@ pub struct IntegrationDispatcher {
     clock: Arc<dyn Clock>,
     paused: Arc<AtomicBool>,
     triggers: RwLock<Vec<RegisteredIntegrationTrigger>>,
-    last_fired_ms: Mutex<HashMap<String, i64>>,
     workflow_tx: broadcast::Sender<WorkflowTriggerEvent>,
 }
 
@@ -247,7 +245,6 @@ impl IntegrationDispatcher {
             clock,
             paused,
             triggers: RwLock::new(Vec::new()),
-            last_fired_ms: Mutex::new(HashMap::new()),
             workflow_tx,
         }
     }
@@ -352,28 +349,70 @@ impl IntegrationDispatcher {
         };
 
         let mut spawned = Vec::new();
+        let mut first_err = None;
         for trig in candidates {
+            // One failing trigger (a denied policy, a paused or broken Bot) does not stop the
+            // others that match the same event.
+            match self.fire_trigger(&trig, &event, now_ms).await {
+                Ok(Some(session_id)) => spawned.push(session_id),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        trigger_key = %trig.trigger_key,
+                        error = %err,
+                        "integration trigger dispatch failed"
+                    );
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        isolated_outcome(spawned, first_err)
+    }
+
+    /// Fires one matching trigger for `event`. Skips it when the event's delivery id was
+    /// already dispatched to this trigger (a provider retry) or the trigger is cooling down.
+    /// Both checks are persisted, so they hold across restarts.
+    async fn fire_trigger(
+        &self,
+        trig: &RegisteredIntegrationTrigger,
+        event: &IntegrationEvent,
+        now_ms: i64,
+    ) -> Result<Option<SessionId>> {
+        let repo = self.db.triggers();
+        let delivery_key = event.delivery_id.as_deref().map(|id| {
+            format!(
+                "{}|{}:{id}",
+                trig.trigger_key,
+                event.connector.to_ascii_lowercase()
+            )
+        });
+        if let Some(key) = &delivery_key {
+            if !repo
+                .try_claim_delivery(key, now_ms, DELIVERY_DEDUPE_TTL_MS)
+                .await?
+            {
+                tracing::debug!(delivery_key = %key, "duplicate integration delivery skipped");
+                return Ok(None);
+            }
+        }
+
+        let result = async {
             if let Some(cooldown_sec) = trig.cooldown_sec {
                 let cooldown_ms = (cooldown_sec as i64).saturating_mul(1000);
-                let mut fired = self
-                    .last_fired_ms
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(&prev) = fired.get(&trig.trigger_key) {
-                    if now_ms.saturating_sub(prev) < cooldown_ms {
-                        continue;
-                    }
+                if !repo
+                    .try_take_cooldown(&trig.trigger_key, now_ms, cooldown_ms)
+                    .await?
+                {
+                    return Ok(None);
                 }
-                fired.insert(trig.trigger_key.clone(), now_ms);
             }
-
-            let session_id = dispatch_trigger_action(
+            dispatch_trigger_action(
                 &self.node_id,
                 &self.scheduler,
                 self.policy_gate.as_ref(),
                 Some(&self.workflow_tx),
-                trig.project_id,
-                trig.bot_id,
+                trig.project_id.clone(),
+                trig.bot_id.clone(),
                 format!("integration:{}:{}", event.connector, event.event),
                 format!("Integration: {}:{}", event.connector, event.event),
                 TriggerProvenance::ExternalIntegration {
@@ -383,11 +422,34 @@ impl IntegrationDispatcher {
                 &trig.action,
                 Some(&event.payload),
             )
-            .await?;
-            spawned.push(session_id);
+            .await
+            .map(Some)
         }
+        .await;
 
-        Ok(spawned)
+        // A failed dispatch gives the delivery back, so a redelivery can try again.
+        if let (Err(_), Some(key)) = (&result, &delivery_key) {
+            if let Err(err) = repo.release_delivery(key).await {
+                tracing::warn!(delivery_key = %key, error = %err, "could not release delivery");
+            }
+        }
+        result
+    }
+}
+
+/// How long a dispatched delivery id is remembered, so provider retries of it are dropped
+/// (`72 h`).
+pub const DELIVERY_DEDUPE_TTL_MS: i64 = 72 * 60 * 60 * 1000;
+
+/// Result of dispatching one event to several triggers whose errors were isolated: the started
+/// sessions, or the first error when every trigger that tried failed.
+pub(crate) fn isolated_outcome(
+    spawned: Vec<SessionId>,
+    first_err: Option<CoreError>,
+) -> Result<Vec<SessionId>> {
+    match first_err {
+        Some(err) if spawned.is_empty() => Err(err),
+        _ => Ok(spawned),
     }
 }
 
@@ -420,8 +482,215 @@ pub(crate) fn json_subset_matches(filter: &serde_json::Value, payload: &serde_js
 
 #[cfg(test)]
 mod tests {
-    use super::workflow_trigger_inputs;
+    use super::*;
+    use crate::scheduler::{
+        BoxFuture, CancellationToken, SessionExecutor, SessionTurnContext, SessionTurnResult,
+    };
+    use crate::world_hub::WorldHub;
+    use bs_proto::{EnvEventKind, NodeId, PolicyAction, PolicyCheckContext, PolicyDecision};
+    use bs_sandbox::WorktreeManager;
     use serde_json::json;
+    use tempfile::TempDir;
+
+    struct NoopExecutor;
+    impl SessionExecutor for NoopExecutor {
+        fn execute_turn(
+            &self,
+            _ctx: SessionTurnContext,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<SessionTurnResult>> {
+            Box::pin(async move { Ok(SessionTurnResult::completed("ok")) })
+        }
+    }
+
+    /// Denies trigger fires of one Bot and allows everything else.
+    struct DenyBotGate(BotId);
+    impl PolicyGate for DenyBotGate {
+        fn check(&self, ctx: &PolicyCheckContext, _action: &PolicyAction) -> PolicyDecision {
+            if ctx.bot_id.as_ref() == Some(&self.0) {
+                PolicyDecision::Deny {
+                    reason: "denied in test".to_owned(),
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
+    }
+
+    fn manifest(bot: &str, triggers: Vec<TriggerSpec>) -> BotManifest {
+        BotManifest {
+            id: Some(BotId::new(bot)),
+            name: bot.to_owned(),
+            role: None,
+            harness: "claude".to_owned(),
+            max_concurrent_sessions: 4,
+            triggers,
+            allowed_secrets: Vec::new(),
+            cli_mode: None,
+        }
+    }
+
+    fn prompt(text: &str) -> TriggerAction {
+        TriggerAction::SessionPrompt {
+            session_prompt: text.to_owned(),
+        }
+    }
+
+    struct Rig {
+        node_id: NodeId,
+        db: StorageDb,
+        sessions: Arc<SessionScheduler>,
+        gate: Arc<dyn PolicyGate>,
+        clock: Arc<ManualTestClock>,
+    }
+
+    impl Rig {
+        async fn new(dir: &TempDir) -> anyhow::Result<Self> {
+            let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+            let node_id = NodeId::new("node_local");
+            let gate: Arc<dyn PolicyGate> = Arc::new(DenyBotGate(BotId::new("bot_bad")));
+            let sessions = Arc::new(SessionScheduler::new(
+                node_id.clone(),
+                db.clone(),
+                Arc::new(WorldHub::with_local_node_id(node_id.clone())),
+                Arc::clone(&gate),
+                Arc::new(NoopExecutor),
+                Arc::new(WorktreeManager::new()),
+            ));
+            Ok(Self {
+                node_id,
+                db,
+                sessions,
+                gate,
+                clock: Arc::new(ManualTestClock::new(1_767_225_600_000)),
+            })
+        }
+
+        /// A fresh dispatcher on the same database, as after a restart.
+        fn dispatcher(&self) -> IntegrationDispatcher {
+            let d = IntegrationDispatcher::new(
+                self.node_id.clone(),
+                self.db.clone(),
+                Arc::clone(&self.sessions),
+                Arc::clone(&self.gate),
+                self.clock.clone(),
+                Arc::new(AtomicBool::new(false)),
+            );
+            for bot in ["bot_bad", "bot_good"] {
+                d.register_trusted_manifest(
+                    None,
+                    BotId::new(bot),
+                    &manifest(
+                        bot,
+                        vec![TriggerSpec::Integration {
+                            id: Some("merged".to_owned()),
+                            connector: "github".to_owned(),
+                            event: "pull_request".to_owned(),
+                            filter: None,
+                            cooldown_sec: None,
+                            action: prompt("review the merge"),
+                        }],
+                    ),
+                );
+            }
+            d
+        }
+
+        fn env_engine(&self) -> EnvTriggerEngine {
+            let engine = EnvTriggerEngine::new(
+                self.node_id.clone(),
+                self.db.clone(),
+                Arc::clone(&self.sessions),
+                Arc::clone(&self.gate),
+                self.clock.clone(),
+                Arc::new(AtomicBool::new(false)),
+            );
+            engine.register_trusted_manifest(
+                None,
+                BotId::new("bot_good"),
+                &manifest(
+                    "bot_good",
+                    vec![TriggerSpec::Environment {
+                        id: Some("hello".to_owned()),
+                        event: EnvEventKind::AppStarted,
+                        cooldown_sec: Some(3_600),
+                        action: prompt("say hello"),
+                    }],
+                ),
+            );
+            engine
+        }
+    }
+
+    fn github_event(delivery: &str) -> IntegrationEvent {
+        IntegrationEvent {
+            connector: "github".to_owned(),
+            event: "pull_request.merged".to_owned(),
+            payload: json!({ "number": 7 }),
+            verified_signature: true,
+            delivery_id: Some(delivery.to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn deliveries_dedupe_across_restarts_and_one_failing_trigger_does_not_stop_others(
+    ) -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let rig = Rig::new(&dir).await?;
+
+        // bot_bad is denied, bot_good still runs.
+        let first = rig.dispatcher().dispatch_event(github_event("d1")).await?;
+        assert_eq!(first.len(), 1);
+
+        // The provider retries d1 after a restart: bot_good does not run again. bot_bad's
+        // claim was released when it failed, so it tries again and fails again.
+        let retried = rig.dispatcher().dispatch_event(github_event("d1")).await;
+        assert!(
+            retried.is_err(),
+            "only the failing trigger ran: {retried:?}"
+        );
+
+        // A new delivery runs bot_good again.
+        let next = rig.dispatcher().dispatch_event(github_event("d2")).await?;
+        assert_eq!(next.len(), 1);
+
+        // Past the dedupe TTL the id is forgotten.
+        rig.clock.advance_ms(DELIVERY_DEDUPE_TTL_MS + 1);
+        let late = rig.dispatcher().dispatch_event(github_event("d1")).await?;
+        assert_eq!(late.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn app_started_cooldown_survives_a_restart() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let rig = Rig::new(&dir).await?;
+        assert_eq!(
+            rig.env_engine()
+                .handle_event(EnvEvent::AppStarted)
+                .await?
+                .len(),
+            1
+        );
+        // A crash loop: every boot builds a new engine and sends app.started again.
+        for _ in 0..3 {
+            rig.clock.advance_ms(5_000);
+            assert!(rig
+                .env_engine()
+                .handle_event(EnvEvent::AppStarted)
+                .await?
+                .is_empty());
+        }
+        rig.clock.advance_ms(3_600_000);
+        assert_eq!(
+            rig.env_engine()
+                .handle_event(EnvEvent::AppStarted)
+                .await?
+                .len(),
+            1
+        );
+        Ok(())
+    }
 
     #[test]
     fn workflow_trigger_inputs_carry_params_and_event() {
