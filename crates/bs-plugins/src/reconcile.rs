@@ -107,20 +107,39 @@ pub fn check_upgrade_status(
 }
 
 /// Retires `packages/local/<package_id>/` back to the official `bundled/` package upon graduation.
+///
+/// Only a [`UpgradeStatus::GraduationReady`] override is retired: one whose content is
+/// already in `bundled/`, so nothing of the user's work is lost. Any other status is refused.
+/// Callers should snapshot the override first so the retire can be undone.
 pub fn retire_local_override(resolver: &OverlayResolver, package_id: &str) -> Result<()> {
+    crate::manifest::validate_package_id(package_id)?;
     let local_path = resolver.local_dir.join(package_id);
     if !local_path.exists() {
         return Err(PluginError::PackageNotFound(package_id.to_owned()));
     }
-    if resolver
-        .resolve_in_layer(PackageLayer::Bundled, package_id)?
-        .is_none()
-    {
-        return Err(PluginError::PackageNotFound(format!(
-            "cannot retire `{package_id}` without a bundled counterpart"
-        )));
+    match check_upgrade_status(resolver, package_id, &[])? {
+        UpgradeStatus::GraduationReady { .. } => {}
+        UpgradeStatus::LocalOnly { .. } => {
+            return Err(PluginError::PackageNotFound(format!(
+                "cannot retire `{package_id}` without a bundled counterpart"
+            )));
+        }
+        other => {
+            return Err(PluginError::PermissionDenied(format!(
+                "the local override of `{package_id}` differs from the bundled package \
+                 ({other:?}); only an override that graduated can be retired"
+            )));
+        }
     }
-    fs::remove_dir_all(local_path)?;
+    // Rename aside first, so the override is either fully there or fully gone.
+    let retired = resolver.local_dir.join(format!(
+        ".retired-{package_id}-{}",
+        ulid::Ulid::new().to_string().to_lowercase()
+    ));
+    fs::rename(&local_path, &retired)?;
+    if let Err(err) = fs::remove_dir_all(&retired) {
+        tracing::warn!(path = %retired.display(), error = %err, "could not remove the retired override");
+    }
     Ok(())
 }
 
@@ -236,6 +255,33 @@ mod tests {
 
         retire_local_override(&resolver, "hud")?;
         assert!(!local_dir.exists());
+        Ok(())
+    }
+
+    /// review-3 P6: an override with the user's own changes is never retired.
+    #[test]
+    fn retire_refuses_an_override_that_has_not_graduated() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let resolver = OverlayResolver::new(
+            tmp.path().join("local"),
+            tmp.path().join("installed"),
+            tmp.path().join("bundled"),
+        );
+        write_sample(&resolver.bundled_dir.join("hud"), "hud", "const x = 1;\n")?;
+        let local_dir = resolver.fork_to_local("hud")?;
+        fs::write(local_dir.join("plugin.ts"), "const x = 2;\n")?;
+        // Upstream moved on differently: a merge is required.
+        write_sample(&resolver.bundled_dir.join("hud"), "hud", "const x = 3;\n")?;
+        assert!(retire_local_override(&resolver, "hud").is_err());
+        assert_eq!(
+            fs::read_to_string(local_dir.join("plugin.ts"))?,
+            "const x = 2;\n"
+        );
+
+        // A local-only package has nothing to fall back to.
+        write_sample(&resolver.local_dir.join("solo"), "solo", "const s = 1;\n")?;
+        assert!(retire_local_override(&resolver, "solo").is_err());
+        assert!(resolver.local_dir.join("solo").is_dir());
         Ok(())
     }
 

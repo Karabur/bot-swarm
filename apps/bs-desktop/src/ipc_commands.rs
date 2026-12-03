@@ -2491,6 +2491,18 @@ pub async fn package_graduate_override_as(
         package_id,
     )
     .await?;
+    // Only a graduated override (its content is already in `bundled/`) can be retired.
+    match check_upgrade_status(&state.overlay, package_id, &[])? {
+        UpgradeStatus::GraduationReady { .. } => {}
+        other => {
+            return Err(DesktopError::InvalidArgument(format!(
+                "package `{package_id}` cannot be retired: its local override has not graduated \
+                 ({other:?})"
+            )))
+        }
+    }
+    // Snapshot first: `package_rollback` brings the override back.
+    let snapshot = state.snapshots.create_snapshot(package_id).await?;
     retire_local_override(&state.overlay, package_id)?;
     audit_best_effort(
         state,
@@ -2498,7 +2510,7 @@ pub async fn package_graduate_override_as(
         "package.graduate_override",
         package_id.to_owned(),
         "allow",
-        serde_json::json!({}),
+        serde_json::json!({ "snapshot_id": snapshot.snapshot_id }),
     )
     .await;
     Ok(())

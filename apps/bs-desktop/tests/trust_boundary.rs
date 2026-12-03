@@ -568,8 +568,33 @@ async fn package_rollback_graduate_and_settings_are_limited_to_bot_swarm_ui() ->
         fs::read_to_string(local.join("index.html"))?,
         "<html>local v1</html>"
     );
+    // An override with the user's own changes is not retired (review-3 P6).
+    assert!(matches!(
+        package_graduate_override_as(&state, &first_party, DEFAULT_SKIN_ID).await,
+        Err(DesktopError::InvalidArgument(_))
+    ));
+    assert!(local.join("index.html").is_file());
+    // Once upstream ships the same content, it is retired, with a snapshot to undo it.
+    fs::write(local.join("index.html"), "<html>classic</html>")?;
+    let snapshots_before = state
+        .db
+        .packages()
+        .list_snapshots(DEFAULT_SKIN_ID)
+        .await?
+        .len();
     package_graduate_override_as(&state, &first_party, DEFAULT_SKIN_ID).await?;
     assert!(!local.exists());
+    assert_eq!(
+        state
+            .db
+            .packages()
+            .list_snapshots(DEFAULT_SKIN_ID)
+            .await?
+            .len(),
+        snapshots_before + 1
+    );
+    package_rollback_as(&state, &first_party, DEFAULT_SKIN_ID).await?;
+    assert!(local.join("index.html").is_file());
     let allowed = state.db.audit().list_audit_logs(None, None).await?;
     let actor = format!("skin:{DEFAULT_SKIN_ID}");
     for action in ["package.rollback", "package.graduate_override"] {
