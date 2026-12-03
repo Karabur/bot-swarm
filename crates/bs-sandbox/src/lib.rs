@@ -20,6 +20,10 @@ pub use policy::{
     new_sandbox_run_id, BackendCapabilities, BoxFuture, HostServices, NoopScrubber, SandboxError,
     SandboxRunner, SandboxSpec, SandboxedChild, SandboxedOutput, ScrubbedReader, TextScrubber,
 };
-pub use process_group::{kill_process_group, process_group_alive, spawn_in_own_group};
+pub use process_group::{
+    kill_all_process_groups, kill_process_group, live_process_groups, process_group_alive,
+    process_start_token, reap_process_group_journal, spawn_in_own_group,
+    start_process_group_journal,
+};
 pub use test_runner::DirectUnsandboxedTestRunner;
 pub use worktree::{MergeOutcome, TaskWorktree, WorktreeError, WorktreeManager, WorktreeSummary};

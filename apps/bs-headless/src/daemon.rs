@@ -64,6 +64,9 @@ pub struct NodeStatusReport {
 /// Maximum time a new federation connection may take to finish its TLS (and WebSocket or
 /// pairing) handshake before the daemon drops it.
 const FEDERATION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long running turns get to stop when the daemon shuts down, before their agent process
+/// groups are killed.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// LAN discovery used next to the federation listener (`T8.4`).
 #[derive(Clone, Default)]
@@ -1829,6 +1832,10 @@ impl HeadlessNodeRuntime {
                 }
             }
         }
+
+        // Drain: running turns are cancelled and get a bounded time to stop; then every agent
+        // process group still alive is killed, so no agent outlives the daemon.
+        bs_runtime::shutdown_agents(&self.session_scheduler, SHUTDOWN_DRAIN_TIMEOUT).await;
 
         if let Some(task) = gossip_task {
             task.abort();

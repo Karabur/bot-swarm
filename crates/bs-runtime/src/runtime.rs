@@ -15,7 +15,7 @@ use bs_sandbox::{KernelSandboxRunner, SandboxRunner};
 use bs_storage::StorageDb;
 use bs_vault::{SecretLeaseManager, SecretScrubber, VaultHttpClient};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 /// Returns the scrubber to apply to child output for the next turn (it may change as the
@@ -186,6 +186,19 @@ impl std::fmt::Debug for AgentRuntime {
             .field("sandbox", &self.sandbox_status())
             .finish_non_exhaustive()
     }
+}
+
+/// File that records the process groups of running agents (`<home>/run/agent-process-groups.json`).
+pub fn agent_process_journal(bot_swarm_home: &Path) -> PathBuf {
+    bot_swarm_home.join("run").join("agent-process-groups.json")
+}
+
+/// Shutdown drain for an app or daemon: cancels running turns, waits up to `timeout` for them
+/// to return, then kills every agent process group that is still alive.
+pub async fn shutdown_agents(scheduler: &SessionScheduler, timeout: std::time::Duration) {
+    let still_running = scheduler.drain(timeout).await;
+    let killed = bs_sandbox::kill_all_process_groups();
+    tracing::info!(still_running, killed, "agent shutdown drain finished");
 }
 
 impl AgentRuntime {
@@ -429,6 +442,17 @@ impl AgentRuntime {
         }
         if let Some(gate) = &approval_gate {
             self.follow_package_extensions(gate);
+        }
+
+        // Agents the previous run left behind (a crash, a forced exit) run unsupervised: kill
+        // them before recovery, then record this run's agent process groups.
+        let journal = agent_process_journal(&self.shared.config.bot_swarm_home);
+        let reaped =
+            tokio::task::spawn_blocking(move || bs_sandbox::start_process_group_journal(&journal))
+                .await
+                .unwrap_or(0);
+        if reaped > 0 {
+            tracing::warn!(reaped, "stopped agent processes left by the previous run");
         }
 
         if let Some(socket_path) = self.shared.config.mcp_socket_path.clone() {

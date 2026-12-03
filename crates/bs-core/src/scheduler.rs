@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
@@ -330,7 +331,31 @@ pub struct SessionScheduler {
     chat_workers: Mutex<HashMap<SessionId, ChatSessionWorker>>,
     active_sessions: Arc<RwLock<HashMap<SessionId, ActiveSessionHandle>>>,
     callback_tx: broadcast::Sender<(SessionId, TaskCallbackEvent)>,
-    turn_cancel_deadline: Duration,
+    turn_limits: TurnLimits,
+}
+
+/// How turns are bounded and counted, shared by the chat workers and the background lanes.
+#[derive(Debug, Clone)]
+struct TurnLimits {
+    cancel_deadline: Duration,
+    /// Turns that are executing now (for the shutdown drain).
+    running: Arc<AtomicUsize>,
+}
+
+/// Counts one executing turn while alive.
+struct RunningTurn(Arc<AtomicUsize>);
+
+impl RunningTurn {
+    fn start(running: &Arc<AtomicUsize>) -> Self {
+        running.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(running))
+    }
+}
+
+impl Drop for RunningTurn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for SessionScheduler {
@@ -365,15 +390,61 @@ impl SessionScheduler {
             chat_workers: Mutex::new(HashMap::new()),
             active_sessions: Arc::new(RwLock::new(HashMap::new())),
             callback_tx,
-            turn_cancel_deadline: DEFAULT_TURN_CANCEL_DEADLINE,
+            turn_limits: TurnLimits {
+                cancel_deadline: DEFAULT_TURN_CANCEL_DEADLINE,
+                running: Arc::new(AtomicUsize::new(0)),
+            },
         }
     }
 
     /// Sets how long a cancelled turn may run on before the scheduler drops it and frees its
     /// lane slot (default [`DEFAULT_TURN_CANCEL_DEADLINE`]).
     pub fn with_turn_cancel_deadline(mut self, deadline: Duration) -> Self {
-        self.turn_cancel_deadline = deadline;
+        self.turn_limits.cancel_deadline = deadline;
         self
+    }
+
+    /// Number of turns executing now.
+    pub fn running_turn_count(&self) -> usize {
+        self.turn_limits.running.load(Ordering::SeqCst)
+    }
+
+    /// Shutdown drain: cancels every session with a queued or running turn, then waits up to
+    /// `timeout` for the running turns to return. Returns how many turns still run after that
+    /// (the caller then kills their process groups).
+    pub async fn drain(&self, timeout: Duration) -> usize {
+        let ids: Vec<SessionId> = {
+            let active = self
+                .active_sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.keys().cloned().collect()
+        };
+        for id in ids {
+            let busy = matches!(
+                self.db.sessions().get_session(&id).await,
+                Ok(Some(record)) if matches!(
+                    record.state,
+                    SessionState::Queued | SessionState::Thinking | SessionState::Acting
+                )
+            );
+            if busy {
+                if let Err(err) = self.cancel_session(&id).await {
+                    tracing::warn!(session_id = %id, error = %err, "could not cancel session on shutdown");
+                }
+            }
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let running = self.running_turn_count();
+            if running == 0 || tokio::time::Instant::now() >= deadline {
+                if running > 0 {
+                    tracing::warn!(running, "turns still running after the shutdown drain");
+                }
+                return running;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     /// Registers a persistent Bot manifest and optional workspace directory for system context loading
@@ -1475,7 +1546,7 @@ impl SessionScheduler {
         let executor = Arc::clone(&self.executor);
         let active_sessions = Arc::clone(&self.active_sessions);
         let callback_tx = self.callback_tx.clone();
-        let cancel_deadline = self.turn_cancel_deadline;
+        let limits = self.turn_limits.clone();
 
         tokio::spawn(async move {
             while let Some(job) = queue_rx.recv().await {
@@ -1519,20 +1590,13 @@ impl SessionScheduler {
                 let exec_c = Arc::clone(&executor);
                 let active_c = Arc::clone(&active_sessions);
                 let cb_tx = callback_tx.clone();
+                let limits_c = limits.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
                     let sid = job.session_id.clone();
-                    execute_background_job(
-                        node_c,
-                        db_c,
-                        hub_c,
-                        exec_c,
-                        cb_tx,
-                        job,
-                        cancel_deadline,
-                    )
-                    .await;
+                    execute_background_job(node_c, db_c, hub_c, exec_c, cb_tx, job, &limits_c)
+                        .await;
                     let mut active = active_c
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1579,7 +1643,7 @@ impl SessionScheduler {
         let world_hub = Arc::clone(&self.world_hub);
         let executor = Arc::clone(&self.executor);
         let active_cancel_c = Arc::clone(&active_cancel);
-        let cancel_deadline = self.turn_cancel_deadline;
+        let limits = self.turn_limits.clone();
 
         tokio::spawn(async move {
             let mut steer_rx = Some(steer_rx);
@@ -1634,13 +1698,9 @@ impl SessionScheduler {
                 };
                 let turn_events = ctx.events.clone();
 
-                let exec_res = execute_turn_bounded(
-                    executor.as_ref(),
-                    ctx,
-                    turn_cancel.clone(),
-                    cancel_deadline,
-                )
-                .await;
+                let exec_res =
+                    execute_turn_bounded(executor.as_ref(), ctx, turn_cancel.clone(), &limits)
+                        .await;
 
                 // Install a fresh steer channel for the next sequential turn on this chat session.
                 let (next_tx, next_rx) = mpsc::unbounded_channel();
@@ -1754,8 +1814,10 @@ async fn execute_turn_bounded(
     executor: &dyn SessionExecutor,
     ctx: SessionTurnContext,
     cancel: CancellationToken,
-    cancel_deadline: Duration,
+    limits: &TurnLimits,
 ) -> Result<SessionTurnResult> {
+    let _running = RunningTurn::start(&limits.running);
+    let cancel_deadline = limits.cancel_deadline;
     let session_id = ctx.session_id.clone();
     let turn = executor.execute_turn(ctx, cancel.clone());
     let give_up = async {
@@ -1782,7 +1844,7 @@ async fn execute_background_job(
     executor: Arc<dyn SessionExecutor>,
     callback_tx: broadcast::Sender<(SessionId, TaskCallbackEvent)>,
     mut job: QueuedBackgroundJob,
-    cancel_deadline: Duration,
+    limits: &TurnLimits,
 ) {
     let start_now = now_ms_i64();
     let _ = db
@@ -1817,8 +1879,7 @@ async fn execute_background_job(
     };
     let turn_events = ctx.events.clone();
 
-    let result =
-        execute_turn_bounded(executor.as_ref(), ctx, job.cancel.clone(), cancel_deadline).await;
+    let result = execute_turn_bounded(executor.as_ref(), ctx, job.cancel.clone(), limits).await;
     let end_now = now_ms_i64();
 
     let (final_state, summary, output_text) = match result {
@@ -2507,6 +2568,78 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(state_of(&stuck), Some(SessionState::Cancelled));
+        Ok(())
+    }
+
+    /// R2: the shutdown drain cancels running turns and waits for them to return.
+    #[tokio::test]
+    async fn drain_cancels_running_turns_and_waits_for_them() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&hub),
+            gate,
+            Arc::clone(&exec) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        )
+        .with_turn_cancel_deadline(Duration::from_millis(200));
+        let bot_id = BotId::new("bot_drain");
+        scheduler.register_bot(
+            None,
+            bot_id.clone(),
+            BotManifest {
+                id: Some(bot_id.clone()),
+                name: "Drain".to_owned(),
+                role: None,
+                harness: "claude".to_owned(),
+                max_concurrent_sessions: 2,
+                triggers: Vec::new(),
+                allowed_secrets: Vec::new(),
+                cli_mode: None,
+            },
+            None,
+        );
+        let mut ids = Vec::new();
+        for prompt in ["hold until notified", "ignore_cancel"] {
+            ids.push(
+                scheduler
+                    .start_background_session(BackgroundSessionRequest {
+                        project_id: None,
+                        bot_id: Some(bot_id.clone()),
+                        kind: SessionKind::Task,
+                        title: prompt.to_owned(),
+                        prompt: prompt.to_owned(),
+                        distilled_brief: None,
+                        context_refs: Vec::new(),
+                        workflow_id: None,
+                        isolate_worktree: false,
+                        trigger_provenance: Some(TriggerProvenance::UserInteractive),
+                    })
+                    .await?,
+            );
+        }
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while scheduler.running_turn_count() < 2 {
+            assert!(Instant::now() < wait_until, "turns never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert_eq!(scheduler.drain(Duration::from_secs(3)).await, 0);
+        assert_eq!(scheduler.running_turn_count(), 0);
+        for id in &ids {
+            let record = db
+                .sessions()
+                .get_session(id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing session"))?;
+            assert_eq!(record.state, SessionState::Cancelled);
+        }
         Ok(())
     }
 

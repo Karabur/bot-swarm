@@ -557,7 +557,14 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
 
             Ok(())
         })
-        .run(tauri::generate_context!())?;
+        .build(tauri::generate_context!())?
+        .run(|_app, event| {
+            // Every exit path (Quit, restart to update, the app menu) ends here. Quit already
+            // drained; this kills any agent process group that is still alive.
+            if let tauri::RunEvent::Exit = event {
+                bs_sandbox::kill_all_process_groups();
+            }
+        });
 
     Ok(())
 }

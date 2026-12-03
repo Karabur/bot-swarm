@@ -38,6 +38,8 @@ const SKIN_SWITCH_PREFIX: &str = "skin_switch:";
 const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(15);
 /// How long Quit waits for running sessions to stop.
 const QUIT_CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long cancelled turns get to stop on Quit before their agent processes are killed.
+const QUIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Set by a first *Quit* click while tasks run; a second click before it passes quits.
 static QUIT_ARMED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
@@ -487,6 +489,9 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
             let _ =
                 tokio::time::timeout(QUIT_CANCEL_TIMEOUT, futures_util::future::join_all(cancels))
                     .await;
+            // Running turns get a bounded time to stop; then every agent process group still
+            // alive is killed, so no agent outlives the app.
+            bs_runtime::shutdown_agents(&host.scheduler, QUIT_DRAIN_TIMEOUT).await;
             app_handle.exit(0);
         });
     }

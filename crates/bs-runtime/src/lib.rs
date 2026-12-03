@@ -62,7 +62,10 @@ pub use providers::{
     CliCredential, ProviderAuth, ProviderAuthConfig, ProviderError, ProviderId, ProviderStatus,
     SignInEvent, SignInMethod, SignInStep, StepSink,
 };
-pub use runtime::{AgentRuntime, ApiHarnessDeps, RuntimeDeps, SandboxChoice, ScrubberProvider};
+pub use runtime::{
+    agent_process_journal, shutdown_agents, AgentRuntime, ApiHarnessDeps, RuntimeDeps,
+    SandboxChoice, ScrubberProvider,
+};
 pub use workflows::{
     list_waiting_approvals, resolve_workflow_approval, start_workflow_run, StartedWorkflowRun,
     WorkflowApprovalItem, WorkflowRunError, WorkflowRunRequest, WorkflowSessionExecutor,

@@ -342,6 +342,9 @@ impl SandboxedChild {
     /// dropping the handle kills the child's whole process group.
     pub fn from_group_leader(child: Child, scrubber: Arc<dyn TextScrubber>) -> Self {
         let pgid = child.id();
+        if let Some(pgid) = pgid {
+            crate::process_group::register_group(pgid);
+        }
         let mut sandboxed = Self::from_child(child, scrubber);
         sandboxed.process_group = pgid;
         sandboxed
@@ -452,6 +455,7 @@ impl Drop for SandboxedChild {
         // aborted task) must not leave the agent or its descendants running unsupervised.
         if let Some(pgid) = self.process_group {
             crate::process_group::kill_process_group(pgid);
+            crate::process_group::unregister_group(pgid);
         }
     }
 }
