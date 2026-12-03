@@ -30,7 +30,7 @@ use bs_runtime::{
     AgentRuntime, ApiHarnessDeps, ConfigTrustMonitor, ProjectContext, ProjectRegistrar,
     ProviderAuth, ProviderAuthConfig, RuntimeConfig, RuntimeDeps, SandboxChoice, ScrubberProvider,
 };
-use bs_sandbox::{MergeOutcome, WorktreeManager};
+use bs_sandbox::{MergeOutcome, WorktreeError, WorktreeManager};
 use bs_storage::{
     AppPaths, ChangeRequestStatus, ProjectRecord, SessionRecord, StorageDb, StoredTrustStatus,
 };
@@ -1479,14 +1479,12 @@ impl HeadlessNodeRuntime {
         else {
             return Ok((false, "session has no worktree to merge".to_owned()));
         };
-        if matches!(
-            record.state,
-            SessionState::Queued | SessionState::Thinking | SessionState::Acting
-        ) {
+        // A task waiting for input can still resume and write to its worktree.
+        if !record.state.is_terminal() {
             return Ok((
                 false,
                 format!(
-                    "session is still {:?}; wait for it to finish or cancel it before merging",
+                    "session is still {}; wait for it to finish or cancel it before merging",
                     record.state
                 ),
             ));
@@ -1520,25 +1518,25 @@ impl HeadlessNodeRuntime {
                 Path::new(&wt_path),
             )
             .await?;
-        let summary = self.worktree_manager.inspect_worktree_diff(&wt).await?;
-        let dirty = summary.porcelain_status.lines().count();
-        if dirty > 0 {
-            let detail = format!(
-                "worktree has {dirty} uncommitted change(s); commit or discard them before merging"
-            );
-            self.emit_session_callback(session_id, format!("Merge refused: {detail}"));
-            return Ok((false, detail));
-        }
-
-        match self
+        // The manager refuses a dirty worktree, a dirty target checkout and a detached HEAD.
+        let outcome = match self
             .worktree_manager
             .merge_worktree_fast_forward_or_check(&repo_root, &wt)
-            .await?
+            .await
         {
+            Ok(outcome) => outcome,
+            Err(WorktreeError::MergeRefused(reason)) => {
+                self.emit_session_callback(session_id, format!("Merge refused: {reason}"));
+                return Ok((false, reason));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        match outcome {
             MergeOutcome::MergedCleanly { commit_sha } => {
+                // Never forced: the worktree was clean and the branch is merged.
                 let cleanup = self
                     .worktree_manager
-                    .cleanup_worktree(&repo_root, &wt, true)
+                    .remove_clean_worktree(&repo_root, &wt, true)
                     .await;
                 let cleanup_note = match &cleanup {
                     Ok(()) => String::new(),

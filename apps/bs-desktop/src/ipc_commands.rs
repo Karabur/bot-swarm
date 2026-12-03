@@ -1071,12 +1071,19 @@ pub async fn worktree_get_diff_impl(
     Ok(state.worktree_manager.inspect_worktree_diff(&wt).await?)
 }
 
+/// Merges a finished task's branch into the repository `HEAD`, the same as the headless daemon.
+///
+/// Refuses while the task can still run (cancel it first), and, in
+/// [`bs_sandbox::WorktreeManager::merge_worktree_fast_forward_or_check`], when the worktree or
+/// the target checkout has uncommitted changes. With `cleanup`, a clean merge removes the
+/// worktree and deletes the merged branch; neither is ever forced.
 pub async fn worktree_merge_impl(
     state: &DesktopHostState,
     session_id: String,
     cleanup: Option<bool>,
 ) -> Result<WorktreeMergeView> {
     let sid = session_id.parse::<SessionId>()?;
+    require_finished_session(state, &sid, "merging").await?;
     let (repo_root, wt) = resolve_session_worktree(state, &sid).await?;
     let outcome = state
         .worktree_manager
@@ -1086,11 +1093,17 @@ pub async fn worktree_merge_impl(
     let merged = matches!(outcome, MergeOutcome::MergedCleanly { .. });
     let mut removed = false;
     if cleanup.unwrap_or(false) && merged {
-        removed = state
+        removed = match state
             .worktree_manager
-            .cleanup_worktree(&repo_root, &wt, false)
+            .remove_clean_worktree(&repo_root, &wt, true)
             .await
-            .is_ok();
+        {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(session_id = %sid, error = %err, "merged, but the worktree was not removed");
+                false
+            }
+        };
     }
     if merged {
         // The task's work is in `HEAD` now: the session no longer offers Merge / Discard.
@@ -1108,21 +1121,7 @@ pub async fn worktree_discard_impl(
     session_id: String,
 ) -> Result<WorktreeMergeView> {
     let sid = session_id.parse::<SessionId>()?;
-    let rec = state
-        .db
-        .sessions()
-        .get_session(&sid)
-        .await?
-        .ok_or_else(|| DesktopError::NotFound(format!("session `{sid}`")))?;
-    if !matches!(
-        rec.state,
-        SessionState::Completed | SessionState::Failed | SessionState::Cancelled
-    ) {
-        return Err(DesktopError::InvalidArgument(format!(
-            "session `{sid}` is still {}; cancel it before discarding its worktree",
-            rec.state
-        )));
-    }
+    require_finished_session(state, &sid, "discarding").await?;
     let (repo_root, wt) = resolve_session_worktree(state, &sid).await?;
     state
         .worktree_manager
@@ -1140,6 +1139,28 @@ pub async fn worktree_discard_impl(
         conflicting_files: Vec::new(),
         worktree_removed: true,
     })
+}
+
+/// Errors unless the session has finished (completed, failed or cancelled): a task that runs or
+/// waits for input can still write to its worktree.
+async fn require_finished_session(
+    state: &DesktopHostState,
+    sid: &SessionId,
+    action: &str,
+) -> Result<()> {
+    let rec = state
+        .db
+        .sessions()
+        .get_session(sid)
+        .await?
+        .ok_or_else(|| DesktopError::NotFound(format!("session `{sid}`")))?;
+    if rec.state.is_terminal() {
+        return Ok(());
+    }
+    Err(DesktopError::InvalidArgument(format!(
+        "session `{sid}` is still {}; cancel it before {action} its worktree",
+        rec.state
+    )))
 }
 
 /// Forgets a session's task branch (and its worktree path when `removed`) in the database and

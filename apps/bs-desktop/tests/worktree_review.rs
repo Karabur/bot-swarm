@@ -289,3 +289,74 @@ async fn discard_refuses_a_running_task() -> Result<()> {
     assert!(wt.worktree_path.exists());
     Ok(())
 }
+
+/// Merge applies the headless guards (review-3 R4): it refuses a task that can still run, a
+/// worktree with uncommitted work and a dirty target checkout, and never deletes the work.
+#[tokio::test]
+async fn merge_refuses_running_tasks_and_dirty_trees() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let repo = tmp.path().join("repo");
+    init_repo(&repo)?;
+    let state = host_with_project(&tmp, &repo).await?;
+    let wt = task_session(&state, &repo, &tmp.path().join("wts"), "guarded").await?;
+    commit_file(&wt.worktree_path, "done.txt", "done\n")?;
+    let sid = wt.session_id.to_string();
+    let head_before = git(&repo, &["rev-parse", "HEAD"])?;
+
+    let set_state = |s: SessionState| {
+        let state = &state;
+        let id = wt.session_id.clone();
+        async move {
+            let mut rec = state
+                .db
+                .sessions()
+                .get_session(&id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("session row missing"))?;
+            rec.state = s;
+            state.db.sessions().upsert_session(&rec).await?;
+            Ok::<_, anyhow::Error>(())
+        }
+    };
+
+    for running in [SessionState::Acting, SessionState::WaitingInput] {
+        set_state(running).await?;
+        let err = worktree_merge_impl(&state, sid.clone(), Some(true))
+            .await
+            .expect_err("a task that can still run must not be merged");
+        assert!(err.to_string().contains("cancel it"), "{err}");
+    }
+    set_state(SessionState::Completed).await?;
+
+    std::fs::write(wt.worktree_path.join("wip.txt"), "uncommitted\n")?;
+    let err = worktree_merge_impl(&state, sid.clone(), Some(true))
+        .await
+        .expect_err("uncommitted work must not be merged away");
+    assert!(err.to_string().contains("uncommitted"), "{err}");
+    assert!(wt.worktree_path.join("wip.txt").is_file());
+    std::fs::remove_file(wt.worktree_path.join("wip.txt"))?;
+
+    std::fs::write(repo.join("README.md"), "# local edit\n")?;
+    let err = worktree_merge_impl(&state, sid.clone(), Some(true))
+        .await
+        .expect_err("a dirty target checkout must not be merged into");
+    assert!(err.to_string().contains("repository checkout"), "{err}");
+    git(&repo, &["checkout", "--", "README.md"])?;
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, head_before);
+
+    let view = worktree_merge_impl(&state, sid, Some(true)).await?;
+    assert_eq!(view.outcome, WorktreeActionOutcome::Merged);
+    assert!(view.worktree_removed);
+    assert!(
+        git(&repo, &["branch", "--list", &wt.branch_name])?.is_empty(),
+        "the merged branch is deleted"
+    );
+    let rec = state
+        .db
+        .sessions()
+        .get_session(&wt.session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("session row missing"))?;
+    assert!(rec.worktree_branch.is_none() && rec.worktree_path.is_none());
+    Ok(())
+}

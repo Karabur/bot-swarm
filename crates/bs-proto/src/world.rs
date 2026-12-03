@@ -60,6 +60,11 @@ impl SessionState {
             Self::Cancelled => "cancelled",
         }
     }
+
+    /// `true` for `Completed`, `Failed` and `Cancelled`: the session will not run again.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
 }
 
 impl fmt::Display for SessionState {

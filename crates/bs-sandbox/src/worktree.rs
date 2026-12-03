@@ -82,6 +82,10 @@ pub enum WorktreeError {
     #[error("worktree I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The merge was not started because it could lose work or land in the wrong place.
+    #[error("merge refused: {0}")]
+    MergeRefused(String),
+
     /// Host git refused the repository (its config names a program git would run).
     #[error(transparent)]
     HostGit(HostGitError),
@@ -333,12 +337,28 @@ impl WorktreeManager {
     ///
     /// If merge conflicts occur, runs `git merge --abort` so `repo_root` stays clean and returns
     /// [`MergeOutcome::ConflictDetected`].
+    ///
+    /// Refuses ([`WorktreeError::MergeRefused`]) when the task worktree has uncommitted changes
+    /// (they would not be merged, and a later cleanup would lose them), when `repo_root` has a
+    /// detached `HEAD`, or when `repo_root` has uncommitted changes to tracked files (an aborted
+    /// merge could not give them back).
     pub async fn merge_worktree_fast_forward_or_check(
         &self,
         repo_root: &Path,
         wt: &TaskWorktree,
     ) -> Result<MergeOutcome, WorktreeError> {
         let _guard = self.merge_lock.lock().await;
+
+        let wt_status = self
+            .run_git_checked(&wt.worktree_path, &["status", "--porcelain"])
+            .await?;
+        let dirty = wt_status.lines().filter(|l| !l.trim().is_empty()).count();
+        if dirty > 0 {
+            return Err(WorktreeError::MergeRefused(format!(
+                "the task worktree has {dirty} uncommitted change(s); commit or discard them \
+                 before merging"
+            )));
+        }
 
         let rev_range = format!("HEAD..{}", wt.branch_name);
         let ahead_raw = self
@@ -347,6 +367,30 @@ impl WorktreeManager {
         let ahead_count: u64 = ahead_raw.trim().parse().unwrap_or(0);
         if ahead_count == 0 {
             return Ok(MergeOutcome::NoChanges);
+        }
+
+        let on_branch = self
+            .run_git_raw(repo_root, &["symbolic-ref", "-q", "HEAD"])
+            .await?
+            .status
+            .success();
+        if !on_branch {
+            return Err(WorktreeError::MergeRefused(
+                "the repository HEAD is detached; check out the branch to merge into".to_owned(),
+            ));
+        }
+        let target_status = self
+            .run_git_checked(
+                repo_root,
+                &["status", "--porcelain", "--untracked-files=no"],
+            )
+            .await?;
+        if !target_status.trim().is_empty() {
+            return Err(WorktreeError::MergeRefused(
+                "the repository checkout has uncommitted changes; commit or stash them before \
+                 merging"
+                    .to_owned(),
+            ));
         }
 
         let head_before = self
@@ -427,6 +471,31 @@ impl WorktreeManager {
                 .await?;
         }
 
+        Ok(())
+    }
+
+    /// Removes a worktree that holds no uncommitted work, and optionally its branch once it is
+    /// merged into `HEAD`.
+    ///
+    /// Unlike [`Self::cleanup_worktree`], nothing is forced: git refuses to remove a worktree
+    /// with changes or untracked files (`git worktree remove`), or to delete a branch that is
+    /// not merged (`git branch -d`). Use [`Self::cleanup_worktree`] only for an explicit
+    /// discard.
+    pub async fn remove_clean_worktree(
+        &self,
+        repo_root: &Path,
+        wt: &TaskWorktree,
+        delete_merged_branch: bool,
+    ) -> Result<(), WorktreeError> {
+        let wt_path_str = wt.worktree_path.to_string_lossy().into_owned();
+        self.run_git_checked(repo_root, &["worktree", "remove", &wt_path_str])
+            .await?;
+        self.run_git_checked(repo_root, &["worktree", "prune"])
+            .await?;
+        if delete_merged_branch {
+            self.run_git_checked(repo_root, &["branch", "-d", &wt.branch_name])
+                .await?;
+        }
         Ok(())
     }
 
@@ -768,6 +837,86 @@ mod tests {
         manager
             .cleanup_worktree(repo_dir.path(), &created, true)
             .await?;
+        Ok(())
+    }
+
+    /// A merge that could lose work or land on a detached `HEAD` is refused before git merges
+    /// anything, and a clean removal never deletes uncommitted work (review-3 R4).
+    #[tokio::test]
+    async fn merge_refuses_dirty_trees_and_detached_head() -> Result<()> {
+        let repo_dir = init_temp_repo().await?;
+        let wt_base_dir = TempDir::new()?;
+        let manager = WorktreeManager::new();
+        let wt = manager
+            .create_task_worktree(
+                repo_dir.path(),
+                wt_base_dir.path(),
+                &BotId::new("bot_main"),
+                &SessionId::new_ulid(),
+                "guarded",
+            )
+            .await?;
+        tokio::fs::write(wt.worktree_path.join("done.txt"), "done\n").await?;
+        git(&wt.worktree_path, &["add", "done.txt"]).await?;
+        git(&wt.worktree_path, &["commit", "-m", "done"]).await?;
+        let head_before = git(repo_dir.path(), &["rev-parse", "HEAD"]).await?;
+
+        // Uncommitted work in the task worktree.
+        tokio::fs::write(wt.worktree_path.join("wip.txt"), "wip\n").await?;
+        let res = manager
+            .merge_worktree_fast_forward_or_check(repo_dir.path(), &wt)
+            .await;
+        assert!(
+            matches!(&res, Err(WorktreeError::MergeRefused(m)) if m.contains("task worktree")),
+            "{res:?}"
+        );
+        let removed = manager
+            .remove_clean_worktree(repo_dir.path(), &wt, true)
+            .await;
+        assert!(
+            removed.is_err(),
+            "a clean removal must keep uncommitted work"
+        );
+        assert!(wt.worktree_path.join("wip.txt").is_file());
+        tokio::fs::remove_file(wt.worktree_path.join("wip.txt")).await?;
+
+        // Uncommitted change to a tracked file in the target checkout.
+        tokio::fs::write(repo_dir.path().join("README.md"), "# Local edit\n").await?;
+        let res = manager
+            .merge_worktree_fast_forward_or_check(repo_dir.path(), &wt)
+            .await;
+        assert!(
+            matches!(&res, Err(WorktreeError::MergeRefused(m)) if m.contains("repository checkout")),
+            "{res:?}"
+        );
+        git(repo_dir.path(), &["checkout", "--", "README.md"]).await?;
+
+        // Detached HEAD in the target checkout.
+        git(repo_dir.path(), &["checkout", "-q", "--detach"]).await?;
+        let res = manager
+            .merge_worktree_fast_forward_or_check(repo_dir.path(), &wt)
+            .await;
+        assert!(
+            matches!(&res, Err(WorktreeError::MergeRefused(m)) if m.contains("detached")),
+            "{res:?}"
+        );
+        git(repo_dir.path(), &["checkout", "-q", "main"]).await?;
+        assert_eq!(
+            git(repo_dir.path(), &["rev-parse", "HEAD"]).await?,
+            head_before
+        );
+
+        // Clean on both sides: merges, then the worktree and the merged branch go away.
+        let merged = manager
+            .merge_worktree_fast_forward_or_check(repo_dir.path(), &wt)
+            .await?;
+        assert!(matches!(merged, MergeOutcome::MergedCleanly { .. }));
+        manager
+            .remove_clean_worktree(repo_dir.path(), &wt, true)
+            .await?;
+        assert!(!wt.worktree_path.exists());
+        let branches = git(repo_dir.path(), &["branch", "--list", &wt.branch_name]).await?;
+        assert!(branches.trim().is_empty());
         Ok(())
     }
 
