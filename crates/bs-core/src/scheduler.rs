@@ -35,6 +35,9 @@ const CALLBACK_CHANNEL_CAPACITY: usize = 512;
 /// executor that ignores cancellation.
 pub const DEFAULT_TURN_CANCEL_DEADLINE: Duration = Duration::from_secs(15);
 
+/// How long a chat session's worker task waits for a new turn before it exits.
+pub const DEFAULT_CHAT_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Lightweight cooperative cancellation token built on `tokio::sync::watch`
 /// with hierarchical child propagation.
 #[derive(Debug, Clone)]
@@ -345,6 +348,8 @@ struct ChatTurn {
 }
 
 struct ChatSessionWorker {
+    /// Tells this worker apart from a later one of the same session.
+    id: u64,
     tx: mpsc::UnboundedSender<ChatTurn>,
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
     /// Bumped by `cancel_session`; queued turns from an older epoch are dropped.
@@ -375,6 +380,9 @@ struct ChatLane {
     active_sessions: Arc<RwLock<HashMap<SessionId, ActiveSessionHandle>>>,
     workers: Mutex<HashMap<SessionId, ChatSessionWorker>>,
     limits: TurnLimits,
+    /// A worker with an empty queue for this long exits and leaves the map (review-3 R18).
+    idle_timeout: Duration,
+    next_worker_id: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -468,6 +476,8 @@ impl SessionScheduler {
             active_sessions: Arc::clone(&active_sessions),
             workers: Mutex::new(HashMap::new()),
             limits: turn_limits.clone(),
+            idle_timeout: DEFAULT_CHAT_WORKER_IDLE_TIMEOUT,
+            next_worker_id: AtomicU64::new(0),
         });
         Self {
             node_id,
@@ -496,6 +506,25 @@ impl SessionScheduler {
             None => tracing::warn!("chat lane already shared; cancel deadline not applied to chat"),
         }
         self
+    }
+
+    /// Sets how long an idle chat session keeps its worker task (default
+    /// [`DEFAULT_CHAT_WORKER_IDLE_TIMEOUT`]). The next turn starts a new worker.
+    pub fn with_chat_worker_idle_timeout(mut self, timeout: Duration) -> Self {
+        match Arc::get_mut(&mut self.chat) {
+            Some(chat) => chat.idle_timeout = timeout,
+            None => tracing::warn!("chat lane already shared; idle timeout not applied"),
+        }
+        self
+    }
+
+    /// Number of chat sessions that have a worker task now.
+    pub fn chat_worker_count(&self) -> usize {
+        self.chat
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 
     /// Number of turns executing now.
@@ -1750,12 +1779,19 @@ impl ChatLane {
             .workers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Sends happen under the map lock, so an idle worker that checks its queue under the
+        // same lock cannot exit with a turn in it.
         if let Some(existing) = workers.get(&record.session_id) {
             turn.epoch = existing.epoch.load(Ordering::SeqCst);
-            return existing
-                .tx
-                .send(turn)
-                .map_err(|_| CoreError::ChannelClosed("chat session worker"));
+            match existing.tx.send(turn) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::SendError(returned)) => {
+                    // The worker died (a panic outside a turn): start a new one.
+                    tracing::warn!(session_id = %record.session_id, "chat worker is gone; restarting it");
+                    workers.remove(&record.session_id);
+                    turn = returned;
+                }
+            }
         }
         let worker = self.spawn_worker(record.clone());
         turn.epoch = worker.epoch.load(Ordering::SeqCst);
@@ -1786,11 +1822,13 @@ impl ChatLane {
             );
         }
         let epoch = Arc::new(AtomicU64::new(0));
+        let id = self.next_worker_id.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(run_chat_worker(
             Arc::clone(self),
             record,
             rx,
             ChatWorkerHandles {
+                id,
                 active_cancel: Arc::clone(&active_cancel),
                 epoch: Arc::clone(&epoch),
                 steer_tx: steer_tx_handle,
@@ -1798,10 +1836,36 @@ impl ChatLane {
             steer_rx,
         ));
         ChatSessionWorker {
+            id,
             tx,
             active_cancel,
             epoch,
         }
+    }
+
+    /// Called by an idle worker: returns a turn that arrived meanwhile, or removes the worker
+    /// (and its live session handle) from the maps and returns `None` so it exits.
+    fn reap_idle_worker(
+        &self,
+        session_id: &SessionId,
+        worker_id: u64,
+        rx: &mut mpsc::UnboundedReceiver<ChatTurn>,
+    ) -> Option<ChatTurn> {
+        let mut workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(turn) = rx.try_recv() {
+            return Some(turn);
+        }
+        if workers.get(session_id).is_some_and(|w| w.id == worker_id) {
+            workers.remove(session_id);
+            self.active_sessions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(session_id);
+        }
+        None
     }
 
     /// Makes the session's worker drop every turn queued so far and returns the running turn's
@@ -1824,6 +1888,7 @@ impl ChatLane {
 
 /// Shared handles between a chat worker and the scheduler.
 struct ChatWorkerHandles {
+    id: u64,
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
     epoch: Arc<AtomicU64>,
     steer_tx: Arc<Mutex<mpsc::UnboundedSender<String>>>,
@@ -1838,19 +1903,28 @@ async fn run_chat_worker(
     steer_rx: mpsc::UnboundedReceiver<String>,
 ) {
     let ChatWorkerHandles {
+        id: worker_id,
         active_cancel,
         epoch,
         steer_tx: steer_tx_handle,
     } = handles;
     let mut steer_rx = Some(steer_rx);
-    while let Some(turn) = rx.recv().await {
+    loop {
+        let turn = match tokio::time::timeout(lane.idle_timeout, rx.recv()).await {
+            Ok(Some(turn)) => turn,
+            Ok(None) => break,
+            Err(_idle) => match lane.reap_idle_worker(&record.session_id, worker_id, &mut rx) {
+                Some(turn) => turn,
+                None => break,
+            },
+        };
         let turn_cancel = CancellationToken::new();
         {
             let mut guard = active_cancel
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Checked under the same lock `cancel_session` bumps the epoch under (via the
-            // workers map), so a cancel either drops this turn or cancels it while it runs.
+            // `cancel_session` bumps the epoch before it reads `active_cancel`, so a cancel
+            // either drops this turn here or finds its token and cancels it while it runs.
             if turn.epoch < epoch.load(Ordering::SeqCst) {
                 drop(guard);
                 drop_cancelled_chat_turn(&lane, turn).await;
@@ -1898,7 +1972,7 @@ async fn drop_cancelled_chat_turn(lane: &ChatLane, turn: ChatTurn) {
 
 /// Runs one queued chat turn, records its result, and removes it from `pending_chat_turns`.
 async fn run_chat_turn_once(
-    lane: &ChatLane,
+    lane: &Arc<ChatLane>,
     record: &SessionRecord,
     turn: ChatTurn,
     turn_cancel: CancellationToken,
@@ -1952,13 +2026,24 @@ async fn run_chat_turn_once(
     };
     let turn_events = ctx.events.clone();
 
-    let exec_res = execute_turn_bounded(
-        lane.executor.as_ref(),
-        ctx,
-        turn_cancel.clone(),
-        &lane.limits,
-    )
-    .await;
+    // The turn runs in its own task: a panic in the executor fails this turn, not the
+    // session's worker (review-3 R18).
+    let turn_task = {
+        let lane = Arc::clone(lane);
+        let cancel = turn_cancel.clone();
+        tokio::spawn(async move {
+            execute_turn_bounded(lane.executor.as_ref(), ctx, cancel, &lane.limits).await
+        })
+    };
+    let exec_res = match turn_task.await {
+        Ok(result) => result,
+        Err(join_err) => {
+            tracing::error!(session_id = %record.session_id, error = %join_err, "chat turn panicked");
+            Err(CoreError::ExecutorFailed(format!(
+                "chat turn crashed: {join_err}"
+            )))
+        }
+    };
 
     let finish_now = now_ms_i64();
     // A result that arrives after the user cancelled does not count (review-3 R19).
@@ -2486,6 +2571,9 @@ mod tests {
 
                 match ctx.kind {
                     SessionKind::Chat => {
+                        if ctx.input_prompt.contains("panic_chat") {
+                            panic!("executor bug");
+                        }
                         if ctx.input_prompt.contains("hold_chat") {
                             tokio::select! {
                                 _ = self.task_release.notified() => {}
@@ -3205,6 +3293,65 @@ mod tests {
             SessionState::Cancelled
         );
         assert!(callbacks.try_recv().is_err());
+        Ok(())
+    }
+
+    /// R18: an idle chat worker exits and leaves the maps; a panicking turn fails that turn
+    /// only, and the session keeps working.
+    #[tokio::test]
+    async fn idle_chat_workers_are_reaped_and_a_panicking_turn_does_not_kill_the_session(
+    ) -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            hub,
+            Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+            Arc::new(ControlledMockExecutor::new()) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        )
+        .with_chat_worker_idle_timeout(Duration::from_millis(100));
+        let chat_id = scheduler
+            .start_chat_session(None, None, None, "DM".to_owned(), None)
+            .await?;
+
+        scheduler
+            .run_chat_turn(&chat_id, "hello".to_owned())
+            .await?;
+        assert_eq!(scheduler.chat_worker_count(), 1);
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while scheduler.chat_worker_count() > 0 {
+            assert!(
+                Instant::now() < wait_until,
+                "idle chat worker was not reaped"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(matches!(
+            scheduler.steer_session(&chat_id, "x".to_owned()).await,
+            Err(CoreError::SessionNotFound(_))
+        ));
+        let reply = scheduler.run_chat_turn(&chat_id, "back".to_owned()).await?;
+        assert_eq!(reply.output_text, "chat-reply: back");
+
+        let crashed = scheduler
+            .run_chat_turn(&chat_id, "panic_chat".to_owned())
+            .await;
+        assert!(matches!(crashed, Err(CoreError::ExecutorFailed(_))));
+        let record = db
+            .sessions()
+            .get_session(&chat_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing session"))?;
+        assert_eq!(record.state, SessionState::Failed);
+        let reply = scheduler
+            .run_chat_turn(&chat_id, "after crash".to_owned())
+            .await?;
+        assert_eq!(reply.output_text, "chat-reply: after crash");
+        assert!(db.sessions().list_pending_chat_turns().await?.is_empty());
         Ok(())
     }
 
