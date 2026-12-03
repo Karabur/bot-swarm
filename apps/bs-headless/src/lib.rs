@@ -3,6 +3,7 @@
 pub mod access_cmd;
 pub mod admin;
 pub mod cli;
+pub mod conn_limits;
 pub mod daemon;
 pub mod integration_cmd;
 pub mod logging;

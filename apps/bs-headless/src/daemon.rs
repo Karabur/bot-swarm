@@ -1,6 +1,7 @@
 //! Core runtime orchestration for the UI-less `bot-swarm-daemon` (`T8.2`, `T8.3`, `T8.6`).
 
 use crate::admin::{bind_admin_uds_listener, handle_admin_stream};
+use crate::conn_limits::ConnectionLimits;
 use anyhow::{Context, Result};
 use bs_core::{
     slug_from_bot_id, AllowAllV1PolicyGate, ApprovalGate, BackgroundSessionRequest, BoxFuture,
@@ -234,6 +235,8 @@ pub struct HeadlessNodeRuntime {
     gossip: Mutex<Option<Arc<FederationGossip>>>,
     /// Announces unpaired peers so their live connections close (`review-3 F13`).
     peer_revocations: broadcast::Sender<NodeId>,
+    /// Caps and per-IP throttle for the federation listener (`review-3 F16`).
+    connection_limits: Arc<ConnectionLimits>,
 }
 
 impl std::fmt::Debug for HeadlessNodeRuntime {
@@ -482,6 +485,7 @@ impl HeadlessNodeRuntime {
             lan_backend: Mutex::new(None),
             gossip: Mutex::new(None),
             peer_revocations: broadcast::channel(64).0,
+            connection_limits: Arc::new(ConnectionLimits::default()),
         })
     }
 
@@ -1720,6 +1724,7 @@ impl HeadlessNodeRuntime {
                     break;
                 }
                 _ = tick_interval.tick() => {
+                    self.ticket_store.prune(current_unix_ms());
                     if !self.vault.is_locked() {
                         if let Err(err) = self.trigger_scheduler.tick().await {
                             warn!(error = %err, "trigger scheduler tick failed");
@@ -1753,12 +1758,19 @@ impl HeadlessNodeRuntime {
                     }
                 } => {
                     match accept_peer {
-                        Ok((stream, addr)) => {
-                            let rt = Arc::clone(self);
-                            tokio::spawn(async move {
-                                rt.handle_federation_stream(stream, addr).await;
-                            });
-                        }
+                        Ok((stream, addr)) => match self.connection_limits.admit(addr.ip()) {
+                            Ok(permit) => {
+                                let rt = Arc::clone(self);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    rt.handle_federation_stream(stream, addr).await;
+                                });
+                            }
+                            // Dropping the stream closes it before any TLS work.
+                            Err(reason) => {
+                                debug!(remote = %addr, %reason, "federation connection refused");
+                            }
+                        },
                         Err(err) => {
                             warn!(error = %err, "federation TCP accept failed");
                         }

@@ -50,6 +50,10 @@ pub const PAIRING_EXPORTER_LABEL: &[u8] = b"EXPORTER-botswarm-pair-v1";
 
 const MAX_PAIRING_FRAME_BYTES: usize = 256 * 1024;
 
+/// Most tickets a [`PairingTicketStore`] holds at once (each pairing attempt checks the HMAC
+/// against every held ticket).
+pub const MAX_ISSUED_TICKETS: usize = 64;
+
 /// Persisted row in the `paired_peers` SQLite table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedPeerRecord {
@@ -551,15 +555,45 @@ impl PairingTicketStore {
     }
 
     /// Registers an existing [`PairingTicket`] for single-use server acceptance.
+    ///
+    /// The store keeps at most [`MAX_ISSUED_TICKETS`] entries: stale ones go first, then the
+    /// oldest, so an attempt never scans an unbounded list.
     pub fn register(&self, ticket: PairingTicket) {
         let mut guard = self
             .tickets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_stale_tickets(&mut guard, Utc::now().timestamp_millis());
+        while guard.len() >= MAX_ISSUED_TICKETS {
+            guard.remove(0);
+        }
         guard.push(IssuedTicket {
             ticket,
             consumed: false,
         });
+    }
+
+    /// Drops tickets that expired more than a TTL ago (used or not). Recently used or expired
+    /// tickets stay for that grace period so a replay still gets a precise error.
+    pub fn prune(&self, now_ms: i64) {
+        let mut guard = self
+            .tickets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_stale_tickets(&mut guard, now_ms);
+    }
+
+    /// Number of entries held, including used and recently expired ones.
+    pub fn len(&self) -> usize {
+        self.tickets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// `true` if the store holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Generates and registers a new 5-minute single-use [`PairingTicket`] for a device of `role`.
@@ -597,6 +631,7 @@ impl PairingTicketStore {
             .tickets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_stale_tickets(&mut guard, now_ms);
 
         let mut saw_expired = false;
         let mut saw_consumed = false;
@@ -626,6 +661,11 @@ impl PairingTicketStore {
             "no matching active pairing ticket".to_owned(),
         ))
     }
+}
+
+#[cfg(feature = "server")]
+fn prune_stale_tickets(tickets: &mut Vec<IssuedTicket>, now_ms: i64) {
+    tickets.retain(|entry| now_ms <= entry.ticket.expires_at_ms.saturating_add(PAIRING_TTL_MS));
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1434,6 +1474,35 @@ mod tests {
             Err(FederationError::PeerConflict(_))
         ));
         assert_eq!(server_peers.list_peers().await?.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn ticket_store_prunes_stale_tickets_and_stays_bounded() -> Result<()> {
+        let id = DeviceIdentity::generate(NodeId::new("node_server"), PeerRole::PeerNode)?;
+        let store = PairingTicketStore::new();
+        let long_ago = Utc::now().timestamp_millis() - 3 * PAIRING_TTL_MS;
+        for _ in 0..10 {
+            store.register(PairingTicket::generate(
+                "127.0.0.1",
+                9443,
+                PeerRole::AdminClient,
+                &id,
+                long_ago,
+            ));
+        }
+        // Each register prunes what expired more than a TTL ago.
+        assert_eq!(store.len(), 1);
+        store.prune(Utc::now().timestamp_millis());
+        assert!(store.is_empty());
+
+        let now_ms = Utc::now().timestamp_millis();
+        for _ in 0..(MAX_ISSUED_TICKETS + 20) {
+            store.issue("127.0.0.1", 9443, PeerRole::AdminClient, &id, now_ms);
+        }
+        assert_eq!(store.len(), MAX_ISSUED_TICKETS);
+        assert_eq!(store.active_count(now_ms), MAX_ISSUED_TICKETS);
         Ok(())
     }
 }
