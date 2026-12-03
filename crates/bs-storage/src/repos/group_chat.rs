@@ -4,6 +4,7 @@ use crate::db::StorageDb;
 use crate::error::Result;
 use bs_proto::{HlcTimestamp, NodeId, ProjectId};
 use rusqlite::{params, OptionalExtension, Row};
+use std::collections::HashMap;
 use std::str::FromStr;
 
 /// Persisted row in the `group_messages` causal log table.
@@ -136,6 +137,90 @@ impl GroupChatRepo {
                 let mut out = Vec::new();
                 for row in rows {
                     out.push(row?.into_record()?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// Returns the per-origin frontier of `channel_id`: for every origin node, the highest HLC
+    /// stored from it (ordered by origin).
+    ///
+    /// Sync keeps each origin's stored messages a prefix of that origin's log (in HLC order), so
+    /// this frontier names exactly what a peer still has to send (review-3 F2).
+    pub async fn channel_frontier(&self, channel_id: &str) -> Result<Vec<(NodeId, HlcTimestamp)>> {
+        let channel = channel_id.to_owned();
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT origin_node_id, MAX(hlc)
+                     FROM group_messages
+                     WHERE channel_id = ?1
+                     GROUP BY origin_node_id
+                     ORDER BY origin_node_id ASC",
+                )?;
+                let rows = stmt.query_map(params![channel], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (origin, hlc) = row?;
+                    out.push((NodeId::from_str(&origin)?, HlcTimestamp::from_str(&hlc)?));
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// Lists messages in `channel_id` that lie above `frontier` for their origin (every message
+    /// of an origin missing from `frontier`), lowest HLC first, at most `limit`.
+    ///
+    /// Each origin contributes a contiguous run in HLC order, so a page cut at `limit` still
+    /// leaves the receiver with a prefix of every origin's log.
+    pub async fn list_group_messages_after_frontier(
+        &self,
+        channel_id: &str,
+        frontier: &[(NodeId, HlcTimestamp)],
+        limit: Option<usize>,
+    ) -> Result<Vec<GroupMessageRecord>> {
+        let channel = channel_id.to_owned();
+        let frontier: HashMap<String, String> = frontier
+            .iter()
+            .map(|(origin, hlc)| (origin.as_str().to_owned(), hlc.to_string()))
+            .collect();
+        let limit_val = limit.map(|l| l as i64).unwrap_or(-1);
+
+        self.db
+            .read(move |conn| {
+                let origins: Vec<String> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT DISTINCT origin_node_id FROM group_messages WHERE channel_id = ?1",
+                    )?;
+                    let rows = stmt.query_map(params![channel], |row| row.get(0))?;
+                    rows.collect::<rusqlite::Result<_>>()?
+                };
+                let mut stmt = conn.prepare(
+                    "SELECT msg_id, channel_id, project_id, hlc, origin_node_id,
+                            sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms
+                     FROM group_messages
+                     WHERE channel_id = ?1 AND origin_node_id = ?2 AND hlc > ?3
+                     ORDER BY hlc ASC
+                     LIMIT ?4",
+                )?;
+                let mut out = Vec::new();
+                for origin in origins {
+                    let since = frontier.get(&origin).cloned().unwrap_or_default();
+                    let rows = stmt.query_map(
+                        params![channel, origin, since, limit_val],
+                        RawGroupMessageRow::from_row,
+                    )?;
+                    for row in rows {
+                        out.push(row?.into_record()?);
+                    }
+                }
+                out.sort_by(|a, b| a.hlc.cmp(&b.hlc));
+                if let Ok(limit) = usize::try_from(limit_val) {
+                    out.truncate(limit);
                 }
                 Ok(out)
             })

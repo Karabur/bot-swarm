@@ -945,11 +945,17 @@ impl HeadlessNodeRuntime {
                 channel_id,
                 since_hlc,
                 limit,
+                frontier,
                 ..
             } => {
                 let resp = self
                     .causal_sync
-                    .handle_sync_request(&channel_id, since_hlc.as_ref(), limit)
+                    .handle_sync_request(
+                        &channel_id,
+                        since_hlc.as_ref(),
+                        frontier.as_deref(),
+                        limit,
+                    )
                     .await?;
                 Ok(Some(resp))
             }

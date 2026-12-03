@@ -1,7 +1,7 @@
 //! Mutually authenticated `rustls` transport (framed TCP and mTLS WebSocket) pinned
 //! strictly against `paired_peers`, with bidirectional JSON-RPC [`PeerRpcMessage`] (`T8.4`, `T9.1`, `SEC-S4`).
 
-use crate::causal_sync::{ContextSnippetHandoff, WireGroupMessage};
+use crate::causal_sync::{ContextSnippetHandoff, OriginFrontier, WireGroupMessage};
 use crate::discovery::FEDERATION_WIRE_VERSION;
 use crate::error::{FederationError, Result};
 use crate::identity::{
@@ -193,10 +193,16 @@ pub enum PeerRpcMessage {
         channel_id: String,
         #[serde(default)]
         project_id: Option<ProjectId>,
+        /// Legacy scalar watermark, used only when `frontier` is absent.
         #[serde(default)]
         since_hlc: Option<HlcTimestamp>,
         #[serde(default)]
         limit: Option<usize>,
+        /// Per-origin frontier of the requester (review-3 F2). When present, the response
+        /// holds every message above its origin's entry, so a message that reached the peer
+        /// late (with a lower HLC than others already pulled) is still delivered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frontier: Option<Vec<OriginFrontier>>,
     },
     SyncGroupMessagesResp {
         channel_id: String,
@@ -1499,6 +1505,7 @@ mod tests {
                 project_id: None,
                 since_hlc: None,
                 limit: None,
+                frontier: None,
             },
         ];
         for msg in &shared {

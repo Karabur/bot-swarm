@@ -437,7 +437,9 @@ impl FederationGossip {
         let limit = self.config.page_limit.max(1);
         let mut results = Vec::new();
         for channel in channels {
-            // A full page means more may wait; the cursor moves forward on every page.
+            // A full page means more may wait. Each request carries this node's per-origin
+            // frontier, so it moves forward with every stored message; a full page that stored
+            // nothing would only repeat itself.
             for _ in 0..64 {
                 let res = timed(
                     io,
@@ -449,9 +451,9 @@ impl FederationGossip {
                     ),
                 )
                 .await?;
-                let full_page = res.received_count >= limit;
+                let more = res.received_count >= limit && res.inserted_count > 0;
                 results.push(res);
-                if !full_page {
+                if !more {
                     break;
                 }
             }

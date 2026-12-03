@@ -39,6 +39,14 @@ pub struct WireGroupMessage {
     pub created_at_ms: i64,
 }
 
+/// One origin's entry in a per-origin sync frontier: the highest HLC the requester holds from
+/// `origin_node_id` in the channel (review-3 F2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginFrontier {
+    pub origin_node_id: NodeId,
+    pub hlc: HlcTimestamp,
+}
+
 #[cfg(feature = "server")]
 impl From<&GroupMessageRecord> for WireGroupMessage {
     fn from(rec: &GroupMessageRecord) -> Self {
@@ -273,7 +281,26 @@ impl CausalSyncEngine {
         Ok(records.iter().map(WireGroupMessage::from).collect())
     }
 
-    /// Builds a `SyncGroupMessagesReq` using the stored `peer_sync_cursors` watermark.
+    /// Returns this node's per-origin frontier for `channel_id`: the highest HLC held from every
+    /// origin node.
+    pub async fn channel_frontier(&self, channel_id: &str) -> Result<Vec<OriginFrontier>> {
+        Ok(self
+            .db
+            .group_chat()
+            .channel_frontier(channel_id)
+            .await?
+            .into_iter()
+            .map(|(origin_node_id, hlc)| OriginFrontier {
+                origin_node_id,
+                hlc,
+            })
+            .collect())
+    }
+
+    /// Builds a `SyncGroupMessagesReq` with this node's per-origin frontier (review-3 F2).
+    ///
+    /// The legacy `since_hlc` watermark (`peer_sync_cursors`) is sent too, for peers that do not
+    /// know `frontier` yet.
     pub async fn build_sync_request(
         &self,
         peer_node_id: &NodeId,
@@ -282,24 +309,47 @@ impl CausalSyncEngine {
         limit: Option<usize>,
     ) -> Result<PeerRpcMessage> {
         let since_hlc = self.get_cursor(peer_node_id, channel_id).await?;
+        let frontier = self.channel_frontier(channel_id).await?;
         Ok(PeerRpcMessage::SyncGroupMessagesReq {
             channel_id: channel_id.to_owned(),
             project_id,
             since_hlc,
             limit,
+            frontier: Some(frontier),
         })
     }
 
     /// Handles an incoming `SyncGroupMessagesReq` and produces a `SyncGroupMessagesResp`.
+    ///
+    /// With a `frontier`, the response holds the messages above the requester's entry for each
+    /// origin (all messages of origins it does not list), lowest HLC first. Without one, it holds
+    /// the messages after the scalar `since_hlc` (mobile clients and older peers).
     pub async fn handle_sync_request(
         &self,
         channel_id: &str,
         since_hlc: Option<&HlcTimestamp>,
+        frontier: Option<&[OriginFrontier]>,
         limit: Option<usize>,
     ) -> Result<PeerRpcMessage> {
-        let messages = self
-            .list_messages_since(channel_id, since_hlc, limit)
-            .await?;
+        let messages = match frontier {
+            Some(frontier) => {
+                let frontier: Vec<(NodeId, HlcTimestamp)> = frontier
+                    .iter()
+                    .map(|f| (f.origin_node_id.clone(), f.hlc.clone()))
+                    .collect();
+                self.db
+                    .group_chat()
+                    .list_group_messages_after_frontier(channel_id, &frontier, limit)
+                    .await?
+                    .iter()
+                    .map(WireGroupMessage::from)
+                    .collect()
+            }
+            None => {
+                self.list_messages_since(channel_id, since_hlc, limit)
+                    .await?
+            }
+        };
         Ok(PeerRpcMessage::SyncGroupMessagesResp {
             channel_id: channel_id.to_owned(),
             messages,
@@ -451,10 +501,16 @@ impl CausalSyncEngine {
                 channel_id,
                 since_hlc,
                 limit,
+                frontier,
                 ..
             } => {
                 let resp = self
-                    .handle_sync_request(&channel_id, since_hlc.as_ref(), limit)
+                    .handle_sync_request(
+                        &channel_id,
+                        since_hlc.as_ref(),
+                        frontier.as_deref(),
+                        limit,
+                    )
                     .await?;
                 conn.send(&resp).await?;
                 Ok(())
@@ -596,6 +652,126 @@ mod tests {
         WorldHub,
     };
     use tempfile::TempDir;
+
+    const CHANNEL: &str = "global:general";
+
+    struct TestNode {
+        _dir: TempDir,
+        id: NodeId,
+        db: StorageDb,
+        sync: CausalSyncEngine,
+    }
+
+    async fn test_node(id: &str) -> Result<TestNode> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let id = NodeId::new(id);
+        let sync = CausalSyncEngine::new(id.clone(), db.clone());
+        Ok(TestNode {
+            _dir: dir,
+            id,
+            db,
+            sync,
+        })
+    }
+
+    fn wire(id: &str, origin: &NodeId, wall_ms: u64) -> WireGroupMessage {
+        WireGroupMessage {
+            msg_id: id.to_owned(),
+            channel_id: CHANNEL.to_owned(),
+            project_id: None,
+            hlc: HlcTimestamp {
+                wall_ms,
+                logical: 0,
+                node_id: origin.clone(),
+            },
+            origin_node_id: origin.clone(),
+            sender_kind: "user".to_owned(),
+            sender_id: "user".to_owned(),
+            body: format!("body of {id}"),
+            mentions: Vec::new(),
+            reply_to_msg_id: None,
+            created_at_ms: wall_ms as i64,
+        }
+    }
+
+    async fn store_local(node: &TestNode, msg: &WireGroupMessage) -> Result<()> {
+        node.db
+            .group_chat()
+            .insert_group_message_idempotent(&GroupMessageRecord::from(msg.clone()))
+            .await?;
+        Ok(())
+    }
+
+    /// One pull of `CHANNEL` by `requester` from `server`, without a transport.
+    async fn pull(
+        requester: &TestNode,
+        server: &TestNode,
+        now_ms: u64,
+    ) -> Result<SyncIngestResult> {
+        let req = requester
+            .sync
+            .build_sync_request(&server.id, CHANNEL, None, Some(100))
+            .await?;
+        let PeerRpcMessage::SyncGroupMessagesReq {
+            since_hlc,
+            frontier,
+            limit,
+            ..
+        } = req
+        else {
+            anyhow::bail!("unexpected request {req:?}");
+        };
+        let resp = server
+            .sync
+            .handle_sync_request(CHANNEL, since_hlc.as_ref(), frontier.as_deref(), limit)
+            .await?;
+        let PeerRpcMessage::SyncGroupMessagesResp { messages, .. } = resp else {
+            anyhow::bail!("unexpected response {resp:?}");
+        };
+        Ok(requester
+            .sync
+            .ingest_remote_messages(&server.id, CHANNEL, &messages, now_ms)
+            .await?)
+    }
+
+    async fn msg_ids(node: &TestNode) -> Result<Vec<String>> {
+        Ok(node
+            .db
+            .group_chat()
+            .list_group_messages_since_hlc(CHANNEL, None, None)
+            .await?
+            .into_iter()
+            .map(|m| m.msg_id)
+            .collect())
+    }
+
+    /// A message that reaches a relay after the requester already pulled later messages from it
+    /// is still delivered (review-3 F2).
+    #[tokio::test]
+    async fn late_message_with_lower_hlc_still_reaches_the_requester() -> Result<()> {
+        let a = test_node("node_a").await?;
+        let b = test_node("node_b").await?;
+        let c = test_node("node_c").await?;
+        let now_ms = 10_000;
+
+        // C wrote m_c first (lower HLC); B wrote m_b later.
+        let m_c = wire("m_c", &c.id, 1_000);
+        let m_b = wire("m_b", &b.id, 2_000);
+        store_local(&c, &m_c).await?;
+        store_local(&b, &m_b).await?;
+
+        // A pulls from B and gets m_b only: B has not seen m_c yet.
+        assert_eq!(pull(&a, &b, now_ms).await?.inserted_count, 1);
+        // B now pulls m_c from C. Its HLC is below everything A already pulled from B.
+        assert_eq!(pull(&b, &c, now_ms).await?.inserted_count, 1);
+        // A scalar watermark would skip m_c forever; the per-origin frontier asks for it.
+        assert_eq!(pull(&a, &b, now_ms).await?.inserted_count, 1);
+        assert_eq!(msg_ids(&a).await?, vec!["m_c", "m_b"]);
+        // Nothing is left to send.
+        assert_eq!(pull(&a, &b, now_ms).await?.received_count, 0);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn network_partition_sync_converges_to_identical_hlc_transcript_and_wakes_bot_b(

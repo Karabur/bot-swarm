@@ -499,6 +499,7 @@ impl MobilePeerClient {
                     project_id,
                     since_hlc: None,
                     limit: Some(200),
+                    frontier: None,
                 },
             )
             .await?

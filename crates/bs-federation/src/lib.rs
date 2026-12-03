@@ -18,7 +18,7 @@ pub mod transport;
 
 #[cfg(feature = "server")]
 pub use causal_sync::{BotMentionWakeup, CausalSyncEngine, ParticipantSource, SyncIngestResult};
-pub use causal_sync::{ContextSnippetHandoff, WireGroupMessage};
+pub use causal_sync::{ContextSnippetHandoff, OriginFrontier, WireGroupMessage};
 pub use discovery::{
     parse_tailscale_status_json, DiscoveryBoxFuture, InMemoryLanDiscoveryBackend,
     LanDiscoveryBackend, MdnsServiceAnnouncement, MockTailscaleTransport,
