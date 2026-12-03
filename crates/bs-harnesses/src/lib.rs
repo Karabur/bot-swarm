@@ -27,7 +27,7 @@ pub use subagents::{
 };
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use anyhow::Result;
     use bs_mcp::{
@@ -58,7 +58,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::sync::mpsc;
 
-    struct AllowAllPolicy;
+    pub(crate) struct AllowAllPolicy;
     impl PolicyGate for AllowAllPolicy {
         fn check(&self, _ctx: &PolicyCheckContext, _action: &PolicyAction) -> PolicyDecision {
             PolicyDecision::Allow
@@ -81,7 +81,7 @@ mod tests {
         }
     }
 
-    fn test_principal(kind: SessionKind) -> McpSessionPrincipal {
+    pub(crate) fn test_principal(kind: SessionKind) -> McpSessionPrincipal {
         McpSessionPrincipal {
             node_id: NodeId::new("node_test"),
             project_id: Some(ProjectId::new("proj_test")),
@@ -94,7 +94,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MockMcpBackend {
+    pub(crate) struct MockMcpBackend {
         posted_messages: Mutex<Vec<(String, String)>>,
     }
 

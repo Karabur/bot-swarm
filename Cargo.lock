@@ -533,6 +533,7 @@ name = "bs-harnesses"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "bs-mcp",
  "bs-proto",
  "bs-sandbox",

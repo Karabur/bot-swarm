@@ -628,3 +628,472 @@ async fn run_exec(ctx: &BuiltinToolContext<'_>, args: ExecArgs) -> Result<CallTo
     });
     Ok(CallToolResult::json(&payload)?)
 }
+
+#[cfg(test)]
+mod tests {
+    //! The built-in tools beyond the S-H5 environment and R1 cancel tests in `lib.rs`:
+    //! containment (`..`, absolute paths, symlinks), arguments, limits, scrubbing and policy.
+    use super::*;
+    use crate::tests::{test_principal, AllowAllPolicy};
+    use anyhow::{Context, Result};
+    use bs_proto::{PolicyCheckContext, SessionKind};
+    use bs_sandbox::DirectUnsandboxedTestRunner;
+    use bs_vault::InMemorySecretStore;
+    use bs_vault::SecretStore;
+    use serde_json::Value;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    const FILE_SECRET: &str = "pw-in-a-file-0123456789";
+
+    /// Denies what `deny` matches and records every action it was asked about.
+    struct RecordingGate {
+        deny: fn(&PolicyAction) -> Option<PolicyDecision>,
+        seen: Mutex<Vec<PolicyAction>>,
+    }
+
+    impl RecordingGate {
+        fn new(deny: fn(&PolicyAction) -> Option<PolicyDecision>) -> Self {
+            Self {
+                deny,
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl PolicyGate for RecordingGate {
+        fn check(&self, _ctx: &PolicyCheckContext, action: &PolicyAction) -> PolicyDecision {
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(action.clone());
+            (self.deny)(action).unwrap_or(PolicyDecision::Allow)
+        }
+    }
+
+    struct Env {
+        outside: TempDir,
+        workspace: TempDir,
+        scrubber: Arc<SecretScrubber>,
+        principal: McpSessionPrincipal,
+        runner: DirectUnsandboxedTestRunner,
+        env: HashMap<String, String>,
+    }
+
+    fn env() -> Result<Env> {
+        let outside = TempDir::new()?;
+        std::fs::write(outside.path().join("secret.txt"), "outside secret\n")?;
+        std::fs::create_dir_all(outside.path().join("dir"))?;
+        std::fs::write(outside.path().join("dir/leak.rs"), "fn leak() {}\n")?;
+
+        let workspace = TempDir::new()?;
+        let root = workspace.path();
+        std::fs::create_dir_all(root.join("src/nested"))?;
+        std::fs::write(root.join("src/lib.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n")?;
+        std::fs::write(root.join("src/nested/mod.rs"), "fn d() {}\n")?;
+        std::fs::write(root.join("README.md"), format!("password: {FILE_SECRET}\n"))?;
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), root.join("link.txt"))?;
+        std::os::unix::fs::symlink(outside.path().join("dir"), root.join("linkdir"))?;
+
+        let store = InMemorySecretStore::new();
+        store.put_secret("file_pw", FILE_SECRET.to_owned().into())?;
+        Ok(Env {
+            outside,
+            workspace,
+            scrubber: Arc::new(SecretScrubber::from_store(&store)?),
+            principal: test_principal(SessionKind::Task),
+            runner: DirectUnsandboxedTestRunner::new_for_tests(),
+            env: HashMap::new(),
+        })
+    }
+
+    fn ctx<'a>(env: &'a Env, gate: &'a dyn PolicyGate) -> BuiltinToolContext<'a> {
+        BuiltinToolContext {
+            workspace_root: env.workspace.path(),
+            principal: &env.principal,
+            policy_gate: gate,
+            sandbox_runner: &env.runner,
+            scrubber: &env.scrubber,
+            denied_paths: &[],
+            extra_env: &env.env,
+            allow_network: false,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    async fn call(ctx: &BuiltinToolContext<'_>, name: &str, args: Value) -> Result<Value> {
+        let res = execute_builtin_tool(ctx, name, args).await?;
+        let text = res
+            .content
+            .iter()
+            .map(|bs_mcp::McpContent::Text { text }| text.as_str())
+            .collect::<String>();
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    #[test]
+    fn containment_rejects_escapes_and_keeps_inner_paths() -> Result<()> {
+        let env = env()?;
+        let root = env.workspace.path();
+        let canonical_root = std::fs::canonicalize(root)?;
+
+        assert_eq!(
+            resolve_contained_path(root, "src/./nested/../lib.rs")?,
+            canonical_root.join("src/lib.rs")
+        );
+        // An absolute path inside the workspace is fine; a new file's parent must be inside.
+        let abs = canonical_root.join("src/lib.rs");
+        assert_eq!(resolve_contained_path(root, &abs.to_string_lossy())?, abs);
+        assert_eq!(
+            resolve_contained_path(root, "src/new/deeper/file.rs")?,
+            canonical_root.join("src/new/deeper/file.rs")
+        );
+
+        for bad in [
+            "",
+            "  ",
+            "a\0b",
+            "..",
+            "src/../../x",
+            "/etc/passwd",
+            // Symlinks out of the workspace, to a file and through a directory, existing or not.
+            "link.txt",
+            "linkdir/leak.rs",
+            "linkdir/new_file.rs",
+        ] {
+            assert!(
+                matches!(
+                    resolve_contained_path(root, bad),
+                    Err(HarnessError::PathTraversalDenied(_))
+                ),
+                "{bad:?} was allowed"
+            );
+        }
+        let outside_abs = env.outside.path().join("secret.txt");
+        assert!(resolve_contained_path(root, &outside_abs.to_string_lossy()).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fs_read_slices_lines_and_scrubs_secrets() -> Result<()> {
+        let env = env()?;
+        let ctx = ctx(&env, &AllowAllPolicy);
+
+        let whole = call(&ctx, BUILTIN_FS_READ, json!({ "path": "src/lib.rs" })).await?;
+        assert_eq!(whole["content"], "fn a() {}\nfn b() {}\nfn c() {}\n");
+        assert_eq!(whole["total_lines"], 3);
+
+        let cases = [
+            (
+                json!({ "start_line": 2, "end_line": 3 }),
+                "fn b() {}\nfn c() {}",
+            ),
+            (json!({ "start_line": 3 }), "fn c() {}"),
+            (json!({ "end_line": 1 }), "fn a() {}"),
+            (
+                json!({ "start_line": 2, "end_line": 99 }),
+                "fn b() {}\nfn c() {}",
+            ),
+            (json!({ "start_line": 3, "end_line": 2 }), ""),
+            (json!({ "start_line": 50 }), ""),
+        ];
+        for (range, expected) in cases {
+            let mut args = range.clone();
+            args["path"] = json!("src/lib.rs");
+            let out = call(&ctx, BUILTIN_FS_READ, args).await?;
+            assert_eq!(out["content"], expected, "{range}");
+        }
+
+        let readme = call(&ctx, BUILTIN_FS_READ, json!({ "path": "README.md" })).await?;
+        assert_eq!(readme["content"], "password: <REDACTED:file_pw>\n");
+
+        let err = execute_builtin_tool(&ctx, BUILTIN_FS_READ, json!({ "path": "link.txt" }))
+            .await
+            .err()
+            .context("read through a symlink out of the workspace")?;
+        assert!(matches!(err, HarnessError::PathTraversalDenied(_)), "{err}");
+        assert!(
+            execute_builtin_tool(&ctx, BUILTIN_FS_READ, json!({ "path": "missing.txt" }))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fs_edit_replaces_every_match_and_refuses_bad_edits() -> Result<()> {
+        let env = env()?;
+        let ctx = ctx(&env, &AllowAllPolicy);
+        let lib = env.workspace.path().join("src/lib.rs");
+
+        let out = call(
+            &ctx,
+            BUILTIN_FS_EDIT,
+            json!({ "path": "src/lib.rs", "target": "() {}", "replacement": "() { todo!() }" }),
+        )
+        .await?;
+        assert_eq!(out["replacements"], 3);
+        assert_eq!(
+            std::fs::read_to_string(&lib)?,
+            "fn a() { todo!() }\nfn b() { todo!() }\nfn c() { todo!() }\n"
+        );
+
+        let before = std::fs::read_to_string(&lib)?;
+        for (args, expect) in [
+            (
+                json!({ "path": "src/lib.rs", "target": "absent", "replacement": "x" }),
+                "target text not found",
+            ),
+            (
+                json!({ "path": "src/lib.rs", "target": "", "replacement": "x" }),
+                "target cannot be empty",
+            ),
+            (
+                json!({ "path": "src/lib.rs", "target": "fn" }),
+                "invalid fs_edit args",
+            ),
+        ] {
+            let err = execute_builtin_tool(&ctx, BUILTIN_FS_EDIT, args.clone())
+                .await
+                .err()
+                .with_context(|| format!("{args} was accepted"))?;
+            assert!(err.to_string().contains(expect), "{err}");
+        }
+        assert_eq!(std::fs::read_to_string(&lib)?, before);
+
+        let err = execute_builtin_tool(
+            &ctx,
+            BUILTIN_FS_EDIT,
+            json!({ "path": "link.txt", "target": "outside", "replacement": "owned" }),
+        )
+        .await
+        .err()
+        .context("edit through a symlink out of the workspace")?;
+        assert!(matches!(err, HarnessError::PathTraversalDenied(_)), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(env.outside.path().join("secret.txt"))?,
+            "outside secret\n"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn glob_and_grep_stay_in_the_workspace_and_honour_limits() -> Result<()> {
+        let env = env()?;
+        let ctx = ctx(&env, &AllowAllPolicy);
+
+        // Symlinks are not followed: `linkdir/leak.rs` is not listed.
+        let out = call(&ctx, BUILTIN_GLOB, json!({ "pattern": "**/*.rs" })).await?;
+        assert_eq!(out["files"], json!(["src/lib.rs", "src/nested/mod.rs"]));
+        let out = call(
+            &ctx,
+            BUILTIN_GLOB,
+            json!({ "pattern": "**/*", "max_results": 1 }),
+        )
+        .await?;
+        assert_eq!(out["files"].as_array().map(Vec::len), Some(1));
+        let err = execute_builtin_tool(&ctx, BUILTIN_GLOB, json!({ "pattern": "a[" }))
+            .await
+            .err()
+            .context("bad glob accepted")?;
+        assert!(err.to_string().contains("invalid glob pattern"), "{err}");
+
+        let out = call(&ctx, BUILTIN_GREP, json!({ "pattern": "^fn [bd]" })).await?;
+        let mut hits: Vec<(String, u64)> = out["matches"]
+            .as_array()
+            .context("matches")?
+            .iter()
+            .map(|m| {
+                (
+                    m["path"].as_str().unwrap_or_default().to_owned(),
+                    m["line"].as_u64().unwrap_or_default(),
+                )
+            })
+            .collect();
+        hits.sort();
+        assert_eq!(
+            hits,
+            vec![
+                ("src/lib.rs".to_owned(), 2),
+                ("src/nested/mod.rs".to_owned(), 1)
+            ]
+        );
+        let out = call(
+            &ctx,
+            BUILTIN_GREP,
+            json!({ "pattern": "fn", "glob": "src/nested/*.rs" }),
+        )
+        .await?;
+        assert_eq!(out["matches"].as_array().map(Vec::len), Some(1));
+        let out = call(
+            &ctx,
+            BUILTIN_GREP,
+            json!({ "pattern": "fn", "max_matches": 2 }),
+        )
+        .await?;
+        assert_eq!(out["matches"].as_array().map(Vec::len), Some(2));
+        // Matched lines are scrubbed; files behind symlinks are not read.
+        let out = call(
+            &ctx,
+            BUILTIN_GREP,
+            json!({ "pattern": "password|leak|outside" }),
+        )
+        .await?;
+        assert_eq!(
+            out["matches"],
+            json!([{ "path": "README.md", "line": 1, "text": "password: <REDACTED:file_pw>" }])
+        );
+        assert!(
+            execute_builtin_tool(&ctx, BUILTIN_GREP, json!({ "pattern": "(" }))
+                .await
+                .is_err()
+        );
+        // `null` arguments are an empty object, so the missing pattern is reported.
+        let err = execute_builtin_tool(&ctx, BUILTIN_GREP, Value::Null)
+            .await
+            .err()
+            .context("grep without a pattern")?;
+        assert!(err.to_string().contains("invalid grep args"), "{err}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exec_reports_exit_status_and_keeps_cwd_inside() -> Result<()> {
+        let env = env()?;
+        let ctx = ctx(&env, &AllowAllPolicy);
+
+        let out = call(
+            &ctx,
+            BUILTIN_EXEC,
+            json!({ "program": "sh", "args": ["-c", "pwd; echo oops >&2; exit 3"], "cwd": "src" }),
+        )
+        .await?;
+        assert_eq!(out["exit_code"], 3);
+        let cwd = std::fs::canonicalize(env.workspace.path().join("src"))?;
+        assert_eq!(
+            out["stdout"].as_str().map(str::trim),
+            Some(cwd.to_string_lossy().as_ref())
+        );
+        assert_eq!(out["stderr"].as_str().map(str::trim), Some("oops"));
+
+        for cwd in ["..", "linkdir", "/tmp"] {
+            let err =
+                execute_builtin_tool(&ctx, BUILTIN_EXEC, json!({ "program": "true", "cwd": cwd }))
+                    .await
+                    .err()
+                    .with_context(|| format!("cwd {cwd} accepted"))?;
+            assert!(matches!(err, HarnessError::PathTraversalDenied(_)), "{err}");
+        }
+
+        // A turn cancelled before the command starts does not start it.
+        let cancelled = BuiltinToolContext {
+            cancel: CancellationToken::new(),
+            ..ctx
+        };
+        cancelled.cancel.cancel();
+        let err = execute_builtin_tool(
+            &cancelled,
+            BUILTIN_EXEC,
+            json!({ "program": "sh", "args": ["-c", "touch started"] }),
+        )
+        .await
+        .err()
+        .context("cancelled exec ran")?;
+        assert!(matches!(err, HarnessError::Cancelled));
+        assert!(!env.workspace.path().join("started").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn policy_is_checked_per_tool_and_per_exec() -> Result<()> {
+        let env = env()?;
+
+        // A denied tool name stops every built-in before it touches anything.
+        let gate = RecordingGate::new(|a| match a {
+            PolicyAction::ToolCall { tool_name } if tool_name == BUILTIN_FS_EDIT => {
+                Some(PolicyDecision::Deny {
+                    reason: "read-only bot".to_owned(),
+                })
+            }
+            _ => None,
+        });
+        let c = ctx(&env, &gate);
+        let err = execute_builtin_tool(
+            &c,
+            BUILTIN_FS_EDIT,
+            json!({ "path": "src/lib.rs", "target": "fn", "replacement": "pub fn" }),
+        )
+        .await
+        .err()
+        .context("denied edit ran")?;
+        assert!(matches!(&err, HarnessError::PolicyDenied(r) if r == "read-only bot"));
+        assert!(
+            !std::fs::read_to_string(env.workspace.path().join("src/lib.rs"))?.contains("pub fn")
+        );
+
+        // `exec` is also checked as an `ExecSpawn` with the binary and the resolved cwd; an
+        // approval prompt counts as a denial here.
+        let gate = RecordingGate::new(|a| match a {
+            PolicyAction::ExecSpawn { .. } => Some(PolicyDecision::RequireUserApproval {
+                prompt: "run sh?".to_owned(),
+            }),
+            _ => None,
+        });
+        let c = ctx(&env, &gate);
+        let err = execute_builtin_tool(
+            &c,
+            BUILTIN_EXEC,
+            json!({ "program": "sh", "args": ["-c", "touch ran"], "cwd": "src" }),
+        )
+        .await
+        .err()
+        .context("exec ran without approval")?;
+        assert!(
+            matches!(&err, HarnessError::PolicyDenied(r) if r.contains("user approval required: run sh?"))
+        );
+        assert!(!env.workspace.path().join("src/ran").exists());
+        let seen = gate.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let src = std::fs::canonicalize(env.workspace.path().join("src"))?;
+        assert_eq!(
+            seen,
+            vec![
+                PolicyAction::ToolCall {
+                    tool_name: BUILTIN_EXEC.to_owned()
+                },
+                PolicyAction::ExecSpawn {
+                    binary: "sh".to_owned(),
+                    cwd: src,
+                },
+            ]
+        );
+
+        let err = execute_builtin_tool(&c, "rm_rf", json!({}))
+            .await
+            .err()
+            .context("unknown built-in ran")?;
+        assert!(err.to_string().contains("unknown built-in tool `rm_rf`"));
+        Ok(())
+    }
+
+    #[test]
+    fn definitions_cover_exactly_the_builtin_names() {
+        let defs = builtin_tool_definitions();
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                BUILTIN_FS_READ,
+                BUILTIN_FS_EDIT,
+                BUILTIN_GLOB,
+                BUILTIN_GREP,
+                BUILTIN_EXEC
+            ]
+        );
+        for def in &defs {
+            assert!(is_builtin_tool(&def.name));
+            assert_eq!(def.input_schema["type"], "object", "{}", def.name);
+            assert!(def.input_schema["required"].is_array(), "{}", def.name);
+        }
+        assert!(!is_builtin_tool("group_chat.post"));
+    }
+}

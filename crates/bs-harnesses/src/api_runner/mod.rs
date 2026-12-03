@@ -6,6 +6,9 @@ pub mod gemini;
 pub mod openai_compat;
 pub mod streaming;
 
+#[cfg(test)]
+mod tests;
+
 use crate::api_runner::builtin_tools::{
     builtin_tool_definitions, execute_builtin_tool, is_builtin_tool, BuiltinToolContext,
 };
