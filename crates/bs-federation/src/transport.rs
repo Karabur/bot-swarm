@@ -322,6 +322,109 @@ pub enum PeerRpcMessage {
     },
 }
 
+impl PeerRpcMessage {
+    /// Returns the wire method name (the serde `method` tag) of this message.
+    pub fn method_name(&self) -> &'static str {
+        match self {
+            Self::Hello { .. } => "hello",
+            Self::SyncGroupMessagesReq { .. } => "sync_group_messages_req",
+            Self::SyncGroupMessagesResp { .. } => "sync_group_messages_resp",
+            Self::ShareContextSnippet(_) => "share_context_snippet",
+            Self::ShareContextSnippetAck { .. } => "share_context_snippet_ack",
+            Self::WorldSubscribe { .. } => "world_subscribe",
+            Self::WorldSnapshot { .. } => "world_snapshot",
+            Self::WorldDelta { .. } => "world_delta",
+            Self::VaultUnsealReq { .. } => "vault_unseal_req",
+            Self::VaultUnsealResp { .. } => "vault_unseal_resp",
+            Self::SignedApprovalSubmit(_) => "signed_approval_submit",
+            Self::SignedApprovalResp { .. } => "signed_approval_resp",
+            Self::NodeStatusReq => "node_status_req",
+            Self::NodeStatusResp(_) => "node_status_resp",
+            Self::NodeSetPausedReq { .. } => "node_set_paused_req",
+            Self::NodeSetPausedResp { .. } => "node_set_paused_resp",
+            Self::PendingApprovalsReq => "pending_approvals_req",
+            Self::PendingApprovalsResp(_) => "pending_approvals_resp",
+            Self::SendChatReq { .. } => "send_chat_req",
+            Self::SendChatResp { .. } => "send_chat_resp",
+            Self::SpinOffTaskReq { .. } => "spin_off_task_req",
+            Self::SpinOffTaskResp { .. } => "spin_off_task_resp",
+            Self::SessionControlReq { .. } => "session_control_req",
+            Self::SessionControlResp { .. } => "session_control_resp",
+            Self::CatalogListReq { .. } => "catalog_list_req",
+            Self::CatalogListResp { .. } => "catalog_list_resp",
+            Self::CatalogLaunchReq { .. } => "catalog_launch_req",
+            Self::CatalogLaunchResp { .. } => "catalog_launch_resp",
+            Self::ContextSearchReq { .. } => "context_search_req",
+            Self::ContextSearchResp { .. } => "context_search_resp",
+            Self::RpcError { .. } => "rpc_error",
+        }
+    }
+
+    /// Returns `true` if a peer pinned with `role` may send this message to a node.
+    ///
+    /// The allowlist is explicit per method, so a new RPC is denied to everyone until it is
+    /// added here:
+    ///
+    /// - [`PeerRole::PeerNode`] (another node of the swarm) may only sync the causal log, hand
+    ///   over context snippets, and read status and the world graph.
+    /// - [`PeerRole::AdminClient`] (the user's desktop or phone) may also unseal the vault, pause
+    ///   the node, submit approvals, post chat, and start or control sessions.
+    ///
+    /// Response frames are inert (the node ignores them), so any role may send them.
+    pub fn is_allowed_for(&self, role: PeerRole) -> bool {
+        match self {
+            // Handshake and inert responses.
+            Self::Hello { .. }
+            | Self::SyncGroupMessagesResp { .. }
+            | Self::ShareContextSnippetAck { .. }
+            | Self::WorldSnapshot { .. }
+            | Self::WorldDelta { .. }
+            | Self::VaultUnsealResp { .. }
+            | Self::SignedApprovalResp { .. }
+            | Self::NodeStatusResp(_)
+            | Self::NodeSetPausedResp { .. }
+            | Self::PendingApprovalsResp(_)
+            | Self::SendChatResp { .. }
+            | Self::SpinOffTaskResp { .. }
+            | Self::SessionControlResp { .. }
+            | Self::CatalogListResp { .. }
+            | Self::CatalogLaunchResp { .. }
+            | Self::ContextSearchResp { .. }
+            | Self::RpcError { .. } => true,
+            // Node-to-node federation.
+            Self::SyncGroupMessagesReq { .. }
+            | Self::ShareContextSnippet(_)
+            | Self::NodeStatusReq
+            | Self::WorldSubscribe { .. } => true,
+            // Administrative control: admin clients only.
+            Self::VaultUnsealReq { .. }
+            | Self::SignedApprovalSubmit(_)
+            | Self::NodeSetPausedReq { .. }
+            | Self::PendingApprovalsReq
+            | Self::SendChatReq { .. }
+            | Self::SpinOffTaskReq { .. }
+            | Self::SessionControlReq { .. }
+            | Self::CatalogListReq { .. }
+            | Self::CatalogLaunchReq { .. }
+            | Self::ContextSearchReq { .. } => role == PeerRole::AdminClient,
+        }
+    }
+}
+
+/// Checks that the authenticated `peer` (its role as pinned at pairing time, never the role it
+/// claims in `Hello`) may send `msg`. Returns [`FederationError::UnauthorizedRpc`] otherwise.
+pub fn authorize_peer_rpc(peer: &PairedPeerRecord, msg: &PeerRpcMessage) -> Result<()> {
+    if msg.is_allowed_for(peer.role) {
+        Ok(())
+    } else {
+        Err(FederationError::UnauthorizedRpc {
+            peer_id: peer.peer_id.to_string(),
+            role: peer.role.as_str().to_owned(),
+            method: msg.method_name().to_owned(),
+        })
+    }
+}
+
 /// Mutually authenticated TLS peer connection with length-prefixed JSON-RPC framing.
 pub struct PeerConnection<S> {
     stream: S,
@@ -381,7 +484,7 @@ where
     }
 
     /// Exchanges `Hello` frames, verifying `wire_version == FEDERATION_WIRE_VERSION` and
-    /// confirming the peer's `Hello.node_id` matches its mTLS-pinned certificate identity.
+    /// confirming the peer's `Hello.node_id` and `Hello.role` match its mTLS-pinned record.
     pub async fn negotiate_hello(
         &mut self,
         local_id: &NodeId,
@@ -395,7 +498,7 @@ where
         .await?;
 
         let msg = self.recv().await?;
-        verify_hello_msg(msg, &self.peer.peer_id)
+        verify_hello_msg(msg, &self.peer)
     }
 
     /// Gracefully shuts down the underlying TLS stream.
@@ -476,7 +579,7 @@ where
     }
 
     /// Exchanges `Hello` frames over the WebSocket session, verifying `wire_version == 1`
-    /// and matching `peer_id`.
+    /// and that `peer_id` and `role` match the pinned record.
     pub async fn negotiate_hello(
         &mut self,
         local_id: &NodeId,
@@ -490,7 +593,7 @@ where
         .await?;
 
         let msg = self.recv().await?;
-        verify_hello_msg(msg, &self.peer.peer_id)
+        verify_hello_msg(msg, &self.peer)
     }
 
     /// Gracefully closes the WebSocket connection.
@@ -579,7 +682,8 @@ fn is_ws_clean_close(err: &tokio_tungstenite::tungstenite::Error) -> bool {
     )
 }
 
-fn verify_hello_msg(msg: Option<PeerRpcMessage>, expected_peer_id: &NodeId) -> Result<PeerHello> {
+fn verify_hello_msg(msg: Option<PeerRpcMessage>, pinned: &PairedPeerRecord) -> Result<PeerHello> {
+    let expected_peer_id = &pinned.peer_id;
     let Some(msg) = msg else {
         return Err(FederationError::Protocol(
             "peer disconnected before sending Hello".to_owned(),
@@ -600,6 +704,12 @@ fn verify_hello_msg(msg: Option<PeerRpcMessage>, expected_peer_id: &NodeId) -> R
             if &node_id != expected_peer_id {
                 return Err(FederationError::IdentityMismatch(format!(
                     "peer Hello node_id `{node_id}` does not match mTLS cert peer_id `{expected_peer_id}`"
+                )));
+            }
+            if role != pinned.role {
+                return Err(FederationError::IdentityMismatch(format!(
+                    "peer Hello role `{role}` does not match the pinned role `{}` of `{expected_peer_id}`",
+                    pinned.role
                 )));
             }
             Ok(PeerHello {
@@ -894,11 +1004,13 @@ impl<S> std::fmt::Debug for FederationIncoming<S> {
 ///
 /// - `bs-pair/1` ([`ALPN_PAIRING`]): server-cert-only TLS running the 1-time pairing ceremony. It
 ///   succeeds only with a valid, unexpired, unconsumed ticket from `ticket_store`.
-/// - `bs-ws/1` ([`ALPN_PEER_WS`]): mTLS WebSocket JSON-RPC (mobile client).
-/// - `bs-peer/1` ([`ALPN_PEER_FRAMED`]) or no ALPN: framed JSON-RPC over mTLS (peer nodes).
+/// - `bs-ws/1` ([`ALPN_PEER_WS`]): mTLS WebSocket JSON-RPC, for peers pinned as
+///   [`PeerRole::AdminClient`] only (mobile and desktop admin clients).
+/// - `bs-peer/1` ([`ALPN_PEER_FRAMED`]) or no ALPN: framed JSON-RPC over mTLS, for peers pinned as
+///   [`PeerRole::PeerNode`] only.
 ///
 /// Both RPC protocols require a client certificate pinned in `registry`; unpaired clients fail at
-/// the TLS handshake. A successful pairing is persisted to `peers` and added to `registry`, so the
+/// the TLS handshake, and a pinned peer that asks for the other role's protocol is rejected. A successful pairing is persisted to `peers` and added to `registry`, so the
 /// device can reconnect over mTLS straight away.
 #[cfg(feature = "server")]
 pub async fn accept_federation_stream<S>(
@@ -943,6 +1055,19 @@ where
             let config = mtls_server_config(identity, registry, Some(alpn))?;
             let tls_stream = start.into_stream(Arc::new(config)).await?;
             let peer = pinned_client_peer(&tls_stream, registry)?;
+            // Each role has one protocol: peer nodes use framed RPC, admin clients the WebSocket.
+            let expected_role = if protocol == FederationProtocol::PeerWs {
+                PeerRole::AdminClient
+            } else {
+                PeerRole::PeerNode
+            };
+            if peer.role != expected_role {
+                return Err(FederationError::UnauthorizedRpc {
+                    peer_id: peer.peer_id.to_string(),
+                    role: peer.role.as_str().to_owned(),
+                    method: format!("ALPN {}", String::from_utf8_lossy(alpn)),
+                });
+            }
             if protocol == FederationProtocol::PeerWs {
                 let ws = accept_async(tls_stream).await?;
                 Ok(FederationIncoming::WebSocket(Box::new(WsPeerConnection {
@@ -1246,23 +1371,150 @@ mod tests {
         assert_eq!(h1?.wire_version, FEDERATION_WIRE_VERSION);
         assert_eq!(h2?.node_id, node_a);
 
-        // `bs-ws/1` gets the mTLS WebSocket.
+        // A peer node may not use the admin WebSocket protocol.
         let (s4, c4) = tokio::io::duplex(65536);
-        let (srv4, cli4) = tokio::join!(
+        let (srv4, _cli4) = tokio::join!(
             accept_federation_stream(s4, &id_b, &reg_b, &tickets, &store_b, None),
             connect_mtls_ws(c4, &id_a, Arc::clone(&reg_a), Some(&node_b))
         );
-        let FederationIncoming::WebSocket(mut srv_ws) = srv4? else {
+        assert!(matches!(srv4, Err(FederationError::UnauthorizedRpc { .. })));
+
+        // An admin client pairs, gets the mTLS WebSocket, and may not use framed peer RPC.
+        let node_c = NodeId::new("client_c");
+        let id_c = DeviceIdentity::generate(node_c.clone(), PeerRole::AdminClient)?;
+        let dir_c = TempDir::new()?;
+        let store_c =
+            PairedPeersStore::new(StorageDb::open_and_migrate(dir_c.path().join("c.db")).await?);
+        let reg_c = Arc::new(PairedPeersRegistry::load_from_store(store_c.clone()).await?);
+        let admin_ticket = tickets.issue("127.0.0.1", 9443, &id_b, now_ms);
+        let (s5, c5) = tokio::io::duplex(65536);
+        let (srv5, cli5) = tokio::join!(
+            accept_federation_stream(s5, &id_b, &reg_b, &tickets, &store_b, None),
+            client_complete_pairing_at(c5, &id_c, &admin_ticket, &store_c, None, now_ms)
+        );
+        cli5?;
+        assert!(matches!(srv5?, FederationIncoming::Paired(_)));
+        reg_c.refresh().await?;
+
+        let (s6, c6) = tokio::io::duplex(65536);
+        let (srv6, cli6) = tokio::join!(
+            accept_federation_stream(s6, &id_b, &reg_b, &tickets, &store_b, None),
+            connect_mtls_ws(c6, &id_c, Arc::clone(&reg_c), Some(&node_b))
+        );
+        let FederationIncoming::WebSocket(mut srv_ws) = srv6? else {
             anyhow::bail!("expected WebSocket connection");
         };
-        let mut cli_ws = cli4?;
+        let mut cli_ws = cli6?;
         let (h3, h4) = tokio::join!(
-            cli_ws.negotiate_hello(&node_a, PeerRole::PeerNode),
+            cli_ws.negotiate_hello(&node_c, PeerRole::AdminClient),
             srv_ws.negotiate_hello(&node_b, PeerRole::PeerNode)
         );
         assert_eq!(h3?.node_id, node_b);
-        assert_eq!(h4?.node_id, node_a);
+        assert_eq!(h4?.node_id, node_c);
+
+        let (s7, c7) = tokio::io::duplex(65536);
+        let (srv7, _cli7) = tokio::join!(
+            accept_federation_stream(s7, &id_b, &reg_b, &tickets, &store_b, None),
+            connect_mtls(c7, &id_c, Arc::clone(&reg_c), Some(&node_b))
+        );
+        assert!(matches!(srv7, Err(FederationError::UnauthorizedRpc { .. })));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn hello_must_carry_the_pinned_role() -> Result<()> {
+        let node_id = NodeId::new("node_srv");
+        let worker_id = NodeId::new("node_worker");
+        let srv_id = DeviceIdentity::generate(node_id.clone(), PeerRole::PeerNode)?;
+        let worker = DeviceIdentity::generate(worker_id.clone(), PeerRole::PeerNode)?;
+        let now_ms = 1_764_470_000_000;
+        let record = |id: &DeviceIdentity, role| PairedPeerRecord {
+            peer_id: id.peer_id().clone(),
+            role,
+            ed25519_pubkey_hex: id.ed25519_pubkey_hex(),
+            cert_sha256_hex: id.cert_sha256_hex().to_owned(),
+            last_endpoint: None,
+            paired_at_ms: now_ms,
+        };
+        let reg_srv = Arc::new(PairedPeersRegistry::from_records([record(
+            &worker,
+            PeerRole::PeerNode,
+        )]));
+        let reg_cli = Arc::new(PairedPeersRegistry::from_records([record(
+            &srv_id,
+            PeerRole::PeerNode,
+        )]));
+
+        let (s, c) = tokio::io::duplex(65536);
+        let (srv, cli) = tokio::join!(
+            accept_mtls(s, &srv_id, Arc::clone(&reg_srv)),
+            connect_mtls(c, &worker, Arc::clone(&reg_cli), Some(&node_id))
+        );
+        let (mut srv, mut cli) = (srv?, cli?);
+        // The worker claims to be an admin client in its Hello.
+        let (_h_cli, h_srv) = tokio::join!(
+            cli.negotiate_hello(&worker_id, PeerRole::AdminClient),
+            srv.negotiate_hello(&node_id, PeerRole::PeerNode)
+        );
+        assert!(matches!(h_srv, Err(FederationError::IdentityMismatch(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_allowlist_keeps_admin_methods_from_peer_nodes() {
+        let admin_only = [
+            PeerRpcMessage::VaultUnsealReq {
+                passphrase: "x".to_owned(),
+            },
+            PeerRpcMessage::NodeSetPausedReq { paused: true },
+            PeerRpcMessage::PendingApprovalsReq,
+            PeerRpcMessage::SendChatReq {
+                channel_id: "c".to_owned(),
+                project_id: None,
+                bot_id: None,
+                body: "hi".to_owned(),
+                mentions: Vec::new(),
+            },
+            PeerRpcMessage::SessionControlReq {
+                session_id: SessionId::new_ulid(),
+                action: RemoteSessionControlAction::Cancel,
+            },
+            PeerRpcMessage::CatalogLaunchReq {
+                catalog_id: "workflows".to_owned(),
+                item_id: "x".to_owned(),
+                project_id: None,
+                bot_id: None,
+                params: serde_json::Value::Null,
+            },
+        ];
+        for msg in &admin_only {
+            assert!(!msg.is_allowed_for(PeerRole::PeerNode), "{msg:?}");
+            assert!(msg.is_allowed_for(PeerRole::AdminClient), "{msg:?}");
+        }
+        let shared = [
+            PeerRpcMessage::NodeStatusReq,
+            PeerRpcMessage::WorldSubscribe { since_ms: None },
+            PeerRpcMessage::SyncGroupMessagesReq {
+                channel_id: "c".to_owned(),
+                project_id: None,
+                since_hlc: None,
+                limit: None,
+            },
+        ];
+        for msg in &shared {
+            assert!(msg.is_allowed_for(PeerRole::PeerNode), "{msg:?}");
+        }
+
+        let worker = PairedPeerRecord {
+            peer_id: NodeId::new("node_worker"),
+            role: PeerRole::PeerNode,
+            ed25519_pubkey_hex: String::new(),
+            cert_sha256_hex: String::new(),
+            last_endpoint: None,
+            paired_at_ms: 0,
+        };
+        let err = authorize_peer_rpc(&worker, &admin_only[0]).expect_err("must deny");
+        assert!(err.to_string().contains("vault_unseal_req"), "{err}");
     }
 
     #[cfg(feature = "server")]

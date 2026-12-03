@@ -498,4 +498,77 @@ net = ["api.example.com"]
             .is_err());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn peer_node_cannot_call_admin_rpcs() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let passphrase = "headless-master-passphrase-42";
+        {
+            let rt = HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?;
+            rt.vault().initialize_with_passphrase(passphrase)?;
+        }
+        let runtime = HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?;
+        assert_eq!(runtime.vault().lock_state()?, VaultLockState::Locked);
+
+        let worker = DeviceIdentity::generate(NodeId::new("node_worker"), PeerRole::PeerNode)?;
+        let worker_rec = PairedPeerRecord {
+            peer_id: worker.peer_id().clone(),
+            role: PeerRole::PeerNode,
+            ed25519_pubkey_hex: worker.ed25519_pubkey_hex(),
+            cert_sha256_hex: worker.cert_sha256_hex().to_owned(),
+            last_endpoint: None,
+            paired_at_ms: 0,
+        };
+        let now_ms = 1_764_470_000_000;
+
+        let err = runtime
+            .handle_peer_rpc_message(
+                &worker_rec,
+                PeerRpcMessage::VaultUnsealReq {
+                    passphrase: passphrase.to_owned(),
+                },
+                now_ms,
+            )
+            .await
+            .expect_err("a peer node must not unseal the vault");
+        assert!(format!("{err:#}").contains("vault_unseal_req"), "{err:#}");
+        assert_eq!(runtime.vault().lock_state()?, VaultLockState::Locked);
+
+        runtime
+            .handle_peer_rpc_message(
+                &worker_rec,
+                PeerRpcMessage::NodeSetPausedReq { paused: true },
+                now_ms,
+            )
+            .await
+            .expect_err("a peer node must not pause the node");
+        assert!(!runtime.is_paused());
+
+        // Read-only federation calls still work for peer nodes.
+        let status = runtime
+            .handle_peer_rpc_message(&worker_rec, PeerRpcMessage::NodeStatusReq, now_ms)
+            .await?;
+        assert!(matches!(status, Some(PeerRpcMessage::NodeStatusResp(_))));
+
+        // The same unseal from an admin client succeeds.
+        let admin_rec = PairedPeerRecord {
+            peer_id: NodeId::new("client_admin"),
+            role: PeerRole::AdminClient,
+            ..worker_rec
+        };
+        let resp = runtime
+            .handle_peer_rpc_message(
+                &admin_rec,
+                PeerRpcMessage::VaultUnsealReq {
+                    passphrase: passphrase.to_owned(),
+                },
+                now_ms,
+            )
+            .await?;
+        assert!(matches!(
+            resp,
+            Some(PeerRpcMessage::VaultUnsealResp { ok: true, .. })
+        ));
+        Ok(())
+    }
 }

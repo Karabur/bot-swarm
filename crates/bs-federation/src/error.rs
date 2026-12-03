@@ -96,6 +96,14 @@ pub enum FederationError {
     #[error("peer identity mismatch: {0}")]
     IdentityMismatch(String),
 
+    /// A paired peer called an RPC that its pinned role does not allow.
+    #[error("peer `{peer_id}` with role `{role}` may not call `{method}`")]
+    UnauthorizedRpc {
+        peer_id: String,
+        role: String,
+        method: String,
+    },
+
     /// Wire protocol version mismatch or malformed RPC frame.
     #[error("protocol error: {0}")]
     Protocol(String),

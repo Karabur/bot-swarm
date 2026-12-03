@@ -9,11 +9,11 @@ use bs_core::{
 };
 use bs_federation::mdns::MdnsSdLanDiscoveryBackend;
 use bs_federation::{
-    accept_federation_stream, compute_change_request_payload_sha256, BotMentionWakeup,
-    CausalSyncEngine, DeviceIdentity, FederationGossip, FederationIncoming, GossipChannel,
-    GossipChannelSource, GossipConfig, GossipRoundReport, LanDiscoveryBackend,
-    MdnsServiceAnnouncement, PairedPeersRegistry, PairedPeersStore, PairingTicket,
-    PairingTicketStore, PeerConnection, PeerHello, PeerRole, PeerRpcMessage,
+    accept_federation_stream, authorize_peer_rpc, compute_change_request_payload_sha256,
+    BotMentionWakeup, CausalSyncEngine, DeviceIdentity, FederationGossip, FederationIncoming,
+    GossipChannel, GossipChannelSource, GossipConfig, GossipRoundReport, LanDiscoveryBackend,
+    MdnsServiceAnnouncement, PairedPeerRecord, PairedPeersRegistry, PairedPeersStore,
+    PairingTicket, PairingTicketStore, PeerConnection, PeerHello, PeerRole, PeerRpcMessage,
     SignedApprovalVerifier, TailscaleLocalApiTransport, UnixSocketTailscaleTransport,
     WsPeerConnection, DEFAULT_TAILSCALE_SOCKET_PATH,
 };
@@ -759,12 +759,17 @@ impl HeadlessNodeRuntime {
         })
     }
 
-    /// Dispatches a single authenticated [`PeerRpcMessage`] from a paired peer.
+    /// Dispatches a single [`PeerRpcMessage`] from the authenticated, paired `peer`.
+    ///
+    /// The request must be allowed for the role `peer` was pinned with at pairing time
+    /// ([`authorize_peer_rpc`]); otherwise it fails without touching any state.
     pub async fn handle_peer_rpc_message(
         &self,
+        peer: &PairedPeerRecord,
         msg: PeerRpcMessage,
         now_ms: i64,
     ) -> Result<Option<PeerRpcMessage>> {
+        authorize_peer_rpc(peer, &msg)?;
         match msg {
             PeerRpcMessage::VaultUnsealReq { passphrase } => {
                 let res = self.vault.unseal(&passphrase);
@@ -1479,12 +1484,19 @@ impl HeadlessNodeRuntime {
 
     /// Handles one request and always produces the response to send, turning handler failures
     /// into [`PeerRpcMessage::RpcError`] so the caller is not left waiting on a dropped connection.
-    async fn rpc_response(&self, msg: PeerRpcMessage) -> Option<PeerRpcMessage> {
-        match self.handle_peer_rpc_message(msg, current_unix_ms()).await {
+    async fn rpc_response(
+        &self,
+        peer: &PairedPeerRecord,
+        msg: PeerRpcMessage,
+    ) -> Option<PeerRpcMessage> {
+        match self
+            .handle_peer_rpc_message(peer, msg, current_unix_ms())
+            .await
+        {
             Ok(resp) => resp,
             Err(err) => {
                 let message = format!("{err:#}");
-                warn!(error = %message, "peer RPC request failed");
+                warn!(peer_id = %peer.peer_id, error = %message, "peer RPC request failed");
                 Some(PeerRpcMessage::RpcError { message })
             }
         }
@@ -1513,8 +1525,10 @@ impl HeadlessNodeRuntime {
     }
 
     async fn serve_peer_transport<T: PeerRpcTransport>(&self, conn: &mut T) -> Result<()> {
+        // Hello must carry the node id and role pinned at pairing (checked by the transport).
         conn.negotiate_hello(self.identity.peer_id(), self.identity.role())
             .await?;
+        let peer = conn.peer().clone();
 
         let mut world_rx: Option<broadcast::Receiver<bs_proto::WorldDelta>> = None;
 
@@ -1526,14 +1540,17 @@ impl HeadlessNodeRuntime {
                         let Some(msg) = incoming? else {
                             break;
                         };
-                        if matches!(msg, PeerRpcMessage::WorldSubscribe { .. }) {
+                        if let Err(err) = authorize_peer_rpc(&peer, &msg) {
+                            warn!(peer_id = %peer.peer_id, error = %err, "peer RPC denied");
+                            conn.send(&PeerRpcMessage::RpcError { message: err.to_string() }).await?;
+                        } else if matches!(msg, PeerRpcMessage::WorldSubscribe { .. }) {
                             let (snapshot, sub_rx) = self.world_hub.snapshot_and_subscribe();
                             *rx = sub_rx;
                             conn.send(&PeerRpcMessage::WorldSnapshot {
                                 node_id: self.identity.peer_id().clone(),
                                 snapshot,
                             }).await?;
-                        } else if let Some(resp) = self.rpc_response(msg).await {
+                        } else if let Some(resp) = self.rpc_response(&peer, msg).await {
                             conn.send(&resp).await?;
                         }
                     }
@@ -1563,14 +1580,17 @@ impl HeadlessNodeRuntime {
                         let Some(msg) = incoming? else {
                             break;
                         };
-                        if matches!(msg, PeerRpcMessage::WorldSubscribe { .. }) {
+                        if let Err(err) = authorize_peer_rpc(&peer, &msg) {
+                            warn!(peer_id = %peer.peer_id, error = %err, "peer RPC denied");
+                            conn.send(&PeerRpcMessage::RpcError { message: err.to_string() }).await?;
+                        } else if matches!(msg, PeerRpcMessage::WorldSubscribe { .. }) {
                             let (snapshot, sub_rx) = self.world_hub.snapshot_and_subscribe();
                             world_rx = Some(sub_rx);
                             conn.send(&PeerRpcMessage::WorldSnapshot {
                                 node_id: self.identity.peer_id().clone(),
                                 snapshot,
                             }).await?;
-                        } else if let Some(resp) = self.rpc_response(msg).await {
+                        } else if let Some(resp) = self.rpc_response(&peer, msg).await {
                             conn.send(&resp).await?;
                         }
                     }
@@ -1951,6 +1971,7 @@ pub async fn read_offline_status(home_dir: &Path) -> Result<NodeStatusReport> {
 }
 
 trait PeerRpcTransport {
+    fn peer(&self) -> &PairedPeerRecord;
     fn negotiate_hello<'a>(
         &'a mut self,
         local_id: &'a NodeId,
@@ -1964,6 +1985,10 @@ impl<S> PeerRpcTransport for PeerConnection<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    fn peer(&self) -> &PairedPeerRecord {
+        PeerConnection::peer(self)
+    }
+
     fn negotiate_hello<'a>(
         &'a mut self,
         local_id: &'a NodeId,
@@ -1985,6 +2010,10 @@ impl<S> PeerRpcTransport for WsPeerConnection<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    fn peer(&self) -> &PairedPeerRecord {
+        WsPeerConnection::peer(self)
+    }
+
     fn negotiate_hello<'a>(
         &'a mut self,
         local_id: &'a NodeId,

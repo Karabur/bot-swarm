@@ -57,8 +57,8 @@ pub use signed_approvals::{compute_change_request_payload_sha256, SignedApproval
 #[cfg(feature = "server")]
 pub use transport::{accept_federation_stream, FederationIncoming};
 pub use transport::{
-    accept_mtls, accept_mtls_tcp, accept_mtls_ws, accept_mtls_ws_tcp, connect_mtls,
-    connect_mtls_tcp, connect_mtls_ws, connect_mtls_ws_tcp, PairedPeersRegistry, PeerConnection,
-    PeerHello, PeerRpcMessage, WsPeerConnection, WsPeerReceiver, WsPeerSender, ALPN_PAIRING,
-    ALPN_PEER_FRAMED, ALPN_PEER_WS, MAX_RPC_FRAME_BYTES,
+    accept_mtls, accept_mtls_tcp, accept_mtls_ws, accept_mtls_ws_tcp, authorize_peer_rpc,
+    connect_mtls, connect_mtls_tcp, connect_mtls_ws, connect_mtls_ws_tcp, PairedPeersRegistry,
+    PeerConnection, PeerHello, PeerRpcMessage, WsPeerConnection, WsPeerReceiver, WsPeerSender,
+    ALPN_PAIRING, ALPN_PEER_FRAMED, ALPN_PEER_WS, MAX_RPC_FRAME_BYTES,
 };
