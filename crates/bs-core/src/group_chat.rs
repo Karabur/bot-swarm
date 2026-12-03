@@ -939,6 +939,11 @@ impl GroupChatRouter {
         let Some((router, scheduler)) = self.scheduler() else {
             return Vec::new();
         };
+        // Pause All Bots & Triggers: the message is stored, but no Bot wakes (review-3 R22).
+        if scheduler.is_paused() {
+            tracing::info!(channel = %trigger.channel_id, msg_id = %trigger.msg_id, "all Bots are paused; group chat message wakes no Bot");
+            return Vec::new();
+        }
         // `wake_prompt` shows the last WAKE_CONTEXT_MESSAGES up to the trigger: read just
         // those (review-3 R11).
         let prompt_source = match self

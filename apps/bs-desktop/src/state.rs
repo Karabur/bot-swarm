@@ -326,8 +326,10 @@ impl DesktopHostState {
             }
         };
 
-        // The tray's *Pause All Bots & Triggers* flag, shared with every trigger engine.
-        let paused_flag = Arc::new(AtomicBool::new(false));
+        // The tray's *Pause All Bots & Triggers* flag. It is the scheduler's own flag, shared
+        // with every trigger engine: one switch stops triggers, new turns and group chat wakes
+        // (review-3 R22).
+        let paused_flag = scheduler.pause_flag();
         let triggers = bs_runtime::trigger_host::TriggerHost::new(
             node_id.clone(),
             db.clone(),

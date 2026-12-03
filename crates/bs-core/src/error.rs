@@ -81,6 +81,10 @@ pub enum CoreError {
     #[error("session executor failed: {0}")]
     ExecutorFailed(String),
 
+    /// *Pause All Bots & Triggers* is on: no new turn starts until it is turned off.
+    #[error("all Bots are paused (Pause All Bots & Triggers); resume to start new turns")]
+    Paused,
+
     /// Internal background worker or channel was closed unexpectedly.
     #[error("internal channel closed: {0}")]
     ChannelClosed(&'static str),

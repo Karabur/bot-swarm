@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
@@ -503,6 +503,9 @@ pub struct SessionScheduler {
     turn_limits: TurnLimits,
     /// Sessions with a resume in progress (review-3 R23).
     resuming: Arc<Mutex<HashSet<SessionId>>>,
+    /// The global *Pause All Bots & Triggers* flag (review-3 R22). While set, no new turn
+    /// starts; turns already running or already queued go on.
+    paused: Arc<AtomicBool>,
 }
 
 /// How turns are bounded and counted, shared by the chat workers and the background lanes.
@@ -589,7 +592,31 @@ impl SessionScheduler {
             callback_tx,
             turn_limits,
             resuming: Arc::new(Mutex::new(HashSet::new())),
+            paused: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// The global *Pause All Bots & Triggers* flag. Share this one flag with the trigger
+    /// engines, so one switch pauses triggers, new turns and group chat wakes (review-3 R22).
+    pub fn pause_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.paused)
+    }
+
+    /// `true` while all Bots are paused: new turns are refused.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Sets the global pause. Turns already running or queued are not cancelled.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
+
+    fn ensure_not_paused(&self) -> Result<()> {
+        if self.is_paused() {
+            return Err(CoreError::Paused);
+        }
+        Ok(())
     }
 
     /// Sets how long a cancelled turn may run on before the scheduler drops it and frees its
@@ -857,6 +884,7 @@ impl SessionScheduler {
         message: String,
         origin: ChatTurnOrigin,
     ) -> Result<oneshot::Receiver<Result<SessionTurnResult>>> {
+        self.ensure_not_paused()?;
         let record = self.chat_record(session_id).await?;
 
         let now = now_ms_i64();
@@ -931,6 +959,8 @@ impl SessionScheduler {
         &self,
         turn_id: i64,
     ) -> Result<oneshot::Receiver<Result<SessionTurnResult>>> {
+        // A refused replay stays stored and is replayed at the next start.
+        self.ensure_not_paused()?;
         let turn = self
             .db
             .sessions()
@@ -990,6 +1020,7 @@ impl SessionScheduler {
         &self,
         req: BackgroundSessionRequest,
     ) -> Result<SessionId> {
+        self.ensure_not_paused()?;
         if !matches!(req.kind, SessionKind::Task | SessionKind::Automation) {
             return Err(CoreError::InvalidOperation(format!(
                 "start_background_session requires `task` or `automation`, got `{}`",
@@ -1013,6 +1044,7 @@ impl SessionScheduler {
         origin_session_id: Option<SessionId>,
         req: BackgroundSessionRequest,
     ) -> Result<()> {
+        self.ensure_not_paused()?;
         if !matches!(req.kind, SessionKind::Task | SessionKind::Automation) {
             return Err(CoreError::InvalidOperation(format!(
                 "start_background_session requires `task` or `automation`, got `{}`",
@@ -1043,6 +1075,7 @@ impl SessionScheduler {
     /// to record the answer (for example a workflow approval) only once, then call
     /// [`Self::resume_claimed_session`].
     pub async fn claim_waiting_session(&self, session_id: &SessionId) -> Result<ResumeClaim> {
+        self.ensure_not_paused()?;
         let claim = {
             let mut in_flight = self
                 .resuming
@@ -1135,6 +1168,7 @@ impl SessionScheduler {
         isolate_worktree: bool,
         workflow_id: Option<String>,
     ) -> Result<SessionId> {
+        self.ensure_not_paused()?;
         let origin = self
             .db
             .sessions()
@@ -3175,6 +3209,83 @@ mod tests {
         git(root, &["add", "README.md"]).await?;
         git(root, &["commit", "-m", "init"]).await?;
         Ok(dir)
+    }
+
+    /// Pause All Bots & Triggers refuses new turns until it is turned off (review-3 R22).
+    #[tokio::test]
+    async fn global_pause_refuses_new_turns() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&hub),
+            gate,
+            Arc::clone(&exec) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        );
+        let bot_id = BotId::new("bot_worker");
+        scheduler.register_bot(
+            None,
+            bot_id.clone(),
+            BotManifest {
+                id: Some(bot_id.clone()),
+                name: "Worker".to_owned(),
+                role: None,
+                harness: "claude".to_owned(),
+                max_concurrent_sessions: 2,
+                triggers: Vec::new(),
+                allowed_secrets: Vec::new(),
+                cli_mode: None,
+            },
+            None,
+        );
+        let chat_id = scheduler
+            .start_chat_session(
+                None,
+                Some(bot_id.clone()),
+                None,
+                "Chat".to_owned(),
+                Some(TriggerProvenance::UserInteractive),
+            )
+            .await?;
+        let task = || BackgroundSessionRequest {
+            project_id: None,
+            bot_id: Some(bot_id.clone()),
+            kind: SessionKind::Task,
+            title: "Task".to_owned(),
+            prompt: "work".to_owned(),
+            distilled_brief: None,
+            context_refs: Vec::new(),
+            workflow_id: None,
+            isolate_worktree: false,
+            trigger_provenance: Some(TriggerProvenance::UserInteractive),
+        };
+
+        // The flag handed to the trigger engines is the scheduler's own flag.
+        let flag = scheduler.pause_flag();
+        flag.store(true, Ordering::SeqCst);
+        assert!(scheduler.is_paused());
+        assert!(matches!(
+            scheduler.start_background_session(task()).await,
+            Err(CoreError::Paused)
+        ));
+        assert!(matches!(
+            scheduler.submit_chat_turn(&chat_id, "hi".to_owned()).await,
+            Err(CoreError::Paused)
+        ));
+        assert!(db.sessions().list_pending_chat_turns().await?.is_empty());
+
+        scheduler.set_paused(false);
+        assert!(!flag.load(Ordering::SeqCst));
+        scheduler.start_background_session(task()).await?;
+        let reply = scheduler.run_chat_turn(&chat_id, "hi".to_owned()).await?;
+        assert!(reply.output_text.contains("chat-reply"));
+        Ok(())
     }
 
     #[tokio::test]

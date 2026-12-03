@@ -390,7 +390,9 @@ impl HeadlessNodeRuntime {
             .await
             .context("failed to start agent runtime")?;
 
-        let paused = Arc::new(AtomicBool::new(false));
+        // Pause All Bots & Triggers: the scheduler's flag, shared with the trigger engines, so
+        // one switch stops triggers, new turns and group chat wakes (review-3 R22).
+        let paused = session_scheduler.pause_flag();
         let trigger_scheduler = Arc::new(TriggerScheduler::new(
             node_id.clone(),
             db.clone(),
