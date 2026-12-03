@@ -304,15 +304,9 @@ const WINTERCG_SHIM_JS: &str = r#"
         };
     }
     if (typeof global.crypto === "undefined") { global.crypto = {}; }
-    if (typeof global.crypto.randomUUID !== "function") {
-        global.crypto.randomUUID = function() {
-            return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function(c) {
-                const r = (Math.random() * 16) | 0;
-                const v = c === "x" ? r : (r & 0x3) | 0x8;
-                return v.toString(16);
-            });
-        };
-    }
+    // From the host's OS random source, never `Math.random`: plugins use it for nonces and
+    // idempotency keys.
+    global.crypto.randomUUID = function() { return __bs_random_uuid(); };
     // Timers: the host keeps the due times, this map keeps the callbacks. The host calls
     // `__bs_timer_fire` from its event loop when a timer is due.
     const timerFns = new Map();
@@ -1355,6 +1349,18 @@ fn install_host_bindings<'js>(
             .map_err(|err| PluginError::QuickJs(err.to_string()))?;
     }
 
+    // `crypto.randomUUID`: a version 4 UUID from the operating system's random source.
+    {
+        let uuid_fn = Function::new(ctx.clone(), |ctx: Ctx<'_>| -> rquickjs::Result<String> {
+            random_uuid_v4()
+                .map_err(|err| Exception::throw_message(&ctx, &format!("no OS randomness: {err}")))
+        })
+        .map_err(|err| PluginError::QuickJs(err.to_string()))?;
+        globals
+            .set("__bs_random_uuid", uuid_fn)
+            .map_err(|err| PluginError::QuickJs(err.to_string()))?;
+    }
+
     // Registration bridges
     {
         let tools_vec = Arc::clone(pending_tools);
@@ -1415,6 +1421,24 @@ fn js_value_to_json<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<serde_json::
         }
         None => Ok(serde_json::Value::Null),
     }
+}
+
+/// A random (version 4) UUID, from the operating system's random source.
+fn random_uuid_v4() -> std::result::Result<String, rand::Error> {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.try_fill_bytes(&mut bytes)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = hex::encode(bytes);
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
 }
 
 /// The export that holds the value of a caller's expression run after an ES module.
@@ -1724,6 +1748,24 @@ bs_register_tool(
         let items = reg.list_catalog_items("custom_checks").await?;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "chk_1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn random_uuid_comes_from_the_host_and_ignores_math_random() -> Result<()> {
+        let deps = test_deps(None).await?;
+        let rt = PluginRuntime::new(sample_manifest()?, deps, PluginRuntimeConfig::default());
+        // Even with `Math.random` pinned, every UUID differs and is a valid version 4 UUID.
+        let out = rt
+            .eval_js(
+                "uuid.js",
+                "Math.random = () => 0;\n\
+                 const ids = Array.from({ length: 64 }, () => crypto.randomUUID());\n\
+                 const re = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;\n\
+                 ({ unique: new Set(ids).size, valid: ids.every((id) => re.test(id)) });",
+            )
+            .await?;
+        assert_eq!(out, serde_json::json!({ "unique": 64, "valid": true }));
         Ok(())
     }
 
