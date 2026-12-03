@@ -26,7 +26,7 @@ use bs_plugins::{
 };
 use bs_proto::{
     BotId, BotManifest, BotState, ChangeReqId, ContextMountSpec, ProjectId, ProjectManifest,
-    SessionId, SessionKind, TriggerProvenance, WorldBot, WorldProject, WorldSnapshot,
+    SessionId, SessionKind, SessionState, TriggerProvenance, WorldBot, WorldProject, WorldSnapshot,
 };
 use bs_runtime::{ProviderId, ProviderStatus, SignInMethod, StepSink};
 use bs_sandbox::{MergeOutcome, TaskWorktree, WorktreeSummary};
@@ -201,7 +201,7 @@ pub struct CatalogLaunchResponse {
     pub workflow_id: Option<String>,
 }
 
-/// What a worktree action did (`worktree_merge`).
+/// What a worktree action did (`worktree_merge`, `worktree_discard`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeActionOutcome {
@@ -211,9 +211,11 @@ pub enum WorktreeActionOutcome {
     NoChanges,
     /// The merge hit conflicts and was aborted; `HEAD` and the worktree are untouched.
     Conflict,
+    /// The worktree and its branch were deleted without merging (`worktree_discard`).
+    Discarded,
 }
 
-/// Result of `worktree_merge`.
+/// Result of `worktree_merge` and `worktree_discard`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeMergeView {
     pub session_id: SessionId,
@@ -768,15 +770,92 @@ pub async fn worktree_merge_impl(
         .merge_worktree_fast_forward_or_check(&repo_root, &wt)
         .await?;
 
+    let merged = matches!(outcome, MergeOutcome::MergedCleanly { .. });
     let mut removed = false;
-    if cleanup.unwrap_or(false) && matches!(outcome, MergeOutcome::MergedCleanly { .. }) {
+    if cleanup.unwrap_or(false) && merged {
         removed = state
             .worktree_manager
             .cleanup_worktree(&repo_root, &wt, false)
             .await
             .is_ok();
     }
+    if merged {
+        // The task's work is in `HEAD` now: the session no longer offers Merge / Discard.
+        detach_session_worktree(state, &sid, removed).await?;
+    }
     Ok(WorktreeMergeView::from_merge(sid, outcome, removed))
+}
+
+/// Throws a task's work away: removes its worktree (uncommitted changes included) and deletes
+/// its branch, without merging anything into the repository (review-3 U3).
+///
+/// Refuses while the task still runs; cancel it first.
+pub async fn worktree_discard_impl(
+    state: &DesktopHostState,
+    session_id: String,
+) -> Result<WorktreeMergeView> {
+    let sid = session_id.parse::<SessionId>()?;
+    let rec = state
+        .db
+        .sessions()
+        .get_session(&sid)
+        .await?
+        .ok_or_else(|| DesktopError::NotFound(format!("session `{sid}`")))?;
+    if !matches!(
+        rec.state,
+        SessionState::Completed | SessionState::Failed | SessionState::Cancelled
+    ) {
+        return Err(DesktopError::InvalidArgument(format!(
+            "session `{sid}` is still {}; cancel it before discarding its worktree",
+            rec.state
+        )));
+    }
+    let (repo_root, wt) = resolve_session_worktree(state, &sid).await?;
+    state
+        .worktree_manager
+        .cleanup_worktree(&repo_root, &wt, true)
+        .await?;
+    detach_session_worktree(state, &sid, true).await?;
+    Ok(WorktreeMergeView {
+        message: format!(
+            "Discarded: worktree and branch {} deleted; nothing was merged.",
+            wt.branch_name
+        ),
+        session_id: sid,
+        outcome: WorktreeActionOutcome::Discarded,
+        commit_sha: None,
+        conflicting_files: Vec::new(),
+        worktree_removed: true,
+    })
+}
+
+/// Forgets a session's task branch (and its worktree path when `removed`) in the database and
+/// the World, so skins stop offering worktree actions for it.
+async fn detach_session_worktree(
+    state: &DesktopHostState,
+    sid: &SessionId,
+    removed: bool,
+) -> Result<()> {
+    if let Some(mut rec) = state.db.sessions().get_session(sid).await? {
+        rec.worktree_branch = None;
+        if removed {
+            rec.worktree_path = None;
+        }
+        rec.updated_at_ms = now_ms_i64();
+        state.db.sessions().upsert_session(&rec).await?;
+    }
+    if let Some(mut sess) = state
+        .world_hub
+        .snapshot()
+        .sessions
+        .into_iter()
+        .find(|s| &s.id == sid)
+    {
+        sess.worktree_branch = None;
+        sess.updated_at_ms = now_ms_i64().max(0) as u64;
+        state.world_hub.upsert_session(sess);
+    }
+    Ok(())
 }
 
 pub async fn catalog_list_impl(state: &DesktopHostState) -> Result<Vec<CatalogWithItems>> {
@@ -2250,6 +2329,16 @@ pub async fn worktree_merge(
     cleanup: Option<bool>,
 ) -> Result<WorktreeMergeView> {
     worktree_merge_impl(state.inner(), session_id, cleanup).await
+}
+
+/// Deletes a finished task's worktree and branch without merging (see
+/// [`worktree_discard_impl`]).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn worktree_discard(
+    state: State<'_, DesktopHostState>,
+    session_id: String,
+) -> Result<WorktreeMergeView> {
+    worktree_discard_impl(state.inner(), session_id).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

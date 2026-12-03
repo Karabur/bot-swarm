@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use bs_desktop::ipc_commands::{
-    worktree_get_diff_impl, worktree_merge_impl, WorktreeActionOutcome,
+    worktree_discard_impl, worktree_get_diff_impl, worktree_merge_impl, WorktreeActionOutcome,
 };
 use bs_desktop::state::{AckTestExecutor, DesktopHostState};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
@@ -183,6 +183,16 @@ async fn task_with_two_commits_diffs_and_merges_against_its_true_base() -> Resul
         !wt.worktree_path.exists(),
         "cleanup after a clean merge removes the worktree"
     );
+    let rec = state
+        .db
+        .sessions()
+        .get_session(&wt.session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("session row missing"))?;
+    assert!(
+        rec.worktree_branch.is_none(),
+        "a merged task no longer offers worktree actions"
+    );
     Ok(())
 }
 
@@ -206,5 +216,76 @@ async fn session_without_persisted_branch_is_refused() -> Result<()> {
         .await
         .expect_err("no branch means no worktree to diff");
     assert!(matches!(err, bs_desktop::DesktopError::InvalidArgument(_)));
+    Ok(())
+}
+
+/// Discard deletes the worktree and the branch and merges nothing (review-3 U3).
+#[tokio::test]
+async fn discard_removes_worktree_and_branch_without_merging() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let repo = tmp.path().join("repo");
+    init_repo(&repo)?;
+    let state = host_with_project(&tmp, &repo).await?;
+    let wt = task_session(&state, &repo, &tmp.path().join("wts"), "throwaway").await?;
+    commit_file(&wt.worktree_path, "unwanted.txt", "no\n")?;
+    std::fs::write(wt.worktree_path.join("scratch.txt"), "uncommitted\n")?;
+    let head_before = git(&repo, &["rev-parse", "HEAD"])?;
+
+    let view = worktree_discard_impl(&state, wt.session_id.to_string()).await?;
+    assert_eq!(view.outcome, WorktreeActionOutcome::Discarded);
+    assert!(view.worktree_removed);
+    assert!(
+        view.message.contains("nothing was merged"),
+        "{}",
+        view.message
+    );
+
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, head_before);
+    assert!(
+        !repo.join("unwanted.txt").exists(),
+        "discard must not merge"
+    );
+    assert!(!wt.worktree_path.exists(), "worktree directory removed");
+    assert!(
+        git(&repo, &["branch", "--list", &wt.branch_name])?.is_empty(),
+        "task branch deleted"
+    );
+    let rec = state
+        .db
+        .sessions()
+        .get_session(&wt.session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("session row missing"))?;
+    assert!(rec.worktree_branch.is_none() && rec.worktree_path.is_none());
+
+    // A second discard has nothing left to act on.
+    assert!(worktree_discard_impl(&state, wt.session_id.to_string())
+        .await
+        .is_err());
+    Ok(())
+}
+
+/// A running task keeps its worktree: discard asks to cancel first.
+#[tokio::test]
+async fn discard_refuses_a_running_task() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let repo = tmp.path().join("repo");
+    init_repo(&repo)?;
+    let state = host_with_project(&tmp, &repo).await?;
+    let wt = task_session(&state, &repo, &tmp.path().join("wts"), "running").await?;
+    let mut rec = state
+        .db
+        .sessions()
+        .get_session(&wt.session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("session row missing"))?;
+    rec.state = SessionState::Acting;
+    state.db.sessions().upsert_session(&rec).await?;
+
+    let err = worktree_discard_impl(&state, wt.session_id.to_string())
+        .await
+        .expect_err("a running task must not lose its worktree");
+    assert!(err.to_string().contains("cancel it"), "{err}");
+    assert!(wt.worktree_path.exists());
     Ok(())
 }

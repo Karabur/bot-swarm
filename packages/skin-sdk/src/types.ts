@@ -559,10 +559,10 @@ export interface WorktreeDiffResponse {
   unified_diff: string;
 }
 
-/** What `worktree_merge` did. */
-export type WorktreeActionOutcome = "merged" | "no_changes" | "conflict";
+/** What `worktree_merge` / `worktree_discard` did. */
+export type WorktreeActionOutcome = "merged" | "no_changes" | "conflict" | "discarded";
 
-/** Result of `worktree_merge` (host `WorktreeMergeView`). */
+/** Result of `worktree_merge` and `worktree_discard` (host `WorktreeMergeView`). */
 export interface WorktreeMergeResponse {
   session_id: SessionId;
   outcome: WorktreeActionOutcome;

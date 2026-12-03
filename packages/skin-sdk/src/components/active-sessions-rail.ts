@@ -46,6 +46,31 @@ const EXTRA_CSS = `
   font-family: inherit;
   transition: background 120ms ease, border-color 120ms ease;
 }
+.bs-session-select {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  flex: 1;
+}
+.bs-session-select:focus-visible,
+.bs-inline-btn:focus-visible {
+  outline: 2px solid var(--bs-accent, #5e8bff);
+  outline-offset: 2px;
+}
+.bs-inline-btn[disabled] { opacity: 0.6; cursor: default; }
+.bs-inline-btn[data-confirming="true"] {
+  border-color: var(--bs-danger, #ff6b6b);
+  color: var(--bs-danger, #ff6b6b);
+}
+.bs-rail-result { font-size: 11px; color: var(--bs-text-muted, #8b95a7); }
+.bs-rail-result[data-ok="false"] { color: var(--bs-danger, #ff6b6b); }
 .bs-session-card:hover {
   background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.055);
 }
@@ -108,7 +133,17 @@ const EXTRA_CSS = `
 }
 `;
 
-/** `<bs-active-sessions-rail>` — live parallel `task` & `automation` rail with 1-click inline controls. */
+type RailAction = "stop" | "merge";
+
+/** Per-session state of an inline Stop / Merge action. */
+interface RailActionState {
+  /** First click arms the action; the second click runs it. */
+  confirming?: RailAction;
+  busy?: RailAction;
+  result?: { ok: boolean; text: string };
+}
+
+/** `<bs-active-sessions-rail>` — live parallel `task` & `automation` rail with inline Stop / Merge (two clicks each). */
 export class BsActiveSessionsRail extends BsElement {
   static readonly tagName = "bs-active-sessions-rail";
 
@@ -116,6 +151,7 @@ export class BsActiveSessionsRail extends BsElement {
   private _botId?: BotId;
   private _kindFilter?: SessionKind;
   private _selectedSessionId?: SessionId;
+  private readonly actions = new Map<SessionId, RailActionState>();
 
   constructor() {
     super(EXTRA_CSS);
@@ -166,6 +202,77 @@ export class BsActiveSessionsRail extends BsElement {
     );
   }
 
+  private actionState(id: SessionId): RailActionState {
+    let st = this.actions.get(id);
+    if (!st) {
+      st = {};
+      this.actions.set(id, st);
+    }
+    return st;
+  }
+
+  /** Arms `action` on the first click and runs it on the second. */
+  async triggerAction(sess: WorldSession, action: RailAction): Promise<void> {
+    const st = this.actionState(sess.id);
+    if (st.busy) return;
+    if (st.confirming !== action) {
+      st.confirming = action;
+      st.result = undefined;
+      this.render();
+      return;
+    }
+    st.confirming = undefined;
+    st.busy = action;
+    this.render();
+    try {
+      if (action === "stop") {
+        await this.client.session_cancel({ session_id: sess.id });
+        st.result = { ok: true, text: "Stopped." };
+      } else {
+        const res = await this.client.worktree_merge({ session_id: sess.id, cleanup: true });
+        st.result = { ok: res.outcome === "merged", text: res.message };
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      st.result = {
+        ok: false,
+        text: action === "stop" ? `Stop failed: ${msg}` : `Merge failed: ${msg}`,
+      };
+    } finally {
+      st.busy = undefined;
+      this.render();
+    }
+  }
+
+  private actionButton(
+    sess: WorldSession,
+    action: RailAction,
+    label: string,
+    title: string,
+    extraClass = "",
+  ): HTMLButtonElement {
+    const st = this.actionState(sess.id);
+    const confirming = st.confirming === action;
+    const busy = st.busy === action;
+    const attrs: Record<string, string> = {
+      type: "button",
+      title,
+      "aria-label": confirming ? `Confirm: ${title}` : title,
+      "data-action": action === "stop" ? "stop-session" : "merge-session",
+      "data-confirming": String(confirming),
+    };
+    if (st.busy) attrs.disabled = "";
+    return el("button", {
+      className: `bs-inline-btn ${extraClass}`.trim(),
+      text: busy ? "…" : confirming ? `Confirm ${label.toLowerCase()}?` : label,
+      attrs,
+      onClick: (ev) => {
+        ev.stopPropagation();
+        void this.triggerAction(sess, action);
+      },
+    });
+  }
+
   protected render(): void {
     clearElement(this.bodyEl);
     let sessions = this.store.getSessions({
@@ -198,55 +305,59 @@ export class BsActiveSessionsRail extends BsElement {
     for (const sess of sessions) {
       const quickActions = el("div", { className: "bs-row" });
       if (this.isRunning(sess)) {
-        quickActions.appendChild(
-          el("span", {
-            className: "bs-inline-btn",
-            text: "Stop",
-            attrs: { role: "button", title: "Cancel task" },
-            onClick: (ev) => {
-              ev.stopPropagation();
-              void this.client.session_cancel({ session_id: sess.id });
-            },
-          }),
-        );
+        quickActions.appendChild(this.actionButton(sess, "stop", "Stop", "Cancel task"));
       } else if (sess.state === "completed" && sess.worktree_branch) {
         quickActions.appendChild(
-          el("span", {
-            className: "bs-inline-btn bs-inline-merge",
-            text: "✓ Merge",
-            attrs: { role: "button", title: `Merge ${sess.worktree_branch}` },
-            onClick: (ev) => {
-              ev.stopPropagation();
-              void this.client.worktree_merge({ session_id: sess.id });
-            },
-          }),
+          this.actionButton(
+            sess,
+            "merge",
+            "Merge",
+            `Merge ${sess.worktree_branch}`,
+            "bs-inline-merge",
+          ),
         );
       }
 
+      const select = (): void => {
+        this._selectedSessionId = sess.id;
+        this.emitEvent("bs-session-select", {
+          sessionId: sess.id,
+          session: sess,
+        });
+        this.render();
+      };
+      const result = this.actions.get(sess.id)?.result;
+      // A div, not a button: the Stop / Merge buttons inside must be real buttons too.
       const card = el(
-        "button",
+        "div",
         {
           className: "bs-session-card",
           attrs: {
-            type: "button",
             "data-session-id": sess.id,
             "data-selected": String(sess.id === this._selectedSessionId),
           },
-          onClick: () => {
-            this._selectedSessionId = sess.id;
-            this.emitEvent("bs-session-select", {
-              sessionId: sess.id,
-              session: sess,
-            });
-            this.render();
-          },
+          onClick: select,
         },
         [
           el("div", { className: "bs-session-top" }, [
-            el("span", { className: "bs-session-title" }, [
-              el("span", { className: `bs-dot bs-dot-${sess.state}` }),
-              el("span", { text: sess.title }),
-            ]),
+            el(
+              "button",
+              {
+                className: "bs-session-select bs-session-title",
+                attrs: {
+                  type: "button",
+                  "aria-pressed": String(sess.id === this._selectedSessionId),
+                },
+                onClick: (ev) => {
+                  ev.stopPropagation();
+                  select();
+                },
+              },
+              [
+                el("span", { className: `bs-dot bs-dot-${sess.state}` }),
+                el("span", { text: sess.title }),
+              ],
+            ),
             quickActions,
           ]),
           el("div", { className: "bs-session-meta" }, [
@@ -257,6 +368,13 @@ export class BsActiveSessionsRail extends BsElement {
               ? el("span", { text: sess.worktree_branch })
               : null,
           ]),
+          result
+            ? el("div", {
+                className: "bs-rail-result",
+                text: result.text,
+                attrs: { role: "status", "data-testid": "rail-result", "data-ok": String(result.ok) },
+              })
+            : null,
         ],
       );
 

@@ -320,6 +320,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::session_cancel,
             ipc_commands::worktree_get_diff,
             ipc_commands::worktree_merge,
+            ipc_commands::worktree_discard,
             ipc_commands::catalog_list,
             ipc_commands::catalog_launch,
             ipc_commands::bot_read_workspace,

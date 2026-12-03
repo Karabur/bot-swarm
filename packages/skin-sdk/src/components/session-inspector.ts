@@ -14,6 +14,13 @@ const EXTRA_CSS = `
   border-left: 1px solid var(--bs-border, #2c3344);
   margin-top: 6px;
 }
+.bs-confirm {
+  border: 1px solid var(--bs-border, #2c3344);
+  border-radius: 6px;
+  padding: 8px;
+  gap: 8px;
+}
+.bs-action-result[data-ok="false"] { color: var(--bs-danger, #ff6b6b); }
 .bs-diff-box {
   background: var(--bs-bg, #0f1117);
   border: 1px solid var(--bs-border, #2c3344);
@@ -27,6 +34,32 @@ const EXTRA_CSS = `
 }
 `;
 
+/** An inspector action that asks for confirmation first. */
+export type InspectorAction = "cancel" | "merge" | "discard";
+
+/** Result line of the last inspector action. */
+export interface InspectorActionResult {
+  action: InspectorAction;
+  ok: boolean;
+  text: string;
+}
+
+const CONFIRM_TEXT: Record<InspectorAction, { question: string; button: string }> = {
+  cancel: {
+    question: "Cancel this session? The agent stops; its worktree is kept.",
+    button: "Yes, cancel session",
+  },
+  merge: {
+    question: "Merge the task branch into the repository HEAD? This changes your branch.",
+    button: "Yes, merge",
+  },
+  discard: {
+    question:
+      "Discard this task's work? The worktree and its branch are deleted, uncommitted changes included. Nothing is merged. This cannot be undone.",
+    button: "Yes, discard",
+  },
+};
+
 /** `<bs-session-inspector>` — session details, subagent tree, Steer/Cancel, DAG, and Worktree Diff & Merge. */
 export class BsSessionInspector extends BsElement {
   static readonly tagName = "bs-session-inspector";
@@ -35,6 +68,9 @@ export class BsSessionInspector extends BsElement {
   private steerDraft = "";
   private diffData: WorktreeDiffResponse | null = null;
   private mergeResult: WorktreeMergeResponse | null = null;
+  /** Action waiting for the user's confirmation. */
+  private pendingConfirm: InspectorAction | null = null;
+  private actionResult: InspectorActionResult | null = null;
   private loadingDiff = false;
   private busy = false;
   private errorMsg: string | null = null;
@@ -52,6 +88,8 @@ export class BsSessionInspector extends BsElement {
       this._sessionId = val;
       this.diffData = null;
       this.mergeResult = null;
+      this.pendingConfirm = null;
+      this.actionResult = null;
       this.errorMsg = null;
     }
     this.render();
@@ -79,15 +117,42 @@ export class BsSessionInspector extends BsElement {
     }
   }
 
+  /** Asks for confirmation before `action` runs (see `confirmPending`). */
+  requestAction(action: InspectorAction): void {
+    if (this.busy) return;
+    this.pendingConfirm = action;
+    this.actionResult = null;
+    this.render();
+  }
+
+  private async confirmPending(): Promise<void> {
+    const action = this.pendingConfirm;
+    this.pendingConfirm = null;
+    if (action === "cancel") await this.handleCancel();
+    else if (action === "merge") await this.handleMerge();
+    else if (action === "discard") await this.handleDiscard();
+    else this.render();
+  }
+
+  private static errorText(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   private async handleCancel(): Promise<void> {
     if (!this._sessionId) return;
     this.busy = true;
     this.errorMsg = null;
+    this.render();
     try {
       await this.client.session_cancel({ session_id: this._sessionId });
+      this.actionResult = { action: "cancel", ok: true, text: "Session cancelled." };
       this.emitEvent("bs-session-cancelled", { sessionId: this._sessionId });
     } catch (err) {
-      this.errorMsg = err instanceof Error ? err.message : String(err);
+      this.actionResult = {
+        action: "cancel",
+        ok: false,
+        text: `Cancel failed: ${BsSessionInspector.errorText(err)}`,
+      };
     } finally {
       this.busy = false;
       this.render();
@@ -111,25 +176,92 @@ export class BsSessionInspector extends BsElement {
     }
   }
 
-  private async handleMerge(discard = false): Promise<void> {
+  private async handleMerge(): Promise<void> {
     if (!this._sessionId) return;
     this.busy = true;
     this.errorMsg = null;
+    this.mergeResult = null;
+    this.render();
     try {
-      this.mergeResult = await this.client.worktree_merge({
+      const res = await this.client.worktree_merge({
         session_id: this._sessionId,
-        discard,
+        cleanup: true,
       });
+      this.mergeResult = res;
+      // A conflict or an empty branch is a result, not a success: say so plainly.
+      this.actionResult = { action: "merge", ok: res.outcome === "merged", text: res.message };
       this.emitEvent("bs-worktree-merged", {
         sessionId: this._sessionId,
-        result: this.mergeResult,
+        result: res,
       });
     } catch (err) {
-      this.errorMsg = err instanceof Error ? err.message : String(err);
+      this.actionResult = {
+        action: "merge",
+        ok: false,
+        text: `Merge failed: ${BsSessionInspector.errorText(err)}. Nothing was merged; the worktree is unchanged.`,
+      };
     } finally {
       this.busy = false;
       this.render();
     }
+  }
+
+  private async handleDiscard(): Promise<void> {
+    if (!this._sessionId) return;
+    this.busy = true;
+    this.errorMsg = null;
+    this.mergeResult = null;
+    this.render();
+    try {
+      const res = await this.client.worktree_discard({ session_id: this._sessionId });
+      this.mergeResult = res;
+      this.diffData = null;
+      this.actionResult = { action: "discard", ok: res.outcome === "discarded", text: res.message };
+      this.emitEvent("bs-worktree-discarded", {
+        sessionId: this._sessionId,
+        result: res,
+      });
+    } catch (err) {
+      this.actionResult = {
+        action: "discard",
+        ok: false,
+        text: `Discard failed: ${BsSessionInspector.errorText(err)}. The worktree was kept.`,
+      };
+    } finally {
+      this.busy = false;
+      this.render();
+    }
+  }
+
+  private renderConfirm(action: InspectorAction): HTMLElement {
+    const copy = CONFIRM_TEXT[action];
+    return el(
+      "div",
+      {
+        className: "bs-col bs-confirm",
+        attrs: { role: "alertdialog", "data-confirm": action, "aria-label": copy.question },
+      },
+      [
+        el("div", { text: copy.question }),
+        el("div", { className: "bs-row" }, [
+          el("button", {
+            className: action === "merge" ? "bs-btn bs-btn-success" : "bs-btn bs-btn-danger",
+            text: copy.button,
+            attrs: { type: "button", "data-action": "confirm-action" },
+            onClick: () => void this.confirmPending(),
+          }),
+          el("button", {
+            className: "bs-btn",
+            text: "Back",
+            attrs: { type: "button", "data-action": "dismiss-confirm" },
+            onClick: () => {
+              this.pendingConfirm = null;
+              this.render();
+            },
+          }),
+        ]),
+      ],
+    );
   }
 
   private renderSubagentNode(node: SubagentTreeNode): HTMLElement {
@@ -183,8 +315,12 @@ export class BsSessionInspector extends BsElement {
           el("button", {
             className: "bs-btn bs-btn-danger",
             text: "Cancel",
-            attrs: { type: "button", "data-action": "cancel-session" },
-            onClick: () => void this.handleCancel(),
+            attrs: {
+              type: "button",
+              "data-action": "cancel-session",
+              ...(this.busy ? { disabled: "" } : {}),
+            },
+            onClick: () => this.requestAction("cancel"),
           }),
         ]),
       ]),
@@ -251,15 +387,23 @@ export class BsSessionInspector extends BsElement {
           }),
           el("button", {
             className: "bs-btn bs-btn-success",
-            text: "Merge Worktree",
-            attrs: { type: "button", "data-action": "merge-worktree" },
-            onClick: () => void this.handleMerge(false),
+            text: this.busy ? "Working..." : "Merge Worktree",
+            attrs: {
+              type: "button",
+              "data-action": "merge-worktree",
+              ...(this.busy ? { disabled: "" } : {}),
+            },
+            onClick: () => this.requestAction("merge"),
           }),
           el("button", {
-            className: "bs-btn",
+            className: "bs-btn bs-btn-danger",
             text: "Discard",
-            attrs: { type: "button", "data-action": "discard-worktree" },
-            onClick: () => void this.handleMerge(true),
+            attrs: {
+              type: "button",
+              "data-action": "discard-worktree",
+              ...(this.busy ? { disabled: "" } : {}),
+            },
+            onClick: () => this.requestAction("discard"),
           }),
         ]),
       );
@@ -284,18 +428,25 @@ export class BsSessionInspector extends BsElement {
           }),
         );
       }
-      if (this.mergeResult) {
-        panel.appendChild(
-          el("div", {
-            className: "bs-badge",
-            text: this.mergeResult.message,
-            attrs: {
-              "data-testid": "merge-status",
-              "data-outcome": this.mergeResult.outcome,
-            },
-          }),
-        );
-      }
+    }
+
+    if (this.pendingConfirm) {
+      panel.appendChild(this.renderConfirm(this.pendingConfirm));
+    }
+    if (this.actionResult) {
+      panel.appendChild(
+        el("div", {
+          className: "bs-badge bs-action-result",
+          text: this.actionResult.text,
+          attrs: {
+            role: "status",
+            "data-testid": "action-result",
+            "data-action-result": this.actionResult.action,
+            "data-ok": String(this.actionResult.ok),
+            ...(this.mergeResult ? { "data-outcome": this.mergeResult.outcome } : {}),
+          },
+        }),
+      );
     }
 
     if (this.errorMsg) {

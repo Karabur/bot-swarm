@@ -184,36 +184,105 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
       );
     });
 
-    // Cancel
-    inspector.shadowRoot
-      ?.querySelector<HTMLButtonElement>('[data-action="cancel-session"]')
-      ?.click();
+    const q = <T extends Element = HTMLButtonElement>(sel: string): T | null =>
+      inspector.shadowRoot?.querySelector<T>(sel) ?? null;
+
+    // Cancel asks first; "Back" does nothing.
+    q('[data-action="cancel-session"]')?.click();
+    expect(q('[data-confirm="cancel"]')).toBeTruthy();
+    q('[data-action="dismiss-confirm"]')?.click();
+    expect(q("[data-confirm]")).toBeNull();
+    expect(transport.calls.some((c) => c.cmd === "session_cancel")).toBe(false);
+
+    q('[data-action="cancel-session"]')?.click();
+    q('[data-action="confirm-action"]')?.click();
     await vi.waitFor(() => {
       expect(
         transport.calls.find((c) => c.cmd === "session_cancel")?.args,
       ).toEqual({ session_id: "sess_task_1" });
+      expect(q('[data-action-result="cancel"]')?.textContent).toBe("Session cancelled.");
     });
 
     // Diff & Merge
-    inspector.shadowRoot
-      ?.querySelector<HTMLButtonElement>('[data-action="load-diff"]')
-      ?.click();
+    q('[data-action="load-diff"]')?.click();
     await vi.waitFor(() => {
-      expect(
-        inspector.shadowRoot?.querySelector('[data-testid="worktree-diff"]')
-          ?.textContent,
-      ).toContain("round_half_up()");
+      expect(q('[data-testid="worktree-diff"]')?.textContent).toContain("round_half_up()");
     });
 
-    inspector.shadowRoot
-      ?.querySelector<HTMLButtonElement>('[data-action="merge-worktree"]')
-      ?.click();
+    q('[data-action="merge-worktree"]')?.click();
+    expect(transport.calls.some((c) => c.cmd === "worktree_merge")).toBe(false);
+    expect(q('[data-confirm="merge"]')).toBeTruthy();
+    q('[data-action="confirm-action"]')?.click();
     await vi.waitFor(() => {
-      expect(
-        inspector.shadowRoot?.querySelector('[data-testid="merge-status"]')
-          ?.textContent,
-      ).toContain("Merged into HEAD at abc1234");
+      const res = q('[data-action-result="merge"]');
+      expect(res?.textContent).toContain("Merged into HEAD at abc1234");
+      expect(res?.getAttribute("data-ok")).toBe("true");
     });
+    expect(transport.calls.find((c) => c.cmd === "worktree_merge")?.args).toEqual({
+      session_id: "sess_task_1",
+      cleanup: true,
+    });
+  });
+
+  it("<bs-session-inspector> discards through worktree_discard and reports a failed merge as a failure", async () => {
+    const inspector = new BsSessionInspector();
+    inspector.store = store;
+    inspector.client = client;
+    inspector.sessionId = "sess_task_1";
+    document.body.appendChild(inspector);
+    const q = <T extends Element = HTMLButtonElement>(sel: string): T | null =>
+      inspector.shadowRoot?.querySelector<T>(sel) ?? null;
+
+    // A merge the host refuses must not read as "discarded".
+    transport.onInvoke("worktree_merge", () => {
+      throw new Error("worktree has uncommitted changes");
+    });
+    q('[data-action="merge-worktree"]')?.click();
+    q('[data-action="confirm-action"]')?.click();
+    await vi.waitFor(() => {
+      const res = q('[data-action-result="merge"]');
+      expect(res?.getAttribute("data-ok")).toBe("false");
+      expect(res?.textContent).toContain("Merge failed: worktree has uncommitted changes");
+      expect(res?.textContent).not.toContain("discarded");
+    });
+
+    // A conflict is a result, not a success.
+    transport.onInvoke("worktree_merge", () => ({
+      session_id: "sess_task_1",
+      outcome: "conflict",
+      commit_sha: null,
+      conflicting_files: ["tax.rs"],
+      worktree_removed: false,
+      message: "Not merged: conflict in tax.rs. The merge was aborted; the worktree is kept.",
+    }));
+    q('[data-action="merge-worktree"]')?.click();
+    q('[data-action="confirm-action"]')?.click();
+    await vi.waitFor(() => {
+      const res = q('[data-action-result="merge"]');
+      expect(res?.getAttribute("data-ok")).toBe("false");
+      expect(res?.getAttribute("data-outcome")).toBe("conflict");
+    });
+
+    // Discard calls the real discard command, never worktree_merge.
+    transport.onInvoke("worktree_discard", () => ({
+      session_id: "sess_task_1",
+      outcome: "discarded",
+      commit_sha: null,
+      conflicting_files: [],
+      worktree_removed: true,
+      message: "Discarded: worktree and branch bs/main/x deleted; nothing was merged.",
+    }));
+    const mergeCalls = transport.calls.filter((c) => c.cmd === "worktree_merge").length;
+    q('[data-action="discard-worktree"]')?.click();
+    expect(q('[data-confirm="discard"]')?.textContent).toContain("cannot be undone");
+    q('[data-action="confirm-action"]')?.click();
+    await vi.waitFor(() => {
+      expect(q('[data-action-result="discard"]')?.textContent).toContain("nothing was merged");
+    });
+    expect(transport.calls.find((c) => c.cmd === "worktree_discard")?.args).toEqual({
+      session_id: "sess_task_1",
+    });
+    expect(transport.calls.filter((c) => c.cmd === "worktree_merge").length).toBe(mergeCalls);
   });
 
   it("shows workflow files that failed to load next to valid items (desktop `descriptor` wire shape)", async () => {
@@ -767,6 +836,26 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     expect(sessBtn).toBeTruthy();
     sessBtn?.click();
     expect(selected).toHaveBeenCalledTimes(1);
+
+    // Stop is a real button that asks once more and shows a failure.
+    transport.onInvoke("session_cancel", () => {
+      throw new Error("session already finished");
+    });
+    const stopBtn = (): HTMLButtonElement | null =>
+      rail.shadowRoot?.querySelector<HTMLButtonElement>(
+        '[data-session-id="sess_task_1"] button[data-action="stop-session"]',
+      ) ?? null;
+    expect(stopBtn()?.tagName).toBe("BUTTON");
+    stopBtn()?.click();
+    expect(transport.calls.some((c) => c.cmd === "session_cancel")).toBe(false);
+    expect(stopBtn()?.getAttribute("data-confirming")).toBe("true");
+    expect(selected).toHaveBeenCalledTimes(1);
+    stopBtn()?.click();
+    await vi.waitFor(() => {
+      const res = rail.shadowRoot?.querySelector('[data-testid="rail-result"]');
+      expect(res?.getAttribute("data-ok")).toBe("false");
+      expect(res?.textContent).toBe("Stop failed: session already finished");
+    });
 
     const groupChat = new BsChatPane();
     groupChat.store = store;

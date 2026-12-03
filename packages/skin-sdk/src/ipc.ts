@@ -273,11 +273,23 @@ export class SkinSdkClient {
     );
   }
 
+  /**
+   * Merges the task branch into the repository `HEAD`. Check `outcome`: a conflict or an empty
+   * branch is a normal result, not an error. `cleanup` removes the worktree after a clean merge.
+   */
   worktree_merge(args: {
     session_id: SessionId;
-    discard?: boolean;
+    cleanup?: boolean;
   }): Promise<WorktreeMergeResponse> {
     return this.transport.invoke<WorktreeMergeResponse>("worktree_merge", args);
+  }
+
+  /**
+   * Throws a finished task's work away: deletes its worktree (uncommitted changes included)
+   * and its branch, and merges nothing. The host refuses while the task still runs.
+   */
+  worktree_discard(args: { session_id: SessionId }): Promise<WorktreeMergeResponse> {
+    return this.transport.invoke<WorktreeMergeResponse>("worktree_discard", args);
   }
 
   /** Every catalog with its items (host `CatalogWithItems`: `descriptor`, `items`, `load_errors`). */
