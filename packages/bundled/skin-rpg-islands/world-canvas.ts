@@ -303,6 +303,10 @@ export class RpgWorldCanvas {
   private targetFps = 60;
   private rafId: number | null = null;
   private paused = false;
+  /** `prefers-reduced-motion`: draw still frames only (review-3 U22). */
+  private reducedMotion = false;
+  /** Entity chosen with the keyboard; drawn with a focus ring. */
+  private focusedId: string | null = null;
 
   constructor(canvas: HTMLCanvasElement, initialLayout: WorldLayout) {
     this.canvas = canvas;
@@ -341,6 +345,33 @@ export class RpgWorldCanvas {
     return this.paused;
   }
 
+  /** Stops (or allows) animation for users who ask for less motion. */
+  setReducedMotion(reduce: boolean): void {
+    this.reducedMotion = reduce;
+    if (reduce) {
+      this.stop();
+      this.phase = 0;
+      this.draw();
+    } else if (this.targetFps > 0) {
+      this.paused = false;
+      this.start();
+    }
+  }
+
+  isAnimating(): boolean {
+    return this.rafId !== null;
+  }
+
+  /** Marks the keyboard-selected entity (`null` clears it). */
+  setFocusedEntity(id: string | null): void {
+    this.focusedId = id;
+    this.draw();
+  }
+
+  getFocusedEntity(): WorldRenderEntity | null {
+    return this.layout.entities.find((e) => e.id === this.focusedId) ?? null;
+  }
+
   hitTest(clientX: number, clientY: number): WorldRenderEntity | null {
     const wx = (clientX - this.panX) / this.zoom;
     const wy = (clientY - this.panY) / this.zoom;
@@ -356,6 +387,10 @@ export class RpgWorldCanvas {
   }
 
   start(): void {
+    if (this.reducedMotion) {
+      this.draw();
+      return;
+    }
     if (this.targetFps <= 0 || this.rafId !== null) return;
     if (typeof requestAnimationFrame !== "function") {
       this.draw();
@@ -441,6 +476,14 @@ export class RpgWorldCanvas {
         ctx.fillRect(bx, by, bw, 6);
         ctx.fillStyle = "#ef4444";
         ctx.fillRect(bx, by, Math.round(bw * ent.hp), 6);
+      }
+
+      if (ent.id === this.focusedId) {
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(ent.x, ent.y, ent.radius + 7, 0, Math.PI * 2);
+        ctx.stroke();
       }
 
       ctx.fillStyle = "#fef3c7";

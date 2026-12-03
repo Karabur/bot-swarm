@@ -194,6 +194,10 @@ var RpgWorldCanvas = class {
   targetFps = 60;
   rafId = null;
   paused = false;
+  /** `prefers-reduced-motion`: draw still frames only (review-3 U22). */
+  reducedMotion = false;
+  /** Entity chosen with the keyboard; drawn with a focus ring. */
+  focusedId = null;
   constructor(canvas, initialLayout) {
     this.canvas = canvas;
     this.layout = initialLayout;
@@ -225,6 +229,29 @@ var RpgWorldCanvas = class {
   isPaused() {
     return this.paused;
   }
+  /** Stops (or allows) animation for users who ask for less motion. */
+  setReducedMotion(reduce) {
+    this.reducedMotion = reduce;
+    if (reduce) {
+      this.stop();
+      this.phase = 0;
+      this.draw();
+    } else if (this.targetFps > 0) {
+      this.paused = false;
+      this.start();
+    }
+  }
+  isAnimating() {
+    return this.rafId !== null;
+  }
+  /** Marks the keyboard-selected entity (`null` clears it). */
+  setFocusedEntity(id) {
+    this.focusedId = id;
+    this.draw();
+  }
+  getFocusedEntity() {
+    return this.layout.entities.find((e) => e.id === this.focusedId) ?? null;
+  }
   hitTest(clientX, clientY) {
     const wx = (clientX - this.panX) / this.zoom;
     const wy = (clientY - this.panY) / this.zoom;
@@ -239,6 +266,10 @@ var RpgWorldCanvas = class {
     return null;
   }
   start() {
+    if (this.reducedMotion) {
+      this.draw();
+      return;
+    }
     if (this.targetFps <= 0 || this.rafId !== null) return;
     if (typeof requestAnimationFrame !== "function") {
       this.draw();
@@ -311,6 +342,13 @@ var RpgWorldCanvas = class {
         ctx.fillStyle = "#ef4444";
         ctx.fillRect(bx, by, Math.round(bw * ent.hp), 6);
       }
+      if (ent.id === this.focusedId) {
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(ent.x, ent.y, ent.radius + 7, 0, Math.PI * 2);
+        ctx.stroke();
+      }
       ctx.fillStyle = "#fef3c7";
       ctx.font = "bold 12px monospace";
       ctx.textAlign = "center";
@@ -365,7 +403,18 @@ function mountRpgIslands(container, opts) {
   canvas.height = 760;
   const tooltip = document.createElement("div");
   tooltip.className = "rpg-tooltip";
-  stage.append(canvas, tooltip);
+  canvas.tabIndex = 0;
+  canvas.setAttribute("role", "application");
+  canvas.setAttribute("aria-roledescription", "world map");
+  canvas.setAttribute(
+    "aria-label",
+    "Project world. Arrow keys move between places and Bots, Enter or Space opens the selected one, Escape clears the selection."
+  );
+  const liveRegion = document.createElement("div");
+  liveRegion.className = "rpg-sr-only";
+  liveRegion.setAttribute("aria-live", "polite");
+  liveRegion.dataset.testid = "rpg-live";
+  stage.append(canvas, tooltip, liveRegion);
   const drawerHost = drawer.host instanceof BsDrawerHost ? drawer.host : new BsDrawerHost();
   drawerHost.store = store;
   drawerHost.client = client;
@@ -472,8 +521,60 @@ function mountRpgIslands(container, opts) {
       tooltip.style.display = "none";
     }
   });
+  const describe = (entity) => entity.intentTooltip ? `${entity.label}: ${entity.intentTooltip}` : entity.label;
+  const moveFocus = (step) => {
+    const entities = worldCanvas.getLayout().entities;
+    if (entities.length === 0) {
+      liveRegion.textContent = "Nothing on this island yet.";
+      return;
+    }
+    const current = worldCanvas.getFocusedEntity();
+    const idx = current ? entities.findIndex((e) => e.id === current.id) : -1;
+    const next = idx < 0 ? step > 0 ? 0 : entities.length - 1 : (idx + step + entities.length) % entities.length;
+    const entity = entities[next];
+    worldCanvas.setFocusedEntity(entity.id);
+    liveRegion.textContent = `${describe(entity)} (${next + 1} of ${entities.length})`;
+  };
+  canvas.addEventListener("keydown", (ev) => {
+    switch (ev.key) {
+      case "ArrowRight":
+      case "ArrowDown":
+        ev.preventDefault();
+        moveFocus(1);
+        break;
+      case "ArrowLeft":
+      case "ArrowUp":
+        ev.preventDefault();
+        moveFocus(-1);
+        break;
+      case "Home":
+        ev.preventDefault();
+        worldCanvas.setFocusedEntity(null);
+        moveFocus(1);
+        break;
+      case "Enter":
+      case " ": {
+        const entity = worldCanvas.getFocusedEntity();
+        if (entity) {
+          ev.preventDefault();
+          activateEntity(entity);
+        }
+        break;
+      }
+      case "Escape":
+        if (worldCanvas.getFocusedEntity()) {
+          worldCanvas.setFocusedEntity(null);
+          liveRegion.textContent = "";
+        }
+        break;
+    }
+  });
+  const motionQuery = typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  const onMotionChange = () => worldCanvas.setReducedMotion(Boolean(motionQuery?.matches));
+  motionQuery?.addEventListener?.("change", onMotionChange);
   const unsub = store.subscribe(() => syncWorld());
   syncWorld();
+  onMotionChange();
   worldCanvas.start();
   if (opts?.autoConnect !== false) {
     void store.connect();
@@ -485,6 +586,7 @@ function mountRpgIslands(container, opts) {
     activateEntity,
     destroy: () => {
       unsub();
+      motionQuery?.removeEventListener?.("change", onMotionChange);
       worldCanvas.stop();
     }
   };

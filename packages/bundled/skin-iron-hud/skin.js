@@ -114,6 +114,7 @@ function mountIronHud(container, opts) {
   helmetBtn.className = "hud-helmet-btn";
   helmetBtn.dataset.action = "toggle-hud-menu";
   helmetBtn.setAttribute("aria-label", "Iron HUD");
+  helmetBtn.setAttribute("aria-expanded", "true");
   const svg = createHelmetSvg();
   const eyeLeft = svg.querySelector("#eye-left");
   const eyeRight = svg.querySelector("#eye-right");
@@ -189,6 +190,7 @@ function mountIronHud(container, opts) {
   helmetBtn.addEventListener("click", () => {
     popoverOpen = !popoverOpen;
     popover.style.display = popoverOpen ? "flex" : "none";
+    helmetBtn.setAttribute("aria-expanded", String(popoverOpen));
     publishHitRegions();
   });
   root.append(helmetBtn, popover, drawerHost);
@@ -217,9 +219,10 @@ function mountIronHud(container, opts) {
       rafId = null;
     }
   };
+  const motionQuery = typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
   const syncPowerThrottle = () => {
     const fps = store.getPowerThrottle().target_fps;
-    if (fps <= 0) {
+    if (fps <= 0 || motionQuery?.matches) {
       animationPaused = true;
       stopRaf();
       eyeLeft?.setAttribute("opacity", "1");
@@ -262,6 +265,8 @@ function mountIronHud(container, opts) {
     void client.skin_set_hit_regions({ polygons }).catch(() => {
     });
   }
+  const onMotionChange = () => syncPowerThrottle();
+  motionQuery?.addEventListener?.("change", onMotionChange);
   const onResize = () => publishHitRegions();
   window.addEventListener("resize", onResize);
   drawerHost.addEventListener("bs-drawer-open", onResize);
@@ -286,6 +291,7 @@ function mountIronHud(container, opts) {
       stopRaf();
       unsub();
       window.removeEventListener("resize", onResize);
+      motionQuery?.removeEventListener?.("change", onMotionChange);
       drawerHost.removeEventListener("bs-drawer-open", onResize);
       drawerHost.removeEventListener("bs-drawer-close", onResize);
     }

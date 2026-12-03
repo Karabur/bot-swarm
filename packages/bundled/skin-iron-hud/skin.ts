@@ -188,6 +188,7 @@ export function mountIronHud(
   helmetBtn.className = "hud-helmet-btn";
   helmetBtn.dataset.action = "toggle-hud-menu";
   helmetBtn.setAttribute("aria-label", "Iron HUD");
+  helmetBtn.setAttribute("aria-expanded", "true");
 
   const svg = createHelmetSvg();
   const eyeLeft = svg.querySelector("#eye-left");
@@ -276,6 +277,7 @@ export function mountIronHud(
   helmetBtn.addEventListener("click", () => {
     popoverOpen = !popoverOpen;
     popover.style.display = popoverOpen ? "flex" : "none";
+    helmetBtn.setAttribute("aria-expanded", String(popoverOpen));
     publishHitRegions();
   });
 
@@ -309,9 +311,15 @@ export function mountIronHud(
     }
   };
 
+  // The eye pulse is decoration: none for users who ask for less motion (review-3 U22).
+  const motionQuery =
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)")
+      : null;
+
   const syncPowerThrottle = (): void => {
     const fps = store.getPowerThrottle().target_fps;
-    if (fps <= 0) {
+    if (fps <= 0 || motionQuery?.matches) {
       animationPaused = true;
       stopRaf();
       eyeLeft?.setAttribute("opacity", "1");
@@ -362,6 +370,9 @@ export function mountIronHud(
     void client.skin_set_hit_regions({ polygons }).catch(() => {});
   }
 
+  const onMotionChange = (): void => syncPowerThrottle();
+  motionQuery?.addEventListener?.("change", onMotionChange);
+
   const onResize = (): void => publishHitRegions();
   window.addEventListener("resize", onResize);
   drawerHost.addEventListener("bs-drawer-open", onResize);
@@ -393,6 +404,7 @@ export function mountIronHud(
       stopRaf();
       unsub();
       window.removeEventListener("resize", onResize);
+      motionQuery?.removeEventListener?.("change", onMotionChange);
       drawerHost.removeEventListener("bs-drawer-open", onResize);
       drawerHost.removeEventListener("bs-drawer-close", onResize);
     },

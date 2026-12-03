@@ -121,8 +121,14 @@ const EXTRA_CSS = `
   cursor: pointer;
   transition: opacity 120ms ease, color 120ms ease;
 }
-.bs-row-wrap:hover .bs-edit-trigger {
+.bs-row-wrap:hover .bs-edit-trigger,
+.bs-row-wrap:focus-within .bs-edit-trigger,
+.bs-edit-trigger:focus-visible {
   opacity: 1;
+}
+/* Touch screens have no hover: keep the edit control visible. */
+@media (hover: none) {
+  .bs-edit-trigger { opacity: 1; }
 }
 .bs-edit-trigger:hover {
   color: var(--bs-text, #eceff4);
@@ -274,6 +280,7 @@ export class BsBotRoster extends BsElement {
           type: "button",
           "data-edit-bot": bot.id,
           title: `Edit ${bot.name}`,
+          "aria-label": `Edit ${bot.name}`,
         },
         onClick: (ev) => {
           ev.stopPropagation();

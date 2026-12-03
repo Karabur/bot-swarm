@@ -83,7 +83,20 @@ export function mountRpgIslands(
 
   const tooltip = document.createElement("div");
   tooltip.className = "rpg-tooltip";
-  stage.append(canvas, tooltip);
+  // Keyboard equivalent of the mouse world (review-3 U22): focus the map, arrows move
+  // between places, Enter opens one; a live region reads out the selection.
+  canvas.tabIndex = 0;
+  canvas.setAttribute("role", "application");
+  canvas.setAttribute("aria-roledescription", "world map");
+  canvas.setAttribute(
+    "aria-label",
+    "Project world. Arrow keys move between places and Bots, Enter or Space opens the selected one, Escape clears the selection.",
+  );
+  const liveRegion = document.createElement("div");
+  liveRegion.className = "rpg-sr-only";
+  liveRegion.setAttribute("aria-live", "polite");
+  liveRegion.dataset.testid = "rpg-live";
+  stage.append(canvas, tooltip, liveRegion);
 
   const drawerHost =
     drawer.host instanceof BsDrawerHost ? drawer.host : new BsDrawerHost();
@@ -201,8 +214,75 @@ export function mountRpgIslands(
     }
   });
 
+  const describe = (entity: WorldRenderEntity): string =>
+    entity.intentTooltip ? `${entity.label}: ${entity.intentTooltip}` : entity.label;
+
+  /** Moves the keyboard selection by `step` through the entities, wrapping around. */
+  const moveFocus = (step: number): void => {
+    const entities = worldCanvas.getLayout().entities;
+    if (entities.length === 0) {
+      liveRegion.textContent = "Nothing on this island yet.";
+      return;
+    }
+    const current = worldCanvas.getFocusedEntity();
+    const idx = current ? entities.findIndex((e) => e.id === current.id) : -1;
+    const next =
+      idx < 0
+        ? step > 0
+          ? 0
+          : entities.length - 1
+        : (idx + step + entities.length) % entities.length;
+    const entity = entities[next];
+    worldCanvas.setFocusedEntity(entity.id);
+    liveRegion.textContent = `${describe(entity)} (${next + 1} of ${entities.length})`;
+  };
+
+  canvas.addEventListener("keydown", (ev) => {
+    switch (ev.key) {
+      case "ArrowRight":
+      case "ArrowDown":
+        ev.preventDefault();
+        moveFocus(1);
+        break;
+      case "ArrowLeft":
+      case "ArrowUp":
+        ev.preventDefault();
+        moveFocus(-1);
+        break;
+      case "Home":
+        ev.preventDefault();
+        worldCanvas.setFocusedEntity(null);
+        moveFocus(1);
+        break;
+      case "Enter":
+      case " ": {
+        const entity = worldCanvas.getFocusedEntity();
+        if (entity) {
+          ev.preventDefault();
+          activateEntity(entity);
+        }
+        break;
+      }
+      case "Escape":
+        if (worldCanvas.getFocusedEntity()) {
+          worldCanvas.setFocusedEntity(null);
+          liveRegion.textContent = "";
+        }
+        break;
+    }
+  });
+
+  // Less motion when the user asks for it (review-3 U22).
+  const motionQuery =
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)")
+      : null;
+  const onMotionChange = (): void => worldCanvas.setReducedMotion(Boolean(motionQuery?.matches));
+  motionQuery?.addEventListener?.("change", onMotionChange);
+
   const unsub = store.subscribe(() => syncWorld());
   syncWorld();
+  onMotionChange();
   worldCanvas.start();
 
   if (opts?.autoConnect !== false) {
@@ -216,6 +296,7 @@ export function mountRpgIslands(
     activateEntity,
     destroy: () => {
       unsub();
+      motionQuery?.removeEventListener?.("change", onMotionChange);
       worldCanvas.stop();
     },
   };

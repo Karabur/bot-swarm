@@ -38,6 +38,45 @@ const EXTRA_CSS = `
 }
 `;
 
+const FOCUSABLE =
+  'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
+
+/** Focusable elements under `root`, in order, looking into open shadow roots. */
+export function focusableElements(root: Element | ShadowRoot): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  const visit = (node: Element | ShadowRoot): void => {
+    for (const child of Array.from(node.children)) {
+      const elx = child as HTMLElement;
+      if (elx.matches(FOCUSABLE) && !elx.hasAttribute("disabled") && !elx.hidden) {
+        out.push(elx);
+      }
+      if (elx.shadowRoot) visit(elx.shadowRoot);
+      visit(elx);
+    }
+  };
+  visit(root);
+  return out;
+}
+
+/** The focused element, looking into open shadow roots. */
+export function deepActiveElement(): Element | null {
+  let active: Element | null = document.activeElement;
+  while (active?.shadowRoot?.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
+}
+
+/** `node` is `container` or inside it, across shadow-root boundaries. */
+function isInside(node: Node | null, container: Node): boolean {
+  let cur: Node | null = node;
+  while (cur) {
+    if (cur === container) return true;
+    cur = cur.parentNode ?? (cur instanceof ShadowRoot ? cur.host : null);
+  }
+  return false;
+}
+
 export type DrawerKind =
   | "bot_chat"
   | "session_inspector"
@@ -65,9 +104,16 @@ export class BsDrawerHost extends BsElement {
   private pendingAction: (() => void) | null = null;
   /** Holds the unsaved-changes prompt; updated alone so the open panel is not re-mounted. */
   private guardSlot: HTMLElement | null = null;
+  /** The drawer panel while open (focus trap boundary). */
+  private dialogEl: HTMLElement | null = null;
+  /** Where focus was before the drawer opened; it goes back there on close (review-3 U22). */
+  private restoreFocusTo: HTMLElement | null = null;
   private keyListener = (ev: KeyboardEvent): void => {
-    if (ev.key === "Escape" && this.isOpen) {
+    if (!this.isOpen) return;
+    if (ev.key === "Escape") {
       this.close();
+    } else if (ev.key === "Tab") {
+      this.trapTab(ev);
     }
   };
 
@@ -114,7 +160,47 @@ export class BsDrawerHost extends BsElement {
     this.guardUnsaved(() => this.mount(kind, title, content));
   }
 
+  /** Keeps Tab / Shift+Tab inside the open drawer. */
+  private trapTab(ev: KeyboardEvent): void {
+    const dialog = this.dialogEl;
+    if (!dialog) return;
+    const items = focusableElements(dialog);
+    if (items.length === 0) {
+      ev.preventDefault();
+      dialog.focus();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = deepActiveElement();
+    const inside = isInside(active, dialog);
+    if (!inside) {
+      ev.preventDefault();
+      (ev.shiftKey ? last : first).focus();
+    } else if (ev.shiftKey && (active === first || active === dialog)) {
+      ev.preventDefault();
+      last.focus();
+    } else if (!ev.shiftKey && active === last) {
+      ev.preventDefault();
+      first.focus();
+    }
+  }
+
+  /**
+   * Initial focus goes to the dialog itself: a screen reader reads its title, and Tab moves to
+   * its first control. (A control inside the panel would lose focus when the panel re-renders
+   * after loading.)
+   */
+  private focusInitial(): void {
+    this.dialogEl?.focus();
+  }
+
   private mount(kind: DrawerKind, title: string, content: BsElement): void {
+    if (!this.isOpen) {
+      const active = deepActiveElement();
+      this.restoreFocusTo =
+        active instanceof HTMLElement && !isInside(active, this) ? active : null;
+    }
     content.store = this.store;
     content.client = this.client;
     this.isOpen = true;
@@ -122,6 +208,8 @@ export class BsDrawerHost extends BsElement {
     this.drawerTitle = title;
     this.activeChild = content;
     this.render();
+    // After the panel's own first render.
+    queueMicrotask(() => this.focusInitial());
     this.emitEvent("bs-drawer-open", { kind, title });
   }
 
@@ -201,6 +289,9 @@ export class BsDrawerHost extends BsElement {
     this.activeChild = null;
     this.render();
     this.emitEvent("bs-drawer-close", { kind: prevKind });
+    const back = this.restoreFocusTo;
+    this.restoreFocusTo = null;
+    if (back?.isConnected) back.focus();
   }
 
   protected onStoreUpdate(): void {
@@ -248,6 +339,7 @@ export class BsDrawerHost extends BsElement {
   protected render(): void {
     clearElement(this.bodyEl);
     this.guardSlot = null;
+    this.dialogEl = null;
     if (!this.isOpen) {
       return;
     }
@@ -264,11 +356,21 @@ export class BsDrawerHost extends BsElement {
 
     const drawer = el("aside", {
       className: "bs-drawer",
-      attrs: { role: "dialog", "aria-label": this.drawerTitle },
+      attrs: {
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-labelledby": "bs-drawer-title",
+        tabindex: "-1",
+      },
     });
+    this.dialogEl = drawer;
     drawer.appendChild(
       el("div", { className: "bs-header" }, [
-        el("h2", { className: "bs-title", text: this.drawerTitle }),
+        el("h2", {
+          className: "bs-title",
+          text: this.drawerTitle,
+          attrs: { id: "bs-drawer-title" },
+        }),
         el("button", {
           className: "bs-btn",
           text: "Close",

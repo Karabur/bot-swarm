@@ -180,6 +180,20 @@ h4.bs-md-h, h5.bs-md-h, h6.bs-md-h { font-size: 1em; }
   vertical-align: top;
 }
 .bs-md-table th { font-weight: 600; background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04); }
+/* Keyboard focus is always visible (review-3 U22). */
+:focus-visible {
+  outline: 2px solid var(--bs-accent, #5e8bff);
+  outline-offset: 2px;
+}
+/* No motion for users who ask for less (review-3 U22). */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}
 `;
 
 /** Base class for all `@bot-swarm/skin-sdk` Shadow DOM custom elements. */
