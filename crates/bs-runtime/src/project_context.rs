@@ -719,19 +719,39 @@ fn local_mount_base(record: &ProjectRecord) -> PathBuf {
 /// A path from the sandbox deny lists, checked against `local_dir` mounts.
 struct MountDenyRule {
     path: PathBuf,
-    /// From the user's list (a project inside it still reaches its own folder), not core.
-    user: bool,
+    kind: MountDenyKind,
+}
+
+/// Which exception, if any, a deny rule makes for the project's own folder.
+enum MountDenyKind {
+    /// A core entry: no exception.
+    Core,
+    /// From the user's list: a project inside it still reaches its own folder.
+    User,
+    /// The Bot Swarm home: a cloud-anchored project workspace (a folder inside this `projects/`
+    /// directory) still reaches its own folder, as the sandbox grants a session its workspace
+    /// there. Nothing else in the home is reachable.
+    BotSwarmHome { projects_dir: PathBuf },
 }
 
 /// The core and user deny lists, canonicalized. A `local_dir` mount serves files outside the
 /// sandbox, so it must not open what no Bot may read.
 async fn mount_deny_rules(shared: &RuntimeShared) -> Vec<MountDenyRule> {
     let paths = crate::sandbox_policy::SandboxPolicyPaths::from_config(&shared.config);
+    let bs_home = bs_sandbox::canonicalize_best_effort(&paths.bot_swarm_home);
+    let projects_dir = bs_home.join("projects");
     let mut rules: Vec<MountDenyRule> = crate::sandbox_policy::core_deny_entries(&paths)
         .into_iter()
-        .map(|entry| MountDenyRule {
-            path: bs_sandbox::canonicalize_best_effort(Path::new(&entry.path)),
-            user: false,
+        .map(|entry| {
+            let path = bs_sandbox::canonicalize_best_effort(Path::new(&entry.path));
+            let kind = if path == bs_home {
+                MountDenyKind::BotSwarmHome {
+                    projects_dir: projects_dir.clone(),
+                }
+            } else {
+                MountDenyKind::Core
+            };
+            MountDenyRule { path, kind }
         })
         .collect();
     match shared.db.sandbox_policy().list_denies().await {
@@ -739,7 +759,7 @@ async fn mount_deny_rules(shared: &RuntimeShared) -> Vec<MountDenyRule> {
             crate::sandbox_policy::expand_deny_path(&entry.path, paths.user_home.as_deref()).map(
                 |path| MountDenyRule {
                     path: bs_sandbox::canonicalize_best_effort(&path),
-                    user: true,
+                    kind: MountDenyKind::User,
                 },
             )
         })),
@@ -755,12 +775,22 @@ async fn mount_deny_rules(shared: &RuntimeShared) -> Vec<MountDenyRule> {
 /// - A mount inside a core deny entry is refused.
 /// - A mount inside a user deny entry is refused, unless it is inside the project's own folder
 ///   `base` (the same exception the sandbox makes for a project's own workspace).
+/// - A mount inside the Bot Swarm home is refused, unless it is inside the project's own folder
+///   and that folder is a cloud-anchored project workspace (`<home>/projects/<id>`).
 /// - A mount that contains any denied path is refused: the connector cannot hide a subfolder.
 fn mount_denied(root: &Path, base: &Path, rules: &[MountDenyRule]) -> Option<String> {
     let root = bs_sandbox::canonicalize_best_effort(root);
     let base = bs_sandbox::canonicalize_best_effort(base);
     for rule in rules {
-        if root.starts_with(&rule.path) && !(rule.user && root.starts_with(&base)) {
+        let own_folder = root.starts_with(&base)
+            && match &rule.kind {
+                MountDenyKind::Core => false,
+                MountDenyKind::User => true,
+                MountDenyKind::BotSwarmHome { projects_dir } => {
+                    base.starts_with(projects_dir) && base != *projects_dir
+                }
+            };
+        if root.starts_with(&rule.path) && !own_folder {
             return Some(format!(
                 "it is inside the denied path {}",
                 rule.path.display()
@@ -1425,7 +1455,11 @@ mod tests {
         // Rules are stored canonicalized, as `mount_deny_rules` does.
         let rule = |p: &str, user: bool| MountDenyRule {
             path: bs_sandbox::canonicalize_best_effort(Path::new(p)),
-            user,
+            kind: if user {
+                MountDenyKind::User
+            } else {
+                MountDenyKind::Core
+            },
         };
         let rules = [rule("/home/u/.ssh", false), rule("/home/u/Documents", true)];
         let base = Path::new("/home/u/Documents/proj");
@@ -1438,5 +1472,35 @@ mod tests {
         assert!(mount_denied(Path::new("/home/u/Documents/taxes"), base, &rules).is_some());
         // Unrelated folder: allowed.
         assert!(mount_denied(Path::new("/srv/data"), base, &rules).is_none());
+    }
+
+    #[test]
+    fn cloud_anchored_project_mounts_its_own_folder_in_the_bot_swarm_home() {
+        let bs = bs_sandbox::canonicalize_best_effort(Path::new("/home/u/.bot-swarm"));
+        let rules = [
+            MountDenyRule {
+                path: bs.join("vault"),
+                kind: MountDenyKind::Core,
+            },
+            MountDenyRule {
+                path: bs.clone(),
+                kind: MountDenyKind::BotSwarmHome {
+                    projects_dir: bs.join("projects"),
+                },
+            },
+        ];
+        let base = bs.join("projects/proj_acme");
+        // The project's own workspace and its subfolders: allowed.
+        assert!(mount_denied(&base, &base, &rules).is_none());
+        assert!(mount_denied(&base.join("src"), &base, &rules).is_none());
+        // Another project's workspace, the projects folder, or the rest of the home: refused.
+        assert!(mount_denied(&bs.join("projects/other"), &base, &rules).is_some());
+        assert!(mount_denied(&bs.join("projects"), &base, &rules).is_some());
+        assert!(mount_denied(&bs.join("run"), &base, &rules).is_some());
+        assert!(mount_denied(&bs.join("vault"), &base, &rules).is_some());
+        // A project anchored at the home itself, or at its projects folder, gets no exception.
+        assert!(mount_denied(&bs.join("run"), &bs, &rules).is_some());
+        let projects = bs.join("projects");
+        assert!(mount_denied(&projects.join("other"), &projects, &rules).is_some());
     }
 }
