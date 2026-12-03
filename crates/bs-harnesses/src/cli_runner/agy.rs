@@ -25,8 +25,8 @@ pub fn agy_mcp_config_path(agy_home: &Path) -> PathBuf {
         .join("mcp_config.json")
 }
 
-/// Registers (or with `mcp_sock_path = None`, removes) the Core MCP server in agy's global
-/// `mcp_config.json` under its app-owned `HOME`. Other servers in the file are kept.
+/// Registers the Core MCP server in agy's global `mcp_config.json` under its app-owned
+/// `HOME`. Other servers and keys in the file are kept.
 ///
 /// Verified with agy 1.5.21: `agy mcp add` writes `$HOME/.gemini/config/mcp_config.json`
 /// (`{"mcpServers":{"<name>":{"command","args","env"}}}`), `agy mcp list` reads it, and
@@ -34,47 +34,81 @@ pub fn agy_mcp_config_path(agy_home: &Path) -> PathBuf {
 /// agy turn on the node, so the entry is the same for every session and holds no token: the
 /// per-session `BS_MCP_TOKEN` is only in the agy process environment, which the server process
 /// inherits (agy documents the entry's `env` as variables injected into that process).
+///
+/// Because the file is shared (review-3 F18):
+/// - the read-modify-write runs under an exclusive lock on a sibling lock file, so concurrent
+///   turns do not lose each other's updates;
+/// - a turn without a Core MCP socket (`mcp_sock_path = None`) leaves the file alone. It does
+///   not remove the entry, which another running turn may depend on; without a token in its
+///   environment the bridge refuses to start, so that turn simply has no Core tools;
+/// - a file that is not valid JSON is not replaced, so the user's other servers survive.
 pub fn write_agy_mcp_config(
     agy_home: &Path,
     bot_swarm_bin: &Path,
     mcp_sock_path: Option<&Path>,
 ) -> std::io::Result<()> {
+    let Some(sock) = mcp_sock_path else {
+        return Ok(());
+    };
     let path = agy_mcp_config_path(agy_home);
+    let dir = path.parent().unwrap_or(agy_home);
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".mcp_config.json.lock"))?;
+    // Released when `lock` is dropped at the end of this function.
+    lock.lock()?;
+
     let mut root = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({})),
+        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => json!({}),
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} is not valid JSON; not changing it: {err}",
+                    path.display()
+                ),
+            )
+        })?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(err) => return Err(err),
     };
-    if !root.is_object() {
-        root = json!({});
-    }
-    let servers = root
+    let Some(obj) = root.as_object_mut() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a JSON object; not changing it", path.display()),
+        ));
+    };
+    let Some(servers) = obj
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}))
         .as_object_mut()
-        .map(|obj| obj.entry("mcpServers").or_insert_with(|| json!({})))
-        .filter(|v| v.is_object());
-    let Some(servers) = servers.and_then(Value::as_object_mut) else {
-        return Ok(());
+    else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("`mcpServers` in {} is not an object", path.display()),
+        ));
     };
-    let entry = mcp_sock_path.map(|sock| {
-        json!({
-            "command": bot_swarm_bin.to_string_lossy(),
-            "args": ["internal-mcp-stdio"],
-            "env": { ENV_MCP_SOCK: sock.to_string_lossy() },
-        })
+    let entry = json!({
+        "command": bot_swarm_bin.to_string_lossy(),
+        "args": ["internal-mcp-stdio"],
+        "env": { ENV_MCP_SOCK: sock.to_string_lossy() },
     });
-    let changed = match entry {
-        Some(entry) => servers.insert(MCP_SERVER_NAME.to_owned(), entry.clone()) != Some(entry),
-        None => servers.remove(MCP_SERVER_NAME).is_some(),
-    };
-    if !changed {
+    if servers.get(MCP_SERVER_NAME) == Some(&entry) {
         return Ok(());
     }
-    let dir = path.parent().unwrap_or(agy_home);
-    std::fs::create_dir_all(dir)?;
-    // Concurrent turns write the same content; a rename keeps every reader on a whole file.
+    servers.insert(MCP_SERVER_NAME.to_owned(), entry);
+    // A rename keeps every reader (agy itself) on a whole file.
     let tmp = dir.join(format!(".mcp_config.json.{}", ulid::Ulid::new()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(&root)?)?;
-    std::fs::rename(&tmp, &path)
+    let renamed = std::fs::rename(&tmp, &path);
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    drop(lock);
+    renamed
 }
 
 /// Builds the CLI arguments for non-interactive `agy` execution.
@@ -306,11 +340,52 @@ mod tests {
         assert_eq!(entry["env"]["BS_MCP_SOCK"], "/run/bs/mcp.sock");
         assert!(entry["env"].get("BS_MCP_TOKEN").is_none());
 
-        // Without a Core MCP socket the entry is removed again.
+        // A turn without a Core MCP socket keeps the entry other turns rely on (review-3 F18).
         write_agy_mcp_config(home.path(), bin, None)?;
         let written: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        assert!(written["mcpServers"].get("bot-swarm").is_none());
+        assert_eq!(
+            written["mcpServers"]["bot-swarm"]["command"],
+            "/opt/bs/bot-swarm"
+        );
         assert_eq!(written["mcpServers"]["other"]["command"], "/bin/other");
+        Ok(())
+    }
+
+    #[test]
+    fn agy_config_writes_merge_under_a_lock_and_keep_invalid_files() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = agy_mcp_config_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap_or(home.path()))?;
+
+        // An unreadable file is left as it is.
+        std::fs::write(&path, "{ not json")?;
+        let bin = Path::new("/opt/bs/bot-swarm");
+        let sock = Path::new("/run/bs/mcp.sock");
+        assert!(write_agy_mcp_config(home.path(), bin, Some(sock)).is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, "{ not json");
+
+        // Concurrent turns with and without a socket: the entry is written and never removed.
+        std::fs::write(&path, r#"{"mcpServers":{}}"#)?;
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let home = home.path().to_path_buf();
+                std::thread::spawn(move || -> std::io::Result<()> {
+                    if i % 2 == 0 {
+                        write_agy_mcp_config(&home, bin, Some(sock))
+                    } else {
+                        write_agy_mcp_config(&home, bin, None)
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().map_err(|_| anyhow::anyhow!("writer panicked"))??;
+        }
+        let written: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(
+            written["mcpServers"]["bot-swarm"]["env"]["BS_MCP_SOCK"],
+            "/run/bs/mcp.sock"
+        );
         Ok(())
     }
 }
