@@ -8,6 +8,7 @@ pub mod context;
 pub mod error;
 pub mod group_chat;
 pub mod node_clock;
+pub mod panic_hook;
 pub mod policy_gate;
 pub mod prompt_builder;
 pub mod scheduler;

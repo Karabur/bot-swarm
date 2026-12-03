@@ -11,6 +11,7 @@ pub mod hit_test;
 pub mod integration_commands;
 pub mod ipc_commands;
 pub mod live_update;
+pub mod logging;
 pub mod onboarding;
 pub mod settings_commands;
 pub mod skin_protocol;

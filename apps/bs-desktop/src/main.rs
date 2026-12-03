@@ -17,12 +17,15 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         _ => {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-                )
-                .try_init();
+            // Keep logs on disk too: an app started with `open` has no terminal (OPS-PANIC).
+            let log_dir = bs_storage::AppPaths::default_home()
+                .ok()
+                .map(|paths| paths.logs_dir());
+            let log_file = bs_desktop::logging::init_desktop_logging(log_dir.as_deref());
+            bs_core::panic_hook::install_panic_hook();
+            if let Some(path) = log_file {
+                tracing::info!(path = %path.display(), "desktop log file");
+            }
             bs_desktop::run_desktop_app()
         }
     }

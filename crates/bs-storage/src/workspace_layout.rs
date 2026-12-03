@@ -89,6 +89,11 @@ impl AppPaths {
         self.worktrees_dir().join(project_id.as_str())
     }
 
+    /// Directory of the app's own log files (`<home>/logs/`).
+    pub fn logs_dir(&self) -> PathBuf {
+        self.home_dir.join("logs")
+    }
+
     /// Root directory for extension packages (`<home>/packages/`).
     pub fn packages_dir(&self) -> PathBuf {
         self.home_dir.join("packages")
