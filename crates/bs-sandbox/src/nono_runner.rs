@@ -21,6 +21,43 @@ pub const SANDBOX_BACKEND_ENV: &str = "BOT_SWARM_SANDBOX_BACKEND";
 /// `AF_UNIX` socket of the macOS DNS resolver; needed for name lookups when the network is open.
 const MACOS_MDNS_RESPONDER_SOCKET: &str = "/private/var/run/mDNSResponder";
 
+/// Mach services every sandboxed child may look up. Everything else is closed: LaunchServices
+/// (opening apps and URLs), TCC, distributed notifications, the Keychain, the clipboard, and
+/// any service added in a later macOS release.
+///
+/// - `opendirectoryd`: user and group lookups (`getpwuid`, `id`, the home folder for `ssh`/`git`).
+/// - `notification_center`: `notify(3)` (time zone and configuration changes).
+/// - `logd`, `system.logger`: the process's own `os_log` and `syslog` messages.
+/// - `bsd.dirhelper`: the per-user temp and cache folders (`confstr`).
+/// - `cfprefsd`: CoreFoundation preferences; `cfprefsd` checks the client's sandbox before it
+///   reads a preference file, so other apps' preferences stay closed.
+/// - `FSEvents`: file watching (`node` watchers, test runners).
+pub const MACOS_BASE_MACH_SERVICES: &[&str] = &[
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.opendirectoryd.membership",
+    "com.apple.system.notification_center",
+    "com.apple.logd",
+    "com.apple.system.logger",
+    "com.apple.bsd.dirhelper",
+    "com.apple.cfprefsd.daemon",
+    "com.apple.cfprefsd.agent",
+    "com.apple.FSEvents",
+];
+
+/// Mach services a child with network access may also look up: DNS and proxy configuration,
+/// and TLS certificate trust evaluation (Go programs such as `gh` verify certificates through
+/// the system's trust service).
+pub const MACOS_NETWORK_MACH_SERVICES: &[&str] = &[
+    "com.apple.SystemConfiguration.configd",
+    "com.apple.SystemConfiguration.DNSConfiguration",
+    "com.apple.dnssd.service",
+    "com.apple.networkd",
+    "com.apple.trustd",
+    "com.apple.trustd.agent",
+    "com.apple.TrustEvaluationAgent",
+    "com.apple.ocspd",
+];
+
 /// Mach services that give access to the user's clipboard.
 const MACOS_CLIPBOARD_SERVICES: &[&str] = &["com.apple.pasteboard.1"];
 
@@ -663,18 +700,35 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxEr
         "(allow signal (target same-sandbox))".to_owned(),
         "(allow process-info* (target same-sandbox))".to_owned(),
         "(allow sysctl-read)".to_owned(),
-        "(allow mach-lookup)".to_owned(),
         "(allow ipc-posix-shm*)".to_owned(),
         "(allow file-read-metadata)".to_owned(),
     ];
-    // Host services are off unless the spec turns them on (last matching rule wins).
+    // Mach services: an allowlist. Host services open only when the spec turns them on.
+    let mut allowed_services: Vec<&str> = MACOS_BASE_MACH_SERVICES.to_vec();
+    if spec.allow_network {
+        allowed_services.extend(MACOS_NETWORK_MACH_SERVICES);
+    }
     let mut denied_services: Vec<&str> = Vec::new();
-    if !spec.host_services.clipboard {
+    if spec.host_services.clipboard {
+        allowed_services.extend(MACOS_CLIPBOARD_SERVICES);
+    } else {
         denied_services.extend(MACOS_CLIPBOARD_SERVICES);
     }
-    if !spec.host_services.keychain {
+    if spec.host_services.keychain {
+        allowed_services.extend(MACOS_KEYCHAIN_SERVICES);
+    } else {
         denied_services.extend(MACOS_KEYCHAIN_SERVICES);
     }
+    lines.push(format!(
+        "(allow mach-lookup {})",
+        allowed_services
+            .iter()
+            .map(|name| format!("(global-name \"{name}\")"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
+    // The closed host services are also denied by name (last matching rule wins), so a later
+    // change to the allowlist cannot open them by accident.
     if !denied_services.is_empty() {
         let names = denied_services
             .iter()
@@ -1433,6 +1487,86 @@ mod tests {
             canon.display()
         )));
         assert!(!open.contains("(deny mach-lookup"));
+        assert!(open.contains("(global-name \"com.apple.pasteboard.1\")"));
+        Ok(())
+    }
+
+    /// Review-3 S-M6: mach services are an allowlist, never `(allow mach-lookup)` for all.
+    #[test]
+    fn seatbelt_mach_lookup_is_an_allowlist() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let mut spec = SandboxSpec::new(tmp.path());
+        let offline = generate_seatbelt_profile(&spec)?;
+        assert!(
+            !offline.lines().any(|l| l.trim() == "(allow mach-lookup)"),
+            "mach-lookup must not be open to every service"
+        );
+        let allow_line = |sbpl: &str| {
+            sbpl.lines()
+                .find(|l| l.starts_with("(allow mach-lookup "))
+                .map(ToOwned::to_owned)
+                .unwrap_or_default()
+        };
+        let allowed = allow_line(&offline);
+        for name in MACOS_BASE_MACH_SERVICES {
+            assert!(allowed.contains(&format!("\"{name}\"")), "{name}");
+        }
+        for name in MACOS_NETWORK_MACH_SERVICES
+            .iter()
+            .chain(MACOS_KEYCHAIN_SERVICES)
+            .chain(MACOS_CLIPBOARD_SERVICES)
+            .chain(&["com.apple.coreservices.launchservicesd", "com.apple.tccd"])
+        {
+            assert!(!allowed.contains(name), "{name} must stay closed offline");
+        }
+        // The closed host services are also denied by name.
+        assert!(offline.contains("(deny mach-lookup (global-name \"com.apple.pasteboard.1\")"));
+
+        spec.allow_network = true;
+        let online = allow_line(&generate_seatbelt_profile(&spec)?);
+        assert!(online.contains("\"com.apple.trustd.agent\""));
+        assert!(!online.contains("SecurityServer"));
+        Ok(())
+    }
+
+    /// A service outside the allowlist (LaunchServices) is unreachable under Seatbelt, while
+    /// user lookups and the network still work.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_blocks_mach_services_outside_the_allowlist() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let mut spec = SandboxSpec::new(tmp.path());
+        spec.writable_paths.push(tmp.path().to_path_buf());
+        spec.allow_network = true;
+        let runner = KernelSandboxRunner::macos_seatbelt()?;
+        let scrubber: Arc<dyn TextScrubber> = Arc::new(NoopScrubber);
+        let sh = |script: &str| {
+            let args = vec!["-c".to_owned(), script.to_owned()];
+            let (runner, spec, scrubber) = (runner.clone(), spec.clone(), Arc::clone(&scrubber));
+            async move {
+                runner
+                    .run_captured(&spec, Path::new("/bin/sh"), &args, scrubber)
+                    .await
+            }
+        };
+        let id = sh("/usr/bin/id -un").await?;
+        if is_nested_seatbelt_eperm(&id) {
+            eprintln!("skipping: running inside an outer Seatbelt sandbox");
+            return Ok(());
+        }
+        assert_eq!(id.exit_code, Some(0), "user lookups work: {}", id.stderr);
+        assert!(!id.stdout.trim().is_empty());
+
+        // `lsappinfo front` asks LaunchServices for the front app. Outside the sandbox it
+        // prints its ASN; with LaunchServices closed it gets nothing.
+        if Path::new("/usr/bin/lsappinfo").exists() {
+            let front = sh("/usr/bin/lsappinfo front").await?;
+            assert!(
+                !front.stdout.contains("ASN:"),
+                "LaunchServices must be unreachable: {}",
+                front.stdout
+            );
+        }
         Ok(())
     }
 
