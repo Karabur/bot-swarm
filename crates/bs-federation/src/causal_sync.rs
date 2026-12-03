@@ -1697,4 +1697,269 @@ mod tests {
         assert_eq!(sync_b.list_received_context_snippets(None), vec![snippet]);
         Ok(())
     }
+
+    fn signed(id: &str, origin: &TestNode, wall_ms: u64) -> WireGroupMessage {
+        let mut msg = wire(id, &origin.id, wall_ms);
+        msg.origin_sig = Some(sign_group_message(origin.identity.signing_key(), &msg));
+        msg
+    }
+
+    async fn holds(node: &TestNode) -> Result<Vec<String>> {
+        Ok(node
+            .db
+            .group_chat()
+            .list_group_message_holds(None)
+            .await?
+            .into_iter()
+            .map(|h| h.msg_id)
+            .collect())
+    }
+
+    /// Review-3 OPS-TESTS-B: a page that arrives twice stores and wakes once, and messages of
+    /// another channel in the page are ignored.
+    #[tokio::test]
+    async fn the_same_page_twice_stores_and_wakes_once() -> Result<()> {
+        let a = test_node("node_a").await?;
+        let b = test_node("node_b").await?;
+        a.sync.register_local_bot(GroupChatParticipant::new(
+            BotId::new("bot_scout"),
+            None,
+            false,
+        ));
+        let woken = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&woken);
+        a.sync
+            .set_mention_callback(Arc::new(move |evt: BotMentionWakeup| {
+                if let Ok(mut log) = seen.lock() {
+                    log.push(evt.msg_id);
+                }
+            }));
+        let mut ping = wire("ping", &b.id, 1_000);
+        ping.mentions = vec!["bot_scout".to_owned()];
+        let plain = wire("plain", &b.id, 1_100);
+        let mut elsewhere = wire("elsewhere", &b.id, 1_200);
+        elsewhere.channel_id = "global:random".to_owned();
+        let page = vec![plain.clone(), elsewhere, ping];
+
+        let first = a
+            .sync
+            .ingest_remote_messages(&b.id, CHANNEL, &page, 10_000)
+            .await?;
+        assert_eq!((first.received_count, first.inserted_count), (3, 2));
+        assert_eq!(first.woken_bots, vec![BotId::new("bot_scout")]);
+        assert_eq!(first.new_cursor_hlc, Some(plain.hlc.clone()));
+
+        let second = a
+            .sync
+            .ingest_remote_messages(&b.id, CHANNEL, &page, 10_000)
+            .await?;
+        assert_eq!(
+            (
+                second.inserted_count,
+                second.held_count,
+                second.rejected_count
+            ),
+            (0, 0, 0)
+        );
+        assert!(second.woken_bots.is_empty());
+        assert_eq!(
+            woken.lock().map(|l| l.clone()).unwrap_or_default(),
+            vec!["ping"]
+        );
+        assert_eq!(msg_ids(&a).await?, vec!["ping", "plain"]);
+        assert!(a
+            .db
+            .group_chat()
+            .list_group_messages_since_hlc("global:random", None, None)
+            .await?
+            .is_empty());
+        assert_eq!(a.sync.get_cursor(&b.id, CHANNEL).await?, Some(plain.hlc));
+        Ok(())
+    }
+
+    /// Review-3 OPS-TESTS-B: with a per-origin frontier the server sends, lowest HLC first,
+    /// what each origin is missing and everything of origins the requester does not list. Its
+    /// own messages carry a fresh origin signature.
+    #[tokio::test]
+    async fn a_frontier_gets_what_each_origin_is_missing() -> Result<()> {
+        let b = test_node("node_b").await?;
+        let c = NodeId::new("node_c");
+        let d = NodeId::new("node_d");
+        let b1 = wire("b1", &b.id, 1_000);
+        let b2 = wire("b2", &b.id, 3_000);
+        let c1 = wire("c1", &c, 2_000);
+        let c2 = wire("c2", &c, 4_000);
+        let d1 = wire("d1", &d, 500);
+        for msg in [&b1, &b2, &c1, &c2, &d1] {
+            store_local(&b, msg).await?;
+        }
+        assert_eq!(
+            b.sync.channel_frontier(CHANNEL).await?,
+            vec![
+                OriginFrontier {
+                    origin_node_id: b.id.clone(),
+                    hlc: b2.hlc.clone()
+                },
+                OriginFrontier {
+                    origin_node_id: c.clone(),
+                    hlc: c2.hlc.clone()
+                },
+                OriginFrontier {
+                    origin_node_id: d.clone(),
+                    hlc: d1.hlc.clone()
+                },
+            ]
+        );
+
+        let frontier = vec![
+            OriginFrontier {
+                origin_node_id: b.id.clone(),
+                hlc: b1.hlc.clone(),
+            },
+            OriginFrontier {
+                origin_node_id: c.clone(),
+                hlc: c2.hlc.clone(),
+            },
+        ];
+        let PeerRpcMessage::SyncGroupMessagesResp { messages, .. } = b
+            .sync
+            .handle_sync_request(CHANNEL, None, Some(&frontier), None)
+            .await?
+        else {
+            anyhow::bail!("unexpected response");
+        };
+        let ids: Vec<&str> = messages.iter().map(|m| m.msg_id.as_str()).collect();
+        assert_eq!(ids, vec!["d1", "b2"]);
+        assert!(verify_group_message(
+            &b.identity.signing_key().verifying_key(),
+            &messages[1]
+        ));
+        assert_eq!(messages[0].origin_sig, None, "no stored signature to relay");
+
+        // An older peer sends only the scalar watermark.
+        let PeerRpcMessage::SyncGroupMessagesResp { messages, .. } = b
+            .sync
+            .handle_sync_request(CHANNEL, Some(&c1.hlc), None, None)
+            .await?
+        else {
+            anyhow::bail!("unexpected response");
+        };
+        let ids: Vec<&str> = messages.iter().map(|m| m.msg_id.as_str()).collect();
+        assert_eq!(ids, vec!["b2", "c2"]);
+        Ok(())
+    }
+
+    /// Review-3 OPS-TESTS-B: messages of an unpaired origin wait in holds and count in the
+    /// frontier. Once the origin is paired they no longer count, and they enter the log one per
+    /// pass, in order, with their signature kept for relaying.
+    #[tokio::test]
+    async fn held_messages_of_an_unpaired_origin_enter_in_order_once_it_is_paired() -> Result<()> {
+        let a = test_node("node_a").await?;
+        let b = test_node("node_b").await?;
+        let c = test_node("node_c").await?;
+        pair(&a, &b).await?;
+        let c1 = signed("c1", &c, 1_000);
+        let c2 = signed("c2", &c, 1_100);
+
+        let res = a
+            .sync
+            .ingest_remote_messages(&b.id, CHANNEL, &[c2.clone(), c1.clone()], 10_000)
+            .await?;
+        assert_eq!((res.inserted_count, res.held_count), (0, 2), "{res:?}");
+        assert_eq!(holds(&a).await?, vec!["c1", "c2"]);
+        assert_eq!(
+            a.sync.channel_frontier(CHANNEL).await?,
+            vec![OriginFrontier {
+                origin_node_id: c.id.clone(),
+                hlc: c2.hlc.clone()
+            }]
+        );
+        // Nothing changes while the origin is still unknown.
+        assert_eq!(a.sync.release_held_messages(CHANNEL, 10_000).await?, 0);
+
+        pair(&a, &c).await?;
+        assert!(a.sync.channel_frontier(CHANNEL).await?.is_empty());
+        assert_eq!(a.sync.release_held_messages(CHANNEL, 10_000).await?, 1);
+        assert_eq!(msg_ids(&a).await?, vec!["c1"]);
+        assert_eq!(a.sync.release_held_messages(CHANNEL, 10_000).await?, 1);
+        assert_eq!(msg_ids(&a).await?, vec!["c1", "c2"]);
+        assert!(holds(&a).await?.is_empty());
+
+        let PeerRpcMessage::SyncGroupMessagesResp { messages, .. } = a
+            .sync
+            .handle_sync_request(CHANNEL, None, None, None)
+            .await?
+        else {
+            anyhow::bail!("unexpected response");
+        };
+        assert_eq!(messages[0].origin_sig, c1.origin_sig);
+        assert_eq!(messages[1].origin_sig, c2.origin_sig);
+        Ok(())
+    }
+
+    /// Review-3 OPS-TESTS-B: only a key pinned for a peer node signs group messages, and a
+    /// forged message stops the rest of its origin's page but not other origins.
+    #[tokio::test]
+    async fn origin_checks_hold_or_reject_and_keep_each_origin_a_prefix() -> Result<()> {
+        let a = test_node("node_a").await?;
+        let b = test_node("node_b").await?;
+        let c = test_node("node_c").await?;
+        let admin = test_node("node_admin").await?;
+        pair(&a, &b).await?;
+        pair(&a, &c).await?;
+        // A device pinned as an admin client is not a peer node: its key signs approvals,
+        // not group messages.
+        PairedPeersStore::new(a.db.clone())
+            .upsert_peer(&PairedPeerRecord {
+                peer_id: admin.id.clone(),
+                role: PeerRole::AdminClient,
+                ed25519_pubkey_hex: admin.identity.ed25519_pubkey_hex(),
+                cert_sha256_hex: admin.identity.cert_sha256_hex().to_owned(),
+                last_endpoint: None,
+                paired_at_ms: 1,
+            })
+            .await?;
+
+        let mut c_bad = wire("c_bad", &c.id, 1_000);
+        c_bad.origin_sig = Some(sign_group_message(b.identity.signing_key(), &c_bad));
+        let c_good = signed("c_good", &c, 1_100);
+        let from_admin = signed("from_admin", &admin, 1_150);
+        let b_own = signed("b_own", &b, 1_200);
+        let res = a
+            .sync
+            .ingest_remote_messages(
+                &b.id,
+                CHANNEL,
+                &[c_bad, c_good.clone(), from_admin, b_own],
+                10_000,
+            )
+            .await?;
+        assert_eq!(
+            (res.inserted_count, res.held_count, res.rejected_count),
+            (1, 1, 2),
+            "{res:?}"
+        );
+        assert_eq!(msg_ids(&a).await?, vec!["b_own"]);
+        let held = a.db.group_chat().list_group_message_holds(None).await?;
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            (held[0].msg_id.as_str(), held[0].reason.as_str()),
+            ("from_admin", HOLD_REASON_UNVERIFIED_ORIGIN)
+        );
+
+        // C stored nothing, so it has no frontier entry and the good message comes again.
+        assert!(a
+            .sync
+            .channel_frontier(CHANNEL)
+            .await?
+            .iter()
+            .all(|f| f.origin_node_id != c.id));
+        let res = a
+            .sync
+            .ingest_remote_messages(&b.id, CHANNEL, &[c_good], 10_000)
+            .await?;
+        assert_eq!(res.inserted_count, 1, "{res:?}");
+        assert_eq!(msg_ids(&a).await?, vec!["c_good", "b_own"]);
+        Ok(())
+    }
 }
