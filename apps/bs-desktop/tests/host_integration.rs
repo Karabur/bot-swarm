@@ -22,7 +22,7 @@ use bs_desktop::skin_protocol::{
 use bs_desktop::state::{AckTestExecutor, DesktopHostState, DEFAULT_SKIN_ID};
 use bs_desktop::tray::{
     compute_tray_status, discover_available_skins, emergency_rollback_last_local_change,
-    TrayAggregateStatus,
+    stop_sessions_with_timeouts, ExitStopReport, TrayAggregateStatus,
 };
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
 use bs_desktop::window_manager::{
@@ -742,4 +742,46 @@ fn t6_2_hit_test_clamping_and_fps_smoke() {
     assert_eq!(compute_target_fps(false, false, 0), 60);
     assert_eq!(compute_target_fps(true, false, 0), 15);
     assert_eq!(compute_target_fps(false, true, 0), 0);
+}
+
+/// Quit and Restart to Update stop sessions the same way: every cancellation result counts,
+/// and the exit waits for them and the drain (review-3 U20).
+#[tokio::test]
+async fn exit_stop_counts_cancellations_before_the_drain() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::new(tmp.path().join("bshome"));
+    let sdk_dir = tmp.path().join("sdk-dist");
+    fs::create_dir_all(&sdk_dir)?;
+    let state = DesktopHostState::init_with_deps(
+        paths,
+        sdk_dir,
+        Arc::new(AckTestExecutor),
+        Arc::new(MockBiometricVerifier::allow()),
+    )
+    .await?;
+    let short = std::time::Duration::from_millis(200);
+
+    let none = stop_sessions_with_timeouts(&state.scheduler, &[], short, short).await;
+    assert_eq!(
+        none,
+        ExitStopReport {
+            cancelled: 0,
+            failed: 0,
+            timed_out: false
+        }
+    );
+
+    // A session that cannot be cancelled is reported, not ignored.
+    let unknown = bs_proto::SessionId::new_ulid();
+    let report = stop_sessions_with_timeouts(
+        &state.scheduler,
+        std::slice::from_ref(&unknown),
+        std::time::Duration::from_secs(3),
+        short,
+    )
+    .await;
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.cancelled, 0);
+    assert!(!report.timed_out);
+    Ok(())
 }

@@ -15,7 +15,7 @@ use crate::window_manager::{open_or_recreate_main_skin_window, show_main_window}
 use bs_plugins::{ExtensionKind, OverlayResolver};
 use bs_proto::{BotState, SessionId, SessionKind, SessionState, WorldSnapshot};
 use std::fs;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
@@ -35,17 +35,31 @@ const MENU_ID_SETTINGS: &str = "tray_settings";
 const MENU_ID_QUIT: &str = "tray_quit";
 const MENU_ID_VERSION: &str = "tray_version";
 const MENU_ID_RESTART_UPDATE: &str = "tray_restart_to_update";
+const MENU_ID_RESTART_ERROR: &str = "tray_restart_error";
 const TRAY_ID: &str = "bot-swarm-tray";
 const SKIN_SWITCH_PREFIX: &str = "skin_switch:";
-/// How long the second *Quit* click is accepted after the first one armed it.
+/// How long the second *Quit* (or *Restart to Update*) click is accepted after the first one
+/// armed it.
 const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(15);
 /// How long Quit waits for running sessions to stop.
 const QUIT_CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long cancelled turns get to stop on Quit before their agent processes are killed.
 const QUIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// Set by a first *Quit* click while tasks run; a second click before it passes quits.
-static QUIT_ARMED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+/// How the app leaves: Quit, or Restart to Update. Both ask before they stop running tasks and
+/// stop sessions the same way (review-3 U20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitKind {
+    Quit,
+    RestartToUpdate,
+}
+
+/// Set by a first *Quit* or *Restart to Update* click while tasks run; a second click on the
+/// same item before it passes goes ahead.
+static EXIT_ARMED: Mutex<Option<(ExitKind, Instant)>> = Mutex::new(None);
+
+/// Set once sessions are being stopped for an exit; later clicks do nothing.
+static EXIT_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Items the approval window lists now; kept by the approval inbox watcher.
 static PENDING_APPROVALS: AtomicUsize = AtomicUsize::new(0);
@@ -69,11 +83,27 @@ pub fn approvals_label(pending: usize) -> String {
     }
 }
 
-fn quit_armed() -> bool {
-    QUIT_ARMED_UNTIL
+fn exit_armed(kind: ExitKind) -> bool {
+    EXIT_ARMED
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .is_some_and(|until| Instant::now() < until)
+        .is_some_and(|(armed, until)| armed == kind && Instant::now() < until)
+}
+
+/// `true` when a click on an exit item only arms it: tasks run and it is not armed yet.
+pub const fn exit_needs_confirmation(running_background: usize, armed: bool) -> bool {
+    running_background > 0 && !armed
+}
+
+fn confirm_suffix(running_background: usize, armed: bool) -> String {
+    if armed && running_background > 0 {
+        format!(
+            " — click again to stop {running_background} running task{}",
+            if running_background == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    }
 }
 
 /// Sessions that are still running (not finished).
@@ -104,14 +134,10 @@ pub fn running_background_count(snapshot: &WorldSnapshot) -> usize {
 
 /// Label of the *Quit* item.
 pub fn quit_label(running_background: usize, armed: bool) -> String {
-    if armed && running_background > 0 {
-        format!(
-            "Quit Bot Swarm — click again to stop {running_background} running task{}",
-            if running_background == 1 { "" } else { "s" }
-        )
-    } else {
-        "Quit Bot Swarm".to_owned()
-    }
+    format!(
+        "Quit Bot Swarm{}",
+        confirm_suffix(running_background, armed)
+    )
 }
 
 /// Short text next to the tray icon (macOS): empty when idle.
@@ -218,8 +244,21 @@ pub fn tray_tooltip(
 }
 
 /// Label of the tray item that restarts into a newly installed build.
-pub fn restart_to_update_label(update: &PendingUpdate) -> String {
-    format!("Restart to Update ({})", update.label())
+pub fn restart_to_update_label(
+    update: &PendingUpdate,
+    running_background: usize,
+    armed: bool,
+) -> String {
+    format!(
+        "Restart to Update ({}){}",
+        update.label(),
+        confirm_suffix(running_background, armed)
+    )
+}
+
+fn restart_error(app: &AppHandle) -> Option<String> {
+    app.try_state::<LiveUpdateState>()
+        .and_then(|state| state.restart_error())
 }
 
 fn pending_update(app: &AppHandle) -> Option<PendingUpdate> {
@@ -317,9 +356,21 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
     )
     .enabled(false)
     .build(app)?;
+    let running = running_background_count(&state.world_hub.snapshot());
     let restart_item = pending_update(app)
         .map(|update| {
-            MenuItemBuilder::with_id(MENU_ID_RESTART_UPDATE, restart_to_update_label(&update))
+            MenuItemBuilder::with_id(
+                MENU_ID_RESTART_UPDATE,
+                restart_to_update_label(&update, running, exit_armed(ExitKind::RestartToUpdate)),
+            )
+            .build(app)
+        })
+        .transpose()?;
+    // A failed restart is shown where the user clicked, not only in the log.
+    let restart_error_item = restart_error(app)
+        .map(|reason| {
+            MenuItemBuilder::with_id(MENU_ID_RESTART_ERROR, format!("Update failed: {reason}"))
+                .enabled(false)
                 .build(app)
         })
         .transpose()?;
@@ -356,13 +407,18 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
     let access_item = MenuItemBuilder::with_id(MENU_ID_ACCESS, "Access & Security…").build(app)?;
     let audit_item = MenuItemBuilder::with_id(MENU_ID_AUDIT, "View Audit Log").build(app)?;
     let settings_item = MenuItemBuilder::with_id(MENU_ID_SETTINGS, "Settings…").build(app)?;
-    let running = running_background_count(&state.world_hub.snapshot());
-    let quit_item =
-        MenuItemBuilder::with_id(MENU_ID_QUIT, quit_label(running, quit_armed())).build(app)?;
+    let quit_item = MenuItemBuilder::with_id(
+        MENU_ID_QUIT,
+        quit_label(running, exit_armed(ExitKind::Quit)),
+    )
+    .build(app)?;
 
     let mut menu = MenuBuilder::new(app).item(&version_item);
     if let Some(restart_item) = &restart_item {
         menu = menu.item(restart_item);
+    }
+    if let Some(restart_error_item) = &restart_error_item {
+        menu = menu.item(restart_error_item);
     }
     let menu = menu
         .separator()
@@ -464,7 +520,11 @@ pub fn refresh_tray(app: &AppHandle) {
 
 fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
     if menu_id == MENU_ID_RESTART_UPDATE {
-        live_update::restart_to_update(app);
+        request_exit(app, ExitKind::RestartToUpdate);
+        return;
+    }
+    if menu_id == MENU_ID_QUIT {
+        request_exit(app, ExitKind::Quit);
         return;
     }
 
@@ -552,40 +612,145 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
 
     if menu_id == MENU_ID_SETTINGS {
         let _ = open_or_focus_settings_window(app);
+    }
+}
+
+/// Quit or Restart to Update (review-3 U20).
+///
+/// While tasks run, the first click only arms the item and says what it would stop. A restart
+/// first starts the relaunch helper: when that fails, nothing is stopped and the tray shows the
+/// reason. Then every running session is cancelled, the drain stops the turns, and the app
+/// exits only after that.
+fn request_exit(app: &AppHandle, kind: ExitKind) {
+    if EXIT_STARTED.load(Ordering::SeqCst) {
         return;
     }
-
-    if menu_id == MENU_ID_QUIT {
-        let snapshot = state.world_hub.snapshot();
-        if running_background_count(&snapshot) > 0 && !quit_armed() {
-            // Tasks are running: the first click only arms Quit and says what it would stop.
-            *QUIT_ARMED_UNTIL.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some(Instant::now() + QUIT_CONFIRM_WINDOW);
-            refresh_tray(app);
-            let app_handle = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(QUIT_CONFIRM_WINDOW).await;
-                refresh_tray(&app_handle);
-            });
-            return;
-        }
-        // Stop every running session so it is recorded as cancelled, not interrupted.
-        let sessions = active_sessions(&snapshot);
+    let state = app.state::<DesktopHostState>();
+    let snapshot = state.world_hub.snapshot();
+    if exit_needs_confirmation(running_background_count(&snapshot), exit_armed(kind)) {
+        *EXIT_ARMED.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((kind, Instant::now() + QUIT_CONFIRM_WINDOW));
+        refresh_tray(app);
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            let host = app_handle.state::<DesktopHostState>();
-            let cancels = sessions
-                .iter()
-                .map(|(id, _)| host.scheduler.cancel_session(id));
-            let _ =
-                tokio::time::timeout(QUIT_CANCEL_TIMEOUT, futures_util::future::join_all(cancels))
-                    .await;
-            // Running turns get a bounded time to stop; then every agent process group still
-            // alive is killed, so no agent outlives the app.
-            bs_runtime::shutdown_agents(&host.scheduler, QUIT_DRAIN_TIMEOUT).await;
-            app_handle.exit(0);
+            tokio::time::sleep(QUIT_CONFIRM_WINDOW).await;
+            refresh_tray(&app_handle);
         });
+        return;
     }
+    *EXIT_ARMED.lock().unwrap_or_else(|p| p.into_inner()) = None;
+
+    if kind == ExitKind::RestartToUpdate {
+        match live_update::prepare_restart(app) {
+            Ok(Some(_)) => {}
+            // `current` points to this build again: nothing to restart into.
+            Ok(None) => return,
+            Err(reason) => {
+                tracing::warn!(%reason, "restart to update failed; nothing was stopped");
+                refresh_tray(app);
+                return;
+            }
+        }
+    }
+
+    if EXIT_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let sessions: Vec<SessionId> = active_sessions(&snapshot)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let host = app_handle.state::<DesktopHostState>();
+        stop_sessions_for_exit(&host.scheduler, &sessions).await;
+        app_handle.exit(0);
+    });
+}
+
+/// How the cancellation of running sessions ended before an exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitStopReport {
+    /// Sessions whose cancellation finished.
+    pub cancelled: usize,
+    /// Sessions whose cancellation returned an error or did not finish.
+    pub failed: usize,
+    /// `true` when the cancellations did not all finish within the cancel timeout.
+    pub timed_out: bool,
+}
+
+/// Stops `sessions` so they are recorded as cancelled, not interrupted, then drains the
+/// scheduler and kills every agent process group that is still alive.
+///
+/// The cancellations get [`QUIT_CANCEL_TIMEOUT`]. When they need longer, they are not dropped:
+/// they keep running alongside the drain (bounded by [`QUIT_DRAIN_TIMEOUT`]), and the timeout is
+/// logged with the sessions it concerns.
+pub async fn stop_sessions_for_exit(
+    scheduler: &bs_core::SessionScheduler,
+    sessions: &[SessionId],
+) -> ExitStopReport {
+    stop_sessions_with_timeouts(scheduler, sessions, QUIT_CANCEL_TIMEOUT, QUIT_DRAIN_TIMEOUT).await
+}
+
+/// [`stop_sessions_for_exit`] with explicit timeouts.
+pub async fn stop_sessions_with_timeouts(
+    scheduler: &bs_core::SessionScheduler,
+    sessions: &[SessionId],
+    cancel_timeout: Duration,
+    drain_timeout: Duration,
+) -> ExitStopReport {
+    fn count<E>(results: &[std::result::Result<(), E>]) -> (usize, usize) {
+        let failed = results.iter().filter(|r| r.is_err()).count();
+        (results.len() - failed, failed)
+    }
+    let mut cancels = Box::pin(futures_util::future::join_all(
+        sessions.iter().map(|id| scheduler.cancel_session(id)),
+    ));
+    let report = match tokio::time::timeout(cancel_timeout, &mut cancels).await {
+        Ok(results) => {
+            let (cancelled, failed) = count(&results);
+            bs_runtime::shutdown_agents(scheduler, drain_timeout).await;
+            ExitStopReport {
+                cancelled,
+                failed,
+                timed_out: false,
+            }
+        }
+        Err(_) => {
+            tracing::warn!(
+                sessions = sessions.len(),
+                "sessions did not finish cancelling in time; they keep going while the drain runs"
+            );
+            let drain = bs_runtime::shutdown_agents(scheduler, drain_timeout);
+            tokio::pin!(drain);
+            tokio::select! {
+                results = &mut cancels => {
+                    drain.await;
+                    let (cancelled, failed) = count(&results);
+                    ExitStopReport { cancelled, failed, timed_out: true }
+                }
+                () = &mut drain => ExitStopReport {
+                    cancelled: 0,
+                    failed: sessions.len(),
+                    timed_out: true,
+                },
+            }
+        }
+    };
+    if report.failed > 0 {
+        tracing::warn!(
+            failed = report.failed,
+            timed_out = report.timed_out,
+            "some sessions could not be recorded as cancelled before the exit"
+        );
+    }
+    tracing::info!(
+        cancelled = report.cancelled,
+        failed = report.failed,
+        timed_out = report.timed_out,
+        "sessions stopped for exit"
+    );
+    report
 }
 
 fn open_or_focus_audit_window(app: &AppHandle) -> Result<()> {
@@ -723,8 +888,16 @@ mod tests {
             "Bot Swarm — Needs Attention — 2 approvals waiting"
         );
         assert_eq!(
-            restart_to_update_label(&update),
+            restart_to_update_label(&update, 0, false),
             "Restart to Update (0.1.0+abc1234, 2026-12-01 17:51 UTC)"
         );
+        // Restart asks before it stops running tasks, like Quit (review-3 U20).
+        assert_eq!(
+            restart_to_update_label(&update, 2, true),
+            "Restart to Update (0.1.0+abc1234, 2026-12-01 17:51 UTC) — click again to stop 2 running tasks"
+        );
+        assert!(exit_needs_confirmation(1, false));
+        assert!(!exit_needs_confirmation(1, true));
+        assert!(!exit_needs_confirmation(0, false));
     }
 }

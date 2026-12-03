@@ -243,6 +243,8 @@ pub fn check_for_update(layout: &InstallLayout) -> Option<PendingUpdate> {
 pub struct LiveUpdateState {
     layout: Option<InstallLayout>,
     pending: Mutex<Option<PendingUpdate>>,
+    /// Why the last *Restart to Update* could not start; the tray shows it.
+    restart_error: Mutex<Option<String>>,
 }
 
 impl LiveUpdateState {
@@ -250,7 +252,24 @@ impl LiveUpdateState {
         Self {
             layout,
             pending: Mutex::new(None),
+            restart_error: Mutex::new(None),
         }
+    }
+
+    /// Why the last *Restart to Update* failed, until the next attempt or a new build.
+    pub fn restart_error(&self) -> Option<String> {
+        self.restart_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Records (or clears) the reason the last restart failed.
+    pub fn set_restart_error(&self, error: Option<String>) {
+        *self
+            .restart_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = error;
     }
 
     /// Install layout, or `None` when live update is disabled.
@@ -273,6 +292,8 @@ impl LiveUpdateState {
             return false;
         }
         *guard = next;
+        // A new build gets a fresh attempt.
+        self.set_restart_error(None);
         true
     }
 }
@@ -347,21 +368,25 @@ fn poll_once(app: &AppHandle, layout: &InstallLayout) {
     }
 }
 
-/// Relaunches into the build `current` points to now, then exits this process.
+/// First step of *Restart to Update*: starts the helper that opens the build `current` points
+/// to once this process has exited. The caller then stops the running sessions and exits, as
+/// Quit does (review-3 U20).
 ///
-/// Re-reads `current` first, so the newest install wins. Does nothing when `current` points to
-/// this build or the helper cannot be started.
-pub fn restart_to_update(app: &AppHandle) {
+/// Re-reads `current` first, so the newest install wins. Returns `Ok(None)` when `current`
+/// points to this build again (the tray drops the item), and `Err` with a reason for the user
+/// when the helper cannot start; the reason is also kept for the tray. Nothing is stopped in
+/// either case.
+pub fn prepare_restart(app: &AppHandle) -> std::result::Result<Option<PendingUpdate>, String> {
     let state = app.state::<LiveUpdateState>();
     let Some(layout) = state.layout() else {
-        return;
+        return Err("live update is not available for this install".to_owned());
     };
     let Some(update) = check_for_update(layout) else {
         tracing::info!("restart to update requested, but no other build is current");
         if state.replace_pending(None) {
             crate::tray::refresh_tray(app);
         }
-        return;
+        return Ok(None);
     };
 
     match spawn_relaunch_helper(Path::new(MACOS_OPEN), &update.app_path, std::process::id()) {
@@ -369,11 +394,17 @@ pub fn restart_to_update(app: &AppHandle) {
             tracing::info!(
                 new_build = %update.build_id,
                 app_path = %update.app_path.display(),
-                "restarting to update"
+                "relaunch helper started; stopping sessions before the restart"
             );
-            app.exit(0);
+            state.set_restart_error(None);
+            Ok(Some(update))
         }
-        Err(err) => tracing::warn!(error = %err, "failed to start relaunch helper"),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to start relaunch helper");
+            let reason = format!("could not start {}: {err}", update.label());
+            state.set_restart_error(Some(reason.clone()));
+            Err(reason)
+        }
     }
 }
 
@@ -588,6 +619,18 @@ mod tests {
         assert_eq!(layout.running_build(), OLD);
         point_current(&root, NEW);
         assert_eq!(check_for_update(&layout).unwrap().build_id, NEW);
+    }
+
+    #[test]
+    fn a_new_build_clears_the_restart_error() {
+        let state = LiveUpdateState::new(None);
+        state.set_restart_error(Some("could not start".to_owned()));
+        assert_eq!(state.restart_error().as_deref(), Some("could not start"));
+        assert!(state.replace_pending(Some(PendingUpdate {
+            build_id: NEW.to_owned(),
+            app_path: PathBuf::from("/x/Bot Swarm.app"),
+        })));
+        assert_eq!(state.restart_error(), None);
     }
 
     #[test]
