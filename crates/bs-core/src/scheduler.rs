@@ -340,6 +340,8 @@ pub enum ChatTurnOrigin {
         trigger_msg_id: String,
         bot_id: BotId,
     },
+    /// A spawned task reported back ([`TaskCallbackEvent`], review-3 R7).
+    TaskCallback { task_session_id: SessionId },
 }
 
 impl ChatTurnOrigin {
@@ -347,6 +349,7 @@ impl ChatTurnOrigin {
         match self {
             Self::User => "user",
             Self::GroupWake { .. } => "group_wake",
+            Self::TaskCallback { .. } => "task_callback",
         }
     }
 }
@@ -423,7 +426,6 @@ pub struct SessionScheduler {
     db: StorageDb,
     world_hub: Arc<WorldHub>,
     policy_gate: Arc<dyn PolicyGate>,
-    executor: Arc<dyn SessionExecutor>,
     worktree_manager: Arc<WorktreeManager>,
     bots: BotRegistry,
     projects: ProjectRegistry,
@@ -497,7 +499,7 @@ impl SessionScheduler {
             node_id: node_id.clone(),
             db: db.clone(),
             world_hub: Arc::clone(&world_hub),
-            executor: Arc::clone(&executor),
+            executor,
             prompts: prompts.clone(),
             active_sessions: Arc::clone(&active_sessions),
             workers: Mutex::new(HashMap::new()),
@@ -510,7 +512,6 @@ impl SessionScheduler {
             db,
             world_hub,
             policy_gate,
-            executor,
             worktree_manager,
             bots,
             projects,
@@ -1379,6 +1380,8 @@ impl SessionScheduler {
     ///
     /// Call once at host startup, after Bots and Projects are registered.
     pub async fn recover_interrupted_sessions(&self) -> Result<RecoveryReport> {
+        // Taken first: failing a task below queues callback turns that must not be replayed.
+        let queued_chat_turns = self.db.sessions().list_pending_chat_turns().await?;
         let sessions = self.db.sessions().list_sessions(None, None).await?;
         let mut report = RecoveryReport::default();
 
@@ -1422,7 +1425,7 @@ impl SessionScheduler {
             }
         }
 
-        report.replayed_chat_turns = self.replay_queued_chat_turns().await?;
+        report.replayed_chat_turns = self.replay_queued_chat_turns(queued_chat_turns).await?;
 
         if !report.requeued.is_empty()
             || !report.failed.is_empty()
@@ -1442,9 +1445,12 @@ impl SessionScheduler {
     /// (its session was failed above), so it is dropped; turns still waiting are put back on
     /// their session's FIFO in order. Group chat wakes stay persisted for the router, which
     /// posts their answers.
-    async fn replay_queued_chat_turns(&self) -> Result<usize> {
+    async fn replay_queued_chat_turns(
+        &self,
+        queued: Vec<bs_storage::PendingChatTurnRecord>,
+    ) -> Result<usize> {
         let mut replayed = 0;
-        for turn in self.db.sessions().list_pending_chat_turns().await? {
+        for turn in queued {
             if turn.started_at_ms.is_some() {
                 self.db.sessions().delete_pending_chat_turn(turn.id).await?;
                 continue;
@@ -1616,8 +1622,7 @@ impl SessionScheduler {
         SessionEventSink::new(Arc::clone(&self.world_hub), record.session_id.clone())
             .turn_finished(SessionState::Failed, INTERRUPTED_BY_RESTART);
         deliver_task_callback(
-            &self.db,
-            &self.world_hub,
+            &self.chat,
             &self.callback_tx,
             &record,
             SessionState::Failed,
@@ -1798,10 +1803,7 @@ impl SessionScheduler {
         let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueuedBackgroundJob>();
 
         let sem_clone = Arc::clone(&semaphore);
-        let node_id = self.node_id.clone();
-        let db = self.db.clone();
-        let world_hub = Arc::clone(&self.world_hub);
-        let executor = Arc::clone(&self.executor);
+        let chat = Arc::clone(&self.chat);
         let active_sessions = Arc::clone(&self.active_sessions);
         let callback_tx = self.callback_tx.clone();
         let limits = self.turn_limits.clone();
@@ -1842,10 +1844,7 @@ impl SessionScheduler {
                     continue;
                 }
 
-                let node_c = node_id.clone();
-                let db_c = db.clone();
-                let hub_c = Arc::clone(&world_hub);
-                let exec_c = Arc::clone(&executor);
+                let chat_c = Arc::clone(&chat);
                 let active_c = Arc::clone(&active_sessions);
                 let cb_tx = callback_tx.clone();
                 let limits_c = limits.clone();
@@ -1853,8 +1852,7 @@ impl SessionScheduler {
                 tokio::spawn(async move {
                     let _permit = permit;
                     let sid = job.session_id.clone();
-                    execute_background_job(node_c, db_c, hub_c, exec_c, cb_tx, job, &limits_c)
-                        .await;
+                    execute_background_job(&chat_c, cb_tx, job, &limits_c).await;
                     let mut active = active_c
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2358,14 +2356,15 @@ async fn execute_turn_bounded(
 }
 
 async fn execute_background_job(
-    node_id: NodeId,
-    db: StorageDb,
-    world_hub: Arc<WorldHub>,
-    executor: Arc<dyn SessionExecutor>,
+    chat: &Arc<ChatLane>,
     callback_tx: broadcast::Sender<(SessionId, TaskCallbackEvent)>,
     mut job: QueuedBackgroundJob,
     limits: &TurnLimits,
 ) {
+    let node_id = chat.node_id.clone();
+    let db = chat.db.clone();
+    let world_hub = Arc::clone(&chat.world_hub);
+    let executor = Arc::clone(&chat.executor);
     let start_now = now_ms_i64();
     // Conditional: a session cancelled while it waited for a slot does not start.
     let started = db
@@ -2477,8 +2476,7 @@ async fn execute_background_job(
     ));
 
     deliver_task_callback(
-        &db,
-        &world_hub,
+        chat,
         &callback_tx,
         &job.record,
         final_state,
@@ -2489,10 +2487,11 @@ async fn execute_background_job(
 }
 
 /// Injects a [`TaskCallbackEvent`] into the origin chat session (if any) when a background
-/// session reached `Completed`, `Failed`, or `WaitingInput`.
+/// session reached `Completed`, `Failed`, or `WaitingInput`: the event is persisted in the
+/// origin session, and a marked chat turn is queued there so the spawning Bot learns the
+/// outcome and can tell the user (`FR-S2`, review-3 R7).
 async fn deliver_task_callback(
-    db: &StorageDb,
-    world_hub: &WorldHub,
+    chat: &Arc<ChatLane>,
     callback_tx: &broadcast::Sender<(SessionId, TaskCallbackEvent)>,
     record: &SessionRecord,
     final_state: SessionState,
@@ -2515,23 +2514,32 @@ async fn deliver_task_callback(
         summary: summary.clone(),
         worktree_branch: record.worktree_branch.clone(),
     };
+    let prompt = task_callback_prompt(&callback);
 
-    if let Ok(payload) = serde_json::to_value(&callback) {
-        let _ = db
+    if let Ok(mut payload) = serde_json::to_value(&callback) {
+        // `text` is what the chat history shows the model for this event.
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("text".to_owned(), serde_json::Value::String(prompt.clone()));
+        }
+        let _ = chat
+            .db
             .sessions()
             .append_session_event(&NewSessionEvent {
                 session_id: origin_id.clone(),
                 seq: None,
-                role: "system_task_callback".to_owned(),
+                role: TASK_CALLBACK_EVENT_ROLE.to_owned(),
                 payload,
                 created_at_ms: now,
             })
             .await;
     }
+    if let Err(err) = queue_task_callback_turn(chat, &origin_id, &callback, prompt, now).await {
+        tracing::warn!(origin = %origin_id, task = %record.session_id, error = %err, "cannot queue the task callback turn");
+    }
 
     let _ = callback_tx.send((origin_id.clone(), callback));
 
-    world_hub.emit_flow(FlowEdge {
+    chat.world_hub.emit_flow(FlowEdge {
         id: format!("flow_{}", ulid::Ulid::new().to_string().to_lowercase()),
         timestamp_ms: now.max(0) as u64,
         from_id: record.session_id.to_string(),
@@ -2539,6 +2547,77 @@ async fn deliver_task_callback(
         kind: FlowKind::TaskCallback,
         summary,
     });
+}
+
+/// Queues the callback turn on the origin chat session (persisted first, so a restart
+/// replays it).
+async fn queue_task_callback_turn(
+    chat: &Arc<ChatLane>,
+    origin_id: &SessionId,
+    callback: &TaskCallbackEvent,
+    prompt: String,
+    now: i64,
+) -> Result<()> {
+    let Some(origin) = chat.db.sessions().get_session(origin_id).await? else {
+        return Ok(());
+    };
+    if origin.kind != SessionKind::Chat {
+        return Ok(());
+    }
+    let turn_origin = ChatTurnOrigin::TaskCallback {
+        task_session_id: callback.task_session_id.clone(),
+    };
+    let origin_json = serde_json::to_value(&turn_origin)?;
+    let pending_id = chat
+        .db
+        .sessions()
+        .insert_pending_chat_turn(
+            origin_id,
+            &prompt,
+            turn_origin.as_str(),
+            Some(&origin_json),
+            now,
+        )
+        .await?;
+    chat.dispatch(
+        &origin,
+        ChatTurn {
+            pending_id,
+            epoch: 0,
+            input_prompt: prompt,
+            done_tx: None,
+        },
+    )
+}
+
+/// Session event role of a persisted [`TaskCallbackEvent`] in the origin chat session.
+pub const TASK_CALLBACK_EVENT_ROLE: &str = "system_task_callback";
+
+/// The marked chat message a [`TaskCallbackEvent`] becomes in the origin chat session: the
+/// prompt of the callback turn and the history entry of the event.
+pub fn task_callback_prompt(callback: &TaskCallbackEvent) -> String {
+    let outcome = match callback.status {
+        SessionState::Completed => "finished",
+        SessionState::Failed => "failed",
+        SessionState::WaitingInput => "is waiting for input",
+        _ => "changed state",
+    };
+    let mut lines = vec![format!(
+        "[Task callback] Your task `{}` (session `{}`) {outcome}.",
+        callback.title, callback.task_session_id
+    )];
+    if !callback.summary.trim().is_empty() {
+        lines.push(format!("Summary: {}", callback.summary.trim()));
+    }
+    if let Some(branch) = &callback.worktree_branch {
+        lines.push(format!("Branch: `{branch}`"));
+    }
+    lines.push(
+        "This message is from Bot Swarm, not from the user. Tell the user the outcome and \
+         what comes next, if anything."
+            .to_owned(),
+    );
+    lines.join("\n")
 }
 
 /// One-paragraph summary of a Project's context manifest (name and mounts).
@@ -3050,6 +3129,84 @@ mod tests {
                 && f.from_id == task_id.to_string()
                 && f.to_id == chat_id.to_string()
         }));
+
+        // R7: the callback became a marked chat turn, so the chat Bot answered it.
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let answered = db
+                .sessions()
+                .list_session_events(&chat_id, None, None)
+                .await?
+                .into_iter()
+                .filter(|e| e.role == "assistant")
+                .filter_map(|e| e.payload["text"].as_str().map(ToOwned::to_owned))
+                .any(|text| {
+                    text.starts_with("chat-reply: [Task callback] Your task `Fix tax rounding`")
+                        && text.contains("finished")
+                        && text.contains("Branch: `bs/main/fix-tax-rounding-")
+                });
+            if answered {
+                break;
+            }
+            assert!(Instant::now() < wait_until, "callback turn did not run");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
+    /// R7: a task failed by restart recovery reports back to its chat exactly once.
+    #[tokio::test]
+    async fn recovery_callback_turn_runs_once() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            hub,
+            Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+            Arc::new(ControlledMockExecutor::new()) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        );
+        let chat_id = scheduler
+            .start_chat_session(None, None, None, "DM".to_owned(), None)
+            .await?;
+        let task_id = SessionId::new_ulid();
+        db.sessions()
+            .upsert_session(&SessionRecord {
+                session_id: task_id.clone(),
+                project_id: None,
+                bot_id: None,
+                kind: SessionKind::Task,
+                channel_key: None,
+                origin_session_id: Some(chat_id.clone()),
+                title: "Orphan".to_owned(),
+                state: SessionState::Thinking,
+                worktree_path: None,
+                worktree_branch: None,
+                trigger_provenance: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            })
+            .await?;
+
+        let report = scheduler.recover_interrupted_sessions().await?;
+        assert_eq!(report.failed, vec![task_id]);
+        assert_eq!(report.replayed_chat_turns, 0);
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while !db.sessions().list_pending_chat_turns().await?.is_empty() {
+            assert!(Instant::now() < wait_until, "callback turn did not finish");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let replies = db
+            .sessions()
+            .list_session_events(&chat_id, None, None)
+            .await?
+            .into_iter()
+            .filter(|e| e.role == "assistant")
+            .count();
+        assert_eq!(replies, 1);
         Ok(())
     }
 

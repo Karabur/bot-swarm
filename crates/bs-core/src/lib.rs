@@ -40,6 +40,7 @@ pub use policy_gate::{enforce_policy, AllowAllV1PolicyGate, RuleMockPolicyGate};
 pub use prompt_builder::{
     PromptBuilder, PromptContext, SiblingBotInfo, PROJECT_STATE_HYGIENE_RULE,
 };
+pub use scheduler::{task_callback_prompt, TASK_CALLBACK_EVENT_ROLE};
 pub use scheduler::{
     BackgroundSessionRequest, BoxFuture, CancellationToken, ChatTurnOrigin, PendingGroupWake,
     RecoveryReport, RegisteredBotInfo, RegisteredProject, ResumeClaim, SessionExecutor,

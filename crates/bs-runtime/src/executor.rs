@@ -1078,6 +1078,11 @@ async fn load_chat_history(shared: &RuntimeShared, ctx: &SessionTurnContext) -> 
                         content: text,
                     })
                 }
+                // A task this chat spawned reported back (review-3 R7).
+                bs_core::TASK_CALLBACK_EVENT_ROLE => Some(ChatMessage {
+                    role: ChatRole::User,
+                    content: text,
+                }),
                 // The user approved or rejected a change this session asked for.
                 "system"
                     if ev.payload.get("event").and_then(|v| v.as_str())
@@ -1092,7 +1097,8 @@ async fn load_chat_history(shared: &RuntimeShared, ctx: &SessionTurnContext) -> 
             }
         })
         .collect();
-    // The scheduler persisted the current prompt before running the turn.
+    // The scheduler persisted the current prompt (a user message or a task callback) before
+    // running the turn.
     if history
         .last()
         .is_some_and(|m| m.role == ChatRole::User && m.content == ctx.input_prompt)
