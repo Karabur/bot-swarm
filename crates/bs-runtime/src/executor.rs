@@ -291,6 +291,21 @@ impl RuntimeShared {
 /// A user-visible reason the turn cannot run (becomes a `Failed` result, never an `Err`).
 pub(crate) struct Blocked(pub(crate) String);
 
+/// The output scrubber for a turn. Refuses the turn when the scrubber misses a stored secret
+/// that could not be read (review-3 S-M13): the agent's output would not be redacted for it.
+pub(crate) fn turn_scrubber(
+    shared: &RuntimeShared,
+) -> std::result::Result<Arc<SecretScrubber>, Blocked> {
+    let scrubber = (shared.scrubber)();
+    match scrubber.incomplete() {
+        Some(reason) => Err(Blocked(format!(
+            "Agent run refused: {reason}. Unlock the vault or Keychain (or remove the secret) \
+             and try again."
+        ))),
+        None => Ok(scrubber),
+    }
+}
+
 async fn run_turn(
     shared: Arc<RuntimeShared>,
     ctx: SessionTurnContext,
@@ -609,6 +624,8 @@ async fn plan_turn(
         .or_else(|| bot.as_ref().map(|b| b.manifest.harness.clone()))
         .unwrap_or_else(|| shared.config.default_harness.clone());
     let harness = normalize_harness(&raw_harness)?;
+    // Before anything runs: every stored secret must be redactable from the output.
+    turn_scrubber(shared)?;
 
     let bot_workspace = bot
         .as_ref()
@@ -944,7 +961,7 @@ async fn plan_cli(
             cli_config,
             Arc::clone(&shared.policy_gate),
             sandbox,
-            (shared.scrubber)(),
+            turn_scrubber(shared)?,
         );
         if let Some(cred) = credential.as_ref().filter(|c| !c.scrub.is_empty()) {
             let extra = SecretScrubber::from_secrets(cred.scrub.iter().map(|(n, v)| (n, v)))
@@ -1095,7 +1112,7 @@ async fn plan_api(
         Arc::clone(&api.http_client),
         Arc::clone(&shared.policy_gate),
         sandbox,
-        (shared.scrubber)(),
+        turn_scrubber(shared)?,
         shared.mcp_backend(),
     )
     // `subagent.*` tool calls go straight to the node's subagent manager (`T3.5`).

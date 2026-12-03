@@ -19,7 +19,9 @@
 //! `workflow.run` MCP tool, and later triggers).
 
 use crate::config::{binary_readable_paths, dedup_paths, denied_paths_for_bot, find_executable};
-use crate::executor::{load_bot, resolve_workspace_root, Blocked, HarnessSessionExecutor};
+use crate::executor::{
+    load_bot, resolve_workspace_root, turn_scrubber, Blocked, HarnessSessionExecutor,
+};
 use crate::runtime::RuntimeShared;
 use bs_core::{
     BackgroundSessionRequest, BoxFuture, CancellationToken, CoreError, SessionEventSink,
@@ -560,6 +562,8 @@ impl WorkflowSessionExecutor {
             subagent_id: None,
         };
 
+        // Exec steps' output is scrubbed: refuse the run if a stored secret could not be read.
+        turn_scrubber(shared).map_err(|Blocked(reason)| Prepared::Blocked(reason))?;
         let sandbox = step_sandbox(
             shared,
             &principal,

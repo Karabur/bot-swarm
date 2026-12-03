@@ -83,6 +83,11 @@ mod inner {
             Ok(names.into_iter().collect())
         }
 
+        /// Always `false`: the login Keychain has no lock state this store can rely on. It is
+        /// unlocked with the user's session, and while it is locked macOS asks the user (or a
+        /// read fails) instead of the store refusing up front. A read that fails is what
+        /// counts: [`crate::TrackedSecretStore`] then marks its scrubber incomplete and agent
+        /// turns refuse to start, so this value can never make redaction weaker.
         fn is_locked(&self) -> bool {
             false
         }

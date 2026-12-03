@@ -61,8 +61,15 @@ impl TrackedSecretStore {
 
     /// The scrubber for all secrets in the store. Built again only after a change.
     ///
-    /// A secret that cannot be read is left out (and logged); the others are still scrubbed.
-    /// While the store is locked, the scrubber is empty.
+    /// Fails closed (S-M13): when a secret the store lists cannot be read, or the names cannot
+    /// be listed, the scrubber still redacts what it could read but is marked
+    /// [`SecretScrubber::incomplete`], and an agent turn refuses to start with it. Such a
+    /// scrubber is not cached, so the next call tries again.
+    ///
+    /// While the store is locked its values cannot be read. The scrubber built while it was
+    /// last unlocked stays in use, so secrets this process has read stay redacted. A store that
+    /// was never unlocked in this process gives an empty scrubber: none of its secrets was
+    /// handed out yet.
     pub fn scrubber(&self) -> Arc<SecretScrubber> {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         let generation = self.generation.load(Ordering::SeqCst);
@@ -73,11 +80,20 @@ impl TrackedSecretStore {
         {
             return Arc::clone(&cached.scrubber);
         }
-        let scrubber = Arc::new(if locked {
-            SecretScrubber::empty()
+        let scrubber = if locked {
+            // The cached scrubber is the one built while unlocked (or a copy of it).
+            match cache.as_ref() {
+                Some(last) => Arc::clone(&last.scrubber),
+                None => Arc::new(SecretScrubber::empty()),
+            }
         } else {
-            build_scrubber(self.inner.as_ref())
-        });
+            let built = Arc::new(build_scrubber(self.inner.as_ref()));
+            if built.incomplete().is_some() {
+                // Not cached: the next call reads the store again.
+                return built;
+            }
+            built
+        };
         *cache = Some(CachedScrubber {
             generation,
             locked,
@@ -87,27 +103,46 @@ impl TrackedSecretStore {
     }
 }
 
+/// Builds the scrubber for every secret in `store`. A secret that cannot be read marks the
+/// result incomplete (a secret deleted since the listing does not).
 fn build_scrubber(store: &dyn SecretStore) -> SecretScrubber {
     let names = match store.list_secret_names() {
         Ok(names) => names,
         Err(err) => {
             tracing::warn!(error = %err, "could not list secrets for output scrubbing");
-            return SecretScrubber::empty();
+            return SecretScrubber::empty()
+                .with_incomplete(format!("the stored secrets could not be listed: {err}"));
         }
     };
     let mut entries: Vec<(String, Zeroizing<String>)> = Vec::with_capacity(names.len());
+    let mut unreadable: Vec<String> = Vec::new();
     for name in names {
         match store.get_secret(&name) {
             Ok(value) => entries.push((name, value)),
+            Err(VaultError::SecretNotFound(_)) => {}
             Err(err) => {
                 tracing::warn!(secret = %name, error = %err, "could not read a secret for output scrubbing");
+                unreadable.push(name);
             }
         }
     }
-    SecretScrubber::from_secrets(entries).unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "could not build the output scrubber");
-        SecretScrubber::empty()
-    })
+    let scrubber = match SecretScrubber::from_secrets(entries) {
+        Ok(scrubber) => scrubber,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not build the output scrubber");
+            return SecretScrubber::empty()
+                .with_incomplete(format!("the output scrubber could not be built: {err}"));
+        }
+    };
+    if unreadable.is_empty() {
+        scrubber
+    } else {
+        scrubber.with_incomplete(format!(
+            "the stored secret(s) {} could not be read, so they could not be redacted from \
+             agent output",
+            unreadable.join(", ")
+        ))
+    }
 }
 
 impl ScrubberSource for TrackedSecretStore {
@@ -167,11 +202,13 @@ mod tests {
         let first = store.scrubber();
         assert!(Arc::ptr_eq(&first, &store.scrubber()));
 
+        // Locked: the values cannot be read, but what was read stays redacted.
         inner.set_locked(true);
         assert_eq!(
             store.scrubber().scrub_str("tok_abcdef1234"),
-            "tok_abcdef1234"
+            "<REDACTED:api>"
         );
+        assert_eq!(store.scrubber().incomplete(), None);
         inner.set_locked(false);
         assert_eq!(
             store.current().scrub_str("tok_abcdef1234"),
@@ -183,6 +220,56 @@ mod tests {
             store.scrubber().scrub_str("tok_abcdef1234"),
             "tok_abcdef1234"
         );
+        Ok(())
+    }
+
+    /// A store whose `get_secret` fails for one name (a Keychain item the app may not read).
+    struct OneUnreadable {
+        inner: InMemorySecretStore,
+        broken: &'static str,
+    }
+
+    impl SecretStore for OneUnreadable {
+        fn put_secret(&self, name: &str, value: Zeroizing<String>) -> Result<(), VaultError> {
+            self.inner.put_secret(name, value)
+        }
+        fn get_secret(&self, name: &str) -> Result<Zeroizing<String>, VaultError> {
+            if name == self.broken {
+                return Err(VaultError::Backend("access denied".to_owned()));
+            }
+            self.inner.get_secret(name)
+        }
+        fn delete_secret(&self, name: &str) -> Result<(), VaultError> {
+            self.inner.delete_secret(name)
+        }
+        fn list_secret_names(&self) -> Result<Vec<String>, VaultError> {
+            self.inner.list_secret_names()
+        }
+        fn is_locked(&self) -> bool {
+            false
+        }
+    }
+
+    /// Review-3 S-M13: a secret that cannot be read is not silently dropped. The scrubber
+    /// says it is incomplete (and a turn refuses it), and it is not cached.
+    #[test]
+    fn an_unreadable_secret_marks_the_scrubber_incomplete() -> Result<()> {
+        let backing = OneUnreadable {
+            inner: InMemorySecretStore::new(),
+            broken: "locked_item",
+        };
+        backing.put_secret("api", Zeroizing::new("tok_abcdef1234".to_owned()))?;
+        backing.put_secret("locked_item", Zeroizing::new("hidden_value_77".to_owned()))?;
+        let store = TrackedSecretStore::new(Arc::new(backing) as Arc<dyn SecretStore>);
+
+        let scrubber = store.scrubber();
+        let reason = scrubber.incomplete().unwrap_or_default().to_owned();
+        assert!(reason.contains("locked_item"), "{reason}");
+        assert!(!reason.contains("hidden_value_77"), "{reason}");
+        // What could be read is still redacted.
+        assert_eq!(scrubber.scrub_str("tok_abcdef1234"), "<REDACTED:api>");
+        // Not cached: the store is read again on the next call.
+        assert!(!Arc::ptr_eq(&scrubber, &store.scrubber()));
         Ok(())
     }
 

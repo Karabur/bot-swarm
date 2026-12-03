@@ -20,7 +20,7 @@ use bs_proto::{
 use bs_runtime::providers::SECRET_CLAUDE_OAUTH;
 use bs_runtime::{
     AgentRuntime, ProviderAuth, ProviderAuthConfig, RuntimeConfig, RuntimeDeps, SandboxChoice,
-    HARNESS_SESSION_EVENT_ROLE,
+    ScrubberProvider, HARNESS_SESSION_EVENT_ROLE,
 };
 use bs_sandbox::DirectUnsandboxedTestRunner;
 use bs_storage::{
@@ -107,6 +107,8 @@ struct EnvOptions {
     claude_token: Option<String>,
     /// Build the runtime without provider sign-in at all.
     no_providers: bool,
+    /// Output scrubber of the runtime (default: an empty, complete one).
+    scrubber: Option<ScrubberProvider>,
 }
 
 impl Default for EnvOptions {
@@ -120,6 +122,7 @@ impl Default for EnvOptions {
             tmp_in: None,
             claude_token: Some(TEST_TOKEN.to_owned()),
             no_providers: false,
+            scrubber: None,
         }
     }
 }
@@ -198,7 +201,10 @@ async fn start_env_with_db(
             db: db.clone(),
             world_hub: Arc::clone(&world_hub),
             policy_gate: Arc::clone(&policy_gate),
-            scrubber: Arc::new(|| Arc::new(SecretScrubber::empty())),
+            scrubber: opts
+                .scrubber
+                .clone()
+                .unwrap_or_else(|| Arc::new(|| Arc::new(SecretScrubber::empty()))),
             sandbox: opts.sandbox,
             api: None,
             runner_override: opts.runner,
@@ -805,6 +811,40 @@ async fn missing_kernel_sandbox_fails_closed() -> Result<()> {
     );
     assert!(result.output_text.contains("sandbox-exec not found"));
     assert!(env.runtime.sandbox_status().is_err());
+    Ok(())
+}
+
+/// Review-3 S-M13: when a stored secret could not be read, the output scrubber cannot redact
+/// it, so the turn is refused instead of running with partial redaction.
+#[tokio::test]
+async fn unreadable_secret_refuses_the_turn() -> Result<()> {
+    let runner = ScriptedRunner::new(Box::new(|_req, _tx, _cancel| {
+        Box::pin(async {
+            Err(HarnessError::ToolExecution(
+                "the harness must not run".to_owned(),
+            ))
+        })
+    }));
+    let env = start_env(EnvOptions {
+        runner: Some(Arc::clone(&runner) as Arc<dyn AgentRunner>),
+        scrubber: Some(Arc::new(|| {
+            Arc::new(
+                SecretScrubber::empty()
+                    .with_incomplete("the stored secret(s) gh_token could not be read"),
+            )
+        })),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result.output_text.contains("gh_token could not be read"),
+        "{}",
+        result.output_text
+    );
+    assert!(runner.requests().is_empty(), "the harness must not run");
     Ok(())
 }
 

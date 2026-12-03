@@ -81,6 +81,9 @@ pub struct SecretScrubber {
     replacements: Vec<String>,
     replacement_bytes: Vec<Vec<u8>>,
     max_pattern_len: usize,
+    /// Why this scrubber may miss a known secret (one could not be read). See
+    /// [`Self::incomplete`].
+    incomplete: Option<String>,
 }
 
 impl SecretScrubber {
@@ -92,6 +95,7 @@ impl SecretScrubber {
             replacements: Vec::new(),
             replacement_bytes: Vec::new(),
             max_pattern_len: 0,
+            incomplete: None,
         }
     }
 
@@ -152,6 +156,7 @@ impl SecretScrubber {
             replacements,
             replacement_bytes,
             max_pattern_len,
+            incomplete: None,
         })
     }
 
@@ -169,6 +174,20 @@ impl SecretScrubber {
     /// Returns the maximum byte length among all indexed secret patterns.
     pub fn max_pattern_len(&self) -> usize {
         self.max_pattern_len
+    }
+
+    /// Marks this scrubber as missing a known secret, with the reason. It still redacts what
+    /// it has, but a caller that must not run with partial redaction (an agent turn) refuses.
+    #[must_use]
+    pub fn with_incomplete(mut self, reason: impl Into<String>) -> Self {
+        self.incomplete = Some(reason.into());
+        self
+    }
+
+    /// Why this scrubber may miss a known secret, or `None` when it covers every secret of its
+    /// source.
+    pub fn incomplete(&self) -> Option<&str> {
+        self.incomplete.as_deref()
     }
 
     /// The first position in `buf` from which the rest of `buf` could still be the start of
