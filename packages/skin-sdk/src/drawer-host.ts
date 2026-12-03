@@ -8,7 +8,7 @@ import { BsPluginSettingsForm } from "./components/plugin-settings-form.js";
 import { BsSessionInspector } from "./components/session-inspector.js";
 import { getDefaultSkinClient, type SkinSdkClient } from "./ipc.js";
 import type { BotId, ProjectId, SessionId } from "./types.js";
-import { clearElement, el } from "./utils/dom.js";
+import { clearElement, deepActiveElement, el } from "./utils/dom.js";
 import { getDefaultWorldStore, type WorldStore } from "./world-store.js";
 
 const EXTRA_CSS = `
@@ -56,15 +56,6 @@ export function focusableElements(root: Element | ShadowRoot): HTMLElement[] {
   };
   visit(root);
   return out;
-}
-
-/** The focused element, looking into open shadow roots. */
-export function deepActiveElement(): Element | null {
-  let active: Element | null = document.activeElement;
-  while (active?.shadowRoot?.activeElement) {
-    active = active.shadowRoot.activeElement;
-  }
-  return active;
 }
 
 /** `node` is `container` or inside it, across shadow-root boundaries. */

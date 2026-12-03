@@ -68,3 +68,15 @@ export function svgEl<K extends keyof SVGElementTagNameMap>(
   }
   return node;
 }
+
+/**
+ * The focused element, looking into open shadow roots. It walks down from the document, so
+ * each shadow root it asks holds the focused element.
+ */
+export function deepActiveElement(): Element | null {
+  let active: Element | null = document.activeElement;
+  while (active?.shadowRoot?.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
+}

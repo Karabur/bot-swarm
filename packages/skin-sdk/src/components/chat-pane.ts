@@ -7,7 +7,7 @@ import type {
   TaskCallbackEvent,
   WorldBot,
 } from "../types.js";
-import { clearElement, el } from "../utils/dom.js";
+import { clearElement, deepActiveElement, el } from "../utils/dom.js";
 import {
   PROJECT_WORKSPACE_TOPIC,
   canonicalChannelId,
@@ -563,7 +563,9 @@ export class BsChatPane extends BsElement {
       conv.historyLoaded = false;
       conv.historyError = err instanceof Error ? err.message : String(err);
     } finally {
-      if (conv === this.conv) {
+      // The pane may have been removed while the request was in flight; it renders again
+      // from connectedCallback if it comes back.
+      if (conv === this.conv && this.isConnected) {
         this.syncStreamingTurns();
         this.render();
       }
@@ -846,7 +848,9 @@ export class BsChatPane extends BsElement {
     const prevInput = this.root.querySelector<HTMLTextAreaElement>(
       '[data-field="chat-input"]',
     );
-    const hadFocus = !!prevInput && this.root.activeElement === prevInput;
+    // Not `this.root.activeElement`: with focus in another shadow tree (an open drawer's
+    // dialog) happy-dom's getter throws, and a browser gives the same answer either way.
+    const hadFocus = !!prevInput && deepActiveElement() === prevInput;
     const caret = prevInput?.selectionStart ?? this.draft.length;
     clearElement(this.bodyEl);
     const panel = el("div", { className: "bs-panel bs-chat-shell" });

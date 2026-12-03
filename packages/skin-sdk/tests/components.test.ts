@@ -1078,6 +1078,77 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     expect(chat.shadowRoot?.querySelector(".bs-error")).toBeNull();
   });
 
+  it("renders after history loads while focus is in another shadow tree, and not after removal", async () => {
+    let release: (v: unknown) => void = () => {};
+    transport.onInvoke(
+      "chat_history",
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const history = {
+      session_id: "sess_old",
+      messages: [
+        {
+          msg_id: "ev_1",
+          sender_kind: "bot",
+          sender_id: "bot_main",
+          sender_name: "Main",
+          body: "Stored answer",
+          created_at_ms: 1,
+          mentions: [],
+          task_callback: null,
+        },
+      ],
+    };
+    // A drawer-like host: focus sits on its own dialog, and the chat pane lives inside it.
+    const shell = document.createElement("div");
+    const shellRoot = shell.attachShadow({ mode: "open" });
+    const dialog = document.createElement("button");
+    shellRoot.appendChild(dialog);
+    const chat = new BsChatPane();
+    chat.store = store;
+    chat.client = client;
+    chat.mode = "dm";
+    chat.projectId = "proj_acme";
+    chat.botId = "bot_main";
+    shellRoot.appendChild(chat);
+    document.body.appendChild(shell);
+    dialog.focus();
+    await vi.waitFor(() => {
+      expect(transport.calls.some((c) => c.cmd === "chat_history")).toBe(true);
+    });
+    release(history);
+    await vi.waitFor(() => {
+      expect(chat.shadowRoot?.querySelector('[data-msg-id="ev_1"]')).toBeTruthy();
+    });
+
+    // The composer keeps its focus across a re-render.
+    const input = chat.shadowRoot?.querySelector<HTMLTextAreaElement>(
+      '[data-field="chat-input"]',
+    );
+    input?.focus();
+    chat.addMessage({
+      msg_id: "m_local",
+      sender_kind: "user",
+      sender_id: "user",
+      body: "local",
+      created_at_ms: 2,
+    });
+    const nextInput = chat.shadowRoot?.querySelector('[data-field="chat-input"]');
+    expect(nextInput).not.toBe(input);
+    expect(chat.shadowRoot?.activeElement).toBe(nextInput);
+
+    // A load that finishes after the pane left the page does not render it.
+    const pending = chat.loadHistory();
+    shellRoot.removeChild(chat);
+    const render = vi.spyOn(chat as unknown as { render(): void }, "render");
+    release(history);
+    await pending;
+    expect(render).not.toHaveBeenCalled();
+  });
+
   it("loads a bot's stored chat and continues its session (review-3 U5)", async () => {
     transport.onInvoke("chat_history", (args) =>
       args?.bot_id === "bot_main"
