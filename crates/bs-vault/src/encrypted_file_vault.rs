@@ -20,7 +20,8 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Default filename for the encrypted vault payload inside the vault directory.
@@ -35,9 +36,35 @@ const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const KEY_LEN: usize = 32;
 
-const DEFAULT_ARGON2_M_COST_KIB: u32 = 19_456;
-const DEFAULT_ARGON2_T_COST: u32 = 2;
+/// Argon2id cost for new vaults: 64 MiB, 3 passes, 1 lane (RFC 9106 second recommended option
+/// with one lane). Vaults made with the older 19 MiB / 2-pass setting still open, and are
+/// re-encrypted with these costs on the next successful unseal.
+const DEFAULT_ARGON2_M_COST_KIB: u32 = 64 * 1024;
+const DEFAULT_ARGON2_T_COST: u32 = 3;
 const DEFAULT_ARGON2_P_COST: u32 = 1;
+
+/// Bounds on the Argon2id costs read from a vault header. The lower bounds accept every vault
+/// this code has written; the upper bounds stop a tampered header from making an unseal allocate
+/// or compute without limit.
+const MIN_ARGON2_M_COST_KIB: u32 = 19_456;
+const MAX_ARGON2_M_COST_KIB: u32 = 1024 * 1024;
+const MIN_ARGON2_T_COST: u32 = 1;
+const MAX_ARGON2_T_COST: u32 = 16;
+const MAX_ARGON2_P_COST: u32 = 16;
+
+/// Minimum length (in characters) of a new vault passphrase.
+pub const MIN_PASSPHRASE_CHARS: usize = 12;
+/// Minimum number of distinct characters in a new vault passphrase.
+const MIN_PASSPHRASE_DISTINCT_CHARS: usize = 6;
+
+/// Wrong passphrases accepted in a row before unseal attempts are delayed.
+const FREE_UNSEAL_FAILURES: u32 = 3;
+/// Longest delay between unseal attempts while backing off.
+const MAX_UNSEAL_BACKOFF: Duration = Duration::from_secs(15 * 60);
+/// Consecutive failures after which every further failure locks unseal for [`UNSEAL_LOCKOUT`].
+const UNSEAL_LOCKOUT_AFTER: u32 = 10;
+/// Lockout period once [`UNSEAL_LOCKOUT_AFTER`] failures are reached.
+const UNSEAL_LOCKOUT: Duration = Duration::from_secs(60 * 60);
 
 pub use bs_proto::VaultLockState;
 
@@ -58,6 +85,93 @@ impl Default for KdfParamsJson {
             p_cost: DEFAULT_ARGON2_P_COST,
         }
     }
+}
+
+impl KdfParamsJson {
+    /// Rejects costs outside the accepted bounds before any key derivation runs.
+    fn check_bounds(&self) -> Result<(), VaultError> {
+        let ok = (MIN_ARGON2_M_COST_KIB..=MAX_ARGON2_M_COST_KIB).contains(&self.m_cost_kib)
+            && (MIN_ARGON2_T_COST..=MAX_ARGON2_T_COST).contains(&self.t_cost)
+            && (1..=MAX_ARGON2_P_COST).contains(&self.p_cost);
+        if ok {
+            Ok(())
+        } else {
+            Err(VaultError::Backend(format!(
+                "vault KDF parameters out of bounds (m={} KiB, t={}, p={})",
+                self.m_cost_kib, self.t_cost, self.p_cost
+            )))
+        }
+    }
+
+    /// `true` if these costs are below the costs new vaults use.
+    fn is_weaker_than_default(&self) -> bool {
+        self.m_cost_kib < DEFAULT_ARGON2_M_COST_KIB || self.t_cost < DEFAULT_ARGON2_T_COST
+    }
+}
+
+/// Checks that a new vault passphrase is not trivially guessable: at least
+/// [`MIN_PASSPHRASE_CHARS`] characters, with enough distinct characters to rule out repeats
+/// such as `aaaaaaaaaaaa` or `121212121212`. Existing vaults are not re-checked on unseal.
+pub fn check_passphrase_strength(passphrase: &str) -> Result<(), VaultError> {
+    let chars = passphrase.chars().count();
+    if chars < MIN_PASSPHRASE_CHARS {
+        return Err(VaultError::WeakPassphrase(format!(
+            "use at least {MIN_PASSPHRASE_CHARS} characters (got {chars})"
+        )));
+    }
+    let mut distinct: Vec<char> = passphrase.chars().collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let distinct_count = distinct.len();
+    distinct.zeroize();
+    if distinct_count < MIN_PASSPHRASE_DISTINCT_CHARS {
+        return Err(VaultError::WeakPassphrase(format!(
+            "use at least {MIN_PASSPHRASE_DISTINCT_CHARS} different characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Consecutive wrong passphrases and when the next attempt is allowed.
+#[derive(Debug, Default)]
+struct UnsealThrottle {
+    consecutive_failures: u32,
+    next_attempt_at: Option<Instant>,
+}
+
+impl UnsealThrottle {
+    fn check(&self, now: Instant) -> Result<(), VaultError> {
+        match self.next_attempt_at {
+            Some(at) if now < at => Err(VaultError::UnsealThrottled {
+                retry_after_secs: at.duration_since(now).as_secs().max(1),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = unseal_delay_after(self.consecutive_failures);
+        self.next_attempt_at = (!delay.is_zero()).then(|| now + delay);
+    }
+
+    fn record_success(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Delay before the next unseal attempt after `failures` wrong passphrases in a row: none for the
+/// first [`FREE_UNSEAL_FAILURES`], then 1 s doubling up to [`MAX_UNSEAL_BACKOFF`], and
+/// [`UNSEAL_LOCKOUT`] from [`UNSEAL_LOCKOUT_AFTER`] failures on.
+fn unseal_delay_after(failures: u32) -> Duration {
+    if failures <= FREE_UNSEAL_FAILURES {
+        return Duration::ZERO;
+    }
+    if failures >= UNSEAL_LOCKOUT_AFTER {
+        return UNSEAL_LOCKOUT;
+    }
+    let exp = (failures - FREE_UNSEAL_FAILURES - 1).min(20);
+    Duration::from_secs(1u64 << exp).min(MAX_UNSEAL_BACKOFF)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +240,9 @@ impl InnerState {
 pub struct EncryptedFileVault {
     vault_file: PathBuf,
     state: RwLock<InnerState>,
+    /// Backoff and lockout for wrong passphrases (every unseal path: admin socket, paired admin
+    /// client, `systemd-creds`).
+    unseal_throttle: Mutex<UnsealThrottle>,
 }
 
 impl EncryptedFileVault {
@@ -158,6 +275,7 @@ impl EncryptedFileVault {
         let vault = Self {
             vault_file,
             state: RwLock::new(initial_state),
+            unseal_throttle: Mutex::new(UnsealThrottle::default()),
         };
 
         if exists {
@@ -200,10 +318,13 @@ impl EncryptedFileVault {
     }
 
     /// Initializes a new encrypted vault on disk protected by `passphrase` and transitions to `Unlocked`.
+    ///
+    /// `passphrase` must pass [`check_passphrase_strength`].
     pub fn initialize_with_passphrase(&self, passphrase: &str) -> Result<(), VaultError> {
         if passphrase.is_empty() {
             return Err(VaultError::InvalidUnsealKey);
         }
+        check_passphrase_strength(passphrase)?;
 
         let mut guard = self.state.write().map_err(|_| VaultError::LockPoisoned)?;
         if !matches!(&*guard, InnerState::Uninitialized) || self.vault_file.exists() {
@@ -231,16 +352,46 @@ impl EncryptedFileVault {
     /// Verifies `passphrase` against `vault.enc` via `Argon2id` + AEAD decryption and unlocks in RAM.
     ///
     /// Leaves the vault unchanged in [`VaultLockState::Locked`] if `passphrase` is invalid.
+    /// After a few wrong passphrases in a row, further attempts are refused with
+    /// [`VaultError::UnsealThrottled`] (exponential backoff, then a one-hour lockout) without
+    /// running the key derivation. A vault written with weaker KDF costs than the current
+    /// default is re-encrypted with the current costs.
     pub fn unseal(&self, passphrase: &str) -> Result<(), VaultError> {
+        self.unseal_at(passphrase, Instant::now())
+    }
+
+    fn unseal_at(&self, passphrase: &str, now: Instant) -> Result<(), VaultError> {
         if passphrase.is_empty() {
             return Err(VaultError::InvalidUnsealKey);
         }
 
+        // Holding the state write lock serializes attempts, so the throttle sees each result.
         let mut guard = self.state.write().map_err(|_| VaultError::LockPoisoned)?;
         if matches!(&*guard, InnerState::Uninitialized) || !self.vault_file.exists() {
             return Err(VaultError::VaultUninitialized);
         }
+        let mut throttle = self
+            .unseal_throttle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        throttle.check(now)?;
+        let result = self.unseal_locked(&mut guard, passphrase);
+        match &result {
+            Ok(()) => throttle.record_success(),
+            Err(VaultError::InvalidUnsealKey) => {
+                throttle.record_failure(now);
+                tracing::warn!(
+                    vault_file = %self.vault_file.display(),
+                    consecutive_failures = throttle.consecutive_failures,
+                    "vault unseal rejected: wrong passphrase"
+                );
+            }
+            Err(_) => {}
+        }
+        result
+    }
 
+    fn unseal_locked(&self, guard: &mut InnerState, passphrase: &str) -> Result<(), VaultError> {
         let disk_bytes = fs::read(&self.vault_file).map_err(|err| {
             VaultError::Backend(format!(
                 "failed to read vault file {}: {err}",
@@ -262,6 +413,7 @@ impl EncryptedFileVault {
                 header.kdf.algorithm
             )));
         }
+        header.kdf.check_bounds()?;
 
         let salt_vec = BASE64_STANDARD
             .decode(&header.salt_b64)
@@ -309,15 +461,55 @@ impl EncryptedFileVault {
             ram_secrets.insert(name.clone(), Zeroizing::new(value.clone()));
         }
 
+        let (master_key, salt, kdf) = if header.kdf.is_weaker_than_default() {
+            self.upgrade_kdf(passphrase, &ram_secrets)
+                .unwrap_or((master_key, salt, header.kdf))
+        } else {
+            (master_key, salt, header.kdf)
+        };
+
         guard.wipe_unlocked_to(InnerState::Unlocked {
             master_key,
             salt,
-            kdf: header.kdf,
+            kdf,
             secrets: ram_secrets,
         });
 
         tracing::info!(vault_file = %self.vault_file.display(), "unsealed encrypted disk vault");
         Ok(())
+    }
+
+    /// Re-encrypts the vault with a fresh salt and the current default KDF costs. Returns `None`
+    /// (and keeps the old file) if that fails.
+    fn upgrade_kdf(
+        &self,
+        passphrase: &str,
+        secrets: &HashMap<String, Zeroizing<String>>,
+    ) -> Option<(Zeroizing<[u8; KEY_LEN]>, [u8; SALT_LEN], KdfParamsJson)> {
+        let mut salt = [0u8; SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+        let kdf = KdfParamsJson::default();
+        let upgraded = derive_key_argon2id(passphrase, &salt, &kdf).and_then(|key| {
+            write_encrypted_vault_atomic(&self.vault_file, &key, &salt, &kdf, secrets)?;
+            Ok(key)
+        });
+        match upgraded {
+            Ok(key) => {
+                tracing::info!(
+                    vault_file = %self.vault_file.display(),
+                    "re-encrypted vault with stronger Argon2id parameters"
+                );
+                Some((key, salt, kdf))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    vault_file = %self.vault_file.display(),
+                    error = %err,
+                    "could not upgrade vault KDF parameters; keeping the old ones"
+                );
+                None
+            }
+        }
     }
 
     /// Wipes the in-memory master key and decrypted secrets, returning to [`VaultLockState::Locked`].
@@ -743,6 +935,146 @@ mod tests {
         let err =
             EncryptedFileVault::open_with_systemd_cred_dir(vault_dir.path(), Some(cred_dir.path()));
         assert!(matches!(err, Err(VaultError::InvalidUnsealKey)));
+        Ok(())
+    }
+
+    #[test]
+    fn new_vault_rejects_weak_passphrases_and_uses_strong_kdf() -> Result<()> {
+        let temp = TempDir::new()?;
+        let vault = EncryptedFileVault::open_with_systemd_cred_dir(temp.path(), None)?;
+        for weak in ["short", "aaaaaaaaaaaaaaaa", "121212121212121212"] {
+            assert!(
+                matches!(
+                    vault.initialize_with_passphrase(weak),
+                    Err(VaultError::WeakPassphrase(_))
+                ),
+                "{weak} must be rejected"
+            );
+        }
+        assert_eq!(vault.lock_state()?, VaultLockState::Uninitialized);
+
+        vault.initialize_with_passphrase("long enough vault passphrase")?;
+        let disk: EncryptedVaultFile = serde_json::from_slice(&fs::read(vault.vault_file_path())?)?;
+        assert_eq!(disk.kdf.m_cost_kib, DEFAULT_ARGON2_M_COST_KIB);
+        assert_eq!(disk.kdf.t_cost, DEFAULT_ARGON2_T_COST);
+        assert!(disk.kdf.m_cost_kib >= 64 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn unseal_backs_off_then_locks_out_and_success_resets() -> Result<()> {
+        let temp = TempDir::new()?;
+        let passphrase = "correct-horse-battery-staple-99";
+        {
+            let vault = EncryptedFileVault::open_with_systemd_cred_dir(temp.path(), None)?;
+            vault.initialize_with_passphrase(passphrase)?;
+        }
+        let vault = EncryptedFileVault::open_with_systemd_cred_dir(temp.path(), None)?;
+        let t0 = Instant::now();
+
+        // The first few typos are free.
+        for _ in 0..FREE_UNSEAL_FAILURES {
+            assert!(matches!(
+                vault.unseal_at("wrong-passphrase", t0),
+                Err(VaultError::InvalidUnsealKey)
+            ));
+        }
+        // The next failure starts the backoff.
+        assert!(matches!(
+            vault.unseal_at("wrong-passphrase", t0),
+            Err(VaultError::InvalidUnsealKey)
+        ));
+        // Even the right passphrase is refused while backing off, without a KDF run.
+        assert!(matches!(
+            vault.unseal_at(passphrase, t0),
+            Err(VaultError::UnsealThrottled { .. })
+        ));
+        assert_eq!(vault.lock_state()?, VaultLockState::Locked);
+
+        // After the delay, the right passphrase works and resets the counter.
+        let later = t0 + Duration::from_secs(2);
+        vault.unseal_at(passphrase, later)?;
+        assert_eq!(vault.lock_state()?, VaultLockState::Unlocked);
+        vault.lock();
+        assert!(matches!(
+            vault.unseal_at("wrong-passphrase", later),
+            Err(VaultError::InvalidUnsealKey)
+        ));
+        vault.unseal_at(passphrase, later)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unseal_delay_grows_and_caps_at_lockout() {
+        assert_eq!(unseal_delay_after(1), Duration::ZERO);
+        assert_eq!(unseal_delay_after(FREE_UNSEAL_FAILURES), Duration::ZERO);
+        assert_eq!(
+            unseal_delay_after(FREE_UNSEAL_FAILURES + 1),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            unseal_delay_after(FREE_UNSEAL_FAILURES + 2),
+            Duration::from_secs(2)
+        );
+        let mut previous = Duration::ZERO;
+        for n in 1..UNSEAL_LOCKOUT_AFTER {
+            let d = unseal_delay_after(n);
+            assert!(d >= previous && d <= MAX_UNSEAL_BACKOFF);
+            previous = d;
+        }
+        assert_eq!(unseal_delay_after(UNSEAL_LOCKOUT_AFTER), UNSEAL_LOCKOUT);
+        assert_eq!(unseal_delay_after(u32::MAX), UNSEAL_LOCKOUT);
+    }
+
+    /// Rewrites the vault header with other KDF costs (re-encrypting so the AEAD still matches).
+    fn rewrite_with_kdf(vault_file: &Path, passphrase: &str, kdf: &KdfParamsJson) -> Result<()> {
+        let mut salt = [0u8; SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+        let key = derive_key_argon2id(passphrase, &salt, kdf)?;
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "api_key".to_owned(),
+            Zeroizing::new("value-123456".to_owned()),
+        );
+        write_encrypted_vault_atomic(vault_file, &key, &salt, kdf, &secrets)?;
+        Ok(())
+    }
+
+    #[test]
+    fn old_kdf_params_still_open_and_are_upgraded_but_out_of_bounds_are_refused() -> Result<()> {
+        let temp = TempDir::new()?;
+        let passphrase = "correct-horse-battery-staple-99";
+        let vault_file = temp.path().join(VAULT_FILE_NAME);
+
+        // A vault written with the earlier default (19 MiB, t=2) still opens...
+        let legacy = KdfParamsJson {
+            algorithm: "argon2id".to_owned(),
+            m_cost_kib: 19_456,
+            t_cost: 2,
+            p_cost: 1,
+        };
+        rewrite_with_kdf(&vault_file, passphrase, &legacy)?;
+        let vault = EncryptedFileVault::open_with_systemd_cred_dir(temp.path(), None)?;
+        vault.unseal(passphrase)?;
+        assert_eq!(vault.get_secret("api_key")?.as_str(), "value-123456");
+        // ...and is re-encrypted with the current costs.
+        let disk: EncryptedVaultFile = serde_json::from_slice(&fs::read(&vault_file)?)?;
+        assert_eq!(disk.kdf.m_cost_kib, DEFAULT_ARGON2_M_COST_KIB);
+        assert_eq!(disk.kdf.t_cost, DEFAULT_ARGON2_T_COST);
+        drop(vault);
+        let reopened = EncryptedFileVault::open_with_systemd_cred_dir(temp.path(), None)?;
+        reopened.unseal(passphrase)?;
+        assert_eq!(reopened.get_secret("api_key")?.as_str(), "value-123456");
+
+        // A header asking for absurd costs is refused before any derivation runs.
+        let mut disk: EncryptedVaultFile = serde_json::from_slice(&fs::read(&vault_file)?)?;
+        disk.kdf.m_cost_kib = 64 * 1024 * 1024;
+        fs::write(&vault_file, serde_json::to_vec(&disk)?)?;
+        let tampered = EncryptedFileVault::open_with_systemd_cred_dir(temp.path(), None)?;
+        assert!(matches!(
+            tampered.unseal(passphrase),
+            Err(VaultError::Backend(msg)) if msg.contains("out of bounds")
+        ));
         Ok(())
     }
 }

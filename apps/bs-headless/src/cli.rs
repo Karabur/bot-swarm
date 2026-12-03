@@ -2,6 +2,7 @@
 
 use crate::admin::{
     admin_socket_path, query_admin_uds, send_admin_request, AdminRequest, AdminResponse,
+    AdminSecret,
 };
 use crate::daemon::{
     read_offline_status, FederationServices, HeadlessNodeRuntime, LanDiscoveryMode,
@@ -20,6 +21,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// Role selection for `bot-swarm-daemon pair`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -431,7 +433,10 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
             let home = resolve_home_dir(args.home.as_deref())?;
             let passphrase = read_passphrase(args.passphrase)?;
             let sock_path = admin_socket_path(&AppPaths::new(&home));
-            match query_admin_uds(&sock_path, &AdminRequest::Unseal { passphrase }).await? {
+            let request = AdminRequest::Unseal {
+                passphrase: AdminSecret(passphrase.to_string()),
+            };
+            match query_admin_uds(&sock_path, &request).await? {
                 AdminResponse::Unseal {
                     ok: true,
                     lock_state,
@@ -582,15 +587,17 @@ async fn offline_peers_store(home: &Path) -> Result<PairedPeersStore> {
     Ok(PairedPeersStore::new(db))
 }
 
-fn read_passphrase(explicit: Option<String>) -> Result<String> {
+fn read_passphrase(explicit: Option<String>) -> Result<Zeroizing<String>> {
     if let Some(p) = explicit {
-        return Ok(p);
+        return Ok(Zeroizing::new(p));
     }
-    let mut buf = String::new();
+    let mut buf = Zeroizing::new(String::new());
     std::io::stdin()
         .read_line(&mut buf)
         .context("failed to read passphrase from stdin")?;
-    Ok(buf.trim_end_matches(['\r', '\n']).to_owned())
+    Ok(Zeroizing::new(
+        buf.trim_end_matches(['\r', '\n']).to_owned(),
+    ))
 }
 
 #[cfg(unix)]

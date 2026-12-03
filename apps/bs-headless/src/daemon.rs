@@ -48,6 +48,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 use ulid::Ulid;
+use zeroize::Zeroizing;
 
 /// Summary status returned by `bot-swarm-daemon status` and local admin IPC.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -824,6 +825,7 @@ impl HeadlessNodeRuntime {
         authorize_peer_rpc(peer, &msg)?;
         match msg {
             PeerRpcMessage::VaultUnsealReq { passphrase } => {
+                let passphrase = Zeroizing::new(passphrase);
                 let res = self.vault.unseal(&passphrase);
                 let lock_state = self.vault.lock_state().unwrap_or(VaultLockState::Locked);
                 match res {

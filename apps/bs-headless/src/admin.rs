@@ -19,11 +19,26 @@ use std::str::FromStr;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+use zeroize::Zeroize;
 
 /// A credential carried over the `0600` admin socket. Its `Debug` output is redacted.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AdminSecret(pub String);
+
+impl AdminSecret {
+    /// Moves the value out into a [`zeroize::Zeroizing`] wrapper.
+    pub fn into_zeroizing(mut self) -> zeroize::Zeroizing<String> {
+        zeroize::Zeroizing::new(std::mem::take(&mut self.0))
+    }
+}
+
+/// Wipes the value when the request is dropped.
+impl Drop for AdminSecret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl std::fmt::Debug for AdminSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -43,7 +58,7 @@ pub enum AdminRequest {
         role: PeerRole,
     },
     Unseal {
-        passphrase: String,
+        passphrase: AdminSecret,
     },
     /// Lists the paired peers.
     ListPeers,
@@ -278,7 +293,7 @@ pub async fn dispatch_admin_request(
             }
         }
         AdminRequest::Unseal { passphrase } => {
-            let res = runtime.vault().unseal(&passphrase);
+            let res = runtime.vault().unseal(&passphrase.0);
             let lock_state = runtime
                 .vault()
                 .lock_state()
@@ -352,7 +367,7 @@ pub async fn dispatch_admin_request(
                         provider,
                         method,
                         &secret_name,
-                        zeroize::Zeroizing::new(value.0),
+                        value.into_zeroizing(),
                         account,
                     )
                     .await
@@ -393,7 +408,7 @@ pub async fn dispatch_admin_request(
                 allowed_domains: hosts,
                 require_per_use_approval: false,
                 note,
-                value: value.map(|v| zeroize::Zeroizing::new(v.0)),
+                value: value.map(|v| v.into_zeroizing()),
             };
             match secret_admin::set_bot_secret(runtime.db(), store, input, HEADLESS_CLI_ACTOR).await
             {
@@ -450,7 +465,7 @@ pub async fn dispatch_admin_request(
                 HEADLESS_CLI_ACTOR,
                 &connector,
                 &hook_id,
-                zeroize::Zeroizing::new(secret.0),
+                secret.into_zeroizing(),
             )
             .await
             .map(|_| ());
@@ -566,7 +581,7 @@ pub async fn dispatch_admin_request(
                 runtime.db(),
                 store,
                 HEADLESS_CLI_ACTOR,
-                token.map(|t| zeroize::Zeroizing::new(t.0)),
+                token.map(|t| t.into_zeroizing()),
             )
             .await
             {

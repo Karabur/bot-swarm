@@ -75,6 +75,17 @@ pub enum VaultError {
     #[error("invalid unseal key or passphrase")]
     InvalidUnsealKey,
 
+    /// Too many wrong passphrases in a row: unseal attempts are refused for a while.
+    #[error("too many failed unseal attempts; try again in {retry_after_secs} s")]
+    UnsealThrottled {
+        /// Seconds until the next attempt is accepted.
+        retry_after_secs: u64,
+    },
+
+    /// A new vault passphrase is too weak.
+    #[error("passphrase too weak: {0}")]
+    WeakPassphrase(String),
+
     /// The secret name was empty or contained reserved delimiter characters.
     #[error("invalid secret name: {0}")]
     InvalidSecretName(String),

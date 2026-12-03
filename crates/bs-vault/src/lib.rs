@@ -20,7 +20,10 @@ pub use askpass::{
     AskpassBroker, ENV_ASKPASS_NONCE, ENV_ASKPASS_SOCK,
 };
 pub use bs_proto::VaultLockState;
-pub use encrypted_file_vault::{EncryptedFileVault, SYSTEMD_CRED_KEY_NAME, VAULT_FILE_NAME};
+pub use encrypted_file_vault::{
+    check_passphrase_strength, EncryptedFileVault, MIN_PASSPHRASE_CHARS, SYSTEMD_CRED_KEY_NAME,
+    VAULT_FILE_NAME,
+};
 pub use github_tokens::{
     read_user_gh_token, user_gh_login, GithubTokenStore, USER_GH_LOGIN_SECRET,
 };

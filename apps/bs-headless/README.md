@@ -18,6 +18,19 @@ socket at `<home>/run/admin.sock` (mode `0600`).
 `--no-listen` to install a service without remote access. A headless node needs the listener for
 remote vault unseal, so keep it on unless you use `--systemd-creds`.
 
+## The vault
+
+`bot-swarm-daemon init-vault` creates the encrypted vault. The passphrase must have at least 12
+characters and at least 6 different characters. The key is derived with Argon2id (64 MiB, 3
+passes). A vault made by an older version with lower costs still opens, and is re-encrypted with
+the current costs on the next unseal.
+
+The vault starts locked after every restart. Unseal it with `bot-swarm-daemon unseal` or from a
+paired admin client. After 3 wrong passphrases in a row, each further attempt must wait: 1 s,
+then 2 s, 4 s and so on, up to 15 minutes. After 10 wrong passphrases in a row, unseal is locked
+for an hour after each further failure. A correct passphrase resets the count. A restart also
+resets it.
+
 ## The federation port
 
 `--listen` opens one TCP port. Each connection selects its protocol with TLS ALPN:
