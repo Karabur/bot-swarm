@@ -1024,6 +1024,48 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     expect(sendArgs()).toMatchObject({ bot_id: "bot_main", session_id: "sess_bot_main_1" });
   });
 
+  it("marks a failed chat send as not sent with Retry and gives the draft back (review-3 U23)", async () => {
+    let fail = true;
+    transport.onInvoke("chat_send_message", () => {
+      if (fail) throw new Error("host unreachable");
+      return { session_id: "sess_ok", output_text: "", summary: "", final_state: "queued" };
+    });
+    const chat = new BsChatPane();
+    chat.store = store;
+    chat.client = client;
+    chat.projectId = "proj_acme";
+    chat.botId = "bot_main";
+    document.body.appendChild(chat);
+    const input = (): HTMLTextAreaElement | null | undefined =>
+      chat.shadowRoot?.querySelector<HTMLTextAreaElement>('[data-field="chat-input"]');
+    const box = input();
+    if (!box) throw new Error("missing input");
+    box.value = "Important text";
+    box.dispatchEvent(new Event("input"));
+    await chat.sendCurrentDraft();
+
+    const failed = chat.shadowRoot?.querySelector('.bs-msg[data-failed="true"]');
+    expect(failed?.textContent).toContain("Important text");
+    expect(failed?.textContent).toContain("Not sent");
+    expect(chat.shadowRoot?.querySelector(".bs-error")?.textContent).toBe("host unreachable");
+    expect(input()?.value).toBe("Important text");
+
+    fail = false;
+    const retry = chat.shadowRoot?.querySelector<HTMLButtonElement>(
+      '[data-action="retry-send"]',
+    );
+    expect(retry).toBeTruthy();
+    retry?.click();
+    await vi.waitFor(() => {
+      expect(chat.sessionId).toBe("sess_ok");
+    });
+    expect(chat.shadowRoot?.querySelector('[data-failed="true"]')).toBeNull();
+    expect(chat.messages.filter((m) => m.body === "Important text")).toHaveLength(1);
+    // Retry sent the restored draft, so the composer is empty again.
+    expect(input()?.value).toBe("");
+    expect(chat.shadowRoot?.querySelector(".bs-error")).toBeNull();
+  });
+
   it("files a reply under the conversation it was sent from when the bot changes mid-send", async () => {
     let release: (v: unknown) => void = () => {};
     transport.onInvoke(

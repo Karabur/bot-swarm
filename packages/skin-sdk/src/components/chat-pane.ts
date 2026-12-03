@@ -140,6 +140,18 @@ const EXTRA_CSS = `
   background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.13);
   border-color: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.24);
 }
+.bs-msg[data-failed="true"] {
+  border-color: var(--bs-danger, #f05a5a);
+}
+.bs-msg-failed {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--bs-danger, #f05a5a);
+}
 .bs-msg-head {
   display: flex;
   justify-content: space-between;
@@ -319,6 +331,9 @@ const EXTRA_CSS = `
 `;
 
 export type ChatMode = "dm" | "group";
+
+/** Makes optimistic message ids unique within one millisecond. */
+let localMessageSeq = 0;
 
 /** The session and transcript of one conversation (one Bot DM or one group channel). */
 interface Conversation {
@@ -543,38 +558,56 @@ export class BsChatPane extends BsElement {
   async sendCurrentDraft(): Promise<void> {
     const body = this.draft.trim();
     if (!body || this.sending) return;
+    this.draft = "";
+    await this.sendBody(body, true);
+  }
+
+  /** Sends a failed message again (review-3 U23). */
+  async retryMessage(msgId: string): Promise<void> {
+    if (this.sending) return;
+    const msg = this.conv.messages.find((m) => m.msg_id === msgId && m.failed);
+    if (!msg) return;
+    this.conv.messages = this.conv.messages.filter((m) => m !== msg);
+    // The draft was restored with the same text when the send failed; Retry replaces it.
+    if (this.draft.trim() === msg.body) this.draft = "";
+    await this.sendBody(msg.body, false);
+  }
+
+  private async sendBody(body: string, restoreDraftOnFailure: boolean): Promise<void> {
     this.sending = true;
     this.errorMsg = null;
     this.mentionPrefix = null;
 
+    const now = Date.now();
     const optimistic: ChatMessage = {
-      msg_id: `local_${Date.now()}`,
+      msg_id: `local_${now}_${++localMessageSeq}`,
       sender_kind: "user",
       sender_id: "user",
       sender_name: "You",
       body,
-      created_at_ms: Date.now(),
+      created_at_ms: now,
     };
     // The reply belongs to the conversation the message was sent from, even if the user
     // switches Bot or Project before the host answers.
     const conv = this.conv;
+    const mode = this._mode;
+    const projectId = this._projectId;
     conv.messages = [...conv.messages, optimistic];
-    this.draft = "";
     this.render();
 
     try {
-      if (this._mode === "group") {
+      if (mode === "group") {
         await this.client.group_chat_post({
           channel_id: this._channelId,
-          project_id: this._projectId ?? null,
+          project_id: projectId ?? null,
           body,
         });
       } else {
         const targetBot =
-          this._botId ?? this.store.getBots(this._projectId)[0]?.id ?? "bot_main";
+          this._botId ?? this.store.getBots(projectId)[0]?.id ?? "bot_main";
         const res = await this.client.chat_send_message({
           bot_id: targetBot,
-          project_id: this._projectId ?? null,
+          project_id: projectId ?? null,
           session_id: conv.sessionId ?? null,
           body,
         });
@@ -586,9 +619,16 @@ export class BsChatPane extends BsElement {
         }
         if (conv === this.conv) this.syncStreamingTurns();
       }
-      this.emitEvent("bs-message-sent", { body, mode: this._mode });
+      this.emitEvent("bs-message-sent", { body, mode });
     } catch (err) {
-      this.errorMsg = err instanceof Error ? err.message : String(err);
+      // Keep the message visible as not sent, with Retry, and give the text back (U23).
+      conv.messages = conv.messages.map((m) =>
+        m.msg_id === optimistic.msg_id ? { ...m, failed: true } : m,
+      );
+      if (conv === this.conv) {
+        this.errorMsg = err instanceof Error ? err.message : String(err);
+        if (restoreDraftOnFailure && !this.draft.trim()) this.draft = body;
+      }
     } finally {
       this.sending = false;
       this.render();
@@ -724,6 +764,7 @@ export class BsChatPane extends BsElement {
         attrs: {
           "data-msg-id": msg.msg_id,
           "data-sender-kind": msg.sender_kind,
+          ...(msg.failed ? { "data-failed": "true" } : {}),
         },
       });
       msgEl.appendChild(
@@ -742,7 +783,24 @@ export class BsChatPane extends BsElement {
       bodyContainer.appendChild(renderSafeMarkdown(msg.body));
       msgEl.appendChild(bodyContainer);
 
-      if (msg.task_callback) {
+      if (msg.failed) {
+        msgEl.appendChild(
+          el("div", { className: "bs-msg-failed" }, [
+            el("span", { text: "Not sent" }),
+            el("button", {
+              className: "bs-ghost-action",
+              text: "Retry",
+              attrs: {
+                type: "button",
+                "data-action": "retry-send",
+                "data-msg-id": msg.msg_id,
+                ...(this.sending ? { disabled: "disabled" } : {}),
+              },
+              onClick: () => void this.retryMessage(msg.msg_id),
+            }),
+          ]),
+        );
+      } else if (msg.task_callback) {
         const cb = msg.task_callback;
         msgEl.appendChild(
           el(

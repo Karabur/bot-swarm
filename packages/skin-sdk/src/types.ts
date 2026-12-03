@@ -547,6 +547,8 @@ export interface ChatMessage {
   mentions?: string[];
   task_callback?: TaskCallbackEvent;
   streaming?: boolean;
+  /** Client-side only: the host did not accept this message; the pane offers Retry. */
+  failed?: boolean;
 }
 
 /** Result of `worktree_get_diff` (host `WorktreeSummary`). */
