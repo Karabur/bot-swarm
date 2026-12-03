@@ -169,7 +169,9 @@ pub(crate) async fn apply_security_layer(
         project_id: project_id.clone(),
         workspace_root: request.workspace_root.clone(),
         trusted_git_common_dir,
-        session_dir: bs_security::SecurityKernel::session_dir(&session_tmp),
+        // Generated files live in the kernel-owned socket directory, which neither the agent
+        // nor a container can write: never in the session's temp directory.
+        session_dir: bs_security::SecurityKernel::session_dir(&socket_dir),
         session_tmp: session_tmp.clone(),
         socket_dir,
         network,

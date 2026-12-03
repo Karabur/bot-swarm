@@ -79,7 +79,7 @@ fn context(fx: &Fixture, bot_name: &str) -> SessionSecurityContext {
         project_id: None,
         workspace_root: fx.workspace.clone(),
         trusted_git_common_dir: None,
-        session_dir: SecurityKernel::session_dir(&fx.session_tmp),
+        session_dir: SecurityKernel::session_dir(&fx.session_tmp.with_file_name("sockets")),
         session_tmp: fx.session_tmp.clone(),
         socket_dir: fx.session_tmp.with_file_name("sockets"),
         network: Default::default(),
@@ -184,11 +184,54 @@ fn base_profile_is_closed_without_extensions() -> Result<()> {
     assert!(!plan.env.contains_key("GH_TOKEN"));
     assert_eq!(plan.unix_socket_connect, vec![fx.home.join("mcp.sock")]);
     assert!(!plan.host_services.clipboard && !plan.host_services.keychain);
-    assert!(plan
-        .write_denied
-        .contains(&SecurityKernel::session_dir(&fx.session_tmp)));
+    let session_dir = SecurityKernel::session_dir(&fx.session_tmp.with_file_name("sockets"));
+    assert!(plan.write_denied.contains(&session_dir));
+    assert!(plan.readable.contains(&session_dir));
+    assert!(
+        !session_dir.starts_with(&fx.session_tmp),
+        "generated files never live where the agent can write"
+    );
     assert!(plan.active_extensions.is_empty());
     assert_eq!(plan.skipped_extensions.len(), kernel.extension_ids().len());
+    Ok(())
+}
+
+/// Review-3 S-M11: the kernel writes a generated file as a new file. A symbolic link planted
+/// in its place is replaced, never written through, and a linked extension folder stops the
+/// session.
+#[test]
+fn generated_files_never_follow_a_planted_symbolic_link() -> Result<()> {
+    let fx = fixture()?;
+    let kernel = SecurityKernel::with_builtin_extensions(host(&fx));
+    let ctx = context(&fx, "Main");
+    let victim = fx.home.join(".zshrc");
+    std::fs::write(&victim, "user's own file\n")?;
+    let plan = kernel.plan_session(&ctx, base(&fx), &|id| id == GIT_EXTENSION_ID)?;
+    let config = PathBuf::from(
+        plan.env
+            .get("GIT_CONFIG_GLOBAL")
+            .cloned()
+            .unwrap_or_default(),
+    );
+    std::fs::remove_file(&config)?;
+    std::os::unix::fs::symlink(&victim, &config)?;
+
+    kernel.plan_session(&ctx, base(&fx), &|id| id == GIT_EXTENSION_ID)?;
+    assert_eq!(std::fs::read_to_string(&victim)?, "user's own file\n");
+    let meta = std::fs::symlink_metadata(&config)?;
+    assert!(meta.is_file(), "the link is replaced by a regular file");
+    assert!(std::fs::read_to_string(&config)?.contains("[user]"));
+
+    // A linked extension folder: the session does not start, and nothing is written there.
+    let dir = config.parent().expect("extension folder").to_path_buf();
+    let elsewhere = fx.home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere)?;
+    std::fs::remove_dir_all(&dir)?;
+    std::os::unix::fs::symlink(&elsewhere, &dir)?;
+    assert!(kernel
+        .plan_session(&ctx, base(&fx), &|id| id == GIT_EXTENSION_ID)
+        .is_err());
+    assert_eq!(std::fs::read_dir(&elsewhere)?.count(), 0);
     Ok(())
 }
 

@@ -200,7 +200,7 @@ async fn bot_pushes_over_ssh_with_a_vault_key_it_cannot_read() -> Result<()> {
         project_id: None,
         workspace_root: workspace.clone(),
         trusted_git_common_dir: None,
-        session_dir: SecurityKernel::session_dir(&session_tmp),
+        session_dir: SecurityKernel::session_dir(&root.join("s")),
         session_tmp: session_tmp.clone(),
         socket_dir: root.join("s"),
         network: Default::default(),

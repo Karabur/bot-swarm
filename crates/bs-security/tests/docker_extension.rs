@@ -86,7 +86,7 @@ fn context(fx: &Fixture) -> SessionSecurityContext {
         project_id: None,
         workspace_root: fx.workspace.clone(),
         trusted_git_common_dir: None,
-        session_dir: SecurityKernel::session_dir(&fx.session_tmp),
+        session_dir: SecurityKernel::session_dir(&fx.root.join("s")),
         session_tmp: fx.session_tmp.clone(),
         socket_dir: fx.root.join("s"),
         network: NetworkMode::Open,

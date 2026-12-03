@@ -23,7 +23,7 @@ use crate::contract::{
 };
 use crate::grants::GrantSet;
 
-/// Name of the kernel-owned directory inside the session's temp directory.
+/// Name of the kernel-owned directory inside the session's socket directory.
 pub const SESSION_DIR_NAME: &str = ".bs-security";
 
 /// Provenance label for rules that come from the runtime, not from an extension.
@@ -281,9 +281,14 @@ impl SecurityKernel {
         &self.host
     }
 
-    /// Kernel-owned directory for the generated files of a session.
-    pub fn session_dir(session_tmp: &Path) -> PathBuf {
-        session_tmp.join(SESSION_DIR_NAME)
+    /// Kernel-owned directory for the generated files of a session, inside its socket
+    /// directory ([`SessionSecurityContext::socket_dir`]).
+    ///
+    /// It must never be inside a path that the agent or a container can write (such as the
+    /// session's temp directory): the daemon writes these files, so a planted symbolic link
+    /// there would make it write wherever the link points.
+    pub fn session_dir(socket_dir: &Path) -> PathBuf {
+        socket_dir.join(SESSION_DIR_NAME)
     }
 
     /// Builds the security plan of one session.
@@ -345,7 +350,9 @@ impl SecurityKernel {
             }
             plan.unix_socket_dirs.push(dir.clone());
         }
-        // Generated files are readable (the session temp directory is) but never writable.
+        // Generated files are readable but never writable.
+        create_private_dir(&ctx.session_dir)?;
+        plan.readable.push(ctx.session_dir.clone());
         plan.write_denied.push(ctx.session_dir.clone());
         plan.host_services = HostServices::default();
 
@@ -899,6 +906,7 @@ fn skip(plan: &mut SessionPlan, id: &str, reason: &str) {
     });
 }
 
+/// Creates `dir` (mode `0700`). The directory itself must not be a symbolic link.
 fn create_private_dir(dir: &Path) -> Result<(), SecurityError> {
     use std::os::unix::fs::PermissionsExt;
     let io = |source| SecurityError::Io {
@@ -906,26 +914,40 @@ fn create_private_dir(dir: &Path) -> Result<(), SecurityError> {
         source,
     };
     std::fs::create_dir_all(dir).map_err(io)?;
+    let meta = std::fs::symlink_metadata(dir).map_err(io)?;
+    if !meta.is_dir() {
+        return Err(io(std::io::Error::other(
+            "it is not a directory (a symbolic link or a file is in its place)",
+        )));
+    }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io)
 }
 
+/// Writes a generated file as a new file. Whatever is at `path` is removed first, and the
+/// file is opened with `O_CREAT | O_EXCL | O_NOFOLLOW`: a symbolic link planted there is
+/// replaced, never written through.
 fn write_private_file(path: &Path, contents: &str, executable: bool) -> Result<(), SecurityError> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let io = |source| SecurityError::Io {
         path: path.to_path_buf(),
         source,
     };
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(io(err)),
+    }
+    let mode = if executable { 0o700 } else { 0o600 };
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(if executable { 0o700 } else { 0o600 })
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(mode)
         .open(path)
         .map_err(io)?;
     file.write_all(contents.as_bytes()).map_err(io)?;
-    // `mode` applies only when the file is created; a file kept from an earlier turn may differ.
-    use std::os::unix::fs::PermissionsExt;
-    let mode = if executable { 0o700 } else { 0o600 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(io)
+    // The umask may have taken bits away; set the mode on the open file, not by path.
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(io)
 }

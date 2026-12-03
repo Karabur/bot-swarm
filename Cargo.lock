@@ -736,6 +736,7 @@ dependencies = [
  "bs-proto",
  "bs-sandbox",
  "bs-vault",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
