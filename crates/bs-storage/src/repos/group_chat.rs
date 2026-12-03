@@ -166,6 +166,75 @@ impl GroupChatRepo {
             .await
     }
 
+    /// Returns the highest HLC stored in `group_messages` (any channel, any origin).
+    pub async fn max_group_message_hlc(&self) -> Result<Option<HlcTimestamp>> {
+        self.db
+            .read(move |conn| {
+                let raw: Option<String> =
+                    conn.query_row("SELECT MAX(hlc) FROM group_messages", [], |row| row.get(0))?;
+                Ok(raw.as_deref().map(HlcTimestamp::from_str).transpose()?)
+            })
+            .await
+    }
+
+    /// Returns the persisted HLC state of local node `node_id` (`node_clock`).
+    pub async fn get_node_clock(&self, node_id: &NodeId) -> Result<Option<HlcTimestamp>> {
+        let node = node_id.as_str().to_owned();
+        self.db
+            .read(move |conn| {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT last_hlc FROM node_clock WHERE node_id = ?1",
+                        params![node],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                Ok(raw.as_deref().map(HlcTimestamp::from_str).transpose()?)
+            })
+            .await
+    }
+
+    /// Stores `hlc` as the HLC state of local node `node_id`. The stored value never moves back:
+    /// a lower `hlc` than the stored one is ignored.
+    pub async fn save_node_clock(
+        &self,
+        node_id: &NodeId,
+        hlc: &HlcTimestamp,
+        now_ms: i64,
+    ) -> Result<()> {
+        let node = node_id.as_str().to_owned();
+        let hlc = hlc.clone();
+        self.db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT last_hlc FROM node_clock WHERE node_id = ?1",
+                        params![node],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let newer = match existing.as_deref().map(HlcTimestamp::from_str) {
+                    Some(Ok(stored)) => hlc > stored,
+                    // A missing or unreadable row is replaced.
+                    _ => true,
+                };
+                if newer {
+                    tx.execute(
+                        "INSERT INTO node_clock (node_id, last_hlc, updated_at_ms)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(node_id) DO UPDATE SET
+                            last_hlc = excluded.last_hlc,
+                            updated_at_ms = excluded.updated_at_ms",
+                        params![node, hlc.to_string(), now_ms],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
     /// Inserts or updates the replication cursor for `(peer_node_id, channel_id)`.
     pub async fn upsert_peer_sync_cursor(&self, cursor: &PeerSyncCursorRecord) -> Result<()> {
         let peer_node_id = cursor.peer_node_id.as_str().to_owned();

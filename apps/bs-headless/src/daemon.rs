@@ -446,7 +446,13 @@ impl HeadlessNodeRuntime {
                 .context("failed to load paired_peers registry")?,
         );
         let ticket_store = Arc::new(PairingTicketStore::new());
-        let causal_sync = Arc::new(CausalSyncEngine::new(node_id, db.clone()));
+        // One persisted HLC per node: sync observes every ingested message on the clock that
+        // stamps local posts (review-3 F4).
+        let causal_sync = Arc::new(CausalSyncEngine::with_clock(
+            node_id,
+            db.clone(),
+            group_chat.node_clock(),
+        ));
         wire_remote_mentions(&causal_sync, &group_chat, &db);
 
         let workflows_dir = paths.home_dir().join("workflows");

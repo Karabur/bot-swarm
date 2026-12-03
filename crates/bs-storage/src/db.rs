@@ -21,6 +21,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("migrations/004_access_requests.sql")),
     (5, include_str!("migrations/005_vault_secrets.sql")),
     (6, include_str!("migrations/006_token_usage.sql")),
+    (7, include_str!("migrations/007_node_clock.sql")),
 ];
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;

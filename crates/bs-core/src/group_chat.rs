@@ -1,12 +1,13 @@
 //! Many-to-many Group Chat router, `@mention` parser, HLC stamping, and anti-loop guard (`T3.3`, `FR-U5`, `FR-S9`).
 
 use crate::error::Result;
+use crate::node_clock::NodeClock;
 use crate::policy_gate::enforce_policy;
 use crate::scheduler::{BoxFuture, SessionScheduler, SessionTurnResult};
 use crate::world_hub::WorldHub;
 use bs_proto::{
-    ActivityKind, BotId, FlowEdge, FlowKind, HlcClock, NodeId, PolicyAction, PolicyCheckContext,
-    PolicyGate, ProjectId, SessionId, SessionKind, SessionState, TriggerProvenance, WorldSession,
+    ActivityKind, BotId, FlowEdge, FlowKind, NodeId, PolicyAction, PolicyCheckContext, PolicyGate,
+    ProjectId, SessionId, SessionKind, SessionState, TriggerProvenance, WorldSession,
 };
 use bs_storage::{GroupMessageRecord, StorageDb};
 use chrono::Utc;
@@ -210,7 +211,7 @@ pub struct GroupChatRouter {
     db: StorageDb,
     world_hub: Arc<WorldHub>,
     policy_gate: Arc<dyn PolicyGate>,
-    clock: Mutex<HlcClock>,
+    clock: Arc<NodeClock>,
     max_autonomous_turns: u32,
     participants: RwLock<Vec<GroupChatParticipant>>,
     channel_states: Mutex<HashMap<String, ChannelRoutingState>>,
@@ -254,13 +255,13 @@ impl GroupChatRouter {
         max_autonomous_turns: u32,
     ) -> Self {
         let (banner_tx, _) = broadcast::channel(BANNER_CHANNEL_CAPACITY);
-        let clock = HlcClock::new(node_id.clone());
+        let clock = Arc::new(NodeClock::new(node_id.clone(), db.clone()));
         Self {
             node_id,
             db,
             world_hub,
             policy_gate,
-            clock: Mutex::new(clock),
+            clock,
             max_autonomous_turns: max_autonomous_turns.max(1),
             participants: RwLock::new(Vec::new()),
             channel_states: Mutex::new(HashMap::new()),
@@ -289,6 +290,12 @@ impl GroupChatRouter {
             router: Arc::downgrade(self),
             scheduler: Arc::downgrade(scheduler),
         });
+    }
+
+    /// Returns the node's persisted HLC. Federation sync must use this same clock, so every
+    /// ingested remote message moves the clock that stamps local posts (review-3 F4).
+    pub fn node_clock(&self) -> Arc<NodeClock> {
+        Arc::clone(&self.clock)
     }
 
     /// Removes an explicitly registered participant. Returns `true` if it was registered.
@@ -408,28 +415,7 @@ impl GroupChatRouter {
             }
         }
         let now_ms = Utc::now().timestamp_millis();
-        let hlc = {
-            let mut clock = self
-                .clock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            clock.tick(now_ms.max(0) as u64)
-        };
-
         let msg_id = format!("msg_{}", Ulid::new().to_string().to_lowercase());
-        let record = GroupMessageRecord {
-            msg_id,
-            channel_id: post.channel_id.clone(),
-            project_id: post.project_id.clone(),
-            hlc,
-            origin_node_id: self.node_id.clone(),
-            sender_kind: post.sender_kind.as_str().to_owned(),
-            sender_id: post.sender_id.clone(),
-            body: post.body.clone(),
-            mentions: mentions.clone(),
-            reply_to_msg_id: post.reply_to_msg_id.clone(),
-            created_at_ms: now_ms,
-        };
 
         // Determine routing state before/alongside persistence and check PolicyGate on bot turns.
         let (consecutive_bot_turns, paused_for_turn_limit, woken_bots) = match post.sender_kind {
@@ -493,10 +479,30 @@ impl GroupChatRouter {
             }
         };
 
-        self.db
-            .group_chat()
-            .insert_group_message_idempotent(&record)
-            .await?;
+        // Stamp and store under the clock lock, so this node's messages reach the log in HLC
+        // order and a peer that pulls in between never sees a later stamp before an earlier one.
+        let record = {
+            let mut clock = self.clock.lock().await?;
+            let record = GroupMessageRecord {
+                msg_id,
+                channel_id: post.channel_id.clone(),
+                project_id: post.project_id.clone(),
+                hlc: clock.tick(now_ms.max(0) as u64),
+                origin_node_id: self.node_id.clone(),
+                sender_kind: post.sender_kind.as_str().to_owned(),
+                sender_id: post.sender_id.clone(),
+                body: post.body.clone(),
+                mentions: mentions.clone(),
+                reply_to_msg_id: post.reply_to_msg_id.clone(),
+                created_at_ms: now_ms,
+            };
+            self.db
+                .group_chat()
+                .insert_group_message_idempotent(&record)
+                .await?;
+            clock.persist().await?;
+            record
+        };
 
         self.world_hub.emit_flow(FlowEdge {
             id: format!("flow_{}", Ulid::new().to_string().to_lowercase()),
@@ -606,15 +612,14 @@ impl GroupChatRouter {
         record: &GroupMessageRecord,
     ) -> Result<GroupChatRouteOutcome> {
         let now_ms = Utc::now().timestamp_millis();
+        // Sync already observed this HLC on the shared node clock when it stored the message;
+        // observing again keeps a router used without sync correct too.
+        if let Err(err) = self
+            .clock
+            .observe(now_ms.max(0) as u64, &record.hlc)
+            .await?
         {
-            let mut clock = self
-                .clock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Sync already rejected excessive drift; keep local stamps after the remote one.
-            if let Err(err) = clock.observe(now_ms.max(0) as u64, &record.hlc) {
-                tracing::warn!(error = %err, msg_id = %record.msg_id, "remote group message HLC not observed");
-            }
+            tracing::warn!(error = %err, msg_id = %record.msg_id, "remote group message HLC not observed");
         }
         let project_id = record
             .project_id

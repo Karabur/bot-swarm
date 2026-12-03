@@ -148,6 +148,24 @@ impl HlcClock {
         self.logical
     }
 
+    /// Returns the clock's current state as a timestamp of this node.
+    pub fn current(&self) -> HlcTimestamp {
+        HlcTimestamp {
+            wall_ms: self.last_wall_ms,
+            logical: self.logical,
+            node_id: self.node_id.clone(),
+        }
+    }
+
+    /// Moves the clock forward to at least `floor` without a drift check, so the next
+    /// [`Self::tick`] is greater than `floor`. Used to resume a clock from persisted state.
+    pub fn advance_to(&mut self, floor: &HlcTimestamp) {
+        if (floor.wall_ms, floor.logical) > (self.last_wall_ms, self.logical) {
+            self.last_wall_ms = floor.wall_ms;
+            self.logical = floor.logical;
+        }
+    }
+
     /// Advances the local HLC for a local event at physical time `now_ms`.
     pub fn tick(&mut self, now_ms: u64) -> HlcTimestamp {
         if now_ms > self.last_wall_ms {
@@ -335,6 +353,29 @@ mod tests {
         assert_eq!(t6.logical, 0);
         assert!(t6 > t5);
         Ok(())
+    }
+
+    #[test]
+    fn advance_to_resumes_after_a_persisted_stamp() {
+        let mut clock = HlcClock::new(NodeId::new("node_local"));
+        let stored = HlcTimestamp {
+            wall_ms: 5_000,
+            logical: 3,
+            node_id: NodeId::new("node_remote"),
+        };
+        clock.advance_to(&stored);
+        // The physical clock is behind the stored stamp (for example after a restart).
+        let next = clock.tick(1_000);
+        assert!(next > stored);
+        assert_eq!((next.wall_ms, next.logical), (5_000, 4));
+
+        // A lower floor never moves the clock back.
+        clock.advance_to(&HlcTimestamp {
+            wall_ms: 10,
+            logical: 0,
+            node_id: NodeId::new("node_remote"),
+        });
+        assert_eq!(clock.current(), next);
     }
 
     #[test]

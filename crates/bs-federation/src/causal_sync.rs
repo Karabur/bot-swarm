@@ -6,9 +6,7 @@ use crate::error::Result;
 #[cfg(feature = "server")]
 use crate::transport::{PeerConnection, PeerRpcMessage};
 #[cfg(feature = "server")]
-use bs_core::{parse_mentions, slug_from_bot_id, GroupChatParticipant};
-#[cfg(feature = "server")]
-use bs_proto::HlcClock;
+use bs_core::{parse_mentions, slug_from_bot_id, GroupChatParticipant, NodeClock};
 use bs_proto::{BotId, HlcTimestamp, NodeId, ProjectId};
 #[cfg(feature = "server")]
 use bs_storage::{GroupMessageRecord, PeerSyncCursorRecord, StorageDb};
@@ -139,7 +137,7 @@ pub type ParticipantSource =
 pub struct CausalSyncEngine {
     local_node_id: NodeId,
     db: StorageDb,
-    clock: Mutex<HlcClock>,
+    clock: Arc<NodeClock>,
     local_participants: RwLock<Vec<GroupChatParticipant>>,
     participant_source: RwLock<Option<ParticipantSource>>,
     mention_callback: RwLock<Option<MentionCallback>>,
@@ -158,13 +156,21 @@ impl std::fmt::Debug for CausalSyncEngine {
 
 #[cfg(feature = "server")]
 impl CausalSyncEngine {
-    /// Creates a new [`CausalSyncEngine`] for `local_node_id` backed by `db`.
+    /// Creates a new [`CausalSyncEngine`] for `local_node_id` backed by `db`, with its own
+    /// [`NodeClock`]. A node that also posts group chat uses [`Self::with_clock`] instead.
     pub fn new(local_node_id: NodeId, db: StorageDb) -> Self {
-        let clock = HlcClock::new(local_node_id.clone());
+        let clock = Arc::new(NodeClock::new(local_node_id.clone(), db.clone()));
+        Self::with_clock(local_node_id, db, clock)
+    }
+
+    /// Creates a new [`CausalSyncEngine`] that shares the node's persisted `clock` (the group
+    /// chat router's [`bs_core::GroupChatRouter::node_clock`]), so every ingested message
+    /// moves the clock that stamps local posts (review-3 F4).
+    pub fn with_clock(local_node_id: NodeId, db: StorageDb, clock: Arc<NodeClock>) -> Self {
         Self {
             local_node_id,
             db,
-            clock: Mutex::new(clock),
+            clock,
             local_participants: RwLock::new(Vec::new()),
             participant_source: RwLock::new(None),
             mention_callback: RwLock::new(None),
@@ -223,22 +229,19 @@ impl CausalSyncEngine {
         *guard = Some(cb);
     }
 
+    /// Returns the node clock this engine observes remote HLCs on.
+    pub fn clock(&self) -> &Arc<NodeClock> {
+        &self.clock
+    }
+
     /// Advances the local HLC clock for a local event at `now_ms`.
-    pub fn tick_hlc(&self, now_ms: u64) -> HlcTimestamp {
-        let mut clock = self
-            .clock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        clock.tick(now_ms)
+    pub async fn tick_hlc(&self, now_ms: u64) -> Result<HlcTimestamp> {
+        Ok(self.clock.tick(now_ms).await?)
     }
 
     /// Observes a remote [`HlcTimestamp`] against `now_ms`, rejecting excessive drift.
-    pub fn observe_hlc(&self, now_ms: u64, remote: &HlcTimestamp) -> Result<HlcTimestamp> {
-        let mut clock = self
-            .clock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(clock.observe(now_ms, remote)?)
+    pub async fn observe_hlc(&self, now_ms: u64, remote: &HlcTimestamp) -> Result<HlcTimestamp> {
+        Ok(self.clock.observe(now_ms, remote).await??)
     }
 
     /// Returns the current persisted replication cursor for `(peer_node_id, channel_id)`.
@@ -325,7 +328,7 @@ impl CausalSyncEngine {
             if wire_msg.channel_id != channel_id {
                 continue;
             }
-            self.observe_hlc(now_ms, &wire_msg.hlc)?;
+            self.observe_hlc(now_ms, &wire_msg.hlc).await?;
 
             let record = GroupMessageRecord::from(wire_msg.clone());
             let inserted = self
@@ -468,7 +471,7 @@ impl CausalSyncEngine {
         handoff: ContextSnippetHandoff,
         now_ms: u64,
     ) -> Result<PeerRpcMessage> {
-        self.observe_hlc(now_ms, &handoff.hlc)?;
+        self.observe_hlc(now_ms, &handoff.hlc).await?;
         let snippet_id = handoff.snippet_id.clone();
 
         {
@@ -783,7 +786,7 @@ mod tests {
             title: "Auth middleware findings".to_owned(),
             summary: "Token refresh race occurs under concurrent 401s.".to_owned(),
             diff_or_excerpt: Some("@@ -10,3 +10,5 @@ ...".to_owned()),
-            hlc: sync_a.tick_hlc(now_ms.max(0) as u64),
+            hlc: sync_a.tick_hlc(now_ms.max(0) as u64).await?,
             created_at_ms: now_ms,
         };
         let ack = sync_b

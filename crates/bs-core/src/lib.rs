@@ -7,6 +7,7 @@ pub mod approval_gate;
 pub mod context;
 pub mod error;
 pub mod group_chat;
+pub mod node_clock;
 pub mod policy_gate;
 pub mod prompt_builder;
 pub mod scheduler;
@@ -34,6 +35,7 @@ pub use group_chat::{
     SenderKind, DEFAULT_MAX_AUTONOMOUS_TURNS, MAIN_BOT_ID, NO_REPLY_SENTINEL,
     WAKE_CONTEXT_MESSAGES,
 };
+pub use node_clock::{NodeClock, NodeClockGuard};
 pub use policy_gate::{enforce_policy, AllowAllV1PolicyGate, RuleMockPolicyGate};
 pub use prompt_builder::{
     PromptBuilder, PromptContext, SiblingBotInfo, PROJECT_STATE_HYGIENE_RULE,
