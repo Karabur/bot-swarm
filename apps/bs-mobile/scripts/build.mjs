@@ -25,3 +25,5 @@ await build({
 });
 
 copyFileSync(resolve(pkgRoot, "src/styles.css"), resolve(distDir, "styles.css"));
+// `dist/index.html` is also committed (Tauri codegen needs it before a build); a test checks it.
+copyFileSync(resolve(pkgRoot, "index.html"), resolve(distDir, "index.html"));
