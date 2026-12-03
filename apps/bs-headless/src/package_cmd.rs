@@ -81,14 +81,28 @@ pub async fn run_package_command(home: &Path, command: PackageCommand) -> Result
             }
         }
         PackageCommand::Plugins { json } => {
-            let plugins = match admin(home, &AdminRequest::LogicPlugins).await? {
-                AdminResponse::LogicPlugins { plugins } => plugins,
+            let (plugins, package_errors) = match admin(home, &AdminRequest::LogicPlugins).await? {
+                AdminResponse::LogicPlugins {
+                    plugins,
+                    package_errors,
+                } => (plugins, package_errors),
                 AdminResponse::Error { message } => bail!("{message}"),
                 other => bail!("unexpected admin response: {other:?}"),
             };
             if json {
-                println!("{}", serde_json::to_string_pretty(&plugins)?);
-            } else if plugins.is_empty() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "plugins": plugins,
+                        "package_errors": package_errors,
+                    }))?
+                );
+                return Ok(());
+            }
+            for err in &package_errors {
+                println!("skipped package {}: {}", err.path.display(), err.error);
+            }
+            if plugins.is_empty() {
                 println!("No logic plugins.");
             } else {
                 for plugin in plugins {

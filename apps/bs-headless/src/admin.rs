@@ -215,6 +215,9 @@ pub enum AdminResponse {
     },
     LogicPlugins {
         plugins: Vec<bs_runtime::LogicPluginInfo>,
+        /// Package directories that did not load and were skipped.
+        #[serde(default)]
+        package_errors: Vec<bs_plugins::PackageScanError>,
     },
     Error {
         message: String,
@@ -557,6 +560,7 @@ pub async fn dispatch_admin_request(
         }
         AdminRequest::LogicPlugins => AdminResponse::LogicPlugins {
             plugins: runtime.logic_plugins().status(),
+            package_errors: runtime.logic_plugins().package_errors(),
         },
         AdminRequest::WorkflowApprovals => {
             match bs_runtime::list_waiting_approvals(runtime.db()).await {

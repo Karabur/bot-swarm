@@ -549,7 +549,8 @@ pub fn validate_package_id(id: &str) -> Result<()> {
             "package id must be between 1 and 128 characters".to_owned(),
         ));
     }
-    if id == "." || id == ".." || id.contains("..") {
+    // A leading `.` is kept for staging directories next to packages.
+    if id.starts_with('.') || id.contains("..") {
         return Err(PluginError::ManifestValidation(format!(
             "package id `{id}` cannot contain path traversal segments"
         )));

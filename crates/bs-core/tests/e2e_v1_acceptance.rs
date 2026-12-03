@@ -1214,7 +1214,8 @@ async fn e2e_ai_remix_deterministic_approval_hot_reload_and_rollback() -> Result
     );
 
     let src_iron = bundled_root.join("skin-iron-hud");
-    let dst_iron = overlay.bundled_dir.join("skin-iron-hud");
+    // Installed packages live in `<layer>/<manifest id>/`.
+    let dst_iron = overlay.bundled_dir.join("bundled.skin-iron-hud");
     copy_dir_recursive(&src_iron, &dst_iron)?;
 
     let orig_manifest_raw = std::fs::read_to_string(dst_iron.join("manifest.toml"))?;

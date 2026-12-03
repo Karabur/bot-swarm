@@ -3,13 +3,15 @@
 use crate::error::{PluginError, Result};
 use crate::manifest::{validate_package_id, ExtensionManifest};
 use bs_storage::AppPaths;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Overlay priority layer (Priority 1 = `Local` > Priority 2 = `Installed` > Priority 3 = `Bundled`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PackageLayer {
     Local = 1,
     Installed = 2,
@@ -30,6 +32,35 @@ pub struct ResolvedPackage {
     pub layer: PackageLayer,
     pub path: PathBuf,
     pub manifest: ExtensionManifest,
+}
+
+/// A package directory that the overlay skipped, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageScanError {
+    pub layer: PackageLayer,
+    pub path: PathBuf,
+    pub error: String,
+}
+
+/// Result of [`OverlayResolver::scan`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OverlayScan {
+    /// The highest-priority valid package per ID, sorted by ID.
+    pub packages: Vec<ResolvedPackage>,
+    /// Package directories that did not load.
+    pub errors: Vec<PackageScanError>,
+}
+
+/// Reads `<dir>/manifest.toml` and checks that its `id` is `dir_name`.
+fn load_package_dir(dir: &Path, dir_name: &str) -> Result<ExtensionManifest> {
+    let manifest = ExtensionManifest::from_file(&dir.join("manifest.toml"))?;
+    if manifest.id != dir_name {
+        return Err(PluginError::ManifestValidation(format!(
+            "manifest id `{}` does not match its directory `{dir_name}`",
+            manifest.id
+        )));
+    }
+    Ok(manifest)
 }
 
 /// Resolves packages across `local/`, `installed/`, and `bundled/` directories.
@@ -64,8 +95,31 @@ impl OverlayResolver {
     }
 
     /// Scans all 3 layers and returns the highest-priority [`ResolvedPackage`] per package ID.
+    ///
+    /// A package directory that does not load (no readable manifest, an invalid manifest, or a
+    /// manifest `id` that is not the directory name) is skipped with a warning; it never hides
+    /// the other packages. [`OverlayResolver::scan`] also returns those errors.
     pub fn resolve_all(&self) -> Result<Vec<ResolvedPackage>> {
+        let scan = self.scan();
+        for err in &scan.errors {
+            tracing::warn!(
+                layer = ?err.layer,
+                path = %err.path.display(),
+                error = %err.error,
+                "skipping a package that does not load"
+            );
+        }
+        Ok(scan.packages)
+    }
+
+    /// Scans all 3 layers: the highest-priority valid package per ID, plus one error per
+    /// package directory (or layer directory) that could not be read.
+    ///
+    /// Directories whose name starts with `.` (staging copies) are ignored. When the copy of a
+    /// package in a higher layer is invalid, the valid copy in a lower layer is active.
+    pub fn scan(&self) -> OverlayScan {
         let mut by_id: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
+        let mut errors = Vec::new();
         // Scan lowest priority to highest so higher layers override lower ones.
         for (layer, dir) in [
             (PackageLayer::Bundled, &self.bundled_dir),
@@ -75,32 +129,60 @@ impl OverlayResolver {
             if !dir.is_dir() {
                 continue;
             }
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                let pkg_dir = entry.path();
-                if !pkg_dir.is_dir() {
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    errors.push(PackageScanError {
+                        layer,
+                        path: dir.clone(),
+                        error: err.to_string(),
+                    });
                     continue;
                 }
-                let manifest_path = pkg_dir.join("manifest.toml");
-                if !manifest_path.is_file() {
+            };
+            let mut pkg_dirs: Vec<PathBuf> =
+                entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            pkg_dirs.sort();
+            for pkg_dir in pkg_dirs {
+                let Some(name) = pkg_dir.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || !pkg_dir.is_dir() {
                     continue;
                 }
-                let manifest = ExtensionManifest::from_file(&manifest_path)?;
-                by_id.insert(
-                    manifest.id.clone(),
-                    ResolvedPackage {
-                        id: manifest.id.clone(),
+                if !pkg_dir.join("manifest.toml").is_file() {
+                    continue;
+                }
+                match load_package_dir(&pkg_dir, name) {
+                    Ok(manifest) => {
+                        by_id.insert(
+                            manifest.id.clone(),
+                            ResolvedPackage {
+                                id: manifest.id.clone(),
+                                layer,
+                                path: pkg_dir,
+                                manifest,
+                            },
+                        );
+                    }
+                    Err(err) => errors.push(PackageScanError {
                         layer,
                         path: pkg_dir,
-                        manifest,
-                    },
-                );
+                        error: err.to_string(),
+                    }),
+                }
             }
         }
-        Ok(by_id.into_values().collect())
+        OverlayScan {
+            packages: by_id.into_values().collect(),
+            errors,
+        }
     }
 
     /// Resolves a single package by ID (`local` > `installed` > `bundled`).
+    ///
+    /// As in [`OverlayResolver::resolve_all`], an invalid copy in a higher layer is skipped
+    /// with a warning.
     pub fn resolve(&self, package_id: &str) -> Result<Option<ResolvedPackage>> {
         validate_package_id(package_id)?;
         for (layer, dir) in [
@@ -108,14 +190,22 @@ impl OverlayResolver {
             (PackageLayer::Installed, &self.installed_dir),
             (PackageLayer::Bundled, &self.bundled_dir),
         ] {
-            if let Some(pkg) = self.load_from_layer_dir(dir, layer, package_id)? {
-                return Ok(Some(pkg));
+            match self.load_from_layer_dir(dir, layer, package_id) {
+                Ok(Some(pkg)) => return Ok(Some(pkg)),
+                Ok(None) => {}
+                Err(err) => tracing::warn!(
+                    package = %package_id,
+                    layer = ?layer,
+                    error = %err,
+                    "skipping a package copy that does not load"
+                ),
             }
         }
         Ok(None)
     }
 
-    /// Loads a package specifically from one layer (ignoring higher/lower overrides).
+    /// Loads a package specifically from one layer (ignoring higher/lower overrides). Fails
+    /// when that layer's copy is invalid.
     pub fn resolve_in_layer(
         &self,
         layer: PackageLayer,
@@ -130,6 +220,7 @@ impl OverlayResolver {
         self.load_from_layer_dir(dir, layer, package_id)
     }
 
+    /// A package lives in `<layer>/<id>/`; nothing else in the layer is read.
     fn load_from_layer_dir(
         &self,
         layer_dir: &Path,
@@ -137,36 +228,16 @@ impl OverlayResolver {
         package_id: &str,
     ) -> Result<Option<ResolvedPackage>> {
         let direct = layer_dir.join(package_id);
-        if direct.is_dir() && direct.join("manifest.toml").is_file() {
-            let manifest = ExtensionManifest::from_file(&direct.join("manifest.toml"))?;
-            if manifest.id == package_id {
-                return Ok(Some(ResolvedPackage {
-                    id: manifest.id.clone(),
-                    layer,
-                    path: direct,
-                    manifest,
-                }));
-            }
-        }
-        if !layer_dir.is_dir() {
+        if !direct.is_dir() || !direct.join("manifest.toml").is_file() {
             return Ok(None);
         }
-        for entry in fs::read_dir(layer_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() && path.join("manifest.toml").is_file() {
-                let manifest = ExtensionManifest::from_file(&path.join("manifest.toml"))?;
-                if manifest.id == package_id {
-                    return Ok(Some(ResolvedPackage {
-                        id: manifest.id.clone(),
-                        layer,
-                        path,
-                        manifest,
-                    }));
-                }
-            }
-        }
-        Ok(None)
+        let manifest = load_package_dir(&direct, package_id)?;
+        Ok(Some(ResolvedPackage {
+            id: manifest.id.clone(),
+            layer,
+            path: direct,
+            manifest,
+        }))
     }
 
     /// Copies the active `installed/` or `bundled/` package into `packages/local/<id>/`
@@ -417,6 +488,63 @@ mod tests {
 
         let all = resolver.resolve_all()?;
         assert_eq!(all.len(), 2);
+        Ok(())
+    }
+
+    /// review-3 P4: one bad package directory never hides the other packages.
+    #[test]
+    fn invalid_packages_are_skipped_and_reported() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let resolver = OverlayResolver::new(
+            tmp.path().join("local"),
+            tmp.path().join("installed"),
+            tmp.path().join("bundled"),
+        );
+        write_pkg(&resolver.installed_dir, "alpha", "1.0.0", "const a = 1;")?;
+        write_pkg(&resolver.installed_dir, "beta", "1.0.0", "const b = 1;")?;
+        // A half-written local override of alpha: the installed copy stays active.
+        fs::create_dir_all(resolver.local_dir.join("alpha"))?;
+        fs::write(
+            resolver.local_dir.join("alpha/manifest.toml"),
+            "id = \"alpha\"\nkind =",
+        )?;
+        // A manifest whose id is not its directory name.
+        let wrong = write_pkg(&resolver.installed_dir, "gamma", "1.0.0", "")?;
+        fs::rename(&wrong, resolver.installed_dir.join("not-gamma"))?;
+        // Staging directories are ignored.
+        write_pkg(&resolver.installed_dir, ".staging-beta", "1.0.0", "")?;
+
+        let scan = resolver.scan();
+        let ids: Vec<(&str, PackageLayer)> = scan
+            .packages
+            .iter()
+            .map(|p| (p.id.as_str(), p.layer))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("alpha", PackageLayer::Installed),
+                ("beta", PackageLayer::Installed)
+            ]
+        );
+        let mut bad: Vec<PathBuf> = scan.errors.iter().map(|e| e.path.clone()).collect();
+        bad.sort();
+        assert_eq!(
+            bad,
+            vec![
+                resolver.installed_dir.join("not-gamma"),
+                resolver.local_dir.join("alpha"),
+            ]
+        );
+        assert_eq!(resolver.resolve_all()?.len(), 2);
+        assert_eq!(
+            resolver.resolve("alpha")?.map(|p| p.layer),
+            Some(PackageLayer::Installed)
+        );
+        assert!(resolver.resolve("gamma")?.is_none());
+        assert!(resolver
+            .resolve_in_layer(PackageLayer::Local, "alpha")
+            .is_err());
         Ok(())
     }
 }

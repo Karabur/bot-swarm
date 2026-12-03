@@ -19,8 +19,8 @@
 use bs_mcp::{CallToolResult, McpSessionPrincipal, McpToolDefinition};
 use bs_plugins::{
     compute_dir_tree_hash, plugin_entry_file, ExtensionKind, ExtensionManifest, ExtensionRegistry,
-    OverlayResolver, PackageLayer, PluginError, PluginHostDeps, PluginRuntime, PluginRuntimeConfig,
-    PluginSecretLeaser,
+    OverlayResolver, PackageLayer, PackageScanError, PluginError, PluginHostDeps, PluginRuntime,
+    PluginRuntimeConfig, PluginSecretLeaser,
 };
 use bs_proto::SessionId;
 use bs_storage::StorageDb;
@@ -89,6 +89,8 @@ pub struct LogicPluginHost {
     secrets: Mutex<Option<Arc<dyn PluginSecretLeaser>>>,
     config: Mutex<PluginRuntimeConfig>,
     plugins: Mutex<BTreeMap<String, PluginEntry>>,
+    /// Package directories the last sync skipped because they did not load.
+    package_errors: Mutex<Vec<PackageScanError>>,
     /// One sync at a time (reload events can come in bursts).
     sync_lock: tokio::sync::Mutex<()>,
 }
@@ -124,6 +126,7 @@ impl LogicPluginHost {
             secrets: Mutex::new(None),
             config: Mutex::new(PluginRuntimeConfig::default()),
             plugins: Mutex::new(BTreeMap::new()),
+            package_errors: Mutex::new(Vec::new()),
             sync_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -161,6 +164,16 @@ impl LogicPluginHost {
             .collect()
     }
 
+    /// Package directories (of any kind) that the last [`LogicPluginHost::sync`] skipped
+    /// because they did not load: a broken manifest, or a manifest `id` that is not the
+    /// directory name.
+    pub fn package_errors(&self) -> Vec<PackageScanError> {
+        self.package_errors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// Brings the loaded plugins in line with the packages of `overlay`: loads new ones,
     /// loads changed ones again, and removes the tools of packages that are gone. Returns the
     /// status afterwards.
@@ -170,10 +183,20 @@ impl LogicPluginHost {
         // Reading package files is blocking work.
         let sources = match tokio::task::spawn_blocking(move || read_logic_packages(&overlay)).await
         {
-            Ok(Ok(sources)) => sources,
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "could not read the plugin packages");
-                return self.status();
+            Ok((sources, errors)) => {
+                for err in &errors {
+                    tracing::warn!(
+                        layer = ?err.layer,
+                        path = %err.path.display(),
+                        error = %err.error,
+                        "skipping a package that does not load"
+                    );
+                }
+                *self
+                    .package_errors
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = errors;
+                sources
             }
             Err(err) => {
                 tracing::warn!(error = %err, "reading the plugin packages panicked");
@@ -391,11 +414,13 @@ impl LogicPluginHost {
 }
 
 /// Reads every logic plugin package of the overlay (highest layer per identifier).
+/// Package directories that did not load are returned as errors; they do not stop the others.
 fn read_logic_packages(
     overlay: &OverlayResolver,
-) -> bs_plugins::Result<BTreeMap<String, PackageSource>> {
+) -> (BTreeMap<String, PackageSource>, Vec<PackageScanError>) {
     let mut out = BTreeMap::new();
-    for pkg in overlay.resolve_all()? {
+    let scan = overlay.scan();
+    for pkg in scan.packages {
         if !is_logic_kind(pkg.manifest.kind) {
             continue;
         }
@@ -426,5 +451,5 @@ fn read_logic_packages(
             },
         );
     }
-    Ok(out)
+    (out, scan.errors)
 }

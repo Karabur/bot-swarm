@@ -29,8 +29,8 @@ pub use manifest::{
     SUPPORTED_API_VERSION,
 };
 pub use overlay::{
-    compute_dir_tree_hash, compute_upstream_content_hash, OverlayResolver, PackageLayer,
-    ResolvedPackage,
+    compute_dir_tree_hash, compute_upstream_content_hash, OverlayResolver, OverlayScan,
+    PackageLayer, PackageScanError, ResolvedPackage,
 };
 pub use qjs_runtime::{
     namespaced_tool_name, plugin_entry_file, plugin_tool_prefix, run_package_verification,
