@@ -228,6 +228,9 @@ pub struct RecoveryReport {
     pub requeued: Vec<SessionId>,
     /// Sessions marked `Failed` with [`INTERRUPTED_BY_RESTART`].
     pub failed: Vec<SessionId>,
+    /// Queued chat turns (user messages) put back on their session's FIFO. Group chat wakes
+    /// are left for [`crate::GroupChatRouter::replay_pending_wakes`].
+    pub replayed_chat_turns: usize,
 }
 
 /// Persisted input of a background session (`task_seed` session event).
@@ -297,15 +300,77 @@ struct QueuedBackgroundJob {
     steer_rx: mpsc::UnboundedReceiver<String>,
 }
 
+/// Who queued a chat turn. It is persisted with the turn, so a restart can replay the turn and
+/// its owner can finish it (review-3 R5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "origin", rename_all = "snake_case")]
+pub enum ChatTurnOrigin {
+    /// A message the user sent (its `user` session event is already persisted).
+    User,
+    /// A group chat wake: the [`crate::GroupChatRouter`] posts the answer to `channel_id`.
+    GroupWake {
+        channel_id: String,
+        trigger_msg_id: String,
+        bot_id: BotId,
+    },
+}
+
+impl ChatTurnOrigin {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::GroupWake { .. } => "group_wake",
+        }
+    }
+}
+
+/// A queued group chat wake turn that was not started before the last shutdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingGroupWake {
+    /// Queue id of the persisted turn.
+    pub turn_id: i64,
+    pub session_id: SessionId,
+    pub channel_id: String,
+    pub trigger_msg_id: String,
+    pub bot_id: BotId,
+}
+
 struct ChatTurn {
+    /// Row in `pending_chat_turns` (removed when the turn ends).
+    pending_id: i64,
     input_prompt: String,
-    system_context: String,
-    done_tx: oneshot::Sender<Result<SessionTurnResult>>,
+    done_tx: Option<oneshot::Sender<Result<SessionTurnResult>>>,
 }
 
 struct ChatSessionWorker {
     tx: mpsc::UnboundedSender<ChatTurn>,
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+}
+
+type BotRegistry = Arc<RwLock<HashMap<(Option<ProjectId>, BotId), RegisteredBot>>>;
+type ProjectRegistry = Arc<RwLock<HashMap<ProjectId, RegisteredProject>>>;
+
+/// What the system preamble is built from. Shared by the scheduler and the chat workers, which
+/// build the preamble when a turn starts.
+#[derive(Clone)]
+struct PromptSources {
+    node_id: NodeId,
+    world_hub: Arc<WorldHub>,
+    bots: BotRegistry,
+    projects: ProjectRegistry,
+}
+
+/// The interactive chat lane: one FIFO worker per chat session. Queued turns are persisted in
+/// `pending_chat_turns` until they end.
+struct ChatLane {
+    node_id: NodeId,
+    db: StorageDb,
+    world_hub: Arc<WorldHub>,
+    executor: Arc<dyn SessionExecutor>,
+    prompts: PromptSources,
+    active_sessions: Arc<RwLock<HashMap<SessionId, ActiveSessionHandle>>>,
+    workers: Mutex<HashMap<SessionId, ChatSessionWorker>>,
+    limits: TurnLimits,
 }
 
 #[derive(Debug, Clone)]
@@ -325,10 +390,11 @@ pub struct SessionScheduler {
     policy_gate: Arc<dyn PolicyGate>,
     executor: Arc<dyn SessionExecutor>,
     worktree_manager: Arc<WorktreeManager>,
-    bots: RwLock<HashMap<(Option<ProjectId>, BotId), RegisteredBot>>,
-    projects: RwLock<HashMap<ProjectId, RegisteredProject>>,
+    bots: BotRegistry,
+    projects: ProjectRegistry,
+    prompts: PromptSources,
     background_lanes: Mutex<HashMap<String, BotBackgroundLane>>,
-    chat_workers: Mutex<HashMap<SessionId, ChatSessionWorker>>,
+    chat: Arc<ChatLane>,
     active_sessions: Arc<RwLock<HashMap<SessionId, ActiveSessionHandle>>>,
     callback_tx: broadcast::Sender<(SessionId, TaskCallbackEvent)>,
     turn_limits: TurnLimits,
@@ -377,6 +443,29 @@ impl SessionScheduler {
         worktree_manager: Arc<WorktreeManager>,
     ) -> Self {
         let (callback_tx, _) = broadcast::channel(CALLBACK_CHANNEL_CAPACITY);
+        let bots: BotRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let projects: ProjectRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let prompts = PromptSources {
+            node_id: node_id.clone(),
+            world_hub: Arc::clone(&world_hub),
+            bots: Arc::clone(&bots),
+            projects: Arc::clone(&projects),
+        };
+        let active_sessions = Arc::new(RwLock::new(HashMap::new()));
+        let turn_limits = TurnLimits {
+            cancel_deadline: DEFAULT_TURN_CANCEL_DEADLINE,
+            running: Arc::new(AtomicUsize::new(0)),
+        };
+        let chat = Arc::new(ChatLane {
+            node_id: node_id.clone(),
+            db: db.clone(),
+            world_hub: Arc::clone(&world_hub),
+            executor: Arc::clone(&executor),
+            prompts: prompts.clone(),
+            active_sessions: Arc::clone(&active_sessions),
+            workers: Mutex::new(HashMap::new()),
+            limits: turn_limits.clone(),
+        });
         Self {
             node_id,
             db,
@@ -384,16 +473,14 @@ impl SessionScheduler {
             policy_gate,
             executor,
             worktree_manager,
-            bots: RwLock::new(HashMap::new()),
-            projects: RwLock::new(HashMap::new()),
+            bots,
+            projects,
+            prompts,
             background_lanes: Mutex::new(HashMap::new()),
-            chat_workers: Mutex::new(HashMap::new()),
-            active_sessions: Arc::new(RwLock::new(HashMap::new())),
+            chat,
+            active_sessions,
             callback_tx,
-            turn_limits: TurnLimits {
-                cancel_deadline: DEFAULT_TURN_CANCEL_DEADLINE,
-                running: Arc::new(AtomicUsize::new(0)),
-            },
+            turn_limits,
         }
     }
 
@@ -401,6 +488,10 @@ impl SessionScheduler {
     /// lane slot (default [`DEFAULT_TURN_CANCEL_DEADLINE`]).
     pub fn with_turn_cancel_deadline(mut self, deadline: Duration) -> Self {
         self.turn_limits.cancel_deadline = deadline;
+        match Arc::get_mut(&mut self.chat) {
+            Some(chat) => chat.limits.cancel_deadline = deadline,
+            None => tracing::warn!("chat lane already shared; cancel deadline not applied to chat"),
+        }
         self
     }
 
@@ -551,24 +642,7 @@ impl SessionScheduler {
 
     /// Lists the registered Bots, sorted by scope and then by `BotId` (deterministic order).
     pub fn registered_bots(&self) -> Vec<RegisteredBotInfo> {
-        let mut out: Vec<RegisteredBotInfo> = self
-            .bots
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .map(|((scope, bot_id), bot)| RegisteredBotInfo {
-                scope_project_id: scope.clone(),
-                bot_id: bot_id.clone(),
-                name: bot.manifest.name.clone(),
-                role: bot.manifest.role.clone(),
-            })
-            .collect();
-        out.sort_by(|a, b| {
-            let a_scope = a.scope_project_id.as_ref().map(|p| p.as_str());
-            let b_scope = b.scope_project_id.as_ref().map(|p| p.as_str());
-            (a_scope, a.bot_id.as_str()).cmp(&(b_scope, b.bot_id.as_str()))
-        });
-        out
+        self.prompts.registered_bots()
     }
 
     /// Subscribes to [`TaskCallbackEvent`] notifications routed back to `origin_session_id`.
@@ -634,25 +708,25 @@ impl SessionScheduler {
     /// Enqueues a chat turn onto the session's dedicated interactive FIFO queue.
     ///
     /// Returns a oneshot receiver yielding the turn's result once complete. This path never waits
-    /// on `max_concurrent_sessions`.
+    /// on `max_concurrent_sessions`. The turn is persisted until it ends, so a restart replays
+    /// it (review-3 R5).
     pub async fn submit_chat_turn(
         &self,
         session_id: &SessionId,
         user_message: String,
     ) -> Result<oneshot::Receiver<Result<SessionTurnResult>>> {
-        let record = self
-            .db
-            .sessions()
-            .get_session(session_id)
-            .await?
-            .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))?;
+        self.submit_chat_turn_with_origin(session_id, user_message, ChatTurnOrigin::User)
+            .await
+    }
 
-        if record.kind != SessionKind::Chat {
-            return Err(CoreError::InvalidOperation(format!(
-                "session `{session_id}` is `{}`, expected `chat`",
-                record.kind
-            )));
-        }
+    /// Like [`Self::submit_chat_turn`], with the origin persisted alongside the queued turn.
+    pub async fn submit_chat_turn_with_origin(
+        &self,
+        session_id: &SessionId,
+        message: String,
+        origin: ChatTurnOrigin,
+    ) -> Result<oneshot::Receiver<Result<SessionTurnResult>>> {
+        let record = self.chat_record(session_id).await?;
 
         let now = now_ms_i64();
         self.db
@@ -661,26 +735,107 @@ impl SessionScheduler {
                 session_id: session_id.clone(),
                 seq: None,
                 role: "user".to_owned(),
-                payload: serde_json::json!({ "text": user_message }),
+                payload: serde_json::json!({ "text": message }),
                 created_at_ms: now,
             })
             .await?;
+        let origin_json = serde_json::to_value(&origin)?;
+        let pending_id = self
+            .db
+            .sessions()
+            .insert_pending_chat_turn(
+                session_id,
+                &message,
+                origin.as_str(),
+                Some(&origin_json),
+                now,
+            )
+            .await?;
 
-        let system_context = self
-            .load_bot_system_context(record.project_id.as_ref(), record.bot_id.as_ref())
-            .await;
-
-        let worker_tx = self.ensure_chat_worker(record);
         let (done_tx, done_rx) = oneshot::channel();
-        worker_tx
-            .send(ChatTurn {
-                input_prompt: user_message,
-                system_context,
-                done_tx,
-            })
-            .map_err(|_| CoreError::ChannelClosed("chat session worker"))?;
-
+        self.chat.dispatch(
+            &record,
+            ChatTurn {
+                pending_id,
+                input_prompt: message,
+                done_tx: Some(done_tx),
+            },
+        )?;
         Ok(done_rx)
+    }
+
+    /// Queued group chat wake turns that were not started before the last shutdown. The
+    /// [`crate::GroupChatRouter`] replays them with [`Self::replay_pending_chat_turn`].
+    pub async fn pending_group_wakes(&self) -> Result<Vec<PendingGroupWake>> {
+        let mut out = Vec::new();
+        for turn in self.db.sessions().list_pending_chat_turns().await? {
+            if turn.started_at_ms.is_some() || turn.origin != "group_wake" {
+                continue;
+            }
+            let origin = turn
+                .origin_json
+                .clone()
+                .and_then(|v| serde_json::from_value::<ChatTurnOrigin>(v).ok());
+            if let Some(ChatTurnOrigin::GroupWake {
+                channel_id,
+                trigger_msg_id,
+                bot_id,
+            }) = origin
+            {
+                out.push(PendingGroupWake {
+                    turn_id: turn.id,
+                    session_id: turn.session_id,
+                    channel_id,
+                    trigger_msg_id,
+                    bot_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Puts a persisted, not yet started chat turn back on its session's FIFO (restart replay).
+    pub async fn replay_pending_chat_turn(
+        &self,
+        turn_id: i64,
+    ) -> Result<oneshot::Receiver<Result<SessionTurnResult>>> {
+        let turn = self
+            .db
+            .sessions()
+            .list_pending_chat_turns()
+            .await?
+            .into_iter()
+            .find(|t| t.id == turn_id && t.started_at_ms.is_none())
+            .ok_or_else(|| {
+                CoreError::InvalidOperation(format!("no queued chat turn `{turn_id}`"))
+            })?;
+        let record = self.chat_record(&turn.session_id).await?;
+        let (done_tx, done_rx) = oneshot::channel();
+        self.chat.dispatch(
+            &record,
+            ChatTurn {
+                pending_id: turn.id,
+                input_prompt: turn.input_prompt,
+                done_tx: Some(done_tx),
+            },
+        )?;
+        Ok(done_rx)
+    }
+
+    async fn chat_record(&self, session_id: &SessionId) -> Result<SessionRecord> {
+        let record = self
+            .db
+            .sessions()
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))?;
+        if record.kind != SessionKind::Chat {
+            return Err(CoreError::InvalidOperation(format!(
+                "session `{session_id}` is `{}`, expected `chat`",
+                record.kind
+            )));
+        }
+        Ok(record)
     }
 
     /// Convenience helper that submits an interactive chat turn and awaits its completion.
@@ -902,7 +1057,8 @@ impl SessionScheduler {
             if handle.kind == SessionKind::Chat {
                 let chat_cancel = {
                     let guard = self
-                        .chat_workers
+                        .chat
+                        .workers
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     guard.get(session_id).and_then(|w| {
@@ -1139,14 +1295,55 @@ impl SessionScheduler {
             }
         }
 
-        if !report.requeued.is_empty() || !report.failed.is_empty() {
+        report.replayed_chat_turns = self.replay_queued_chat_turns().await?;
+
+        if !report.requeued.is_empty()
+            || !report.failed.is_empty()
+            || report.replayed_chat_turns > 0
+        {
             tracing::info!(
                 requeued = report.requeued.len(),
                 failed = report.failed.len(),
+                replayed_chat_turns = report.replayed_chat_turns,
                 "recovered sessions interrupted by host restart"
             );
         }
         Ok(report)
+    }
+
+    /// Restart recovery for the chat lane: a turn that had started died with the old process
+    /// (its session was failed above), so it is dropped; turns still waiting are put back on
+    /// their session's FIFO in order. Group chat wakes stay persisted for the router, which
+    /// posts their answers.
+    async fn replay_queued_chat_turns(&self) -> Result<usize> {
+        let mut replayed = 0;
+        for turn in self.db.sessions().list_pending_chat_turns().await? {
+            if turn.started_at_ms.is_some() {
+                self.db.sessions().delete_pending_chat_turn(turn.id).await?;
+                continue;
+            }
+            if turn.origin == "group_wake" {
+                continue;
+            }
+            let record = match self.chat_record(&turn.session_id).await {
+                Ok(record) => record,
+                Err(err) => {
+                    tracing::warn!(session_id = %turn.session_id, error = %err, "dropping queued chat turn");
+                    self.db.sessions().delete_pending_chat_turn(turn.id).await?;
+                    continue;
+                }
+            };
+            self.chat.dispatch(
+                &record,
+                ChatTurn {
+                    pending_id: turn.id,
+                    input_prompt: turn.input_prompt,
+                    done_tx: None,
+                },
+            )?;
+            replayed += 1;
+        }
+        Ok(replayed)
     }
 
     async fn load_task_seed(&self, session_id: &SessionId) -> Result<Option<TaskSeed>> {
@@ -1335,102 +1532,16 @@ impl SessionScheduler {
         Ok(Some(wt))
     }
 
-    /// System context for a `chat` turn: the canonical [`PromptBuilder`] preamble with the
-    /// Project manifest summary.
-    async fn load_bot_system_context(
-        &self,
-        project_id: Option<&ProjectId>,
-        bot_id: Option<&BotId>,
-    ) -> String {
-        self.bot_system_preamble(project_id, bot_id, true).await
-    }
-
-    /// Builds the canonical system preamble (`FR-U5`): environment, `SOUL.md`, `AGENTS.md`,
-    /// recent memory, sibling Bots in the same scope, and the Project-State Hygiene rule.
-    /// Returns an empty string for sessions without a Bot.
+    /// Builds the canonical system preamble (`FR-U5`); see [`PromptSources`].
     async fn bot_system_preamble(
         &self,
         project_id: Option<&ProjectId>,
         bot_id: Option<&BotId>,
         include_project_summary: bool,
     ) -> String {
-        let Some(bot_id) = bot_id else {
-            return String::new();
-        };
-        let registered = {
-            let guard = self
-                .bots
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard
-                .get(&(project_id.cloned(), bot_id.clone()))
-                .or_else(|| guard.get(&(None, bot_id.clone())))
-                .cloned()
-        };
-        let bot_ctx = match registered.as_ref().and_then(|b| b.workspace_dir.clone()) {
-            Some(dir) => match load_bot_context(&dir, 8).await {
-                Ok(ctx) => Some(ctx),
-                Err(err) => {
-                    tracing::debug!(error = %err, bot_dir = %dir.display(), "unable to load bot context");
-                    None
-                }
-            },
-            None => None,
-        };
-        let project = project_id.and_then(|pid| {
-            self.projects
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(pid)
-                .cloned()
-        });
-        let (bot_name, bot_role) = match registered.as_ref().map(|b| &b.manifest) {
-            Some(manifest) => (manifest.name.clone(), manifest.role.clone()),
-            None => (bot_id.to_string(), None),
-        };
-        let sibling_bots = self
-            .registered_bots()
-            .into_iter()
-            .filter(|b| b.scope_project_id.as_ref() == project_id)
-            .map(|b| SiblingBotInfo {
-                slug: slug_from_bot_id(&b.bot_id),
-                bot_id: b.bot_id,
-                name: b.name,
-                role: b.role,
-            })
-            .collect();
-        let node_name = self
-            .world_hub
-            .snapshot()
-            .nodes
-            .into_iter()
-            .find(|n| n.id == self.node_id)
-            .map(|n| n.name)
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| self.node_id.to_string());
-
-        let mut ctx = PromptContext {
-            node_id: self.node_id.clone(),
-            node_name,
-            os: std::env::consts::OS.to_owned(),
-            project_id: project_id.cloned(),
-            project_name: project.as_ref().map(|p| p.name.clone()),
-            bot_id: bot_id.clone(),
-            bot_name,
-            bot_role,
-            soul_md: String::new(),
-            agents_md: String::new(),
-            recent_memories: Vec::new(),
-            sibling_bots,
-            project_context_summary: project
-                .as_ref()
-                .filter(|_| include_project_summary)
-                .map(project_manifest_summary),
-        };
-        if let Some(bot_ctx) = &bot_ctx {
-            ctx = ctx.with_bot_context(bot_ctx);
-        }
-        PromptBuilder::new().build_system_preamble(&ctx)
+        self.prompts
+            .bot_system_preamble(project_id, bot_id, include_project_summary)
+            .await
     }
 
     async fn build_distilled_task_system_context(
@@ -1607,29 +1718,42 @@ impl SessionScheduler {
 
         BotBackgroundLane { queue_tx }
     }
+}
 
-    fn ensure_chat_worker(&self, record: SessionRecord) -> mpsc::UnboundedSender<ChatTurn> {
-        let session_id = record.session_id.clone();
+impl ChatLane {
+    /// Hands `turn` to the session's FIFO worker, starting the worker if needed.
+    fn dispatch(self: &Arc<Self>, record: &SessionRecord, turn: ChatTurn) -> Result<()> {
         let mut workers = self
-            .chat_workers
+            .workers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = workers.get(&session_id) {
-            return existing.tx.clone();
+        if let Some(existing) = workers.get(&record.session_id) {
+            return existing
+                .tx
+                .send(turn)
+                .map_err(|_| CoreError::ChannelClosed("chat session worker"));
         }
+        let worker = self.spawn_worker(record.clone());
+        let sent = worker
+            .tx
+            .send(turn)
+            .map_err(|_| CoreError::ChannelClosed("chat session worker"));
+        workers.insert(record.session_id.clone(), worker);
+        sent
+    }
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<ChatTurn>();
+    fn spawn_worker(self: &Arc<Self>, record: SessionRecord) -> ChatSessionWorker {
+        let (tx, rx) = mpsc::unbounded_channel::<ChatTurn>();
         let active_cancel = Arc::new(Mutex::new(None::<CancellationToken>));
         let (steer_tx, steer_rx) = mpsc::unbounded_channel::<String>();
         let steer_tx_handle = Arc::new(Mutex::new(steer_tx));
-
         {
             let mut active = self
                 .active_sessions
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             active.insert(
-                session_id.clone(),
+                record.session_id.clone(),
                 ActiveSessionHandle {
                     kind: SessionKind::Chat,
                     steer_tx: Arc::clone(&steer_tx_handle),
@@ -1637,173 +1761,293 @@ impl SessionScheduler {
                 },
             );
         }
+        tokio::spawn(run_chat_worker(
+            Arc::clone(self),
+            record,
+            rx,
+            Arc::clone(&active_cancel),
+            steer_tx_handle,
+            steer_rx,
+        ));
+        ChatSessionWorker { tx, active_cancel }
+    }
+}
 
-        let node_id = self.node_id.clone();
-        let db = self.db.clone();
-        let world_hub = Arc::clone(&self.world_hub);
-        let executor = Arc::clone(&self.executor);
-        let active_cancel_c = Arc::clone(&active_cancel);
-        let limits = self.turn_limits.clone();
-
-        tokio::spawn(async move {
-            let mut steer_rx = Some(steer_rx);
-            while let Some(turn) = rx.recv().await {
-                let turn_cancel = CancellationToken::new();
-                {
-                    let mut guard = active_cancel_c
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    *guard = Some(turn_cancel.clone());
-                }
-
-                let now = now_ms_i64();
-                let _ = db
-                    .sessions()
-                    .update_session_state(&record.session_id, SessionState::Thinking, now)
-                    .await;
-                let mut live_rec = record.clone();
-                live_rec.state = SessionState::Thinking;
-                live_rec.updated_at_ms = now;
-                world_hub.upsert_session(session_record_to_world(
-                    &node_id,
-                    &live_rec,
-                    ActivityKind::Chatting,
-                ));
-
-                let turn_steer_rx = steer_rx.take().unwrap_or_else(|| {
-                    let (_, rx_fallback) = mpsc::unbounded_channel();
-                    rx_fallback
-                });
-
-                let ctx = SessionTurnContext {
-                    session_id: record.session_id.clone(),
-                    node_id: node_id.clone(),
-                    project_id: record.project_id.clone(),
-                    bot_id: record.bot_id.clone(),
-                    kind: SessionKind::Chat,
-                    origin_session_id: None,
-                    title: record.title.clone(),
-                    input_prompt: turn.input_prompt,
-                    distilled_brief: None,
-                    context_refs: Vec::new(),
-                    workflow_id: None,
-                    system_context: turn.system_context,
-                    worktree_path: None,
-                    worktree_branch: None,
-                    steer_rx: turn_steer_rx,
-                    events: SessionEventSink::new(
-                        Arc::clone(&world_hub),
-                        record.session_id.clone(),
-                    ),
-                };
-                let turn_events = ctx.events.clone();
-
-                let exec_res =
-                    execute_turn_bounded(executor.as_ref(), ctx, turn_cancel.clone(), &limits)
-                        .await;
-
-                // Install a fresh steer channel for the next sequential turn on this chat session.
-                let (next_tx, next_rx) = mpsc::unbounded_channel();
-                {
-                    let mut guard = steer_tx_handle
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    *guard = next_tx;
-                }
-                steer_rx = Some(next_rx);
-
-                let finish_now = now_ms_i64();
-                match exec_res {
-                    Ok(result) => {
-                        let _ = db
-                            .sessions()
-                            .append_session_event(&NewSessionEvent {
-                                session_id: record.session_id.clone(),
-                                seq: None,
-                                role: "assistant".to_owned(),
-                                payload: serde_json::json!({
-                                    "text": result.output_text,
-                                    "summary": result.summary,
-                                    "final_state": result.final_state,
-                                }),
-                                created_at_ms: finish_now,
-                            })
-                            .await;
-                        let _ = db
-                            .sessions()
-                            .update_session_state(
-                                &record.session_id,
-                                result.final_state,
-                                finish_now,
-                            )
-                            .await;
-                        live_rec.state = result.final_state;
-                        live_rec.updated_at_ms = finish_now;
-                        world_hub.upsert_session(session_record_to_world(
-                            &node_id,
-                            &live_rec,
-                            activity_for_final_state(result.final_state),
-                        ));
-                        turn_events.turn_finished(result.final_state, &result.output_text);
-                        let _ = turn.done_tx.send(Ok(result));
-                    }
-                    Err(err) => {
-                        let fail_state =
-                            if matches!(err, CoreError::Cancelled) || turn_cancel.is_cancelled() {
-                                SessionState::Cancelled
-                            } else {
-                                SessionState::Failed
-                            };
-                        let fail_text = if fail_state == SessionState::Cancelled {
-                            "Turn cancelled".to_owned()
-                        } else {
-                            err.to_string()
-                        };
-                        let _ = db
-                            .sessions()
-                            .append_session_event(&NewSessionEvent {
-                                session_id: record.session_id.clone(),
-                                seq: None,
-                                role: "assistant".to_owned(),
-                                payload: serde_json::json!({
-                                    "text": fail_text,
-                                    "summary": truncate_summary(&fail_text, 160),
-                                    "final_state": fail_state,
-                                }),
-                                created_at_ms: finish_now,
-                            })
-                            .await;
-                        let _ = db
-                            .sessions()
-                            .update_session_state(&record.session_id, fail_state, finish_now)
-                            .await;
-                        live_rec.state = fail_state;
-                        live_rec.updated_at_ms = finish_now;
-                        world_hub.upsert_session(session_record_to_world(
-                            &node_id,
-                            &live_rec,
-                            ActivityKind::Idle,
-                        ));
-                        turn_events.turn_finished(fail_state, &fail_text);
-                        let _ = turn.done_tx.send(Err(err));
-                    }
-                }
-
-                let mut guard = active_cancel_c
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *guard = None;
-            }
+/// The FIFO loop of one chat session: runs its turns one at a time.
+async fn run_chat_worker(
+    lane: Arc<ChatLane>,
+    record: SessionRecord,
+    mut rx: mpsc::UnboundedReceiver<ChatTurn>,
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    steer_tx_handle: Arc<Mutex<mpsc::UnboundedSender<String>>>,
+    steer_rx: mpsc::UnboundedReceiver<String>,
+) {
+    let mut steer_rx = Some(steer_rx);
+    while let Some(turn) = rx.recv().await {
+        let turn_cancel = CancellationToken::new();
+        {
+            let mut guard = active_cancel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(turn_cancel.clone());
+        }
+        let turn_steer_rx = steer_rx.take().unwrap_or_else(|| {
+            let (_, rx_fallback) = mpsc::unbounded_channel();
+            rx_fallback
         });
 
-        workers.insert(
-            session_id,
-            ChatSessionWorker {
-                tx: tx.clone(),
-                active_cancel,
+        run_chat_turn_once(&lane, &record, turn, turn_cancel, turn_steer_rx).await;
+
+        // Install a fresh steer channel for the next sequential turn on this chat session.
+        let (next_tx, next_rx) = mpsc::unbounded_channel();
+        {
+            let mut guard = steer_tx_handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = next_tx;
+        }
+        steer_rx = Some(next_rx);
+        let mut guard = active_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+}
+
+/// Runs one queued chat turn, records its result, and removes it from `pending_chat_turns`.
+async fn run_chat_turn_once(
+    lane: &ChatLane,
+    record: &SessionRecord,
+    turn: ChatTurn,
+    turn_cancel: CancellationToken,
+    turn_steer_rx: mpsc::UnboundedReceiver<String>,
+) {
+    let db = &lane.db;
+    let world_hub = &lane.world_hub;
+    let node_id = &lane.node_id;
+    let now = now_ms_i64();
+    if let Err(err) = db
+        .sessions()
+        .mark_pending_chat_turn_started(turn.pending_id, now)
+        .await
+    {
+        tracing::warn!(session_id = %record.session_id, error = %err, "cannot mark chat turn started");
+    }
+    let _ = db
+        .sessions()
+        .update_session_state(&record.session_id, SessionState::Thinking, now)
+        .await;
+    let mut live_rec = record.clone();
+    live_rec.state = SessionState::Thinking;
+    live_rec.updated_at_ms = now;
+    world_hub.upsert_session(session_record_to_world(
+        node_id,
+        &live_rec,
+        ActivityKind::Chatting,
+    ));
+
+    let system_context = lane
+        .prompts
+        .bot_system_preamble(record.project_id.as_ref(), record.bot_id.as_ref(), true)
+        .await;
+    let ctx = SessionTurnContext {
+        session_id: record.session_id.clone(),
+        node_id: node_id.clone(),
+        project_id: record.project_id.clone(),
+        bot_id: record.bot_id.clone(),
+        kind: SessionKind::Chat,
+        origin_session_id: None,
+        title: record.title.clone(),
+        input_prompt: turn.input_prompt,
+        distilled_brief: None,
+        context_refs: Vec::new(),
+        workflow_id: None,
+        system_context,
+        worktree_path: None,
+        worktree_branch: None,
+        steer_rx: turn_steer_rx,
+        events: SessionEventSink::new(Arc::clone(world_hub), record.session_id.clone()),
+    };
+    let turn_events = ctx.events.clone();
+
+    let exec_res = execute_turn_bounded(
+        lane.executor.as_ref(),
+        ctx,
+        turn_cancel.clone(),
+        &lane.limits,
+    )
+    .await;
+
+    let finish_now = now_ms_i64();
+    let (final_state, text, summary, reply) = match exec_res {
+        Ok(result) => (
+            result.final_state,
+            result.output_text.clone(),
+            result.summary.clone(),
+            Ok(result),
+        ),
+        Err(err) => {
+            let fail_state = if matches!(err, CoreError::Cancelled) || turn_cancel.is_cancelled() {
+                SessionState::Cancelled
+            } else {
+                SessionState::Failed
+            };
+            let fail_text = if fail_state == SessionState::Cancelled {
+                "Turn cancelled".to_owned()
+            } else {
+                err.to_string()
+            };
+            let summary = truncate_summary(&fail_text, 160);
+            (fail_state, fail_text, summary, Err(err))
+        }
+    };
+    let _ = db
+        .sessions()
+        .append_session_event(&NewSessionEvent {
+            session_id: record.session_id.clone(),
+            seq: None,
+            role: "assistant".to_owned(),
+            payload: serde_json::json!({
+                "text": text,
+                "summary": summary,
+                "final_state": final_state,
+            }),
+            created_at_ms: finish_now,
+        })
+        .await;
+    let _ = db
+        .sessions()
+        .update_session_state(&record.session_id, final_state, finish_now)
+        .await;
+    live_rec.state = final_state;
+    live_rec.updated_at_ms = finish_now;
+    let activity = if reply.is_ok() {
+        activity_for_final_state(final_state)
+    } else {
+        ActivityKind::Idle
+    };
+    world_hub.upsert_session(session_record_to_world(node_id, &live_rec, activity));
+    turn_events.turn_finished(final_state, &text);
+    if let Err(err) = db
+        .sessions()
+        .delete_pending_chat_turn(turn.pending_id)
+        .await
+    {
+        tracing::warn!(session_id = %record.session_id, error = %err, "cannot remove finished chat turn");
+    }
+    if let Some(done_tx) = turn.done_tx {
+        let _ = done_tx.send(reply);
+    }
+}
+
+impl PromptSources {
+    fn registered_bots(&self) -> Vec<RegisteredBotInfo> {
+        let mut out: Vec<RegisteredBotInfo> = self
+            .bots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|((scope, bot_id), bot)| RegisteredBotInfo {
+                scope_project_id: scope.clone(),
+                bot_id: bot_id.clone(),
+                name: bot.manifest.name.clone(),
+                role: bot.manifest.role.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            let a_scope = a.scope_project_id.as_ref().map(|p| p.as_str());
+            let b_scope = b.scope_project_id.as_ref().map(|p| p.as_str());
+            (a_scope, a.bot_id.as_str()).cmp(&(b_scope, b.bot_id.as_str()))
+        });
+        out
+    }
+
+    /// Builds the canonical system preamble (`FR-U5`): environment, `SOUL.md`, `AGENTS.md`,
+    /// recent memory, sibling Bots in the same scope, and the Project-State Hygiene rule.
+    /// Returns an empty string for sessions without a Bot.
+    async fn bot_system_preamble(
+        &self,
+        project_id: Option<&ProjectId>,
+        bot_id: Option<&BotId>,
+        include_project_summary: bool,
+    ) -> String {
+        let Some(bot_id) = bot_id else {
+            return String::new();
+        };
+        let registered = {
+            let guard = self
+                .bots
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .get(&(project_id.cloned(), bot_id.clone()))
+                .or_else(|| guard.get(&(None, bot_id.clone())))
+                .cloned()
+        };
+        let bot_ctx = match registered.as_ref().and_then(|b| b.workspace_dir.clone()) {
+            Some(dir) => match load_bot_context(&dir, 8).await {
+                Ok(ctx) => Some(ctx),
+                Err(err) => {
+                    tracing::debug!(error = %err, bot_dir = %dir.display(), "unable to load bot context");
+                    None
+                }
             },
-        );
-        tx
+            None => None,
+        };
+        let project = project_id.and_then(|pid| {
+            self.projects
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(pid)
+                .cloned()
+        });
+        let (bot_name, bot_role) = match registered.as_ref().map(|b| &b.manifest) {
+            Some(manifest) => (manifest.name.clone(), manifest.role.clone()),
+            None => (bot_id.to_string(), None),
+        };
+        let sibling_bots = self
+            .registered_bots()
+            .into_iter()
+            .filter(|b| b.scope_project_id.as_ref() == project_id)
+            .map(|b| SiblingBotInfo {
+                slug: slug_from_bot_id(&b.bot_id),
+                bot_id: b.bot_id,
+                name: b.name,
+                role: b.role,
+            })
+            .collect();
+        let node_name = self
+            .world_hub
+            .snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.id == self.node_id)
+            .map(|n| n.name)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| self.node_id.to_string());
+
+        let mut ctx = PromptContext {
+            node_id: self.node_id.clone(),
+            node_name,
+            os: std::env::consts::OS.to_owned(),
+            project_id: project_id.cloned(),
+            project_name: project.as_ref().map(|p| p.name.clone()),
+            bot_id: bot_id.clone(),
+            bot_name,
+            bot_role,
+            soul_md: String::new(),
+            agents_md: String::new(),
+            recent_memories: Vec::new(),
+            sibling_bots,
+            project_context_summary: project
+                .as_ref()
+                .filter(|_| include_project_summary)
+                .map(project_manifest_summary),
+        };
+        if let Some(bot_ctx) = &bot_ctx {
+            ctx = ctx.with_bot_context(bot_ctx);
+        }
+        PromptBuilder::new().build_system_preamble(&ctx)
     }
 }
 
@@ -2119,6 +2363,14 @@ mod tests {
 
                 match ctx.kind {
                     SessionKind::Chat => {
+                        if ctx.input_prompt.contains("hold_chat") {
+                            tokio::select! {
+                                _ = self.task_release.notified() => {}
+                                _ = cancel.cancelled() => {
+                                    return Err(CoreError::Cancelled);
+                                }
+                            }
+                        }
                         // Interactive chat completes immediately without blocking on tasks.
                         Ok(SessionTurnResult::completed(format!(
                             "chat-reply: {}",
@@ -2640,6 +2892,90 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("missing session"))?;
             assert_eq!(record.state, SessionState::Cancelled);
         }
+        Ok(())
+    }
+
+    /// R5: chat turns queued behind a running turn survive a restart and run afterwards.
+    #[tokio::test]
+    async fn queued_chat_turns_are_replayed_after_a_restart() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let make = |exec: Arc<ControlledMockExecutor>| {
+            let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+            SessionScheduler::new(
+                node_id.clone(),
+                db.clone(),
+                hub,
+                Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+                exec as Arc<dyn SessionExecutor>,
+                Arc::new(WorktreeManager::new()),
+            )
+        };
+
+        let first = make(Arc::new(ControlledMockExecutor::new()));
+        let chat_id = first
+            .start_chat_session(None, None, None, "DM".to_owned(), None)
+            .await?;
+        let _running = first
+            .submit_chat_turn(&chat_id, "hold_chat forever".to_owned())
+            .await?;
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while first.running_turn_count() == 0 {
+            assert!(Instant::now() < wait_until, "first turn never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _second = first
+            .submit_chat_turn(&chat_id, "second".to_owned())
+            .await?;
+        let _third = first.submit_chat_turn(&chat_id, "third".to_owned()).await?;
+        assert_eq!(db.sessions().list_pending_chat_turns().await?.len(), 3);
+
+        // The process dies here; a new scheduler on the same database recovers.
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let second = make(Arc::clone(&exec));
+        let report = second.recover_interrupted_sessions().await?;
+        assert_eq!(report.failed, vec![chat_id.clone()]);
+        assert_eq!(report.replayed_chat_turns, 2);
+
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let replies: Vec<String> = db
+                .sessions()
+                .list_session_events(&chat_id, None, None)
+                .await?
+                .into_iter()
+                .filter(|e| e.role == "assistant")
+                .filter_map(|e| e.payload["text"].as_str().map(ToOwned::to_owned))
+                .collect();
+            if replies.len() == 3 {
+                assert_eq!(
+                    replies,
+                    vec![
+                        INTERRUPTED_BY_RESTART.to_owned(),
+                        "chat-reply: second".to_owned(),
+                        "chat-reply: third".to_owned(),
+                    ]
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < wait_until,
+                "queued turns were not replayed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while !db.sessions().list_pending_chat_turns().await?.is_empty() {
+            assert!(Instant::now() < wait_until, "finished turns stay queued");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let record = db
+            .sessions()
+            .get_session(&chat_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing session"))?;
+        assert_eq!(record.state, SessionState::Completed);
         Ok(())
     }
 

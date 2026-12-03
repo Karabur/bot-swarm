@@ -32,7 +32,9 @@ pub use sandbox_policy::{
     default_user_deny_seed, normalize_deny_path, DefaultDenyEntry, DenyUpsert, SandboxDenyRecord,
     SandboxPolicyRepo, DENY_ORIGIN_SEED, DENY_ORIGIN_USER,
 };
-pub use sessions::{NewSessionEvent, SessionEventRecord, SessionRecord, SessionsRepo};
+pub use sessions::{
+    NewSessionEvent, PendingChatTurnRecord, SessionEventRecord, SessionRecord, SessionsRepo,
+};
 pub use token_usage::{
     NewTokenUsage, TokenUsageQuery, TokenUsageRecord, TokenUsageRepo, TokenUsageTotal,
 };

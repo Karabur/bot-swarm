@@ -462,7 +462,21 @@ impl AgentRuntime {
             }
         }
 
-        scheduler.recover_interrupted_sessions().await
+        let report = scheduler.recover_interrupted_sessions().await?;
+        // Group chat wakes queued before the restart: replay them and post their answers.
+        let router = self
+            .shared
+            .services
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .group_chat
+            .clone();
+        if let Some(router) = router {
+            if let Err(err) = router.replay_pending_wakes().await {
+                tracing::warn!(error = %err, "cannot replay queued group chat wakes");
+            }
+        }
+        Ok(report)
     }
 
     /// Attaches the [`ApprovalGate`] used by `app.request_change` (if it is created after

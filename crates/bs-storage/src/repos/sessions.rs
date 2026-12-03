@@ -46,6 +46,23 @@ pub struct SessionEventRecord {
     pub created_at_ms: i64,
 }
 
+/// Persisted row in the `pending_chat_turns` table: a chat turn queued on a session's FIFO
+/// that has not finished yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingChatTurnRecord {
+    /// Queue order (ascending).
+    pub id: i64,
+    pub session_id: SessionId,
+    pub input_prompt: String,
+    /// Who queued the turn: `user`, `group_wake` or `task_callback`.
+    pub origin: String,
+    /// What the origin needs to finish the turn (for example the group chat trigger message).
+    pub origin_json: Option<serde_json::Value>,
+    /// Set when the turn started running.
+    pub started_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+}
+
 /// Async CRUD repository for sessions and ordered session events.
 #[derive(Debug, Clone)]
 pub struct SessionsRepo {
@@ -282,6 +299,117 @@ impl SessionsRepo {
                 let mut out = Vec::new();
                 for row in rows {
                     out.push(row?.into_record()?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+}
+
+impl SessionsRepo {
+    /// Queues a chat turn for `session_id` and returns its queue id.
+    pub async fn insert_pending_chat_turn(
+        &self,
+        session_id: &SessionId,
+        input_prompt: &str,
+        origin: &str,
+        origin_json: Option<&serde_json::Value>,
+        created_at_ms: i64,
+    ) -> Result<i64> {
+        let id = session_id.as_str().to_owned();
+        let prompt = input_prompt.to_owned();
+        let origin = origin.to_owned();
+        let origin_json = origin_json.map(serde_json::to_string).transpose()?;
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO pending_chat_turns
+                         (session_id, input_prompt, origin, origin_json, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id, prompt, origin, origin_json, created_at_ms],
+                )?;
+                Ok(conn.last_insert_rowid())
+            })
+            .await
+    }
+
+    /// Marks a queued chat turn as started (a started turn is not replayed after a restart).
+    pub async fn mark_pending_chat_turn_started(&self, id: i64, started_at_ms: i64) -> Result<()> {
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE pending_chat_turns SET started_at_ms = ?2 WHERE id = ?1",
+                    params![id, started_at_ms],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Removes a queued chat turn (it finished or was dropped).
+    pub async fn delete_pending_chat_turn(&self, id: i64) -> Result<bool> {
+        self.db
+            .write(move |conn| {
+                let changed =
+                    conn.execute("DELETE FROM pending_chat_turns WHERE id = ?1", params![id])?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
+    /// Removes every queued chat turn of `session_id`. Returns how many were removed.
+    pub async fn delete_pending_chat_turns_for_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<usize> {
+        let id = session_id.as_str().to_owned();
+        self.db
+            .write(move |conn| {
+                Ok(conn.execute(
+                    "DELETE FROM pending_chat_turns WHERE session_id = ?1",
+                    params![id],
+                )?)
+            })
+            .await
+    }
+
+    /// Lists every queued chat turn in queue order.
+    pub async fn list_pending_chat_turns(&self) -> Result<Vec<PendingChatTurnRecord>> {
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, input_prompt, origin, origin_json, started_at_ms,
+                            created_at_ms
+                     FROM pending_chat_turns
+                     ORDER BY id ASC",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (id, session_id, input_prompt, origin, origin_json, started, created) =
+                        row?;
+                    out.push(PendingChatTurnRecord {
+                        id,
+                        session_id: SessionId::from_str(&session_id)?,
+                        input_prompt,
+                        origin,
+                        origin_json: origin_json
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()?,
+                        started_at_ms: started,
+                        created_at_ms: created,
+                    });
                 }
                 Ok(out)
             })

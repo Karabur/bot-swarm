@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::node_clock::NodeClock;
 use crate::policy_gate::enforce_policy;
-use crate::scheduler::{BoxFuture, SessionScheduler, SessionTurnResult};
+use crate::scheduler::{BoxFuture, ChatTurnOrigin, SessionScheduler, SessionTurnResult};
 use crate::world_hub::WorldHub;
 use bs_proto::{
     ActivityKind, BotId, FlowEdge, FlowKind, NodeId, PolicyAction, PolicyCheckContext, PolicyGate,
@@ -925,7 +925,15 @@ impl GroupChatRouter {
             };
             let prompt = wake_prompt(trigger, bot_id, &prompt_source);
             self.begin_pending_wake(&session_id);
-            match scheduler.submit_chat_turn(&session_id, prompt).await {
+            let origin = ChatTurnOrigin::GroupWake {
+                channel_id: trigger.channel_id.clone(),
+                trigger_msg_id: trigger.msg_id.clone(),
+                bot_id: bot_id.clone(),
+            };
+            match scheduler
+                .submit_chat_turn_with_origin(&session_id, prompt, origin)
+                .await
+            {
                 Ok(done_rx) => {
                     tokio::spawn(finish_wake(
                         Arc::downgrade(&router),
@@ -943,6 +951,56 @@ impl GroupChatRouter {
             }
         }
         sessions
+    }
+
+    /// Restart recovery: puts the wake turns that were queued but not started before the last
+    /// shutdown back on their sessions, and posts their answers as usual (review-3 R5). Call
+    /// once at startup, after [`SessionScheduler::recover_interrupted_sessions`]. Returns how
+    /// many wakes were replayed.
+    pub async fn replay_pending_wakes(&self) -> Result<usize> {
+        let Some((router, scheduler)) = self.scheduler() else {
+            return Ok(0);
+        };
+        let mut replayed = 0;
+        for wake in scheduler.pending_group_wakes().await? {
+            let Some(trigger) = self
+                .db
+                .group_chat()
+                .get_group_message(&wake.trigger_msg_id)
+                .await?
+            else {
+                tracing::warn!(msg_id = %wake.trigger_msg_id, session = %wake.session_id, "dropping queued group wake: trigger message is gone");
+                self.db
+                    .sessions()
+                    .delete_pending_chat_turn(wake.turn_id)
+                    .await?;
+                continue;
+            };
+            self.begin_pending_wake(&wake.session_id);
+            match scheduler.replay_pending_chat_turn(wake.turn_id).await {
+                Ok(done_rx) => {
+                    tokio::spawn(finish_wake(
+                        Arc::downgrade(&router),
+                        wake.session_id.clone(),
+                        wake.bot_id.clone(),
+                        trigger,
+                        done_rx,
+                    ));
+                    replayed += 1;
+                }
+                Err(err) => {
+                    self.end_pending_wake(&wake.session_id);
+                    tracing::warn!(error = %err, session = %wake.session_id, "cannot replay queued group wake");
+                }
+            }
+        }
+        if replayed > 0 {
+            tracing::info!(
+                replayed,
+                "replayed group chat wakes queued before the restart"
+            );
+        }
+        Ok(replayed)
     }
 
     /// Finds the Bot's `chat` session for the channel, or starts one (`PolicyGate`
@@ -1539,6 +1597,95 @@ mod tests {
         // Unregistered Bots leave the channel at once.
         assert!(scheduler.unregister_bot(Some(&proj), &BotId::new("bot_qa")));
         assert_eq!(slugs(Some(&proj)), vec!["main"]);
+        Ok(())
+    }
+
+    /// Executor whose turns never return (the host dies while they run).
+    struct StuckExecutor;
+
+    impl crate::scheduler::SessionExecutor for StuckExecutor {
+        fn execute_turn(
+            &self,
+            _ctx: crate::scheduler::SessionTurnContext,
+            _cancel: crate::scheduler::CancellationToken,
+        ) -> BoxFuture<'_, crate::error::Result<SessionTurnResult>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// R5: a group wake queued behind a running turn survives a restart, runs, and its answer
+    /// is posted to the channel.
+    #[tokio::test]
+    async fn queued_group_wakes_are_replayed_after_a_restart() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let proj = ProjectId::new("proj_acme");
+        let channel_id = project_channel_id(&proj, "general");
+        let boot = |executor: Arc<dyn crate::scheduler::SessionExecutor>| {
+            let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+            let gate: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+            let scheduler = Arc::new(SessionScheduler::new(
+                node_id.clone(),
+                db.clone(),
+                Arc::clone(&hub),
+                Arc::clone(&gate),
+                executor,
+                Arc::new(bs_sandbox::WorktreeManager::new()),
+            ));
+            scheduler.register_bot(
+                Some(proj.clone()),
+                BotId::new("bot_main"),
+                manifest("Main"),
+                None,
+            );
+            let router = Arc::new(GroupChatRouter::new(node_id.clone(), db.clone(), hub, gate));
+            router.attach_scheduler(&scheduler);
+            (scheduler, router)
+        };
+        let post = |body: &str| GroupChatPost {
+            channel_id: channel_id.clone(),
+            project_id: None,
+            sender_kind: SenderKind::User,
+            sender_id: "user".to_owned(),
+            body: body.to_owned(),
+            reply_to_msg_id: None,
+        };
+
+        let (first_scheduler, first_router) = boot(Arc::new(StuckExecutor));
+        first_router.post_message(post("first question")).await?;
+        let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while first_scheduler.running_turn_count() == 0 {
+            assert!(std::time::Instant::now() < wait_until, "wake never started");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let second = first_router.post_message(post("second question")).await?;
+        assert_eq!(first_scheduler.pending_group_wakes().await?.len(), 1);
+
+        // Restart: the started wake is dropped, the queued one is replayed and answered.
+        let (scheduler, router) = boot(Arc::new(EchoExecutor {
+            answer: "Answer after restart.".to_owned(),
+            prompts: Mutex::new(Vec::new()),
+        }));
+        scheduler.recover_interrupted_sessions().await?;
+        assert_eq!(router.replay_pending_wakes().await?, 1);
+
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let msgs = db
+                    .group_chat()
+                    .list_group_messages_since_hlc(&channel_id, None, None)
+                    .await?;
+                if let Some(reply) = msgs.iter().find(|m| m.sender_id == "bot_main") {
+                    return Ok::<_, anyhow::Error>(reply.clone());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert_eq!(reply.body, "Answer after restart.");
+        assert_eq!(reply.reply_to_msg_id, Some(second.message.msg_id.clone()));
+        assert!(scheduler.pending_group_wakes().await?.is_empty());
         Ok(())
     }
 

@@ -362,6 +362,7 @@ impl DesktopHostState {
             }
             None => {
                 scheduler.recover_interrupted_sessions().await?;
+                group_chat.replay_pending_wakes().await?;
             }
         }
         let integrations = bs_runtime::integrations::IntegrationService::new(
