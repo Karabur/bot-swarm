@@ -212,6 +212,39 @@ impl SessionsRepo {
             .await
     }
 
+    /// Compare-and-set: moves the session to `state` only if its current state is one of
+    /// `from`. Returns `true` if the row changed. Use it for transitions that must not overwrite
+    /// a concurrent one (a late turn result after `Cancelled`, a second resume).
+    pub async fn transition_session_state(
+        &self,
+        session_id: &SessionId,
+        from: &[SessionState],
+        state: SessionState,
+        updated_at_ms: i64,
+    ) -> Result<bool> {
+        if from.is_empty() {
+            return Ok(false);
+        }
+        let id = session_id.as_str().to_owned();
+        let state_str = state.as_str().to_owned();
+        // The states are fixed enum names, so they are safe to inline.
+        let from_list = from
+            .iter()
+            .map(|s| format!("'{}'", s.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "UPDATE sessions SET state = ?2, updated_at_ms = ?3
+             WHERE session_id = ?1 AND state IN ({from_list})"
+        );
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(&sql, params![id, state_str, updated_at_ms])?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
     /// Deletes a session (cascading to `session_events`).
     pub async fn delete_session(&self, session_id: &SessionId) -> Result<bool> {
         let id = session_id.as_str().to_owned();

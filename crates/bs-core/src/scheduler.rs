@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
@@ -338,6 +338,8 @@ pub struct PendingGroupWake {
 struct ChatTurn {
     /// Row in `pending_chat_turns` (removed when the turn ends).
     pending_id: i64,
+    /// The worker's cancel epoch when the turn was queued (set by `ChatLane::dispatch`).
+    epoch: u64,
     input_prompt: String,
     done_tx: Option<oneshot::Sender<Result<SessionTurnResult>>>,
 }
@@ -345,6 +347,8 @@ struct ChatTurn {
 struct ChatSessionWorker {
     tx: mpsc::UnboundedSender<ChatTurn>,
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    /// Bumped by `cancel_session`; queued turns from an older epoch are dropped.
+    epoch: Arc<AtomicU64>,
 }
 
 type BotRegistry = Arc<RwLock<HashMap<(Option<ProjectId>, BotId), RegisteredBot>>>;
@@ -375,7 +379,6 @@ struct ChatLane {
 
 #[derive(Debug, Clone)]
 struct ActiveSessionHandle {
-    kind: SessionKind,
     steer_tx: Arc<Mutex<mpsc::UnboundedSender<String>>>,
     cancel: Arc<Mutex<CancellationToken>>,
 }
@@ -757,6 +760,7 @@ impl SessionScheduler {
             &record,
             ChatTurn {
                 pending_id,
+                epoch: 0,
                 input_prompt: message,
                 done_tx: Some(done_tx),
             },
@@ -815,6 +819,7 @@ impl SessionScheduler {
             &record,
             ChatTurn {
                 pending_id: turn.id,
+                epoch: 0,
                 input_prompt: turn.input_prompt,
                 done_tx: Some(done_tx),
             },
@@ -1034,6 +1039,10 @@ impl SessionScheduler {
     }
 
     /// Cancels a running or queued session immediately via its [`CancellationToken`].
+    ///
+    /// For a `chat` session this also drops every turn still waiting in its FIFO (their
+    /// receivers get [`CoreError::Cancelled`]). A background session that already ended keeps
+    /// its final state.
     pub async fn cancel_session(&self, session_id: &SessionId) -> Result<()> {
         let handle = {
             let guard = self
@@ -1043,7 +1052,14 @@ impl SessionScheduler {
             guard.get(session_id).cloned()
         };
 
-        if let Some(handle) = handle {
+        let record = self
+            .db
+            .sessions()
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))?;
+
+        if let Some(handle) = &handle {
             let token = {
                 let guard = handle
                     .cancel
@@ -1052,38 +1068,45 @@ impl SessionScheduler {
                 guard.clone()
             };
             token.cancel();
-
-            // Also cancel active chat turn token if this is a chat session.
-            if handle.kind == SessionKind::Chat {
-                let chat_cancel = {
-                    let guard = self
-                        .chat
-                        .workers
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.get(session_id).and_then(|w| {
-                        w.active_cancel
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .clone()
-                    })
-                };
-                if let Some(ct) = chat_cancel {
-                    ct.cancel();
-                }
+        }
+        if record.kind == SessionKind::Chat {
+            // Drop the queued turns first, then stop the running one, so the worker does not
+            // start the next turn in between.
+            let chat_cancel = self.chat.drop_queued_turns(session_id);
+            if let Some(ct) = chat_cancel {
+                ct.cancel();
             }
-        } else if self.db.sessions().get_session(session_id).await?.is_none() {
-            return Err(CoreError::SessionNotFound(session_id.clone()));
+            self.db
+                .sessions()
+                .delete_pending_chat_turns_for_session(session_id)
+                .await?;
         }
 
         let now = now_ms_i64();
-        let _ = self
-            .db
-            .sessions()
-            .update_session_state(session_id, SessionState::Cancelled, now)
-            .await?;
+        let applied = if record.kind == SessionKind::Chat {
+            self.db
+                .sessions()
+                .update_session_state(session_id, SessionState::Cancelled, now)
+                .await?
+        } else {
+            self.db
+                .sessions()
+                .transition_session_state(
+                    session_id,
+                    &[
+                        SessionState::Queued,
+                        SessionState::Thinking,
+                        SessionState::Acting,
+                        SessionState::WaitingInput,
+                    ],
+                    SessionState::Cancelled,
+                    now,
+                )
+                .await?
+        };
 
-        if let Some(mut record) = self.db.sessions().get_session(session_id).await? {
+        if applied {
+            let mut record = record;
             record.state = SessionState::Cancelled;
             record.updated_at_ms = now;
             self.world_hub.upsert_session(session_record_to_world(
@@ -1212,7 +1235,6 @@ impl SessionScheduler {
             active.insert(
                 session_id.clone(),
                 ActiveSessionHandle {
-                    kind: record.kind,
                     steer_tx: Arc::new(Mutex::new(steer_tx)),
                     cancel: Arc::new(Mutex::new(cancel.clone())),
                 },
@@ -1337,6 +1359,7 @@ impl SessionScheduler {
                 &record,
                 ChatTurn {
                     pending_id: turn.id,
+                    epoch: 0,
                     input_prompt: turn.input_prompt,
                     done_tx: None,
                 },
@@ -1722,18 +1745,20 @@ impl SessionScheduler {
 
 impl ChatLane {
     /// Hands `turn` to the session's FIFO worker, starting the worker if needed.
-    fn dispatch(self: &Arc<Self>, record: &SessionRecord, turn: ChatTurn) -> Result<()> {
+    fn dispatch(self: &Arc<Self>, record: &SessionRecord, mut turn: ChatTurn) -> Result<()> {
         let mut workers = self
             .workers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = workers.get(&record.session_id) {
+            turn.epoch = existing.epoch.load(Ordering::SeqCst);
             return existing
                 .tx
                 .send(turn)
                 .map_err(|_| CoreError::ChannelClosed("chat session worker"));
         }
         let worker = self.spawn_worker(record.clone());
+        turn.epoch = worker.epoch.load(Ordering::SeqCst);
         let sent = worker
             .tx
             .send(turn)
@@ -1755,22 +1780,53 @@ impl ChatLane {
             active.insert(
                 record.session_id.clone(),
                 ActiveSessionHandle {
-                    kind: SessionKind::Chat,
                     steer_tx: Arc::clone(&steer_tx_handle),
                     cancel: Arc::new(Mutex::new(CancellationToken::new())),
                 },
             );
         }
+        let epoch = Arc::new(AtomicU64::new(0));
         tokio::spawn(run_chat_worker(
             Arc::clone(self),
             record,
             rx,
-            Arc::clone(&active_cancel),
-            steer_tx_handle,
+            ChatWorkerHandles {
+                active_cancel: Arc::clone(&active_cancel),
+                epoch: Arc::clone(&epoch),
+                steer_tx: steer_tx_handle,
+            },
             steer_rx,
         ));
-        ChatSessionWorker { tx, active_cancel }
+        ChatSessionWorker {
+            tx,
+            active_cancel,
+            epoch,
+        }
     }
+
+    /// Makes the session's worker drop every turn queued so far and returns the running turn's
+    /// cancel token, if a turn runs.
+    fn drop_queued_turns(&self, session_id: &SessionId) -> Option<CancellationToken> {
+        let workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let worker = workers.get(session_id)?;
+        worker.epoch.fetch_add(1, Ordering::SeqCst);
+        let token = worker
+            .active_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        token
+    }
+}
+
+/// Shared handles between a chat worker and the scheduler.
+struct ChatWorkerHandles {
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    epoch: Arc<AtomicU64>,
+    steer_tx: Arc<Mutex<mpsc::UnboundedSender<String>>>,
 }
 
 /// The FIFO loop of one chat session: runs its turns one at a time.
@@ -1778,10 +1834,14 @@ async fn run_chat_worker(
     lane: Arc<ChatLane>,
     record: SessionRecord,
     mut rx: mpsc::UnboundedReceiver<ChatTurn>,
-    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
-    steer_tx_handle: Arc<Mutex<mpsc::UnboundedSender<String>>>,
+    handles: ChatWorkerHandles,
     steer_rx: mpsc::UnboundedReceiver<String>,
 ) {
+    let ChatWorkerHandles {
+        active_cancel,
+        epoch,
+        steer_tx: steer_tx_handle,
+    } = handles;
     let mut steer_rx = Some(steer_rx);
     while let Some(turn) = rx.recv().await {
         let turn_cancel = CancellationToken::new();
@@ -1789,6 +1849,13 @@ async fn run_chat_worker(
             let mut guard = active_cancel
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Checked under the same lock `cancel_session` bumps the epoch under (via the
+            // workers map), so a cancel either drops this turn or cancels it while it runs.
+            if turn.epoch < epoch.load(Ordering::SeqCst) {
+                drop(guard);
+                drop_cancelled_chat_turn(&lane, turn).await;
+                continue;
+            }
             *guard = Some(turn_cancel.clone());
         }
         let turn_steer_rx = steer_rx.take().unwrap_or_else(|| {
@@ -1811,6 +1878,21 @@ async fn run_chat_worker(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = None;
+    }
+}
+
+/// A turn queued before `cancel_session`: it never runs.
+async fn drop_cancelled_chat_turn(lane: &ChatLane, turn: ChatTurn) {
+    if let Err(err) = lane
+        .db
+        .sessions()
+        .delete_pending_chat_turn(turn.pending_id)
+        .await
+    {
+        tracing::warn!(error = %err, "cannot remove cancelled chat turn");
+    }
+    if let Some(done_tx) = turn.done_tx {
+        let _ = done_tx.send(Err(CoreError::Cancelled));
     }
 }
 
@@ -1879,6 +1961,11 @@ async fn run_chat_turn_once(
     .await;
 
     let finish_now = now_ms_i64();
+    // A result that arrives after the user cancelled does not count (review-3 R19).
+    let exec_res = match exec_res {
+        Ok(_) if turn_cancel.is_cancelled() => Err(CoreError::Cancelled),
+        other => other,
+    };
     let (final_state, text, summary, reply) = match exec_res {
         Ok(result) => (
             result.final_state,
@@ -1915,18 +2002,27 @@ async fn run_chat_turn_once(
             created_at_ms: finish_now,
         })
         .await;
-    let _ = db
+    // Conditional: a state written meanwhile (`Cancelled` by `cancel_session`) wins.
+    let applied = db
         .sessions()
-        .update_session_state(&record.session_id, final_state, finish_now)
-        .await;
-    live_rec.state = final_state;
-    live_rec.updated_at_ms = finish_now;
-    let activity = if reply.is_ok() {
-        activity_for_final_state(final_state)
-    } else {
-        ActivityKind::Idle
-    };
-    world_hub.upsert_session(session_record_to_world(node_id, &live_rec, activity));
+        .transition_session_state(
+            &record.session_id,
+            &[SessionState::Thinking, SessionState::Acting],
+            final_state,
+            finish_now,
+        )
+        .await
+        .unwrap_or(false);
+    if applied {
+        live_rec.state = final_state;
+        live_rec.updated_at_ms = finish_now;
+        let activity = if reply.is_ok() {
+            activity_for_final_state(final_state)
+        } else {
+            ActivityKind::Idle
+        };
+        world_hub.upsert_session(session_record_to_world(node_id, &live_rec, activity));
+    }
     turn_events.turn_finished(final_state, &text);
     if let Err(err) = db
         .sessions()
@@ -2091,10 +2187,21 @@ async fn execute_background_job(
     limits: &TurnLimits,
 ) {
     let start_now = now_ms_i64();
-    let _ = db
+    // Conditional: a session cancelled while it waited for a slot does not start.
+    let started = db
         .sessions()
-        .update_session_state(&job.session_id, SessionState::Thinking, start_now)
-        .await;
+        .transition_session_state(
+            &job.session_id,
+            &[SessionState::Queued],
+            SessionState::Thinking,
+            start_now,
+        )
+        .await
+        .unwrap_or(false);
+    if !started {
+        tracing::debug!(session_id = %job.session_id, "background session left the queue before it started");
+        return;
+    }
     job.record.state = SessionState::Thinking;
     job.record.updated_at_ms = start_now;
     world_hub.upsert_session(session_record_to_world(
@@ -2127,6 +2234,12 @@ async fn execute_background_job(
     let end_now = now_ms_i64();
 
     let (final_state, summary, output_text) = match result {
+        // A result that arrives after the user cancelled does not count (review-3 R19).
+        Ok(_) if job.cancel.is_cancelled() => (
+            SessionState::Cancelled,
+            "Task cancelled".to_owned(),
+            String::new(),
+        ),
         Ok(res) => (res.final_state, res.summary, res.output_text),
         Err(CoreError::Cancelled) => (
             SessionState::Cancelled,
@@ -2160,10 +2273,20 @@ async fn execute_background_job(
         })
         .await;
 
-    let _ = db
+    // Conditional: a state written meanwhile (`Cancelled` by `cancel_session`) wins.
+    let applied = db
         .sessions()
-        .update_session_state(&job.session_id, final_state, end_now)
-        .await;
+        .transition_session_state(
+            &job.session_id,
+            &[SessionState::Thinking, SessionState::Acting],
+            final_state,
+            end_now,
+        )
+        .await
+        .unwrap_or(false);
+    if !applied {
+        return;
+    }
 
     job.record.state = final_state;
     job.record.updated_at_ms = end_now;
@@ -2378,6 +2501,11 @@ mod tests {
                         )))
                     }
                     SessionKind::Task | SessionKind::Automation => {
+                        if ctx.input_prompt.contains("late_result") {
+                            // Finishes its work after the cancel and reports success anyway.
+                            cancel.cancelled().await;
+                            return Ok(SessionTurnResult::completed("late result"));
+                        }
                         if ctx.input_prompt.contains("ignore_cancel") {
                             // A turn whose tool never returns and never looks at `cancel`.
                             std::future::pending::<()>().await;
@@ -2976,6 +3104,107 @@ mod tests {
             .await?
             .ok_or_else(|| anyhow::anyhow!("missing session"))?;
         assert_eq!(record.state, SessionState::Completed);
+        Ok(())
+    }
+
+    /// R19: cancelling a chat session drops its queued turns, and a late result does not
+    /// overwrite `Cancelled`.
+    #[tokio::test]
+    async fn cancel_drops_queued_chat_turns_and_late_results_keep_cancelled() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&hub),
+            Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+            Arc::clone(&exec) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        );
+
+        let chat_id = scheduler
+            .start_chat_session(None, None, None, "DM".to_owned(), None)
+            .await?;
+        let running = scheduler
+            .submit_chat_turn(&chat_id, "hold_chat".to_owned())
+            .await?;
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while scheduler.running_turn_count() == 0 {
+            assert!(Instant::now() < wait_until, "first turn never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let queued_a = scheduler
+            .submit_chat_turn(&chat_id, "queued a".to_owned())
+            .await?;
+        let queued_b = scheduler
+            .submit_chat_turn(&chat_id, "queued b".to_owned())
+            .await?;
+
+        scheduler.cancel_session(&chat_id).await?;
+        for rx in [running, queued_a, queued_b] {
+            let outcome = tokio::time::timeout(Duration::from_secs(2), rx).await??;
+            assert!(matches!(outcome, Err(CoreError::Cancelled)));
+        }
+        let replies: Vec<String> = db
+            .sessions()
+            .list_session_events(&chat_id, None, None)
+            .await?
+            .into_iter()
+            .filter(|e| e.role == "assistant")
+            .filter_map(|e| e.payload["text"].as_str().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(replies, vec!["Turn cancelled".to_owned()]);
+        assert!(db.sessions().list_pending_chat_turns().await?.is_empty());
+        let state = |db: StorageDb, id: SessionId| async move {
+            db.sessions()
+                .get_session(&id)
+                .await?
+                .map(|r| r.state)
+                .ok_or_else(|| anyhow::anyhow!("missing session"))
+        };
+        assert_eq!(
+            state(db.clone(), chat_id.clone()).await?,
+            SessionState::Cancelled
+        );
+
+        // The session takes new turns after the cancel.
+        let reply = scheduler
+            .run_chat_turn(&chat_id, "again".to_owned())
+            .await?;
+        assert_eq!(reply.output_text, "chat-reply: again");
+
+        // A background turn that reports success after the cancel stays `Cancelled`.
+        let mut callbacks = scheduler.subscribe_task_callbacks();
+        let task = scheduler
+            .spawn_task_from_chat(
+                &chat_id,
+                "Late".to_owned(),
+                "late_result".to_owned(),
+                Vec::new(),
+                false,
+                None,
+            )
+            .await?;
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while state(db.clone(), task.clone()).await? != SessionState::Thinking {
+            assert!(Instant::now() < wait_until, "task never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        scheduler.cancel_session(&task).await?;
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while scheduler.running_turn_count() > 0 {
+            assert!(Instant::now() < wait_until, "task never returned");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            state(db.clone(), task.clone()).await?,
+            SessionState::Cancelled
+        );
+        assert!(callbacks.try_recv().is_err());
         Ok(())
     }
 
