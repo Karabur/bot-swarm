@@ -220,9 +220,10 @@ impl SignedApprovalVerifier {
             )));
         }
 
-        // 2. Freshness window (<= 120s).
-        let skew = (now_ms - envelope.timestamp_ms).abs();
-        if skew > self.max_skew_ms {
+        // 2. Freshness window (<= 120s). `abs_diff` cannot overflow: the timestamp comes from
+        //    the network and is checked before the signature.
+        let skew = now_ms.abs_diff(envelope.timestamp_ms);
+        if skew > self.max_skew_ms.max(0).unsigned_abs() {
             return Err(FederationError::ApprovalRejected(format!(
                 "stale approval timestamp: skew {skew}ms exceeds max {}ms",
                 self.max_skew_ms
@@ -530,6 +531,40 @@ mod tests {
             replay_after_restart,
             FederationError::ApprovalReplay { .. }
         ));
+        Ok(())
+    }
+
+    /// Review-3 OPS-TESTS-B: the freshness check runs before the signature check, on a
+    /// timestamp from the network. An extreme value is refused; it must not overflow (a panic
+    /// in a debug build, a wrapped skew that passes in a release build).
+    #[tokio::test]
+    async fn extreme_timestamps_are_refused_without_overflow() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(tmp.path().join("state.db")).await?;
+        let node = NodeId::new("node_b");
+        let admin = DeviceIdentity::generate(NodeId::new("admin"), PeerRole::AdminClient)?;
+        let verifier = SignedApprovalVerifier::new(node.clone(), db);
+        let now_ms: i64 = 1_764_470_000_000;
+        // `now - (now - 2^63)` is exactly 2^63: the skew that wraps to `i64::MIN`.
+        for timestamp_ms in [i64::MIN, i64::MAX, now_ms.wrapping_sub(i64::MIN)] {
+            let envelope = SignedApprovalEnvelope::sign_with_identity(
+                &admin,
+                node.clone(),
+                ChangeReqId::new_ulid(),
+                "a".repeat(64),
+                true,
+                None,
+                timestamp_ms,
+            );
+            let err = verifier
+                .verify_and_record(&envelope, &"a".repeat(64), now_ms)
+                .await
+                .expect_err("an extreme timestamp must be refused");
+            assert!(
+                matches!(&err, FederationError::ApprovalRejected(m) if m.contains("stale")),
+                "{timestamp_ms}: {err}"
+            );
+        }
         Ok(())
     }
 }
