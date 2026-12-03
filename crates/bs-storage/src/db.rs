@@ -5,35 +5,14 @@ use crate::repos::{
     AccessRepo, AuditRepo, BotsRepo, GroupChatRepo, PackagesRepo, ProjectsRepo, SandboxPolicyRepo,
     SessionsRepo, TokenUsageRepo, VaultSecretsRepo, WorkflowsRepo,
 };
-use chrono::Utc;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags};
 use std::any::Any;
-use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, error};
-
-const MIGRATIONS: &[(i64, &str)] = &[
-    (1, include_str!("migrations/001_initial.sql")),
-    (2, include_str!("migrations/002_federation.sql")),
-    (3, include_str!("migrations/003_sandbox_policy.sql")),
-    (4, include_str!("migrations/004_access_requests.sql")),
-    (5, include_str!("migrations/005_vault_secrets.sql")),
-    (6, include_str!("migrations/006_token_usage.sql")),
-    (7, include_str!("migrations/007_node_clock.sql")),
-    (8, include_str!("migrations/008_group_message_frontier.sql")),
-    (9, include_str!("migrations/009_group_message_holds.sql")),
-    (10, include_str!("migrations/010_group_message_sigs.sql")),
-    (
-        11,
-        include_str!("migrations/011_group_chat_channel_state.sql"),
-    ),
-    (12, include_str!("migrations/012_pending_chat_turns.sql")),
-    (13, include_str!("migrations/013_workflow_run_lease.sql")),
-];
+use tracing::error;
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
@@ -170,42 +149,12 @@ impl StorageDb {
     }
 
     /// Applies any unapplied schema migrations in ascending version order (idempotent).
+    ///
+    /// Fails when the database was written by a newer build, when an applied migration
+    /// was edited, or when the live tables lack columns the migrations define. See
+    /// [`crate::migrate`] for the rules.
     pub async fn run_migrations(&self) -> Result<()> {
-        self.write(|conn| {
-            let tx = conn.transaction()?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version INTEGER PRIMARY KEY,
-                    applied_at_ms INTEGER NOT NULL
-                );",
-            )?;
-
-            let applied: HashSet<i64> = {
-                let mut stmt = tx.prepare("SELECT version FROM schema_migrations")?;
-                let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
-                let mut versions = HashSet::new();
-                for version in rows {
-                    versions.insert(version?);
-                }
-                versions
-            };
-
-            for &(version, sql) in MIGRATIONS {
-                if !applied.contains(&version) {
-                    debug!(migration_version = version, "applying sqlite migration");
-                    tx.execute_batch(sql)?;
-                    let now_ms = Utc::now().timestamp_millis();
-                    tx.execute(
-                        "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
-                        params![version, now_ms],
-                    )?;
-                }
-            }
-
-            tx.commit()?;
-            Ok(())
-        })
-        .await?;
+        self.write(crate::migrate::apply_migrations).await?;
         self.inner.migrated.store(true, Ordering::Release);
         Ok(())
     }

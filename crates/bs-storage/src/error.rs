@@ -50,6 +50,32 @@ pub enum StorageError {
     #[error("storage write job panicked: {0}")]
     WriteJobPanicked(String),
 
+    /// `state.db` was migrated by a newer Bot Swarm build. This build refuses to write
+    /// against a schema it does not know.
+    #[error(
+        "state.db has schema version {db_version}, but this build supports up to \
+         {supported_version}; upgrade Bot Swarm or restore an older backup"
+    )]
+    SchemaTooNew {
+        db_version: i64,
+        supported_version: i64,
+    },
+
+    /// An applied migration script no longer matches the checksum recorded when it ran.
+    #[error(
+        "migration {version} was edited after it was applied (recorded checksum {recorded}, \
+         embedded {expected}); shipped migrations are immutable, add a new migration instead"
+    )]
+    MigrationChecksumMismatch {
+        version: i64,
+        recorded: String,
+        expected: String,
+    },
+
+    /// The live schema does not match what the migrations define.
+    #[error("schema mismatch: {0}")]
+    SchemaMismatch(String),
+
     /// Invalid state or enum string encountered in persisted storage.
     #[error("invalid persisted value for {field}: `{value}`")]
     InvalidPersistedValue { field: &'static str, value: String },
