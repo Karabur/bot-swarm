@@ -59,5 +59,5 @@ pub use workflows::{
     WorkflowEngine, WorkflowEvalContext, WorkflowEvent, WorkflowExecContext, WorkflowJournal,
     WorkflowLoadError, WorkflowRunOutcome, WorkflowRunState, WorkflowRunStatus, WorkflowScanReport,
     WorkflowSpec, WorkflowStepSpec, DEFAULT_MAX_LOOP_ITERATIONS, DEFAULT_RUN_LEASE_TTL,
-    DEFAULT_STEP_TIMEOUT_SEC, HARD_MAX_LOOP_ITERATIONS,
+    DEFAULT_STEP_TIMEOUT_SEC, HARD_MAX_LOOP_ITERATIONS, HARD_MAX_TOTAL_LOOP_PASSES,
 };

@@ -13,7 +13,7 @@ use crate::workflows::journal::{
 };
 use crate::workflows::schema::{
     StepExecutionOutput, WorkflowEvalContext, WorkflowSpec, WorkflowStepSpec,
-    HARD_MAX_LOOP_ITERATIONS,
+    HARD_MAX_LOOP_ITERATIONS, HARD_MAX_TOTAL_LOOP_PASSES,
 };
 use bs_harnesses::{AgentRunner, HarnessCancelToken, HarnessEvent, TurnRequest};
 use bs_mcp::McpSessionPrincipal;
@@ -1104,6 +1104,15 @@ impl WorkflowEngine {
                     for loop_iter in first_pass..=effective_max {
                         if d.run_cancel.is_cancelled() {
                             return Err(d.stop_error());
+                        }
+                        // The pass a resumed loop continues was counted before the restart.
+                        if !(resuming && loop_iter == first_pass) {
+                            state.loop_passes = state.loop_passes.saturating_add(1);
+                            if state.loop_passes > HARD_MAX_TOTAL_LOOP_PASSES {
+                                return Err(PluginError::LoopBudgetExceeded {
+                                    limit: HARD_MAX_TOTAL_LOOP_PASSES,
+                                });
+                            }
                         }
                         state.loop_iterations.insert(id.clone(), loop_iter);
                         let body_iteration = nested_iteration(iteration, loop_iter)?;
@@ -2388,6 +2397,44 @@ steps:
             "{err:?}"
         );
         assert!(started.elapsed() < Duration::from_millis(500));
+        Ok(())
+    }
+
+    /// Review-3 P11: loop passes are counted over the whole run and across resumes, so the
+    /// run stops at the run-wide budget even if the workflow file changed between resumes.
+    #[tokio::test]
+    async fn loop_passes_are_counted_against_a_run_wide_budget() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let spec = WorkflowSpec::from_yaml(
+            "id: l\nname: L\nsteps:\n  - type: loop\n    id: again\n    until_expr: {op: equals, left: a, right: b}\n    max_iterations: 3\n    body:\n      - {type: exec, id: tick, title: Tick, program: echo}\n",
+        )?;
+        let db = StorageDb::open_in_memory().await?;
+        db.run_migrations().await?;
+        let engine = WorkflowEngine::new(db.workflows());
+        let session_id = SessionId::new_ulid();
+        let run_id = WorkflowRunId::new_ulid();
+        let used = WorkflowRunState {
+            loop_passes: HARD_MAX_TOTAL_LOOP_PASSES - 1,
+            ..Default::default()
+        };
+        engine
+            .journal()
+            .init_run(&run_id, &session_id, &spec.id, &used)
+            .await?;
+        let err = engine
+            .resume_workflow_run(
+                &spec,
+                &run_id,
+                &plain_ctx(&session_id, tmp.path(), mock_agent()),
+            )
+            .await;
+        assert!(
+            matches!(err, Err(PluginError::LoopBudgetExceeded { limit }) if limit == HARD_MAX_TOTAL_LOOP_PASSES),
+            "{err:?}"
+        );
+        let steps = engine.journal().list_steps(&run_id).await?;
+        let ticks = steps.iter().filter(|s| s.step_id == "tick").count();
+        assert_eq!(ticks, 1, "only the one pass left in the budget ran");
         Ok(())
     }
 }

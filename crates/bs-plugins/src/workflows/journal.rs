@@ -62,6 +62,9 @@ pub struct WorkflowRunState {
     /// time budget (review-3 P10).
     #[serde(default)]
     pub active_ms: u64,
+    /// Loop body passes run so far, over all loops (review-3 P11).
+    #[serde(default)]
+    pub loop_passes: u32,
 }
 
 /// The run lease one executor holds while it drives a run (review-3 P2).

@@ -13,6 +13,13 @@ pub const DEFAULT_MAX_LOOP_ITERATIONS: u32 = 5;
 /// Hard safety ceiling on loop iterations (`FR-U8`).
 pub const HARD_MAX_LOOP_ITERATIONS: u32 = 25;
 
+/// Hard ceiling on loop body passes in one run, over all loops (review-3 P11). Nested loops
+/// multiply: an outer loop of 5 around an inner loop of 5 can run 5 + 25 passes.
+pub const HARD_MAX_TOTAL_LOOP_PASSES: u32 = 100;
+
+/// Loops may be nested at most this deep.
+pub const MAX_LOOP_NESTING_DEPTH: usize = 3;
+
 /// Default per-step timeout inside loops (seconds). It caps the timeout of every step in the
 /// loop body.
 pub const DEFAULT_STEP_TIMEOUT_SEC: u64 = 300;
@@ -495,7 +502,28 @@ impl WorkflowSpec {
 
         let mut seen_ids = HashSet::new();
         validate_steps_recursive(&self.steps, self.max_loop_iterations, &mut seen_ids)?;
+
+        // Run-wide loop budget, checked against the worst case (review-3 P11).
+        let depth = loop_depth(&self.steps);
+        if depth > MAX_LOOP_NESTING_DEPTH {
+            return Err(PluginError::WorkflowSchema(format!(
+                "loops are nested {depth} deep; at most {MAX_LOOP_NESTING_DEPTH} is allowed"
+            )));
+        }
+        let passes = self.worst_case_loop_passes();
+        if passes > u64::from(HARD_MAX_TOTAL_LOOP_PASSES) {
+            return Err(PluginError::WorkflowSchema(format!(
+                "the loops of this workflow can run up to {passes} passes in one run (nested \
+                 loops multiply); at most {HARD_MAX_TOTAL_LOOP_PASSES} are allowed"
+            )));
+        }
         Ok(())
+    }
+
+    /// The most loop body passes one run can make: every loop at its limit, nested loops
+    /// multiplied, the longer branch of each condition.
+    pub fn worst_case_loop_passes(&self) -> u64 {
+        worst_case_passes(&self.steps, 1, self.max_loop_iterations)
     }
 
     /// Projects this workflow specification and current step states into [`DagStepView`] entries
@@ -584,6 +612,52 @@ fn check_timeout(what: &str, value: Option<u64>) -> Result<()> {
         )),
         _ => Ok(()),
     }
+}
+
+fn loop_depth(steps: &[WorkflowStepSpec]) -> usize {
+    steps
+        .iter()
+        .map(|step| match step {
+            WorkflowStepSpec::Loop { body, .. } => 1 + loop_depth(body),
+            WorkflowStepSpec::Condition {
+                then_steps,
+                else_steps,
+                ..
+            } => loop_depth(then_steps).max(loop_depth(else_steps)),
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Worst-case loop passes of `steps` when they run `runs` times.
+fn worst_case_passes(steps: &[WorkflowStepSpec], runs: u64, workflow_cap: u32) -> u64 {
+    steps.iter().fold(0u64, |total, step| {
+        let here = match step {
+            WorkflowStepSpec::Loop {
+                max_iterations,
+                body,
+                ..
+            } => {
+                let limit = (*max_iterations)
+                    .min(workflow_cap)
+                    .min(HARD_MAX_LOOP_ITERATIONS);
+                let passes = runs.saturating_mul(u64::from(limit));
+                passes.saturating_add(worst_case_passes(body, passes, workflow_cap))
+            }
+            WorkflowStepSpec::Condition {
+                then_steps,
+                else_steps,
+                ..
+            } => worst_case_passes(then_steps, runs, workflow_cap).max(worst_case_passes(
+                else_steps,
+                runs,
+                workflow_cap,
+            )),
+            _ => 0,
+        };
+        total.saturating_add(here)
+    })
 }
 
 fn collect_dag_views(
@@ -758,6 +832,38 @@ steps:
                 "{bad}"
             );
         }
+        Ok(())
+    }
+
+    fn nested_loops(limits: &[u32]) -> String {
+        let mut body = "[{type: exec, id: leaf, title: Leaf, program: echo}]".to_owned();
+        for (i, limit) in limits.iter().enumerate().rev() {
+            body = format!(
+                "[{{type: loop, id: l{i}, until_expr: {{op: equals, left: a, right: b}}, max_iterations: {limit}, body: {body}}}]"
+            );
+        }
+        format!("id: n\nname: N\nmax_loop_iterations: 25\nsteps: {body}\n")
+    }
+
+    #[test]
+    fn nested_loops_are_checked_against_a_run_wide_budget() -> Result<()> {
+        // 5 + 25 passes: fine.
+        let ok = WorkflowSpec::from_yaml(&nested_loops(&[5, 5]))?;
+        assert_eq!(ok.worst_case_loop_passes(), 30);
+        // 10 + 100 passes, and 25 + 625 + 15,625: over the budget.
+        for limits in [&[10, 10][..], &[25, 25, 25][..]] {
+            let err = WorkflowSpec::from_yaml(&nested_loops(limits));
+            assert!(
+                matches!(&err, Err(PluginError::WorkflowSchema(m)) if m.contains("passes")),
+                "{limits:?}: {err:?}"
+            );
+        }
+        // Four levels of nesting are refused even when small.
+        let err = WorkflowSpec::from_yaml(&nested_loops(&[1, 1, 1, 1]));
+        assert!(
+            matches!(&err, Err(PluginError::WorkflowSchema(m)) if m.contains("nested")),
+            "{err:?}"
+        );
         Ok(())
     }
 

@@ -16,4 +16,5 @@ pub use journal::{
 pub use schema::{
     ConditionExpr, StepExecutionOutput, WorkflowEvalContext, WorkflowSpec, WorkflowStepSpec,
     DEFAULT_MAX_LOOP_ITERATIONS, DEFAULT_STEP_TIMEOUT_SEC, HARD_MAX_LOOP_ITERATIONS,
+    HARD_MAX_TOTAL_LOOP_PASSES,
 };
