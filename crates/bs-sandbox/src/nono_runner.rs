@@ -80,6 +80,14 @@ pub struct LandlockRulesetSpec {
     pub allow_network: bool,
     /// Whether outbound TCP connect (`net_tcp_connect`) is restricted (`!allow_network`).
     pub enforce_net_tcp_connect: bool,
+    /// Canonicalized [`SandboxSpec::write_denied_paths`] that overlap a read-write path. `bwrap`
+    /// mounts each one read-only over the writable bind.
+    #[serde(default)]
+    pub write_denied_paths: Vec<PathBuf>,
+    /// Canonicalized [`SandboxSpec::unix_socket_connect`] sockets. `bwrap` binds each socket
+    /// file alone, so its neighbours (another broker's socket) stay outside the mount namespace.
+    #[serde(default)]
+    pub unix_sockets: Vec<PathBuf>,
 }
 
 /// Alias for [`LandlockRulesetSpec`] representing a validated Linux Landlock sandbox profile.
@@ -141,6 +149,22 @@ pub struct NonoRunProfile {
     pub json: serde_json::Value,
 }
 
+/// What `bwrap` enforces. The child sees only the paths that are bound into its mount
+/// namespace, so a path socket (the Docker socket, the user's ssh-agent, another broker's
+/// socket) that is not listed does not exist for it, and D-Bus or Wayland sockets (secret
+/// service, clipboard) are not reachable. Write-denied paths are bound read-only over the
+/// writable binds. Not covered: the loopback-only network of proxy mode (that needs a private
+/// network namespace, which also hides the gateway), and abstract Unix sockets while the network
+/// namespace is shared.
+pub const LINUX_BWRAP_CAPABILITIES: BackendCapabilities = BackendCapabilities {
+    filters_unix_sockets: true,
+    filters_host_services: true,
+    write_denies_inside_grants: true,
+    limits_network_to_loopback: false,
+    blocks_network: true,
+    enforces_deny_list: true,
+};
+
 /// Name of the base `nono` profile every generated run profile extends.
 ///
 /// `nono run` without `--profile` resolves the same `default` groups, so extending it keeps
@@ -170,18 +194,18 @@ pub fn default_nono_profile_dir() -> PathBuf {
 
 impl KernelSandboxRunner {
     /// Creates a runner backed by an explicit [`KernelSandboxBackend`].
+    ///
+    /// The runner refuses a spec that the backend cannot enforce in full, on every platform.
     pub fn with_backend(backend: KernelSandboxBackend) -> Self {
         Self {
             backend,
             nono_profile_dir: default_nono_profile_dir(),
-            // Linux backends cannot filter Unix sockets or host services yet (Phase 8). There
-            // the gap is logged on every run instead of blocking every run.
-            enforce_capabilities: !cfg!(target_os = "linux"),
+            enforce_capabilities: true,
         }
     }
 
-    /// Sets whether a spec with rules this backend cannot enforce is refused (`true`) or run
-    /// with a logged warning (`false`).
+    /// Sets whether a spec with rules this backend cannot enforce is refused (`true`, the
+    /// default) or run with a logged warning (`false`, for tests of one rule only).
     pub fn with_capability_enforcement(mut self, enforce: bool) -> Self {
         self.enforce_capabilities = enforce;
         self
@@ -248,8 +272,10 @@ impl KernelSandboxRunner {
 
     /// Auto-detects the best available kernel sandbox backend on the host.
     ///
-    /// - On Linux (`#[cfg(target_os = "linux")]`): prefers `nono` on `PATH`, then `bwrap` on `PATH`
-    ///   with [`KernelSandboxBackend::LinuxLandlock`].
+    /// - On Linux (`#[cfg(target_os = "linux")]`): prefers `bwrap` on `PATH`, then `nono` on
+    ///   `PATH`, with [`KernelSandboxBackend::LinuxLandlock`]. `bwrap` comes first because it
+    ///   enforces write-denied paths and Unix socket limits; Landlock through `nono` cannot, so
+    ///   every turn on it is refused.
     /// - On macOS: the built-in `/usr/bin/sandbox-exec` Seatbelt backend. `nono` is used only
     ///   when [`SANDBOX_BACKEND_ENV`] is set to `nono`.
     pub fn auto_detect() -> Result<Self, SandboxError> {
@@ -264,11 +290,11 @@ impl KernelSandboxRunner {
         #[cfg(target_os = "linux")]
         {
             let _ = choice;
-            if let Some(nono_path) = find_binary_in_path("nono") {
-                return Ok(Self::linux_nono(nono_path));
-            }
             if let Some(bwrap_path) = find_binary_in_path("bwrap") {
                 return Ok(Self::linux_bwrap(bwrap_path));
+            }
+            if let Some(nono_path) = find_binary_in_path("nono") {
+                return Ok(Self::linux_nono(nono_path));
             }
             Err(SandboxError::UnsupportedPlatform(
                 "neither `nono` nor `bwrap` was found on PATH for LinuxLandlock".to_owned(),
@@ -475,10 +501,16 @@ impl SandboxRunner for KernelSandboxRunner {
         match &self.backend {
             #[cfg(target_os = "macos")]
             KernelSandboxBackend::MacOsSeatbelt { .. } => BackendCapabilities::FULL,
+            KernelSandboxBackend::LinuxLandlock {
+                driver: LinuxLandlockDriver::Bubblewrap { .. },
+            } => LINUX_BWRAP_CAPABILITIES,
             // `nono run` flags and the per-run profile carry grants and the deny list only.
-            KernelSandboxBackend::NonoCli { .. } | KernelSandboxBackend::LinuxLandlock { .. } => {
-                BackendCapabilities::BASIC
-            }
+            // Landlock cannot make a path read-only inside a writable grant, and it does not
+            // govern `connect()` on a Unix socket.
+            KernelSandboxBackend::NonoCli { .. }
+            | KernelSandboxBackend::LinuxLandlock {
+                driver: LinuxLandlockDriver::NonoCli { .. },
+            } => BackendCapabilities::BASIC,
         }
     }
 
@@ -490,9 +522,20 @@ impl SandboxRunner for KernelSandboxRunner {
         scrubber: Arc<dyn TextScrubber>,
     ) -> BoxFuture<'a, Result<SandboxedChild, SandboxError>> {
         Box::pin(async move {
-            let gaps = self.capabilities().gaps(spec);
+            let mut gaps = self.capabilities().gaps(spec);
             if !gaps.is_empty() {
                 if self.enforce_capabilities {
+                    if matches!(
+                        self.backend,
+                        KernelSandboxBackend::LinuxLandlock {
+                            driver: LinuxLandlockDriver::NonoCli { .. }
+                        }
+                    ) {
+                        gaps.push(
+                            "install bubblewrap (`bwrap`), which enforces these rules on Linux"
+                                .to_owned(),
+                        );
+                    }
                     return Err(SandboxError::UnsupportedByBackend {
                         backend: self.name(),
                         gaps,
@@ -936,6 +979,8 @@ pub fn generate_landlock_ruleset_spec(
         .iter()
         .chain(spec.writable_paths.iter())
         .chain(spec.denied_paths.iter())
+        .chain(spec.write_denied_paths.iter())
+        .chain(spec.unix_socket_connect.iter())
     {
         validate_path_no_nul(p)?;
     }
@@ -1012,6 +1057,30 @@ pub fn generate_landlock_ruleset_spec(
         }
     }
 
+    // A write-denied path matters only where it meets a writable path; elsewhere it is not
+    // writable anyway. A denied path stays out of the mount namespace altogether.
+    let mut write_denied_set = BTreeSet::new();
+    for p in &spec.write_denied_paths {
+        let resolved = resolve_against_cwd(&spec.cwd, p);
+        if canonical_denied.iter().any(|d| resolved.starts_with(d)) {
+            continue;
+        }
+        if read_write_set
+            .iter()
+            .any(|rw| rw.as_os_str() != LINUX_SESSION_TMP_PATTERN && paths_overlap(&resolved, rw))
+        {
+            write_denied_set.insert(resolved);
+        }
+    }
+
+    let mut socket_set = BTreeSet::new();
+    for p in &spec.unix_socket_connect {
+        let resolved = resolve_against_cwd(&spec.cwd, p);
+        if !canonical_denied.iter().any(|d| resolved.starts_with(d)) {
+            socket_set.insert(resolved);
+        }
+    }
+
     let denied_set: BTreeSet<PathBuf> = canonical_denied.into_iter().collect();
 
     Ok(LandlockRulesetSpec {
@@ -1021,10 +1090,16 @@ pub fn generate_landlock_ruleset_spec(
         denied_paths: denied_set.into_iter().collect(),
         allow_network: spec.allow_network,
         enforce_net_tcp_connect: !spec.allow_network,
+        write_denied_paths: write_denied_set.into_iter().collect(),
+        unix_sockets: socket_set.into_iter().collect(),
     })
 }
 
 /// Builds `bubblewrap` (`bwrap`) CLI arguments implementing a [`LandlockRulesetSpec`].
+///
+/// `bwrap` applies mounts in order, so the read-only overlays of write-denied paths come after
+/// every writable bind. A write-denied path that does not exist yet gets an empty read-only
+/// `tmpfs`, so the child cannot create it either (for example a missing `.git/hooks`).
 pub fn build_bwrap_args(
     ruleset: &LandlockRulesetSpec,
     canonical_cwd: &Path,
@@ -1066,6 +1141,28 @@ pub fn build_bwrap_args(
         bwrap_args.push("--bind".to_owned());
         bwrap_args.push(owned.clone());
         bwrap_args.push(owned);
+    }
+
+    // Each listed socket alone. `connect()` needs no writable mount.
+    for socket in &ruleset.unix_sockets {
+        let owned = socket.to_string_lossy().into_owned();
+        bwrap_args.push("--ro-bind-try".to_owned());
+        bwrap_args.push(owned.clone());
+        bwrap_args.push(owned);
+    }
+
+    for path in &ruleset.write_denied_paths {
+        let owned = path.to_string_lossy().into_owned();
+        if path.exists() {
+            bwrap_args.push("--ro-bind".to_owned());
+            bwrap_args.push(owned.clone());
+            bwrap_args.push(owned);
+        } else {
+            bwrap_args.push("--tmpfs".to_owned());
+            bwrap_args.push(owned.clone());
+            bwrap_args.push("--remount-ro".to_owned());
+            bwrap_args.push(owned);
+        }
     }
 
     bwrap_args.push("--chdir".to_owned());
@@ -1341,8 +1438,8 @@ mod tests {
         let mut spec = SandboxSpec::new(tmp.path());
         spec.allow_network = true;
         // The capability check runs before anything is executed, so the binary need not exist.
-        let runner =
-            KernelSandboxRunner::nono_cli("/nonexistent/nono").with_capability_enforcement(true);
+        // Refusing is the default on every platform.
+        let runner = KernelSandboxRunner::nono_cli("/nonexistent/nono");
         let scrubber: Arc<dyn TextScrubber> = Arc::new(crate::policy::NoopScrubber);
         let err = match runner
             .spawn(&spec, Path::new("/bin/echo"), &[], scrubber)
@@ -1359,6 +1456,112 @@ mod tests {
             }
             other => anyhow::bail!("unexpected error: {other}"),
         }
+        Ok(())
+    }
+
+    /// The spec of a typical CLI turn: open network, a worktree with `.git/hooks`, the kernel
+    /// session directory, the gateway and SSH proxy sockets next to the private SSH agent.
+    fn linux_turn_spec(tmp: &Path) -> Result<(SandboxSpec, PathBuf, PathBuf)> {
+        let worktree = tmp.join("worktree");
+        let socket_dir = tmp.join("run/s/abc");
+        let session_dir = socket_dir.join(".bs-security");
+        std::fs::create_dir_all(worktree.join(".git/hooks"))?;
+        std::fs::create_dir_all(&session_dir)?;
+        let mut spec = SandboxSpec::new(&worktree);
+        spec.allow_network = true;
+        spec.writable_paths.push(worktree.clone());
+        spec.readable_paths.push(session_dir.clone());
+        spec.write_denied_paths.push(session_dir);
+        spec.write_denied_paths.push(worktree.join(".git/hooks"));
+        spec.write_denied_paths.push(worktree.join("missing/hooks"));
+        spec.unix_socket_connect.push(socket_dir.join("gw.sock"));
+        spec.unix_socket_connect.push(socket_dir.join("ssh.sock"));
+        spec.unix_socket_dirs.push(worktree.clone());
+        Ok((
+            spec,
+            canonicalize_best_effort(&worktree),
+            canonicalize_best_effort(&socket_dir),
+        ))
+    }
+
+    #[tokio::test]
+    async fn linux_nono_refuses_a_turn_it_cannot_enforce() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let (spec, _, _) = linux_turn_spec(tmp.path())?;
+        let runner = KernelSandboxRunner::linux_nono("/nonexistent/nono");
+        let scrubber: Arc<dyn TextScrubber> = Arc::new(crate::policy::NoopScrubber);
+        match runner
+            .spawn(&spec, Path::new("/bin/echo"), &[], scrubber)
+            .await
+        {
+            Ok(_) => anyhow::bail!("Landlock through nono must not run a turn with gaps"),
+            Err(SandboxError::UnsupportedByBackend { gaps, .. }) => {
+                assert!(gaps.iter().any(|g| g.contains("read-only inside")));
+                assert!(gaps.iter().any(|g| g.contains("Unix sockets")));
+                assert!(gaps.iter().any(|g| g.contains("bwrap")), "{gaps:?}");
+            }
+            Err(other) => anyhow::bail!("unexpected error: {other}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bwrap_enforces_write_denies_and_binds_only_listed_sockets() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let (mut spec, worktree, socket_dir) = linux_turn_spec(tmp.path())?;
+        let runner = KernelSandboxRunner::linux_bwrap("/usr/bin/bwrap");
+        assert!(
+            runner.capabilities().gaps(&spec).is_empty(),
+            "bwrap covers a turn in open network mode: {:?}",
+            runner.capabilities().gaps(&spec)
+        );
+        spec.local_network_only = true;
+        assert!(
+            !runner.capabilities().gaps(&spec).is_empty(),
+            "bwrap cannot limit the network to loopback, so proxy mode is refused"
+        );
+        spec.local_network_only = false;
+
+        let inv = runner.build_invocation(&spec, Path::new("/bin/sh"), &[])?;
+        let args = &inv.args;
+        let triple = |flag: &str, path: &Path| {
+            let p = path.to_string_lossy().into_owned();
+            args.windows(3)
+                .position(|w| w[0] == flag && w[1] == p && w[2] == p)
+        };
+        let rw = triple("--bind", &worktree).ok_or_else(|| anyhow::anyhow!("no worktree bind"))?;
+        let hooks = triple("--ro-bind", &worktree.join(".git/hooks"))
+            .ok_or_else(|| anyhow::anyhow!("no read-only bind of .git/hooks: {args:?}"))?;
+        assert!(
+            hooks > rw,
+            "the read-only overlay must come after the writable bind"
+        );
+        let missing = worktree
+            .join("missing/hooks")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            args.windows(4)
+                .any(|w| w == ["--tmpfs", &missing, "--remount-ro", &missing]),
+            "a missing write-denied path is masked read-only: {args:?}"
+        );
+        // The session directory is not inside a writable path: it is only bound read-only.
+        let session_dir = socket_dir.join(".bs-security");
+        assert!(triple("--ro-bind", &session_dir).is_some());
+        assert!(triple("--bind", &session_dir).is_none());
+
+        for sock in ["gw.sock", "ssh.sock"] {
+            assert!(triple("--ro-bind-try", &socket_dir.join(sock)).is_some());
+        }
+        let socket_dir_text = socket_dir.to_string_lossy().into_owned();
+        assert!(
+            !args.iter().any(|a| a == &socket_dir_text),
+            "the socket directory itself must not be bound"
+        );
+        assert!(
+            !args.iter().any(|a| a.ends_with("ssh-up.sock")),
+            "the private SSH agent socket stays outside the mount namespace"
+        );
         Ok(())
     }
 
