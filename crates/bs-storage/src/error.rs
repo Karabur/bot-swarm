@@ -103,6 +103,10 @@ pub enum StorageError {
     #[error("invalid persisted value for {field}: `{value}`")]
     InvalidPersistedValue { field: &'static str, value: String },
 
+    /// A write would go over a storage quota (for example a plugin's `plugin_kv` limits).
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
+
     /// Caller provided an invalid path segment, slug, or argument.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),

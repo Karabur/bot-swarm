@@ -25,7 +25,8 @@ pub use group_chat::{
     HOLD_REASON_CLOCK_SKEW, HOLD_REASON_INVALID_PROJECT, HOLD_REASON_UNVERIFIED_ORIGIN,
 };
 pub use packages::{
-    ChangeRequestRecord, ChangeRequestStatus, PackageSnapshotRecord, PackagesRepo, PluginKvRecord,
+    ChangeRequestRecord, ChangeRequestStatus, PackageSnapshotRecord, PackagesRepo, PluginKvQuota,
+    PluginKvRecord,
 };
 pub use projects::{ProjectRecord, ProjectsRepo};
 pub use sandbox_policy::{

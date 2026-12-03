@@ -16,6 +16,67 @@ pub struct PluginKvRecord {
     pub updated_at_ms: i64,
 }
 
+/// Limits on the `plugin_kv` entries of one plugin, checked on every quota-aware write
+/// ([`PackagesRepo::upsert_plugin_kv_within`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginKvQuota {
+    /// Most bytes one key may have.
+    pub max_key_bytes: usize,
+    /// Most bytes one value (as JSON) may have.
+    pub max_value_bytes: usize,
+    /// Most keys one plugin may store.
+    pub max_keys: u64,
+    /// Most bytes (keys plus JSON values) one plugin may store in all.
+    pub max_total_bytes: u64,
+}
+
+impl Default for PluginKvQuota {
+    fn default() -> Self {
+        Self {
+            max_key_bytes: 512,
+            max_value_bytes: 256 * 1024,
+            max_keys: 10_000,
+            max_total_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+impl PluginKvQuota {
+    /// Checks the size of one entry (key and JSON value) against the per-entry limits.
+    pub fn check_entry(&self, key: &str, value_json_len: usize) -> Result<()> {
+        if key.len() > self.max_key_bytes {
+            return Err(StorageError::QuotaExceeded(format!(
+                "a plugin KV key may have at most {} bytes",
+                self.max_key_bytes
+            )));
+        }
+        if value_json_len > self.max_value_bytes {
+            return Err(StorageError::QuotaExceeded(format!(
+                "a plugin KV value may have at most {} bytes",
+                self.max_value_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks the totals of a plugin after a write: `keys` entries holding `bytes` bytes.
+    pub fn check_totals(&self, keys: u64, bytes: u64) -> Result<()> {
+        if keys > self.max_keys {
+            return Err(StorageError::QuotaExceeded(format!(
+                "a plugin may store at most {} KV keys",
+                self.max_keys
+            )));
+        }
+        if bytes > self.max_total_bytes {
+            return Err(StorageError::QuotaExceeded(format!(
+                "a plugin may store at most {} bytes of KV data",
+                self.max_total_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Persisted rollback snapshot in `package_snapshots`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackageSnapshotRecord {
@@ -113,6 +174,51 @@ impl PackagesRepo {
                         updated_at_ms = excluded.updated_at_ms",
                     params![plugin_id, key, value_json, updated_at_ms],
                 )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Inserts or updates a plugin key-value entry if the plugin stays within `quota`
+    /// afterwards. The check and the write run in one transaction on the writer thread, so
+    /// two concurrent writes cannot both pass it. Fails with [`StorageError::QuotaExceeded`].
+    pub async fn upsert_plugin_kv_within(
+        &self,
+        record: &PluginKvRecord,
+        quota: PluginKvQuota,
+    ) -> Result<()> {
+        let plugin_id = record.plugin_id.clone();
+        let key = record.key.clone();
+        let value_json = serde_json::to_string(&record.value)?;
+        let updated_at_ms = record.updated_at_ms;
+        quota.check_entry(&key, value_json.len())?;
+
+        self.db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let (others, other_bytes): (i64, i64) = tx.query_row(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(LENGTH(CAST(key AS BLOB))
+                                       + LENGTH(CAST(value_json AS BLOB))), 0)
+                     FROM plugin_kv
+                     WHERE plugin_id = ?1 AND key <> ?2",
+                    params![plugin_id, key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let keys = u64::try_from(others).unwrap_or(0).saturating_add(1);
+                let bytes = u64::try_from(other_bytes)
+                    .unwrap_or(0)
+                    .saturating_add((key.len() + value_json.len()) as u64);
+                quota.check_totals(keys, bytes)?;
+                tx.execute(
+                    "INSERT INTO plugin_kv (plugin_id, key, value_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(plugin_id, key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![plugin_id, key, value_json, updated_at_ms],
+                )?;
+                tx.commit()?;
                 Ok(())
             })
             .await

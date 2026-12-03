@@ -45,6 +45,22 @@ pub const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// Longest time one [`VaultHttpClient::send`] exchange may take, body included.
 pub const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Largest response body [`VaultHttpClient::send`] reads by default (16 MiB). A longer body
+/// fails the request instead of being buffered.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+fn response_too_large(limit: usize) -> VaultError {
+    VaultError::HttpTransport(format!("the response body is larger than {limit} bytes"))
+}
+
+/// The `content-length` header of `headers`, if any.
+fn declared_content_length(headers: &[(String, String)]) -> Option<u64> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse().ok())
+}
+
 /// Object-safe boxed future returned by [`HttpExchangeTransport::execute`].
 pub type HttpBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -262,11 +278,23 @@ impl HttpExchangeTransport for ReqwestTransport {
                     )
                 })
                 .collect();
-            let body = resp
-                .bytes()
+            // Read chunk by chunk with a hard cap, never the whole body on trust.
+            let limit = DEFAULT_MAX_RESPONSE_BYTES;
+            if resp.content_length().is_some_and(|len| len > limit as u64) {
+                return Err(response_too_large(limit));
+            }
+            let mut resp = resp;
+            let mut body = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
                 .await
                 .map_err(|err| VaultError::HttpTransport(err.to_string()))?
-                .to_vec();
+            {
+                if body.len() + chunk.len() > limit {
+                    return Err(response_too_large(limit));
+                }
+                body.extend_from_slice(&chunk);
+            }
 
             Ok(RawHttpResponse {
                 status,
@@ -331,6 +359,9 @@ pub struct VaultHttpClientConfig {
     /// Longest time one [`VaultHttpClient::send`] exchange may take, body included, and the
     /// longest time [`VaultHttpClient::send_streaming`] waits for the response headers.
     pub request_timeout: std::time::Duration,
+    /// Largest response body [`VaultHttpClient::send`] reads. The body is read as a stream
+    /// and a longer one fails the request, so it is never buffered past this size.
+    pub max_response_bytes: usize,
 }
 
 impl Default for VaultHttpClientConfig {
@@ -339,6 +370,7 @@ impl Default for VaultHttpClientConfig {
             allow_insecure_localhost_for_tests: false,
             scrub_response_errors: true,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 }
@@ -394,12 +426,48 @@ impl VaultHttpClient {
         session_id: &SessionId,
         req: OutgoingHttpRequest,
     ) -> Result<ScrubbedHttpResponse, VaultError> {
-        let resolved_req = self.resolve(session_id, req)?;
+        self.send_limited(session_id, req, self.config.max_response_bytes)
+            .await
+    }
 
-        let exchange = self.transport.execute(resolved_req);
+    /// Like [`Self::send`], but reads at most `max_body_bytes` of the response body (and
+    /// never more than [`VaultHttpClientConfig::max_response_bytes`]). The body is read as a
+    /// stream; a longer one fails the request with [`VaultError::HttpTransport`].
+    pub async fn send_limited(
+        &self,
+        session_id: &SessionId,
+        req: OutgoingHttpRequest,
+        max_body_bytes: usize,
+    ) -> Result<ScrubbedHttpResponse, VaultError> {
+        let resolved_req = self.resolve(session_id, req)?;
+        let limit = max_body_bytes.min(self.config.max_response_bytes);
+
+        let exchange = async {
+            let raw = self
+                .transport
+                .execute_streaming(resolved_req)
+                .await
+                .map_err(|err| self.scrub_error(err))?;
+            if declared_content_length(&raw.headers).is_some_and(|len| len > limit as u64) {
+                return Err(response_too_large(limit));
+            }
+            let mut stream = raw.body;
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|err| self.scrub_error(err))?;
+                if body.len() + chunk.len() > limit {
+                    return Err(response_too_large(limit));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(RawHttpResponse {
+                status: raw.status,
+                headers: raw.headers,
+                body,
+            })
+        };
         let raw_resp = match tokio::time::timeout(self.config.request_timeout, exchange).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(err)) => return Err(self.scrub_error(err)),
+            Ok(result) => result?,
             Err(_) => return Err(self.timed_out()),
         };
 
@@ -1362,6 +1430,93 @@ mod tests {
         let err = client.send_streaming(&session_id, req).await;
         assert!(matches!(err, Err(VaultError::HttpTransport(_))), "{err:?}");
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vault_http_client_stops_reading_a_body_over_the_cap() -> Result<()> {
+        /// Streams `chunks` chunks of 1 KiB, and counts how many were pulled.
+        struct EndlessTransport {
+            pulled: Arc<std::sync::atomic::AtomicUsize>,
+            content_length: Option<usize>,
+        }
+        impl HttpExchangeTransport for EndlessTransport {
+            fn execute<'a>(
+                &'a self,
+                _req: ResolvedHttpRequest,
+            ) -> HttpBoxFuture<'a, Result<RawHttpResponse, VaultError>> {
+                Box::pin(async { Err(VaultError::HttpTransport("unused".to_owned())) })
+            }
+
+            fn execute_streaming<'a>(
+                &'a self,
+                _req: ResolvedHttpRequest,
+            ) -> HttpBoxFuture<'a, Result<RawHttpStreamResponse, VaultError>> {
+                let pulled = Arc::clone(&self.pulled);
+                let headers = self
+                    .content_length
+                    .map(|len| vec![("content-length".to_owned(), len.to_string())])
+                    .unwrap_or_default();
+                Box::pin(async move {
+                    let body: HttpByteStream =
+                        Box::pin(futures_util::stream::repeat_with(move || {
+                            pulled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            Ok(Bytes::from(vec![b'x'; 1024]))
+                        }));
+                    Ok(RawHttpStreamResponse {
+                        status: StatusCode::OK,
+                        headers,
+                        body,
+                    })
+                })
+            }
+        }
+
+        let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client = VaultHttpClient::with_config(
+            Arc::new(SecretLeaseManager::new(
+                Arc::new(InMemorySecretStore::new()),
+            )),
+            Arc::new(SecretScrubber::empty()),
+            Arc::new(EndlessTransport {
+                pulled: Arc::clone(&pulled),
+                content_length: None,
+            }),
+            VaultHttpClientConfig {
+                max_response_bytes: 10 * 1024,
+                ..VaultHttpClientConfig::default()
+            },
+        );
+        let session_id = SessionId::new_ulid();
+        let req = OutgoingHttpRequest::new(Method::GET, "https://example.com/big");
+        let err = client.send(&session_id, req).await;
+        assert!(matches!(err, Err(VaultError::HttpTransport(_))), "{err:?}");
+        assert!(pulled.load(std::sync::atomic::Ordering::Relaxed) <= 11);
+
+        // A smaller per-request limit wins over the client's.
+        pulled.store(0, std::sync::atomic::Ordering::Relaxed);
+        let req = OutgoingHttpRequest::new(Method::GET, "https://example.com/big");
+        let err = client.send_limited(&session_id, req, 2 * 1024).await;
+        assert!(matches!(err, Err(VaultError::HttpTransport(_))), "{err:?}");
+        assert!(pulled.load(std::sync::atomic::Ordering::Relaxed) <= 3);
+
+        // A declared length over the cap fails before any body is read.
+        let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client = VaultHttpClient::with_config(
+            Arc::new(SecretLeaseManager::new(
+                Arc::new(InMemorySecretStore::new()),
+            )),
+            Arc::new(SecretScrubber::empty()),
+            Arc::new(EndlessTransport {
+                pulled: Arc::clone(&pulled),
+                content_length: Some(1 << 30),
+            }),
+            VaultHttpClientConfig::default(),
+        );
+        let req = OutgoingHttpRequest::new(Method::GET, "https://example.com/big");
+        let err = client.send(&session_id, req).await;
+        assert!(matches!(err, Err(VaultError::HttpTransport(_))), "{err:?}");
+        assert_eq!(pulled.load(std::sync::atomic::Ordering::Relaxed), 0);
         Ok(())
     }
 }

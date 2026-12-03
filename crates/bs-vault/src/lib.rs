@@ -32,8 +32,8 @@ pub use http_injector::{
     CredentialGatewayState, HttpBoxFuture, HttpByteStream, HttpExchangeTransport,
     OutgoingHttpRequest, RawHttpResponse, RawHttpStreamResponse, ReqwestTransport,
     ResolvedHttpRequest, ScrubbedHttpResponse, StreamingHttpResponse, VaultHttpClient,
-    VaultHttpClientConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
-    HEADER_SESSION_AUTH,
+    VaultHttpClientConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_READ_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, HEADER_SESSION_AUTH,
 };
 #[cfg(target_os = "macos")]
 pub use keychain_macos::MacOsKeychainStore;

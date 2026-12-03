@@ -20,7 +20,7 @@ use crate::registry::{
 use crate::ts_strip::strip_typescript;
 use bs_mcp::{CallToolResult, McpSessionPrincipal};
 use bs_proto::SessionId;
-use bs_storage::{PluginKvRecord, StorageDb};
+use bs_storage::{PluginKvQuota, PluginKvRecord, StorageDb};
 use bs_vault::{OutgoingHttpRequest, VaultHttpClient};
 use chrono::Utc;
 use reqwest::Method;
@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,17 @@ pub const DEFAULT_EXECUTION_BUDGET_MS: u64 = 5_000;
 
 /// Most timers one call may have pending at once.
 pub const MAX_PENDING_TIMERS: usize = 1_000;
+
+/// Most calls of one plugin that run at once (each has its own QuickJS heap and blocking
+/// thread). Further calls wait for a free slot, at most one execution budget long.
+pub const MAX_CONCURRENT_PLUGIN_CALLS: usize = 4;
+
+/// Largest response body one `bs.fetch` reads (4 MiB). It is read as a stream, and a longer
+/// body fails the fetch instead of being buffered on the Rust side.
+pub const MAX_FETCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most response bytes all `bs.fetch` calls of one plugin call may read together (16 MiB).
+pub const MAX_FETCH_BYTES_PER_CALL: usize = 16 * 1024 * 1024;
 
 /// What [`PluginSecretLeaser::lease`] returns: the placeholder, or why the secret is not
 /// available.
@@ -342,6 +353,8 @@ pub struct PluginRuntime {
     config: PluginRuntimeConfig,
     /// Serializes invocations when calling back into registered JS tool/catalog handlers.
     loaded_source: Arc<Mutex<Option<String>>>,
+    /// Call slots ([`MAX_CONCURRENT_PLUGIN_CALLS`]), shared by the clones of this runtime.
+    call_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl PluginRuntime {
@@ -356,6 +369,7 @@ impl PluginRuntime {
             deps: Some(deps),
             config,
             loaded_source: Arc::new(Mutex::new(None)),
+            call_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PLUGIN_CALLS)),
         }
     }
 
@@ -369,6 +383,22 @@ impl PluginRuntime {
                 execution_budget,
             },
             loaded_source: Arc::new(Mutex::new(None)),
+            call_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PLUGIN_CALLS)),
+        }
+    }
+
+    /// Waits for a free call slot, at most one execution budget long. The permit is held
+    /// until the QuickJS thread of the call has finished.
+    async fn acquire_call_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let acquire = Arc::clone(&self.call_slots).acquire_owned();
+        match tokio::time::timeout(self.config.execution_budget, acquire).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(PluginError::QuickJs(
+                "plugin call slots are closed".to_owned(),
+            )),
+            Err(_) => Err(PluginError::TooManyCalls {
+                limit: MAX_CONCURRENT_PLUGIN_CALLS,
+            }),
         }
     }
 
@@ -424,7 +454,9 @@ impl PluginRuntime {
         let call = call.map(str::to_owned);
         let fname = filename.to_owned();
 
+        let slot = self.acquire_call_slot().await?;
         let (result, pending_tools, pending_catalogs) = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             execute_in_qjs(
                 &manifest,
                 deps.as_ref(),
@@ -467,7 +499,9 @@ impl PluginRuntime {
         let config = self.config.clone();
         let code = js_source.clone();
         let fname = filename.to_owned();
+        let slot = self.acquire_call_slot().await?;
         let (_, pending_tools, pending_catalogs) = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             execute_in_qjs(
                 &manifest,
                 deps.as_ref(),
@@ -605,7 +639,9 @@ impl PluginRuntime {
         });
         let config = self.config.clone();
 
+        let slot = self.acquire_call_slot().await?;
         let (val, _, _) = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             execute_in_qjs(
                 &manifest,
                 deps.as_ref(),
@@ -637,7 +673,9 @@ impl PluginRuntime {
         let deps = self.deps.clone();
         let config = self.config.clone();
 
+        let slot = self.acquire_call_slot().await?;
         let (val, _, _) = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             execute_in_qjs(
                 &manifest,
                 deps.as_ref(),
@@ -998,6 +1036,22 @@ fn drain_jobs(rt: &Runtime, timed_out: &AtomicBool, config: &PluginRuntimeConfig
     Ok(())
 }
 
+/// Applies [`PluginKvQuota`] to the in-memory KV of a verification run.
+fn check_memory_kv_quota(
+    kv: &HashMap<String, serde_json::Value>,
+    key: &str,
+    value_json_len: usize,
+) -> bs_storage::Result<()> {
+    let quota = PluginKvQuota::default();
+    quota.check_entry(key, value_json_len)?;
+    let (mut keys, mut bytes) = (1u64, (key.len() + value_json_len) as u64);
+    for (k, v) in kv.iter().filter(|(k, _)| k.as_str() != key) {
+        keys += 1;
+        bytes += (k.len() + serde_json::to_string(v).map(|s| s.len()).unwrap_or(0)) as u64;
+    }
+    quota.check_totals(keys, bytes)
+}
+
 fn is_out_of_memory(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("out of memory") || lower.contains("allocation failed")
@@ -1170,13 +1224,18 @@ fn install_host_bindings<'js>(
                         updated_at_ms: Utc::now().timestamp_millis(),
                     };
                     deadline
-                        .block_on_js(&ctx, repo.upsert_plugin_kv(&rec))?
+                        .block_on_js(
+                            &ctx,
+                            repo.upsert_plugin_kv_within(&rec, PluginKvQuota::default()),
+                        )?
                         .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
                     Ok(true)
                 } else {
                     let mut guard = mem_kv
                         .lock()
                         .map_err(|_| Exception::throw_message(&ctx, "kv lock poisoned"))?;
+                    check_memory_kv_quota(&guard, &key, val_json.len())
+                        .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
                     guard.insert(key, value);
                     Ok(true)
                 }
@@ -1220,6 +1279,7 @@ fn install_host_bindings<'js>(
         let perms = manifest.permissions.clone();
         let deps_opt = deps.cloned();
         let deadline = (*deadline).clone();
+        let fetched_bytes = AtomicUsize::new(0);
         let fetch_fn = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'_>, url_str: String, opts_json: String| -> rquickjs::Result<String> {
@@ -1268,9 +1328,22 @@ fn install_host_bindings<'js>(
                     req = req.with_body(body.into_bytes());
                 }
 
+                let left = MAX_FETCH_BYTES_PER_CALL
+                    .saturating_sub(fetched_bytes.load(Ordering::Relaxed));
+                if left == 0 {
+                    return Err(Exception::throw_message(
+                        &ctx,
+                        &format!(
+                            "this call has read {MAX_FETCH_BYTES_PER_CALL} bytes with bs.fetch, \
+                             the most one call may read"
+                        ),
+                    ));
+                }
+                let limit = MAX_FETCH_RESPONSE_BYTES.min(left);
                 let resp = deadline
-                    .block_on_js(&ctx, vault_http.send(&d.session_id, req))?
+                    .block_on_js(&ctx, vault_http.send_limited(&d.session_id, req, limit))?
                     .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
+                fetched_bytes.fetch_add(resp.body.len(), Ordering::Relaxed);
 
                 // An upstream may echo a secret back: the plugin gets the scrubbed answer only.
                 let scrubber = vault_http.current_scrubber();
@@ -1722,6 +1795,87 @@ runCheck("last_status");
             matches!(err, Err(PluginError::ExecutionTimeout { .. })),
             "expected ExecutionTimeout, got {err:?}"
         );
+        Ok(())
+    }
+
+    /// An upstream that announces a body of `len` bytes. (The vault client's own tests cover
+    /// a body that is longer than it claims; this one keeps big buffers out of this test
+    /// binary, whose QuickJS out-of-memory test is sensitive to the allocator's state.)
+    struct BigBodyTransport {
+        len: usize,
+    }
+
+    impl HttpExchangeTransport for BigBodyTransport {
+        fn execute<'a>(
+            &'a self,
+            _req: ResolvedHttpRequest,
+        ) -> HttpBoxFuture<'a, std::result::Result<RawHttpResponse, VaultError>> {
+            let len = self.len;
+            Box::pin(async move {
+                Ok(RawHttpResponse {
+                    status: StatusCode::OK,
+                    headers: vec![("content-length".to_owned(), len.to_string())],
+                    body: Vec::new(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_bodies_kv_values_and_concurrent_calls_are_limited() -> Result<()> {
+        let mut deps = test_deps(None).await?;
+        deps.vault_http = Some(Arc::new(VaultHttpClient::with_config(
+            Arc::new(SecretLeaseManager::new(Arc::new(
+                bs_vault::InMemorySecretStore::new(),
+            ))),
+            Arc::new(SecretScrubber::empty()),
+            Arc::new(BigBodyTransport {
+                len: MAX_FETCH_RESPONSE_BYTES + 1,
+            }),
+            VaultHttpClientConfig::default(),
+        )));
+        let rt = PluginRuntime::new(
+            sample_manifest()?,
+            deps,
+            PluginRuntimeConfig {
+                memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+                execution_budget: Duration::from_millis(300),
+            },
+        );
+
+        // A response over the fetch cap fails the fetch.
+        let out = rt
+            .eval_js(
+                "big.js",
+                r#"let r; try { bs_fetch("https://api.example.com/status"); r = "read"; } catch (e) { r = String(e); } r"#,
+            )
+            .await?;
+        let text = out.as_str().unwrap_or_default();
+        assert!(text.contains("larger than"), "{text}");
+
+        // A KV value over the quota is refused.
+        let out = rt
+            .eval_js(
+                "kv.js",
+                r#"let r; try { bs_kv_set("k", "v".repeat(300 * 1024)); r = "stored"; } catch (e) { r = String(e); } r"#,
+            )
+            .await?;
+        let text = out.as_str().unwrap_or_default();
+        assert!(text.contains("quota exceeded"), "{text}");
+
+        // With every call slot taken, a call waits one budget long and then gives up.
+        let held: Vec<_> = (0..MAX_CONCURRENT_PLUGIN_CALLS)
+            .map(|_| Arc::clone(&rt.call_slots).try_acquire_owned())
+            .collect::<std::result::Result<_, _>>()?;
+        let started = Instant::now();
+        let busy = rt.eval_js("busy.js", "1").await;
+        assert!(
+            matches!(busy, Err(PluginError::TooManyCalls { .. })),
+            "expected TooManyCalls, got {busy:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        drop(held);
+        assert_eq!(rt.eval_js("free.js", "1").await?, serde_json::json!(1));
         Ok(())
     }
 

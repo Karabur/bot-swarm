@@ -1547,3 +1547,58 @@ async fn reclaim_space_turns_on_incremental_vacuum() -> Result<()> {
     legacy.reclaim_space().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn plugin_kv_quota_is_enforced_on_writes() -> Result<()> {
+    let db = StorageDb::open_in_memory().await?;
+    db.run_migrations().await?;
+    let quota = bs_storage::PluginKvQuota {
+        max_key_bytes: 8,
+        max_value_bytes: 32,
+        max_keys: 2,
+        max_total_bytes: 40,
+    };
+    let rec = |key: &str, value: serde_json::Value| PluginKvRecord {
+        plugin_id: "p".to_owned(),
+        key: key.to_owned(),
+        value,
+        updated_at_ms: 1,
+    };
+    let over = |res: bs_storage::Result<()>| {
+        matches!(res, Err(bs_storage::StorageError::QuotaExceeded(_)))
+    };
+    let repo = db.packages();
+    repo.upsert_plugin_kv_within(&rec("a", serde_json::json!(1)), quota)
+        .await?;
+    repo.upsert_plugin_kv_within(&rec("b", serde_json::json!(2)), quota)
+        .await?;
+    // Overwriting a key does not count as a new key.
+    repo.upsert_plugin_kv_within(&rec("b", serde_json::json!(3)), quota)
+        .await?;
+    // Too many keys, a key too long, a value too large.
+    assert!(over(
+        repo.upsert_plugin_kv_within(&rec("c", serde_json::json!(4)), quota)
+            .await
+    ));
+    assert!(over(
+        repo.upsert_plugin_kv_within(&rec("much-too-long", serde_json::json!(4)), quota)
+            .await
+    ));
+    assert!(over(
+        repo.upsert_plugin_kv_within(&rec("a", serde_json::json!("x".repeat(40))), quota)
+            .await
+    ));
+    // Total bytes: `a` grows to 1 + 30 bytes; then `b` at 1 + 30 bytes goes over 40.
+    repo.upsert_plugin_kv_within(&rec("a", serde_json::json!("y".repeat(28))), quota)
+        .await?;
+    assert!(over(
+        repo.upsert_plugin_kv_within(&rec("b", serde_json::json!("z".repeat(28))), quota)
+            .await
+    ));
+    // Another plugin has its own quota.
+    let mut other = rec("c", serde_json::json!(5));
+    other.plugin_id = "q".to_owned();
+    repo.upsert_plugin_kv_within(&other, quota).await?;
+    assert_eq!(repo.list_plugin_kv("p").await?.len(), 2);
+    Ok(())
+}

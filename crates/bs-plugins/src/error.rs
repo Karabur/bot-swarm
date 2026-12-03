@@ -26,6 +26,10 @@ pub enum PluginError {
     #[error("plugin execution timed out after {limit_ms} ms")]
     ExecutionTimeout { limit_ms: u64 },
 
+    /// The plugin already runs as many calls as it may at once, and no slot came free in time.
+    #[error("plugin is busy: {limit} calls already run at once")]
+    TooManyCalls { limit: usize },
+
     /// QuickJS execution went over its configured heap limit.
     #[error("plugin went over its memory limit of {limit_bytes} bytes")]
     MemoryLimitExceeded { limit_bytes: usize },
