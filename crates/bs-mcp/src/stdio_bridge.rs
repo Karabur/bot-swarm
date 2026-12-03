@@ -2,14 +2,18 @@
 
 use crate::error::{McpError, Result, MCP_ERR_UNAUTHORIZED};
 use crate::protocol::{AuthenticateResult, JsonRpcRequest, JsonRpcResponse, METHOD_AUTHENTICATE};
-use crate::uds_server::{ENV_MCP_SOCK, ENV_MCP_TOKEN};
+use crate::uds_server::{read_limited_line, ENV_MCP_SOCK, ENV_MCP_TOKEN, MAX_FRAME_BYTES};
 use std::io::{BufRead, Write};
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 const AUTH_REQUEST_ID: &str = "__bs_mcp_auth";
+
+/// Frames the server may send before the authentication response (notifications, for
+/// example). They are passed on to stdout after authentication; more than this is an error.
+const MAX_FRAMES_BEFORE_AUTH: usize = 64;
 
 /// Authenticates with `token` via `bs/authenticate` and pumps newline-delimited
 /// JSON-RPC 2.0 frames bidirectionally between `stdin`/`stdout` and `server_stream`.
@@ -27,7 +31,11 @@ where
     let (server_reader, mut server_writer) = tokio::io::split(server_stream);
     let mut server_buf = BufReader::new(server_reader);
 
-    authenticate_stream(&mut server_buf, &mut server_writer, token).await?;
+    let early_frames = authenticate_stream(&mut server_buf, &mut server_writer, token).await?;
+    for frame in early_frames {
+        stdout.write_all(&frame).await?;
+    }
+    stdout.flush().await?;
 
     let mut stdin_buf = BufReader::new(stdin);
 
@@ -35,7 +43,7 @@ where
         let mut line = Vec::with_capacity(1024);
         loop {
             line.clear();
-            let n = stdin_buf.read_until(b'\n', &mut line).await?;
+            let n = read_limited_line(&mut stdin_buf, &mut line, MAX_FRAME_BYTES).await?;
             if n == 0 {
                 break;
             }
@@ -53,7 +61,7 @@ where
         let mut line = Vec::with_capacity(1024);
         loop {
             line.clear();
-            let n = server_buf.read_until(b'\n', &mut line).await?;
+            let n = read_limited_line(&mut server_buf, &mut line, MAX_FRAME_BYTES).await?;
             if n == 0 {
                 break;
             }
@@ -79,11 +87,14 @@ where
     Ok(())
 }
 
+/// Sends `bs/authenticate` and reads frames until the response with the auth request's id.
+/// Returns the other frames the server sent first (each ending in `\n`), for the caller to
+/// pass on.
 async fn authenticate_stream<R, W>(
     server_buf: &mut BufReader<R>,
     server_writer: &mut W,
     token: &str,
-) -> Result<()>
+) -> Result<Vec<Vec<u8>>>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -101,22 +112,40 @@ where
     server_writer.write_all(&frame).await?;
     server_writer.flush().await?;
 
-    let mut resp_line = String::new();
-    loop {
-        resp_line.clear();
-        let n = server_buf.read_line(&mut resp_line).await?;
+    let auth_id = serde_json::Value::String(AUTH_REQUEST_ID.to_owned());
+    let mut early_frames = Vec::new();
+    let mut line = Vec::new();
+    let resp = loop {
+        line.clear();
+        let n = read_limited_line(server_buf, &mut line, MAX_FRAME_BYTES).await?;
         if n == 0 {
             return Err(McpError::Unauthorized(
                 "MCP server closed connection during authentication".to_owned(),
             ));
         }
-        if !resp_line.trim().is_empty() {
-            break;
+        if line.trim_ascii().is_empty() {
+            continue;
         }
-    }
-
-    let resp: JsonRpcResponse = serde_json::from_str(resp_line.trim())
-        .map_err(|err| McpError::ParseError(format!("invalid auth response JSON: {err}")))?;
+        let value: serde_json::Value = serde_json::from_slice(line.trim_ascii())
+            .map_err(|err| McpError::ParseError(format!("invalid frame during auth: {err}")))?;
+        let is_auth_response = value.get("id") == Some(&auth_id)
+            && (value.get("result").is_some() || value.get("error").is_some());
+        if is_auth_response {
+            break serde_json::from_value::<JsonRpcResponse>(value).map_err(|err| {
+                McpError::ParseError(format!("invalid auth response JSON: {err}"))
+            })?;
+        }
+        if early_frames.len() >= MAX_FRAMES_BEFORE_AUTH {
+            return Err(McpError::Unauthorized(format!(
+                "no authentication response within {MAX_FRAMES_BEFORE_AUTH} frames"
+            )));
+        }
+        let mut early = line.clone();
+        if !early.ends_with(b"\n") {
+            early.push(b'\n');
+        }
+        early_frames.push(early);
+    };
 
     if let Some(err) = resp.error {
         if err.code == MCP_ERR_UNAUTHORIZED {
@@ -141,7 +170,38 @@ where
         ));
     }
 
-    Ok(())
+    Ok(early_frames)
+}
+
+/// Blocking twin of [`read_limited_line`]: reads one line of at most `max_bytes` into `buf`.
+fn read_limited_line_blocking<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let (take, done) = match available.iter().position(|b| *b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if total + take > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("JSON-RPC frame exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        total += take;
+        if done {
+            return Ok(total);
+        }
+    }
 }
 
 /// Connects to the Unix domain socket at `sock_path`, authenticates using `token`,
@@ -162,7 +222,7 @@ pub async fn run_stdio_to_uds_bridge(sock_path: &Path, token: &str) -> Result<()
         let mut line = Vec::with_capacity(1024);
         loop {
             line.clear();
-            match locked.read_until(b'\n', &mut line) {
+            match read_limited_line_blocking(&mut locked, &mut line, MAX_FRAME_BYTES) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     if in_chunks_tx.blocking_send(line.clone()).is_err() {
@@ -240,4 +300,67 @@ pub async fn run_stdio_to_uds_bridge_from_env() -> Result<()> {
     }
 
     run_stdio_to_uds_bridge(Path::new(&sock_path), &token).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncBufReadExt;
+
+    /// A notification before the auth reply is passed on, and the bridge authenticates on
+    /// the reply with the matching id (review-3 F17).
+    #[tokio::test]
+    async fn auth_waits_for_the_matching_response_id() -> Result<()> {
+        let (bridge_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let (_stdin_writer, bridge_stdin) = tokio::io::duplex(1024);
+        let (bridge_stdout, stdout_reader) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server_stream);
+            let mut r = BufReader::new(r);
+            let mut line = String::new();
+            r.read_line(&mut line).await?;
+            w.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\"}\n")
+                .await?;
+            w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"other\",\"result\":{}}\n")
+                .await?;
+            w.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":\"__bs_mcp_auth\",\"result\":{\"authenticated\":true,\"session_id\":\"s1\",\"session_kind\":\"chat\"}}\n",
+            )
+            .await?;
+            // Close: the bridge ends after relaying.
+            Ok::<_, std::io::Error>(())
+        });
+        bridge_stdio_with_stream(bridge_stdin, bridge_stdout, bridge_stream, "tok").await?;
+        server
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))??;
+        let mut out = String::new();
+        let mut reader = BufReader::new(stdout_reader);
+        reader.read_line(&mut out).await?;
+        assert!(out.contains("notifications/x"), "{out}");
+        out.clear();
+        reader.read_line(&mut out).await?;
+        assert!(out.contains("\"other\""), "{out}");
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_reader_caps_line_length() {
+        let mut ok = std::io::Cursor::new(b"abc\ndef".to_vec());
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_limited_line_blocking(&mut ok, &mut buf, 4).ok(),
+            Some(4)
+        );
+        let mut long = std::io::Cursor::new(vec![b'x'; 100]);
+        buf.clear();
+        assert!(read_limited_line_blocking(&mut long, &mut buf, 10).is_err());
+    }
+
+    #[tokio::test]
+    async fn bridge_refuses_an_oversized_server_frame() {
+        let mut reader = BufReader::new(std::io::Cursor::new(vec![b'x'; 100]));
+        let mut buf = Vec::new();
+        assert!(read_limited_line(&mut reader, &mut buf, 10).await.is_err());
+    }
 }

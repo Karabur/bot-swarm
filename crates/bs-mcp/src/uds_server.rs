@@ -28,7 +28,8 @@ pub const ENV_MCP_SOCK: &str = "BS_MCP_SOCK";
 /// Environment variable carrying the per-session bearer token for Core MCP auth.
 pub const ENV_MCP_TOKEN: &str = "BS_MCP_TOKEN";
 
-const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Largest JSON-RPC frame (one line) the server and the stdio bridge accept.
+pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct TokenRegistry {
@@ -327,7 +328,7 @@ where
     Ok(())
 }
 
-async fn read_limited_line<R: tokio::io::AsyncBufRead + Unpin>(
+pub(crate) async fn read_limited_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
