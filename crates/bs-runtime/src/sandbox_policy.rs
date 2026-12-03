@@ -143,7 +143,8 @@ pub fn core_deny_entries(paths: &SandboxPolicyPaths) -> Vec<CoreDenyEntry> {
     });
     out.push(CoreDenyEntry {
         path: bs.to_string_lossy().into_owned(),
-        reason: "Bot Swarm's own state: other sessions' gateways and SSH agents, provider                  logins, logs. A session reaches only its own workspace and sockets here"
+        reason: "Bot Swarm's own state: other sessions' gateways and SSH agents, provider \
+                 logins, logs. A session reaches only its own workspace and sockets here"
             .to_owned(),
         per_bot: false,
     });
@@ -549,6 +550,14 @@ mod tests {
         assert!(core_deny_entries(&paths)
             .iter()
             .all(|e| !e.reason.is_empty()));
+        // Reasons are shown in Settings: no runs of spaces from a broken string literal.
+        for entry in core_deny_entries(&paths) {
+            assert!(
+                !entry.reason.contains("  "),
+                "reason has stray spaces: {:?}",
+                entry.reason
+            );
+        }
     }
 
     /// Review-3 S-M8: a deny entry that contains the workspace is kept for everything else in
