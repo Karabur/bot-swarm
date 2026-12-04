@@ -160,7 +160,7 @@ const EXTRA_CSS = `
 }
 .bs-msg-head {
   display: flex;
-  justify-content: space-between;
+  justify-content: flex-start;
   align-items: center;
   gap: 10px;
   margin-bottom: 3px;
@@ -177,16 +177,36 @@ const EXTRA_CSS = `
   font-size: 13.5px;
   line-height: 1.55;
 }
+/* Floats over the top right corner of the message, so a hidden row adds no empty space. */
 .bs-msg-actions {
+  position: absolute;
+  top: -11px;
+  right: 10px;
+  z-index: 1;
   display: flex;
   gap: 6px;
-  margin-top: 6px;
   opacity: 0;
+  pointer-events: none;
   transition: opacity 120ms ease;
 }
 .bs-msg:hover .bs-msg-actions,
 .bs-msg:focus-within .bs-msg-actions {
   opacity: 1;
+  pointer-events: auto;
+}
+/* A user bubble can be very small: its actions go beside it, not over it. */
+.bs-msg[data-sender-kind="user"] .bs-msg-actions {
+  top: 50%;
+  right: calc(100% + 8px);
+  transform: translateY(-50%);
+}
+.bs-msg-actions .bs-ghost-action {
+  background: var(--bs-surface, #1a1e28);
+  white-space: nowrap;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+.bs-msg-actions .bs-ghost-action:hover {
+  background: var(--bs-surface-elevated, #212633);
 }
 .bs-ghost-action {
   appearance: none;
