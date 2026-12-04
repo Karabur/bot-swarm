@@ -138,8 +138,10 @@ export function mountClassicDashboard(
     syncTasksDrawer();
   });
 
-  shell.append(sidebar, stage, tasksDrawer, drawerHost);
-  container.replaceChildren(shell);
+  shell.append(sidebar, stage, tasksDrawer);
+  // The drawer host stays outside the 3-column grid: as a 4th grid item it wrapped into a
+  // second row that took part of the window height and left the panes short.
+  container.replaceChildren(shell, drawerHost);
 
   // Wire seamless 1-click interactions
   switcher.addEventListener("bs-project-select", (ev) => {

@@ -78,6 +78,8 @@ describe("Bundled v1 skins (T7.1 - T7.3)", () => {
     expect(mount.querySelector("bs-chat-pane")).toBeTruthy();
     expect(mount.querySelector("bs-active-sessions-rail")).toBeTruthy();
     expect(mount.querySelector("bs-drawer-host")).toBeTruthy();
+    // The shell grid has 3 columns; a 4th child wraps into a second row and shortens the panes.
+    expect(mount.querySelector(".dash-shell")?.children.length).toBe(3);
 
     mount.querySelector<HTMLButtonElement>('[data-action="open-workflows"]')?.click();
     expect(host.state).toMatchObject({ open: true, kind: "workflow_launcher" });

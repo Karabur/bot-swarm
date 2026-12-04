@@ -95,8 +95,8 @@ function mountClassicDashboard(container, opts) {
     tasksPinnedOpen = currentlyCollapsed;
     syncTasksDrawer();
   });
-  shell.append(sidebar, stage, tasksDrawer, drawerHost);
-  container.replaceChildren(shell);
+  shell.append(sidebar, stage, tasksDrawer);
+  container.replaceChildren(shell, drawerHost);
   switcher.addEventListener("bs-project-select", (ev) => {
     const detail = ev.detail;
     activeProjectId = detail.projectId;
