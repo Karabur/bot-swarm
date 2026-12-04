@@ -191,6 +191,7 @@ describe("Bundled v1 skins (T7.1 - T7.3)", () => {
     });
     transport.onInvoke("skin_window_start_drag", () => null);
     transport.onInvoke("skin_window_hide", () => null);
+    transport.onInvoke("skin_activate", () => null);
     const idleSnap = createSampleSnapshot();
     idleSnap.bots = idleSnap.bots.map((b) => ({ ...b, state: "idle", activity: "idle" }));
     idleSnap.sessions = [];
@@ -211,6 +212,11 @@ describe("Bundled v1 skins (T7.1 - T7.3)", () => {
     // Hide control hides the window.
     mount.querySelector<HTMLButtonElement>('[data-action="hide-hud"]')?.click();
     expect(transport.calls.some((c) => c.cmd === "skin_window_hide")).toBe(true);
+
+    // Dashboard control switches back to the Classic Dashboard skin.
+    mount.querySelector<HTMLButtonElement>('[data-action="switch-to-dashboard"]')?.click();
+    const activate = transport.calls.find((c) => c.cmd === "skin_activate");
+    expect(activate?.args).toEqual({ skin_id: "bundled.skin-classic-dashboard" });
 
     // Settings open the settings form for the HUD's own package.
     const before = transport.calls.length;

@@ -84,6 +84,8 @@ export function resolveHudVisualState(
 
 /** The Iron HUD's own package id (its `[settings]` live under it). */
 export const IRON_HUD_PLUGIN_ID = "bundled.skin-iron-hud";
+/** The host's safe default skin (`DEFAULT_SKIN_ID` in bs-desktop). */
+const CLASSIC_DASHBOARD_SKIN_ID = "bundled.skin-classic-dashboard";
 
 /** Accepts `#rgb`, `#rrggbb` or `#rrggbbaa`; anything else keeps the previous glow. */
 export function parseEyeColor(raw: unknown): string | null {
@@ -248,6 +250,16 @@ export function mountIronHud(
     const task = store.getSessions({ kind: "task" })[0] ?? store.getSessions()[0];
     if (task) drawer.openSessionInspector(task.id);
   });
+  // The way back to the full app from inside the HUD; before this only the tray menu and the
+  // Command Palette could switch skins.
+  addAction(
+    "Dashboard",
+    "switch-to-dashboard",
+    () => {
+      void client.skin_activate({ skin_id: CLASSIC_DASHBOARD_SKIN_ID }).catch(() => {});
+    },
+    "Switch to the Classic Dashboard skin (all skins: tray menu → Switch Skin, or ⌘⇧Space)",
+  );
   addAction(
     "⚙",
     "open-hud-settings",

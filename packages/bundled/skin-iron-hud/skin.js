@@ -45,6 +45,7 @@ function resolveHudVisualState(bots, sessions, idleColor = "#38bdf8") {
   return { status, eyeColor, pulse, alertCount, activeTasks };
 }
 var IRON_HUD_PLUGIN_ID = "bundled.skin-iron-hud";
+var CLASSIC_DASHBOARD_SKIN_ID = "bundled.skin-classic-dashboard";
 function parseEyeColor(raw) {
   if (typeof raw !== "string") return null;
   const v = raw.trim();
@@ -163,6 +164,15 @@ function mountIronHud(container, opts) {
     const task = store.getSessions({ kind: "task" })[0] ?? store.getSessions()[0];
     if (task) drawer.openSessionInspector(task.id);
   });
+  addAction(
+    "Dashboard",
+    "switch-to-dashboard",
+    () => {
+      void client.skin_activate({ skin_id: CLASSIC_DASHBOARD_SKIN_ID }).catch(() => {
+      });
+    },
+    "Switch to the Classic Dashboard skin (all skins: tray menu \u2192 Switch Skin, or \u2318\u21E7Space)"
+  );
   addAction(
     "\u2699",
     "open-hud-settings",

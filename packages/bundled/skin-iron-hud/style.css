@@ -87,6 +87,11 @@ body {
 
 .hud-popover {
   align-items: center;
+  /* The buttons are wider than the 300px window: wrap onto a second row, never clip. */
+  flex-wrap: wrap;
+  justify-content: center;
+  box-sizing: border-box;
+  max-width: calc(100% - 16px);
 }
 
 .hud-drag-handle {
