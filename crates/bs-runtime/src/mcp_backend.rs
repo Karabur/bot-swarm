@@ -329,6 +329,18 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                     let bots_repo = shared.db.bots();
                     let mut bots = bots_repo.list_bots_in_scope(None).await.map_err(fail)?;
                     if let Some(pid) = &principal.project_id {
+                        // In a Project: its own Bots and the global Bots its trusted
+                        // `project.toml` attaches.
+                        let attached = shared
+                            .db
+                            .projects()
+                            .get_project(pid)
+                            .await
+                            .map_err(fail)?
+                            .filter(|p| p.trust_status == bs_storage::StoredTrustStatus::Trusted)
+                            .map(|p| p.manifest.bots)
+                            .unwrap_or_default();
+                        bots.retain(|b| attached.contains(&b.bot_id));
                         bots.extend(
                             bots_repo
                                 .list_bots_in_scope(Some(pid))

@@ -1,5 +1,6 @@
 //! Runtime configuration: filesystem locations, CLI binary discovery, and sandbox path policy.
 
+use bs_proto::ProjectId;
 use bs_sandbox::{canonicalize_best_effort, SandboxSpec};
 use bs_storage::AppPaths;
 use std::collections::BTreeSet;
@@ -212,6 +213,53 @@ pub(crate) fn bot_swarm_home_denies(config: &RuntimeConfig, keep: &[PathBuf]) ->
     carve_deny(&root, &keep)
 }
 
+/// The parts of a Project's own folder in the Bot Swarm home (`<home>/projects/<id>/`) that a
+/// session running in that Project may use.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProjectHomeGrants {
+    /// `context/`: shared Project knowledge, read and written by the Project's Bots.
+    pub writable: Vec<PathBuf>,
+    /// `workflows/` and `project.toml`: config. Changes go through Core (`workflow_define`, the
+    /// config trust flow), so the session may only read them.
+    pub readable: Vec<PathBuf>,
+}
+
+/// What a session in `project_id` gets of `<home>/projects/<project_id>/`, the folder of a
+/// cloud-anchored Project. Everything else there (`context-cache/`, `worktrees/`, `bots/`) and
+/// every other Project stays denied with the rest of the home ([`bot_swarm_home_denies`]).
+///
+/// The caller decides that the session may work in the Project (for a global Bot: the Project
+/// attaches it). Nothing is granted for a repository-backed Project: its config lives in the
+/// repository, which the session reaches as its workspace.
+pub(crate) fn project_home_grants(
+    config: &RuntimeConfig,
+    project_id: &ProjectId,
+) -> ProjectHomeGrants {
+    let Ok(dir) = AppPaths::new(&config.bot_swarm_home).project_dir(project_id) else {
+        return ProjectHomeGrants::default();
+    };
+    if !dir.is_dir() {
+        return ProjectHomeGrants::default();
+    }
+    let context = dir.join("context");
+    if let Err(err) = std::fs::create_dir_all(&context) {
+        tracing::warn!(path = %context.display(), error = %err, "could not create the project context folder");
+    }
+    let mut grants = ProjectHomeGrants::default();
+    if context.is_dir() {
+        grants.writable.push(context);
+    }
+    let workflows = dir.join("workflows");
+    if workflows.is_dir() {
+        grants.readable.push(workflows);
+    }
+    let project_toml = dir.join("project.toml");
+    if project_toml.is_file() {
+        grants.readable.push(project_toml);
+    }
+    grants
+}
+
 /// Builds the denied-path list for a CLI sandbox.
 ///
 /// Starts from [`SandboxSpec::default_denied_paths`] (`~/.ssh`, `~/.aws`, `~/.gnupg`,
@@ -374,6 +422,102 @@ mod tests {
         assert_eq!(carve_deny(&c(&bs), &[c(&home.join("work"))]), vec![c(&bs)]);
         // Kept as a whole: nothing to deny.
         assert!(carve_deny(&c(&bs), &[c(&bs)]).is_empty());
+    }
+
+    /// A session in a Project reaches that Project's `context/` (read-write), `workflows/` and
+    /// `project.toml` (read-only) inside the denied Bot Swarm home, and nothing else there:
+    /// not other Projects, not its own `context-cache/`, `worktrees/` or old Bot folders.
+    #[test]
+    fn a_session_reaches_only_its_own_projects_context_and_workflows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let bs = home.join(".bot-swarm");
+        let own_bot = bs.join("bots").join("main");
+        let mine = bs.join("projects").join("proj_mine");
+        let other = bs.join("projects").join("proj_other");
+        for dir in [
+            &own_bot,
+            &bs.join("bots").join("reviewer"),
+            &mine.join("workflows"),
+            &mine.join("context-cache"),
+            &mine.join("worktrees"),
+            &mine.join("bots").join("legacy"),
+            &other.join("context"),
+            &other.join("workflows"),
+        ] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        std::fs::write(mine.join("project.toml"), "project_id = \"proj_mine\"\n").expect("toml");
+        std::fs::write(other.join("project.toml"), "").expect("toml");
+        let config = RuntimeConfig {
+            bot_swarm_home: bs.clone(),
+            user_home: Some(home.clone()),
+            mcp_socket_path: None,
+            bot_swarm_bin: PathBuf::from("/bin/echo"),
+            search_path: Vec::new(),
+            default_harness: DEFAULT_STANDALONE_HARNESS.to_owned(),
+            mcp_config_dir: tmp.path().join("mcp"),
+            session_tmp_root: tmp.path().join("sess"),
+        };
+
+        let grants = project_home_grants(&config, &ProjectId::new("proj_mine"));
+        assert_eq!(
+            grants.writable,
+            vec![mine.join("context")],
+            "context is made and writable"
+        );
+        assert_eq!(
+            grants.readable,
+            vec![mine.join("workflows"), mine.join("project.toml")],
+            "workflows and project.toml are read-only"
+        );
+
+        let keep: Vec<PathBuf> = std::iter::once(own_bot.clone())
+            .chain(grants.writable.iter().cloned())
+            .chain(grants.readable.iter().cloned())
+            .collect();
+        let denied = bot_swarm_home_denies(&config, &keep);
+        let c = |p: &Path| canonicalize_best_effort(p);
+        let is_denied = |p: &Path| denied.iter().any(|d| c(p).starts_with(d));
+        for reachable in [
+            mine.join("context"),
+            mine.join("workflows"),
+            mine.join("project.toml"),
+            own_bot.clone(),
+        ] {
+            assert!(
+                !is_denied(&reachable),
+                "{} must stay reachable: {denied:?}",
+                reachable.display()
+            );
+        }
+        for blocked in [
+            other.clone(),
+            other.join("context"),
+            mine.join("context-cache"),
+            mine.join("worktrees"),
+            mine.join("bots").join("legacy"),
+            bs.join("bots").join("reviewer"),
+        ] {
+            assert!(
+                is_denied(&blocked),
+                "{} must be denied: {denied:?}",
+                blocked.display()
+            );
+        }
+
+        // No grant at all for an unknown, a repository-backed or an invalid Project.
+        assert_eq!(
+            project_home_grants(&config, &ProjectId::new("proj_missing")),
+            ProjectHomeGrants::default()
+        );
+        assert_eq!(
+            project_home_grants(&config, &ProjectId::new("..")),
+            ProjectHomeGrants::default()
+        );
+        // The denial of other Projects holds with nothing of a Project kept.
+        let none = bot_swarm_home_denies(&config, std::slice::from_ref(&own_bot));
+        assert!(none.iter().any(|d| c(&mine).starts_with(d)), "{none:?}");
     }
 
     #[test]

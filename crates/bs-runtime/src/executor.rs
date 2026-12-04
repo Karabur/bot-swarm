@@ -741,6 +741,10 @@ pub(crate) async fn load_bot(
             "Bot `{bot_id}` is not registered on this node"
         )));
     };
+    // A global Bot works only in the Projects whose trusted `project.toml` lists it.
+    if let (Some(project_id), None) = (project_id, &bot.scope_project_id) {
+        ensure_bot_attached(shared, project_id, bot_id).await?;
+    }
     if bot.trust_status != StoredTrustStatus::Trusted {
         return Err(Blocked(format!(
             "Bot `{bot_id}` has configuration changes that are not approved yet \
@@ -753,6 +757,35 @@ pub(crate) async fn load_bot(
         return Err(Blocked(format!("Bot `{bot_id}` is paused")));
     }
     Ok(bot)
+}
+
+/// Refuses a turn of a global Bot in a Project that does not attach it. Only the stored,
+/// trusted `project.toml` counts: an edit that adds the Bot waits for the user's approval.
+async fn ensure_bot_attached(
+    shared: &RuntimeShared,
+    project_id: &ProjectId,
+    bot_id: &BotId,
+) -> std::result::Result<(), Blocked> {
+    let project = shared
+        .db
+        .projects()
+        .get_project(project_id)
+        .await
+        .map_err(|e| Blocked(format!("Could not load project `{project_id}`: {e}")))?;
+    match project {
+        None => Err(Blocked(format!(
+            "Project `{project_id}` is not registered on this node"
+        ))),
+        Some(p) if p.trust_status != StoredTrustStatus::Trusted => Err(Blocked(format!(
+            "Project `{project_id}` has configuration changes that are not approved yet \
+             (`project.toml`). Approve them before its Bots can run."
+        ))),
+        Some(p) if !p.manifest.has_bot(bot_id) => Err(Blocked(format!(
+            "Bot `{bot_id}` is not attached to project `{project_id}`. Add it to the \
+             project's Bots first (project.toml `bots`)."
+        ))),
+        Some(_) => Ok(()),
+    }
 }
 
 /// Checks the Bot's `bot.toml` on disk against its pinned hash before every turn (`SEC-S2`).
@@ -919,6 +952,16 @@ async fn plan_cli(
     if let Some(ws) = bot_workspace {
         readable.push(ws.to_path_buf());
     }
+    // The Project's own folder in the Bot Swarm home: `context/` read-write, `workflows/` and
+    // `project.toml` read-only. A global Bot reaches this point only when the Project attaches
+    // it (`load_bot`).
+    let project_grants = request
+        .principal
+        .project_id
+        .as_ref()
+        .map(|project_id| crate::config::project_home_grants(config, project_id))
+        .unwrap_or_default();
+    readable.extend(project_grants.readable);
     if let Some(dir) = config.bot_swarm_bin.parent() {
         readable.push(dir.to_path_buf());
     }
@@ -993,6 +1036,7 @@ async fn plan_cli(
         .map(|c| c.writable.clone())
         .unwrap_or_default();
     writable.push(session_tmp.clone());
+    writable.extend(project_grants.writable);
     request.extra_writable_paths = dedup_paths(writable);
     if let Some(cred) = &credential {
         request.denied_paths.extend(cred.denied.iter().cloned());
