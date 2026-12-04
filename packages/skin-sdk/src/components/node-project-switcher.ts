@@ -205,6 +205,13 @@ export class BsNodeProjectSwitcher extends BsElement {
             "aria-label": this.creating ? "Cancel" : "New Project",
           },
           onClick: () => {
+            // A skin that shows the "New Project" popup handles this event and cancels it.
+            const req = new CustomEvent("bs-project-create-request", {
+              bubbles: true,
+              composed: true,
+              cancelable: true,
+            });
+            if (!this.creating && !this.dispatchEvent(req)) return;
             this.creating = !this.creating;
             this.render();
             if (this.creating) {

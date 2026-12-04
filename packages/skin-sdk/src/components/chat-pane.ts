@@ -190,32 +190,99 @@ const EXTRA_CSS = `
   font-size: 13.5px;
   line-height: 1.55;
 }
-/* Floats directly below the message box, so the box has the size of its text
-   and a hidden row adds no empty space. The top padding joins the row to the
-   box: the pointer can move from the message to a button without a gap. */
-.bs-msg-actions {
+/* Right-click menu of a message (Spin off as Task, Copy). Placed against the pane. */
+.bs-msg-menu {
   position: absolute;
-  top: 100%;
-  left: 12px;
-  z-index: 1;
+  z-index: 20;
+  min-width: 170px;
+  padding: 4px;
   display: flex;
-  gap: 6px;
-  padding-top: 2px;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 120ms ease;
+  flex-direction: column;
+  background: var(--bs-surface-elevated, #212633);
+  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.14));
+  border-radius: 8px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32), 0 2px 6px rgba(0, 0, 0, 0.18);
 }
-.bs-msg:hover .bs-msg-actions,
-.bs-msg:focus-within .bs-msg-actions {
-  opacity: 1;
-  pointer-events: auto;
+.bs-msg-menu-item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--bs-text, #eceff4);
+  font-family: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
 }
-/* Below the right edge of a user bubble. A small bubble lets the row grow to the left. */
-.bs-msg[data-sender-kind="user"] .bs-msg-actions {
-  left: auto;
-  right: 0;
+.bs-msg-menu-item:hover,
+.bs-msg-menu-item:focus-visible {
+  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.16);
+  outline: none;
 }
-.bs-msg-actions .bs-ghost-action {
+.bs-msg-delivery {
+  margin-top: 4px;
+  font-size: 10.5px;
+  text-align: right;
+  color: var(--bs-text-muted, #8b95a7);
+}
+/* "Bot is working" row below the last message. */
+.bs-working {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 14px;
+  font-size: 12px;
+  color: var(--bs-text-muted, #8b95a7);
+}
+.bs-working-dots {
+  display: inline-flex;
+  gap: 3px;
+}
+.bs-working-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--bs-accent, #5e8bff);
+  animation: bs-working-bounce 1.2s infinite ease-in-out;
+}
+.bs-working-dots span:nth-child(2) { animation-delay: 0.15s; }
+.bs-working-dots span:nth-child(3) { animation-delay: 0.3s; }
+@keyframes bs-working-bounce {
+  0%, 80%, 100% { opacity: 0.3; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-3px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bs-working-dots span { animation: none; opacity: 0.7; }
+}
+/* Queue / Steer choice while the Bot is working. */
+.bs-delivery-toggle {
+  display: inline-flex;
+  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  border-radius: 999px;
+  padding: 2px;
+  gap: 2px;
+}
+.bs-delivery-toggle button {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--bs-text-muted, #8b95a7);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.bs-delivery-toggle button[aria-pressed="true"] {
+  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.18);
+  color: var(--bs-text, #eceff4);
+}
+.bs-ghost-action {
   background: var(--bs-surface, #1a1e28);
   white-space: nowrap;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
@@ -352,9 +419,10 @@ const EXTRA_CSS = `
 }
 .bs-send-btn {
   appearance: none;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
   border: none;
   background: var(--bs-accent, #5e8bff);
   color: #fff;
@@ -381,6 +449,24 @@ const EXTRA_CSS = `
 `;
 
 export type ChatMode = "dm" | "group";
+
+/** How a message sent while the Bot is working is delivered. */
+export type ChatDelivery = "queue" | "steer";
+
+/** Session states in which a Bot is still working on a chat turn. */
+const BUSY_STATES = new Set(["queued", "thinking", "acting"]);
+
+/** Words for the "working" row, by the Bot's current activity. */
+const ACTIVITY_LABELS: Record<string, string> = {
+  thinking: "Thinking",
+  reading: "Reading files",
+  editing: "Editing files",
+  running_cli: "Running commands",
+  testing: "Running tests",
+  committing: "Committing",
+  chatting: "Writing",
+  waiting_human: "Waiting for you",
+};
 
 /** Makes optimistic message ids unique within one millisecond. */
 let localMessageSeq = 0;
@@ -452,6 +538,21 @@ export class BsChatPane extends BsElement {
   private mentionPrefix: string | null = null;
   private sending = false;
   private errorMsg: string | null = null;
+  /** Queue (after the current reply) or Steer (interrupt and redirect) while the Bot works. */
+  private delivery: ChatDelivery = "queue";
+  /** How each message sent while the Bot was working was delivered, by message id. */
+  private deliveredAs = new Map<string, ChatDelivery>();
+  /** The open right-click menu of a message, if any (outside `bodyEl`, like the model menu). */
+  private msgMenuEl: HTMLElement | null = null;
+  private readonly onPointerDownOutsideMsgMenu = (ev: Event): void => {
+    if (this.msgMenuEl && !ev.composedPath().includes(this.msgMenuEl)) this.closeMessageMenu();
+  };
+  private readonly onMsgMenuKey = (ev: KeyboardEvent): void => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      this.closeMessageMenu();
+    }
+  };
   private historyScheduled = false;
   private historyForce = false;
   /**
@@ -597,6 +698,117 @@ export class BsChatPane extends BsElement {
 
   protected onDisconnect(): void {
     this.modelMenu.close();
+    this.closeMessageMenu();
+  }
+
+  /**
+   * Whether the Bot (DM) or any Bot of the Project (group) is working now, and what to show.
+   * In a DM the Bot works while its chat session is queued or running a turn.
+   */
+  workingStatus(): { busy: boolean; label: string } {
+    if (this._mode === "group") {
+      const working = this.store
+        .getBots(this._projectId)
+        .filter((b) => b.state === "working");
+      if (working.length === 0) return { busy: false, label: "" };
+      const names = working.map((b) => b.name);
+      const who =
+        names.length <= 2 ? names.join(" and ") : `${names.length} Bots`;
+      return { busy: true, label: `${who} ${names.length === 1 ? "is" : "are"} working` };
+    }
+    const sessionId = this.conv.sessionId;
+    const session = sessionId ? this.store.getSession(sessionId) : undefined;
+    const turnOpen = sessionId
+      ? this.store.getSessionTurns(sessionId).some((t) => !t.finished)
+      : false;
+    const busy =
+      turnOpen ||
+      (session ? BUSY_STATES.has(session.state) : false) ||
+      (this.sending && this._mode === "dm");
+    if (!busy) return { busy: false, label: "" };
+    const name = this.resolveActiveBot()?.name ?? "Bot";
+    const activity = session?.activity ?? "thinking";
+    const what =
+      session?.state === "queued" && !turnOpen
+        ? "Starting"
+        : (ACTIVITY_LABELS[activity] ?? "Working");
+    return { busy: true, label: `${name} · ${what}…` };
+  }
+
+  /** Steering is possible in a DM whose session is running a turn now. */
+  private canSteer(): boolean {
+    return this._mode === "dm" && !!this.conv.sessionId && this.workingStatus().busy;
+  }
+
+  /** Sets how the next message is delivered while the Bot works (Queue or Steer). */
+  setDelivery(delivery: ChatDelivery): void {
+    this.delivery = delivery;
+    this.render();
+    this.focusInput();
+  }
+
+  private closeMessageMenu(): void {
+    if (!this.msgMenuEl) return;
+    this.msgMenuEl.remove();
+    this.msgMenuEl = null;
+    document.removeEventListener("pointerdown", this.onPointerDownOutsideMsgMenu, true);
+    document.removeEventListener("keydown", this.onMsgMenuKey, true);
+  }
+
+  /** Opens the right-click menu of `msg` at viewport point (`x`, `y`). */
+  openMessageMenu(msg: ChatMessage, x: number, y: number): void {
+    this.closeMessageMenu();
+    const item = (
+      action: string,
+      label: string,
+      iconName: Parameters<typeof icon>[0] | null,
+      run: () => void,
+    ): HTMLButtonElement =>
+      el(
+        "button",
+        {
+          className: "bs-msg-menu-item",
+          attrs: {
+            type: "button",
+            role: "menuitem",
+            "data-action": action,
+            "data-msg-id": msg.msg_id,
+          },
+          onClick: () => {
+            this.closeMessageMenu();
+            run();
+          },
+        },
+        [iconName ? icon(iconName) : null, label],
+      );
+    const menu = el(
+      "div",
+      {
+        className: "bs-msg-menu",
+        attrs: { role: "menu", "data-testid": "message-menu" },
+      },
+      [
+        item("spin-off-task", "Spin off as Task", "arrow-up-right", () => {
+          void this.spinOffTask(msg);
+        }),
+        item("copy-message", "Copy text", null, () => {
+          void navigator.clipboard?.writeText(msg.body).catch(() => {});
+        }),
+      ],
+    );
+    this.root.appendChild(menu);
+    this.msgMenuEl = menu;
+    // Placed against the pane, kept inside it.
+    const pane = this.getBoundingClientRect();
+    const w = menu.offsetWidth || 180;
+    const h = menu.offsetHeight || 72;
+    const left = Math.max(4, Math.min(x - pane.left, pane.width - w - 4));
+    const top = Math.max(4, Math.min(y - pane.top, pane.height - h - 4));
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+    document.addEventListener("pointerdown", this.onPointerDownOutsideMsgMenu, true);
+    document.addEventListener("keydown", this.onMsgMenuKey, true);
+    menu.querySelector<HTMLButtonElement>("button")?.focus();
   }
 
   /** The Bot whose model the composer shows: the Bot of a direct chat. */
@@ -916,7 +1128,54 @@ export class BsChatPane extends BsElement {
     const body = this.draft.trim();
     if (!body || this.sending) return;
     this.draft = "";
+    if (this.canSteer() && this.delivery === "steer") {
+      await this.steerBody(body);
+      return;
+    }
     await this.sendBody(body, true);
+  }
+
+  /**
+   * Sends `body` as a steering instruction: the Bot stops its current reply and continues with
+   * the instruction. A failed steer keeps the message as not sent; Retry sends it as a normal
+   * (queued) message.
+   */
+  private async steerBody(body: string): Promise<void> {
+    const sessionId = this.conv.sessionId;
+    if (!sessionId) return;
+    this.sending = true;
+    this.errorMsg = null;
+    this.mentionPrefix = null;
+    const now = Date.now();
+    const optimistic: ChatMessage = {
+      msg_id: `local_${now}_${++localMessageSeq}`,
+      sender_kind: "user",
+      sender_id: "user",
+      sender_name: "You",
+      body,
+      created_at_ms: now,
+    };
+    const conv = this.conv;
+    conv.messages = [...conv.messages, optimistic];
+    this.deliveredAs.set(optimistic.msg_id, "steer");
+    this.followLatest = true;
+    this.render();
+    try {
+      await this.client.session_steer({ session_id: sessionId, instruction: body });
+      this.emitEvent("bs-message-sent", { body, mode: this._mode, delivery: "steer" });
+    } catch (err) {
+      conv.messages = conv.messages.map((m) =>
+        m.msg_id === optimistic.msg_id ? { ...m, failed: true } : m,
+      );
+      if (conv === this.conv) {
+        this.errorMsg = err instanceof Error ? err.message : String(err);
+        if (!this.draft.trim()) this.draft = body;
+      }
+    } finally {
+      this.sending = false;
+      this.render();
+      this.focusInput();
+    }
   }
 
   /** Sends a failed message again (review-3 U23). */
@@ -949,6 +1208,9 @@ export class BsChatPane extends BsElement {
     const conv = this.conv;
     const mode = this._mode;
     const projectId = this._projectId;
+    if (mode === "dm" && this.workingStatus().busy) {
+      this.deliveredAs.set(optimistic.msg_id, "queue");
+    }
     conv.messages = [...conv.messages, optimistic];
     // The user's own message and the reply to it must be in view.
     this.followLatest = true;
@@ -1132,26 +1394,47 @@ export class BsChatPane extends BsElement {
       );
     }
 
+    const working = this.workingStatus();
     for (const msg of this.conv.messages) {
+      // A reply that has no text yet shows as the "working" row below instead.
+      if (msg.streaming && !msg.body.trim()) continue;
+      const menuable = !msg.failed && !msg.task_callback && !!msg.body.trim();
       const msgEl = el("div", {
         className: "bs-msg",
         attrs: {
           "data-msg-id": msg.msg_id,
           "data-sender-kind": msg.sender_kind,
           ...(msg.failed ? { "data-failed": "true" } : {}),
+          ...(menuable
+            ? { tabindex: "0", "aria-haspopup": "menu" }
+            : {}),
         },
       });
-      msgEl.appendChild(
-        el("div", { className: "bs-msg-head" }, [
-          el("span", {
-            className: "bs-msg-author",
-            text: msg.sender_name ?? msg.sender_id,
-          }),
-          msg.streaming
-            ? el("span", { className: "bs-muted", text: "generating…" })
-            : null,
-        ]),
-      );
+      if (menuable) {
+        msgEl.addEventListener("contextmenu", (ev) => {
+          ev.preventDefault();
+          this.openMessageMenu(msg, ev.clientX, ev.clientY);
+        });
+        msgEl.addEventListener("keydown", (ev) => {
+          if (ev.key === "ContextMenu" || (ev.key === "F10" && ev.shiftKey)) {
+            ev.preventDefault();
+            const r = msgEl.getBoundingClientRect();
+            this.openMessageMenu(msg, r.left + 12, r.bottom);
+          }
+        });
+      }
+      // In a direct chat every reply is from the same Bot: no name above each message.
+      const showAuthor = !(this._mode === "dm" && msg.sender_kind === "bot");
+      if (showAuthor) {
+        msgEl.appendChild(
+          el("div", { className: "bs-msg-head" }, [
+            el("span", {
+              className: "bs-msg-author",
+              text: msg.sender_name ?? msg.sender_id,
+            }),
+          ]),
+        );
+      }
 
       const bodyContainer = el("div", { className: "bs-msg-body" });
       bodyContainer.appendChild(renderSafeMarkdown(msg.body));
@@ -1214,26 +1497,40 @@ export class BsChatPane extends BsElement {
           ),
         );
       } else {
-        msgEl.appendChild(
-          el("div", { className: "bs-msg-actions" }, [
-            el(
-              "button",
-              {
-                className: "bs-ghost-action bs-with-icon",
-                attrs: {
-                  type: "button",
-                  "data-action": "spin-off-task",
-                  "data-msg-id": msg.msg_id,
-                },
-                onClick: () => void this.spinOffTask(msg),
-              },
-              [icon("arrow-up-right"), "Spin off as Task"],
-            ),
-          ]),
-        );
+        const how = this.deliveredAs.get(msg.msg_id);
+        // "Queued" only while the reply before it is still running.
+        if (how === "steer" || (how === "queue" && working.busy)) {
+          msgEl.appendChild(
+            el("div", {
+              className: "bs-msg-delivery",
+              attrs: { "data-delivery": how },
+              text: how === "steer" ? "Steered the current reply" : "Queued · sent after the current reply",
+            }),
+          );
+        }
       }
 
       col.appendChild(msgEl);
+    }
+
+    if (working.busy) {
+      col.appendChild(
+        el(
+          "div",
+          {
+            className: "bs-working",
+            attrs: { role: "status", "aria-live": "polite", "data-testid": "bot-working" },
+          },
+          [
+            el("span", { className: "bs-working-dots", attrs: { "aria-hidden": "true" } }, [
+              el("span"),
+              el("span"),
+              el("span"),
+            ]),
+            el("span", { text: working.label }),
+          ],
+        ),
+      );
     }
 
     scrollArea.appendChild(col);
@@ -1262,6 +1559,7 @@ export class BsChatPane extends BsElement {
       composerWrap.appendChild(ac);
     }
 
+    const steerable = this.canSteer();
     const composerBox = el("div", { className: "bs-composer-box" });
     const input = el("textarea", {
       className: "bs-composer-input",
@@ -1270,7 +1568,11 @@ export class BsChatPane extends BsElement {
         placeholder:
           this._mode === "group"
             ? `Message #${this.channelLabel()} (@ to mention a Bot)…`
-            : `Message ${heading}…`,
+            : steerable
+              ? this.delivery === "steer"
+                ? `Steer ${heading}: interrupts and redirects the current reply…`
+                : `Queue a message: ${heading} reads it after the current reply…`
+              : `Message ${heading}…`,
         "data-field": "chat-input",
       },
     });
@@ -1329,6 +1631,31 @@ export class BsChatPane extends BsElement {
           }),
         );
       }
+    } else if (steerable) {
+      const opt = (value: ChatDelivery, label: string, title: string): HTMLButtonElement =>
+        el("button", {
+          text: label,
+          attrs: {
+            type: "button",
+            "data-delivery": value,
+            "aria-pressed": String(this.delivery === value),
+            title,
+          },
+          onClick: () => this.setDelivery(value),
+        });
+      quickMentions.appendChild(
+        el(
+          "div",
+          {
+            className: "bs-delivery-toggle",
+            attrs: { role: "group", "aria-label": "While the Bot is working", "data-testid": "delivery-toggle" },
+          },
+          [
+            opt("queue", "Queue", "Send after the current reply ends"),
+            opt("steer", "Steer", "Interrupt the current reply and redirect it now"),
+          ],
+        ),
+      );
     } else {
       quickMentions.appendChild(
         el("span", {
@@ -1389,8 +1716,16 @@ export class BsChatPane extends BsElement {
           attrs: {
             type: "button",
             "data-action": "send-chat",
-            title: "Send message (Enter)",
-            "aria-label": "Send message",
+            title: steerable
+              ? this.delivery === "steer"
+                ? "Steer the current reply (Enter)"
+                : "Queue message (Enter)"
+              : "Send message (Enter)",
+            "aria-label": steerable
+              ? this.delivery === "steer"
+                ? "Steer the current reply"
+                : "Queue message"
+              : "Send message",
             ...(this.sending ? { disabled: "disabled" } : {}),
           },
           onClick: () => void this.sendCurrentDraft(),

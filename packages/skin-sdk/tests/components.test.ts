@@ -105,7 +105,11 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
       "const x = 1;",
     );
 
-    // Spin off task from bot reply
+    // Spin off task from bot reply, through its right-click menu
+    expect(chat.shadowRoot?.querySelector('[data-action="spin-off-task"]')).toBeNull();
+    chat.shadowRoot
+      ?.querySelector('.bs-msg[data-msg-id="m_bot"]')
+      ?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
     const spinBtn = chat.shadowRoot?.querySelector<HTMLButtonElement>(
       '[data-action="spin-off-task"][data-msg-id="m_bot"]',
     );
@@ -1006,6 +1010,50 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     expect(store.getSessions()).toEqual([]);
     store.disconnect();
   });
+  it("creates a Project with context folders and chosen Bots from the New Project popup", async () => {
+    transport.onInvoke("world_get_snapshot", () => createSampleSnapshot());
+    transport.onInvoke("project_save_manifest", (args) => ({
+      project_id: (args as { manifest: { project_id: string } }).manifest.project_id,
+      project_toml_path: "/tmp/project.toml",
+      pending_config_trust: false,
+    }));
+    await store.connect();
+    const host = new BsDrawerHost();
+    host.store = store;
+    host.client = client;
+    document.body.appendChild(host);
+    const dialog = host.openProjectCreator();
+    let created: string | undefined;
+    dialog.addEventListener("bs-project-created", (ev) => {
+      created = (ev as CustomEvent<{ projectId: string }>).detail.projectId;
+    });
+    await vi.waitFor(() => expect(dialog.shadowRoot?.querySelector('[data-field="new-project-name"]')).toBeTruthy());
+    const q = <T extends Element>(sel: string): T => dialog.shadowRoot!.querySelector<T>(sel)!;
+    const name = q<HTMLInputElement>('[data-field="new-project-name"]');
+    name.value = "Web Relaunch";
+    name.dispatchEvent(new Event("input"));
+    const folder = q<HTMLInputElement>('[data-field="project-folder"]');
+    folder.value = "~/code/site";
+    folder.dispatchEvent(new Event("input"));
+    q<HTMLButtonElement>('[data-action="add-folder"]').click();
+    const boxes = dialog.shadowRoot!.querySelectorAll<HTMLInputElement>("input[data-bot-id]");
+    expect(boxes.length).toBeGreaterThan(0);
+    // All Bots start selected; untick the first one.
+    boxes[0].checked = false;
+    boxes[0].dispatchEvent(new Event("change"));
+    const dropped = boxes[0].dataset.botId;
+    q<HTMLButtonElement>('[data-action="create-project"]').click();
+    await vi.waitFor(() => expect(created).toBe("proj_web_relaunch"));
+    const save = transport.calls.find((c) => c.cmd === "project_save_manifest");
+    const manifest = (save?.args as { manifest: { context: unknown[]; bots: string[] } }).manifest;
+    expect(manifest.context).toEqual([{ kind: "local_dir", path: "~/code/site" }]);
+    expect(manifest.bots).not.toContain(dropped);
+    expect(manifest.bots.length).toBe(boxes.length - 1);
+    // The popup closed itself.
+    expect(host.state.open).toBe(false);
+    store.disconnect();
+  });
+
   it("streams the bot reply into <bs-chat-pane> from World deltas after an enqueue-only send", async () => {
     transport.onInvoke("chat_send_message", () => ({
       session_id: "sess_stream_1",
@@ -1047,8 +1095,26 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     await vi.waitFor(() => {
       const bot = chat.shadowRoot?.querySelector('[data-msg-id="turn_turn_1"]');
       expect(bot?.textContent).toContain("Partial");
-      expect(bot?.textContent).toContain("generating");
+      // The Bot is working: the "working" row shows, and a DM has no author line per reply.
+      expect(chat.shadowRoot?.querySelector('[data-testid="bot-working"]')).toBeTruthy();
+      expect(bot?.querySelector(".bs-msg-author")).toBeNull();
     });
+
+    // While the turn runs, the composer offers Queue / Steer; Steer calls session_steer.
+    expect(chat.shadowRoot?.querySelector('[data-testid="delivery-toggle"]')).toBeTruthy();
+    chat.shadowRoot
+      ?.querySelector<HTMLButtonElement>('[data-delivery="steer"]')
+      ?.click();
+    const input2 = chat.shadowRoot!.querySelector<HTMLTextAreaElement>('[data-field="chat-input"]')!;
+    input2.value = "Focus on the tests";
+    input2.dispatchEvent(new Event("input"));
+    chat.shadowRoot!.querySelector<HTMLButtonElement>('[data-action="send-chat"]')!.click();
+    await vi.waitFor(() => {
+      const steer = transport.calls.find((c) => c.cmd === "session_steer");
+      expect(steer?.args).toEqual({ session_id: "sess_stream_1", instruction: "Focus on the tests" });
+      expect(chat.shadowRoot?.querySelector('[data-delivery="steer"].bs-msg-delivery')).toBeTruthy();
+    });
+    expect(transport.calls.filter((c) => c.cmd === "chat_send_message").length).toBe(1);
 
     transport.emitEvent("bs://world-delta", {
       type: "session_turn_finished",
@@ -1060,10 +1126,11 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     await vi.waitFor(() => {
       const bot = chat.shadowRoot?.querySelector('[data-msg-id="turn_turn_1"]');
       expect(bot?.textContent).toContain("Final answer");
-      expect(bot?.textContent).not.toContain("generating");
+      expect(chat.shadowRoot?.querySelector('[data-testid="bot-working"]')).toBeNull();
+      expect(chat.shadowRoot?.querySelector('[data-testid="delivery-toggle"]')).toBeNull();
     });
-    // Exactly one user message and one bot turn.
-    expect(chat.shadowRoot?.querySelectorAll(".bs-msg").length).toBe(2);
+    // Two user messages (the second one steered) and one bot turn.
+    expect(chat.shadowRoot?.querySelectorAll(".bs-msg").length).toBe(3);
     store.disconnect();
   });
 

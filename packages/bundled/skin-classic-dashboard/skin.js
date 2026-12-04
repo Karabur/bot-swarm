@@ -87,8 +87,10 @@ function mountClassicDashboard(container, opts) {
   const tasksDrawer = document.createElement("aside");
   tasksDrawer.className = "dash-tasks-drawer";
   tasksDrawer.appendChild(sessionsRail);
+  const tasksBotId = () => chat.mode === "dm" ? activeBotId : void 0;
   const syncTasksDrawer = () => {
-    const bgTasks = store.getSessions({ projectId: activeProjectId }).filter((s) => s.kind !== "chat");
+    sessionsRail.botId = tasksBotId();
+    const bgTasks = store.getSessions({ projectId: activeProjectId, botId: tasksBotId() }).filter((s) => s.kind !== "chat");
     const shouldShow = tasksPinnedOpen !== null ? tasksPinnedOpen : bgTasks.length > 0;
     tasksDrawer.dataset.collapsed = String(!shouldShow);
     tasksToggleBtn.dataset.active = String(shouldShow);
@@ -101,6 +103,17 @@ function mountClassicDashboard(container, opts) {
   });
   shell.append(sidebar, stage, tasksDrawer);
   container.replaceChildren(shell, drawerHost);
+  switcher.addEventListener("bs-project-create-request", (ev) => {
+    ev.preventDefault();
+    const dialog = drawer.openProjectCreator();
+    dialog.addEventListener("bs-project-created", (created) => {
+      const { projectId } = created.detail;
+      switcher.selectedProjectId = projectId;
+      switcher.dispatchEvent(
+        new CustomEvent("bs-project-select", { detail: { projectId } })
+      );
+    });
+  });
   switcher.addEventListener("bs-project-select", (ev) => {
     const detail = ev.detail;
     activeProjectId = detail.projectId;
@@ -114,6 +127,7 @@ function mountClassicDashboard(container, opts) {
     const detail = ev.detail;
     chat.mode = "group";
     chat.channelId = detail?.channelId ?? canonicalChannelId(PROJECT_WORKSPACE_TOPIC, activeProjectId);
+    syncTasksDrawer();
     chat.focusInput();
   });
   roster.addEventListener("bs-bot-select", (ev) => {
@@ -121,6 +135,7 @@ function mountClassicDashboard(container, opts) {
     activeBotId = detail.botId;
     chat.mode = "dm";
     chat.botId = activeBotId;
+    syncTasksDrawer();
     chat.focusInput();
   });
   roster.addEventListener("bs-bot-edit", (ev) => {
@@ -147,6 +162,7 @@ function mountClassicDashboard(container, opts) {
       roster.groupActive = true;
       chat.mode = "group";
       chat.channelId = canonicalChannelId(PROJECT_WORKSPACE_TOPIC, activeProjectId);
+      syncTasksDrawer();
       chat.focusInput();
       return;
     }
@@ -160,6 +176,7 @@ function mountClassicDashboard(container, opts) {
         roster.selectedBotId = activeBotId;
         chat.mode = "dm";
         chat.botId = activeBotId;
+        syncTasksDrawer();
         chat.focusInput();
       }
     }

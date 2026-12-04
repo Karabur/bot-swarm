@@ -5,36 +5,98 @@ import { BsChatPane } from "./components/chat-pane.js";
 import { BsContextMountsManager } from "./components/context-mounts-manager.js";
 import { BsPackageManager } from "./components/package-manager.js";
 import { BsPluginSettingsForm } from "./components/plugin-settings-form.js";
+import { BsProjectCreateDialog } from "./components/project-create-dialog.js";
 import { BsSessionInspector } from "./components/session-inspector.js";
 import { getDefaultSkinClient, type SkinSdkClient } from "./ipc.js";
 import type { BotId, ProjectId, SessionId } from "./types.js";
 import { clearElement, deepActiveElement, el } from "./utils/dom.js";
+import { icon } from "./utils/icons.js";
 import { getDefaultWorldStore, type WorldStore } from "./world-store.js";
 
 const EXTRA_CSS = `
+/* A centered popup over a dimmed, slightly blurred window. */
 .bs-backdrop {
   position: fixed;
   inset: 0;
-  background: var(--bs-overlay, rgba(5, 7, 11, 0.58));
+  background: var(--bs-overlay, rgba(5, 7, 11, 0.45));
+  backdrop-filter: blur(2px);
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
   z-index: 9999;
+  animation: bs-popup-fade 120ms ease-out;
 }
 .bs-drawer {
-  width: min(540px, 92vw);
-  height: 100%;
+  width: min(680px, 100%);
+  max-height: min(86vh, 900px);
   background: var(--bs-surface, #171a23);
-  border-left: 1px solid var(--bs-border, #2c3344);
+  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.12));
+  border-radius: 14px;
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.45),
+    0 8px 20px rgba(0, 0, 0, 0.25);
   display: flex;
   flex-direction: column;
-  padding: 14px;
-  gap: 10px;
-  overflow-y: auto;
+  overflow: hidden;
+  outline: none;
+  animation: bs-popup-in 140ms ease-out;
+}
+.bs-drawer[data-size="wide"] {
+  width: min(960px, 100%);
+}
+.bs-drawer > .bs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px 12px 20px;
+  border-bottom: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  flex: none;
+}
+.bs-drawer > .bs-header .bs-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.bs-drawer-close {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--bs-text-muted, #8b95a7);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  cursor: pointer;
+}
+.bs-drawer-close:hover {
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.08);
+  color: var(--bs-text, #eceff4);
+}
+.bs-drawer-guard:empty {
+  display: none;
+}
+.bs-drawer-guard {
+  padding: 8px 20px 0;
 }
 .bs-drawer-content {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  padding: 16px 20px 20px;
+}
+@keyframes bs-popup-fade {
+  from { opacity: 0; }
+}
+@keyframes bs-popup-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bs-backdrop, .bs-drawer { animation: none; }
 }
 `;
 
@@ -75,7 +137,8 @@ export type DrawerKind =
   | "bot_editor"
   | "context_manager"
   | "package_manager"
-  | "plugin_settings";
+  | "plugin_settings"
+  | "project_create";
 
 export interface DrawerState {
   open: boolean;
@@ -263,6 +326,15 @@ export class BsDrawerHost extends BsElement {
     return form;
   }
 
+  /** Opens the "New Project" popup (name, context folders, Bots). */
+  openProjectCreator(): BsProjectCreateDialog {
+    const dialog = new BsProjectCreateDialog();
+    dialog.addEventListener("bs-dialog-done", () => this.forceClose());
+    dialog.addEventListener("bs-dialog-cancel", () => this.forceClose());
+    this.openWith("project_create", "New Project", dialog);
+    return dialog;
+  }
+
   /** Closes the drawer; asks first when the open panel has unsaved edits. */
   close(): void {
     if (!this.isOpen) return;
@@ -349,6 +421,7 @@ export class BsDrawerHost extends BsElement {
       className: "bs-drawer",
       attrs: {
         role: "dialog",
+        "data-size": this.activeKind === "session_inspector" || this.activeKind === "workflow_launcher" ? "wide" : "normal",
         "aria-modal": "true",
         "aria-labelledby": "bs-drawer-title",
         tabindex: "-1",
@@ -362,12 +435,20 @@ export class BsDrawerHost extends BsElement {
           text: this.drawerTitle,
           attrs: { id: "bs-drawer-title" },
         }),
-        el("button", {
-          className: "bs-btn",
-          text: "Close",
-          attrs: { type: "button", "data-action": "close-drawer" },
-          onClick: () => this.close(),
-        }),
+        el(
+          "button",
+          {
+            className: "bs-drawer-close",
+            attrs: {
+              type: "button",
+              "data-action": "close-drawer",
+              title: "Close (Esc)",
+              "aria-label": "Close",
+            },
+            onClick: () => this.close(),
+          },
+          [icon("x", "")],
+        ),
       ]),
     );
 
@@ -427,6 +508,10 @@ export class DrawerController {
 
   openPluginSettings(pluginId: string, title?: string): BsPluginSettingsForm {
     return this.host.openPluginSettings(pluginId, title);
+  }
+
+  openProjectCreator(): BsProjectCreateDialog {
+    return this.host.openProjectCreator();
   }
 
   close(): void {

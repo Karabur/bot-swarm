@@ -12,13 +12,17 @@ export { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 export { BsContextMountsManager } from "./components/context-mounts-manager.js";
 export { BsBotRoster } from "./components/bot-roster.js";
 export { BsBotWorkspaceEditor } from "./components/bot-workspace-editor.js";
-export { BsChatPane, type ChatMode } from "./components/chat-pane.js";
+export { BsChatPane, type ChatDelivery, type ChatMode } from "./components/chat-pane.js";
 export { BsActiveSessionsRail } from "./components/active-sessions-rail.js";
 export { BsSessionInspector } from "./components/session-inspector.js";
 export { BsCatalogLauncher } from "./components/catalog-launcher.js";
 export { BsWorkflowDagView } from "./components/workflow-dag-view.js";
 export { BsPluginSettingsForm } from "./components/plugin-settings-form.js";
 export { BsPackageManager } from "./components/package-manager.js";
+export {
+  BsProjectCreateDialog,
+  projectIdFromName,
+} from "./components/project-create-dialog.js";
 
 import { BsActiveSessionsRail } from "./components/active-sessions-rail.js";
 import { BsBotRoster } from "./components/bot-roster.js";
@@ -29,6 +33,7 @@ import { BsContextMountsManager } from "./components/context-mounts-manager.js";
 import { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 import { BsPackageManager } from "./components/package-manager.js";
 import { BsPluginSettingsForm } from "./components/plugin-settings-form.js";
+import { BsProjectCreateDialog } from "./components/project-create-dialog.js";
 import { BsSessionInspector } from "./components/session-inspector.js";
 import { BsWorkflowDagView } from "./components/workflow-dag-view.js";
 import { BsDrawerHost, DrawerController } from "./drawer-host.js";
@@ -48,6 +53,7 @@ const ELEMENTS: Array<{ tagName: string; ctor: CustomElementConstructor }> = [
   { tagName: BsWorkflowDagView.tagName, ctor: BsWorkflowDagView },
   { tagName: BsPluginSettingsForm.tagName, ctor: BsPluginSettingsForm },
   { tagName: BsPackageManager.tagName, ctor: BsPackageManager },
+  { tagName: BsProjectCreateDialog.tagName, ctor: BsProjectCreateDialog },
 ];
 
 /** Registers all `<bs-*>` custom elements in `customElements` (idempotent). */

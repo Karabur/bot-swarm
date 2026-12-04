@@ -127,9 +127,14 @@ export function mountClassicDashboard(
   tasksDrawer.className = "dash-tasks-drawer";
   tasksDrawer.appendChild(sessionsRail);
 
+  /** In a Bot's chat the Tasks rail lists that Bot's tasks; in the group chat, the Project's. */
+  const tasksBotId = (): string | undefined =>
+    chat.mode === "dm" ? activeBotId : undefined;
+
   const syncTasksDrawer = (): void => {
+    sessionsRail.botId = tasksBotId();
     const bgTasks = store
-      .getSessions({ projectId: activeProjectId })
+      .getSessions({ projectId: activeProjectId, botId: tasksBotId() })
       .filter((s) => s.kind !== "chat");
     const shouldShow =
       tasksPinnedOpen !== null ? tasksPinnedOpen : bgTasks.length > 0;
@@ -151,6 +156,18 @@ export function mountClassicDashboard(
   container.replaceChildren(shell, drawerHost);
 
   // Wire seamless 1-click interactions
+  switcher.addEventListener("bs-project-create-request", (ev) => {
+    ev.preventDefault();
+    const dialog = drawer.openProjectCreator();
+    dialog.addEventListener("bs-project-created", (created) => {
+      const { projectId } = (created as CustomEvent<{ projectId: string }>).detail;
+      switcher.selectedProjectId = projectId;
+      switcher.dispatchEvent(
+        new CustomEvent("bs-project-select", { detail: { projectId } }),
+      );
+    });
+  });
+
   switcher.addEventListener("bs-project-select", (ev) => {
     const detail = (ev as CustomEvent<{ projectId: string }>).detail;
     activeProjectId = detail.projectId;
@@ -166,6 +183,7 @@ export function mountClassicDashboard(
     chat.mode = "group";
     chat.channelId =
       detail?.channelId ?? canonicalChannelId(PROJECT_WORKSPACE_TOPIC, activeProjectId);
+    syncTasksDrawer();
     chat.focusInput();
   });
 
@@ -174,6 +192,7 @@ export function mountClassicDashboard(
     activeBotId = detail.botId;
     chat.mode = "dm";
     chat.botId = activeBotId;
+    syncTasksDrawer();
     chat.focusInput();
   });
 
@@ -206,6 +225,7 @@ export function mountClassicDashboard(
       roster.groupActive = true;
       chat.mode = "group";
       chat.channelId = canonicalChannelId(PROJECT_WORKSPACE_TOPIC, activeProjectId);
+      syncTasksDrawer();
       chat.focusInput();
       return;
     }
@@ -219,6 +239,7 @@ export function mountClassicDashboard(
         roster.selectedBotId = activeBotId;
         chat.mode = "dm";
         chat.botId = activeBotId;
+        syncTasksDrawer();
         chat.focusInput();
       }
     }
