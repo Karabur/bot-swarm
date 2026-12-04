@@ -38,6 +38,19 @@ export interface FlowFilter {
   entityId?: string;
 }
 
+/**
+ * Whether `bot` works in `projectId`. A host that sends `project_ids` lists the Projects that
+ * attach the Bot; an older host does not, and there a global Bot works in every Project.
+ */
+export function botWorksInProject(bot: WorldBot, projectId: ProjectId): boolean {
+  if (bot.project_ids) {
+    return bot.project_ids.length > 0
+      ? bot.project_ids.includes(projectId)
+      : bot.project_id === projectId;
+  }
+  return bot.project_id === projectId || !bot.project_id;
+}
+
 /** Reactive client-side World Graph store hydrated via IPC and patched by `WorldDelta`. */
 export class WorldStore {
   private readonly client: SkinSdkClient;
@@ -323,7 +336,7 @@ export class WorldStore {
     if (projectId === null) {
       return all.filter((b) => !b.project_id);
     }
-    return all.filter((b) => b.project_id === projectId || !b.project_id);
+    return all.filter((b) => botWorksInProject(b, projectId));
   }
 
   getBotAggregateState(botId: BotId): BotAggregateState {

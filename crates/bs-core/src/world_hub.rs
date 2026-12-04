@@ -854,7 +854,7 @@ fn synthesize_contractor_bot(session: &WorldSession) -> WorldBot {
         state,
         activity: session.activity,
         paused: false,
-        project_ids: Vec::new(),
+        project_ids: session.project_id.iter().cloned().collect(),
     }
 }
 

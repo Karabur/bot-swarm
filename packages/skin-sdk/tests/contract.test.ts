@@ -30,6 +30,7 @@ import {
   setSkinIpcTransport,
 } from "../src/index.js";
 import type {
+  BotListItem,
   BotManifest,
   BotModelOptions,
   BotSaveResult,
@@ -165,9 +166,15 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
     },
   ],
   project_save_manifest: [
-    { manifest: { project_id: "proj_a", name: "A", context: [] }, repo_path: "/tmp/a" },
+    {
+      manifest: { project_id: "proj_a", name: "A", bots: ["bot_main"], context: [] },
+      repo_path: "/tmp/a",
+    },
   ],
   project_read_manifest: [{ project_id: "proj_a" }],
+  project_attach_bot: [{ project_id: "proj_a", bot_id: "bot_main" }],
+  project_detach_bot: [{ project_id: "proj_a", bot_id: "bot_main" }],
+  bot_list_all: [],
   plugin_get_settings: [{ plugin_id: "p" }],
   plugin_save_settings: [{ plugin_id: "p", values: {} }],
   skin_set_hit_regions: [{ polygons: [] }],
@@ -517,6 +524,37 @@ const RESULT_SPECS: Record<
       pending_reason: "optional",
     } satisfies Spec<ProjectSaveResult>,
   },
+  project_attach_bot: {
+    spec: {
+      project_id: "required",
+      project_toml_path: "required",
+      sha256: "required",
+      pending_config_trust: "required",
+      pending_reason: "optional",
+    } satisfies Spec<ProjectSaveResult>,
+  },
+  project_detach_bot: {
+    spec: {
+      project_id: "required",
+      project_toml_path: "required",
+      sha256: "required",
+      pending_config_trust: "required",
+      pending_reason: "optional",
+    } satisfies Spec<ProjectSaveResult>,
+  },
+  bot_list_all: {
+    many: true,
+    spec: {
+      bot_id: "required",
+      name: "required",
+      role: "optional",
+      scope_project_id: "required",
+      project_ids: "required",
+      workspace_path: "required",
+      pending_config_trust: "required",
+      paused: "required",
+    } satisfies Spec<BotListItem>,
+  },
   project_read_manifest: {
     spec: {
       project_id: "required",
@@ -530,6 +568,7 @@ const RESULT_SPECS: Record<
         spec: {
           project_id: "required",
           name: "required",
+          bots: "optional",
           context: "required",
         } satisfies Spec<ProjectManifest>,
       },

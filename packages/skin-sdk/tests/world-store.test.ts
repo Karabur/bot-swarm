@@ -279,4 +279,24 @@ describe("WorldStore", () => {
     expect(store.getSessionTurns("sess_other")).toEqual([]);
     expect(listener).toHaveBeenCalledTimes(5);
   });
+
+  it("lists the Bots a Project attaches (project_ids), with the old rule for older hosts", async () => {
+    const transport = new MockIpcTransport();
+    const snapshot = createSampleSnapshot();
+    const base = snapshot.bots[0];
+    snapshot.bots = [
+      { ...base, id: "bot_main", project_id: null, project_ids: ["proj_acme", "proj_beta"] },
+      { ...base, id: "bot_idle", project_id: null, project_ids: [] },
+      { ...base, id: "bot_scoped", project_id: "proj_beta", project_ids: [] },
+      { ...base, id: "bot_legacy", project_id: null, project_ids: undefined },
+    ];
+    transport.onInvoke("world_get_snapshot", () => snapshot);
+    const store = new WorldStore(new SkinSdkClient(transport));
+    await store.connect();
+
+    const ids = (project: string) => store.getBots(project).map((b) => b.id).sort();
+    expect(ids("proj_acme")).toEqual(["bot_legacy", "bot_main"]);
+    expect(ids("proj_beta")).toEqual(["bot_legacy", "bot_main", "bot_scoped"]);
+    expect(store.getBots().map((b) => b.id)).toContain("bot_idle");
+  });
 });
