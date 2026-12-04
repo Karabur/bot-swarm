@@ -1,0 +1,30 @@
+id: swarm-build
+name: Build the Bot Swarm app
+description: Builds the desktop app in this worktree. Installing and restarting stay with the user.
+run_timeout_sec: 7200
+steps:
+  - type: agent_prompt
+    id: prepare
+    title: Prepare dependencies
+    timeout_sec: 1800
+    prompt_template: |
+      Follow your AGENTS.md instructions. Run `npm ci` and `npm run build` if the JS packages
+      are missing. Run `cargo fetch` if the Rust build cache is cold.
+  - type: agent_prompt
+    id: build
+    title: Build the desktop app
+    timeout_sec: 3600
+    output_var: build_summary
+    prompt_template: |
+      Build the Bot Swarm desktop app in this worktree:
+      1. `npm run build`
+      2. `cargo build -p bs-desktop`
+      Do not run ./run.sh, do not install the app, and do not restart it.
+      Report the result and any warnings in one short paragraph.
+  - type: human_approval
+    id: hand_off
+    title: Hand off to the user
+    prompt_template: |
+      Build finished: {{vars.build_summary}}
+      To install and restart it yourself, run `./run.sh --restart` in a terminal.
+      Approve to close this run.

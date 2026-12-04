@@ -707,12 +707,18 @@ async fn security_settings_are_read_and_stored_with_an_audit_row() -> Result<()>
             GIT_EXTENSION_ID,
             SSH_EXTENSION_ID,
             GH_EXTENSION_ID,
-            bs_security::DOCKER_EXTENSION_ID
+            bs_security::DOCKER_EXTENSION_ID,
+            bs_security::TOOLCHAIN_EXTENSION_ID
         ]
     );
-    // Every built-in extension is on by default, except Docker: it can reach the whole machine.
+    // Every built-in extension is on by default, except Docker (it can reach the whole
+    // machine) and the toolchain (it opens host toolchain folders).
+    let off_by_default = [
+        bs_security::DOCKER_EXTENSION_ID,
+        bs_security::TOOLCHAIN_EXTENSION_ID,
+    ];
     assert!(view.extensions.iter().all(|e| !e.description.is_empty()
-        && e.default_enabled == (e.id != bs_security::DOCKER_EXTENSION_ID)));
+        && e.default_enabled == !off_by_default.contains(&e.id.as_str())));
     assert_eq!(view.default_egress_allowlist, DEFAULT_EGRESS_ALLOWLIST);
 
     // The page changes the settings it got and sends all of them back, as JSON.

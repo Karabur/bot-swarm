@@ -484,6 +484,10 @@ pub enum PathScope {
     /// The directory that holds the host executable of this name, after symlinks are
     /// resolved (for a tool that is installed outside the paths a sandbox can read).
     HostBinaryDir(String),
+    /// The parent of [`PathScope::HostBinaryDir`]: the package folder of a script executable
+    /// whose code sits next to its `bin` folder (`npm` resolves to
+    /// `<prefix>/lib/node_modules/npm/bin/npm-cli.js`, and its code is in `.../npm/lib`).
+    HostBinaryPackageDir(String),
     /// One fixed absolute path and everything below it.
     Absolute(PathBuf),
 }

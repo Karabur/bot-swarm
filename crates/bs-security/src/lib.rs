@@ -30,6 +30,7 @@ pub use extensions::gh::{
 };
 pub use extensions::git::{risky_git_config_keys, GitExtension, GIT_EXTENSION_ID};
 pub use extensions::ssh::{ssh_proxy_command_script, SshExtension, SSH_EXTENSION_ID};
+pub use extensions::toolchain::{ToolchainExtension, TOOLCHAIN_CACHE_DIR, TOOLCHAIN_EXTENSION_ID};
 pub use grants::{covers, describe_request, grant_key, Grant, GrantScope, GrantSet};
 pub use host::{session_git_common_dir, trusted_git_common_dir, SystemExtensionHost};
 pub use kernel::{

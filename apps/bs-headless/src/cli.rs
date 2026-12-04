@@ -100,6 +100,9 @@ pub enum HeadlessCommand {
     Workflow(crate::workflow_cmd::WorkflowArgs),
     /// Packages: `package export <id> <out.zip> | import-git <url> --ref <tag> | plugins`.
     Package(crate::package_cmd::PackageArgs),
+    /// Let Bots work on the Bot Swarm repository: `selfhost install [--repo <path>] [--force]`
+    /// writes the Builder Bot and its workflows into `<repo>/.bot-swarm/`.
+    Selfhost(crate::selfhost_cmd::SelfhostArgs),
     /// Save a consistent snapshot of `state.db` (safe while the daemon runs). `--list` shows
     /// the snapshots in `<home>/backups/`.
     Backup(crate::storage_cmd::BackupArgs),
@@ -590,6 +593,7 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
             let home = resolve_home_dir(args.home.as_deref())?;
             crate::package_cmd::run_package_command(&home, args.command).await
         }
+        HeadlessCommand::Selfhost(args) => crate::selfhost_cmd::run(args).await,
         HeadlessCommand::Integration(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
             crate::integration_cmd::run_integration_command(&home, args.command).await

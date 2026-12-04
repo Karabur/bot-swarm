@@ -31,6 +31,7 @@ flowchart TD
     P7 --> P8["Phase 8: Linux, Headless Syslog Daemon, Vault Unseal & Federation (T8.1-T8.6)"]
     P8 --> P9["Phase 9: Straightforward Mobile Remote Client (T9.1-T9.4)"]
     P2 --> P10["Phase 10: Sandboxed Secret Access (RES-4, T10.0-T10.9)"]
+    P10 --> P11["Follow-up 11: Self-Hosting Swarm Builder (S1.1-S1.5)"]
 ```
 
 | Phase File | Milestone | Tasks | Status | Summary |
@@ -46,8 +47,9 @@ flowchart TD
 | [`08-linux-headless-and-federation.md`](./08-linux-headless-and-federation.md) | **`v1.1-fed`** | `T8.1`–`T8.6` | Partial (headless only) | Linux `WebKitGTK` + X11/Wayland + `logind` + `nono` Landlock, `bs-headless` syslog/`journald` daemon, remote-unseal encrypted vault + `systemd-creds`, mTLS/Tailscale pairing, HLC causal log gossip, remote World Graph & Ed25519 signed approvals. |
 | [`09-mobile-remote-client.md`](./09-mobile-remote-client.md) | **`v1.2-mob`** | `T9.1`–`T9.4` | Partial (native postponed) | Straightforward fixed-UI `bs-mobile` client, QR pairing + Keychain/Keystore Ed25519 signing, remote vault unseal + `ChangeRequest` approval UI, Projects/Group Chat/`task` monitor + schema-driven Workflow launcher sheet (`RES-3`). |
 | [`10-sandboxed-secret-access.md`](./10-sandboxed-secret-access.md) | — | `RES-4`, `T10.0`–`T10.9` | Built (macOS) | Research spike: let sandboxed full-access Bots use SSH keys, API tokens and CLI credentials without reading them. Records the current permission model (sandbox is the guard; deny list in Settings). |
+| [`11-self-hosting-swarm-builder.md`](./11-self-hosting-swarm-builder.md) | self-host preview | `S1.1`–`S1.5` | Built, manual checklist open | A Builder Bot works on the Bot Swarm repository: read-only toolchain extension (`bundled.sandbox.toolchain`), `examples/self-host` template, `bot-swarm-daemon selfhost install`, runbook in [`docs/self-hosting.md`](../self-hosting.md). The Bot never installs or restarts the app. |
 
-**Total:** **10 phase files** (`01`–`10`, plus the `00` pre-read) with **64 items**: 53 tasks in phases 1–9 (`T1.1`–`T9.4`), and in phase 10 the research spike `RES-4` plus 10 tasks (`T10.0`–`T10.9`).
+**Total:** **10 phase files** (`01`–`10`, plus the `00` pre-read) with **64 items**: 53 tasks in phases 1–9 (`T1.1`–`T9.4`), and in phase 10 the research spike `RES-4` plus 10 tasks (`T10.0`–`T10.9`). The follow-up file `11` adds 5 tasks (`S1.1`–`S1.5`).
 
 ---
 

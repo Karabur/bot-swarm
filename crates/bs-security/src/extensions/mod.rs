@@ -5,6 +5,7 @@ pub mod docker;
 pub mod gh;
 pub mod git;
 pub mod ssh;
+pub mod toolchain;
 
 use std::sync::Arc;
 
@@ -22,5 +23,7 @@ pub fn builtin() -> Vec<Arc<dyn SandboxExtension>> {
                 .map(std::path::PathBuf::from)
                 .as_deref(),
         )),
+        // Off by default. Opens the host's Rust and Node toolchains read-only.
+        Arc::new(toolchain::ToolchainExtension::new()),
     ]
 }

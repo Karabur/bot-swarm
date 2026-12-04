@@ -921,6 +921,15 @@ impl SecurityKernel {
                     .parent()
                     .map(Path::to_path_buf)
             }),
+            PathScope::HostBinaryPackageDir(name) => {
+                self.host.find_host_binary(name).and_then(|binary| {
+                    self.host
+                        .resolve_path(&binary)
+                        .parent()
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf)
+                })
+            }
             PathScope::Absolute(path) => Some(path.clone()),
         }
     }

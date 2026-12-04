@@ -13,3 +13,4 @@ apps/bs-mobile/dist/*.css
 *.db-wal
 *.db-shm
 .env
+.bot-swarm-cache/

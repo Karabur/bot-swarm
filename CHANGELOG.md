@@ -30,6 +30,7 @@ The fixes below close the findings of the third design review (review-3). Each c
 
 ### Added
 
+- Self-hosting: a Builder Bot can work on the Bot Swarm repository with a read-only toolchain and a workspace build cache. See docs/self-hosting.md.
 - Tests for `nono` profile checks, the live `bwrap` sandbox and KDF header bounds (S-TESTS).
 - `LICENSE-MIT` and `LICENSE-APACHE`, matching `MIT OR Apache-2.0` in `Cargo.toml` (OPS).
 - `SECURITY.md`, `CONTRIBUTING.md`, `RELEASING.md` and this changelog (OPS).

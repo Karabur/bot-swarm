@@ -1,0 +1,83 @@
+id: swarm-implement
+name: Implement a Bot Swarm change
+description: Implements, reviews, and commits one change in the Bot Swarm repository.
+max_loop_iterations: 3
+run_timeout_sec: 21600
+inputs:
+  - name: task
+    label: Task
+    kind: prompt
+    required: true
+    description: What to change, in plain words.
+  - name: full_checks
+    label: Run the full workspace checks
+    kind: boolean
+    default: true
+steps:
+  - type: agent_prompt
+    id: prepare
+    title: Prepare the worktree
+    timeout_sec: 3600
+    prompt_template: |
+      You are the Builder Bot in a git worktree of the Bot Swarm repository.
+      Follow your AGENTS.md instructions first.
+      Run `npm ci` and `npm run build` if node_modules or packages/skin-sdk/dist are missing.
+      Run `cargo fetch` if the build cache is cold.
+      Then restate the task in one sentence.
+      Task: {{inputs.task}}
+  - type: agent_prompt
+    id: implement
+    title: Implement and check the change
+    idempotent: true
+    timeout_sec: 10800
+    output_var: summary
+    prompt_template: |
+      Implement this change in the Bot Swarm repository:
+      {{inputs.task}}
+
+      Rules:
+      - Follow AGENTS.md and CONTRIBUTING.md.
+      - Run `cargo fmt --all`.
+      - Run `cargo clippy --workspace --all-targets -- -D warnings`.
+      - Run `cargo test --workspace` when full_checks is {{inputs.full_checks}}; otherwise
+        run the tests of the crates you touched.
+      - Do not weaken, delete, or ignore a test to make it pass.
+      - Do not run ./run.sh, do not install or restart the app, and do not touch ~/.bot-swarm.
+      - Stage every new file with `git add <path>`; the commit step stages tracked files only.
+      - Update docs/plan statuses and CHANGELOG.md when the change warrants it.
+      Finish with a short summary of the change and the commands you ran.
+  - type: agent_prompt
+    id: review
+    title: Review the diff
+    timeout_sec: 1800
+    output_var: review
+    prompt_template: |
+      Review the uncommitted diff in this worktree (`git diff`, `git diff --cached` and
+      `git status`).
+      Look for security regressions, weakened tests, docs that no longer match, and
+      style that breaks CONTRIBUTING.md.
+      Do not edit files. Put blocking issues first, then nits.
+  - type: human_approval
+    id: approve
+    title: Approve the commit
+    prompt_template: |
+      The Builder finished this change:
+      {{vars.summary}}
+
+      Review:
+      {{vars.review}}
+
+      Approve to commit it on the task branch, or deny to stop the run.
+  - type: git_commit
+    id: commit
+    title: Commit the change
+    message_template: "self-host: {{inputs.task}}"
+    add_all_tracked: true
+  - type: agent_prompt
+    id: report
+    title: Report the branch
+    timeout_sec: 600
+    prompt_template: |
+      The change is committed on the current task branch. Report the branch name
+      (`git branch --show-current`), the commit subject, and the commands the user can run
+      to review it. Do not push and do not merge.

@@ -638,7 +638,8 @@ mod tests {
                 GIT_EXTENSION_ID,
                 SSH_EXTENSION_ID,
                 GH_EXTENSION_ID,
-                bs_security::DOCKER_EXTENSION_ID
+                bs_security::DOCKER_EXTENSION_ID,
+                bs_security::TOOLCHAIN_EXTENSION_ID
             ]
         );
         let run = |command| security_command_output(&db, &manifests, command);
