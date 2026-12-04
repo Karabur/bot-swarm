@@ -114,6 +114,7 @@ Example **`project.toml`** (combining local, SSH, and cloud context sources):
 ```toml
 project_id = "proj_acme_billing"     # Shared across federated nodes participating in this project
 name = "Acme Billing"
+bots = ["bot_main", "bot_reviewer"]  # Global Bots attached to this Project (they can run sessions here)
 
 [[context]]
 kind = "local_dir"
@@ -143,15 +144,16 @@ credential = "{{BS_SECRET:linear_token}}"
     ├── project.toml                 # Shared Project ID + [[context]] mounts (hash-pinned in state.db)
     ├── context/                     # Shared project-level notes/state written by Project Bots & users
     ├── workflows/                   # Git-versionable deterministic Workflow pipelines (*.yaml / *.toml)
-    └── bots/<bot-slug>/             # Optional repo-committed Project Bot workspaces:
+    └── bots/<bot-slug>/             # Older repo-committed Project Bot workspaces (still loaded; new Bots are global):
         ├── bot.toml                 #   Provider/harness, max_concurrent_sessions, [[triggers]] (hash-pinned)
         ├── SOUL.md                  #   Bot persona & style (user-editable)
         ├── AGENTS.md                #   Operating instructions & conventions (user-editable)
         └── memory/                  #   Append-safe episodic notes & state (user-editable)
 
 ~/.bot-swarm/
-├── bots/<bot-slug>/                 # Global Bots (and private/non-repo Project Bot workspaces)
+├── bots/<bot-slug>/                 # Global Bot workspaces; a Project lists the Bots it uses in project.toml `bots`
 ├── projects/<project-id>/           # Local anchor for purely remote/cloud projects + worktrees/ + context-cache/
+├── .global-bots-v1                  # Marker: the one-time attach pass of the start-up Bot move has run
 ├── state.db                         # Typed session logs, timers, workflow checkpoints, trusted config hashes
 ├── vault/                           # Encrypted vault on headless Linux (macOS uses OS Keychain)
 └── packages/                        # 3-layer extension overlay: local/ > installed/ (.zip/git) > bundled/
@@ -231,6 +233,7 @@ Every sensitive action passes through a synchronous **`PolicyGate` trait** in Ru
   - The default mode is a node setting (`full_access` | `cli_default`) in Settings; a Bot can override it with `cli_mode = "cli_default"` in its hash-pinned `bot.toml`.
 - **Deny list (implemented):** paths that no Bot can read or write, even inside a granted folder.
   - **Core entries** are compiled in and always enforced: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.bot-swarm/{packages,vault,state.db*,node.json}`, every sibling Bot workspace, and the per-run sandbox profile directory.
+  - **Project folders (`~/.bot-swarm/projects/`):** a session in Project P, by a Bot that P attaches, can read and write `projects/P/context/` and read `projects/P/workflows/` and `projects/P/project.toml`. Other Projects, `worktrees/` and `context-cache/` stay denied. A global Bot runs in a Project only when the trusted `project.toml` lists it in `bots`; otherwise the session is refused (`BotNotAttached`) or the turn is blocked.
   - **User entries** live in `state.db` (`sandbox_deny_paths`, migration 003). `state.db` is itself on the core list, so no agent can edit the list. It is seeded once with personal-data defaults (cloud and registry credentials, shell history, keychains, browser profiles, Mail/Messages, and on macOS `~/Documents`, `~/Desktop`, `~/Downloads`; Linux equivalents on Linux). Removed seed entries stay removed.
   - The runtime reads both lists for every CLI turn, so changes apply to the next turn without a restart. A user entry that contains the session's own workspace or project is not applied to that session (a project inside `~/Documents` still runs; its siblings stay denied). If the list cannot be read, the turn is blocked.
   - **Enforcement:** `nono run` flags can only grant access, so each run gets a generated nono profile (mode `0600`, in a `0700` directory under `~/.bot-swarm/sandbox/` that is itself denied) that extends nono's `default` profile and lists the deny paths under `filesystem.deny`; it is passed with `--profile` and deleted after the run. On macOS nono turns it into Seatbelt deny rules that win over every grant. The built-in Seatbelt fallback emits the same deny rules after all allow rules. On Linux, nono refuses to start when a deny path overlaps a grant (fail closed), and the Landlock ruleset rejects writable grants that overlap a deny path. Every backend refuses a turn that needs a rule it cannot enforce (fail closed, on Linux too). On Linux `bwrap` is preferred: it binds write-denied paths (`.git/hooks`, the kernel session directory) read-only over the writable binds and binds only the listed Unix sockets, so the private SSH agent socket and other sockets stay outside the mount namespace. Landlock through nono cannot do either, so turns on it are refused; proxy network mode is refused on Linux until a backend can limit IP traffic to the gateway.
