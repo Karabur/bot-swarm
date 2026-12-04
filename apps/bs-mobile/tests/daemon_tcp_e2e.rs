@@ -165,7 +165,7 @@ async fn shipped_daemon_listener_serves_mobile_pairing_ws_rpc_tasks_and_merges()
             manifest: ProjectManifest {
                 project_id: proj_id.clone(),
                 name: "Acme".to_owned(),
-                bots: Vec::new(),
+                bots: vec![BotId::new("bot_main")],
                 context: Vec::new(),
             },
             trust_status: StoredTrustStatus::Trusted,

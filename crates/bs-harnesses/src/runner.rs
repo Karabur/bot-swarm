@@ -230,12 +230,18 @@ pub fn activity_kind_for_tool(
         | "context.list_mounts"
         | "context.search"
         | "context.read"
+        | "context.list"
         | "memory.search"
         | "swarm.environment_info"
         | "swarm.list_bots"
         | "session.list"
+        | "session.get"
         | "subagent.status"
         | "workflow.list"
+        | "workflow.get"
+        | "workflow.run_status"
+        | "package.list"
+        | "access.request_list"
         // Antigravity `agy` built-in tools.
         | "read_file"
         | "view_file"
@@ -251,8 +257,11 @@ pub fn activity_kind_for_tool(
         | "MultiEdit"
         | "NotebookEdit"
         | "context.write_project_note"
+        | "context.delete"
         | "memory.append"
+        | "memory.delete"
         | "workflow.define"
+        | "workflow.delete"
         | "app.request_change"
         | "write_to_file"
         | "replace_file_content"
@@ -260,7 +269,10 @@ pub fn activity_kind_for_tool(
         | "sed_file"
         | "notebook_edit" => ActivityKind::Editing,
 
-        "group_chat.read" | "group_chat.post" | "group_chat.ack_no_reply" => ActivityKind::Chatting,
+        "group_chat.read"
+        | "group_chat.post"
+        | "group_chat.ack_no_reply"
+        | "group_chat.list_channels" => ActivityKind::Chatting,
 
         // The agent waits for the user's answer in the trusted Access window.
         "access.request" | "access.status" => ActivityKind::WaitingHuman,

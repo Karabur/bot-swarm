@@ -173,6 +173,15 @@ pub trait ContextConnector: Send + Sync {
         rel_path: &'a str,
         markdown: &'a str,
     ) -> ContextBoxFuture<'a, Result<String, ContextError>>;
+    /// Deletes one note file from a writable mount. Returns the URI of the deleted note.
+    /// Mounts that cannot be written refuse it.
+    fn delete_note<'a>(
+        &'a self,
+        _rel_path: &'a str,
+    ) -> ContextBoxFuture<'a, Result<String, ContextError>> {
+        let mount = self.mount_id().to_owned();
+        Box::pin(async move { Err(ContextError::NotWritable(mount)) })
+    }
     /// Synchronizes remote items into `cache_dir` when mirror caching is enabled.
     fn sync_cache_mirror<'a>(
         &'a self,
@@ -371,6 +380,28 @@ impl ProjectContextManager {
         };
         self.enforce(ctx, notes_conn.kind(), true, rel_path)?;
         notes_conn.write_note(rel_path, markdown).await
+    }
+
+    /// Deletes a shared project note from `<project_anchor>/context/<rel_path>`, with the same
+    /// `PolicyGate` write check as [`Self::write_project_note`].
+    pub async fn delete_project_note(
+        &self,
+        ctx: &PolicyCheckContext,
+        project_id: &ProjectId,
+        rel_path: &str,
+    ) -> Result<String, ContextError> {
+        let notes_conn = {
+            let guard = self
+                .projects
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let proj = guard
+                .get(project_id)
+                .ok_or_else(|| ContextError::MountNotFound(project_id.to_string()))?;
+            Arc::clone(&proj.notes_connector)
+        };
+        self.enforce(ctx, notes_conn.kind(), true, rel_path)?;
+        notes_conn.delete_note(rel_path).await
     }
 
     /// Runs `sync_cache_mirror` across all mounts in `project_id` into `<project_anchor>/context-cache`.

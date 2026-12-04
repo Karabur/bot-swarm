@@ -1340,7 +1340,7 @@ pub fn define_workflow_in_dir(
     id: &str,
     spec_yaml_or_toml: &str,
 ) -> Result<WorkflowSpec> {
-    let spec = WorkflowSpec::parse_yaml_or_toml(spec_yaml_or_toml)?;
+    let (spec, format) = WorkflowSpec::parse_detect(spec_yaml_or_toml)?;
     if spec.id != id {
         return Err(PluginError::WorkflowSchema(format!(
             "workflow id `{}` does not match spec id `{}`",
@@ -1348,12 +1348,101 @@ pub fn define_workflow_in_dir(
         )));
     }
     std::fs::create_dir_all(workflows_dir)?;
-    let is_toml = toml::from_str::<WorkflowSpec>(spec_yaml_or_toml).is_ok()
-        && serde_norway::from_str::<WorkflowSpec>(spec_yaml_or_toml).is_err();
-    let ext = if is_toml { "toml" } else { "yaml" };
-    let path = workflows_dir.join(format!("{id}.{ext}"));
-    std::fs::write(path, spec_yaml_or_toml)?;
+    let path = workflows_dir.join(format!("{id}.{}", format.extension()));
+    std::fs::write(&path, spec_yaml_or_toml)?;
+    // A definition of the same id in the other format would now be a duplicate: drop it.
+    for ext in WORKFLOW_EXTENSIONS {
+        let other = workflows_dir.join(format!("{id}.{ext}"));
+        if other != path
+            && is_regular_workflow_file(&other)
+            && WorkflowSpec::from_file(&other).is_ok_and(|old| old.id == id)
+        {
+            std::fs::remove_file(&other)?;
+        }
+    }
     Ok(spec)
+}
+
+/// File extensions of workflow definitions.
+const WORKFLOW_EXTENSIONS: [&str; 3] = ["yaml", "yml", "toml"];
+
+/// Largest workflow file that [`read_workflow_source_in_dirs`] returns.
+const MAX_WORKFLOW_SOURCE_BYTES: u64 = 1024 * 1024;
+
+/// The file that defines `workflow_id` in `search_dirs`, and the index of its directory.
+/// The same file wins as in [`scan_workflows_in_dirs`]: the first directory, then the first
+/// file in name order. Only regular files count (a symbolic link is not followed).
+pub fn locate_workflow_file(
+    search_dirs: &[PathBuf],
+    workflow_id: &str,
+) -> Option<(PathBuf, usize)> {
+    for (index, dir) in search_dirs.iter().enumerate() {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = read_dir
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| is_regular_workflow_file(p))
+            .collect();
+        entries.sort();
+        for path in entries {
+            if WorkflowSpec::from_file(&path).is_ok_and(|spec| spec.id == workflow_id) {
+                return Some((path, index));
+            }
+        }
+    }
+    None
+}
+
+/// The source text of workflow `workflow_id` and the index of the directory it came from
+/// (backing `workflow.get`). Refuses files larger than 1 MB.
+pub fn read_workflow_source_in_dirs(
+    search_dirs: &[PathBuf],
+    workflow_id: &str,
+) -> Result<(String, usize)> {
+    let (path, index) = locate_workflow_file(search_dirs, workflow_id)
+        .ok_or_else(|| PluginError::WorkflowNotFound(workflow_id.to_owned()))?;
+    let len = std::fs::symlink_metadata(&path)?.len();
+    if len > MAX_WORKFLOW_SOURCE_BYTES {
+        return Err(PluginError::WorkflowSchema(format!(
+            "the definition of `{workflow_id}` is larger than 1 MB"
+        )));
+    }
+    Ok((std::fs::read_to_string(&path)?, index))
+}
+
+/// Deletes the definition of `workflow_id` from `workflows_dir` (backing `workflow.delete`):
+/// the file that defines it, or, when no valid file does, a file named `<id>.yaml|yml|toml`
+/// that does not load. A symbolic link is removed itself, never its target.
+pub fn delete_workflow_in_dir(workflows_dir: &Path, workflow_id: &str) -> Result<PathBuf> {
+    if workflow_id.trim().is_empty()
+        || workflow_id.contains('/')
+        || workflow_id.contains('\\')
+        || workflow_id.contains("..")
+    {
+        return Err(PluginError::WorkflowSchema(format!(
+            "invalid workflow id `{workflow_id}`"
+        )));
+    }
+    let dirs = [workflows_dir.to_path_buf()];
+    let path = match locate_workflow_file(&dirs, workflow_id) {
+        Some((path, _)) => path,
+        None => WORKFLOW_EXTENSIONS
+            .iter()
+            .map(|ext| workflows_dir.join(format!("{workflow_id}.{ext}")))
+            .find(|p| std::fs::symlink_metadata(p).is_ok())
+            .ok_or_else(|| PluginError::WorkflowNotFound(workflow_id.to_owned()))?,
+    };
+    std::fs::remove_file(&path)?;
+    Ok(path)
+}
+
+fn is_regular_workflow_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+        && matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yaml") | Some("yml") | Some("toml")
+        )
 }
 
 /// A workflow definition file that could not be loaded during a directory scan.
@@ -2535,6 +2624,64 @@ steps:
             engine.approve_human_step(&run_id, "gate", true).await,
             Err(PluginError::WorkflowNotWaiting(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn define_get_and_delete_workflow_files() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let dir = tmp.path().join("workflows");
+        let yaml = "id: w\nname: W\nsteps:\n  - {type: exec, id: a, title: A, program: echo}\n";
+        let toml_text = "id = \"w\"\nname = \"W2\"\n[[steps]]\ntype = \"exec\"\nid = \"a\"\ntitle = \"A\"\nprogram = \"echo\"\n";
+        define_workflow_in_dir(&dir, "w", yaml)?;
+        assert!(dir.join("w.yaml").is_file());
+        // Redefining in TOML replaces the YAML file instead of leaving a duplicate id.
+        define_workflow_in_dir(&dir, "w", toml_text)?;
+        assert!(dir.join("w.toml").is_file());
+        assert!(!dir.join("w.yaml").exists());
+        // Another workflow's file is never removed.
+        std::fs::write(
+            dir.join("other.yaml"),
+            "id: other\nname: O\nsteps:\n  - {type: exec, id: a, title: A, program: echo}\n",
+        )?;
+
+        let dirs = [dir.clone(), tmp.path().join("global")];
+        let (source, index) = read_workflow_source_in_dirs(&dirs, "w")?;
+        assert_eq!((source.as_str(), index), (toml_text, 0));
+        assert!(matches!(
+            read_workflow_source_in_dirs(&dirs, "missing"),
+            Err(PluginError::WorkflowNotFound(_))
+        ));
+
+        // A symbolic link is not read as a definition.
+        #[cfg(unix)]
+        {
+            std::fs::write(
+                tmp.path().join("secret.yaml"),
+                yaml.replace("id: w", "id: s"),
+            )?;
+            std::os::unix::fs::symlink(tmp.path().join("secret.yaml"), dir.join("s.yaml"))?;
+            assert!(read_workflow_source_in_dirs(&dirs, "s").is_err());
+            // Deleting it removes the link only.
+            delete_workflow_in_dir(&dir, "s")?;
+            assert!(tmp.path().join("secret.yaml").is_file());
+            assert!(std::fs::symlink_metadata(dir.join("s.yaml")).is_err());
+        }
+
+        let removed = delete_workflow_in_dir(&dir, "w")?;
+        assert_eq!(removed, dir.join("w.toml"));
+        assert!(dir.join("other.yaml").is_file());
+        assert!(matches!(
+            delete_workflow_in_dir(&dir, "w"),
+            Err(PluginError::WorkflowNotFound(_))
+        ));
+        for bad in ["../other", "a/b", ""] {
+            assert!(delete_workflow_in_dir(&dir, bad).is_err(), "{bad}");
+        }
+        // A file that does not load can still be deleted by its name.
+        std::fs::write(dir.join("broken.yaml"), "id: [")?;
+        delete_workflow_in_dir(&dir, "broken")?;
+        assert!(!dir.join("broken.yaml").exists());
         Ok(())
     }
 }

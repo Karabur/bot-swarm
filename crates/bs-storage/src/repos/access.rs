@@ -246,6 +246,41 @@ impl AccessRepo {
             .await
     }
 
+    /// Lists the requests of one requester, newest first: the requests of `bot_id` in
+    /// `project_id` (`None` = outside any Project), or, with no Bot, the requests of
+    /// `session_id`. `status` filters by one status.
+    pub async fn list_requests_of(
+        &self,
+        bot_id: Option<&str>,
+        project_id: Option<&str>,
+        session_id: &str,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AccessRequestRecord>> {
+        self.db.ensure_migrated().await?;
+        let bot_id = bot_id.map(ToOwned::to_owned);
+        let project_id = project_id.map(ToOwned::to_owned);
+        let session_id = session_id.to_owned();
+        let status = status.map(ToOwned::to_owned);
+        let limit = limit.clamp(1, 1000) as i64;
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {REQUEST_COLUMNS} FROM access_requests
+                     WHERE CASE WHEN ?1 IS NULL THEN session_id = ?3 AND bot_id IS NULL
+                                ELSE bot_id = ?1 AND project_id IS ?2 END
+                       AND (?4 IS NULL OR status = ?4)
+                     ORDER BY created_at_ms DESC, id DESC LIMIT ?5"
+                ))?;
+                let rows = stmt.query_map(
+                    params![bot_id, project_id, session_id, status, limit],
+                    request_from_row,
+                )?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })
+            .await
+    }
+
     /// Resolves a pending request. Returns the updated record, or `None` when the request does
     /// not exist or is no longer pending (the first answer wins).
     pub async fn resolve_request(
@@ -514,6 +549,49 @@ mod tests {
         let third = repo.create_request(request("s1", "path:r:/data")).await?;
         assert_ne!(third.id, first.id);
         assert_eq!(repo.expire_pending_for_session("s1").await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requests_are_listed_per_bot_and_project_only() -> Result<()> {
+        let repo = AccessRepo::new(StorageDb::open_in_memory().await?);
+        let mine = repo.create_request(request("s1", "path:r:/a")).await?;
+        let mut other_bot = request("s2", "path:r:/b");
+        other_bot.bot_id = Some("bot_b".to_owned());
+        repo.create_request(other_bot).await?;
+        let mut other_project = request("s3", "path:r:/c");
+        other_project.project_id = Some("proj_2".to_owned());
+        repo.create_request(other_project).await?;
+        let mut botless = request("s4", "path:r:/d");
+        botless.bot_id = None;
+        let botless = repo.create_request(botless).await?;
+
+        let ids =
+            |rows: Vec<AccessRequestRecord>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let listed = repo
+            .list_requests_of(Some("bot_a"), Some("proj"), "s9", None, 50)
+            .await?;
+        assert_eq!(ids(listed), vec![mine.id.clone()]);
+        // Without a Bot, only the session's own requests.
+        let listed = repo
+            .list_requests_of(None, Some("proj"), "s4", None, 50)
+            .await?;
+        assert_eq!(ids(listed), vec![botless.id]);
+        let listed = repo
+            .list_requests_of(None, Some("proj"), "s1", None, 50)
+            .await?;
+        assert!(listed.is_empty());
+        // Status filter.
+        let listed = repo
+            .list_requests_of(
+                Some("bot_a"),
+                Some("proj"),
+                "s9",
+                Some(ACCESS_STATUS_DENIED),
+                50,
+            )
+            .await?;
+        assert!(listed.is_empty());
         Ok(())
     }
 

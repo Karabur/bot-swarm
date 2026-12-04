@@ -18,7 +18,8 @@ pub mod workspace_layout;
 pub use backup::{restore_database, RestoreReport, SnapshotKind};
 pub use bot_layout::{migrate_to_global_bots, BotLayoutReport, BOT_LAYOUT_MIGRATION_ACTOR};
 pub use bot_memory::{
-    append_memory_entry, load_recent_memory_entries, search_memory, MemoryEntry, MemoryHit,
+    append_memory_entry, delete_memory_entry, load_recent_memory_entries, search_memory,
+    MemoryEntry, MemoryHit,
 };
 pub use config_trust::{
     ConfigChangedEvent, ConfigFileKind, ConfigTrustVerifier, ConfigWatcher, TrustStatus,

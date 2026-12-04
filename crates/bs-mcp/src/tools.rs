@@ -38,8 +38,18 @@ pub const TOOL_WORKFLOW_DEFINE: &str = "workflow.define";
 pub const TOOL_WORKFLOW_LIST: &str = "workflow.list";
 pub const TOOL_WORKFLOW_RUN: &str = "workflow.run";
 pub const TOOL_APP_REQUEST_CHANGE: &str = "app.request_change";
+pub const TOOL_GROUP_CHAT_LIST_CHANNELS: &str = "group_chat.list_channels";
+pub const TOOL_SESSION_GET: &str = "session.get";
+pub const TOOL_MEMORY_DELETE: &str = "memory.delete";
+pub const TOOL_CONTEXT_LIST: &str = "context.list";
+pub const TOOL_CONTEXT_DELETE: &str = "context.delete";
+pub const TOOL_WORKFLOW_GET: &str = "workflow.get";
+pub const TOOL_WORKFLOW_DELETE: &str = "workflow.delete";
+pub const TOOL_WORKFLOW_RUN_STATUS: &str = "workflow.run_status";
+pub const TOOL_PACKAGE_LIST: &str = "package.list";
 
-/// Exhaustive list of the 22 canonical Core MCP tool names (`FR-U2`, `FR-S7`).
+/// Exhaustive list of the canonical Core MCP tool names (`FR-U2`, `FR-S7`). Plugins cannot
+/// register a tool with one of these names.
 pub const CANONICAL_CORE_TOOL_NAMES: &[&str] = &[
     TOOL_SWARM_ENVIRONMENT_INFO,
     TOOL_SWARM_LIST_BOTS,
@@ -63,6 +73,15 @@ pub const CANONICAL_CORE_TOOL_NAMES: &[&str] = &[
     TOOL_WORKFLOW_LIST,
     TOOL_WORKFLOW_RUN,
     TOOL_APP_REQUEST_CHANGE,
+    TOOL_GROUP_CHAT_LIST_CHANNELS,
+    TOOL_SESSION_GET,
+    TOOL_MEMORY_DELETE,
+    TOOL_CONTEXT_LIST,
+    TOOL_CONTEXT_DELETE,
+    TOOL_WORKFLOW_GET,
+    TOOL_WORKFLOW_DELETE,
+    TOOL_WORKFLOW_RUN_STATUS,
+    TOOL_PACKAGE_LIST,
 ];
 
 /// Authenticated session principal bound to each `BS_MCP_TOKEN`.
@@ -123,7 +142,72 @@ pub struct GroupChatReadParams {
 pub struct GroupChatPostParams {
     pub channel_id: String,
     pub body: String,
+    /// Message this post answers (a `message_id` from `group_chat.read` in the same channel).
+    #[serde(default)]
+    pub reply_to_msg_id: Option<String>,
 }
+
+/// Parameters for `group_chat.list_channels`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupChatListChannelsParams {}
+
+/// Parameters for `session.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGetParams {
+    pub session_id: SessionId,
+}
+
+/// Parameters for `memory.delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryDeleteParams {
+    /// File name of the entry, as `memory.append` and `memory.search` return it.
+    pub entry: String,
+}
+
+/// Parameters for `context.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextListParams {
+    /// Folder to list: a path relative to the mount, or an item URI. Empty lists the root.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub mount_id: Option<String>,
+}
+
+/// Parameters for `context.delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextDeleteParams {
+    /// Path of the note relative to the Project's shared notes folder (as for
+    /// `context.write_project_note`), or its `local://project_context/...` URI.
+    pub relative_path: String,
+}
+
+/// Parameters for `workflow.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowGetParams {
+    pub workflow_id: String,
+}
+
+/// Parameters for `workflow.delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowDeleteParams {
+    pub workflow_id: String,
+}
+
+/// Parameters for `workflow.run_status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunStatusParams {
+    /// The run's task session (`task_session_id` from `workflow.run`).
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    /// The run itself (`workflow_run_id` from `workflow.run`).
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+/// Parameters for `package.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageListParams {}
 
 /// Parameters for `group_chat.ack_no_reply`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,6 +533,87 @@ pub trait CoreMcpBackend: Send + Sync {
         params: AppRequestChangeParams,
     ) -> BoxFuture<'a, Result<CallToolResult>>;
 
+    /// Lists the Group Chat channels the caller is a member of.
+    fn group_chat_list_channels<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: GroupChatListChannelsParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_GROUP_CHAT_LIST_CHANNELS)
+    }
+
+    /// Reads the state and final output of a session of the caller's own Bot.
+    fn session_get<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: SessionGetParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_SESSION_GET)
+    }
+
+    /// Deletes one entry of the caller's own Bot memory.
+    fn memory_delete<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: MemoryDeleteParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_MEMORY_DELETE)
+    }
+
+    /// Lists a folder of a Project Context mount.
+    fn context_list<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: ContextListParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_CONTEXT_LIST)
+    }
+
+    /// Deletes a shared note from Project Context (`.bot-swarm/context/`).
+    fn context_delete<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: ContextDeleteParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_CONTEXT_DELETE)
+    }
+
+    /// Returns the definition source of a workflow visible to the caller.
+    fn workflow_get<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: WorkflowGetParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_WORKFLOW_GET)
+    }
+
+    /// Deletes a workflow definition of the caller's Project.
+    fn workflow_delete<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: WorkflowDeleteParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_WORKFLOW_DELETE)
+    }
+
+    /// Returns the per-step progress of a workflow run of the caller's own Bot.
+    fn workflow_run_status<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: WorkflowRunStatusParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_WORKFLOW_RUN_STATUS)
+    }
+
+    /// Lists the installed packages (targets of `app.request_change`).
+    fn package_list<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: PackageListParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_PACKAGE_LIST)
+    }
+
     /// Dynamic plugin tools hook merged into `tools/list` (`T5.2`).
     fn extra_tools(&self) -> Vec<McpToolDefinition> {
         Vec::new()
@@ -471,10 +636,58 @@ pub trait CoreMcpBackend: Send + Sync {
     }
 }
 
+/// Default answer of a [`CoreMcpBackend`] method that a backend does not implement.
+fn not_supported<'a>(tool: &'static str) -> BoxFuture<'a, Result<CallToolResult>> {
+    Box::pin(async move {
+        Ok(CallToolResult::error(format!(
+            "`{tool}` is not available on this node"
+        )))
+    })
+}
+
 /// Returns `true` if `name` is forbidden by the `FR-U2` No-Bot-Spawning-Bot invariant.
 pub fn is_forbidden_tool_name(name: &str) -> bool {
     name == "bot.spawn" || name == "bot.create" || name.starts_with("bot.")
 }
+
+/// How a channel id may be written (`group_chat.*`).
+const CHANNEL_ID_DOC: &str = "`proj:<project_id>:<topic>` or `global:<topic>`. A short topic \
+    such as `general` means that topic in your Project (`proj:<your project>:general`), or \
+    `global:<topic>` for a session outside any Project. `workspace`, `group` or an empty id \
+    mean your Project's default channel, the one people see in the app. See \
+    `group_chat.list_channels`.";
+
+/// `workflow.define` description: the spec schema, derived from `bs_plugins::WorkflowSpec`.
+const WORKFLOW_DEFINE_DOC: &str = "Define or update a deterministic workflow of your Project \
+    (written to `<project>/.bot-swarm/workflows/<id>.yaml|toml`). The format (YAML or TOML) is \
+    detected from the text; when it does not parse, the error of each parser is returned.\n\
+    Top level: `id` (equals the `id` argument; no `/`, `\\` or `..`), `name`, optional \
+    `description`, `inputs` (list of launch fields: `name`, `label`, `kind` = prompt | text | \
+    number | boolean | select (with `options`) | file_list | context_items | project | bot, \
+    optional `required`, `default`, `description`), `max_loop_iterations` (1-25, default 5), \
+    `run_timeout_sec` (default 14400), and `steps` (a non-empty list).\n\
+    Every step has `type` and an `id` that is unique in the workflow. Step types:\n\
+    - `agent_prompt`: `title`, `prompt_template`, optional `output_var`, `harness_or_bot` (empty = \
+    this Bot's harness, or a harness such as `cli:claude`; another Bot is refused), `idempotent`, \
+    `timeout_sec` (default 1800). Runs one agent turn as this Bot; the final answer is stored in \
+    `output_var`.\n\
+    - `exec`: `title`, `program`, optional `args` (list), `output_var` (gets stdout), \
+    `allow_nonzero`, `idempotent`, `timeout_sec` (default 600). Runs in the sandbox, without \
+    network.\n\
+    - `git_commit`: `title`, `message_template`, optional `add_all_tracked`, `timeout_sec` \
+    (default 120).\n\
+    - `condition`: `expr`, optional `then_steps`, `else_steps`, `title`.\n\
+    - `loop`: `until_expr`, `body` (non-empty), optional `max_iterations` (default 5, at most the \
+    workflow's `max_loop_iterations`), `step_timeout_sec` (default 300), `title`. Loops nest at \
+    most 3 deep and run at most 100 body passes per run.\n\
+    - `human_approval`: `prompt_template`, optional `title`. The run waits until the user \
+    approves; a denial fails the run.\n\
+    Conditions are objects with `op`: `equals` / `not_equals` (`left`, `right`), `contains` \
+    (`haystack`, `needle`), `exit_code_zero` (`step_id`), `and` / `or` (`conditions`), `not` \
+    (`condition`). `left` and `haystack` are value paths such as `steps.test.exit_code`.\n\
+    Templates (`prompt_template`, `message_template`, `needle`) replace `{{inputs.<name>}}`, \
+    `{{vars.<output_var>}}` and `{{steps.<step_id>.exit_code|stdout|stderr|status|iteration|\
+    output}}`; a missing value becomes empty text.";
 
 fn tool_def(name: &str, description: &str, input_schema: serde_json::Value) -> McpToolDefinition {
     McpToolDefinition {
@@ -492,7 +705,9 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
     let mut tools = vec![
         tool_def(
             TOOL_SWARM_ENVIRONMENT_INFO,
-            "Return current node, project, bot, and session environment metadata.",
+            "Return current node, project, bot, and session environment metadata. \
+             `default_channel_id` is the Project's group chat channel that people see in the \
+             app (`proj:<project_id>:workspace`).",
             json!({
                 "type": "object",
                 "properties": {},
@@ -518,7 +733,7 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
             json!({
                 "type": "object",
                 "properties": {
-                    "channel_id": { "type": "string" },
+                    "channel_id": { "type": "string", "description": CHANNEL_ID_DOC },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
                     "after_hlc": { "type": "string", "description": "Cursor: an `hlc` or `next_hlc` from an earlier read." }
                 },
@@ -527,14 +742,27 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_GROUP_CHAT_POST,
-            "Post a message to a Group Chat channel (supports @bot_slug mentions).",
+            "Post a message to a Group Chat channel (supports @bot_slug mentions). Messages \
+             are signed for federation, so they cannot be edited or deleted later.",
             json!({
                 "type": "object",
                 "properties": {
-                    "channel_id": { "type": "string" },
-                    "body": { "type": "string" }
+                    "channel_id": { "type": "string", "description": CHANNEL_ID_DOC },
+                    "body": { "type": "string" },
+                    "reply_to_msg_id": { "type": "string", "description": "Optional: the `message_id` (from `group_chat.read`) of a message in the same channel that this post answers." }
                 },
                 "required": ["channel_id", "body"]
+            }),
+        ),
+        tool_def(
+            TOOL_GROUP_CHAT_LIST_CHANNELS,
+            "List the Group Chat channels you can read and post to: your Project's default \
+             channel (the one people see in the app), other channels of your Project that have \
+             messages, and global channels with messages when you are a member of them.",
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
             }),
         ),
         tool_def(
@@ -543,7 +771,7 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
             json!({
                 "type": "object",
                 "properties": {
-                    "channel_id": { "type": "string" },
+                    "channel_id": { "type": "string", "description": CHANNEL_ID_DOC },
                     "message_id": { "type": "string" },
                     "emoji": { "type": "string" }
                 },
@@ -598,7 +826,9 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_SESSION_CANCEL,
-            "Cancel an active or queued session.",
+            "Cancel an active or queued session of your own Bot. Returns `cancelled: true` when \
+             the session was stopped, or `cancelled: false` with its `state` when it had \
+             already ended (completed, failed or cancelled).",
             json!({
                 "type": "object",
                 "properties": {
@@ -609,10 +839,28 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
             }),
         ),
         tool_def(
+            TOOL_SESSION_GET,
+            "Read one session of your own Bot (for example a task you spawned): its state, \
+             title, kind, and, once a turn has ended, the final output text and summary. \
+             Sessions of other Bots are refused.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" }
+                },
+                "required": ["session_id"]
+            }),
+        ),
+        tool_def(
             TOOL_SUBAGENT_SPAWN,
-            "Spawn an ephemeral ad-hoc subagent inside the active session. It runs the focused \
-             prompt with the same harness and sandbox as this session, and returns its final \
-             answer. Subagents can nest up to a fixed depth.",
+            "Spawn an ephemeral ad-hoc subagent inside the active session, while this \
+             session's turn runs. It runs the focused prompt with the same harness, sandbox, \
+             workspace and access as this session (the same deny list and the folder and host \
+             grants of this session, Bot and Project; it gets nothing more), as the same Bot, \
+             with no conversation history. It returns its final answer to you, not to the user. \
+             Subagents nest at most 4 deep: a subagent you spawn is depth 1, a subagent it \
+             spawns is depth 2, and so on. A subagent cannot reset its depth by naming a \
+             shallower parent. All subagents are cancelled when this session's turn ends.",
             json!({
                 "type": "object",
                 "properties": {
@@ -648,13 +896,14 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_MEMORY_APPEND,
-            "Append an entry to the Bot's private persistent memory.",
+            "Append an entry to the Bot's private persistent memory (one Markdown file under \
+             `memory/entries/` of the Bot workspace). Returns the entry's file name.",
             json!({
                 "type": "object",
                 "properties": {
                     "content": { "type": "string" },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "importance": { "type": "integer", "minimum": 1, "maximum": 10 }
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Written into the entry as a `Tags: a, b` line, so `memory.search` finds them." },
+                    "importance": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Your own rating (10 = most important). It is written into the entry text as `Importance: N/10` only; search ranking, recall and retention do not use it." }
                 },
                 "required": ["content"]
             }),
@@ -669,6 +918,18 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
                     "limit": { "type": "integer", "minimum": 1 }
                 },
                 "required": ["query"]
+            }),
+        ),
+        tool_def(
+            TOOL_MEMORY_DELETE,
+            "Delete one entry of your own Bot's private memory. `entry` is the file name that \
+             `memory.append` or `memory.search` returned.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "entry": { "type": "string" }
+                },
+                "required": ["entry"]
             }),
         ),
         tool_def(
@@ -696,12 +957,15 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_CONTEXT_READ,
-            "Read a file or resource from a Project Context mount.",
+            "Read a file or resource from a Project Context mount. `path` is an item URI from \
+             `context.list` or `context.search` (the mount is taken from it), or a path relative \
+             to a mount. Without `mount_id`, a relative path is used when exactly one mount \
+             matches: the Project has one mount, or the path exists in exactly one local mount.",
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "mount_id": { "type": "string" },
+                    "mount_id": { "type": "string", "description": "Optional; see `context.list_mounts`." },
                     "start_line": { "type": "integer", "minimum": 1 },
                     "end_line": { "type": "integer", "minimum": 1 }
                 },
@@ -709,8 +973,22 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
             }),
         ),
         tool_def(
+            TOOL_CONTEXT_LIST,
+            "List a folder of a Project Context mount (same read rules as `context.read`). \
+             `path` is a folder relative to the mount or an item URI; empty lists the mount \
+             root. Without `mount_id`, the mount is chosen as for `context.read`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "mount_id": { "type": "string" }
+                }
+            }),
+        ),
+        tool_def(
             TOOL_CONTEXT_WRITE_PROJECT_NOTE,
-            "Write a shared durable decision or note to Project Context (.bot-swarm/context/).",
+            "Write a shared durable decision or note to Project Context (.bot-swarm/context/, \
+             mount `project_context`; the only writable mount).",
             json!({
                 "type": "object",
                 "properties": {
@@ -722,16 +1000,53 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
             }),
         ),
         tool_def(
-            TOOL_WORKFLOW_DEFINE,
-            "Define or update a deterministic YAML/TOML workflow specification.",
+            TOOL_CONTEXT_DELETE,
+            "Delete one shared note file from Project Context (.bot-swarm/context/, mount \
+             `project_context`). Same rules as `context.write_project_note`: only that writable \
+             mount, only paths inside it. Folders are not deleted.",
             json!({
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string" },
+                    "relative_path": { "type": "string" }
+                },
+                "required": ["relative_path"]
+            }),
+        ),
+        tool_def(
+            TOOL_WORKFLOW_DEFINE,
+            WORKFLOW_DEFINE_DOC,
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Workflow id; must equal the `id` inside the spec." },
                     "spec_yaml_or_toml": { "type": "string" },
-                    "scope": { "type": "string", "enum": ["project", "global"] }
+                    "scope": { "type": "string", "enum": ["project"], "description": "Only `project` is accepted; global workflows are managed by the user." }
                 },
                 "required": ["id", "spec_yaml_or_toml"]
+            }),
+        ),
+        tool_def(
+            TOOL_WORKFLOW_GET,
+            "Return the definition source (YAML or TOML) of a workflow that `workflow.list` \
+             shows, with the scope it comes from (`project` or `global`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "workflow_id": { "type": "string" }
+                },
+                "required": ["workflow_id"]
+            }),
+        ),
+        tool_def(
+            TOOL_WORKFLOW_DELETE,
+            "Delete a workflow definition of your Project (the same files `workflow.define` \
+             writes). Global workflows are managed by the user and cannot be deleted here.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "workflow_id": { "type": "string" }
+                },
+                "required": ["workflow_id"]
             }),
         ),
         tool_def(
@@ -746,7 +1061,10 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_WORKFLOW_RUN,
-            "Launch a deterministic workflow run in a Task session.",
+            "Launch a deterministic workflow run in a Task session (from a chat session of a \
+             Bot; the run starts on your own Bot). `inputs` is an object keyed by the \
+             workflow's input names; missing inputs take their defaults. Follow the run with \
+             `workflow.run_status`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -758,16 +1076,52 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
             }),
         ),
         tool_def(
-            TOOL_APP_REQUEST_CHANGE,
-            "Submit a deterministic ChangeRequest for out-of-AI verification and human approval (SEC-U1).",
+            TOOL_WORKFLOW_RUN_STATUS,
+            "Per-step progress of a workflow run of your own Bot: the run status, the current \
+             step, each step's status, iteration and timing, and the last error. Give the \
+             `task_session_id` (as `session_id`) or the `workflow_run_id` (as `run_id`) that \
+             `workflow.run` returned.",
             json!({
                 "type": "object",
                 "properties": {
-                    "target_package_id": { "type": "string" },
-                    "unified_diff_or_files": {},
-                    "rationale": { "type": "string" }
+                    "session_id": { "type": "string" },
+                    "run_id": { "type": "string" }
+                }
+            }),
+        ),
+        tool_def(
+            TOOL_APP_REQUEST_CHANGE,
+            "Propose a change to an installed package for out-of-AI verification and human \
+             approval (SEC-U1). A package is an extension of Bot Swarm (a skin, a plugin, a \
+             bundle such as workflows, or a sandbox extension) with a `manifest.toml` at its \
+             root; you cannot write packages directly. Find `target_package_id` with \
+             `package.list`. Core copies the package, applies your files, verifies the result \
+             and shows the user the diff; the approved change is written to the local package \
+             layer. Unified diffs are not supported: send whole files.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target_package_id": { "type": "string", "description": "A package `id` from `package.list`." },
+                    "unified_diff_or_files": {
+                        "type": "object",
+                        "description": "Map of package-relative file paths to the complete new file content, or null to delete that file. Example: {\"skin.css\": \"body { color: red; }\", \"old.js\": null}. Diff text is refused.",
+                        "additionalProperties": { "type": ["string", "null"] }
+                    },
+                    "rationale": { "type": "string", "description": "Why the change is needed. The user reads this." }
                 },
                 "required": ["target_package_id", "unified_diff_or_files", "rationale"]
+            }),
+        ),
+        tool_def(
+            TOOL_PACKAGE_LIST,
+            "List installed packages (read-only): `id` (use it as `target_package_id` of \
+             `app.request_change`), name, description, kind (`skin`, `plugin`, `bundle`, \
+             `sandbox-extension`), version and layer (`local` overrides `installed` overrides \
+             `bundled`).",
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
             }),
         ),
     ]);
@@ -934,6 +1288,42 @@ pub async fn dispatch_tool_call(
         TOOL_APP_REQUEST_CHANGE => {
             let args: AppRequestChangeParams = parse_tool_args(params.arguments)?;
             backend.app_request_change(principal, args).await
+        }
+        TOOL_GROUP_CHAT_LIST_CHANNELS => {
+            let args: GroupChatListChannelsParams = parse_tool_args(params.arguments)?;
+            backend.group_chat_list_channels(principal, args).await
+        }
+        TOOL_SESSION_GET => {
+            let args: SessionGetParams = parse_tool_args(params.arguments)?;
+            backend.session_get(principal, args).await
+        }
+        TOOL_MEMORY_DELETE => {
+            let args: MemoryDeleteParams = parse_tool_args(params.arguments)?;
+            backend.memory_delete(principal, args).await
+        }
+        TOOL_CONTEXT_LIST => {
+            let args: ContextListParams = parse_tool_args(params.arguments)?;
+            backend.context_list(principal, args).await
+        }
+        TOOL_CONTEXT_DELETE => {
+            let args: ContextDeleteParams = parse_tool_args(params.arguments)?;
+            backend.context_delete(principal, args).await
+        }
+        TOOL_WORKFLOW_GET => {
+            let args: WorkflowGetParams = parse_tool_args(params.arguments)?;
+            backend.workflow_get(principal, args).await
+        }
+        TOOL_WORKFLOW_DELETE => {
+            let args: WorkflowDeleteParams = parse_tool_args(params.arguments)?;
+            backend.workflow_delete(principal, args).await
+        }
+        TOOL_WORKFLOW_RUN_STATUS => {
+            let args: WorkflowRunStatusParams = parse_tool_args(params.arguments)?;
+            backend.workflow_run_status(principal, args).await
+        }
+        TOOL_PACKAGE_LIST => {
+            let args: PackageListParams = parse_tool_args(params.arguments)?;
+            backend.package_list(principal, args).await
         }
         other => {
             let registered = backend

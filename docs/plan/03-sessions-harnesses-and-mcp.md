@@ -104,12 +104,13 @@
   - Provide a tiny stdio relay function (`run_stdio_to_uds_bridge(sock_path, token)`) invokable as `bot-swarm internal-mcp-stdio` so external CLIs (`claude`, `codex`, `gemini`) connect over standard MCP stdio with zero open TCP ports!
   - **Exact Tools Exposed (all gated by `PolicyGate::check(ToolCall)`):**
     - `swarm.environment_info` & `swarm.list_bots`
-    - `group_chat.read`, `group_chat.post`, `group_chat.ack_no_reply`
-    - `session.spawn_task` *(only enabled when caller `SessionKind == Chat`; spawns on **same** `BotId`)*, `session.list`, `session.steer`, `session.cancel`
+    - `group_chat.read`, `group_chat.post`, `group_chat.ack_no_reply`, `group_chat.list_channels`
+    - `session.spawn_task` *(only enabled when caller `SessionKind == Chat`; spawns on **same** `BotId`)*, `session.list`, `session.get`, `session.steer`, `session.cancel`
     - `subagent.spawn`, `subagent.status`, `subagent.cancel`
-    - `memory.append`, `memory.search`
-    - `context.list_mounts`, `context.search`, `context.read`, `context.write_project_note`
-    - `workflow.define`, `workflow.list`, `workflow.run`
+    - `memory.append`, `memory.search`, `memory.delete`
+    - `context.list_mounts`, `context.list`, `context.search`, `context.read`, `context.write_project_note`, `context.delete`
+    - `workflow.define`, `workflow.list`, `workflow.get`, `workflow.run`, `workflow.run_status`, `workflow.delete`
+    - `package.list`, `access.request`, `access.request_list`
     - `app.request_change` *(submits deterministic `ChangeRequest` per `SEC-U1`; never modifies files directly)*
   - **Invariant Check:** Assert `tools/list` contains **zero** tool to create/start a new `Bot` (`FR-U2`).
 - **Verification:**

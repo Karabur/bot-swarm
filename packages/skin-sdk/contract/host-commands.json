@@ -784,6 +784,16 @@
       "file": "settings_commands.rs",
       "returns": "Result<SandboxSettingsView>"
     },
+    "sandbox_tree_children": {
+      "args": {
+        "path": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "settings_commands.rs",
+      "returns": "Result<TreeListing>"
+    },
     "security_settings_get": {
       "args": {},
       "file": "access_commands.rs",

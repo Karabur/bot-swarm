@@ -24,19 +24,23 @@ pub use stdio_bridge::{
 };
 pub use tools::{
     canonical_tool_definitions, dispatch_tool_call, is_forbidden_tool_name,
-    list_tools_for_principal, AppRequestChangeParams, BoxFuture, ContextListMountsParams,
-    ContextReadParams, ContextSearchParams, CoreMcpBackend, GroupChatAckParams,
-    GroupChatPostParams, GroupChatReadParams, ListBotsParams, McpSessionPrincipal,
-    MemoryAppendParams, MemorySearchParams, SessionCancelParams, SessionListParams,
-    SessionSteerParams, SpawnTaskParams, SubagentCancelParams, SubagentSpawnParams,
-    SubagentStatusParams, WorkflowDefineParams, WorkflowListParams, WorkflowRunParams,
+    list_tools_for_principal, AppRequestChangeParams, BoxFuture, ContextDeleteParams,
+    ContextListMountsParams, ContextListParams, ContextReadParams, ContextSearchParams,
+    CoreMcpBackend, GroupChatAckParams, GroupChatListChannelsParams, GroupChatPostParams,
+    GroupChatReadParams, ListBotsParams, McpSessionPrincipal, MemoryAppendParams,
+    MemoryDeleteParams, MemorySearchParams, PackageListParams, SessionCancelParams,
+    SessionGetParams, SessionListParams, SessionSteerParams, SpawnTaskParams, SubagentCancelParams,
+    SubagentSpawnParams, SubagentStatusParams, WorkflowDefineParams, WorkflowDeleteParams,
+    WorkflowGetParams, WorkflowListParams, WorkflowRunParams, WorkflowRunStatusParams,
     WriteProjectNoteParams, CANONICAL_CORE_TOOL_NAMES, TOOL_APP_REQUEST_CHANGE,
-    TOOL_CONTEXT_LIST_MOUNTS, TOOL_CONTEXT_READ, TOOL_CONTEXT_SEARCH,
-    TOOL_CONTEXT_WRITE_PROJECT_NOTE, TOOL_GROUP_CHAT_ACK_NO_REPLY, TOOL_GROUP_CHAT_POST,
-    TOOL_GROUP_CHAT_READ, TOOL_MEMORY_APPEND, TOOL_MEMORY_SEARCH, TOOL_SESSION_CANCEL,
-    TOOL_SESSION_LIST, TOOL_SESSION_SPAWN_TASK, TOOL_SESSION_STEER, TOOL_SUBAGENT_CANCEL,
-    TOOL_SUBAGENT_SPAWN, TOOL_SUBAGENT_STATUS, TOOL_SWARM_ENVIRONMENT_INFO, TOOL_SWARM_LIST_BOTS,
-    TOOL_WORKFLOW_DEFINE, TOOL_WORKFLOW_LIST, TOOL_WORKFLOW_RUN,
+    TOOL_CONTEXT_DELETE, TOOL_CONTEXT_LIST, TOOL_CONTEXT_LIST_MOUNTS, TOOL_CONTEXT_READ,
+    TOOL_CONTEXT_SEARCH, TOOL_CONTEXT_WRITE_PROJECT_NOTE, TOOL_GROUP_CHAT_ACK_NO_REPLY,
+    TOOL_GROUP_CHAT_LIST_CHANNELS, TOOL_GROUP_CHAT_POST, TOOL_GROUP_CHAT_READ, TOOL_MEMORY_APPEND,
+    TOOL_MEMORY_DELETE, TOOL_MEMORY_SEARCH, TOOL_PACKAGE_LIST, TOOL_SESSION_CANCEL,
+    TOOL_SESSION_GET, TOOL_SESSION_LIST, TOOL_SESSION_SPAWN_TASK, TOOL_SESSION_STEER,
+    TOOL_SUBAGENT_CANCEL, TOOL_SUBAGENT_SPAWN, TOOL_SUBAGENT_STATUS, TOOL_SWARM_ENVIRONMENT_INFO,
+    TOOL_SWARM_LIST_BOTS, TOOL_WORKFLOW_DEFINE, TOOL_WORKFLOW_DELETE, TOOL_WORKFLOW_GET,
+    TOOL_WORKFLOW_LIST, TOOL_WORKFLOW_RUN, TOOL_WORKFLOW_RUN_STATUS,
 };
 pub use uds_server::{serve_mcp_stream, McpServer, UdsMcpServer, ENV_MCP_SOCK, ENV_MCP_TOKEN};
 
@@ -574,7 +578,7 @@ mod tests {
         assert_eq!(ping_resp.id, json!(2));
         assert_eq!(ping_resp.result, Some(json!({})));
 
-        // 3. tools/list -> assert all 22 canonical tools present & ZERO bot.spawn / bot.create (FR-U2)
+        // 3. tools/list -> assert all canonical tools present & ZERO bot.spawn / bot.create (FR-U2)
         send_req(
             &mut client_w,
             &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),

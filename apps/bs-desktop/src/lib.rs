@@ -291,6 +291,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             settings_commands::sandbox_deny_add,
             settings_commands::sandbox_deny_remove,
             settings_commands::sandbox_check_path,
+            settings_commands::sandbox_tree_children,
             settings_commands::sandbox_set_cli_mode,
             ssh_keys_commands::ssh_keys_list,
             ssh_keys_commands::ssh_keys_generate,

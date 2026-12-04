@@ -260,6 +260,69 @@ pub(crate) fn load_recent_memory_entries_sync(
     Ok(out)
 }
 
+/// Deletes the memory entry named `entry` (a file name as [`append_memory_entry`] and
+/// [`search_memory`] return it) from `<bot_dir>/memory/`. Returns the deleted path.
+///
+/// `entry` must be a plain `.md` file name. The entry is looked up in `memory/entries/` first,
+/// then in the rest of `memory/` (the same files [`search_memory`] reads: no hidden folders,
+/// no symbolic links). A name found in more than one folder is refused as ambiguous.
+pub async fn delete_memory_entry(bot_dir: &Path, entry: &str) -> Result<PathBuf> {
+    let memory_dir = bot_dir.join("memory");
+    let name = entry.trim().to_owned();
+    tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let invalid = |why: &str| -> crate::error::StorageError {
+            std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid memory entry `{name}`: {why}"),
+            )
+            .into()
+        };
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+            || name == ".."
+        {
+            return Err(invalid("give the file name of one entry"));
+        }
+        if !is_visible_markdown(Path::new(&name)) {
+            return Err(invalid("entries are visible `.md` files"));
+        }
+        let not_found = || -> crate::error::StorageError {
+            std::io::Error::new(ErrorKind::NotFound, format!("no memory entry `{name}`")).into()
+        };
+        if !memory_dir.is_dir() {
+            return Err(not_found());
+        }
+        let direct = memory_dir.join("entries").join(&name);
+        let target = if fs::symlink_metadata(&direct).is_ok_and(|m| m.file_type().is_file()) {
+            direct
+        } else {
+            let mut found: Vec<PathBuf> = collect_markdown_files_recursive(&memory_dir)?
+                .into_iter()
+                .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some(name.as_str()))
+                .collect();
+            match found.len() {
+                0 => return Err(not_found()),
+                1 => found.remove(0),
+                _ => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("more than one memory file is named `{name}`"),
+                    )
+                    .into())
+                }
+            }
+        };
+        fs::remove_file(&target)?;
+        if let Some(parent) = target.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(target)
+    })
+    .await?
+}
+
 /// Performs a case-insensitive substring/token search across `<bot_dir>/memory/`.
 pub async fn search_memory(bot_dir: &Path, query: &str) -> Result<Vec<MemoryHit>> {
     let memory_dir = bot_dir.join("memory");
@@ -541,6 +604,54 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 2);
         assert!(names.iter().all(|n| !n.starts_with(".tmp-")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_removes_only_a_named_entry_inside_memory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let session = SessionId::new_ulid();
+        let a = append_memory_entry(dir.path(), &session, "Keep", "one").await?;
+        let b = append_memory_entry(dir.path(), &session, "Drop", "two").await?;
+        let b_name = b
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(delete_memory_entry(dir.path(), &b_name).await?, b);
+        assert!(a.exists() && !b.exists());
+        assert!(delete_memory_entry(dir.path(), &b_name).await.is_err());
+
+        // A file elsewhere in `memory/` is found by name.
+        std::fs::create_dir_all(dir.path().join("memory/topics"))?;
+        std::fs::write(dir.path().join("memory/topics/db.md"), "# DB\n")?;
+        delete_memory_entry(dir.path(), "db.md").await?;
+        assert!(!dir.path().join("memory/topics/db.md").exists());
+
+        // Names that leave the memory folder, hidden files and other files are refused.
+        std::fs::write(dir.path().join("SOUL.md"), "soul")?;
+        for bad in [
+            "../SOUL.md",
+            "/etc/hosts",
+            "entries/../../SOUL.md",
+            ".hidden.md",
+            "notes.txt",
+            "",
+        ] {
+            assert!(delete_memory_entry(dir.path(), bad).await.is_err(), "{bad}");
+        }
+        assert!(dir.path().join("SOUL.md").exists());
+
+        // A symbolic link in `memory/` is never followed.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                dir.path().join("SOUL.md"),
+                dir.path().join("memory/entries/link.md"),
+            )?;
+            assert!(delete_memory_entry(dir.path(), "link.md").await.is_err());
+            assert!(dir.path().join("SOUL.md").exists());
+        }
         Ok(())
     }
 }

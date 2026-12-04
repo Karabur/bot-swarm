@@ -263,14 +263,113 @@ pub struct PathCheck {
     pub explanation: String,
 }
 
-/// Checks `raw` (absolute or `~/`) against the core and user deny lists.
-pub async fn check_path(
-    db: &StorageDb,
-    paths: &SandboxPolicyPaths,
+/// One deny entry, canonicalized for matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DenyRule {
+    /// Canonical absolute path the entry denies.
+    pub path: PathBuf,
+    /// The entry as listed: the absolute path of a core entry, the stored form of a user entry.
+    pub entry: String,
+    pub source: DenySource,
+    /// Reason (core) or note (user).
+    pub reason: String,
+    /// `true` for `~/.bot-swarm/bots` (see [`CoreDenyEntry::per_bot`]).
+    pub per_bot: bool,
+    /// `true` for `~/.bot-swarm/projects` (see [`CoreDenyEntry::per_project`]).
+    pub per_project: bool,
+}
+
+impl DenyRule {
+    /// The plain-language answer for a path this rule denies.
+    pub fn explanation(&self) -> String {
+        match self.source {
+            DenySource::Core if self.per_bot => "Denied for every Bot except the Bot that owns \
+                                                 this workspace (built-in, cannot be removed)."
+                .to_owned(),
+            DenySource::Core if self.per_project => "Denied, except for sessions in this \
+                 Project: they can read and write its `context` folder and read its `workflows` \
+                 folder and `project.toml` (built-in, cannot be removed)."
+                .to_owned(),
+            DenySource::Core => {
+                "Denied: no Bot can read or write this path (built-in, cannot be removed)."
+                    .to_owned()
+            }
+            DenySource::User => format!(
+                "Denied by your deny list entry `{}`: no Bot can read or write this path, even \
+                 inside a granted folder. Exception: a session whose own workspace or project \
+                 is inside this entry still reaches that workspace.",
+                self.entry
+            ),
+        }
+    }
+}
+
+/// The effective deny list (core entries first, then user entries), as [`check_path`] and the
+/// Settings tree evaluate it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DenyRules {
+    rules: Vec<DenyRule>,
+}
+
+impl DenyRules {
+    /// Builds the rules from the core list and the stored user entries.
+    pub fn new(paths: &SandboxPolicyPaths, user: &[SandboxDenyRecord]) -> Self {
+        let user_home = paths.user_home.as_deref();
+        let core = core_deny_entries(paths).into_iter().map(|e| DenyRule {
+            path: canonicalize_best_effort(Path::new(&e.path)),
+            entry: e.path,
+            source: DenySource::Core,
+            reason: e.reason,
+            per_bot: e.per_bot,
+            per_project: e.per_project,
+        });
+        let user = user.iter().filter_map(|r| {
+            expand_deny_path(&r.path, user_home).map(|p| DenyRule {
+                path: canonicalize_best_effort(&p),
+                entry: r.path.clone(),
+                source: DenySource::User,
+                reason: r.note.clone(),
+                per_bot: false,
+                per_project: false,
+            })
+        });
+        Self {
+            rules: core.chain(user).collect(),
+        }
+    }
+
+    /// Reads the user entries from `db` and builds the rules.
+    pub async fn load(db: &StorageDb, paths: &SandboxPolicyPaths) -> Result<Self, StorageError> {
+        let user = db.sandbox_policy().list_denies().await?;
+        Ok(Self::new(paths, &user))
+    }
+
+    /// Every rule, core entries first.
+    pub fn rules(&self) -> &[DenyRule] {
+        &self.rules
+    }
+
+    /// The rule that denies the canonical path `resolved`, if any. A core entry wins over a user
+    /// entry; within a list the first entry wins.
+    pub fn covering(&self, resolved: &Path) -> Option<&DenyRule> {
+        self.rules.iter().find(|r| resolved.starts_with(&r.path))
+    }
+
+    /// The rules strictly inside the canonical path `resolved`.
+    pub fn inside<'a>(&'a self, resolved: &'a Path) -> impl Iterator<Item = &'a DenyRule> + 'a {
+        self.rules
+            .iter()
+            .filter(move |r| r.path != resolved && r.path.starts_with(resolved))
+    }
+}
+
+/// Expands `raw` (absolute, `~` or `~/...`) for a Settings check.
+pub fn expand_settings_path(
     raw: &str,
-) -> Result<PathCheck, StorageError> {
+    paths: &SandboxPolicyPaths,
+) -> Result<PathBuf, StorageError> {
     let trimmed = raw.trim();
-    let expanded = if trimmed == "~" {
+    if trimmed == "~" {
         paths.user_home.clone()
     } else {
         expand_deny_path(trimmed, paths.user_home.as_deref())
@@ -279,84 +378,47 @@ pub async fn check_path(
         StorageError::InvalidArgument(format!(
             "`{trimmed}` must be an absolute path or start with `~/`"
         ))
-    })?;
-    let resolved = canonicalize_best_effort(&expanded);
+    })
+}
 
-    let core_hit = core_deny_entries(paths).into_iter().find(|e| {
-        let deny = canonicalize_best_effort(Path::new(&e.path));
-        resolved.starts_with(&deny)
-    });
-    let user_hit = if core_hit.is_none() {
-        let user_home = paths.user_home.as_deref();
-        db.sandbox_policy()
-            .list_denies()
-            .await?
-            .into_iter()
-            .find(|r| {
-                expand_deny_path(&r.path, user_home)
-                    .is_some_and(|p| resolved.starts_with(canonicalize_best_effort(&p)))
-            })
-    } else {
-        None
-    };
-
+/// Checks `raw` (absolute or `~/`) against the core and user deny lists.
+pub async fn check_path(
+    db: &StorageDb,
+    paths: &SandboxPolicyPaths,
+    raw: &str,
+) -> Result<PathCheck, StorageError> {
+    let trimmed = raw.trim();
+    let resolved = canonicalize_best_effort(&expand_settings_path(trimmed, paths)?);
+    let rules = DenyRules::load(db, paths).await?;
     let resolved_text = resolved.to_string_lossy().into_owned();
-    let check = match (core_hit, user_hit) {
-        (Some(core), _) => {
-            let explanation = if core.per_bot {
-                "Denied for every Bot except the Bot that owns this workspace (built-in, cannot \
-                 be removed)."
-                    .to_owned()
-            } else if core.per_project {
-                "Denied, except for sessions in this Project: they can read and write its \
-                 `context` folder and read its `workflows` folder and `project.toml` (built-in, \
-                 cannot be removed)."
-                    .to_owned()
-            } else {
-                "Denied: no Bot can read or write this path (built-in, cannot be removed)."
-                    .to_owned()
-            };
-            PathCheck {
-                input: trimmed.to_owned(),
-                resolved: resolved_text,
-                denied: true,
-                source: Some(DenySource::Core),
-                matched_entry: Some(core.path),
-                reason: Some(core.reason),
-                explanation,
-            }
-        }
-        (None, Some(user)) => PathCheck {
+    let check = match rules.covering(&resolved) {
+        Some(rule) => PathCheck {
             input: trimmed.to_owned(),
             resolved: resolved_text,
             denied: true,
-            source: Some(DenySource::User),
-            explanation: format!(
-                "Denied by your deny list entry `{}`: no Bot can read or write this path, even \
-                 inside a granted folder. Exception: a session whose own workspace or project \
-                 is inside this entry still reaches that workspace.",
-                user.path
-            ),
-            matched_entry: Some(user.path),
-            reason: Some(user.note),
+            source: Some(rule.source),
+            explanation: rule.explanation(),
+            matched_entry: Some(rule.entry.clone()),
+            reason: Some(rule.reason.clone()),
         },
-        (None, None) => PathCheck {
+        None => PathCheck {
             input: trimmed.to_owned(),
             resolved: resolved_text,
             denied: false,
             source: None,
             matched_entry: None,
             reason: None,
-            explanation: "Not on the deny list. A Bot can read this path only when the sandbox \
-                          grants it for that run: the Bot's own workspace, the project \
-                          repository or task worktree, and the CLI's install and state folders. \
-                          nono also keeps its own built-in denials (credentials, keychains, \
-                          browser data, shell history)."
-                .to_owned(),
+            explanation: NOT_DENIED_EXPLANATION.to_owned(),
         },
     };
     Ok(check)
 }
+
+/// The plain-language answer for a path that no deny entry covers.
+pub const NOT_DENIED_EXPLANATION: &str = "Not on the deny list. A Bot can read this path only \
+     when the sandbox grants it for that run: the Bot's own workspace, the project repository or \
+     task worktree, and the CLI's install and state folders. nono also keeps its own built-in \
+     denials (credentials, keychains, browser data, shell history).";
 
 /// Whether `backend` (a [`bs_sandbox::SandboxRunner::name`]) is an OS kernel sandbox.
 pub fn is_kernel_sandbox_backend(backend: &str) -> bool {

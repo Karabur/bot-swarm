@@ -38,6 +38,7 @@ pub mod project_context;
 pub mod providers;
 pub mod runtime;
 pub mod sandbox_policy;
+pub mod sandbox_tree;
 pub mod secret_admin;
 pub mod security_host;
 mod session_security;
