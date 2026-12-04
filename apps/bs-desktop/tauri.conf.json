@@ -15,7 +15,8 @@
     "active": true,
     "targets": ["app", "dmg"],
     "icon": [
-      "icons/icon.png"
+      "icons/icon.png",
+      "icons/icon.icns"
     ],
     "resources": {
       "../../packages/skin-sdk/dist": "skin-sdk",

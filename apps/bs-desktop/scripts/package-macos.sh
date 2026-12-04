@@ -117,8 +117,8 @@ for pkg in plugin-workflows skin-classic-dashboard skin-iron-hud skin-rpg-island
   cp -R "${REPO_ROOT}/packages/bundled/${pkg}/." "${RESOURCES_DIR}/bundled/${pkg}/"
 done
 
-# Copy app icon
-cp "${APP_CRATE_DIR}/icons/icon.png" "${RESOURCES_DIR}/icon.png"
+# Copy app icon (all sizes; regenerate with scripts/render-icons.mjs)
+cp "${APP_CRATE_DIR}/icons/icon.icns" "${RESOURCES_DIR}/icon.icns"
 
 # Generate Contents/Info.plist
 BUILD_ID_PLIST=""
@@ -138,7 +138,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
   <key>CFBundleExecutable</key>
   <string>bot-swarm</string>
   <key>CFBundleIconFile</key>
-  <string>icon.png</string>
+  <string>icon.icns</string>
   <key>CFBundleIdentifier</key>
   <string>dev.botswarm.desktop</string>
   <key>CFBundleInfoDictionaryVersion</key>
