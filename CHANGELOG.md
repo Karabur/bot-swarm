@@ -43,7 +43,7 @@ The fixes below close the findings of the third design review (review-3). Each c
 
 ### Changed
 
-- **Bots are global.** Bot workspaces live in `~/.bot-swarm/bots/<slug>/`. A Project lists the Bots it uses in `project.toml` `bots`, and a global Bot runs sessions only in Projects that attach it. At start-up Core moves `projects/<id>/bots/<slug>` to `bots/<slug>`: it never overwrites a folder, keeps trust only when `bot.toml` is unchanged, and runs again without effect. New IPC: `project_attach_bot`, `project_detach_bot`, `bot_list_all`; World bots carry `project_ids`.
+- **Bots are global.** Bot workspaces live in `~/.bot-swarm/bots/<slug>/`. A Project lists the Bots it uses in `project.toml` `bots`, and a global Bot runs sessions only in Projects that attach it. Bots of older layouts are not moved automatically. New IPC: `project_attach_bot`, `project_detach_bot`, `bot_list_all`; World bots carry `project_ids`.
 - **Project folder access.** A session in a Project can read and write that Project's `context/` and read its `workflows/` and `project.toml` under `~/.bot-swarm/projects/<id>/`. Other Projects stay denied.
 - Bot MCP tools: a short channel topic, such as `workspace`, resolves to `proj:<caller's project>:<topic>`. `context.read` uses the one local mount that has the path when no `mount_id` is given. `workflow.define` detects YAML or TOML and reports both parser errors. `session.cancel` on an ended session returns `cancelled: false` and the state. The tool descriptions now document the workflow spec, packages, access-request extensions, memory importance and subagent depth.
 

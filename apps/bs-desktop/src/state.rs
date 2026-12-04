@@ -204,12 +204,6 @@ impl DesktopHostState {
         let home_lock = HomeLock::acquire(paths.home_dir())?;
         paths.ensure_base_dirs().await?;
         let db = StorageDb::open_and_migrate(paths.state_db_path()).await?;
-        // Bots of older installs lived inside a Project; move them to global Bot workspaces
-        // before anything loads Bots. A failure is logged and start-up goes on: the old layout
-        // still works (the Bots stay Project-scoped).
-        if let Err(err) = bs_storage::migrate_to_global_bots(&db, &paths).await {
-            tracing::warn!(error = %err, "could not move Project Bots to global Bot workspaces");
-        }
 
         let node_id = load_or_create_node_id(&paths.node_json_path())?;
         let local_node = WorldNode {

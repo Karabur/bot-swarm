@@ -40,7 +40,7 @@ pub use group_chat::{
 pub use node_clock::{NodeClock, NodeClockGuard};
 pub use policy_gate::{enforce_policy, AllowAllV1PolicyGate, RuleMockPolicyGate};
 pub use prompt_builder::{
-    PromptBuilder, PromptContext, SiblingBotInfo, PROJECT_STATE_HYGIENE_RULE,
+    PromptBuilder, PromptContext, SiblingBotInfo, BOT_MEMORY_RULE, PROJECT_STATE_HYGIENE_RULE,
 };
 pub use scheduler::{task_callback_prompt, TASK_CALLBACK_EVENT_ROLE};
 pub use scheduler::{

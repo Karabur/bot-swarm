@@ -7,6 +7,17 @@ use bs_storage::{BotContext, MemoryEntry};
 /// Canonical Project-State Hygiene instruction injected into Project-bound Bot sessions (`FR-U5`).
 pub const PROJECT_STATE_HYGIENE_RULE: &str = "Store durable project decisions, specs, and shared notes in the Project Context (`.bot-swarm/context/` or project docs) via `context.write_project_note` rather than private bot `memory/`, so users and sibling bots share one source of truth.";
 
+/// Memory rule injected into every Bot session: the Bot keeps what it learns in Bot Swarm's
+/// memory, not in the agent CLI's own memory, so every harness (Claude, Codex, Gemini, API
+/// runners) sees the same memory and the user can read the files.
+pub const BOT_MEMORY_RULE: &str = "Use Bot Swarm memory for anything you want to remember \
+across sessions: save with the Bot Swarm `memory.append` tool (in Claude Code: `mcp__bot-swarm__memory_append`), \
+fix or remove wrong entries with `memory.delete`. Do NOT use your agent CLI's own memory \
+(for example Claude Code auto-memory or `CLAUDE.md`/`MEMORY.md` files, Codex memories, Gemini \
+`save_memory`/`GEMINI.md`): this Bot can run on other harnesses and models, and only Bot Swarm \
+memory is shared by all of them and shown to the user. The entries are plain Markdown files in \
+the `memory/` folder of your Bot workspace; the recent ones are part of this prompt.";
+
 /// Summary of a sibling Bot active in the same Project or Global scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiblingBotInfo {
@@ -95,7 +106,8 @@ impl PromptBuilder {
             ));
         }
 
-        // 3. Recent Memory (full entries, in load order, so nothing the Bot saved is dropped)
+        // 3. Memory rule (every session), then recent memory (full entries, in load order, so nothing the Bot saved is dropped)
+        sections.push(format!("## Memory\n{BOT_MEMORY_RULE}"));
         if !ctx.recent_memories.is_empty() {
             let mut mem_lines = vec!["## Recent Private Memory (`memory/`)".to_owned()];
             for entry in &ctx.recent_memories {
@@ -212,6 +224,7 @@ mod tests {
         assert_eq!(preamble, builder.build_system_preamble(&ctx));
         assert!(!preamble.contains("@main"));
         assert!(preamble.contains(PROJECT_STATE_HYGIENE_RULE));
+        assert!(preamble.contains(BOT_MEMORY_RULE));
         assert!(preamble.contains("Mounts: local_dir `.`"));
     }
 
@@ -237,5 +250,8 @@ mod tests {
         let preamble = builder.build_system_preamble(&ctx);
         assert!(preamble.contains("Scope: `global`"));
         assert!(!preamble.contains(PROJECT_STATE_HYGIENE_RULE));
+        // Every Bot keeps its memory in Bot Swarm, also without a Project or saved entries.
+        assert!(preamble.contains(BOT_MEMORY_RULE));
+        assert!(preamble.contains("mcp__bot-swarm__memory_append"));
     }
 }

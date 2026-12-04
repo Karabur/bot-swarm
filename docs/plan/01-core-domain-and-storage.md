@@ -104,7 +104,7 @@
 - **Implementation Details:**
   1. **`AppPaths` (`workspace_layout.rs`):** Parameterized by root `home_dir: PathBuf` (defaults to `~/.bot-swarm` in prod, `TempDir` in tests):
      - `bots/<bot-slug>/{bot.toml, SOUL.md, AGENTS.md, memory/entries/}` for Global Bots.
-       *(Status: every Bot is global now. A Project attaches Bots with `bots = [...]` in `project.toml`. At start-up `migrate_to_global_bots` moves `projects/<id>/bots/<slug>` to `bots/<slug>`; it never overwrites a target and keeps trust only when the `bot.toml` hash is unchanged.)*
+       *(Status: every Bot is global now. A Project attaches Bots with `bots = [...]` in `project.toml`. Bot Swarm does not move Bots of older layouts: a Bot still in `projects/<id>/bots/` stays Project-scoped until it is moved by hand.)*
      - `projects/<project-id>/{project.toml, context/, context-cache/, worktrees/}` for non-local/cloud Projects (`FR-U9`).
      - `<repo>/.bot-swarm/{project.toml, context/, workflows/, bots/<bot-slug>/{bot.toml, SOUL.md, AGENTS.md, memory/entries/}}` for repo-backed Projects (`FR-U9`).
   2. **Bot Scaffolding Helper:** `init_bot_workspace(dir, manifest, soul_md, agents_md)` creates `bot.toml`, `SOUL.md`, `AGENTS.md`, and `memory/entries/`. Reading a Bot's system context concatenates `SOUL.md` + `AGENTS.md` + latest `N` entries from `memory/` (without holding file locks).

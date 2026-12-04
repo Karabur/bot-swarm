@@ -153,7 +153,6 @@ credential = "{{BS_SECRET:linear_token}}"
 ~/.bot-swarm/
 ├── bots/<bot-slug>/                 # Global Bot workspaces; a Project lists the Bots it uses in project.toml `bots`
 ├── projects/<project-id>/           # Local anchor for purely remote/cloud projects + worktrees/ + context-cache/
-├── .global-bots-v1                  # Marker: the one-time attach pass of the start-up Bot move has run
 ├── state.db                         # Typed session logs, timers, workflow checkpoints, trusted config hashes
 ├── vault/                           # Encrypted vault on headless Linux (macOS uses OS Keychain)
 └── packages/                        # 3-layer extension overlay: local/ > installed/ (.zip/git) > bundled/
