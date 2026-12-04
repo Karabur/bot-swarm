@@ -813,6 +813,12 @@ async fn github_tokens_are_stored_and_deleted_but_never_returned() -> Result<()>
                 project_id: ProjectId::new("proj_app")
             },
             main_bot.clone(),
+            // bot_main is a global Bot attached to proj_app: its own scope comes with the
+            // other global Bots.
+            SshKeyScope::Bot {
+                project_id: None,
+                bot_id: BotId::new("bot_main")
+            },
             SshKeyScope::Bot {
                 project_id: None,
                 bot_id: BotId::new("bot_solo")
@@ -874,7 +880,7 @@ async fn github_tokens_are_stored_and_deleted_but_never_returned() -> Result<()>
     // Unknown Bots get no token. A token is one word.
     let unknown = SshKeyScope::Bot {
         project_id: None,
-        bot_id: BotId::new("bot_main"),
+        bot_id: BotId::new("bot_ghost"),
     };
     assert!(matches!(
         github_token_set_impl(&state, win, unknown, Zeroizing::new(token.to_owned())).await,

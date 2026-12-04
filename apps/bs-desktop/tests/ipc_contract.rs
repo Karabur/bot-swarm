@@ -502,13 +502,36 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             pending_reason: Some("`acme.neon` is a third-party skin.".to_owned()),
         })?,
     );
+    let attach_response = |pending: bool| ProjectSaveResponse {
+        project_id: ProjectId::new("proj_contract"),
+        sha256: "0123456789abcdef0123456789abcdef".to_owned(),
+        project_toml_path: "/tmp/proj/project.toml".to_owned(),
+        pending_config_trust: pending,
+        pending_reason: None,
+    };
+    r.insert("project_attach_bot", wire(attach_response(false))?);
+    r.insert("project_detach_bot", wire(attach_response(false))?);
+    r.insert(
+        "bot_list_all",
+        wire(vec![BotListItem {
+            bot_id: BotId::new("bot_main"),
+            name: "Main Coordinator".to_owned(),
+            role: Some("Lead Orchestrator".to_owned()),
+            scope_project_id: None,
+            project_ids: vec![ProjectId::new("proj_contract")],
+            workspace_path: "/tmp/home/.bot-swarm/bots/main".to_owned(),
+            pending_config_trust: false,
+            paused: false,
+        }])?,
+    );
     r.insert(
         "project_read_manifest",
         wire(Some(ProjectManifestView {
             project_id: ProjectId::new("proj_contract"),
             repo_path: Some("/tmp/repo".to_owned()),
             manifest: toml::from_str(
-                "project_id = \"proj_contract\"\nname = \"Contract\"\n\n\
+                "project_id = \"proj_contract\"\nname = \"Contract\"\n\
+                 bots = [\"bot_main\"]\n\n\
                  [[context]]\nkind = \"local_dir\"\npath = \"docs\"\n",
             )?,
             project_toml_path: "/tmp/repo/.bot-swarm/project.toml".to_owned(),

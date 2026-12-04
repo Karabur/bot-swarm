@@ -1,6 +1,20 @@
 {
   "_generated": "by apps/bs-desktop/tests/ipc_contract.rs; do not edit",
   "responses": {
+    "bot_list_all": [
+      {
+        "bot_id": "bot_main",
+        "name": "Main Coordinator",
+        "paused": false,
+        "pending_config_trust": false,
+        "project_ids": [
+          "proj_contract"
+        ],
+        "role": "Lead Orchestrator",
+        "scope_project_id": null,
+        "workspace_path": "/tmp/home/.bot-swarm/bots/main"
+      }
+    ],
     "bot_model_options": {
       "bot_id": "bot_main",
       "effort": "high",
@@ -248,8 +262,25 @@
         "eye_idle_color": "#22d3ee"
       }
     },
+    "project_attach_bot": {
+      "pending_config_trust": false,
+      "pending_reason": null,
+      "project_id": "proj_contract",
+      "project_toml_path": "/tmp/proj/project.toml",
+      "sha256": "0123456789abcdef0123456789abcdef"
+    },
+    "project_detach_bot": {
+      "pending_config_trust": false,
+      "pending_reason": null,
+      "project_id": "proj_contract",
+      "project_toml_path": "/tmp/proj/project.toml",
+      "sha256": "0123456789abcdef0123456789abcdef"
+    },
     "project_read_manifest": {
       "manifest": {
+        "bots": [
+          "bot_main"
+        ],
         "context": [
           {
             "kind": "local_dir",

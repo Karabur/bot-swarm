@@ -94,6 +94,11 @@
       "file": "ipc_commands.rs",
       "returns": "Result<AuditLogPage>"
     },
+    "bot_list_all": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "Result<Vec<BotListItem>>"
+    },
     "bot_model_options": {
       "args": {
         "bot_id": {
@@ -614,6 +619,34 @@
       "file": "ipc_commands.rs",
       "returns": "Result<()>"
     },
+    "project_attach_bot": {
+      "args": {
+        "bot_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<ProjectSaveResponse>"
+    },
+    "project_detach_bot": {
+      "args": {
+        "bot_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<ProjectSaveResponse>"
+    },
     "project_read_manifest": {
       "args": {
         "project_id": {
@@ -628,7 +661,7 @@
       "args": {
         "manifest": {
           "optional": false,
-          "type": "ProjectManifest"
+          "type": "serde_json::Value"
         },
         "repo_path": {
           "optional": true,

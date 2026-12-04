@@ -29,7 +29,7 @@ use bs_desktop::window_manager::{
     clamp_window_to_monitors, compute_target_fps, MonitorWorkArea, MIN_VISIBLE_WINDOW_PX,
 };
 use bs_desktop::DesktopError;
-use bs_proto::{BotManifest, ProjectId, ProjectManifest};
+use bs_proto::{BotId, BotManifest, ProjectId, ProjectManifest};
 use bs_storage::{AppPaths, ConfigTrustVerifier, TrustStatus};
 use http::StatusCode;
 use std::collections::BTreeMap;
@@ -600,12 +600,15 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
         "raw bot.toml: {}",
         ws_view.bot_toml
     );
-    // A skin that knows only the Bot id still finds a project-scoped Bot (review-3 U2).
+    // A skin that knows only the Bot id still finds the Bot (review-3 U2). Saved from a
+    // Project, it is a global Bot attached to that Project.
     let by_bot_only = bot_read_workspace_impl(&state, "bot_main".to_owned(), None).await?;
-    assert_eq!(
-        by_bot_only.project_id.as_ref().map(|p| p.as_str()),
-        Some("proj_demo")
-    );
+    assert_eq!(by_bot_only.project_id, None);
+    assert_eq!(by_bot_only.workspace_path, ws_view.workspace_path);
+    let project = project_read_manifest_impl(&state, "proj_demo".to_owned())
+        .await?
+        .expect("project");
+    assert_eq!(project.manifest.bots, vec![BotId::new("bot_main")]);
 
     // Chat + spawn task + WorldSnapshot check.
     // chat_send_message returns right after enqueue; the reply arrives as World deltas.

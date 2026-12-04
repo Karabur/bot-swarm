@@ -393,6 +393,23 @@ pub struct ProjectSaveResponse {
     pub pending_reason: Option<String>,
 }
 
+/// One Bot of this node in `bot_list_all`, whatever Projects it is attached to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotListItem {
+    pub bot_id: BotId,
+    pub name: String,
+    pub role: Option<String>,
+    /// `None` for a global Bot (`<home>/bots/<slug>`); a Project for an older or
+    /// repository-backed Bot that belongs to that one Project.
+    pub scope_project_id: Option<ProjectId>,
+    /// Projects the Bot works in: those whose trusted `project.toml` lists it in `bots`, or its
+    /// own Project when it is Project-scoped.
+    pub project_ids: Vec<ProjectId>,
+    pub workspace_path: String,
+    pub pending_config_trust: bool,
+    pub paused: bool,
+}
+
 /// Result of `project_read_manifest`: the stored `project.toml` of a Project, so an editor
 /// starts from the existing context mounts and repo path (review-3 U6).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1549,13 +1566,13 @@ pub(crate) async fn find_bot_record(
             .and_then(|b| b.project_id);
     }
 
-    let rec = state
-        .db
-        .bots()
-        .get_bot(pid.as_ref(), &bid)
-        .await?
-        .ok_or_else(|| DesktopError::NotFound(format!("bot `{bid}`")))?;
-    Ok((bid, pid, rec))
+    let mut rec = state.db.bots().get_bot(pid.as_ref(), &bid).await?;
+    // A global Bot is found from any Project it works in.
+    if rec.is_none() && pid.is_some() {
+        rec = state.db.bots().get_bot(None, &bid).await?;
+    }
+    let rec = rec.ok_or_else(|| DesktopError::NotFound(format!("bot `{bid}`")))?;
+    Ok((bid, rec.scope_project_id.clone(), rec))
 }
 
 pub async fn bot_read_workspace_impl(
@@ -1607,16 +1624,6 @@ pub async fn bot_save_workspace_impl(
         agents_md,
     )
     .await
-}
-
-/// Resolves the on-disk config root for a (possibly unregistered) project.
-async fn project_paths_for(state: &DesktopHostState, proj_id: &ProjectId) -> Result<ProjectPaths> {
-    if let Some(proj) = state.db.projects().get_project(proj_id).await? {
-        if let Some(repo) = proj.repo_path {
-            return Ok(ProjectPaths::for_repo(repo));
-        }
-    }
-    Ok(ProjectPaths::for_cloud(&state.paths, proj_id)?)
 }
 
 /// Inserts a best-effort `audit_logs` row (failures are logged, never fatal).
@@ -1693,20 +1700,26 @@ pub async fn bot_save_workspace_as(
     agents_md: String,
 ) -> Result<BotSaveResponse> {
     let bid = bot_id.parse::<BotId>()?;
-    let pid = project_id
+    let requested_project = project_id
         .as_deref()
+        .filter(|p| !p.trim().is_empty())
         .map(str::parse::<ProjectId>)
         .transpose()?;
     let slug = bid.as_str().strip_prefix("bot_").unwrap_or(bid.as_str());
 
-    let bot_dir = match &pid {
-        Some(proj_id) => {
-            project_paths_for(state, proj_id)
-                .await?
-                .bot_workspace(slug)?
-                .root
-        }
-        None => state.paths.bot_dir(slug)?,
+    // Bots are global (`<home>/bots/<slug>`) and attached to Projects. Only a Bot that already
+    // belongs to the given Project (an older or repository-backed layout) is saved in place.
+    let scoped = match &requested_project {
+        Some(proj_id) => state.db.bots().get_bot(Some(proj_id), &bid).await?,
+        None => None,
+    };
+    let pid = scoped.as_ref().and_then(|r| r.scope_project_id.clone());
+    let bot_dir = match scoped {
+        Some(rec) => PathBuf::from(rec.workspace_path),
+        None => match state.db.bots().get_bot(None, &bid).await? {
+            Some(rec) => PathBuf::from(rec.workspace_path),
+            None => state.paths.bot_dir(slug)?,
+        },
     };
 
     let mut normalized_manifest = manifest;
@@ -1747,7 +1760,7 @@ pub async fn bot_save_workspace_as(
     state.world_hub.upsert_bot(WorldBot {
         id: bid.clone(),
         node_id: state.world_hub.local_node_id().clone(),
-        project_id: pid,
+        project_id: pid.clone(),
         name: normalized_manifest.name,
         role: normalized_manifest.role,
         state: if trusted {
@@ -1760,12 +1773,28 @@ pub async fn bot_save_workspace_as(
         project_ids: Vec::new(),
     });
 
+    // A global Bot saved from a Project is attached to it (`project.toml` `bots`).
+    let mut project_pending = false;
+    if let (Some(project), None) = (&requested_project, &pid) {
+        let attached = state
+            .db
+            .projects()
+            .get_project(project)
+            .await?
+            .is_some_and(|p| p.manifest.has_bot(&bid));
+        if !attached {
+            let saved = project_set_bot_attached_as(state, caller, project, &bid, true).await?;
+            project_pending = saved.pending_config_trust;
+        }
+    }
+
+    let pending = !trusted || project_pending;
     Ok(BotSaveResponse {
         bot_id: bid,
         sha256,
         workspace_path: ws_paths.root.to_string_lossy().into_owned(),
-        pending_config_trust: !trusted,
-        pending_reason: (!trusted)
+        pending_config_trust: pending,
+        pending_reason: pending
             .then(|| config_save_approval_reason(state, caller))
             .flatten(),
     })
@@ -1818,6 +1847,7 @@ pub async fn project_save_manifest_as(
         Some(repo) => ProjectPaths::for_repo(repo),
         None => ProjectPaths::for_cloud(&state.paths, &manifest.project_id)?,
     };
+    let manifest = validate_project_bots(state, manifest).await?;
 
     project_paths.init_project_workspace(&manifest).await?;
     let project_toml = project_paths.project_toml();
@@ -1866,6 +1896,111 @@ pub async fn project_save_manifest_as(
             .then(|| config_save_approval_reason(state, caller))
             .flatten(),
     })
+}
+
+/// Checks the `bots` of a Project manifest: each one is a Bot of this node, global or belonging
+/// to this Project. Drops repeats, keeping the first.
+async fn validate_project_bots(
+    state: &DesktopHostState,
+    mut manifest: ProjectManifest,
+) -> Result<ProjectManifest> {
+    let mut seen = Vec::new();
+    for bot in std::mem::take(&mut manifest.bots) {
+        if seen.contains(&bot) {
+            continue;
+        }
+        let bots = state.db.bots();
+        let known = bots.get_bot(None, &bot).await?.is_some()
+            || bots
+                .get_bot(Some(&manifest.project_id), &bot)
+                .await?
+                .is_some();
+        if !known {
+            return Err(DesktopError::InvalidArgument(format!(
+                "project `{}` lists Bot `{bot}`, which does not exist on this node",
+                manifest.project_id
+            )));
+        }
+        seen.push(bot);
+    }
+    manifest.bots = seen;
+    Ok(manifest)
+}
+
+/// Attaches a global Bot to a Project (`attached = true`) or detaches it, by saving the
+/// Project's `project.toml` with the changed `bots` on behalf of `caller` (same trust rules as
+/// [`project_save_manifest_as`]). Refused while the Project's `project.toml` waits for approval,
+/// so the unreviewed file is never trusted along the way.
+pub async fn project_set_bot_attached_as(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    project_id: &ProjectId,
+    bot_id: &BotId,
+    attached: bool,
+) -> Result<ProjectSaveResponse> {
+    let view = project_read_manifest_impl(state, project_id.as_str().to_owned())
+        .await?
+        .ok_or_else(|| DesktopError::NotFound(format!("project `{project_id}`")))?;
+    if view.pending_config_trust {
+        return Err(DesktopError::InvalidArgument(format!(
+            "project `{project_id}` has a project.toml that waits for your approval. Approve or \
+             reject it first, then change its Bots."
+        )));
+    }
+    let mut manifest = view.manifest;
+    if attached {
+        if !manifest.has_bot(bot_id) {
+            manifest.bots.push(bot_id.clone());
+        }
+    } else {
+        manifest.bots.retain(|b| b != bot_id);
+    }
+    project_save_manifest_as(state, caller, view.repo_path, manifest).await
+}
+
+/// The manifest of a `project_save_manifest` call. An editor that does not know `bots` (it
+/// sends no `bots` field) keeps the Project's current Bots instead of detaching them all.
+pub async fn project_manifest_from_ipc(
+    state: &DesktopHostState,
+    raw: serde_json::Value,
+) -> Result<ProjectManifest> {
+    let has_bots = raw.get("bots").is_some_and(|b| !b.is_null());
+    let mut manifest: ProjectManifest = serde_json::from_value(raw)
+        .map_err(|e| DesktopError::InvalidArgument(format!("invalid project manifest: {e}")))?;
+    if !has_bots {
+        if let Some(existing) = state
+            .db
+            .projects()
+            .get_project(&manifest.project_id)
+            .await?
+        {
+            manifest.bots = existing.manifest.bots;
+        }
+    }
+    Ok(manifest)
+}
+
+/// Every Bot of this node, global or Project-scoped, with the Projects it works in.
+pub async fn bot_list_all_impl(state: &DesktopHostState) -> Result<Vec<BotListItem>> {
+    let mut out = Vec::new();
+    for rec in state.db.bots().list_all_bots().await? {
+        let project_ids = state
+            .world_hub
+            .bot(rec.scope_project_id.as_ref(), &rec.bot_id)
+            .map(|b| b.project_ids)
+            .unwrap_or_else(|| rec.scope_project_id.iter().cloned().collect());
+        out.push(BotListItem {
+            bot_id: rec.bot_id,
+            name: rec.manifest.name,
+            role: rec.manifest.role,
+            scope_project_id: rec.scope_project_id,
+            project_ids,
+            workspace_path: rec.workspace_path,
+            pending_config_trust: rec.trust_status != StoredTrustStatus::Trusted,
+            paused: rec.paused,
+        });
+    }
+    Ok(out)
 }
 
 /// Reads a Project's `project.toml` (falling back to the manifest stored in SQLite when the
@@ -3194,19 +3329,74 @@ pub async fn project_read_manifest(
     project_read_manifest_impl(state.inner(), project_id).await
 }
 
+/// Saves a Project's `project.toml`, including `bots` (the global Bots attached to it; each must
+/// exist). A manifest without a `bots` field keeps the Project's current Bots.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn project_save_manifest(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
     repo_path: Option<String>,
-    manifest: ProjectManifest,
+    manifest: serde_json::Value,
 ) -> Result<ProjectSaveResponse> {
     let caller = classify_ipc_caller(state.inner(), window.label());
+    let manifest = project_manifest_from_ipc(state.inner(), manifest).await?;
     let resp = project_save_manifest_as(state.inner(), &caller, repo_path, manifest).await?;
     if resp.pending_config_trust {
         surface_pending_config_trust(window.app_handle());
     }
     Ok(resp)
+}
+
+/// Attaches a global Bot to a Project (adds it to `project.toml` `bots`).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn project_attach_bot(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    project_id: String,
+    bot_id: String,
+) -> Result<ProjectSaveResponse> {
+    project_set_bot_attached(window, state, project_id, bot_id, true).await
+}
+
+/// Detaches a Bot from a Project (removes it from `project.toml` `bots`). The Bot itself and
+/// its other Projects stay.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn project_detach_bot(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    project_id: String,
+    bot_id: String,
+) -> Result<ProjectSaveResponse> {
+    project_set_bot_attached(window, state, project_id, bot_id, false).await
+}
+
+async fn project_set_bot_attached(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    project_id: String,
+    bot_id: String,
+    attached: bool,
+) -> Result<ProjectSaveResponse> {
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    let resp = project_set_bot_attached_as(
+        state.inner(),
+        &caller,
+        &project_id.parse::<ProjectId>()?,
+        &bot_id.parse::<BotId>()?,
+        attached,
+    )
+    .await?;
+    if resp.pending_config_trust {
+        surface_pending_config_trust(window.app_handle());
+    }
+    Ok(resp)
+}
+
+/// Every Bot of this node with the Projects it is attached to (for pickers such as "Create
+/// project"). The World snapshot carries the same `project_ids` per Bot.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bot_list_all(state: State<'_, DesktopHostState>) -> Result<Vec<BotListItem>> {
+    bot_list_all_impl(state.inner()).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
