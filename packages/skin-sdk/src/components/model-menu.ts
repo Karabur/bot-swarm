@@ -9,24 +9,37 @@ import { clearElement, el, svgEl } from "../utils/dom.js";
 /**
  * The model selector of the chat composer: a small indicator (provider, model, reasoning level)
  * and the popover it opens. The popover has a rail of providers, a model search, the provider's
- * models and the reasoning levels of the chosen model.
+ * models and, below the list, one row with the reasoning levels of the chosen model.
  *
  * `ModelMenu` owns the popover element. The chat pane keeps that element outside the part it
  * builds again on every World update, so the search field keeps its text and its focus while a
  * Bot answers.
  */
 
+/** Short names, for the indicator and the row of levels. */
 const EFFORT_LABELS: Record<ReasoningEffort, string> = {
+  low: "Low",
+  medium: "Med",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+};
+/** Full names, for tooltips and screen readers. */
+const EFFORT_NAMES: Record<ReasoningEffort, string> = {
   low: "Low",
   medium: "Medium",
   high: "High",
-  xhigh: "Extra High",
+  xhigh: "Extra high",
   max: "Max",
 };
 const ALL_EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 
 export function effortLabel(effort: ReasoningEffort): string {
   return EFFORT_LABELS[effort] ?? effort;
+}
+
+export function effortName(effort: ReasoningEffort): string {
+  return EFFORT_NAMES[effort] ?? effort;
 }
 
 /** What the user chose in the popover. `null` means the provider's own default. */
@@ -103,11 +116,12 @@ export function modelIndicatorParts(options: BotModelOptions): {
   }
   const effort = options.effort ? effortLabel(options.effort) : null;
   const full = options.model ? (listed?.label ?? options.model) : `${providerLabel} default`;
+  const effortText = options.effort ? `, effort ${effortName(options.effort).toLowerCase()}` : "";
   return {
     providerId: options.provider,
     model,
     effort,
-    title: `Model: ${full}${effort ? `, reasoning ${effort}` : ""}. Click to change.`,
+    title: `Model: ${full}${effortText}. Click to change.`,
   };
 }
 
@@ -161,7 +175,7 @@ export const MODEL_MENU_CSS = `
   z-index: 20;
   right: 8px;
   bottom: 8px;
-  width: 500px;
+  width: 440px;
   max-width: calc(100% - 16px);
   /* One height for every provider, so the popover does not jump between them. */
   height: 300px;
@@ -228,26 +242,63 @@ export const MODEL_MENU_CSS = `
 }
 .bs-model-search:focus { border-color: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.6); }
 .bs-model-search::placeholder { color: var(--bs-text-muted, #8b95a7); }
-.bs-model-list,
-.bs-model-efforts {
+.bs-model-list {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 1px;
   padding: 4px 6px 8px;
   overflow-y: auto;
 }
-.bs-model-list { flex: 1; min-height: 0; }
+.bs-model-empty {
+  padding: 6px 8px;
+  color: var(--bs-text-muted, #8b95a7);
+  font-size: 12px;
+}
+/* The reasoning levels: one row below the model list. */
 .bs-model-efforts {
   flex: none;
-  width: 136px;
-  padding-top: 8px;
-  border-left: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px 7px 14px;
+  border-top: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
 }
 .bs-model-efforts-title {
-  padding: 2px 8px 6px;
+  flex: none;
   color: var(--bs-text-muted, #8b95a7);
-  font-size: 11px;
+  font-size: 12px;
 }
+.bs-model-effort-row {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+.bs-model-effort {
+  appearance: none;
+  height: 26px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--bs-text-muted, #8b95a7);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.bs-model-effort:hover:not(:disabled) { color: var(--bs-text, #eceff4); }
+.bs-model-effort[aria-pressed="true"] {
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.1);
+  color: var(--bs-text, #eceff4);
+}
+.bs-model-effort:disabled { opacity: 0.5; cursor: default; }
 .bs-model-row {
   appearance: none;
   display: flex;
@@ -302,9 +353,6 @@ export const MODEL_MENU_CSS = `
 }
 .bs-model-note[data-kind="error"] { color: var(--bs-danger, #f05a5a); }
 .bs-model-note[data-kind="warning"] { color: var(--bs-warning, #f5a623); }
-@media (max-width: 520px) {
-  .bs-model-efforts { width: 112px; }
-}
 `;
 
 export interface ModelMenuHost {
@@ -355,7 +403,7 @@ export class ModelMenu {
     });
     this.efforts = el("div", {
       className: "bs-model-efforts",
-      attrs: { role: "group", "aria-label": "Reasoning" },
+      attrs: { role: "group", "aria-label": "Effort" },
     });
     this.noteEl = el("div", { className: "bs-model-note", attrs: { role: "status" } });
     this.element = el(
@@ -371,8 +419,12 @@ export class ModelMenu {
       },
       [
         this.rail,
-        el("div", { className: "bs-model-main" }, [this.search, this.list, this.noteEl]),
-        this.efforts,
+        el("div", { className: "bs-model-main" }, [
+          this.search,
+          this.list,
+          this.noteEl,
+          this.efforts,
+        ]),
       ],
     );
 
@@ -550,7 +602,7 @@ export class ModelMenu {
     }
     if (this.rows.length === 0) {
       this.list.appendChild(
-        el("div", { className: "bs-model-efforts-title", text: "No model matches." }),
+        el("div", { className: "bs-model-empty", text: "No model matches." }),
       );
     }
     if (this.active >= this.rows.length) this.active = Math.max(0, this.rows.length - 1);
@@ -566,38 +618,34 @@ export class ModelMenu {
         : [];
     this.efforts.hidden = levels.length === 0;
     if (!provider || !options || levels.length === 0) return;
-    this.efforts.appendChild(el("div", { className: "bs-model-efforts-title", text: "Reasoning" }));
+    this.efforts.appendChild(el("span", { className: "bs-model-efforts-title", text: "Effort" }));
+    const row = el("div", { className: "bs-model-effort-row" });
     const current = options.effort ?? null;
-    const addRow = (effort: ReasoningEffort | null, label: string): void => {
-      const checked = current === effort;
-      this.efforts.appendChild(
-        el(
-          "button",
-          {
-            className: "bs-model-row",
-            attrs: {
-              type: "button",
-              "aria-pressed": String(checked),
-              "data-effort": effort ?? "",
-              ...(effort === null ? { "data-muted": "true" } : {}),
-              ...(this.busy ? { disabled: "disabled" } : {}),
-            },
-            onClick: () =>
-              this.host.pick({
-                provider: provider.id,
-                model: options.model ?? null,
-                effort,
-              }),
+    const add = (effort: ReasoningEffort | null, label: string, name: string): void => {
+      row.appendChild(
+        el("button", {
+          className: "bs-model-effort",
+          text: label,
+          attrs: {
+            type: "button",
+            title: name,
+            "aria-label": name,
+            "aria-pressed": String(current === effort),
+            "data-effort": effort ?? "",
+            ...(this.busy ? { disabled: "disabled" } : {}),
           },
-          [
-            el("span", { className: "bs-model-row-label", text: label }),
-            el("span", { className: "bs-model-check", text: checked ? "✓" : "" }),
-          ],
-        ),
+          onClick: () =>
+            this.host.pick({
+              provider: provider.id,
+              model: options.model ?? null,
+              effort,
+            }),
+        }),
       );
     };
-    addRow(null, "Default");
-    for (const level of levels) addRow(level, effortLabel(level));
+    add(null, "Default", `${provider.label} default effort`);
+    for (const level of levels) add(level, effortLabel(level), `${effortName(level)} effort`);
+    this.efforts.appendChild(row);
   }
 
   private renderNote(): void {

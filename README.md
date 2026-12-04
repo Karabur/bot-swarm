@@ -102,7 +102,7 @@ To change them:
 2. Click the model indicator at the bottom of the composer.
 3. Select a provider in the left rail. A provider whose CLI is not installed shows no usable models.
 4. Select a model. If the model is not in the list, type its name in **Search models…** and select **Use “name”**.
-5. Select a level in **Reasoning** (Low, Medium, High, Extra High or Max). **Default** lets the CLI decide.
+5. Select a level in the **Effort** row below the list (Low, Med, High, XHigh or Max). **Default** lets the CLI decide.
 
 The choice is saved in the Bot's `bot.toml` and applies to the next turn of every session of that Bot:
 

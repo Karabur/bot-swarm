@@ -111,11 +111,11 @@ describe("<bs-chat-pane> model indicator and selector", () => {
   const rowTexts = (chat: BsChatPane) =>
     modelRows(chat).map((r) => r.querySelector(".bs-model-row-label")!.textContent);
   const effortRows = (chat: BsChatPane) =>
-    Array.from(menu(chat).querySelectorAll<HTMLButtonElement>(".bs-model-efforts .bs-model-row"));
+    Array.from(menu(chat).querySelectorAll<HTMLButtonElement>(".bs-model-efforts .bs-model-effort"));
   const checked = (rows: HTMLButtonElement[]) =>
     rows
       .filter((r) => r.getAttribute("aria-pressed") === "true")
-      .map((r) => r.querySelector(".bs-model-row-label")!.textContent);
+      .map((r) => (r.querySelector(".bs-model-row-label") ?? r).textContent);
   const setCalls = () => transport.calls.filter((c) => c.cmd === "bot_set_model").map((c) => c.args);
   const type = (chat: BsChatPane, text: string) => {
     search(chat).value = text;
@@ -152,8 +152,9 @@ describe("<bs-chat-pane> model indicator and selector", () => {
       "gpt-7-preview",
     );
     expect(indicator(chat)!.querySelector(".bs-model-indicator-effort")!.textContent).toBe(
-      "Extra High",
+      "XHigh",
     );
+    expect(indicator(chat)!.getAttribute("aria-label")).toContain("effort extra high");
   });
 
   it("shows no indicator when the host gives nothing, on an error, and in a group chat", async () => {
@@ -179,7 +180,7 @@ describe("<bs-chat-pane> model indicator and selector", () => {
     expect(indicator(chat)).toBeNull();
   });
 
-  it("opens a popover with providers, models and reasoning levels", async () => {
+  it("opens a popover with providers, models and, below the list, the reasoning levels", async () => {
     const chat = await mount();
     indicator(chat)!.click();
     expect(menu(chat).hidden).toBe(false);
@@ -200,8 +201,22 @@ describe("<bs-chat-pane> model indicator and selector", () => {
     expect(checked(modelRows(chat))).toEqual(["Claude Fable 5.2"]);
     expect(modelRows(chat)[0].querySelector(".bs-model-key")!.textContent).toBe("⌘1");
 
-    expect(menu(chat).querySelector(".bs-model-efforts-title")!.textContent).toBe("Reasoning");
+    // The levels are one row below the model list, in the same column.
+    const bar = menu(chat).querySelector<HTMLElement>(".bs-model-efforts")!;
+    const list = menu(chat).querySelector<HTMLElement>(".bs-model-list")!;
+    expect(bar.parentElement).toBe(list.parentElement);
+    expect(list.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(bar.querySelector(".bs-model-efforts-title")!.textContent).toBe("Effort");
     expect(effortRows(chat).map((r) => r.dataset.effort)).toEqual(["", ...ALL]);
+    expect(effortRows(chat).map((r) => r.textContent)).toEqual([
+      "Default",
+      "Low",
+      "Med",
+      "High",
+      "XHigh",
+      "Max",
+    ]);
+    expect(effortRows(chat)[4].getAttribute("aria-label")).toBe("Extra high effort");
     expect(checked(effortRows(chat))).toEqual(["High"]);
     // No selectors for access, fast mode or ultracode.
     expect(menu(chat).textContent).not.toMatch(/access|fast|ultracode/i);
@@ -251,7 +266,7 @@ describe("<bs-chat-pane> model indicator and selector", () => {
     const chat = await mount();
     indicator(chat)!.click();
     menu(chat).querySelector<HTMLElement>('[data-model-provider="agy"]')!.click();
-    // Nothing of the other provider is chosen yet, so there is no reasoning column.
+    // Nothing of the other provider is chosen yet, so there is no row of levels.
     expect(checked(modelRows(chat))).toEqual([]);
     expect(menu(chat).querySelector<HTMLElement>(".bs-model-efforts")!.hidden).toBe(true);
 
@@ -262,7 +277,7 @@ describe("<bs-chat-pane> model indicator and selector", () => {
     expect(setCalls()[0]).toMatchObject({ provider: "agy", model: "gemini-4-carbon", effort: null });
     expect(effortRows(chat).map((r) => r.dataset.effort)).toEqual(["", "low", "medium", "high"]);
 
-    // A model without levels has no reasoning column.
+    // A model without levels has no row of levels.
     modelRows(chat)
       .find((r) => r.dataset.modelId === "gemini-pro-orchestrator")!
       .click();
