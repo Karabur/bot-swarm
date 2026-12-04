@@ -1529,12 +1529,24 @@ async fn core_mcp_backend_maps_tools_onto_core_services() -> Result<()> {
             &principal,
             call(
                 tool,
-                serde_json::json!({ "channel_id": "general", "body": "x" }),
+                serde_json::json!({ "channel_id": "dm:general", "body": "x" }),
             ),
         )
         .await?;
         assert!(res.is_error, "{tool} on an ownerless channel: {res:?}");
     }
+    // A bare topic outside any Project means the global topic (F3).
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        &principal,
+        call(
+            "group_chat.read",
+            serde_json::json!({ "channel_id": "general" }),
+        ),
+    )
+    .await?;
+    assert!(format!("{res:?}").contains("hello team"), "{res:?}");
 
     // A Project Bot is a member of its Project's channels only, not of `global:*`.
     let project = ProjectId::new("proj_f14");

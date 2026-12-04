@@ -301,6 +301,38 @@ impl ContextConnector for LocalDirConnector {
         })
     }
 
+    fn delete_note<'a>(
+        &'a self,
+        rel_path: &'a str,
+    ) -> ContextBoxFuture<'a, Result<String, ContextError>> {
+        Box::pin(async move {
+            if !self.writable {
+                return Err(ContextError::NotWritable(self.mount_id.clone()));
+            }
+            let this = self.clone();
+            let rel_owned = self.strip_uri_prefix(rel_path).to_owned();
+            tokio::task::spawn_blocking(move || {
+                // Same containment checks as a write: no `..`, no absolute path, and every
+                // existing ancestor resolves inside the mount (no symlinked folder).
+                let (target, rel) =
+                    resolve_writable_contained_path(&this.canonical_root, &rel_owned)?;
+                let meta = fs::symlink_metadata(&target)?;
+                if meta.is_dir() {
+                    return Err(ContextError::InvalidArgument(format!(
+                        "`{rel_owned}` is a folder; only note files can be deleted"
+                    )));
+                }
+                if this.is_ignored_rel(&rel) {
+                    return Err(ContextError::PathTraversalDenied { path: rel_owned });
+                }
+                // A symbolic link is removed itself; its target is never touched.
+                fs::remove_file(&target)?;
+                Ok(this.format_uri(&rel))
+            })
+            .await?
+        })
+    }
+
     fn sync_cache_mirror<'a>(
         &'a self,
         _cache_dir: &'a Path,
@@ -544,6 +576,59 @@ mod tests {
             ));
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_note_stays_inside_a_writable_mount() -> Result<()> {
+        let root_dir = TempDir::new()?;
+        let outside_dir = TempDir::new()?;
+        let outside = outside_dir.path().join("keep.md");
+        std::fs::write(&outside, "keep")?;
+        let conn = LocalDirConnector::new("notes", root_dir.path(), None, true)?;
+        conn.write_note("a/b.md", "x").await?;
+        assert_eq!(conn.delete_note("a/b.md").await?, "local://notes/a/b.md");
+        assert!(!root_dir.path().join("a/b.md").exists());
+        conn.write_note("c.md", "x").await?;
+        conn.delete_note("local://notes/c.md").await?;
+        assert!(!root_dir.path().join("c.md").exists());
+
+        // Missing files, folders and paths that leave the mount are refused.
+        assert!(matches!(
+            conn.delete_note("a/b.md").await,
+            Err(ContextError::Io(_))
+        ));
+        assert!(matches!(
+            conn.delete_note("a").await,
+            Err(ContextError::InvalidArgument(_))
+        ));
+        for bad in ["../keep.md", "/etc/hosts", ""] {
+            assert!(conn.delete_note(bad).await.is_err(), "{bad}");
+        }
+        #[cfg(unix)]
+        {
+            // A symlinked folder is not entered, and a link to a file outside is refused.
+            std::os::unix::fs::symlink(outside_dir.path(), root_dir.path().join("out"))?;
+            assert!(matches!(
+                conn.delete_note("out/keep.md").await,
+                Err(ContextError::PathTraversalDenied { .. })
+            ));
+            std::os::unix::fs::symlink(&outside, root_dir.path().join("link.md"))?;
+            assert!(matches!(
+                conn.delete_note("link.md").await,
+                Err(ContextError::PathTraversalDenied { .. })
+            ));
+            assert!(outside.exists());
+        }
+
+        // A read-only mount refuses deletes.
+        let read_only = LocalDirConnector::new("repo", root_dir.path(), None, false)?;
+        std::fs::write(root_dir.path().join("r.md"), "x")?;
+        assert!(matches!(
+            read_only.delete_note("r.md").await,
+            Err(ContextError::NotWritable(_))
+        ));
+        assert!(root_dir.path().join("r.md").exists());
         Ok(())
     }
 }

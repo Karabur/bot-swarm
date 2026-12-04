@@ -38,8 +38,11 @@ The fixes below close the findings of the third design review (review-3). Each c
 - Supply-chain checks: `deny.toml` for `cargo-deny` (licenses, advisories, duplicate versions, sources), a CI workflow that runs `cargo deny check` and `npm audit --audit-level=high` on dependency changes and every day, and Dependabot for Cargo, npm and GitHub Actions (OPS).
 - Release workflow (`.github/workflows/release.yml`): a `v*` tag builds the macOS app and the Linux headless daemon and attaches them to a draft GitHub release. It signs and notarizes the app only when the Apple secrets exist; otherwise the app keeps an ad-hoc signature and the run warns (OPS).
 - Linux packaging: a hardened systemd unit (`packaging/linux/bot-swarm.service`), a `sysusers.d` file for the `botswarm` user, and install steps, including unattended unseal with `systemd-creds` (OPS).
+- Bot MCP tools: `group_chat.list_channels`, `session.get`, `memory.delete`, `context.list`, `context.delete`, `workflow.get`, `workflow.delete`, `workflow.run_status`, `package.list` and `access.request_list`. Each tool reaches only the caller's own Bot, Project and session. `group_chat.post` takes an optional `reply_to_msg_id`, and `swarm.environment_info` returns `default_channel_id`.
 
 ### Changed
+
+- Bot MCP tools: a short channel topic, such as `workspace`, resolves to `proj:<caller's project>:<topic>`. `context.read` uses the one local mount that has the path when no `mount_id` is given. `workflow.define` detects YAML or TOML and reports both parser errors. `session.cancel` on an ended session returns `cancelled: false` and the state. The tool descriptions now document the workflow spec, packages, access-request extensions, memory importance and subagent depth.
 
 - Test tooling: `vitest` 3 to 4.1, `happy-dom` 17 to 21, and `vite` 7 pinned. The old versions had critical advisories (`happy-dom` VM escape, `tinypool` prototype pollution) (OPS).
 - CI on Linux now lints and tests `bs-runtime` and `bs-security` too, with `bwrap`. A new `linux-desktop` job builds and tests `bs-desktop` and `bs-mobile` against WebKitGTK; it does not block yet. The plan no longer reads as if the Linux desktop shipped (OPS).

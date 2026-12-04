@@ -41,8 +41,8 @@ use bs_core::{
     SshTransport, SyncStats,
 };
 use bs_mcp::{
-    CallToolResult, ContextListMountsParams, ContextReadParams, ContextSearchParams,
-    McpSessionPrincipal, WriteProjectNoteParams,
+    CallToolResult, ContextDeleteParams, ContextListMountsParams, ContextListParams,
+    ContextReadParams, ContextSearchParams, McpSessionPrincipal, WriteProjectNoteParams,
 };
 use bs_proto::{ContextMountSpec, PolicyCheckContext, PolicyGate, ProjectId, SessionId};
 use bs_storage::{
@@ -122,6 +122,13 @@ pub struct ContextReadOutcome {
     pub start_line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_line: Option<usize>,
+}
+
+/// The items of one folder, as `context.list` returns them.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextListOutcome {
+    pub mount_id: String,
+    pub items: Vec<ContextItemMeta>,
 }
 
 /// Process-wide state: the manager, what is registered, and the transports.
@@ -439,27 +446,17 @@ impl ProjectContext {
                     .manager
                     .list_mounts(caller, &project)
                     .map_err(|e| e.to_string())?;
-                let mount = match mount_id {
-                    Some(id) => id.to_owned(),
-                    None => infer_mount(path, &mounts).ok_or_else(|| {
-                        format!(
-                            "give `mount_id` for `{path}` (one of: {})",
-                            mounts
-                                .iter()
-                                .map(|m| m.mount_id.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    })?,
+                let project = &project;
+                let read = |mount: String| async move {
+                    service
+                        .manager
+                        .read_item(caller, project, &mount, path)
+                        .await
                 };
-                let item: ContextItemContent = service
-                    .manager
-                    .read_item(caller, &project, &mount, path)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok((mount, item))
+                pick_mount(path, mount_id, &mounts, read).await
             })
             .await?;
+        let item: ContextItemContent = item;
         let scrubber = self.scrubber();
         let content = scrubber.scrub_str(&item.content);
         let total_lines = content.lines().count();
@@ -490,6 +487,93 @@ impl ProjectContext {
             start_line: start,
             end_line: end,
         })
+    }
+
+    /// Lists a folder of a mount. `path` is a folder relative to the mount or an item URI;
+    /// `None` or empty lists the mount root. The mount is chosen as for [`Self::read`].
+    pub async fn list(
+        &self,
+        caller: &PolicyCheckContext,
+        path: Option<&str>,
+        mount_id: Option<&str>,
+    ) -> Result<ContextListOutcome, String> {
+        let shared = &self.shared;
+        let service = self.service();
+        let path = path.map(str::trim).unwrap_or_default();
+        let (mount, items) = self
+            .run(caller, async {
+                let project = Self::project_of(caller)?;
+                service.ensure_project(shared, &project).await?;
+                let mounts = service
+                    .manager
+                    .list_mounts(caller, &project)
+                    .map_err(|e| e.to_string())?;
+                let project = &project;
+                let list = |mount: String| async move {
+                    let sub = strip_item_uri(path, &mount);
+                    let sub = (!sub.is_empty() && sub != "/").then_some(sub);
+                    service
+                        .manager
+                        .list_items(caller, project, &mount, sub)
+                        .await
+                };
+                if path.is_empty() || path == "/" {
+                    let mount = match mount_id {
+                        Some(id) => id.to_owned(),
+                        None if mounts.len() == 1 => mounts[0].mount_id.clone(),
+                        None => {
+                            return Err(format!(
+                                "give `mount_id` to list a mount root (one of: {})",
+                                mount_list(&mounts)
+                            ))
+                        }
+                    };
+                    let items = list(mount.clone()).await.map_err(|e| e.to_string())?;
+                    return Ok((mount, items));
+                }
+                pick_mount(path, mount_id, &mounts, list).await
+            })
+            .await?;
+        let scrubber = self.scrubber();
+        Ok(ContextListOutcome {
+            mount_id: mount,
+            items: items
+                .into_iter()
+                .map(|item| ContextItemMeta {
+                    uri: scrubber.scrub_str(&item.uri),
+                    name: scrubber.scrub_str(&item.name),
+                    ..item
+                })
+                .collect(),
+        })
+    }
+
+    /// Deletes a Markdown note from the Project's shared `context/` folder (the only writable
+    /// mount), with the same checks as [`Self::write_project_note`]. Returns the note's URI.
+    pub async fn delete_project_note(
+        &self,
+        caller: &PolicyCheckContext,
+        relative_path: &str,
+    ) -> Result<String, String> {
+        let shared = &self.shared;
+        let service = self.service();
+        let uri = self
+            .run(caller, async {
+                let project = Self::project_of(caller)?;
+                service.ensure_project(shared, &project).await?;
+                service
+                    .manager
+                    .delete_project_note(caller, &project, relative_path)
+                    .await
+                    .map_err(|e| match e {
+                        ContextError::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            format!("no note `{relative_path}` in the project context")
+                        }
+                        other => other.to_string(),
+                    })
+            })
+            .await?;
+        Ok(self.scrubber().scrub_str(&uri))
     }
 
     /// Writes (or appends to) a Markdown note in the Project's shared `context/` folder.
@@ -544,6 +628,78 @@ impl ProjectContext {
             })
             .await?;
         Ok(self.scrubber().scrub_str(&uri))
+    }
+}
+
+/// Comma list of mount ids, for error texts.
+fn mount_list(mounts: &[ContextMountSummary]) -> String {
+    mounts
+        .iter()
+        .map(|m| m.mount_id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `path` without the `local://<mount>/` or `ssh://<mount>/` prefix of `mount`.
+fn strip_item_uri<'p>(path: &'p str, mount: &str) -> &'p str {
+    for scheme in ["local://", "ssh://"] {
+        if let Some(rest) = path
+            .strip_prefix(scheme)
+            .and_then(|rest| rest.strip_prefix(mount))
+        {
+            if rest.is_empty() {
+                return "";
+            }
+            if let Some(rel) = rest.strip_prefix('/') {
+                return rel;
+            }
+        }
+    }
+    path
+}
+
+/// Chooses the mount for `path` and runs `attempt` on it (F2). In order: the given
+/// `mount_id`; the mount named by an item URI; the only mount of the Project; else the one
+/// local mount (`local_dir`, which includes the notes mount) where `attempt` succeeds. Remote
+/// mounts are never probed. Two or more matching local mounts are refused as ambiguous.
+async fn pick_mount<T, F, Fut>(
+    path: &str,
+    mount_id: Option<&str>,
+    mounts: &[ContextMountSummary],
+    attempt: F,
+) -> Result<(String, T), String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, ContextError>>,
+{
+    let chosen = mount_id
+        .map(ToOwned::to_owned)
+        .or_else(|| infer_mount(path, mounts))
+        .or_else(|| (mounts.len() == 1).then(|| mounts[0].mount_id.clone()));
+    if let Some(mount) = chosen {
+        let value = attempt(mount.clone()).await.map_err(|e| e.to_string())?;
+        return Ok((mount, value));
+    }
+    let mut matches = Vec::new();
+    for mount in mounts.iter().filter(|m| m.kind == "local_dir") {
+        if let Ok(value) = attempt(mount.mount_id.clone()).await {
+            matches.push((mount.mount_id.clone(), value));
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(format!(
+            "`{path}` was not found in a local mount; give `mount_id` (one of: {})",
+            mount_list(mounts)
+        )),
+        _ => Err(format!(
+            "`{path}` exists in more than one mount ({}); give `mount_id`",
+            matches
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
     }
 }
 
@@ -647,6 +803,40 @@ pub(crate) async fn tool_read(
         .await
     {
         Ok(outcome) => tool_json(&outcome),
+        Err(err) => CallToolResult::error(err),
+    }
+}
+
+/// `context.list`.
+pub(crate) async fn tool_list(
+    shared: Arc<RuntimeShared>,
+    principal: &McpSessionPrincipal,
+    params: ContextListParams,
+) -> CallToolResult {
+    match ProjectContext::new(shared)
+        .list(
+            &principal.to_policy_context(),
+            params.path.as_deref(),
+            params.mount_id.as_deref(),
+        )
+        .await
+    {
+        Ok(outcome) => tool_json(&outcome),
+        Err(err) => CallToolResult::error(err),
+    }
+}
+
+/// `context.delete`.
+pub(crate) async fn tool_delete(
+    shared: Arc<RuntimeShared>,
+    principal: &McpSessionPrincipal,
+    params: ContextDeleteParams,
+) -> CallToolResult {
+    match ProjectContext::new(shared)
+        .delete_project_note(&principal.to_policy_context(), &params.relative_path)
+        .await
+    {
+        Ok(uri) => tool_json(&serde_json::json!({ "deleted": true, "uri": uri })),
         Err(err) => CallToolResult::error(err),
     }
 }

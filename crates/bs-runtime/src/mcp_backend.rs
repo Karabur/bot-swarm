@@ -7,19 +7,24 @@
 
 use crate::runtime::RuntimeShared;
 use bs_core::{
+    canonical_channel_id, global_channel_id, project_channel_id, project_workspace_channel_id,
     slug_from_bot_id, GroupChatPost, PostOptions, ProposedFileChange, SenderKind, SessionScheduler,
 };
 use bs_mcp::{
-    AppRequestChangeParams, BoxFuture, CallToolResult, ContextListMountsParams, ContextReadParams,
-    ContextSearchParams, CoreMcpBackend, GroupChatAckParams, GroupChatPostParams,
+    AppRequestChangeParams, BoxFuture, CallToolResult, ContextDeleteParams,
+    ContextListMountsParams, ContextListParams, ContextReadParams, ContextSearchParams,
+    CoreMcpBackend, GroupChatAckParams, GroupChatListChannelsParams, GroupChatPostParams,
     GroupChatReadParams, ListBotsParams, McpError, McpSessionPrincipal, McpToolDefinition,
-    MemoryAppendParams, MemorySearchParams, Result, SessionCancelParams, SessionListParams,
-    SessionSteerParams, SpawnTaskParams, SubagentCancelParams, SubagentSpawnParams,
-    SubagentStatusParams, WorkflowDefineParams, WorkflowListParams, WorkflowRunParams,
-    WriteProjectNoteParams,
+    MemoryAppendParams, MemoryDeleteParams, MemorySearchParams, PackageListParams, Result,
+    SessionCancelParams, SessionGetParams, SessionListParams, SessionSteerParams, SpawnTaskParams,
+    SubagentCancelParams, SubagentSpawnParams, SubagentStatusParams, WorkflowDefineParams,
+    WorkflowDeleteParams, WorkflowGetParams, WorkflowListParams, WorkflowRunParams,
+    WorkflowRunStatusParams, WriteProjectNoteParams,
 };
 use bs_proto::{HlcTimestamp, ProjectId, SessionState};
-use bs_storage::{append_memory_entry, search_memory, BotRecord, SessionRecord};
+use bs_storage::{
+    append_memory_entry, delete_memory_entry, search_memory, BotRecord, SessionRecord,
+};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -32,6 +37,12 @@ const DEFAULT_MEMORY_SEARCH_LIMIT: usize = 10;
 pub const TOOL_ACCESS_REQUEST: &str = "access.request";
 /// Tool: read the state of an earlier access request.
 pub const TOOL_ACCESS_STATUS: &str = "access.status";
+/// Tool: list the access requests of the calling Bot (or session).
+pub const TOOL_ACCESS_REQUEST_LIST: &str = "access.request_list";
+/// Most requests `access.request_list` returns.
+const MAX_ACCESS_REQUEST_LIST: usize = 200;
+/// Longest final output text that `session.get` returns.
+const MAX_SESSION_OUTPUT_CHARS: usize = 20_000;
 /// How long `access.request` waits for the user before it answers "pending".
 const ACCESS_REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(100);
 /// Pause between the tool's answer and the restart of the CLI, so that the agent's
@@ -65,6 +76,15 @@ struct AccessStatusArgs {
     request_id: String,
 }
 
+/// Arguments of `access.request_list`.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct AccessRequestListArgs {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
 fn access_tool_definitions() -> Vec<McpToolDefinition> {
     vec![
         McpToolDefinition {
@@ -75,7 +95,17 @@ fn access_tool_definitions() -> Vec<McpToolDefinition> {
                           handles (kind `extension`). The user decides in a window you cannot \
                           reach. The call waits up to 100 seconds. After a folder is granted \
                           you are restarted with the same conversation. Paths on the deny list \
-                          are never granted."
+                          are never granted.\n\
+                          Kind `extension` names the extension in `extension_id` and says in \
+                          `what` what you need, in that extension's terms; the user reads it \
+                          and decides. Extensions that accept requests: `bundled.sandbox.git` \
+                          (a change to the repository's git config), \
+                          `bundled.sandbox.toolchain` (toolchain needs such as caches or \
+                          registries), and every installed package of kind `sandbox-extension` \
+                          that is switched on (its package id; see `package.list`). An \
+                          approved request reaches the extension on your next turn. A request \
+                          that no active extension handles is denied. List your requests with \
+                          `access.request_list`."
                 .to_owned(),
             input_schema: json!({
                 "type": "object",
@@ -101,6 +131,21 @@ fn access_tool_definitions() -> Vec<McpToolDefinition> {
                 "type": "object",
                 "properties": { "request_id": { "type": "string" } },
                 "required": ["request_id"]
+            }),
+        },
+        McpToolDefinition {
+            name: TOOL_ACCESS_REQUEST_LIST.to_owned(),
+            description: "List your own access requests, newest first: the requests of your \
+                          Bot in this Project (or of this session, when it has no Bot), with \
+                          their status (`pending`, `approved`, `denied`, `expired`), the scope \
+                          of a grant, the summary the user saw and your reason."
+                .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["pending", "approved", "denied", "expired"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+                }
             }),
         },
     ]
@@ -193,6 +238,31 @@ fn channel_owner(channel_id: &str) -> std::result::Result<ChannelOwner, CallTool
     Err(fail(format!(
         "unknown channel `{channel_id}`: use `proj:<project_id>:<topic>` or `global:<topic>`"
     )))
+}
+
+/// The channel id meant by `raw` for a caller in `project` (F3), the same way the app maps
+/// short names: `workspace`, `group` and an empty id are the Project's default channel
+/// (`proj:<project>:workspace`); any other bare topic (`general`, `#design`) is that topic in
+/// the caller's Project, or `global:<topic>` for a session outside any Project. Full ids
+/// (`proj:…`, `global:…`) and ids with another namespace are returned unchanged, so the
+/// membership check sees them as written.
+fn resolve_channel_id(raw: &str, project: Option<&ProjectId>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(':') {
+        return trimmed.to_owned();
+    }
+    let canonical = canonical_channel_id(trimmed, project);
+    if canonical != trimmed {
+        return canonical;
+    }
+    let topic = trimmed.trim_start_matches('#');
+    if topic.is_empty() || topic.chars().any(char::is_whitespace) {
+        return trimmed.to_owned();
+    }
+    match project {
+        Some(project) => project_channel_id(project, topic),
+        None => global_channel_id(topic),
+    }
 }
 
 fn session_json(rec: &SessionRecord) -> Value {
@@ -313,6 +383,10 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                 "bot_id": principal.bot_id,
                 "session_id": principal.session_id,
                 "session_kind": principal.session_kind,
+                "default_channel_id": principal
+                    .project_id
+                    .as_ref()
+                    .map(project_workspace_channel_id),
             })))
         })
     }
@@ -364,8 +438,9 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         Box::pin(async move {
             done(
                 async {
-                    self.channel_membership(principal, &params.channel_id)
-                        .await?;
+                    let channel_id =
+                        resolve_channel_id(&params.channel_id, principal.project_id.as_ref());
+                    self.channel_membership(principal, &channel_id).await?;
                     let shared = self.shared()?;
                     let after = match params.after_hlc.as_deref() {
                         Some(raw) => Some(
@@ -388,7 +463,7 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                         Some(cursor) => {
                             let mut rows = repo
                                 .list_group_messages_since_hlc(
-                                    &params.channel_id,
+                                    &channel_id,
                                     Some(cursor),
                                     Some(limit + 1),
                                 )
@@ -400,7 +475,7 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                         }
                         None => {
                             let mut rows = repo
-                                .list_group_messages_tail(&params.channel_id, None, limit + 1)
+                                .list_group_messages_tail(&channel_id, None, limit + 1)
                                 .await
                                 .map_err(fail)?;
                             let has_older = rows.len() > limit;
@@ -431,7 +506,7 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                         })
                         .collect();
                     json_result(&json!({
-                        "channel_id": params.channel_id,
+                        "channel_id": channel_id,
                         "messages": messages,
                         "next_hlc": next_hlc,
                         "has_more": has_more,
@@ -450,26 +525,51 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         Box::pin(async move {
             done(
                 async {
-                    let project_id = self
-                        .channel_membership(principal, &params.channel_id)
-                        .await?;
+                    let channel_id =
+                        resolve_channel_id(&params.channel_id, principal.project_id.as_ref());
+                    let project_id = self.channel_membership(principal, &channel_id).await?;
                     let Some(bot_id) = &principal.bot_id else {
                         return Err(fail("only Bot sessions can post to group chat"));
                     };
-                    let router = self
-                        .shared()?
+                    let shared = self.shared()?;
+                    let reply_to_msg_id = match params
+                        .reply_to_msg_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                    {
+                        Some(id) => {
+                            // Only a message of the same channel (which the caller may read).
+                            let target = shared
+                                .db
+                                .group_chat()
+                                .get_group_message(id)
+                                .await
+                                .map_err(fail)?;
+                            match target {
+                                Some(msg) if msg.channel_id == channel_id => Some(msg.msg_id),
+                                _ => {
+                                    return Err(fail(format!(
+                                        "reply_to_msg_id `{id}` is not a message of `{channel_id}`"
+                                    )))
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    let router = shared
                         .group_chat()
                         .ok_or_else(|| fail("group chat is not running on this node"))?;
                     // The shared router path wakes mentioned Bots (`T3.3`).
                     let outcome = router
                         .post_message_with(
                             GroupChatPost {
-                                channel_id: params.channel_id.clone(),
+                                channel_id: channel_id.clone(),
                                 project_id,
                                 sender_kind: SenderKind::Bot,
                                 sender_id: bot_id.to_string(),
                                 body: params.body,
-                                reply_to_msg_id: None,
+                                reply_to_msg_id,
                             },
                             PostOptions {
                                 from_session: Some(principal.session_id.clone()),
@@ -479,6 +579,7 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                         .await
                         .map_err(fail)?;
                     json_result(&json!({
+                        "channel_id": outcome.message.channel_id,
                         "message_id": outcome.message.msg_id,
                         "hlc": outcome.message.hlc.to_string(),
                         "woken_bots": outcome.woken_bots,
@@ -500,8 +601,9 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         Box::pin(async move {
             done(
                 async {
-                    self.channel_membership(principal, &params.channel_id)
-                        .await?;
+                    let channel_id =
+                        resolve_channel_id(&params.channel_id, principal.project_id.as_ref());
+                    self.channel_membership(principal, &channel_id).await?;
                     let Some(bot_id) = &principal.bot_id else {
                         return Err(fail("only Bot sessions can acknowledge messages"));
                     };
@@ -511,7 +613,7 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                         .ok_or_else(|| fail("group chat is not running on this node"))?;
                     let emoji = params.emoji.unwrap_or_else(|| "👍".to_owned());
                     router
-                        .ack_no_reply(&params.channel_id, &params.message_id, bot_id, &emoji)
+                        .ack_no_reply(&channel_id, &params.message_id, bot_id, &emoji)
                         .await
                         .map_err(fail)?;
                     router.note_session_replied(&principal.session_id);
@@ -622,12 +724,33 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         Box::pin(async move {
             done(
                 async {
-                    self.owned_session(principal, &params.session_id).await?;
+                    let rec = self.owned_session(principal, &params.session_id).await?;
+                    // A session that already ended is not cancelled again (F1).
+                    if is_finished(rec.state) {
+                        return json_result(&json!({
+                            "cancelled": false,
+                            "session_id": params.session_id,
+                            "state": rec.state,
+                            "message": format!("the session had already ended ({})", rec.state.as_str()),
+                        }));
+                    }
                     self.scheduler()?
                         .cancel_session(&params.session_id)
                         .await
                         .map_err(fail)?;
-                    json_result(&json!({ "cancelled": true, "session_id": params.session_id }))
+                    let state = self
+                        .shared()?
+                        .db
+                        .sessions()
+                        .get_session(&params.session_id)
+                        .await
+                        .map_err(fail)?
+                        .map_or(SessionState::Cancelled, |r| r.state);
+                    json_result(&json!({
+                        "cancelled": true,
+                        "session_id": params.session_id,
+                        "state": state,
+                    }))
                 }
                 .await,
             )
@@ -882,6 +1005,126 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         })
     }
 
+    fn group_chat_list_channels<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        _params: GroupChatListChannelsParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { done(self.list_channels(principal).await) })
+    }
+
+    fn session_get<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: SessionGetParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { done(self.get_session(principal, params).await) })
+    }
+
+    fn memory_delete<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: MemoryDeleteParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async {
+                    // Only the caller's own Bot workspace.
+                    let bot = self.own_bot(principal).await?;
+                    let path =
+                        delete_memory_entry(&PathBuf::from(&bot.workspace_path), &params.entry)
+                            .await
+                            .map_err(fail)?;
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    json_result(&json!({ "deleted": true, "entry": file_name }))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn context_list<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: ContextListParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(match self.shared() {
+                Ok(shared) => {
+                    Ok(crate::project_context::tool_list(shared, principal, params).await)
+                }
+                Err(err) => Err(err),
+            })
+        })
+    }
+
+    fn context_delete<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: ContextDeleteParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(match self.shared() {
+                Ok(shared) => {
+                    Ok(crate::project_context::tool_delete(shared, principal, params).await)
+                }
+                Err(err) => Err(err),
+            })
+        })
+    }
+
+    fn workflow_get<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: WorkflowGetParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async { crate::workflow_tools::get(&self.shared()?, principal, params).await }
+                    .await,
+            )
+        })
+    }
+
+    fn workflow_delete<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: WorkflowDeleteParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async { crate::workflow_tools::delete(&self.shared()?, principal, params).await }
+                    .await,
+            )
+        })
+    }
+
+    fn workflow_run_status<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: WorkflowRunStatusParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(
+                async {
+                    crate::workflow_tools::run_status(&self.shared()?, principal, params).await
+                }
+                .await,
+            )
+        })
+    }
+
+    fn package_list<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: PackageListParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { done(self.list_packages().await) })
+    }
+
     fn extra_tools(&self) -> Vec<McpToolDefinition> {
         access_tool_definitions()
     }
@@ -904,6 +1147,9 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
             match name {
                 TOOL_ACCESS_REQUEST => done(self.access_request(principal, arguments).await),
                 TOOL_ACCESS_STATUS => done(self.access_status(principal, arguments).await),
+                TOOL_ACCESS_REQUEST_LIST => {
+                    done(self.access_request_list(principal, arguments).await)
+                }
                 other => {
                     let shared = match self.shared() {
                         Ok(shared) => shared,
@@ -928,6 +1174,167 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
 }
 
 impl CoreRuntimeMcpBackend {
+    /// `group_chat.list_channels`: the caller's Project channels (its default channel always,
+    /// others when they have messages) and, for members, the global channels with messages.
+    async fn list_channels(
+        &self,
+        principal: &McpSessionPrincipal,
+    ) -> std::result::Result<CallToolResult, CallToolResult> {
+        let shared = self.shared()?;
+        let default_channel = principal
+            .project_id
+            .as_ref()
+            .map(project_workspace_channel_id);
+        let global_member = match (&principal.project_id, &principal.bot_id) {
+            (None, _) => true,
+            (Some(_), Some(_)) => self.own_bot(principal).await?.scope_project_id.is_none(),
+            (Some(_), None) => false,
+        };
+        let mut channels: Vec<String> = default_channel.iter().cloned().collect();
+        for (channel_id, _) in shared.db.group_chat().list_channels().await.map_err(fail)? {
+            let visible = match channel_owner(&channel_id) {
+                Ok(ChannelOwner::Project(project)) => {
+                    principal.project_id.as_ref() == Some(&project)
+                }
+                Ok(ChannelOwner::Global) => global_member,
+                Err(_) => false,
+            };
+            if visible && !channels.contains(&channel_id) {
+                channels.push(channel_id);
+            }
+        }
+        let items: Vec<Value> = channels
+            .iter()
+            .map(|id| {
+                let topic = id.rsplit_once(':').map_or(id.as_str(), |(_, t)| t);
+                json!({
+                    "channel_id": id,
+                    "topic": topic,
+                    "scope": if id.starts_with("global:") { "global" } else { "project" },
+                    "default": Some(id) == default_channel.as_ref(),
+                })
+            })
+            .collect();
+        json_result(&json!({
+            "default_channel_id": default_channel,
+            "channels": items,
+        }))
+    }
+
+    /// `session.get`: state and final output of a session of the caller's own Bot.
+    async fn get_session(
+        &self,
+        principal: &McpSessionPrincipal,
+        params: SessionGetParams,
+    ) -> std::result::Result<CallToolResult, CallToolResult> {
+        let rec = self.owned_session(principal, &params.session_id).await?;
+        let shared = self.shared()?;
+        let last = shared
+            .db
+            .sessions()
+            .list_session_events_tail(&rec.session_id, &["assistant"], 1)
+            .await
+            .map_err(fail)?
+            .pop();
+        let scrubber = (shared.scrubber)();
+        let mut value = session_json(&rec);
+        if let Some(object) = value.as_object_mut() {
+            object.insert("created_at_ms".to_owned(), json!(rec.created_at_ms));
+            object.insert("finished".to_owned(), json!(is_finished(rec.state)));
+            if let Some(event) = last {
+                let text = event
+                    .payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let total = text.chars().count();
+                let clipped: String = text.chars().take(MAX_SESSION_OUTPUT_CHARS).collect();
+                object.insert("output".to_owned(), json!(scrubber.scrub_str(&clipped)));
+                object.insert(
+                    "output_truncated".to_owned(),
+                    json!(total > MAX_SESSION_OUTPUT_CHARS),
+                );
+                let summary = event
+                    .payload
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(|s| scrubber.scrub_str(s));
+                object.insert("summary".to_owned(), json!(summary));
+                object.insert("output_at_ms".to_owned(), json!(event.created_at_ms));
+            }
+        }
+        json_result(&value)
+    }
+
+    /// `package.list`: installed packages, without their paths.
+    async fn list_packages(&self) -> std::result::Result<CallToolResult, CallToolResult> {
+        let gate = self
+            .shared()?
+            .approval_gate()
+            .ok_or_else(|| fail("the approval gate is not running on this node"))?;
+        let overlay = gate.overlay().clone();
+        let packages = tokio::task::spawn_blocking(move || overlay.resolve_all())
+            .await
+            .map_err(fail)?
+            .map_err(fail)?;
+        let items: Vec<Value> = packages
+            .iter()
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "name": p.manifest.name,
+                    "description": p.manifest.description,
+                    "kind": p.manifest.kind,
+                    "version": p.manifest.version.to_string(),
+                    "layer": format!("{:?}", p.layer).to_lowercase(),
+                })
+            })
+            .collect();
+        json_result(&json!({ "packages": items }))
+    }
+
+    /// `access.request_list`: the caller's own requests (its Bot's in its Project, or its
+    /// session's when it has no Bot).
+    async fn access_request_list(
+        &self,
+        principal: &McpSessionPrincipal,
+        arguments: Value,
+    ) -> std::result::Result<CallToolResult, CallToolResult> {
+        let shared = self.shared()?;
+        let args: AccessRequestListArgs = parse_args(arguments)?;
+        let limit = args.limit.unwrap_or(50).clamp(1, MAX_ACCESS_REQUEST_LIST);
+        let rows = shared
+            .db
+            .access()
+            .list_requests_of(
+                principal.bot_id.as_ref().map(|b| b.as_str()),
+                principal.project_id.as_ref().map(|p| p.as_str()),
+                principal.session_id.as_str(),
+                args.status.as_deref(),
+                limit,
+            )
+            .await
+            .map_err(fail)?;
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                let request: Value = serde_json::from_str(&r.request_json).unwrap_or(Value::Null);
+                json!({
+                    "request_id": r.id,
+                    "session_id": r.session_id,
+                    "request": request,
+                    "summary": r.summary,
+                    "reason": r.reason,
+                    "status": r.status,
+                    "grant_scope": r.grant_scope,
+                    "created_at_ms": r.created_at_ms,
+                    "resolved_at_ms": r.resolved_at_ms,
+                })
+            })
+            .collect();
+        json_result(&json!({ "requests": items }))
+    }
+
     async fn access_request(
         &self,
         principal: &McpSessionPrincipal,

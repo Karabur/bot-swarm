@@ -1,0 +1,760 @@
+//! Core MCP tools from the Bot tool review, through the production backend: `session.get`,
+//! `session.cancel` on an ended session (F1), short group chat topics (F3),
+//! `group_chat.list_channels`, replies, `memory.delete`, `workflow.get` / `workflow.delete` /
+//! `workflow.run_status`, `package.list` and `access.request_list`. Every tool is checked
+//! against the cases it must refuse: other Bots, other Projects, paths outside its folder.
+
+use anyhow::{anyhow, Result};
+use bs_core::{AllowAllV1PolicyGate, ApprovalGate, SessionScheduler, WorldHub};
+use bs_mcp::{dispatch_tool_call, CallToolParams, CallToolResult, McpContent, McpSessionPrincipal};
+use bs_plugins::OverlayResolver;
+use bs_proto::{
+    BotId, BotManifest, HlcTimestamp, NodeId, ProjectId, ProjectManifest, SessionId, SessionKind,
+    SessionState, TriggerProvenance, WorkflowRunId,
+};
+use bs_runtime::{AgentRuntime, RuntimeConfig, RuntimeDeps, SandboxChoice};
+use bs_sandbox::DirectUnsandboxedTestRunner;
+use bs_storage::{
+    AppPaths, BotRecord, GroupMessageRecord, NewAccessRequest, NewSessionEvent, ProjectRecord,
+    SessionRecord, StorageDb, StoredTrustStatus, WorkflowRunRecord, WorkflowStepRecord,
+};
+use bs_vault::SecretScrubber;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const MAIN: &str = "bot_main";
+const OTHER: &str = "bot_other";
+const PROJECT_BOT: &str = "bot_p";
+const PROJECT: &str = "proj_a";
+
+struct Env {
+    _tmp: tempfile::TempDir,
+    paths: AppPaths,
+    db: StorageDb,
+    runtime: AgentRuntime,
+    _scheduler: Arc<SessionScheduler>,
+    main_ws: PathBuf,
+    other_ws: PathBuf,
+    anchor: PathBuf,
+}
+
+async fn add_bot(db: &StorageDb, ws: &PathBuf, id: &str, project: Option<&str>) -> Result<()> {
+    std::fs::create_dir_all(ws)?;
+    let manifest: BotManifest = toml::from_str(&format!(
+        "id = \"{id}\"\nname = \"{id}\"\nharness = \"cli:claude\"\n"
+    ))?;
+    db.bots()
+        .upsert_bot(&BotRecord {
+            scope_project_id: project.map(ProjectId::new),
+            bot_id: BotId::new(id),
+            workspace_path: ws.to_string_lossy().into_owned(),
+            manifest,
+            trust_status: StoredTrustStatus::Trusted,
+            paused: false,
+            updated_at_ms: 1,
+        })
+        .await?;
+    Ok(())
+}
+
+async fn start() -> Result<Env> {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::new(tmp.path().join("bshome"));
+    paths.ensure_base_dirs().await?;
+    let db = StorageDb::open_and_migrate(paths.state_db_path()).await?;
+    let main_ws = paths.bots_dir().join("main");
+    let other_ws = paths.bots_dir().join("other");
+    add_bot(&db, &main_ws, MAIN, None).await?;
+    add_bot(&db, &other_ws, OTHER, None).await?;
+    add_bot(&db, &paths.bots_dir().join("p"), PROJECT_BOT, Some(PROJECT)).await?;
+    add_bot(&db, &paths.bots_dir().join("p2"), "bot_p2", Some(PROJECT)).await?;
+
+    let repo = tmp.path().join("repo");
+    let anchor = repo.join(".bot-swarm");
+    std::fs::create_dir_all(&anchor)?;
+    let manifest: ProjectManifest =
+        toml::from_str(&format!("project_id = \"{PROJECT}\"\nname = \"A\"\n"))?;
+    db.projects()
+        .upsert_project(&ProjectRecord {
+            project_id: ProjectId::new(PROJECT),
+            name: "A".to_owned(),
+            anchor_path: anchor.to_string_lossy().into_owned(),
+            repo_path: Some(repo.to_string_lossy().into_owned()),
+            manifest,
+            trust_status: StoredTrustStatus::Trusted,
+            updated_at_ms: 1,
+        })
+        .await?;
+
+    let node_id = NodeId::new("node_test");
+    let world_hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+    let policy_gate: Arc<dyn bs_proto::PolicyGate> =
+        Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+    let runtime = AgentRuntime::new(
+        RuntimeConfig {
+            bot_swarm_home: paths.home_dir().to_path_buf(),
+            user_home: Some(tmp.path().join("home")),
+            mcp_socket_path: None,
+            bot_swarm_bin: PathBuf::from("/bin/echo"),
+            search_path: Vec::new(),
+            default_harness: "cli:claude".to_owned(),
+            mcp_config_dir: tmp.path().join("mcpcfg"),
+            session_tmp_root: tmp.path().join("sess"),
+        },
+        RuntimeDeps {
+            node_id: node_id.clone(),
+            db: db.clone(),
+            world_hub: Arc::clone(&world_hub),
+            policy_gate: Arc::clone(&policy_gate),
+            scrubber: Arc::new(|| Arc::new(SecretScrubber::empty())),
+            sandbox: SandboxChoice::Runner(Arc::new(DirectUnsandboxedTestRunner::new_for_tests())),
+            api: None,
+            runner_override: None,
+            providers: None,
+        },
+    );
+    let scheduler = Arc::new(SessionScheduler::new(
+        node_id,
+        db.clone(),
+        Arc::clone(&world_hub),
+        policy_gate,
+        runtime.executor(),
+        Arc::new(bs_sandbox::WorktreeManager::new()),
+    ));
+    let gate = Arc::new(ApprovalGate::new(
+        db.clone(),
+        Arc::clone(&world_hub),
+        OverlayResolver::from_app_paths(&paths),
+    ));
+    runtime.start(&scheduler, None, Some(gate)).await?;
+    Ok(Env {
+        _tmp: tmp,
+        paths,
+        db,
+        runtime,
+        _scheduler: scheduler,
+        main_ws,
+        other_ws,
+        anchor,
+    })
+}
+
+fn principal(bot: Option<&str>, project: Option<&str>) -> McpSessionPrincipal {
+    McpSessionPrincipal {
+        node_id: NodeId::new("node_test"),
+        project_id: project.map(ProjectId::new),
+        bot_id: bot.map(BotId::new),
+        session_id: SessionId::new_ulid(),
+        session_kind: SessionKind::Chat,
+        trigger_provenance: TriggerProvenance::UserInteractive,
+        subagent_id: None,
+    }
+}
+
+async fn call(
+    env: &Env,
+    p: &McpSessionPrincipal,
+    tool: &str,
+    args: Value,
+) -> Result<CallToolResult> {
+    let backend = env.runtime.mcp_backend();
+    let policy = AllowAllV1PolicyGate::new(env.db.clone());
+    Ok(dispatch_tool_call(
+        backend.as_ref(),
+        &policy,
+        p,
+        CallToolParams {
+            name: tool.to_owned(),
+            arguments: args,
+            meta: None,
+        },
+    )
+    .await?)
+}
+
+fn text_of(res: &CallToolResult) -> String {
+    res.content
+        .iter()
+        .map(|item| match item {
+            McpContent::Text { text } => text.as_str(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn ok(env: &Env, p: &McpSessionPrincipal, tool: &str, args: Value) -> Result<Value> {
+    let res = call(env, p, tool, args).await?;
+    if res.is_error {
+        return Err(anyhow!("{tool} failed: {}", text_of(&res)));
+    }
+    Ok(serde_json::from_str(&text_of(&res))?)
+}
+
+async fn refused(env: &Env, p: &McpSessionPrincipal, tool: &str, args: Value) -> Result<String> {
+    let res = call(env, p, tool, args).await?;
+    if !res.is_error {
+        return Err(anyhow!(
+            "{tool} should have been refused: {}",
+            text_of(&res)
+        ));
+    }
+    Ok(text_of(&res))
+}
+
+async fn add_session(
+    env: &Env,
+    bot: &str,
+    project: Option<&str>,
+    kind: SessionKind,
+    state: SessionState,
+) -> Result<SessionId> {
+    let id = SessionId::new_ulid();
+    env.db
+        .sessions()
+        .upsert_session(&SessionRecord {
+            session_id: id.clone(),
+            project_id: project.map(ProjectId::new),
+            bot_id: Some(BotId::new(bot)),
+            kind,
+            channel_key: None,
+            origin_session_id: None,
+            title: format!("{bot} task"),
+            state,
+            worktree_path: None,
+            worktree_branch: None,
+            trigger_provenance: Some(TriggerProvenance::UserInteractive),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .await?;
+    Ok(id)
+}
+
+async fn add_output(env: &Env, session: &SessionId, text: &str) -> Result<()> {
+    env.db
+        .sessions()
+        .append_session_event(&NewSessionEvent {
+            session_id: session.clone(),
+            seq: None,
+            role: "assistant".to_owned(),
+            payload: json!({ "text": text, "summary": "short summary", "final_state": "completed" }),
+            created_at_ms: 2,
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_get_and_cancel_reach_only_the_callers_own_bot() -> Result<()> {
+    let env = start().await?;
+    let me = principal(Some(MAIN), None);
+    let done = add_session(&env, MAIN, None, SessionKind::Task, SessionState::Completed).await?;
+    add_output(&env, &done, "the final answer").await?;
+    let queued = add_session(&env, MAIN, None, SessionKind::Task, SessionState::Queued).await?;
+    let foreign = add_session(
+        &env,
+        OTHER,
+        None,
+        SessionKind::Task,
+        SessionState::Completed,
+    )
+    .await?;
+    add_output(&env, &foreign, "OTHER_BOT_SECRET_OUTPUT").await?;
+
+    // session.get: state and final output of an own session.
+    let got = ok(&env, &me, "session.get", json!({ "session_id": done })).await?;
+    assert_eq!(got["state"], "completed");
+    assert_eq!(got["output"], "the final answer");
+    assert_eq!(got["summary"], "short summary");
+    assert_eq!(got["finished"], true);
+    let got = ok(&env, &me, "session.get", json!({ "session_id": queued })).await?;
+    assert_eq!(got["state"], "queued");
+    assert!(got.get("output").is_none(), "{got}");
+
+    // Another Bot's session, and an own Bot's session from another Project, are refused.
+    let err = refused(&env, &me, "session.get", json!({ "session_id": foreign })).await?;
+    assert!(err.contains("does not belong"), "{err}");
+    assert!(!err.contains("OTHER_BOT_SECRET_OUTPUT"));
+    let in_project = principal(Some(MAIN), Some(PROJECT));
+    refused(
+        &env,
+        &in_project,
+        "session.get",
+        json!({ "session_id": done }),
+    )
+    .await?;
+    refused(
+        &env,
+        &me,
+        "session.get",
+        json!({ "session_id": SessionId::new_ulid() }),
+    )
+    .await?;
+
+    // F1: an ended session is not reported as cancelled.
+    let res = ok(&env, &me, "session.cancel", json!({ "session_id": done })).await?;
+    assert_eq!(res["cancelled"], false, "{res}");
+    assert_eq!(res["state"], "completed");
+    let res = ok(&env, &me, "session.cancel", json!({ "session_id": queued })).await?;
+    assert_eq!(res["cancelled"], true, "{res}");
+    assert_eq!(res["state"], "cancelled");
+    let res = ok(&env, &me, "session.cancel", json!({ "session_id": queued })).await?;
+    assert_eq!(res["cancelled"], false, "{res}");
+    assert_eq!(res["state"], "cancelled");
+    refused(
+        &env,
+        &me,
+        "session.cancel",
+        json!({ "session_id": foreign }),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_delete_touches_only_the_callers_own_memory() -> Result<()> {
+    let env = start().await?;
+    let me = principal(Some(MAIN), None);
+    let stored = ok(
+        &env,
+        &me,
+        "memory.append",
+        json!({ "content": "Use SQLite WAL" }),
+    )
+    .await?;
+    let entry = stored["entry"].as_str().unwrap_or_default().to_owned();
+    let hits = ok(&env, &me, "memory.search", json!({ "query": "sqlite" })).await?;
+    assert_eq!(hits["hits"][0]["entry"], entry.as_str());
+
+    let deleted = ok(&env, &me, "memory.delete", json!({ "entry": entry })).await?;
+    assert_eq!(deleted["deleted"], true);
+    let hits = ok(&env, &me, "memory.search", json!({ "query": "sqlite" })).await?;
+    assert_eq!(hits["hits"].as_array().map(Vec::len), Some(0));
+    refused(&env, &me, "memory.delete", json!({ "entry": entry })).await?;
+
+    // Another Bot's entry cannot be named, neither by its file name nor by a path.
+    let theirs = env.other_ws.join("memory/entries/0001-x-theirs.md");
+    std::fs::create_dir_all(theirs.parent().ok_or_else(|| anyhow!("no parent"))?)?;
+    std::fs::write(&theirs, "# Theirs\n")?;
+    std::fs::write(env.main_ws.join("SOUL.md"), "soul")?;
+    for bad in [
+        "0001-x-theirs.md",
+        "../../other/memory/entries/0001-x-theirs.md",
+        "../SOUL.md",
+        "SOUL.md",
+    ] {
+        refused(&env, &me, "memory.delete", json!({ "entry": bad })).await?;
+    }
+    assert!(theirs.exists());
+    assert!(env.main_ws.join("SOUL.md").exists());
+
+    // A session without a Bot has no memory.
+    refused(
+        &env,
+        &principal(None, None),
+        "memory.delete",
+        json!({ "entry": "a.md" }),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn put_message(env: &Env, id: &str, channel: &str, project: Option<&str>) -> Result<()> {
+    env.db
+        .group_chat()
+        .insert_group_message_idempotent(&GroupMessageRecord {
+            msg_id: id.to_owned(),
+            channel_id: channel.to_owned(),
+            project_id: project.map(ProjectId::new),
+            hlc: HlcTimestamp {
+                wall_ms: 1,
+                logical: 0,
+                node_id: NodeId::new("node_test"),
+            },
+            origin_node_id: NodeId::new("node_test"),
+            sender_kind: "user".to_owned(),
+            sender_id: "u".to_owned(),
+            body: format!("body of {id}"),
+            mentions: Vec::new(),
+            reply_to_msg_id: None,
+            created_at_ms: 1,
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_chat_topics_resolve_to_the_callers_project() -> Result<()> {
+    let env = start().await?;
+    let bot = principal(Some(PROJECT_BOT), Some(PROJECT));
+
+    let info = ok(&env, &bot, "swarm.environment_info", json!({})).await?;
+    assert_eq!(info["default_channel_id"], "proj:proj_a:workspace");
+
+    // A short topic is a topic of the caller's Project; `workspace` is the default channel.
+    let posted = ok(
+        &env,
+        &bot,
+        "group_chat.post",
+        json!({ "channel_id": "general", "body": "hello" }),
+    )
+    .await?;
+    assert_eq!(posted["channel_id"], "proj:proj_a:general");
+    let posted_ws = ok(
+        &env,
+        &bot,
+        "group_chat.post",
+        json!({ "channel_id": "workspace", "body": "for the people" }),
+    )
+    .await?;
+    assert_eq!(posted_ws["channel_id"], "proj:proj_a:workspace");
+    let read = ok(
+        &env,
+        &bot,
+        "group_chat.read",
+        json!({ "channel_id": "#general" }),
+    )
+    .await?;
+    assert_eq!(read["channel_id"], "proj:proj_a:general");
+    assert_eq!(read["messages"][0]["body"], "hello");
+
+    // Replies: only to a message of the same channel.
+    let first = posted["message_id"].as_str().unwrap_or_default().to_owned();
+    let reply = ok(
+        &env,
+        &bot,
+        "group_chat.post",
+        json!({ "channel_id": "general", "body": "re", "reply_to_msg_id": first }),
+    )
+    .await?;
+    let read = ok(
+        &env,
+        &bot,
+        "group_chat.read",
+        json!({ "channel_id": "general" }),
+    )
+    .await?;
+    let reply_row = read["messages"]
+        .as_array()
+        .and_then(|m| m.iter().find(|m| m["message_id"] == reply["message_id"]))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(reply_row["reply_to_msg_id"], first.as_str(), "{read}");
+    put_message(
+        &env,
+        "m_other_project",
+        "proj:proj_b:general",
+        Some("proj_b"),
+    )
+    .await?;
+    put_message(&env, "m_global", "global:news", None).await?;
+    for target in [
+        "m_other_project",
+        "m_global",
+        "missing",
+        posted_ws["message_id"].as_str().unwrap_or_default(),
+    ] {
+        refused(
+            &env,
+            &bot,
+            "group_chat.post",
+            json!({ "channel_id": "general", "body": "x", "reply_to_msg_id": target }),
+        )
+        .await?;
+    }
+
+    // Full ids of other Projects and global channels stay refused for a Project Bot.
+    refused(
+        &env,
+        &bot,
+        "group_chat.read",
+        json!({ "channel_id": "proj:proj_b:general" }),
+    )
+    .await?;
+    refused(
+        &env,
+        &bot,
+        "group_chat.read",
+        json!({ "channel_id": "global:news" }),
+    )
+    .await?;
+
+    // list_channels: own Project channels (the default first), nothing else.
+    let listed = ok(&env, &bot, "group_chat.list_channels", json!({})).await?;
+    let ids: Vec<&str> = listed["channels"]
+        .as_array()
+        .map(|c| c.iter().filter_map(|c| c["channel_id"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        ids,
+        vec!["proj:proj_a:workspace", "proj:proj_a:general"],
+        "{listed}"
+    );
+    assert_eq!(listed["channels"][0]["default"], true);
+    assert_eq!(listed["default_channel_id"], "proj:proj_a:workspace");
+
+    // A global Bot outside a Project sees the global channels with messages only.
+    let global = principal(Some(MAIN), None);
+    let listed = ok(&env, &global, "group_chat.list_channels", json!({})).await?;
+    let ids: Vec<&str> = listed["channels"]
+        .as_array()
+        .map(|c| c.iter().filter_map(|c| c["channel_id"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(ids, vec!["global:news"], "{listed}");
+    let read = ok(
+        &env,
+        &global,
+        "group_chat.read",
+        json!({ "channel_id": "news" }),
+    )
+    .await?;
+    assert_eq!(read["channel_id"], "global:news");
+    Ok(())
+}
+
+const TOML_SPEC: &str = "id = \"build\"\nname = \"Build\"\n\n[[steps]]\ntype = \"exec\"\nid = \"make\"\ntitle = \"Make\"\nprogram = \"make\"\n\n[[steps]]\ntype = \"human_approval\"\nid = \"ok\"\nprompt_template = \"Ship?\"\n";
+
+#[tokio::test]
+async fn workflow_get_delete_and_run_status_stay_in_the_callers_project_and_bot() -> Result<()> {
+    let env = start().await?;
+    let bot = principal(Some(PROJECT_BOT), Some(PROJECT));
+
+    // F4: TOML is detected; a broken spec reports both parsers.
+    let defined = ok(
+        &env,
+        &bot,
+        "workflow.define",
+        json!({ "id": "build", "spec_yaml_or_toml": TOML_SPEC }),
+    )
+    .await?;
+    assert_eq!(defined["step_count"], 2);
+    assert!(env.anchor.join("workflows/build.toml").is_file());
+    let err = refused(
+        &env,
+        &bot,
+        "workflow.define",
+        json!({ "id": "x", "spec_yaml_or_toml": "id = \"x\"\nname = \n" }),
+    )
+    .await?;
+    assert!(err.contains("TOML") && err.contains("YAML"), "{err}");
+
+    // workflow.get: Project and global sources.
+    let got = ok(
+        &env,
+        &bot,
+        "workflow.get",
+        json!({ "workflow_id": "build" }),
+    )
+    .await?;
+    assert_eq!(got["source"], TOML_SPEC);
+    assert_eq!(got["scope"], "project");
+    let global_dir = env.paths.home_dir().join("workflows");
+    std::fs::create_dir_all(&global_dir)?;
+    std::fs::write(
+        global_dir.join("g.yaml"),
+        "id: g\nname: G\nsteps:\n  - {type: exec, id: a, title: A, program: echo}\n",
+    )?;
+    let got = ok(&env, &bot, "workflow.get", json!({ "workflow_id": "g" })).await?;
+    assert_eq!(got["scope"], "global");
+    refused(
+        &env,
+        &bot,
+        "workflow.get",
+        json!({ "workflow_id": "missing" }),
+    )
+    .await?;
+
+    // workflow.delete: Project workflows only, with a Project session.
+    let err = refused(&env, &bot, "workflow.delete", json!({ "workflow_id": "g" })).await?;
+    assert!(err.contains("global"), "{err}");
+    assert!(global_dir.join("g.yaml").is_file());
+    refused(
+        &env,
+        &principal(Some(MAIN), None),
+        "workflow.delete",
+        json!({ "workflow_id": "build" }),
+    )
+    .await?;
+    refused(
+        &env,
+        &bot,
+        "workflow.delete",
+        json!({ "workflow_id": "../workflows/build" }),
+    )
+    .await?;
+    assert!(env.anchor.join("workflows/build.toml").is_file());
+
+    // workflow.run_status: a run of the caller's own Bot.
+    let run_session = add_session(
+        &env,
+        PROJECT_BOT,
+        Some(PROJECT),
+        SessionKind::Task,
+        SessionState::WaitingInput,
+    )
+    .await?;
+    let run_id = WorkflowRunId::new_ulid();
+    env.db
+        .workflows()
+        .insert_workflow_run(&WorkflowRunRecord {
+            run_id: run_id.clone(),
+            session_id: run_session.clone(),
+            workflow_id: "build".to_owned(),
+            status: "waiting_input".to_owned(),
+            current_step_id: Some("ok".to_owned()),
+            state: json!({
+                "eval": { "steps": { "make": { "exit_code": 0, "status": "completed", "iteration": 0 } } },
+                "waiting": { "step_id": "ok", "iteration": 0 }
+            }),
+            updated_at_ms: 5,
+        })
+        .await?;
+    env.db
+        .workflows()
+        .upsert_workflow_step(&WorkflowStepRecord {
+            run_id: run_id.clone(),
+            step_id: "make".to_owned(),
+            iteration: 0,
+            status: "completed".to_owned(),
+            output: Some(json!({ "exit_code": 0 })),
+            started_at_ms: Some(1),
+            finished_at_ms: Some(2),
+        })
+        .await?;
+    let status = ok(
+        &env,
+        &bot,
+        "workflow.run_status",
+        json!({ "session_id": run_session }),
+    )
+    .await?;
+    assert_eq!(status["status"], "waiting_input", "{status}");
+    assert_eq!(status["current_step_id"], "ok");
+    assert_eq!(status["steps"][0]["step_id"], "make", "{status}");
+    assert_eq!(status["steps"][0]["status"], "completed");
+    assert_eq!(status["steps"][1]["step_id"], "ok");
+    assert_eq!(status["journal"][0]["exit_code"], 0);
+    let by_run = ok(
+        &env,
+        &bot,
+        "workflow.run_status",
+        json!({ "run_id": run_id }),
+    )
+    .await?;
+    assert_eq!(by_run["session_id"], run_session.as_str());
+
+    // Another Bot of the same Project, or the same run named with a foreign session, is refused.
+    let peer = principal(Some("bot_p2"), Some(PROJECT));
+    refused(
+        &env,
+        &peer,
+        "workflow.run_status",
+        json!({ "run_id": run_id }),
+    )
+    .await?;
+    refused(
+        &env,
+        &peer,
+        "workflow.run_status",
+        json!({ "session_id": run_session }),
+    )
+    .await?;
+    refused(&env, &bot, "workflow.run_status", json!({})).await?;
+
+    // Delete the Project workflow.
+    let deleted = ok(
+        &env,
+        &bot,
+        "workflow.delete",
+        json!({ "workflow_id": "build" }),
+    )
+    .await?;
+    assert_eq!(deleted["deleted"], true);
+    assert!(!env.anchor.join("workflows/build.toml").exists());
+    refused(
+        &env,
+        &bot,
+        "workflow.get",
+        json!({ "workflow_id": "build" }),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn package_list_and_access_request_list_are_read_only_and_own_only() -> Result<()> {
+    let env = start().await?;
+    let me = principal(Some(MAIN), None);
+
+    // package.list shows installed packages and their ids, not their paths.
+    let pkg = env.paths.packages_local_dir().join("my-plugin");
+    std::fs::create_dir_all(&pkg)?;
+    std::fs::write(
+        pkg.join("manifest.toml"),
+        "id = \"my-plugin\"\nname = \"Mine\"\nkind = \"plugin\"\nversion = \"1.0.0\"\napi_version = 1\nentry = \"plugin.js\"\n",
+    )?;
+    std::fs::write(pkg.join("plugin.js"), "// nothing\n")?;
+    let listed = ok(&env, &me, "package.list", json!({})).await?;
+    let mine = listed["packages"]
+        .as_array()
+        .and_then(|p| p.iter().find(|p| p["id"] == "my-plugin"))
+        .cloned()
+        .ok_or_else(|| anyhow!("package missing: {listed}"))?;
+    assert_eq!(mine["kind"], "plugin");
+    assert_eq!(mine["layer"], "local");
+    assert!(!listed
+        .to_string()
+        .contains(&*env.paths.home_dir().to_string_lossy()));
+
+    // F5: a diff string is refused with the accepted shape in the message.
+    let err = refused(
+        &env,
+        &me,
+        "app.request_change",
+        json!({ "target_package_id": "my-plugin", "unified_diff_or_files": "--- a\n+++ b\n", "rationale": "x" }),
+    )
+    .await?;
+    assert!(err.contains("not supported"), "{err}");
+
+    // access.request_list: only the caller's own requests.
+    let request = |bot: Option<&str>, session: &str, project: Option<&str>| NewAccessRequest {
+        session_id: session.to_owned(),
+        bot_id: bot.map(ToOwned::to_owned),
+        project_id: project.map(ToOwned::to_owned),
+        source: "bot".to_owned(),
+        request_json: "{\"kind\":\"path\"}".to_owned(),
+        what_key: format!("path:r:/{session}"),
+        summary: format!("Read /{session}"),
+        reason: "needed".to_owned(),
+    };
+    let own = env
+        .db
+        .access()
+        .create_request(request(Some(MAIN), "s_main", None))
+        .await?;
+    env.db
+        .access()
+        .create_request(request(Some(OTHER), "s_other", None))
+        .await?;
+    env.db
+        .access()
+        .create_request(request(Some(MAIN), "s_main_proj", Some(PROJECT)))
+        .await?;
+    let listed = ok(&env, &me, "access.request_list", json!({})).await?;
+    let ids: Vec<&str> = listed["requests"]
+        .as_array()
+        .map(|r| r.iter().filter_map(|r| r["request_id"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(ids, vec![own.id.as_str()], "{listed}");
+    assert!(!listed.to_string().contains("s_other"));
+    let pending = ok(
+        &env,
+        &me,
+        "access.request_list",
+        json!({ "status": "denied" }),
+    )
+    .await?;
+    assert_eq!(pending["requests"].as_array().map(Vec::len), Some(0));
+    Ok(())
+}

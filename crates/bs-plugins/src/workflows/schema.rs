@@ -411,6 +411,72 @@ impl WorkflowStepSpec {
     }
 }
 
+/// File format of a workflow definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowFormat {
+    Yaml,
+    Toml,
+}
+
+impl WorkflowFormat {
+    /// The likely format of `raw`: TOML when its first line with content is a table header
+    /// (`[...]`) or a `key = value` pair, YAML otherwise.
+    pub fn guess(raw: &str) -> Self {
+        let first = raw
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#') && l != &"---");
+        let Some(line) = first else {
+            return Self::Yaml;
+        };
+        if line.starts_with('[') {
+            return Self::Toml;
+        }
+        let key_value = line.split_once('=').is_some_and(|(key, _)| {
+            let key = key.trim();
+            !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '"'))
+        });
+        if key_value && !line.contains(':') {
+            Self::Toml
+        } else {
+            Self::Yaml
+        }
+    }
+
+    /// File extension used when the definition is written (`yaml` or `toml`).
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Yaml => "yaml",
+            Self::Toml => "toml",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Yaml => Self::Toml,
+            Self::Toml => Self::Yaml,
+        }
+    }
+
+    /// Parses without validating; the error is the parser's message.
+    fn parse(self, raw: &str) -> std::result::Result<WorkflowSpec, String> {
+        match self {
+            Self::Yaml => serde_norway::from_str(raw).map_err(|e| e.to_string()),
+            Self::Toml => toml::from_str(raw).map_err(|e| e.to_string().trim().to_owned()),
+        }
+    }
+}
+
 /// Complete declarative workflow definition stored as `.yaml` or `.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowSpec {
@@ -446,14 +512,31 @@ impl WorkflowSpec {
 
     /// Parses either YAML or TOML workflow content and validates it.
     pub fn parse_yaml_or_toml(raw: &str) -> Result<Self> {
-        if let Ok(spec) = serde_norway::from_str::<Self>(raw) {
-            spec.validate()?;
-            return Ok(spec);
-        }
-        let spec = toml::from_str::<Self>(raw)
-            .map_err(|e| PluginError::WorkflowSchema(format!("failed to parse YAML/TOML: {e}")))?;
-        spec.validate()?;
-        Ok(spec)
+        Self::parse_detect(raw).map(|(spec, _)| spec)
+    }
+
+    /// Parses YAML or TOML workflow content, validates it, and says which format it was.
+    ///
+    /// The likely format is tried first ([`WorkflowFormat::guess`]). When neither parser
+    /// accepts the text, the error names the error of both parsers, so a TOML author does not
+    /// get only a YAML error (and the other way round).
+    pub fn parse_detect(raw: &str) -> Result<(Self, WorkflowFormat)> {
+        let first = WorkflowFormat::guess(raw);
+        let second = first.other();
+        let errors = match first.parse(raw) {
+            Ok(spec) => return spec.validate().map(|()| (spec, first)),
+            Err(first_err) => match second.parse(raw) {
+                Ok(spec) => return spec.validate().map(|()| (spec, second)),
+                Err(second_err) => (first_err, second_err),
+            },
+        };
+        Err(PluginError::WorkflowSchema(format!(
+            "the spec does not parse as a workflow. It looks like {}: {}. As {}: {}",
+            first.name(),
+            errors.0,
+            second.name(),
+            errors.1
+        )))
     }
 
     /// Loads and validates a `.yaml`, `.yml`, or `.toml` workflow file from disk.
@@ -864,6 +947,44 @@ steps:
             matches!(&err, Err(PluginError::WorkflowSchema(m)) if m.contains("nested")),
             "{err:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn format_is_detected_and_both_parser_errors_are_reported() -> Result<()> {
+        let toml_spec = "# comment\nid = \"t\"\nname = \"T\"\n\n[[steps]]\ntype = \"exec\"\nid = \"a\"\ntitle = \"A\"\nprogram = \"echo\"\n";
+        let (spec, format) = WorkflowSpec::parse_detect(toml_spec)?;
+        assert_eq!((spec.id.as_str(), format), ("t", WorkflowFormat::Toml));
+        let yaml_spec =
+            "id: t\nname: T\nsteps:\n  - {type: exec, id: a, title: A, program: echo}\n";
+        let (_, format) = WorkflowSpec::parse_detect(yaml_spec)?;
+        assert_eq!(format, WorkflowFormat::Yaml);
+
+        // Broken TOML: the TOML error comes first, and the YAML one is there too.
+        let broken_toml = "id = \"t\"\nname = \"T\"\n[[steps]]\ntype = \"exec\"\nid = \n";
+        let err = WorkflowSpec::parse_detect(broken_toml)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("looks like TOML"), "{err}");
+        assert!(err.contains("As YAML"), "{err}");
+
+        // Broken YAML: the YAML error comes first.
+        let broken_yaml = "id: t\nname: T\nsteps:\n  - type: exec\n    id: [unclosed\n";
+        let err = WorkflowSpec::parse_detect(broken_yaml)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("looks like YAML"), "{err}");
+        assert!(err.contains("As TOML"), "{err}");
+
+        // A valid parse that fails validation reports the validation error.
+        let invalid = "id: t\nname: T\nsteps: []\n";
+        let err = WorkflowSpec::parse_detect(invalid)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("at least one step"), "{err}");
         Ok(())
     }
 

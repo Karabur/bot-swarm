@@ -56,9 +56,10 @@ pub use upstream_pr::{
     UpstreamPrResult,
 };
 pub use workflows::{
-    define_workflow_in_dir, find_workflow_in_dirs, list_workflows_in_dirs,
-    register_workflows_catalog, scan_workflows_in_dirs, ConditionExpr, StepExecutionOutput,
-    WorkflowEngine, WorkflowEvalContext, WorkflowEvent, WorkflowExecContext, WorkflowJournal,
+    define_workflow_in_dir, delete_workflow_in_dir, find_workflow_in_dirs, list_workflows_in_dirs,
+    locate_workflow_file, read_workflow_source_in_dirs, register_workflows_catalog,
+    scan_workflows_in_dirs, ConditionExpr, StepExecutionOutput, WorkflowEngine,
+    WorkflowEvalContext, WorkflowEvent, WorkflowExecContext, WorkflowFormat, WorkflowJournal,
     WorkflowLoadError, WorkflowRunOutcome, WorkflowRunState, WorkflowRunStatus, WorkflowScanReport,
     WorkflowSpec, WorkflowStepSpec, DEFAULT_MAX_LOOP_ITERATIONS, DEFAULT_RUN_LEASE_TTL,
     DEFAULT_STEP_TIMEOUT_SEC, HARD_MAX_LOOP_ITERATIONS, HARD_MAX_TOTAL_LOOP_PASSES,

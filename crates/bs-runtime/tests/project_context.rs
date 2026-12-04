@@ -261,8 +261,10 @@ async fn local_dir_mount_lists_searches_reads_and_writes_notes_inside_its_projec
     )?;
     assert_eq!(lines["content"], "The ledger uses SQLite WAL mode.");
 
-    // A plain path needs a mount.
-    let err = err_text(&call(&env, &a, "context.read", json!({ "path": "README.md" })).await?)?;
+    // A plain path is read from the one mount that has it (F2); a path no mount has needs one.
+    let read = ok_json(&call(&env, &a, "context.read", json!({ "path": "README.md" })).await?)?;
+    assert_eq!(read["mount_id"], "local_dir", "{read}");
+    let err = err_text(&call(&env, &a, "context.read", json!({ "path": "nope.md" })).await?)?;
     assert!(err.contains("mount_id"), "{err}");
 
     // Path traversal and symlink escapes are refused.
@@ -368,6 +370,166 @@ async fn local_dir_mount_lists_searches_reads_and_writes_notes_inside_its_projec
     )?;
     let err = err_text(&call(&env, &a, "context.search", json!({ "query": "ledger" })).await?)?;
     assert!(err.contains("changed on disk"), "{err}");
+    Ok(())
+}
+
+/// `context.list` and `context.delete`, and the mount default of `context.read` (F2, G1, G2).
+#[tokio::test]
+async fn context_list_and_delete_follow_the_read_and_write_rules() -> Result<()> {
+    let env = start_env().await?;
+    let repo_a = env.tmp.path().join("repo_a");
+    std::fs::create_dir_all(repo_a.join("src"))?;
+    std::fs::write(repo_a.join("README.md"), "# A\n")?;
+    std::fs::write(repo_a.join("src/lib.rs"), "pub fn a() {}\n")?;
+    std::fs::write(env.tmp.path().join("outside.md"), "OUTSIDE\n")?;
+    add_project(
+        &env,
+        &repo_a,
+        "proj_a",
+        "[[context]]\nkind = \"local_dir\"\npath = \".\"\n",
+    )
+    .await?;
+    let repo_b = env.tmp.path().join("repo_b");
+    std::fs::create_dir_all(&repo_b)?;
+    add_project(&env, &repo_b, "proj_b", "").await?;
+    let a = principal("proj_a");
+    let b = principal("proj_b");
+
+    // A note with the same name as a repository file makes a plain path ambiguous.
+    ok_json(
+        &call(
+            &env,
+            &a,
+            "context.write_project_note",
+            json!({ "relative_path": "README.md", "content": "# Note\n" }),
+        )
+        .await?,
+    )?;
+    let err = err_text(&call(&env, &a, "context.read", json!({ "path": "README.md" })).await?)?;
+    assert!(err.contains("more than one mount"), "{err}");
+    // With one mount (project B: only the notes mount), that mount is the default.
+    ok_json(
+        &call(
+            &env,
+            &b,
+            "context.write_project_note",
+            json!({ "relative_path": "b.md", "content": "B" }),
+        )
+        .await?,
+    )?;
+    let read = ok_json(&call(&env, &b, "context.read", json!({ "path": "b.md" })).await?)?;
+    assert_eq!(read["mount_id"], "project_context");
+
+    // context.list: a folder by relative path (found in the one mount that has it) or URI.
+    let listed = ok_json(&call(&env, &a, "context.list", json!({ "path": "src" })).await?)?;
+    assert_eq!(listed["mount_id"], "local_dir", "{listed}");
+    assert_eq!(listed["items"][0]["uri"], "local://local_dir/src/lib.rs");
+    let listed = ok_json(
+        &call(
+            &env,
+            &a,
+            "context.list",
+            json!({ "path": "local://local_dir/src" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(listed["items"][0]["name"], "lib.rs");
+    let root = ok_json(
+        &call(
+            &env,
+            &a,
+            "context.list",
+            json!({ "mount_id": "project_context" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(root["items"][0]["name"], "README.md", "{root}");
+    // A mount root needs a mount when there are several; traversal is refused.
+    let err = err_text(&call(&env, &a, "context.list", json!({})).await?)?;
+    assert!(err.contains("mount_id"), "{err}");
+    let err = err_text(
+        &call(
+            &env,
+            &a,
+            "context.list",
+            json!({ "path": "..", "mount_id": "local_dir" }),
+        )
+        .await?,
+    )?;
+    assert!(err.contains("path traversal denied"), "{err}");
+    // Project B cannot list project A's mounts.
+    let err = err_text(
+        &call(
+            &env,
+            &b,
+            "context.list",
+            json!({ "path": "src", "mount_id": "local_dir" }),
+        )
+        .await?,
+    )?;
+    assert!(err.contains("local_dir"), "{err}");
+
+    // context.delete removes a note of the notes mount only.
+    let deleted = ok_json(
+        &call(
+            &env,
+            &a,
+            "context.delete",
+            json!({ "relative_path": "README.md" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(deleted["uri"], "local://project_context/README.md");
+    assert!(!repo_a.join(".bot-swarm/context/README.md").exists());
+    assert!(
+        repo_a.join("README.md").exists(),
+        "the repository file stays"
+    );
+    for bad in [
+        "README.md",
+        "../../README.md",
+        "../../../outside.md",
+        "/etc/hosts",
+    ] {
+        let err =
+            err_text(&call(&env, &a, "context.delete", json!({ "relative_path": bad })).await?)?;
+        assert!(!err.is_empty(), "{bad}");
+    }
+    assert!(repo_a.join("README.md").exists());
+    assert!(env.tmp.path().join("outside.md").exists());
+    // A read-only mount URI is not a note path: it stays inside the notes folder.
+    let err = err_text(
+        &call(
+            &env,
+            &a,
+            "context.delete",
+            json!({ "relative_path": "local://local_dir/README.md" }),
+        )
+        .await?,
+    )?;
+    assert!(!err.is_empty());
+    assert!(repo_a.join("README.md").exists());
+    // Project B cannot delete project A's notes.
+    ok_json(
+        &call(
+            &env,
+            &a,
+            "context.write_project_note",
+            json!({ "relative_path": "keep.md", "content": "A" }),
+        )
+        .await?,
+    )?;
+    err_text(
+        &call(
+            &env,
+            &b,
+            "context.delete",
+            json!({ "relative_path": "keep.md" }),
+        )
+        .await?,
+    )?;
+    assert!(repo_a.join(".bot-swarm/context/keep.md").exists());
+
     Ok(())
 }
 
