@@ -3,6 +3,7 @@
 pub mod api_runner;
 pub mod cli_runner;
 pub mod error;
+pub mod models;
 pub mod runner;
 pub mod subagents;
 
@@ -17,6 +18,10 @@ pub use cli_runner::{
     CliHarnessRunner, CliParseState,
 };
 pub use error::{HarnessError, Result};
+pub use models::{
+    cli_model_args, cli_models, find_cli_model, validate_model_id, CliModel, CliModelArgs,
+    MAX_MODEL_ID_LEN,
+};
 pub use runner::{
     activity_kind_for_tool, AgentRunner, BoxFuture, CancellationToken, ChatMessage, ChatRole,
     HarnessEvent, TurnOutcome, TurnRequest,

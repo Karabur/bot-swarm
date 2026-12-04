@@ -92,6 +92,30 @@ bot-swarm-daemon provider logout claude
 6. Send a chat message to a Bot whose `bot.toml` has `harness = "claude"` (for example, the sample **Code Reviewer** Bot).
 7. Make sure that the Bot replies. If the turn fails with an authentication error, sign in again.
 
+## Model and reasoning level
+
+Each Bot runs one provider (`claude`, `codex`, `agy`, or an API provider), one model and one reasoning level. The chat composer shows them at the bottom right, for example **Fable 5.2 High**.
+
+To change them:
+
+1. Open a direct chat with the Bot.
+2. Click the model indicator at the bottom of the composer.
+3. Select a provider in the left rail. A provider whose CLI is not installed shows no usable models.
+4. Select a model. If the model is not in the list, type its name in **Search models…** and select **Use “name”**.
+5. Select a level in **Reasoning** (Low, Medium, High, Extra High or Max). **Default** lets the CLI decide.
+
+The choice is saved in the Bot's `bot.toml` and applies to the next turn of every session of that Bot:
+
+```toml
+harness = "claude"
+model = "claude-fable-5-2"   # no key: the CLI's own default model
+effort = "high"              # low | medium | high | xhigh | max; no key: the CLI's own default
+```
+
+An API Bot (`harness = "api:<provider>/<model>"`) names its model in `harness` and has no reasoning level.
+
+The model lists are a snapshot of what each CLI offered when this version was built. They are in `crates/bs-harnesses/src/models.rs`.
+
 ## Sandbox and permissions
 
 Bot Swarm runs every CLI agent (`claude`, `codex`, `agy`) inside the OS kernel sandbox (`nono`, or the built-in macOS Seatbelt profile). The sandbox is the guard: inside it, the CLIs run with full access by default, because agent turns cannot answer permission prompts. If no kernel sandbox is available, agent runs fail instead of running unsandboxed.

@@ -141,6 +141,8 @@ async fn setup_db(tmp: &Path, harness: &str) -> Result<(AppPaths, StorageDb, Pat
         triggers: Vec::new(),
         allowed_secrets: Vec::new(),
         cli_mode: None,
+        model: None,
+        effort: None,
     };
     // The executor checks the pinned `bot.toml` on disk before every turn (`SEC-S2`).
     let bot_toml = bot_workspace.join("bot.toml");
@@ -591,6 +593,61 @@ async fn user_deny_list_and_cli_mode_apply_to_every_cli_turn() -> Result<()> {
         .denied_paths
         .contains(&canon(&home.join("work/secret"))));
     assert!(!second.skip_permission_prompts);
+    Ok(())
+}
+
+/// The Bot's `model` and `effort` reach every CLI turn; a change applies to the next turn.
+#[tokio::test]
+async fn bot_model_and_effort_apply_to_the_next_cli_turn() -> Result<()> {
+    let runner = streaming_runner();
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let set = |model: Option<&'static str>, effort| {
+        let db = env.db.clone();
+        async move {
+            let mut rec = db
+                .bots()
+                .get_bot(None, &BotId::new(BOT))
+                .await?
+                .ok_or_else(|| anyhow!("missing bot"))?;
+            rec.manifest.model = model.map(ToOwned::to_owned);
+            rec.manifest.effort = effort;
+            db.bots().upsert_bot(&rec).await?;
+            anyhow::Ok(())
+        }
+    };
+
+    env.scheduler.run_chat_turn(&chat, "one".to_owned()).await?;
+    let first = runner.requests().remove(0);
+    assert_eq!((first.model, first.effort), (None, None));
+
+    set(
+        Some("claude-fable-5-2"),
+        Some(bs_proto::ReasoningEffort::High),
+    )
+    .await?;
+    env.scheduler.run_chat_turn(&chat, "two".to_owned()).await?;
+    let second = runner.requests().remove(1);
+    assert_eq!(second.model.as_deref(), Some("claude-fable-5-2"));
+    assert_eq!(second.effort, Some(bs_proto::ReasoningEffort::High));
+
+    // A name that could be read as an option never reaches the command line.
+    set(Some("--dangerously-skip-permissions"), None).await?;
+    let result = env
+        .scheduler
+        .run_chat_turn(&chat, "three".to_owned())
+        .await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result.output_text.contains("bot.toml `model`"),
+        "{}",
+        result.output_text
+    );
+    assert_eq!(runner.requests().len(), 2);
     Ok(())
 }
 

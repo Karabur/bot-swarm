@@ -1,12 +1,14 @@
 import type {
   BotId,
   BotManifest,
+  BotModelOptions,
   BotWorkspaceFiles,
   CatalogWithItems,
   ChatMessage,
   PluginSettingsPayload,
   PowerThrottleEvent,
   ProjectId,
+  ReasoningEffort,
   ProjectManifest,
   PackageExportResult,
   PackageImportOutcome,
@@ -374,6 +376,29 @@ export class SkinSdkClient {
     return this.transport.invoke<BotSaveResult>("bot_save_workspace", {
       ...args,
     });
+  }
+
+  /** What a Bot runs (provider, model, reasoning level) and what it can run. */
+  bot_model_options(args: {
+    bot_id: BotId;
+    project_id?: ProjectId | null;
+  }): Promise<BotModelOptions> {
+    return this.transport.invoke<BotModelOptions>("bot_model_options", args);
+  }
+
+  /**
+   * Sets the provider, model and reasoning level of a Bot. `model: null` and `effort: null`
+   * mean the provider's own default. The change is a `bot.toml` save: from a skin that is not
+   * built-in it waits for the user's approval (`pending_config_trust` in the result).
+   */
+  bot_set_model(args: {
+    bot_id: BotId;
+    project_id?: ProjectId | null;
+    provider: string;
+    model?: string | null;
+    effort?: ReasoningEffort | null;
+  }): Promise<BotModelOptions> {
+    return this.transport.invoke<BotModelOptions>("bot_set_model", args);
   }
 
   /** The stored `project.toml` and repo path of a Project, for editors to start from. */

@@ -3241,6 +3241,8 @@ mod tests {
                 triggers: Vec::new(),
                 allowed_secrets: Vec::new(),
                 cli_mode: None,
+                model: None,
+                effort: None,
             },
             None,
         );
@@ -3321,6 +3323,8 @@ mod tests {
                 triggers: Vec::new(),
                 allowed_secrets: Vec::new(),
                 cli_mode: None,
+                model: None,
+                effort: None,
             },
             None,
         );
@@ -3475,6 +3479,8 @@ mod tests {
             triggers: Vec::new(),
             allowed_secrets: Vec::new(),
             cli_mode: None,
+            model: None,
+            effort: None,
         };
         init_bot_workspace(
             &bot_dir,
@@ -3978,6 +3984,8 @@ mod tests {
                 triggers: Vec::new(),
                 allowed_secrets: Vec::new(),
                 cli_mode: None,
+                model: None,
+                effort: None,
             },
             None,
         );
@@ -4060,6 +4068,8 @@ mod tests {
                 triggers: Vec::new(),
                 allowed_secrets: Vec::new(),
                 cli_mode: None,
+                model: None,
+                effort: None,
             },
             None,
         );
@@ -4460,6 +4470,8 @@ mod tests {
             triggers: Vec::new(),
             allowed_secrets: Vec::new(),
             cli_mode: None,
+            model: None,
+            effort: None,
         };
         scheduler.register_bot(None, bot_id.clone(), manifest(1), None);
         let start = |project: &str| {

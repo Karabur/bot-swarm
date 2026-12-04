@@ -94,6 +94,20 @@
       "file": "ipc_commands.rs",
       "returns": "Result<AuditLogPage>"
     },
+    "bot_model_options": {
+      "args": {
+        "bot_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "model_commands.rs",
+      "returns": "Result<BotModelView>"
+    },
     "bot_read_workspace": {
       "args": {
         "bot_id": {
@@ -162,6 +176,32 @@
       "args": {},
       "file": "access_commands.rs",
       "returns": "Result<BotSecretsView>"
+    },
+    "bot_set_model": {
+      "args": {
+        "bot_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "effort": {
+          "optional": true,
+          "type": "Option<ReasoningEffort>"
+        },
+        "model": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "provider": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "model_commands.rs",
+      "returns": "Result<BotModelView>"
     },
     "catalog_launch": {
       "args": {

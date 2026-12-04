@@ -59,6 +59,8 @@ fn bot_manifest(name: &str) -> BotManifest {
         triggers: Vec::new(),
         allowed_secrets: Vec::new(),
         cli_mode: None,
+        model: None,
+        effort: None,
     }
 }
 

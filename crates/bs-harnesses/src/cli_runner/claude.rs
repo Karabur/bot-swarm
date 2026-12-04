@@ -1,7 +1,8 @@
 //! External `claude` CLI adapter (`--output-format stream-json`, `--mcp-config`, `--resume`) (`T3.7`).
 
-use crate::cli_runner::CliParseState;
+use crate::cli_runner::{CliHarnessKind, CliParseState};
 use crate::error::Result;
+use crate::models::cli_model_args;
 use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
 use bs_proto::{ActivityKind, SessionState, SubagentId, TokenUsage, WorldSubagent};
 use serde_json::Value;
@@ -22,6 +23,17 @@ pub fn build_claude_args(req: &TurnRequest, mcp_config_path: &Path) -> Vec<Strin
     if req.skip_permission_prompts {
         args.push("--permission-mode".to_owned());
         args.push("bypassPermissions".to_owned());
+    }
+
+    // The Bot's model and reasoning level. Without them the CLI uses its own defaults.
+    let chosen = cli_model_args(CliHarnessKind::Claude, req.model.as_deref(), req.effort);
+    if let Some(model) = chosen.model {
+        args.push("--model".to_owned());
+        args.push(model);
+    }
+    if let Some(effort) = chosen.effort {
+        args.push("--effort".to_owned());
+        args.push(effort.as_str().to_owned());
     }
 
     if !req.system_preamble.trim().is_empty() {

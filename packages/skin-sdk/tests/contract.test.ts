@@ -31,6 +31,7 @@ import {
 } from "../src/index.js";
 import type {
   BotManifest,
+  BotModelOptions,
   BotSaveResult,
   BotWorkspaceFiles,
   CatalogLaunchResult,
@@ -40,6 +41,7 @@ import type {
   ChatSendResult,
   GroupChatPostResult,
   MemoryEntrySummary,
+  ModelProvider,
   PackageExportResult,
   PackageRollbackResult,
   PackageSummary,
@@ -150,6 +152,16 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
       agents_md: "",
       bot_toml: 'name = "Main"',
       manifest: SAMPLE_MANIFEST,
+    },
+  ],
+  bot_model_options: [{ bot_id: "bot_main", project_id: "proj_a" }],
+  bot_set_model: [
+    {
+      bot_id: "bot_main",
+      project_id: "proj_a",
+      provider: "claude",
+      model: "claude-fable-5-2",
+      effort: "high",
     },
   ],
   project_save_manifest: [
@@ -351,6 +363,25 @@ const MANIFEST_SPEC: Spec<BotManifest> = {
   max_concurrent_sessions: "required",
   triggers: "required",
   allowed_secrets: "required",
+  model: "optional",
+  effort: "optional",
+};
+const MODEL_OPTIONS_SPEC: Spec<BotModelOptions> = {
+  bot_id: "required",
+  project_id: "optional",
+  provider: "required",
+  model: "optional",
+  effort: "optional",
+  pending_config_trust: "required",
+  pending_reason: "optional",
+  providers: "required",
+};
+const MODEL_PROVIDER_SPEC: Spec<ModelProvider> = {
+  id: "required",
+  label: "required",
+  installed: "required",
+  custom_models: "required",
+  models: "required",
 };
 const CHAT_MESSAGE_SPEC: Spec<ChatMessage> = {
   msg_id: "required",
@@ -459,6 +490,14 @@ const RESULT_SPECS: Record<
       recent_memories: { spec: MEMORY_SPEC, many: true },
       manifest: { spec: MANIFEST_SPEC },
     },
+  },
+  bot_model_options: {
+    spec: MODEL_OPTIONS_SPEC,
+    nested: { providers: { spec: MODEL_PROVIDER_SPEC, many: true } },
+  },
+  bot_set_model: {
+    spec: MODEL_OPTIONS_SPEC,
+    nested: { providers: { spec: MODEL_PROVIDER_SPEC, many: true } },
   },
   bot_save_workspace: {
     spec: {

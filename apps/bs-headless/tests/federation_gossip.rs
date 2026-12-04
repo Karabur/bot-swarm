@@ -177,6 +177,8 @@ async fn paired_nodes_gossip_group_chat_and_remote_mention_wakes_bot() -> Result
             triggers: Vec::new(),
             allowed_secrets: Vec::new(),
             cli_mode: None,
+            model: None,
+            effort: None,
         },
         None,
     );

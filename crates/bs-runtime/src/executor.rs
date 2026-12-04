@@ -654,6 +654,21 @@ async fn plan_turn(
         previous_external_session(shared, &ctx.session_id, &harness).await;
 
     if harness.starts_with("cli:") {
+        // The Bot's model and reasoning level go with the Bot's own harness. A turn that runs
+        // on another harness (a workflow step) uses that CLI's defaults.
+        if let Some(manifest) = bot.as_ref().map(|b| &b.manifest) {
+            if normalize_harness(&manifest.harness).ok().as_deref() == Some(harness.as_str()) {
+                request.model = match manifest.model.as_deref() {
+                    Some(raw) => Some(
+                        bs_harnesses::validate_model_id(raw)
+                            .map_err(|e| Blocked(format!("bot.toml `model`: {e}")))?
+                            .to_owned(),
+                    ),
+                    None => None,
+                };
+                request.effort = manifest.effort;
+            }
+        }
         let runner = plan_cli(
             shared,
             &mut request,

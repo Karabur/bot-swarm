@@ -114,6 +114,8 @@ async fn setup_node(root: &Path) -> Result<()> {
         triggers: Vec::new(),
         allowed_secrets: Vec::new(),
         cli_mode: None,
+        model: None,
+        effort: None,
     };
     let bot_toml = bot_workspace.join("bot.toml");
     std::fs::write(&bot_toml, toml::to_string(&manifest)?)?;

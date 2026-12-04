@@ -87,6 +87,8 @@ Example **`bot.toml`** (inside a Bot's workspace):
 ```toml
 name = "Release-Guardian"
 harness = "claude"                   # or "api:anthropic/claude-sonnet", "codex", etc.
+model = "claude-fable-5-2"           # Optional, CLI harnesses: the model. Default: the CLI's own
+effort = "high"                      # Optional, CLI harnesses: low | medium | high | xhigh | max
 max_concurrent_sessions = 4          # Caps background task + automation pool (chat stays unblocked)
 
 [[triggers]]

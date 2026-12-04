@@ -94,6 +94,10 @@ pub struct TurnRequest {
     pub history: Vec<ChatMessage>,
     /// Prior external CLI session ID for `--resume` continuity (`T3.7`).
     pub external_session_id: Option<String>,
+    /// Model a CLI harness runs (the Bot's `model`). `None`: the CLI's own default.
+    pub model: Option<String>,
+    /// Reasoning effort of a CLI harness (the Bot's `effort`). `None`: the CLI's own default.
+    pub effort: Option<bs_proto::ReasoningEffort>,
     /// Ephemeral `{{BS_SECRET:...}}` lease placeholder for Native API authentication (`T3.6`).
     pub api_secret_lease: Option<String>,
     /// Optional API base URL override (e.g., Ollama or test endpoint).
@@ -160,6 +164,8 @@ impl TurnRequest {
             prompt: prompt.into(),
             history: Vec::new(),
             external_session_id: None,
+            model: None,
+            effort: None,
             api_secret_lease: None,
             api_base_url: None,
             mcp_sock_path: None,

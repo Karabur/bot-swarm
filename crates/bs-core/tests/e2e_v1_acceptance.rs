@@ -262,6 +262,8 @@ async fn e2e_unblocked_chat_spawns_parallel_worktree_tasks_and_merges() -> Resul
             triggers: Vec::new(),
             allowed_secrets: Vec::new(),
             cli_mode: None,
+            model: None,
+            effort: None,
         },
         None,
     );
@@ -501,6 +503,8 @@ async fn e2e_webhook_triggers_durable_looping_workflow_and_resumes_after_crash()
             }],
             allowed_secrets: Vec::new(),
             cli_mode: None,
+            model: None,
+            effort: None,
         },
     );
 

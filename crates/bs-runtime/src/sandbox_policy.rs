@@ -664,6 +664,8 @@ mod tests {
             triggers: Vec::new(),
             allowed_secrets: Vec::new(),
             cli_mode: Some(CliMode::CliDefault),
+            model: None,
+            effort: None,
         };
         assert_eq!(
             effective_cli_mode(Some(&manifest), CliMode::FullAccess),

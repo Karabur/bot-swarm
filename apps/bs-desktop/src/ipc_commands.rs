@@ -1530,17 +1530,15 @@ async fn launch_workflow(
     Ok(started.session_id)
 }
 
-pub async fn bot_read_workspace_impl(
+/// The stored record of a Bot. A skin often knows only the Bot id; its project then comes from
+/// the World.
+pub(crate) async fn find_bot_record(
     state: &DesktopHostState,
-    bot_id: String,
-    project_id: Option<String>,
-) -> Result<BotWorkspaceView> {
+    bot_id: &str,
+    project_id: Option<&str>,
+) -> Result<(BotId, Option<ProjectId>, BotRecord)> {
     let bid = bot_id.parse::<BotId>()?;
-    let mut pid = project_id
-        .as_deref()
-        .map(str::parse::<ProjectId>)
-        .transpose()?;
-    // A skin often knows only the Bot id; take its project from the World when not given.
+    let mut pid = project_id.map(str::parse::<ProjectId>).transpose()?;
     if pid.is_none() {
         pid = state
             .world_hub
@@ -1557,6 +1555,15 @@ pub async fn bot_read_workspace_impl(
         .get_bot(pid.as_ref(), &bid)
         .await?
         .ok_or_else(|| DesktopError::NotFound(format!("bot `{bid}`")))?;
+    Ok((bid, pid, rec))
+}
+
+pub async fn bot_read_workspace_impl(
+    state: &DesktopHostState,
+    bot_id: String,
+    project_id: Option<String>,
+) -> Result<BotWorkspaceView> {
+    let (bid, pid, rec) = find_bot_record(state, &bot_id, project_id.as_deref()).await?;
 
     let workspace = PathBuf::from(&rec.workspace_path);
     let ctx = load_bot_context(&workspace, 10).await?;
@@ -3120,7 +3127,7 @@ pub async fn bot_read_workspace(
 }
 
 /// Brings the Core approval window forward so the user can confirm a pending config.
-fn surface_pending_config_trust(app: &AppHandle) {
+pub(crate) fn surface_pending_config_trust(app: &AppHandle) {
     if let Err(err) = open_or_focus_approval_window(app) {
         tracing::warn!(error = %err, "failed to open core-approval window for pending config trust");
     }

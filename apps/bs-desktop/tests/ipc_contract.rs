@@ -466,6 +466,32 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             pending_reason: None,
         })?,
     );
+    let model_view = |pending: bool| {
+        use bs_desktop::model_commands::{BotModelView, ModelChoiceView, ModelProviderView};
+        use bs_proto::ReasoningEffort;
+        BotModelView {
+            bot_id: BotId::new("bot_main"),
+            project_id: Some(ProjectId::new("proj_contract")),
+            provider: "claude".to_owned(),
+            model: Some("claude-fable-5-2".to_owned()),
+            effort: Some(ReasoningEffort::High),
+            pending_config_trust: pending,
+            pending_reason: pending.then(|| "`acme.neon` is a third-party skin.".to_owned()),
+            providers: vec![ModelProviderView {
+                id: "claude".to_owned(),
+                label: "Claude".to_owned(),
+                installed: true,
+                custom_models: true,
+                models: vec![ModelChoiceView {
+                    id: "claude-fable-5-2".to_owned(),
+                    label: "Claude Fable 5.2".to_owned(),
+                    efforts: ReasoningEffort::ALL.to_vec(),
+                }],
+            }],
+        }
+    };
+    r.insert("bot_model_options", wire(model_view(false))?);
+    r.insert("bot_set_model", wire(model_view(true))?);
     r.insert(
         "project_save_manifest",
         wire(ProjectSaveResponse {

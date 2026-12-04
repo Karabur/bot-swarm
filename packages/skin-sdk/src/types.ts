@@ -335,6 +335,50 @@ export interface BotManifest {
   max_concurrent_sessions: number;
   triggers: TriggerSpec[];
   allowed_secrets: string[];
+  /** Model of a CLI harness. Absent: the CLI's own default. */
+  model?: string | null;
+  /** Reasoning level of a CLI harness. Absent: the CLI's own default. */
+  effort?: ReasoningEffort | null;
+}
+
+/** How much a CLI harness reasons before it answers, lowest first. */
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
+/** One model of a provider (`bot_model_options`). */
+export interface ModelChoice {
+  /** The value of `model` in `bot.toml`. */
+  id: string;
+  label: string;
+  /** Reasoning levels the model takes, lowest first. Empty: the model has no levels. */
+  efforts: ReasoningEffort[];
+}
+
+/** One provider in the model selector: an agent CLI, or the API provider the Bot is on. */
+export interface ModelProvider {
+  /** `claude`, `codex`, `agy`, or `api:<provider>`. */
+  id: string;
+  label: string;
+  /** A CLI provider: the CLI is installed. */
+  installed: boolean;
+  /** The provider also takes a model name that is not in `models`. */
+  custom_models: boolean;
+  models: ModelChoice[];
+}
+
+/** What a Bot runs and what it can run (`bot_model_options`, `bot_set_model`). */
+export interface BotModelOptions {
+  bot_id: BotId;
+  project_id?: ProjectId | null;
+  /** The id of the Bot's provider. A harness the host does not know matches no provider. */
+  provider: string;
+  /** `null`: the provider's own default model. */
+  model?: string | null;
+  /** `null`: the provider's own default reasoning level. */
+  effort?: ReasoningEffort | null;
+  /** The Bot's `bot.toml` waits for the user's approval; the Bot does not run until then. */
+  pending_config_trust: boolean;
+  pending_reason?: string | null;
+  providers: ModelProvider[];
 }
 
 /** One `memory/` file of a Bot workspace (`bot_read_workspace`). */

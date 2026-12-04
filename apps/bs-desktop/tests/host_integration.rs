@@ -577,6 +577,8 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
             triggers: Vec::new(),
             allowed_secrets: Vec::new(),
             cli_mode: None,
+            model: None,
+            effort: None,
         },
         "# Soul".to_owned(),
         "# Agents".to_owned(),

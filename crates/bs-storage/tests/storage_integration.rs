@@ -47,6 +47,8 @@ fn sample_bot_manifest(name: &str) -> BotManifest {
         }],
         allowed_secrets: vec!["github_token".to_owned()],
         cli_mode: None,
+        model: None,
+        effort: None,
     }
 }
 

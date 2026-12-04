@@ -1,6 +1,36 @@
 {
   "_generated": "by apps/bs-desktop/tests/ipc_contract.rs; do not edit",
   "responses": {
+    "bot_model_options": {
+      "bot_id": "bot_main",
+      "effort": "high",
+      "model": "claude-fable-5-2",
+      "pending_config_trust": false,
+      "pending_reason": null,
+      "project_id": "proj_contract",
+      "provider": "claude",
+      "providers": [
+        {
+          "custom_models": true,
+          "id": "claude",
+          "installed": true,
+          "label": "Claude",
+          "models": [
+            {
+              "efforts": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "id": "claude-fable-5-2",
+              "label": "Claude Fable 5.2"
+            }
+          ]
+        }
+      ]
+    },
     "bot_read_workspace": {
       "agents_md": "# Agents",
       "bot_id": "bot_main",
@@ -43,6 +73,36 @@
       "pending_reason": null,
       "sha256": "0123456789abcdef0123456789abcdef",
       "workspace_path": "/tmp/bots/main"
+    },
+    "bot_set_model": {
+      "bot_id": "bot_main",
+      "effort": "high",
+      "model": "claude-fable-5-2",
+      "pending_config_trust": true,
+      "pending_reason": "`acme.neon` is a third-party skin.",
+      "project_id": "proj_contract",
+      "provider": "claude",
+      "providers": [
+        {
+          "custom_models": true,
+          "id": "claude",
+          "installed": true,
+          "label": "Claude",
+          "models": [
+            {
+              "efforts": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ],
+              "id": "claude-fable-5-2",
+              "label": "Claude Fable 5.2"
+            }
+          ]
+        }
+      ]
     },
     "catalog_launch": {
       "session_id": "sess_contract_1",

@@ -7,8 +7,9 @@
 //!   `tool` (`tool_name` + `tool_info.parameters`, then the same `step_index` reaches `DONE`).
 //! - `{"event":"result","result":{"status":"SUCCESS"|…,"response":"…"}}` — final outcome.
 
-use crate::cli_runner::CliParseState;
+use crate::cli_runner::{CliHarnessKind, CliParseState};
 use crate::error::Result;
+use crate::models::cli_model_args;
 use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
 use bs_mcp::ENV_MCP_SOCK;
 use serde_json::{json, Value};
@@ -132,6 +133,18 @@ pub fn build_agy_args(req: &TurnRequest, _mcp_config_path: &Path) -> Vec<String>
     // Headless turns cannot answer permission prompts; the kernel sandbox is the boundary.
     if req.skip_permission_prompts {
         args.push("--dangerously-skip-permissions".to_owned());
+    }
+
+    // The Bot's model and reasoning level. `agy models` (1.5.21) lists most models once per
+    // level (`gemini-4-neon-high`); `cli_model_args` builds that name.
+    let chosen = cli_model_args(CliHarnessKind::Agy, req.model.as_deref(), req.effort);
+    if let Some(model) = chosen.model {
+        args.push("--model".to_owned());
+        args.push(model);
+    }
+    if let Some(effort) = chosen.effort {
+        args.push("--effort".to_owned());
+        args.push(effort.as_str().to_owned());
     }
 
     if let Some(ref ext_id) = req.external_session_id {

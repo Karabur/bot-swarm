@@ -98,6 +98,8 @@ async fn add_bot(paths: &AppPaths, db: &StorageDb, slug: &str, role: &str) -> Re
         triggers: Vec::new(),
         allowed_secrets: Vec::new(),
         cli_mode: None,
+        model: None,
+        effort: None,
     };
     let bot_toml = workspace.join("bot.toml");
     std::fs::write(&bot_toml, toml::to_string(&manifest)?)?;

@@ -1015,6 +1015,8 @@ mod tests {
                     triggers: Vec::new(),
                     allowed_secrets: Vec::new(),
                     cli_mode: None,
+                    model: None,
+                    effort: None,
                 },
                 trust_status: StoredTrustStatus::Trusted,
                 paused: false,

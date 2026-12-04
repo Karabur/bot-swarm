@@ -99,6 +99,48 @@ pub struct BotManifest {
     /// `None` uses the node default from Settings (full access unless changed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_mode: Option<CliMode>,
+    /// Model the CLI harness runs (`claude --model`, `codex -m`, `agy --model`).
+    /// `None` uses the CLI's own default. An `api:` harness names its model in `harness`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort of the CLI harness. `None` uses the CLI's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
+}
+
+/// How much a CLI harness reasons before it answers (`claude --effort`, codex
+/// `model_reasoning_effort`, `agy --effort`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    /// Every level, lowest first.
+    pub const ALL: [Self; 5] = [Self::Low, Self::Medium, Self::High, Self::Xhigh, Self::Max];
+
+    /// The name used in `bot.toml`, on the IPC wire and in the CLI flags.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// Parses `low` / `medium` / `high` / `xhigh` / `max`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|level| level.as_str() == raw.trim())
+    }
 }
 
 /// How a CLI harness (`claude`, `codex`, `agy`) treats its own permission prompts.

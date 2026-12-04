@@ -10,7 +10,7 @@ pub mod world;
 
 pub use config::{
     BotManifest, CatchUpPolicy, CliMode, ContextMountSpec, EnvEventKind, ProjectManifest,
-    TriggerAction, TriggerSpec, DEFAULT_MAX_CONCURRENT_SESSIONS,
+    ReasoningEffort, TriggerAction, TriggerSpec, DEFAULT_MAX_CONCURRENT_SESSIONS,
 };
 pub use hlc::{ClockDriftError, HlcClock, HlcParseError, HlcTimestamp, MAX_CLOCK_DRIFT_MS};
 pub use ids::{

@@ -1,7 +1,8 @@
 //! External `codex` CLI adapter (`codex exec --json`) (`T3.7`).
 
-use crate::cli_runner::CliParseState;
+use crate::cli_runner::{CliHarnessKind, CliParseState};
 use crate::error::Result;
+use crate::models::cli_model_args;
 use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
 use bs_mcp::{ENV_MCP_SOCK, ENV_MCP_TOKEN};
 use bs_proto::{ActivityKind, TokenUsage};
@@ -62,6 +63,18 @@ pub fn build_codex_args(req: &TurnRequest, bot_swarm_bin: &Path) -> Vec<String> 
     // in environments that are externally sandboxed").
     if req.skip_permission_prompts {
         args.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
+    }
+
+    // The Bot's model and reasoning level (exec-level options, so before `resume`). Verified
+    // with codex-cli 0.170.0: `-m <model>` and `-c model_reasoning_effort="<level>"`.
+    let chosen = cli_model_args(CliHarnessKind::Codex, req.model.as_deref(), req.effort);
+    if let Some(model) = chosen.model {
+        args.push("-m".to_owned());
+        args.push(model);
+    }
+    if let Some(effort) = chosen.effort {
+        args.push("-c".to_owned());
+        args.push(format!("model_reasoning_effort=\"{}\"", effort.as_str()));
     }
 
     if let Some(ref ext_id) = req.external_session_id {

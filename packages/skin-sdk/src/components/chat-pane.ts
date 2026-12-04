@@ -1,6 +1,8 @@
 import { BsElement } from "../base-element.js";
+import { pendingConfigTrustNotice } from "../ipc.js";
 import type {
   BotId,
+  BotModelOptions,
   ChatMessage,
   ProjectId,
   SessionId,
@@ -15,8 +17,17 @@ import {
   projectWorkspaceChannelId,
 } from "../utils/channels.js";
 import { renderSafeMarkdown } from "../utils/markdown.js";
+import {
+  MODEL_MENU_CSS,
+  ModelMenu,
+  type ModelPick,
+  modelIndicatorParts,
+  providerIcon,
+} from "./model-menu.js";
 
 const EXTRA_CSS = `
+/* The model popover is placed against the pane. */
+:host { position: relative; }
 :host {
   height: 100%;
   display: flex;
@@ -287,6 +298,13 @@ const EXTRA_CSS = `
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+/* In a narrow pane the hint shortens; the buttons keep their size. */
+.bs-composer-hints > .bs-muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .bs-mention-pill {
   appearance: none;
@@ -307,6 +325,8 @@ const EXTRA_CSS = `
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: none;
+  max-width: 100%;
 }
 .bs-task-shortcut-btn {
   appearance: none;
@@ -317,6 +337,7 @@ const EXTRA_CSS = `
   padding: 4px 9px;
   font-size: 11.5px;
   font-family: inherit;
+  white-space: nowrap;
   cursor: pointer;
   transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
 }
@@ -435,9 +456,39 @@ export class BsChatPane extends BsElement {
    * scrolls up to read, it stays where it is until the user scrolls back to the bottom.
    */
   private followLatest = true;
+  /**
+   * What each Bot runs (provider, model, reasoning level), by conversation key. `null`: the
+   * host gave nothing (an older host, or a Bot of another Node), so no indicator shows.
+   */
+  private modelOptions = new Map<string, BotModelOptions | null>();
+  private modelLoading = new Set<string>();
+  private readonly modelMenu: ModelMenu;
+  private readonly onPointerDownOutsideMenu = (ev: Event): void => {
+    const path = ev.composedPath();
+    const inside = path.some(
+      (node) =>
+        node === this.modelMenu.element ||
+        (node instanceof HTMLElement && node.dataset.action === "open-model-menu"),
+    );
+    if (!inside) this.modelMenu.close();
+  };
 
   constructor() {
-    super(EXTRA_CSS);
+    super(EXTRA_CSS + MODEL_MENU_CSS);
+    this.modelMenu = new ModelMenu({
+      pick: (choice) => void this.applyModelPick(choice),
+      closed: () => {
+        document.removeEventListener("pointerdown", this.onPointerDownOutsideMenu, true);
+        const indicator = this.modelIndicator();
+        indicator?.setAttribute("aria-expanded", "false");
+        // Focus goes back to where the popover came from, unless it went elsewhere already.
+        if (deepActiveElement() === null || this.modelMenu.element.contains(deepActiveElement())) {
+          indicator?.focus();
+        }
+      },
+    });
+    // Outside `bodyEl`: a render does not build the popover again (see `ModelMenu`).
+    this.root.appendChild(this.modelMenu.element);
   }
 
   get mode(): ChatMode {
@@ -524,13 +575,130 @@ export class BsChatPane extends BsElement {
       this.mentionPrefix = null;
       // Another conversation opens at its latest message.
       this.followLatest = true;
+      this.modelMenu.close();
     }
     if (!this.conv.historyLoaded) this.scheduleHistoryLoad();
+    this.scheduleModelOptionsLoad();
     this.render();
   }
 
   protected onConnect(): void {
     if (!this.conv.historyLoaded) this.scheduleHistoryLoad();
+    this.scheduleModelOptionsLoad();
+  }
+
+  /** As `scheduleHistoryLoad`: only the conversation that stays after a batch of changes. */
+  private scheduleModelOptionsLoad(): void {
+    queueMicrotask(() => this.loadModelOptions());
+  }
+
+  protected onDisconnect(): void {
+    this.modelMenu.close();
+  }
+
+  /** The Bot whose model the composer shows: the Bot of a direct chat. */
+  private modelBotId(): BotId | undefined {
+    if (this._mode !== "dm") return undefined;
+    return this._botId ?? this.resolveActiveBot()?.id;
+  }
+
+  private modelIndicator(): HTMLButtonElement | null {
+    return this.root.querySelector<HTMLButtonElement>('[data-action="open-model-menu"]');
+  }
+
+  /** Reads what the current Bot runs, once per conversation (`force` reads it again). */
+  private loadModelOptions(force = false): void {
+    const botId = this.modelBotId();
+    const key = this.convKey;
+    if (!botId || !this.isConnected || this.modelLoading.has(key)) return;
+    if (this.modelOptions.has(key) && !force) return;
+    this.modelLoading.add(key);
+    void this.client
+      .bot_model_options({ bot_id: botId, project_id: this._projectId ?? null })
+      .then(
+        (options) => {
+          this.modelOptions.set(key, options ?? null);
+          if (options && key === this.convKey && this.modelMenu.isOpen) {
+            this.modelMenu.setOptions(options);
+          }
+        },
+        () => {
+          // No indicator is better than a wrong one. A forced refresh keeps what it had.
+          if (!this.modelOptions.has(key)) this.modelOptions.set(key, null);
+        },
+      )
+      .finally(() => {
+        this.modelLoading.delete(key);
+        if (key === this.convKey) this.render();
+      });
+  }
+
+  private toggleModelMenu(): void {
+    if (this.modelMenu.isOpen) {
+      this.modelMenu.close();
+      return;
+    }
+    const options = this.modelOptions.get(this.convKey);
+    if (!options) return;
+    this.modelMenu.open(options);
+    document.addEventListener("pointerdown", this.onPointerDownOutsideMenu, true);
+    this.placeModelMenu();
+    // The list of installed CLIs and the Bot's settings can have changed since the first read.
+    this.loadModelOptions(true);
+  }
+
+  /** Puts the open popover above the indicator, inside the pane. */
+  private placeModelMenu(): void {
+    if (!this.modelMenu.isOpen) return;
+    const indicator = this.modelIndicator();
+    if (!indicator) {
+      this.modelMenu.close();
+      return;
+    }
+    indicator.setAttribute("aria-expanded", "true");
+    const pane = this.getBoundingClientRect();
+    const anchor = indicator.getBoundingClientRect();
+    const style = this.modelMenu.element.style;
+    // Its right edge is the indicator's; in a narrow pane it moves right to stay inside.
+    const room = pane.width - this.modelMenu.element.offsetWidth - 8;
+    const right = Math.min(pane.right - anchor.right, room);
+    style.right = `${Math.max(8, Math.round(right))}px`;
+    style.bottom = `${Math.max(8, Math.round(pane.bottom - anchor.top + 6))}px`;
+  }
+
+  /** Saves the user's choice for the current Bot and shows the result. */
+  private async applyModelPick(choice: ModelPick): Promise<void> {
+    const botId = this.modelBotId();
+    const key = this.convKey;
+    if (!botId) return;
+    this.modelMenu.setNote(null);
+    this.modelMenu.setBusy(true);
+    try {
+      const options = await this.client.bot_set_model({
+        bot_id: botId,
+        project_id: this._projectId ?? null,
+        provider: choice.provider,
+        model: choice.model,
+        effort: choice.effort,
+      });
+      if (options) {
+        this.modelOptions.set(key, options);
+        if (key === this.convKey) {
+          this.modelMenu.setOptions(options);
+          if (options.pending_config_trust) {
+            this.modelMenu.setNote({ kind: "warning", text: pendingConfigTrustNotice(options) });
+          }
+        }
+      }
+    } catch (err) {
+      this.modelMenu.setNote({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      this.modelMenu.setBusy(false);
+      if (key === this.convKey) this.render();
+    }
   }
 
   /**
@@ -1159,7 +1327,36 @@ export class BsChatPane extends BsElement {
       );
     }
 
+    const modelOptions = this.modelBotId() ? this.modelOptions.get(this.convKey) : null;
+    let modelIndicator: HTMLButtonElement | null = null;
+    if (modelOptions) {
+      const parts = modelIndicatorParts(modelOptions);
+      modelIndicator = el(
+        "button",
+        {
+          className: "bs-model-indicator",
+          attrs: {
+            type: "button",
+            "data-action": "open-model-menu",
+            "aria-haspopup": "dialog",
+            "aria-expanded": String(this.modelMenu.isOpen),
+            title: parts.title,
+            "aria-label": parts.title,
+          },
+          onClick: () => this.toggleModelMenu(),
+        },
+        [
+          providerIcon(parts.providerId),
+          el("span", { className: "bs-model-indicator-name", text: parts.model }),
+          parts.effort
+            ? el("span", { className: "bs-model-indicator-effort", text: parts.effort })
+            : null,
+        ],
+      );
+    }
+
     const actions = el("div", { className: "bs-composer-actions" }, [
+      modelIndicator,
       el("button", {
         className: "bs-task-shortcut-btn",
         text: "⚡ Task",
@@ -1225,5 +1422,7 @@ export class BsChatPane extends BsElement {
       input.focus();
       input.setSelectionRange(caret, caret);
     }
+    // The composer was built again: the open popover follows its new indicator.
+    this.placeModelMenu();
   }
 }

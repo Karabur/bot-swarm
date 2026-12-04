@@ -12,6 +12,7 @@ pub mod integration_commands;
 pub mod ipc_commands;
 pub mod live_update;
 pub mod logging;
+pub mod model_commands;
 pub mod onboarding;
 pub mod settings_commands;
 pub mod skin_protocol;
@@ -247,6 +248,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::catalog_launch,
             ipc_commands::bot_read_workspace,
             ipc_commands::bot_save_workspace,
+            model_commands::bot_model_options,
+            model_commands::bot_set_model,
             ipc_commands::project_read_manifest,
             ipc_commands::project_save_manifest,
             ipc_commands::plugin_get_settings,

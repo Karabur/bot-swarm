@@ -247,6 +247,8 @@ async fn seed_starter_bots(state: &DesktopHostState, harness: &str, record: &mut
                     triggers: Vec::new(),
                     allowed_secrets: Vec::new(),
                     cli_mode: None,
+                    model: None,
+                    effort: None,
                 },
                 soul.to_owned(),
                 agents.to_owned(),

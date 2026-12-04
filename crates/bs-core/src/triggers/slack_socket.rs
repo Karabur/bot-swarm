@@ -317,6 +317,8 @@ mod tests {
                 }],
                 allowed_secrets: Vec::new(),
                 cli_mode: None,
+                model: None,
+                effort: None,
             },
         );
 
