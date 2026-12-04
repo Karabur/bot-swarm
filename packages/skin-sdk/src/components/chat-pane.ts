@@ -10,6 +10,7 @@ import type {
   WorldBot,
 } from "../types.js";
 import { clearElement, deepActiveElement, el } from "../utils/dom.js";
+import { icon } from "../utils/icons.js";
 import {
   PROJECT_WORKSPACE_TOPIC,
   canonicalChannelId,
@@ -357,8 +358,7 @@ const EXTRA_CSS = `
   border: none;
   background: var(--bs-accent, #5e8bff);
   color: #fff;
-  font-size: 14px;
-  font-weight: 700;
+  font-size: 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1116,14 +1116,17 @@ export class BsChatPane extends BsElement {
                 void this.sendCurrentDraft();
               },
             }),
-            el("button", {
-              className: "bs-starter-chip",
-              text: "⚡ Audit codebase in background task",
-              attrs: { type: "button" },
-              onClick: () => {
-                void this.spawnDraftAsTask("Audit repository health and test coverage");
+            el(
+              "button",
+              {
+                className: "bs-starter-chip bs-with-icon",
+                attrs: { type: "button" },
+                onClick: () => {
+                  void this.spawnDraftAsTask("Audit repository health and test coverage");
+                },
               },
-            }),
+              [icon("zap"), "Audit codebase in background task"],
+            ),
           ]),
         ]),
       );
@@ -1193,16 +1196,19 @@ export class BsChatPane extends BsElement {
                   })
                 : null,
               el("div", { className: "bs-row" }, [
-                el("button", {
-                  className: "bs-ghost-action",
-                  text: "Inspect Task →",
-                  attrs: { type: "button", "data-action": "inspect-callback" },
-                  onClick: () => {
-                    this.emitEvent("bs-inspect-session", {
-                      sessionId: cb.task_session_id,
-                    });
+                el(
+                  "button",
+                  {
+                    className: "bs-ghost-action bs-with-icon",
+                    attrs: { type: "button", "data-action": "inspect-callback" },
+                    onClick: () => {
+                      this.emitEvent("bs-inspect-session", {
+                        sessionId: cb.task_session_id,
+                      });
+                    },
                   },
-                }),
+                  ["Inspect Task", icon("arrow-right")],
+                ),
               ]),
             ],
           ),
@@ -1210,16 +1216,19 @@ export class BsChatPane extends BsElement {
       } else {
         msgEl.appendChild(
           el("div", { className: "bs-msg-actions" }, [
-            el("button", {
-              className: "bs-ghost-action",
-              text: "↗ Spin off as Task",
-              attrs: {
-                type: "button",
-                "data-action": "spin-off-task",
-                "data-msg-id": msg.msg_id,
+            el(
+              "button",
+              {
+                className: "bs-ghost-action bs-with-icon",
+                attrs: {
+                  type: "button",
+                  "data-action": "spin-off-task",
+                  "data-msg-id": msg.msg_id,
+                },
+                onClick: () => void this.spinOffTask(msg),
               },
-              onClick: () => void this.spinOffTask(msg),
-            }),
+              [icon("arrow-up-right"), "Spin off as Task"],
+            ),
           ]),
         );
       }
@@ -1360,27 +1369,34 @@ export class BsChatPane extends BsElement {
 
     const actions = el("div", { className: "bs-composer-actions" }, [
       modelIndicator,
-      el("button", {
-        className: "bs-task-shortcut-btn",
-        text: "⚡ Task",
-        attrs: {
-          type: "button",
-          "data-action": "spawn-draft-task",
-          title: "Run prompt as an isolated background Task (⌘Enter)",
+      el(
+        "button",
+        {
+          className: "bs-task-shortcut-btn bs-with-icon",
+          attrs: {
+            type: "button",
+            "data-action": "spawn-draft-task",
+            title: "Run prompt as an isolated background Task (⌘Enter)",
+          },
+          onClick: () => void this.spawnDraftAsTask(),
         },
-        onClick: () => void this.spawnDraftAsTask(),
-      }),
-      el("button", {
-        className: "bs-send-btn",
-        text: "↑",
-        attrs: {
-          type: "button",
-          "data-action": "send-chat",
-          title: "Send message (Enter)",
-          ...(this.sending ? { disabled: "disabled" } : {}),
+        [icon("zap"), "Task"],
+      ),
+      el(
+        "button",
+        {
+          className: "bs-send-btn",
+          attrs: {
+            type: "button",
+            "data-action": "send-chat",
+            title: "Send message (Enter)",
+            "aria-label": "Send message",
+            ...(this.sending ? { disabled: "disabled" } : {}),
+          },
+          onClick: () => void this.sendCurrentDraft(),
         },
-        onClick: () => void this.sendCurrentDraft(),
-      }),
+        [icon("arrow-up")],
+      ),
     ]);
 
     composerBox.append(

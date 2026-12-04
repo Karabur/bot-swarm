@@ -2,6 +2,7 @@ import { BsElement } from "../base-element.js";
 import type { BotId, ProjectId } from "../types.js";
 import { PROJECT_WORKSPACE_TOPIC, canonicalChannelId } from "../utils/channels.js";
 import { clearElement, el } from "../utils/dom.js";
+import { icon } from "../utils/icons.js";
 
 const EXTRA_CSS = `
 .bs-roster {
@@ -115,7 +116,7 @@ const EXTRA_CSS = `
   border-radius: 5px;
   width: 22px;
   height: 22px;
-  font-size: 11px;
+  font-size: 12px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -278,7 +279,6 @@ export class BsBotRoster extends BsElement {
 
       const editBtn = el("button", {
         className: "bs-edit-trigger",
-        text: "✎",
         attrs: {
           type: "button",
           "data-edit-bot": bot.id,
@@ -289,7 +289,7 @@ export class BsBotRoster extends BsElement {
           ev.stopPropagation();
           this.emitEvent("bs-bot-edit", { botId: bot.id, bot });
         },
-      });
+      }, [icon("pencil")]);
 
       wrap.append(card, editBtn);
       panel.appendChild(wrap);

@@ -4,7 +4,8 @@ import type {
   ModelProvider,
   ReasoningEffort,
 } from "../types.js";
-import { clearElement, el, svgEl } from "../utils/dom.js";
+import { clearElement, el } from "../utils/dom.js";
+import { icon, providerLogo } from "../utils/icons.js";
 
 /**
  * The model selector of the chat composer: a small indicator (provider, model, reasoning level)
@@ -49,31 +50,9 @@ export interface ModelPick {
   effort: ReasoningEffort | null;
 }
 
-type IconShape = [tag: "path" | "circle", attrs: Record<string, string | number>];
-
-/** Plain marks, one per provider (not the providers' logos). */
-const PROVIDER_ICONS: Record<string, IconShape[]> = {
-  claude: [["path", { d: "M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4" }]],
-  codex: [
-    ["path", { d: "M12 3l7.8 4.5v9L12 21l-7.8-4.5v-9z" }],
-    ["path", { d: "M9.5 10l2.5 2-2.5 2M13.5 14h2" }],
-  ],
-  agy: [["path", { d: "M12 3.5 20 20l-8-4.2L4 20z" }]],
-  api: [
-    ["path", { d: "M8.5 7 4 12l4.5 5M15.5 7l4.5 5-4.5 5" }],
-    ["circle", { cx: 12, cy: 12, r: 1 }],
-  ],
-};
-
 export function providerIcon(providerId: string): SVGSVGElement {
   const key = providerId.startsWith("api:") ? "api" : providerId;
-  const shapes = PROVIDER_ICONS[key] ?? PROVIDER_ICONS.api;
-  const svg = svgEl(
-    "svg",
-    { viewBox: "0 0 24 24", "aria-hidden": "true", focusable: "false" },
-    shapes.map(([tag, attrs]) => svgEl(tag, attrs)),
-  );
-  svg.classList.add("bs-model-icon");
+  const svg = providerLogo(key, "bs-model-icon");
   svg.dataset.provider = key;
   return svg;
 }
@@ -130,11 +109,6 @@ export const MODEL_MENU_CSS = `
   width: 14px;
   height: 14px;
   flex: none;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
 }
 .bs-model-icon[data-provider="claude"] { color: var(--bs-provider-claude, #d97757); }
 .bs-model-icon[data-provider="agy"] { color: var(--bs-provider-agy, #6b9bff); }
@@ -330,9 +304,9 @@ export const MODEL_MENU_CSS = `
 .bs-model-row[data-muted="true"] .bs-model-row-label { color: var(--bs-text-muted, #8b95a7); }
 .bs-model-check {
   flex: none;
+  display: inline-flex;
   width: 14px;
   color: var(--bs-accent, #5e8bff);
-  font-weight: 700;
 }
 .bs-model-key {
   flex: none;
@@ -574,7 +548,7 @@ export class ModelMenu {
         },
         [
           el("span", { className: "bs-model-row-label", text: label }),
-          el("span", { className: "bs-model-check", text: checked ? "✓" : "" }),
+          el("span", { className: "bs-model-check" }, checked ? [icon("check")] : []),
           index < 9 ? el("span", { className: "bs-model-key", text: `⌘${index + 1}` }) : null,
         ],
       );

@@ -7,57 +7,14 @@ import {
   PROJECT_WORKSPACE_TOPIC,
   canonicalChannelId,
   createSkinSdk,
+  icon,
+  type IconName,
   type SkinSdkHandle,
 } from "@bot-swarm/skin-sdk";
 
 export interface ClassicDashboardOptions {
   sdk?: SkinSdkHandle;
   autoConnect?: boolean;
-}
-
-/** One SVG child of a footer icon: `[tag, attributes]`. */
-type IconShape = [tag: string, attrs: Record<string, string>];
-
-// Outline icons on a 24 px grid, drawn with `currentColor`.
-const ICON_SETTINGS: IconShape[] = [
-  [
-    "path",
-    {
-      d: "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z",
-    },
-  ],
-  ["circle", { cx: "12", cy: "12", r: "3" }],
-];
-const ICON_WORKFLOWS: IconShape[] = [
-  ["polygon", { points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" }],
-];
-const ICON_CONTEXT: IconShape[] = [
-  [
-    "path",
-    { d: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" },
-  ],
-  ["line", { x1: "12", y1: "11", x2: "12", y2: "17" }],
-  ["line", { x1: "9", y1: "14", x2: "15", y2: "14" }],
-];
-const ICON_EXTENSIONS: IconShape[] = [
-  ["rect", { x: "3", y: "3", width: "7", height: "7", rx: "1.5" }],
-  ["rect", { x: "3", y: "14", width: "7", height: "7", rx: "1.5" }],
-  ["rect", { x: "14", y: "14", width: "7", height: "7", rx: "1.5" }],
-  ["line", { x1: "17.5", y1: "3.5", x2: "17.5", y2: "9.5" }],
-  ["line", { x1: "14.5", y1: "6.5", x2: "20.5", y2: "6.5" }],
-];
-
-function createIcon(shapes: IconShape[]): SVGSVGElement {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("aria-hidden", "true");
-  for (const [tag, attrs] of shapes) {
-    const node = document.createElementNS(ns, tag);
-    for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
-    svg.appendChild(node);
-  }
-  return svg;
 }
 
 /** Mounts the lean, native split-view Classic Dashboard composed 100% from `@bot-swarm/skin-sdk`. */
@@ -118,7 +75,7 @@ export function mountClassicDashboard(
   const makeFooterBtn = (
     label: string,
     action: string,
-    icon: IconShape[],
+    iconName: IconName,
     onClick: () => void,
   ): HTMLButtonElement => {
     const btn = document.createElement("button");
@@ -127,23 +84,23 @@ export function mountClassicDashboard(
     btn.dataset.action = action;
     btn.title = label;
     btn.setAttribute("aria-label", label);
-    btn.appendChild(createIcon(icon));
+    btn.appendChild(icon(iconName, ""));
     btn.addEventListener("click", onClick);
     return btn;
   };
 
   // A Bot's soul is edited from the pencil button on its roster row, not from here.
   sidebarFooter.append(
-    makeFooterBtn("Settings", "open-settings", ICON_SETTINGS, () => {
+    makeFooterBtn("Settings", "open-settings", "settings", () => {
       void client.settings_open_window().catch(() => {});
     }),
-    makeFooterBtn("Workflows", "open-workflows", ICON_WORKFLOWS, () => {
+    makeFooterBtn("Workflows", "open-workflows", "zap", () => {
       drawer.openWorkflowLauncher(activeProjectId);
     }),
-    makeFooterBtn("Context", "open-context", ICON_CONTEXT, () => {
+    makeFooterBtn("Context", "open-context", "folder-plus", () => {
       drawer.openContextManager(activeProjectId ?? "proj_workspace");
     }),
-    makeFooterBtn("Extensions", "open-packages", ICON_EXTENSIONS, () => {
+    makeFooterBtn("Extensions", "open-packages", "blocks", () => {
       drawer.openPackageManager();
     }),
   );

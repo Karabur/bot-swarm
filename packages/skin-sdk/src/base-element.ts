@@ -14,6 +14,19 @@ export const SHARED_COMPONENT_CSS = `
 *, *::before, *::after {
   box-sizing: border-box;
 }
+/* Lucide icons from icon(): 1em square, in the color of the text. */
+.bs-icon {
+  flex: none;
+  width: 1em;
+  height: 1em;
+  vertical-align: -0.125em;
+}
+/* A button with an icon before its label. */
+.bs-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
 .bs-root {
   height: 100%;
   display: flex;

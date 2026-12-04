@@ -1,6 +1,7 @@
 import { BsElement } from "../base-element.js";
 import type { NodeId, ProjectId } from "../types.js";
 import { clearElement, el } from "../utils/dom.js";
+import { icon } from "../utils/icons.js";
 
 const EXTRA_CSS = `
 .bs-switcher {
@@ -32,7 +33,7 @@ const EXTRA_CSS = `
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1;
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease;
@@ -197,7 +198,6 @@ export class BsNodeProjectSwitcher extends BsElement {
         el("span", { className: "bs-section-label", text: "Projects" }),
         el("button", {
           className: "bs-icon-btn",
-          text: this.creating ? "×" : "+",
           attrs: {
             type: "button",
             "data-action": "toggle-create",
@@ -213,7 +213,7 @@ export class BsNodeProjectSwitcher extends BsElement {
                 ?.focus();
             }
           },
-        }),
+        }, [icon(this.creating ? "x" : "plus")]),
       ]),
     );
 

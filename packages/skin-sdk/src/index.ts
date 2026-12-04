@@ -4,6 +4,7 @@ export * from "./world-store.js";
 export * from "./base-element.js";
 export * from "./drawer-host.js";
 export * from "./utils/dom.js";
+export * from "./utils/icons.js";
 export * from "./utils/markdown.js";
 export * from "./utils/channels.js";
 
