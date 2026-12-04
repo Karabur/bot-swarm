@@ -70,7 +70,8 @@ const EXTRA_CSS = `
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 20px 24px 12px;
+  /* The bottom padding keeps room for the action row of the last message. */
+  padding: 20px 24px 28px;
   display: flex;
   flex-direction: column;
 }
@@ -188,14 +189,17 @@ const EXTRA_CSS = `
   font-size: 13.5px;
   line-height: 1.55;
 }
-/* Floats over the top right corner of the message, so a hidden row adds no empty space. */
+/* Floats directly below the message box, so the box has the size of its text
+   and a hidden row adds no empty space. The top padding joins the row to the
+   box: the pointer can move from the message to a button without a gap. */
 .bs-msg-actions {
   position: absolute;
-  top: -11px;
-  right: 10px;
+  top: 100%;
+  left: 12px;
   z-index: 1;
   display: flex;
   gap: 6px;
+  padding-top: 2px;
   opacity: 0;
   pointer-events: none;
   transition: opacity 120ms ease;
@@ -205,11 +209,10 @@ const EXTRA_CSS = `
   opacity: 1;
   pointer-events: auto;
 }
-/* A user bubble can be very small: its actions go beside it, not over it. */
+/* Below the right edge of a user bubble. A small bubble lets the row grow to the left. */
 .bs-msg[data-sender-kind="user"] .bs-msg-actions {
-  top: 50%;
-  right: calc(100% + 8px);
-  transform: translateY(-50%);
+  left: auto;
+  right: 0;
 }
 .bs-msg-actions .bs-ghost-action {
   background: var(--bs-surface, #1a1e28);
