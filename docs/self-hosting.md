@@ -50,7 +50,7 @@ pending. Approve both. The Builder then appears in the Project.
 The `bundled.sandbox.toolchain` extension is off by default. Switch it on for the Builder Bot
 only:
 
-- tray → **Access & Security…** → **Sandbox extensions** → `bundled.sandbox.toolchain` → on for
+- tray → **Settings…** → **Access & Security** → **Sandbox extensions** → `bundled.sandbox.toolchain` → on for
   the Builder Bot, or
 - `bot-swarm-daemon security extension bundled.sandbox.toolchain on --bot bot_builder`
 

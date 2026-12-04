@@ -13,7 +13,7 @@ use crate::ipc_commands::{
     project_save_manifest_impl, require_window_label,
 };
 use crate::state::DesktopHostState;
-use crate::trusted_ui::TRUSTED_WINDOW_PROVIDERS;
+use crate::trusted_ui::{caller_label, TRUSTED_WINDOW_PROVIDERS};
 use crate::LEGACY_INVALID_SAMPLE_WORKFLOW_YAML;
 use crate::{FIRST_RUN_SAMPLE_WORKFLOW_FILE, FIRST_RUN_SAMPLE_WORKFLOW_YAML};
 use bs_plugins::register_workflows_catalog;
@@ -329,7 +329,7 @@ pub async fn onboarding_status(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
 ) -> Result<OnboardingView> {
-    require_window_label(window.label(), TRUSTED_WINDOW_PROVIDERS)?;
+    require_window_label(&caller_label(&window), TRUSTED_WINDOW_PROVIDERS)?;
     onboarding_status_impl(state.inner()).await
 }
 
@@ -340,7 +340,7 @@ pub async fn onboarding_choose_harness(
     state: State<'_, DesktopHostState>,
     harness: String,
 ) -> Result<OnboardingRecord> {
-    require_window_label(window.label(), TRUSTED_WINDOW_PROVIDERS)?;
+    require_window_label(&caller_label(&window), TRUSTED_WINDOW_PROVIDERS)?;
     let choices = harness_choices(state.inner()).await;
     onboarding_choose_harness_impl(state.inner(), &harness, &choices).await
 }
@@ -351,6 +351,6 @@ pub async fn onboarding_dismiss(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
 ) -> Result<OnboardingRecord> {
-    require_window_label(window.label(), TRUSTED_WINDOW_PROVIDERS)?;
+    require_window_label(&caller_label(&window), TRUSTED_WINDOW_PROVIDERS)?;
     onboarding_dismiss_impl(state.inner())
 }

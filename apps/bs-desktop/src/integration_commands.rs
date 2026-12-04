@@ -1,7 +1,7 @@
-//! Trusted commands of the Access & Security window for integration triggers (`T4.3`):
+//! Trusted commands of the Access & Security page of Settings for integration triggers (`T4.3`):
 //! the webhook listener, webhook hooks and their signing secrets, and Slack Socket Mode.
 //!
-//! Only the Core-owned Access window may call them. Secrets go to the secret store and are
+//! Only that page of the Core-owned Settings window may call them. Secrets go to the secret store and are
 //! never returned.
 
 use std::sync::Arc;
@@ -16,8 +16,9 @@ use zeroize::Zeroizing;
 use crate::access_commands::ensure_trusted_access_caller;
 use crate::error::{DesktopError, Result};
 use crate::state::DesktopHostState;
+use crate::trusted_ui::caller_label;
 
-/// Audit actor for changes made in the Access window.
+/// Audit actor for changes made on the Access & Security page.
 const ACTOR: &str = "user";
 
 fn store_of(state: &DesktopHostState) -> Arc<dyn bs_vault::SecretStore> {
@@ -122,7 +123,7 @@ pub async fn integrations_view(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
 ) -> Result<IntegrationsView> {
-    integrations_view_impl(state.inner(), window.label()).await
+    integrations_view_impl(state.inner(), &caller_label(&window)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -133,7 +134,7 @@ pub async fn integrations_set_webhooks(
     bind: String,
     port: u16,
 ) -> Result<IntegrationsView> {
-    integrations_set_webhooks_impl(state.inner(), window.label(), enabled, bind, port).await
+    integrations_set_webhooks_impl(state.inner(), &caller_label(&window), enabled, bind, port).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -146,7 +147,7 @@ pub async fn integrations_hook_add(
 ) -> Result<IntegrationsView> {
     integrations_hook_add_impl(
         state.inner(),
-        window.label(),
+        &caller_label(&window),
         &connector,
         &hook_id,
         Zeroizing::new(secret),
@@ -161,7 +162,7 @@ pub async fn integrations_hook_remove(
     connector: String,
     hook_id: String,
 ) -> Result<IntegrationsView> {
-    integrations_hook_remove_impl(state.inner(), window.label(), &connector, &hook_id).await
+    integrations_hook_remove_impl(state.inner(), &caller_label(&window), &connector, &hook_id).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -170,7 +171,7 @@ pub async fn integrations_set_slack(
     state: State<'_, DesktopHostState>,
     enabled: bool,
 ) -> Result<IntegrationsView> {
-    integrations_set_slack_impl(state.inner(), window.label(), enabled).await
+    integrations_set_slack_impl(state.inner(), &caller_label(&window), enabled).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -179,5 +180,10 @@ pub async fn integrations_slack_token(
     state: State<'_, DesktopHostState>,
     token: Option<String>,
 ) -> Result<IntegrationsView> {
-    integrations_slack_token_impl(state.inner(), window.label(), token.map(Zeroizing::new)).await
+    integrations_slack_token_impl(
+        state.inner(),
+        &caller_label(&window),
+        token.map(Zeroizing::new),
+    )
+    .await
 }

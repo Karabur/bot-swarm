@@ -496,7 +496,7 @@ Milestone exit criteria:
        `./target/debug/bot-swarm-daemon selfhost install --repo .`
      - **2. Trust the configs:** open the repository as a Project in Bot Swarm; the approval
        window shows `project.toml` and `bot.toml` as pending; approve them.
-     - **3. Enable the toolchain:** tray → Access & Security → Sandbox extensions →
+     - **3. Enable the toolchain:** tray → Settings → Access & Security → Sandbox extensions →
        `bundled.sandbox.toolchain` on for the Builder Bot (or
        `bot-swarm-daemon security extension bundled.sandbox.toolchain on --bot bot_builder`).
      - **4. Ask the Builder:** in the Builder chat, say

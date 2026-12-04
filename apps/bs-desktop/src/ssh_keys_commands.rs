@@ -1,13 +1,14 @@
-//! IPC commands of the trusted `core-ssh-keys` window (Bot Swarm-owned SSH keys).
+//! IPC commands of the SSH Keys page of the trusted Settings window (Bot Swarm-owned SSH keys).
 //!
-//! **Security boundary (`SEC-U3`, `SEC-S3`):** only the compiled-in `core-ssh-keys` window may
-//! list, create, replace or delete keys. Only the public side of a key ([`SshKeyInfo`]: public
+//! **Security boundary (`SEC-U3`, `SEC-S3`):** only the compiled-in SSH Keys page (caller label
+//! `core-ssh-keys`, see [`crate::trusted_ui::caller_label`]) may list, create, replace or delete
+//! keys. Only the public side of a key ([`SshKeyInfo`]: public
 //! key line and fingerprint) reaches the window. A private key stays in the vault.
 
 use crate::error::{DesktopError, Result};
 use crate::ipc_commands::{now_ms_i64, IpcCaller};
 use crate::state::DesktopHostState;
-use crate::trusted_ui::TRUSTED_WINDOW_SSH_KEYS;
+use crate::trusted_ui::{caller_label, TRUSTED_WINDOW_SSH_KEYS};
 use bs_proto::ProjectId;
 use bs_storage::{BotRecord, NewAuditLog, ProjectRecord, StorageDb};
 use bs_vault::{SshKeyInfo, SshKeyScope, SshKeyStore};
@@ -20,7 +21,8 @@ pub const AUDIT_SSH_KEY_GENERATE: &str = "ssh_key.generate";
 /// Audit `action_kind` for deleting an SSH key.
 pub const AUDIT_SSH_KEY_DELETE: &str = "ssh_key.delete";
 
-/// Only the Core-owned `"core-ssh-keys"` window may read or change SSH keys.
+/// Only the SSH Keys page of the Core-owned Settings window (caller label `"core-ssh-keys"`)
+/// may read or change SSH keys.
 pub fn ensure_trusted_ssh_keys_caller(window_label: &str) -> Result<()> {
     if window_label == TRUSTED_WINDOW_SSH_KEYS {
         Ok(())
@@ -301,7 +303,7 @@ pub async fn ssh_keys_list(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
 ) -> Result<SshKeysView> {
-    ssh_keys_list_impl(state.inner(), window.label()).await
+    ssh_keys_list_impl(state.inner(), &caller_label(&window)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -313,7 +315,7 @@ pub async fn ssh_keys_generate(
 ) -> Result<SshKeyRow> {
     ssh_keys_generate_impl(
         state.inner(),
-        window.label(),
+        &caller_label(&window),
         scope,
         replace.unwrap_or(false),
     )
@@ -326,5 +328,5 @@ pub async fn ssh_keys_delete(
     state: State<'_, DesktopHostState>,
     scope: SshKeyScope,
 ) -> Result<bool> {
-    ssh_keys_delete_impl(state.inner(), window.label(), scope).await
+    ssh_keys_delete_impl(state.inner(), &caller_label(&window), scope).await
 }

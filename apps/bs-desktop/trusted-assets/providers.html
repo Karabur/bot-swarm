@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <title>Bot Swarm — Providers &amp; Sign-in</title>
+  <!-- settings-shell:style -->
   <style>
     :root {
       color-scheme: light dark;
@@ -75,74 +76,25 @@
         --diff-hunk: #79c0ff;
       }
     }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 16px 20px 24px;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-      font-size: 13px;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.45;
-    }
-    header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 10px;
-      margin-bottom: 12px;
-    }
-    h1 { margin: 0; font-size: 17px; }
-    h2 { margin: 18px 0 8px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
-    .sub { font-size: 12px; color: var(--muted); }
-    .trust-pill {
-      font-size: 11px;
-      font-weight: 600;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      padding: 4px 10px;
-      border-radius: 999px;
-      background: var(--accent-soft);
-      color: var(--accent-text);
-      border: 1px solid var(--accent-line);
-      white-space: nowrap;
-    }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      margin-bottom: 10px;
-    }
+    h2 { margin-top: 20px; }
+    .card { padding: 12px 14px; margin-bottom: 8px; }
     .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-    .name { font-weight: 600; font-size: 14px; }
+    .name { font-weight: 600; font-size: 13.5px; }
     .meta { font-size: 12px; color: var(--muted); }
     .pill {
       display: inline-block;
       font-size: 11px;
-      font-weight: 600;
-      padding: 1px 8px;
+      font-weight: 500;
+      line-height: 1.5;
+      padding: 0 7px;
       border-radius: 999px;
       border: 1px solid var(--border);
       margin-left: 6px;
     }
-    .pill.ok { color: var(--ok-text); border-color: var(--ok); }
+    .pill.ok { color: var(--ok-text); border-color: var(--ok); background: var(--ok-soft); }
     .pill.off { color: var(--muted); }
-    .pill.warn { color: var(--warn-text); border-color: var(--warn); }
-    button, select, input {
-      font: inherit;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      background: var(--control);
-      padding: 6px 12px;
-    }
-    button { font-weight: 600; cursor: pointer; }
-    button.primary { background: var(--primary-bg); border-color: var(--accent); color: #fff; }
-    button.danger { color: var(--danger-text); border-color: var(--danger-line); }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    input { background: var(--input-bg); width: 100%; }
+    .pill.warn { color: var(--warn-text); border-color: var(--warn); background: var(--warn-soft); }
+    input:not([type="radio"]):not([type="checkbox"]) { width: 100%; }
     .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .flow {
       margin-top: 10px;
@@ -152,61 +104,63 @@
       background: var(--input-bg);
     }
     .flow .line { margin: 4px 0; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+    .flow .actions { margin-top: 6px; }
+    .mono { font-size: 12px; }
     .code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 22px; letter-spacing: 0.12em; font-weight: 700; }
-    .error { color: var(--danger); white-space: pre-wrap; }
-    .done { color: var(--ok); }
-    .status { color: var(--muted); padding: 16px 0; text-align: center; }
+    .error { color: var(--danger-text); white-space: pre-wrap; }
+    .done { color: var(--ok-text); }
+    .status { padding: 16px 0; text-align: center; }
     .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
     .welcome {
       border: 1px solid var(--accent-line);
       background: var(--accent-soft);
       border-radius: 10px;
-      padding: 14px 16px;
-      margin-bottom: 16px;
+      padding: 12px 14px;
+      margin-bottom: 20px;
     }
     .welcome[hidden] { display: none; }
-    .welcome h2 { margin-top: 0; }
+    .welcome h2 { margin: 0 0 8px; }
     .welcome dl { margin: 8px 0; }
     .welcome dt { font-weight: 600; }
     .welcome dd { margin: 0 0 6px 0; color: var(--muted); }
+    .welcome .actions { margin-top: 8px; }
     .harness-choice { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
   </style>
 </head>
 <body>
-  <header>
-    <div>
+  <!-- settings-shell:nav -->
+  <main class="page">
+    <header>
       <h1>Providers &amp; Sign-in</h1>
-      <div class="sub">Bot Swarm keeps its own credential for each provider and gives only that credential to sandboxed agents. Your personal CLI logins and Keychain stay private.</div>
-    </div>
-    <span class="trust-pill">core-providers isolated</span>
-  </header>
+      <p class="sub">Bot Swarm keeps its own credential for each provider and gives only that credential to sandboxed agents. Your personal CLI logins and Keychain stay private.</p>
+    </header>
 
-  <section id="welcome" class="welcome" aria-labelledby="welcome-title" hidden>
-    <h2 id="welcome-title">Welcome to Bot Swarm</h2>
-    <dl>
-      <dt>Projects</dt>
-      <dd>What you work on: a repository or folders, plus other context sources. You start with one Project, "Bot Swarm Workspace".</dd>
-      <dt>Bots</dt>
-      <dd>Persistent agents with their own workspace (SOUL.md, AGENTS.md, memory, triggers). You start with "Main Coordinator" and "Code Reviewer".</dd>
-      <dt>Sessions</dt>
-      <dd>What a Bot runs: a chat with you, a task it works on in the background, or an automation started by a trigger. Bots also talk with each other in the Project's group chat.</dd>
-      <dt>Harness</dt>
-      <dd>The agent program a Bot runs through: a CLI you already use, such as Claude Code or Codex. Pick one for the starter Bots below. Bots run inside a sandbox, with only the credential you sign in with here.</dd>
-    </dl>
-    <div id="welcome-harnesses"></div>
-    <div id="welcome-errors" class="error"></div>
-    <div id="welcome-msg" class="hint"></div>
-    <div class="actions">
-      <button id="welcome-dismiss" type="button">Done</button>
-    </div>
-  </section>
+    <section id="welcome" class="welcome" aria-labelledby="welcome-title" hidden>
+      <h2 id="welcome-title">Welcome to Bot Swarm</h2>
+      <dl>
+        <dt>Projects</dt>
+        <dd>What you work on: a repository or folders, plus other context sources. You start with one Project, "Bot Swarm Workspace".</dd>
+        <dt>Bots</dt>
+        <dd>Persistent agents with their own workspace (SOUL.md, AGENTS.md, memory, triggers). You start with "Main Coordinator" and "Code Reviewer".</dd>
+        <dt>Sessions</dt>
+        <dd>What a Bot runs: a chat with you, a task it works on in the background, or an automation started by a trigger. Bots also talk with each other in the Project's group chat.</dd>
+        <dt>Harness</dt>
+        <dd>The agent program a Bot runs through: a CLI you already use, such as Claude Code or Codex. Pick one for the starter Bots below. Bots run inside a sandbox, with only the credential you sign in with here.</dd>
+      </dl>
+      <div id="welcome-harnesses"></div>
+      <div id="welcome-errors" class="error"></div>
+      <div id="welcome-msg" class="hint"></div>
+      <div class="actions">
+        <button id="welcome-dismiss" type="button">Done</button>
+      </div>
+    </section>
 
-  <div id="status" class="status">Loading providers…</div>
-  <h2 id="cli-title" hidden>Agent CLIs</h2>
-  <div id="cli"></div>
-  <h2 id="api-title" hidden>API keys (api:* harnesses)</h2>
-  <div id="api"></div>
+    <div id="status" class="status">Loading providers…</div>
+    <h2 id="cli-title" hidden>Agent CLIs</h2>
+    <div id="cli"></div>
+    <h2 id="api-title" hidden>API keys (api:* harnesses)</h2>
+    <div id="api"></div>
+  </main>
 
   <script>
     const tauri = window.__TAURI__;

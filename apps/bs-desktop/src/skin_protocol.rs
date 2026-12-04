@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 /// Strict Content-Security-Policy injected into every `skin://` response.
 pub const SKIN_CSP: &str = "default-src 'self' skin: data: blob:; script-src 'self' 'unsafe-inline' skin: blob:; style-src 'self' 'unsafe-inline' skin:; img-src 'self' skin: data: blob:; font-src 'self' skin: data:; connect-src 'self' skin: ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'";
 
-/// Content-Security-Policy for compiled-in Core trusted windows (`core-approval`, `core-palette`, `core-audit`).
+/// Content-Security-Policy for compiled-in Core trusted windows (`core-approval`, `core-palette`, `core-settings`).
 pub const TRUSTED_CORE_CSP: &str = "default-src 'self' skin: core-approval: data: blob:; script-src 'self' 'unsafe-inline' skin:; style-src 'self' 'unsafe-inline' skin:; connect-src 'self' skin: core-approval: ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'";
 
 /// Resolved HTTP response payload produced by [`resolve_skin_uri`].
@@ -155,7 +155,7 @@ pub fn resolve_skin_uri(
 }
 
 /// Full request router used by Tauri's `skin://` URI scheme handler, adding trusted Core UI
-/// enforcement (`core-approval`, `core-palette`, `core-audit`) on `skin://core-trusted/...`.
+/// enforcement (`core-approval`, `core-palette`, `core-settings`) on `skin://core-trusted/...`.
 pub fn resolve_skin_request_for_window(
     uri: &str,
     window_label: &str,

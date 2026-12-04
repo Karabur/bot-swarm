@@ -1,4 +1,4 @@
-// The welcome view in the trusted Providers window (review-3 U21): it explains the model,
+// The welcome view on the trusted Providers & Sign-in page of Settings (review-3 U21): it explains the model,
 // shows which agent CLIs are installed, lets the user pick one for the starter Bots, and shows
 // first-run errors instead of hiding them.
 import { readFileSync } from "node:fs";

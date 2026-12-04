@@ -1,19 +1,15 @@
 //! Native OS System Tray safe-mode menu (`T6.3`, `FR-U14`).
 
-use crate::error::{DesktopError, Result};
+use crate::error::Result;
 use crate::ipc_commands::{
     skin_activate_impl, skin_list_available_impl, skin_trust_status_impl, SkinDescriptor,
     SkinTrust, SkinTrustStatus,
 };
 use crate::live_update::{self, LiveUpdateState, PendingUpdate};
 use crate::state::{DesktopHostState, DEFAULT_SKIN_ID};
-use crate::trusted_ui::access_window::open_or_focus_access_window;
 use crate::trusted_ui::approval_window::open_or_focus_approval_window;
 use crate::trusted_ui::palette_window::open_or_focus_palette_window;
-use crate::trusted_ui::providers_window::open_or_focus_providers_window;
 use crate::trusted_ui::settings_window::open_or_focus_settings_window;
-use crate::trusted_ui::ssh_keys_window::open_or_focus_ssh_keys_window;
-use crate::trusted_ui::TRUSTED_WINDOW_AUDIT;
 use crate::window_manager::{open_or_recreate_main_skin_window, show_main_window};
 use bs_plugins::{ExtensionKind, ExtensionPermissions, OverlayResolver};
 use bs_proto::{BotState, SessionId, SessionKind, SessionState, WorldSnapshot};
@@ -23,17 +19,13 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::menu::{CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
+use tauri::{AppHandle, Manager, Wry};
 
 const MENU_ID_SHOW: &str = "tray_show";
 const MENU_ID_PALETTE: &str = "tray_palette";
 const MENU_ID_APPROVALS: &str = "tray_approvals";
 const MENU_ID_ROLLBACK: &str = "tray_emergency_rollback";
 const MENU_ID_PAUSE: &str = "tray_toggle_pause";
-const MENU_ID_AUDIT: &str = "tray_audit_log";
-const MENU_ID_PROVIDERS: &str = "tray_providers";
-const MENU_ID_SSH_KEYS: &str = "tray_ssh_keys";
-const MENU_ID_ACCESS: &str = "tray_access";
 const MENU_ID_SETTINGS: &str = "tray_settings";
 const MENU_ID_QUIT: &str = "tray_quit";
 const MENU_ID_VERSION: &str = "tray_version";
@@ -468,11 +460,7 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
         "Pause All Bots & Triggers"
     };
     let pause_item = MenuItemBuilder::with_id(MENU_ID_PAUSE, pause_label).build(app)?;
-    let providers_item =
-        MenuItemBuilder::with_id(MENU_ID_PROVIDERS, "Providers & Sign-in…").build(app)?;
-    let ssh_keys_item = MenuItemBuilder::with_id(MENU_ID_SSH_KEYS, "SSH Keys…").build(app)?;
-    let access_item = MenuItemBuilder::with_id(MENU_ID_ACCESS, "Access & Security…").build(app)?;
-    let audit_item = MenuItemBuilder::with_id(MENU_ID_AUDIT, "View Audit Log").build(app)?;
+    // Providers & Sign-in, Access & Security, SSH Keys and the Audit Log are pages of Settings.
     let settings_item = MenuItemBuilder::with_id(MENU_ID_SETTINGS, "Settings…").build(app)?;
     let quit_item = MenuItemBuilder::with_id(
         MENU_ID_QUIT,
@@ -492,16 +480,12 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
         .item(&show_item)
         .item(&approvals_item)
         .item(&palette_item)
-        .item(&providers_item)
-        .item(&ssh_keys_item)
-        .item(&access_item)
+        .item(&settings_item)
         .separator()
         .item(&skin_submenu)
         .item(&rollback_item)
         .separator()
         .item(&pause_item)
-        .item(&audit_item)
-        .item(&settings_item)
         .separator()
         .item(&quit_item)
         .build()?;
@@ -653,32 +637,6 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
         return;
     }
 
-    if menu_id == MENU_ID_PROVIDERS {
-        if let Err(err) = open_or_focus_providers_window(app) {
-            tracing::warn!(error = %err, "could not open the Providers & Sign-in window");
-        }
-        return;
-    }
-
-    if menu_id == MENU_ID_SSH_KEYS {
-        if let Err(err) = open_or_focus_ssh_keys_window(app) {
-            tracing::warn!(error = %err, "could not open the SSH Keys window");
-        }
-        return;
-    }
-
-    if menu_id == MENU_ID_ACCESS {
-        if let Err(err) = open_or_focus_access_window(app) {
-            tracing::warn!(error = %err, "could not open the Access & Security window");
-        }
-        return;
-    }
-
-    if menu_id == MENU_ID_AUDIT {
-        let _ = open_or_focus_audit_window(app);
-        return;
-    }
-
     if menu_id == MENU_ID_SETTINGS {
         let _ = open_or_focus_settings_window(app);
     }
@@ -820,25 +778,6 @@ pub async fn stop_sessions_with_timeouts(
         "sessions stopped for exit"
     );
     report
-}
-
-fn open_or_focus_audit_window(app: &AppHandle) -> Result<()> {
-    if let Some(existing) = app.get_webview_window(TRUSTED_WINDOW_AUDIT) {
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
-    let url: tauri::Url = "skin://core-trusted/audit.html"
-        .parse()
-        .map_err(|e: url::ParseError| DesktopError::Tauri(e.to_string()))?;
-
-    WebviewWindowBuilder::new(app, TRUSTED_WINDOW_AUDIT, WebviewUrl::External(url))
-        .title("Bot Swarm — Audit Log")
-        .inner_size(800.0, 560.0)
-        .center()
-        .build()?;
-    Ok(())
 }
 
 #[cfg(test)]

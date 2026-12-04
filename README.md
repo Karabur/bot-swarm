@@ -70,7 +70,7 @@ Bots run agent CLIs (`claude`, `codex`, `agy`) inside the OS kernel sandbox. The
 - Because turns are headless, `claude` runs with `--permission-mode bypassPermissions` and `agy` with `--dangerously-skip-permissions`. Bot Swarm adds these flags only when the CLI runs inside the kernel sandbox. Without a sandbox, the turn does not run.
 - Sign-in and sign-out events go to the audit log (no secrets).
 
-**Desktop.** Open the tray menu and click **Providers & Sign-in…**. Skins can open the same window (`providers_open_window`), but only this Core window can see status or start a sign-in.
+**Desktop.** Open the tray menu, click **Settings…** and select **Providers & Sign-in** in the sidebar. Skins can open the same page (`providers_open_window`), but only this Core window can see status or start a sign-in.
 
 **Headless.** Unseal the vault first. The sign-in runs in your terminal, then the daemon stores the credential in the vault:
 
@@ -85,7 +85,7 @@ bot-swarm-daemon provider logout claude
 **Verify Claude end to end (desktop).**
 
 1. Run `./run.sh` (or `./run.sh --restart` if Bot Swarm is running).
-2. In the tray menu, click **Providers & Sign-in…**.
+2. In the tray menu, click **Settings…**, then select **Providers & Sign-in**.
 3. In the **Claude Code (claude)** row, select **Sign in with Claude (subscription)** and click **Sign in**.
 4. Sign in in the browser. If the browser shows a code, paste it into the field and click **Submit**.
 5. Make sure that the row shows **signed in**.
@@ -103,7 +103,7 @@ A deny list keeps paths away from every Bot, even inside a granted project folde
 
 To review or edit the list:
 
-- Desktop: tray menu → **Settings…** → Sandbox. You can add or remove entries, edit notes, test whether Bots can read a path, and change the default CLI run mode (`full_access` or `cli_default`).
+- Desktop: tray menu → **Settings…** → **Sandbox**. You can add or remove entries, edit notes, test whether Bots can read a path, and change the default CLI run mode (`full_access` or `cli_default`).
 - Headless: `bot-swarm-daemon sandbox list`, `sandbox deny <path> --note "why"`, `sandbox allow <path>`, `sandbox check <path>`, `sandbox mode [full_access|cli_default]`.
 - Per Bot: set `cli_mode = "cli_default"` in `bot.toml` to keep that CLI's own permission prompts.
 
@@ -114,7 +114,7 @@ Changes apply to the next agent turn and are recorded in the audit log. See [arc
 A Bot secret is an API token or password that a Bot can use without seeing it.
 
 1. Store the secret with the hosts that may receive it:
-   - Desktop: tray menu → **Access & Security…** → **Bot secrets**.
+   - Desktop: tray menu → **Settings…** → **Access & Security** → **Bot secrets**.
    - Headless (vault unsealed): `bot-swarm-daemon secret set stripe --host api.stripe.com`. The command asks for the value with echo off.
 2. Add the name to the Bot's `bot.toml`: `allowed_secrets = ["stripe"]`.
 
@@ -149,7 +149,7 @@ action = { session_prompt = "Review what was merged" }
 
 To set them up:
 
-- Desktop: tray menu → **Access & Security…** → **Integrations**.
+- Desktop: tray menu → **Settings…** → **Access & Security** → **Integrations**.
 - Headless (vault unsealed):
 
   ```sh

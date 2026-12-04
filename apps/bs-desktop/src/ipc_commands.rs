@@ -8,8 +8,8 @@ use crate::trusted_ui::approval_window::{
 use crate::trusted_ui::providers_window::{open_or_focus_providers_window, providers_window_sink};
 use crate::trusted_ui::touchid_macos::{requires_biometric_confirmation, BiometricOutcome};
 use crate::trusted_ui::{
-    is_trusted_window_label, TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_AUDIT, TRUSTED_WINDOW_PALETTE,
-    TRUSTED_WINDOW_PROVIDERS,
+    caller_label, is_trusted_window_label, TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_AUDIT,
+    TRUSTED_WINDOW_PALETTE, TRUSTED_WINDOW_PROVIDERS,
 };
 use crate::window_manager::open_or_recreate_main_skin_window;
 use base64::Engine as _;
@@ -63,8 +63,9 @@ pub fn ensure_trusted_approval_caller(window_label: &str) -> Result<()> {
     }
 }
 
-/// **Mandatory Security Boundary (`SEC-U3`, `SEC-S3`):** Only the Core-owned `"core-providers"`
-/// window may read provider status, drive sign-in flows, or sign out.
+/// **Mandatory Security Boundary (`SEC-U3`, `SEC-S3`):** Only the Providers & Sign-in page of the
+/// Core-owned Settings window (caller label `"core-providers"`) may read provider status, drive
+/// sign-in flows, or sign out.
 pub fn ensure_trusted_providers_caller(window_label: &str) -> Result<()> {
     if window_label == TRUSTED_WINDOW_PROVIDERS {
         Ok(())
@@ -84,8 +85,8 @@ pub const WORKFLOWS_CATALOG_ID: &str = "workflows";
 /// Largest `.zip` package accepted by `package_import_zip` (64 MiB).
 pub const MAX_PACKAGE_IMPORT_BYTES: usize = bs_plugins::MAX_ZIP_ARCHIVE_BYTES;
 
-/// **Mandatory Security Boundary (`SEC-S3`):** Only the Core-owned `"core-audit"` window may page
-/// the audit log.
+/// **Mandatory Security Boundary (`SEC-S3`):** Only the Audit Log page of the Core-owned Settings
+/// window (caller label `"core-audit"`) may page the audit log.
 pub fn ensure_trusted_audit_caller(window_label: &str) -> Result<()> {
     if window_label == TRUSTED_WINDOW_AUDIT {
         Ok(())
@@ -104,7 +105,8 @@ pub fn ensure_trusted_audit_caller(window_label: &str) -> Result<()> {
 pub enum IpcCaller {
     /// Internal Rust Core code path (first-run bootstrap, tests); unreachable from any WebView.
     Core,
-    /// A compiled-in Core trusted window (`core-approval`, `core-palette`, `core-audit`).
+    /// A compiled-in Core trusted window (`core-approval`, `core-palette`) or a page of the
+    /// Settings window (`core-settings`, `core-access`, `core-audit`, …).
     TrustedWindow { label: String },
     /// `main-skin` running a first-party bundled skin, served only from `bundled/`, and never
     /// tainted by a third-party skin during this session.
@@ -2844,7 +2846,7 @@ pub async fn approval_resolve_impl(
     Ok(resolution)
 }
 
-/// Pages `audit_logs` newest-first for the trusted `core-audit` window only (`FR-U14`).
+/// Pages `audit_logs` newest-first for the Audit Log page of the trusted Settings window only (`FR-U14`).
 ///
 /// Details are already scrubbed at write time; they are passed through the live
 /// [`bs_vault::SecretScrubber`] once more as defense in depth.
@@ -3442,11 +3444,16 @@ pub async fn audit_log_query(
     state: State<'_, DesktopHostState>,
     query: Option<AuditLogQueryInput>,
 ) -> Result<AuditLogPage> {
-    audit_log_query_impl(state.inner(), window.label(), query.unwrap_or_default()).await
+    audit_log_query_impl(
+        state.inner(),
+        &caller_label(&window),
+        query.unwrap_or_default(),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------------------------
-// Providers & Sign-in (trusted `core-providers` window only)
+// Providers & Sign-in (that page of the trusted Settings window only)
 // ---------------------------------------------------------------------------------------------
 
 fn parse_provider(raw: &str) -> Result<ProviderId> {
@@ -3553,7 +3560,7 @@ pub async fn providers_status(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
 ) -> Result<Vec<ProviderStatus>> {
-    providers_status_impl(state.inner(), window.label()).await
+    providers_status_impl(state.inner(), &caller_label(&window)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3565,7 +3572,13 @@ pub async fn providers_begin_sign_in(
     method: String,
 ) -> Result<String> {
     let sink = providers_window_sink(&app);
-    providers_begin_sign_in_impl(state.inner(), window.label(), &provider, &method, sink)
+    providers_begin_sign_in_impl(
+        state.inner(),
+        &caller_label(&window),
+        &provider,
+        &method,
+        sink,
+    )
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3575,7 +3588,7 @@ pub async fn providers_submit_input(
     flow_id: String,
     value: String,
 ) -> Result<()> {
-    providers_submit_input_impl(state.inner(), window.label(), &flow_id, value).await
+    providers_submit_input_impl(state.inner(), &caller_label(&window), &flow_id, value).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3584,7 +3597,7 @@ pub async fn providers_cancel(
     state: State<'_, DesktopHostState>,
     flow_id: String,
 ) -> Result<()> {
-    providers_cancel_impl(state.inner(), window.label(), &flow_id)
+    providers_cancel_impl(state.inner(), &caller_label(&window), &flow_id)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3593,12 +3606,12 @@ pub async fn providers_sign_out(
     state: State<'_, DesktopHostState>,
     provider: String,
 ) -> Result<()> {
-    providers_sign_out_impl(state.inner(), window.label(), &provider).await
+    providers_sign_out_impl(state.inner(), &caller_label(&window), &provider).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn providers_open_url(window: WebviewWindow, url: String) -> Result<()> {
-    providers_open_url_impl(window.label(), &url)
+    providers_open_url_impl(&caller_label(&window), &url)
 }
 
 /// Skin-callable: only opens (or focuses) the trusted Providers & Sign-in window. Returns no

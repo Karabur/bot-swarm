@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <title>Bot Swarm — Settings</title>
+  <!-- settings-shell:style -->
   <style>
     :root {
       color-scheme: light dark;
@@ -75,209 +76,57 @@
         --diff-hunk: #79c0ff;
       }
     }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-      font-size: 13px;
-      line-height: 1.45;
-      background: var(--bg);
-      color: var(--text);
-      -webkit-font-smoothing: antialiased;
-    }
-
-    /* Page: one centered column. */
-    .page { max-width: 760px; margin: 0 auto; padding: 20px 24px 32px; }
-    .page-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      gap: 16px;
-      margin-bottom: 20px;
-    }
-    h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; }
-    h2 { margin: 0 2px 8px; font-size: 14px; font-weight: 600; line-height: 1.3; }
-    .sub { font-size: 12px; color: var(--muted); }
-    .page-head .sub { margin: 4px 0 0; max-width: 62ch; }
-    .trust-pill {
-      flex: none;
-      margin-top: 3px;
-      font-size: 10.5px;
-      font-weight: 600;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: var(--accent-soft);
-      color: var(--accent-text);
-      border: 1px solid var(--accent-line);
-      white-space: nowrap;
-    }
-
-    /* Group: a heading above a card. Card: rows with a divider between them. */
-    .group { margin-bottom: 22px; }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      overflow: hidden;
-    }
-    .item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      padding: 10px 14px;
-    }
-    .item + .item, .item + table, table + .item { border-top: 1px solid var(--border); }
-    .item.stack { display: block; }
-    .item-text { min-width: 0; }
-    .item-title { font-weight: 500; }
-    .item-desc { margin-top: 1px; font-size: 12px; line-height: 1.4; color: var(--muted); max-width: 64ch; }
-    .item > .item-desc:only-child { margin-top: 0; max-width: none; }
-    .item.foot { padding-top: 8px; padding-bottom: 8px; }
-    .item.foot .sub { min-width: 0; }
+    .s-row.foot { padding-top: 8px; padding-bottom: 8px; }
+    .s-row.foot .sub { min-width: 0; }
     /* A save result replaces the hint. */
     #mode-status:not(:empty) + #mode-hint { display: none; }
 
     /* A radio option that fills a row. */
-    label.item.option { align-items: flex-start; justify-content: flex-start; gap: 10px; cursor: pointer; }
-    label.item.option:hover { background: var(--accent-soft); }
-    label.item.option input { margin: 2px 0 0; flex: none; accent-color: var(--accent); }
-    label.item.option .item-desc { display: block; }
+    label.s-row.option { align-items: flex-start; justify-content: flex-start; gap: 10px; cursor: pointer; }
+    label.s-row.option:hover { background: var(--accent-soft); }
+    label.s-row.option input { margin: 2px 0 0; flex: none; }
+    label.s-row.option .s-desc { display: block; }
 
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
-    input[type="text"] {
-      flex: 1 1 200px;
-      min-width: 0;
-      height: 28px;
-      padding: 0 9px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--input-bg);
-      color: var(--text);
-      font: inherit;
-      font-size: 12.5px;
-    }
-    input[type="text"]::placeholder { color: var(--muted); opacity: 0.75; }
-    input[type="text"]:focus {
-      outline: none;
-      border-color: var(--accent);
-      box-shadow: 0 0 0 3px var(--accent-soft);
-    }
-    button {
-      flex: none;
-      height: 28px;
-      padding: 0 11px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      font: inherit;
-      font-size: 12.5px;
-      font-weight: 500;
-      cursor: pointer;
-      color: var(--text);
-      background: var(--control);
-      white-space: nowrap;
-    }
-    button:hover:not(:disabled) { filter: brightness(0.96); }
-    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-    button.primary { background: var(--primary-bg); border-color: var(--accent); color: #fff; }
-    button.danger { color: var(--danger-text); border-color: var(--danger-line); background: transparent; }
-    button.armed { background: var(--armed-bg); color: #fff; border-color: var(--danger); }
-    button:disabled { opacity: 0.45; cursor: not-allowed; }
-    @media (prefers-color-scheme: dark) {
-      button:hover:not(:disabled) { filter: brightness(1.15); }
-    }
-
-    /* Tables run edge to edge inside a card. */
-    table { width: 100%; border-collapse: collapse; }
-    th, td {
-      text-align: left;
-      padding: 7px 8px;
-      border-bottom: 1px solid var(--border);
-      vertical-align: middle;
-    }
-    th:first-child, td:first-child { padding-left: 14px; }
-    th:last-child, td:last-child { padding-right: 14px; }
-    tbody tr:last-child td { border-bottom: none; }
-    th {
-      padding-top: 6px;
-      padding-bottom: 6px;
-      font-size: 10.5px;
-      color: var(--muted);
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
+    .row input { flex: 1 1 200px; }
     td.empty { color: var(--muted); font-size: 12px; }
     td.note { width: 32%; }
     td.note input { width: 100%; height: 26px; }
-    td.actions { white-space: nowrap; text-align: right; width: 1%; }
+    td.actions { width: 1%; }
     td.actions button { height: 24px; padding: 0 8px; font-size: 12px; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
-    .badge {
-      display: inline-block;
-      flex: none;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-      font-size: 11px;
-      font-weight: 500;
-      line-height: 1.5;
-      padding: 0 7px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      color: var(--muted);
-      white-space: nowrap;
-    }
-    .item > .badge { white-space: normal; text-align: right; max-width: 55%; border-radius: 10px; }
+    .s-row > .badge { white-space: normal; text-align: right; max-width: 55%; border-radius: 10px; }
     td .badge { margin-top: 2px; }
-    .badge.ok { color: var(--ok-text); border-color: var(--ok); background: var(--ok-soft); }
-    .badge.deny { color: var(--danger-text); border-color: var(--danger); background: var(--danger-soft); }
-    .badge.warn { color: var(--warn-text); border-color: var(--warn); background: var(--warn-soft); }
-    .badge.accent { color: var(--accent-text); border-color: var(--accent-line); background: var(--accent-soft); margin-left: 6px; }
-    .result {
-      margin-top: 8px;
-      padding: 8px 10px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--input-bg);
-      font-size: 12.5px;
-    }
+    .badge.accent { margin-left: 6px; }
+    .result { margin-top: 8px; }
     .result > div + div { margin-top: 3px; }
-    .result.deny { border-color: var(--danger-line); background: var(--danger-soft); }
-    .result.allow { border-color: var(--ok); background: var(--ok-soft); }
-    .status { font-size: 12px; color: var(--muted); }
-    .status:empty { display: none; }
-    .status.error { color: var(--danger-text); }
-    .item.stack > .status { margin-top: 6px; }
+    .s-row.stack > .status { margin-top: 6px; }
     #status { margin: -8px 2px 14px; }
   </style>
 </head>
 <body>
+  <!-- settings-shell:nav -->
   <main class="page">
-    <header class="page-head">
-      <div>
-        <h1>Settings</h1>
-        <p class="sub">Changes here decide what every Bot can read. They take effect on the next agent turn and are recorded in the audit log.</p>
-      </div>
-      <span class="trust-pill">core-settings isolated</span>
+    <header>
+      <h1>Sandbox</h1>
+      <p class="sub">Changes here decide what every Bot can read. They take effect on the next agent turn and are recorded in the audit log.</p>
     </header>
 
     <div id="status" class="status">Loading…</div>
 
     <section class="group">
-      <h2>Sandbox</h2>
+      <h2>Kernel sandbox</h2>
       <div class="card">
-        <div class="item">
-          <div class="item-text">
-            <div class="item-title">Kernel sandbox</div>
-            <div class="item-desc">The OS kernel sandbox is the guard. Bots run their CLI (claude, codex, agy) inside it,
+        <div class="s-row">
+          <div class="s-text">
+            <div class="s-title">Status</div>
+            <div class="s-desc">The OS kernel sandbox is the guard. Bots run their CLI (claude, codex, agy) inside it,
               by default with full access, because agent turns cannot answer permission prompts.</div>
           </div>
           <span id="backend" class="badge">…</span>
         </div>
-        <div class="item stack">
-          <div class="item-title">Test a path</div>
-          <div class="item-desc">Is this path readable by Bots? Use an absolute path or one that starts with <span class="mono">~/</span>.</div>
+        <div class="s-row stack">
+          <div class="s-title">Test a path</div>
+          <div class="s-desc">Is this path readable by Bots? Use an absolute path or one that starts with <span class="mono">~/</span>.</div>
           <form id="check-form" class="row" autocomplete="off">
             <input id="check-path" type="text" placeholder="~/.kube/config" aria-label="Path to test" />
             <button type="submit">Check</button>
@@ -290,19 +139,19 @@
     <section class="group">
       <h2>CLI run mode</h2>
       <div class="card">
-        <label class="item option"><input type="radio" name="cli_mode" value="full_access" />
-          <span class="item-text">
-            <span class="item-title">Full access inside the sandbox</span><span class="badge accent">Recommended</span>
-            <span class="item-desc">The CLI skips its own permission prompts and its own inner sandbox.
+        <label class="s-row option"><input type="radio" name="cli_mode" value="full_access" />
+          <span class="s-text">
+            <span class="s-title">Full access inside the sandbox</span><span class="badge accent">Recommended</span>
+            <span class="s-desc">The CLI skips its own permission prompts and its own inner sandbox.
               Only used when a kernel sandbox is active.</span>
           </span></label>
-        <label class="item option"><input type="radio" name="cli_mode" value="cli_default" />
-          <span class="item-text">
-            <span class="item-title">CLI default</span>
-            <span class="item-desc">The CLI keeps its own permission behavior. Tool calls that need approval
+        <label class="s-row option"><input type="radio" name="cli_mode" value="cli_default" />
+          <span class="s-text">
+            <span class="s-title">CLI default</span>
+            <span class="s-desc">The CLI keeps its own permission behavior. Tool calls that need approval
               will fail, because nobody can answer the prompt.</span>
           </span></label>
-        <div class="item foot">
+        <div class="s-row foot">
           <div class="sub">
             <span id="mode-status" class="status"></span>
             <span id="mode-hint">Default for every Bot. A Bot can override it with <span class="mono">cli_mode</span> in its bot.toml.</span>
@@ -315,9 +164,9 @@
     <section class="group">
       <h2>Your deny list</h2>
       <div class="card">
-        <div class="item stack">
-          <div class="item-title">Deny a path</div>
-          <div class="item-desc">Bots cannot read or write a path on this list, even inside a granted folder such as a project
+        <div class="s-row stack">
+          <div class="s-title">Deny a path</div>
+          <div class="s-desc">Bots cannot read or write a path on this list, even inside a granted folder such as a project
             or worktree. The list starts with common personal-data locations. An entry that contains a Bot's own
             workspace or project does not apply to that Bot's sessions.</div>
           <form id="add-form" class="row" autocomplete="off">
@@ -337,8 +186,8 @@
     <section class="group">
       <h2>Built-in protections</h2>
       <div class="card">
-        <div class="item">
-          <div class="item-desc">Always enforced. They protect secrets and Bot Swarm's own state and cannot be removed.</div>
+        <div class="s-row">
+          <div class="s-desc">Always enforced. They protect secrets and Bot Swarm's own state and cannot be removed.</div>
         </div>
         <table>
           <thead><tr><th>Path</th><th>Why</th></tr></thead>

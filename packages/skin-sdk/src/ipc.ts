@@ -499,9 +499,9 @@ export class SkinSdkClient {
   }
 
   /**
-   * Asks Core to open (or focus) the trusted "Providers & Sign-in" window.
+   * Asks Core to open (or focus) the trusted Settings window on its "Providers & Sign-in" page.
    *
-   * Skins can only open the window: provider status, sign-in flows, and credentials are
+   * Skins can only open the page: provider status, sign-in flows, and credentials are
    * reachable solely from that Core-owned window, never from skin JavaScript.
    */
   providers_open_window(): Promise<void> {
@@ -509,8 +509,10 @@ export class SkinSdkClient {
   }
 
   /**
-   * Opens the Core-owned Settings window (sandbox deny list, CLI run mode). Skins can only
-   * open it: reading and changing its contents is restricted to that trusted window.
+   * Opens the Core-owned Settings window. Its sidebar has every settings page: Providers &
+   * Sign-in, Access & Security, Sandbox, SSH Keys and the Audit Log. An open window stays on the
+   * page it shows. Skins can only open it: reading and changing its contents is restricted to
+   * that trusted window.
    */
   settings_open_window(): Promise<void> {
     return this.transport.invoke<void>("settings_open_window");

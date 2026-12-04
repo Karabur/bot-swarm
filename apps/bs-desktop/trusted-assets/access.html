@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <title>Bot Swarm — Access &amp; Security</title>
+  <!-- settings-shell:style -->
   <style>
     :root {
       color-scheme: light dark;
@@ -75,54 +76,15 @@
         --diff-hunk: #79c0ff;
       }
     }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 16px 20px 28px;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-      font-size: 13px;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.45;
-    }
-    header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 10px;
-      margin-bottom: 14px;
-    }
-    h1 { margin: 0; font-size: 17px; }
-    h2 { margin: 0 0 4px; font-size: 14px; }
-    h3 { margin: 14px 0 2px; font-size: 13px; }
-    .sub { font-size: 12px; color: var(--muted); }
-    .trust-pill {
-      font-size: 11px;
-      font-weight: 600;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      padding: 4px 10px;
-      border-radius: 999px;
-      background: var(--accent-soft);
-      color: var(--accent-text);
-      border: 1px solid var(--accent-line);
-      white-space: nowrap;
-    }
-    section {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      margin-bottom: 14px;
-    }
-    section.waiting { border-color: var(--accent-line); }
+    .group.waiting > .card { border-color: var(--accent-line); }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+    .row label.mode { margin-top: 0; }
+    input[type="text"], input[type="password"] { flex: 1 1 220px; }
+    input[type="number"] { width: 90px; }
     .item { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
     .item.bot { margin-left: 18px; }
     .name { font-weight: 600; }
-    .summary { margin-top: 6px; font-size: 14px; font-weight: 600; }
+    .summary { margin-top: 6px; font-size: 13.5px; font-weight: 600; }
     .quote {
       margin-top: 8px;
       padding: 6px 10px;
@@ -132,287 +94,251 @@
     }
     .quote .sub { color: var(--warn-text); }
     blockquote { margin: 2px 0 0; font-style: italic; overflow-wrap: anywhere; white-space: pre-wrap; }
-    input[type="text"], input[type="password"], select {
-      padding: 6px 8px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--input-bg);
-      color: var(--text);
-      font: inherit;
-    }
-    input[type="text"], input[type="password"] { flex: 1 1 220px; min-width: 0; }
-    button {
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 6px 12px;
-      font: inherit;
-      font-weight: 600;
-      cursor: pointer;
-      color: var(--text);
-      background: var(--control);
-    }
-    button.primary { background: var(--primary-bg); border-color: var(--accent); color: #fff; }
-    button.danger { color: var(--danger-text); border-color: var(--danger); }
-    button.armed { background: var(--armed-bg); color: #fff; border-color: var(--danger); }
-    button.small { padding: 3px 9px; }
-    button:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
-    label.mode { display: flex; gap: 8px; align-items: flex-start; margin-top: 6px; cursor: pointer; }
-    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
-    th, td {
-      text-align: left;
-      padding: 6px 8px;
-      border-bottom: 1px solid var(--border);
-      vertical-align: top;
-    }
-    th { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
-    td.actions { white-space: nowrap; text-align: right; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
-    .badge {
-      display: inline-block;
-      font-size: 11px;
-      font-weight: 600;
-      padding: 1px 7px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      color: var(--muted);
-      white-space: nowrap;
-    }
-    .badge.ok { color: var(--ok-text); border-color: var(--ok); }
-    .badge.deny { color: var(--danger-text); border-color: var(--danger); }
-    .badge.warn { color: var(--warn-text); border-color: var(--warn); }
-    .result { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--input-bg); }
-    .result.deny { border-color: var(--danger); }
-    .status { color: var(--muted); }
-    .status.error { color: var(--danger); }
-    .status.warn { color: var(--warn-text); }
-    .empty { margin-top: 8px; color: var(--muted); }
+    td { vertical-align: top; }
+    .result { margin-top: 8px; }
     details { margin-top: 10px; }
-    summary { cursor: pointer; color: var(--muted); font-weight: 600; }
     ul.hosts { list-style: none; margin: 8px 0 0; padding: 0; columns: 2; column-gap: 24px; }
     ul.hosts li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 3px 0; break-inside: avoid; }
   </style>
 </head>
 <body>
-  <header>
-    <div>
+  <!-- settings-shell:nav -->
+  <main class="page">
+    <header>
       <h1>Access &amp; Security</h1>
-      <div class="sub">Here you decide what a Bot can reach beyond its own workspace. Bot Swarm records every
-        change in the audit log.</div>
-    </div>
-    <span class="trust-pill">core-access isolated</span>
-  </header>
+      <p class="sub">Here you decide what a Bot can reach beyond its own workspace. Bot Swarm records every change in the audit log.</p>
+    </header>
 
-  <!-- 1. Waiting requests -->
-  <section id="requests-section">
-    <h2>Waiting requests</h2>
-    <div class="sub">A Bot asks here when it needs a folder, a network host or an SSH host. A request can never open
-      a path on the deny list.</div>
-    <div id="requests-empty" class="empty">No request is waiting.</div>
-    <div id="requests"></div>
-    <div id="requests-status" class="status"></div>
-    <details id="recent-box" hidden>
-      <summary>Recent answers</summary>
-      <table>
-        <thead><tr><th>When</th><th>Who</th><th>Request</th><th>Answer</th></tr></thead>
-        <tbody id="recent-rows"></tbody>
-      </table>
-    </details>
-  </section>
+    <!-- 1. Waiting requests -->
+    <section class="group" id="requests-section">
+      <h2>Waiting requests</h2>
+      <div class="card pad">
+        <div class="sub">A Bot asks here when it needs a folder, a network host or an SSH host. A request can never open
+          a path on the deny list.</div>
+        <div id="requests-empty" class="empty">No request is waiting.</div>
+        <div id="requests"></div>
+        <div id="requests-status" class="status"></div>
+        <details id="recent-box" hidden>
+          <summary>Recent answers</summary>
+          <table>
+            <thead><tr><th>When</th><th>Who</th><th>Request</th><th>Answer</th></tr></thead>
+            <tbody id="recent-rows"></tbody>
+          </table>
+        </details>
+      </div>
+    </section>
 
-  <!-- 2. Grants -->
-  <section>
-    <h2>Grants</h2>
-    <div class="sub">A grant is a permission that stays. A folder grant applies from the next turn of the Bot.
-      A host grant applies at once.</div>
-    <div id="grants-empty" class="empty">No grant is stored.</div>
-    <table id="grants-table" hidden>
-      <thead><tr><th>Scope</th><th>For</th><th>Kind</th><th>What</th><th>Added</th><th></th></tr></thead>
-      <tbody id="grant-rows"></tbody>
-    </table>
-    <h3>Add a grant</h3>
-    <form id="grant-form" class="row" autocomplete="off">
-      <select id="grant-kind" aria-label="Kind of grant">
-        <option value="path_read">Folder: read</option>
-        <option value="path_write">Folder: read and change</option>
-        <option value="network_host">Network host</option>
-      </select>
-      <input id="grant-value" type="text" spellcheck="false" aria-label="Folder or host" />
-      <select id="grant-scope" aria-label="Scope of the grant">
-        <option value="bot">One Bot</option>
-        <option value="project">One project</option>
-        <option value="global">Every Bot</option>
-      </select>
-      <select id="grant-scope-id" aria-label="Bot or project"></select>
-      <button type="submit" class="primary">Add grant</button>
-    </form>
-    <div id="grant-status" class="status"></div>
-  </section>
+    <!-- 2. Grants -->
+    <section class="group">
+      <h2>Grants</h2>
+      <div class="card pad">
+        <div class="sub">A grant is a permission that stays. A folder grant applies from the next turn of the Bot.
+          A host grant applies at once.</div>
+        <div id="grants-empty" class="empty">No grant is stored.</div>
+        <table id="grants-table" hidden>
+          <thead><tr><th>Scope</th><th>For</th><th>Kind</th><th>What</th><th>Added</th><th></th></tr></thead>
+          <tbody id="grant-rows"></tbody>
+        </table>
+        <h3>Add a grant</h3>
+        <form id="grant-form" class="row" autocomplete="off">
+          <select id="grant-kind" aria-label="Kind of grant">
+            <option value="path_read">Folder: read</option>
+            <option value="path_write">Folder: read and change</option>
+            <option value="network_host">Network host</option>
+          </select>
+          <input id="grant-value" type="text" spellcheck="false" aria-label="Folder or host" />
+          <select id="grant-scope" aria-label="Scope of the grant">
+            <option value="bot">One Bot</option>
+            <option value="project">One project</option>
+            <option value="global">Every Bot</option>
+          </select>
+          <select id="grant-scope-id" aria-label="Bot or project"></select>
+          <button type="submit" class="primary">Add grant</button>
+        </form>
+        <div id="grant-status" class="status"></div>
+      </div>
+    </section>
 
-  <!-- 3. Sandbox extensions -->
-  <section>
-    <h2>Sandbox extensions</h2>
-    <div class="sub">An extension opens one tool for Bots, in a safe way. A tool stays closed while its extension
-      is off.</div>
-    <table>
-      <thead><tr><th>Extension</th><th>On this computer</th></tr></thead>
-      <tbody id="extension-rows"></tbody>
-    </table>
-    <div id="extension-status" class="status"></div>
+    <!-- 3. Sandbox extensions -->
+    <section class="group">
+      <h2>Sandbox extensions</h2>
+      <div class="card pad">
+        <div class="sub">An extension opens one tool for Bots, in a safe way. A tool stays closed while its extension
+          is off.</div>
+        <table>
+          <thead><tr><th>Extension</th><th>On this computer</th></tr></thead>
+          <tbody id="extension-rows"></tbody>
+        </table>
+        <div id="extension-status" class="status"></div>
 
-    <h3>For one Bot or one project</h3>
-    <div class="sub">A setting of a Bot wins over its project. A setting of a project wins over this computer.
-      "Follow" removes the setting.</div>
-    <div class="row">
-      <select id="override-target" aria-label="Bot or project"></select>
-      <span id="override-status" class="status"></span>
-    </div>
-    <table id="override-table" hidden>
-      <thead><tr><th>Setting</th><th>For this Bot or project</th></tr></thead>
-      <tbody id="override-rows"></tbody>
-    </table>
-  </section>
+        <h3>For one Bot or one project</h3>
+        <div class="sub">A setting of a Bot wins over its project. A setting of a project wins over this computer.
+          "Follow" removes the setting.</div>
+        <div class="row">
+          <select id="override-target" aria-label="Bot or project"></select>
+          <span id="override-status" class="status"></span>
+        </div>
+        <table id="override-table" hidden>
+          <thead><tr><th>Setting</th><th>For this Bot or project</th></tr></thead>
+          <tbody id="override-rows"></tbody>
+        </table>
+      </div>
+    </section>
 
-  <!-- 4. Network -->
-  <section>
-    <h2>Network</h2>
-    <div class="sub">How Bots reach the internet on this computer. One Bot or one project can differ: set it in
-      the section above.</div>
-    <label class="mode"><input type="radio" name="network_mode" value="open" />
-      <span><strong>Open.</strong> A Bot connects to any host directly.</span></label>
-    <label class="mode"><input type="radio" name="network_mode" value="proxy" />
-      <span><strong>Through the gateway (proxy).</strong> A Bot reaches only the allowed hosts. A new host asks
-        you first.</span></label>
-    <div id="network-status" class="status"></div>
+    <!-- 4. Network -->
+    <section class="group">
+      <h2>Network</h2>
+      <div class="card pad">
+        <div class="sub">How Bots reach the internet on this computer. One Bot or one project can differ: set it in
+          the section above.</div>
+        <label class="mode"><input type="radio" name="network_mode" value="open" />
+          <span><strong>Open.</strong> A Bot connects to any host directly.</span></label>
+        <label class="mode"><input type="radio" name="network_mode" value="proxy" />
+          <span><strong>Through the gateway (proxy).</strong> A Bot reaches only the allowed hosts. A new host asks
+            you first.</span></label>
+        <div id="network-status" class="status"></div>
 
-    <h3>Allowed hosts</h3>
-    <div class="sub">A Bot behind the gateway reaches these hosts without a question.
-      <span class="mono">*.example.com</span> covers every name below <span class="mono">example.com</span>.</div>
-    <ul id="allowlist" class="hosts"></ul>
-    <form id="allow-form" class="row" autocomplete="off">
-      <input id="allow-host" type="text" spellcheck="false" placeholder="api.example.com" aria-label="Host to allow" />
-      <button type="submit" class="primary">Allow host</button>
-      <button type="button" id="allow-reset">Reset to defaults</button>
-    </form>
-    <div id="allow-status" class="status"></div>
+        <h3>Allowed hosts</h3>
+        <div class="sub">A Bot behind the gateway reaches these hosts without a question.
+          <span class="mono">*.example.com</span> covers every name below <span class="mono">example.com</span>.</div>
+        <ul id="allowlist" class="hosts"></ul>
+        <form id="allow-form" class="row" autocomplete="off">
+          <input id="allow-host" type="text" spellcheck="false" placeholder="api.example.com" aria-label="Host to allow" />
+          <button type="submit" class="primary">Allow host</button>
+          <button type="button" id="allow-reset">Reset to defaults</button>
+        </form>
+        <div id="allow-status" class="status"></div>
 
-    <h3>SSH</h3>
-    <label class="mode"><input type="checkbox" id="ssh-approval" />
-      <span><strong>Ask before a Bot uses an SSH key on a new host.</strong> Without this, a key works on every
-        host that accepts it.</span></label>
-    <div id="ssh-status" class="status"></div>
-  </section>
+        <h3>SSH</h3>
+        <label class="mode"><input type="checkbox" id="ssh-approval" />
+          <span><strong>Ask before a Bot uses an SSH key on a new host.</strong> Without this, a key works on every
+            host that accepts it.</span></label>
+        <div id="ssh-status" class="status"></div>
+      </div>
+    </section>
 
-  <!-- 5. GitHub tokens -->
-  <section>
-    <h2>GitHub tokens for Bots</h2>
-    <div class="sub">Without a stored token, a Bot uses your own <span class="mono">gh</span> login and acts as you.
-      Create a token on GitHub with only the rights the Bot needs, and store it here. A Bot uses its own token
-      first, then the token of its project, then the global token. A Bot never sees a token.</div>
-    <div id="tokens-unavailable" class="result deny" hidden>
-      No secret store is available on this computer. Bot Swarm cannot keep GitHub tokens here.
-    </div>
-    <div id="tokens"></div>
-  </section>
+    <!-- 5. GitHub tokens -->
+    <section class="group">
+      <h2>GitHub tokens for Bots</h2>
+      <div class="card pad">
+        <div class="sub">Without a stored token, a Bot uses your own <span class="mono">gh</span> login and acts as you.
+          Create a token on GitHub with only the rights the Bot needs, and store it here. A Bot uses its own token
+          first, then the token of its project, then the global token. A Bot never sees a token.</div>
+        <div id="tokens-unavailable" class="result deny" hidden>
+          No secret store is available on this computer. Bot Swarm cannot keep GitHub tokens here.
+        </div>
+        <div id="tokens"></div>
+      </div>
+    </section>
 
-  <!-- 6. Your own SSH keys -->
-  <section>
-    <h2>Your own SSH keys for Bots</h2>
-    <div class="sub">A Bot normally uses a key that Bot Swarm made for it (see the SSH Keys window). Here you can
-      also let Bots use a key from your own SSH agent. The key stays in your agent. On every host that you then
-      allow, the Bot acts as you. Bot Swarm asks you before the key is used on a new host.</div>
-    <div id="links"></div>
-    <div id="agent-keys-note" class="sub" hidden></div>
-    <div id="agent-keys"></div>
-    <div id="links-status" class="status"></div>
-  </section>
+    <!-- 6. Your own SSH keys -->
+    <section class="group">
+      <h2>Your own SSH keys for Bots</h2>
+      <div class="card pad">
+        <div class="sub">A Bot normally uses a key that Bot Swarm made for it (see SSH Keys). Here you can
+          also let Bots use a key from your own SSH agent. The key stays in your agent. On every host that you then
+          allow, the Bot acts as you. Bot Swarm asks you before the key is used on a new host.</div>
+        <div id="links"></div>
+        <div id="agent-keys-note" class="sub" hidden></div>
+        <div id="agent-keys"></div>
+        <div id="links-status" class="status"></div>
+      </div>
+    </section>
 
-  <!-- 7. Secrets for package extensions -->
-  <section>
-    <h2>Secrets for package extensions</h2>
-    <div class="sub">A sandbox extension from a package can add a secret to requests for the hosts in its approved
-      ceiling. It refers to a secret by name, as <span class="mono">vault:&lt;name&gt;</span>. It can use only the
-      secrets on this list, never a provider sign-in or a key. A Bot never sees a secret.</div>
-    <div id="ext-secrets-unavailable" class="result deny" hidden>
-      No secret store is available on this computer.
-    </div>
-    <div id="ext-secrets"></div>
-    <form id="ext-secret-form" class="row" autocomplete="off">
-      <input id="ext-secret-name" type="text" placeholder="Name, for example linear" spellcheck="false"
-        aria-label="Secret name">
-      <input id="ext-secret-value" type="password" placeholder="Secret value" autocomplete="off" spellcheck="false"
-        aria-label="Secret value">
-      <button type="submit" class="primary">Save secret</button>
-      <span id="ext-secret-status" class="status"></span>
-    </form>
-  </section>
+    <!-- 7. Secrets for package extensions -->
+    <section class="group">
+      <h2>Secrets for package extensions</h2>
+      <div class="card pad">
+        <div class="sub">A sandbox extension from a package can add a secret to requests for the hosts in its approved
+          ceiling. It refers to a secret by name, as <span class="mono">vault:&lt;name&gt;</span>. It can use only the
+          secrets on this list, never a provider sign-in or a key. A Bot never sees a secret.</div>
+        <div id="ext-secrets-unavailable" class="result deny" hidden>
+          No secret store is available on this computer.
+        </div>
+        <div id="ext-secrets"></div>
+        <form id="ext-secret-form" class="row" autocomplete="off">
+          <input id="ext-secret-name" type="text" placeholder="Name, for example linear" spellcheck="false"
+            aria-label="Secret name">
+          <input id="ext-secret-value" type="password" placeholder="Secret value" autocomplete="off" spellcheck="false"
+            aria-label="Secret value">
+          <button type="submit" class="primary">Save secret</button>
+          <span id="ext-secret-status" class="status"></span>
+        </form>
+      </div>
+    </section>
 
-  <!-- 8. Bot secrets -->
-  <section>
-    <h2>Bot secrets</h2>
-    <div class="sub">An API token or password that a Bot may use without seeing it. A Bot can use a secret only
-      when its <span class="mono">bot.toml</span> lists the name in <span class="mono">allowed_secrets</span>. The
-      Bot gets a placeholder, and Bot Swarm puts in the real value only for requests to the hosts you list here.
-      To change the hosts, save the same name again with the value left empty.</div>
-    <div id="bot-secrets-unavailable" class="result deny" hidden>
-      No secret store is available on this computer.
-    </div>
-    <div id="bot-secrets"></div>
-    <form id="bot-secret-form" class="row" autocomplete="off">
-      <input id="bot-secret-name" type="text" placeholder="Name, for example stripe" spellcheck="false"
-        aria-label="Secret name">
-      <input id="bot-secret-hosts" type="text" placeholder="Hosts, for example api.stripe.com" spellcheck="false"
-        aria-label="Hosts that may receive the secret, separated by commas">
-      <input id="bot-secret-value" type="password" placeholder="Secret value" autocomplete="off" spellcheck="false"
-        aria-label="Secret value">
-      <button type="submit" class="primary">Save secret</button>
-      <span id="bot-secret-status" class="status"></span>
-    </form>
-  </section>
+    <!-- 8. Bot secrets -->
+    <section class="group">
+      <h2>Bot secrets</h2>
+      <div class="card pad">
+        <div class="sub">An API token or password that a Bot may use without seeing it. A Bot can use a secret only
+          when its <span class="mono">bot.toml</span> lists the name in <span class="mono">allowed_secrets</span>. The
+          Bot gets a placeholder, and Bot Swarm puts in the real value only for requests to the hosts you list here.
+          To change the hosts, save the same name again with the value left empty.</div>
+        <div id="bot-secrets-unavailable" class="result deny" hidden>
+          No secret store is available on this computer.
+        </div>
+        <div id="bot-secrets"></div>
+        <form id="bot-secret-form" class="row" autocomplete="off">
+          <input id="bot-secret-name" type="text" placeholder="Name, for example stripe" spellcheck="false"
+            aria-label="Secret name">
+          <input id="bot-secret-hosts" type="text" placeholder="Hosts, for example api.stripe.com" spellcheck="false"
+            aria-label="Hosts that may receive the secret, separated by commas">
+          <input id="bot-secret-value" type="password" placeholder="Secret value" autocomplete="off" spellcheck="false"
+            aria-label="Secret value">
+          <button type="submit" class="primary">Save secret</button>
+          <span id="bot-secret-status" class="status"></span>
+        </form>
+      </div>
+    </section>
 
-  <!-- 9. Integrations -->
-  <section>
-    <h2>Integrations</h2>
-    <div class="sub">Events from GitHub, Slack or Linear can start a Bot's automation, when its
-      <span class="mono">bot.toml</span> has a matching <span class="mono">kind = "integration"</span> trigger.
-      A webhook must be signed with the hook's secret, or it is refused before any Bot sees it.</div>
-    <h3>Webhooks</h3>
-    <form id="webhook-form" class="row" autocomplete="off">
-      <label class="mode"><input type="checkbox" id="webhook-enabled" /> Listen for webhooks</label>
-      <input id="webhook-bind" type="text" spellcheck="false" aria-label="IP address to listen on"
-        placeholder="127.0.0.1">
-      <input id="webhook-port" type="number" min="1" max="65535" aria-label="Port" placeholder="8787">
-      <button type="submit" class="primary">Save</button>
-      <span id="webhook-status" class="status"></span>
-    </form>
-    <div class="sub">127.0.0.1 keeps the listener on this computer. To receive webhooks from the internet,
-      forward to it on purpose (for example with <span class="mono">tailscale funnel</span>).</div>
-    <div id="webhook-hooks"></div>
-    <form id="hook-form" class="row" autocomplete="off">
-      <select id="hook-connector" aria-label="Service">
-        <option value="github">GitHub</option>
-        <option value="slack">Slack</option>
-        <option value="linear">Linear</option>
-      </select>
-      <input id="hook-id" type="text" placeholder="Hook id, for example main-repo" spellcheck="false"
-        aria-label="Hook id">
-      <input id="hook-secret" type="password" placeholder="Signing secret" autocomplete="off" spellcheck="false"
-        aria-label="Signing secret">
-      <button type="submit" class="primary">Add hook</button>
-      <span id="hook-status" class="status"></span>
-    </form>
-    <h3>Slack Socket Mode</h3>
-    <div class="sub">Slack events without an open port. Needs an app-level token
-      (<span class="mono">xapp-…</span>, scope <span class="mono">connections:write</span>).</div>
-    <form id="slack-form" class="row" autocomplete="off">
-      <label class="mode"><input type="checkbox" id="slack-enabled" /> Connect to Slack</label>
-      <input id="slack-token" type="password" placeholder="App-level token (leave empty to keep)"
-        autocomplete="off" spellcheck="false" aria-label="Slack app-level token">
-      <button type="submit" class="primary">Save</button>
-      <span id="slack-status" class="status"></span>
-    </form>
-  </section>
+    <!-- 9. Integrations -->
+    <section class="group">
+      <h2>Integrations</h2>
+      <div class="card pad">
+        <div class="sub">Events from GitHub, Slack or Linear can start a Bot's automation, when its
+          <span class="mono">bot.toml</span> has a matching <span class="mono">kind = "integration"</span> trigger.
+          A webhook must be signed with the hook's secret, or it is refused before any Bot sees it.</div>
+        <h3>Webhooks</h3>
+        <form id="webhook-form" class="row" autocomplete="off">
+          <label class="mode"><input type="checkbox" id="webhook-enabled" /> Listen for webhooks</label>
+          <input id="webhook-bind" type="text" spellcheck="false" aria-label="IP address to listen on"
+            placeholder="127.0.0.1">
+          <input id="webhook-port" type="number" min="1" max="65535" aria-label="Port" placeholder="8787">
+          <button type="submit" class="primary">Save</button>
+          <span id="webhook-status" class="status"></span>
+        </form>
+        <div class="sub">127.0.0.1 keeps the listener on this computer. To receive webhooks from the internet,
+          forward to it on purpose (for example with <span class="mono">tailscale funnel</span>).</div>
+        <div id="webhook-hooks"></div>
+        <form id="hook-form" class="row" autocomplete="off">
+          <select id="hook-connector" aria-label="Service">
+            <option value="github">GitHub</option>
+            <option value="slack">Slack</option>
+            <option value="linear">Linear</option>
+          </select>
+          <input id="hook-id" type="text" placeholder="Hook id, for example main-repo" spellcheck="false"
+            aria-label="Hook id">
+          <input id="hook-secret" type="password" placeholder="Signing secret" autocomplete="off" spellcheck="false"
+            aria-label="Signing secret">
+          <button type="submit" class="primary">Add hook</button>
+          <span id="hook-status" class="status"></span>
+        </form>
+        <h3>Slack Socket Mode</h3>
+        <div class="sub">Slack events without an open port. Needs an app-level token
+          (<span class="mono">xapp-…</span>, scope <span class="mono">connections:write</span>).</div>
+        <form id="slack-form" class="row" autocomplete="off">
+          <label class="mode"><input type="checkbox" id="slack-enabled" /> Connect to Slack</label>
+          <input id="slack-token" type="password" placeholder="App-level token (leave empty to keep)"
+            autocomplete="off" spellcheck="false" aria-label="Slack app-level token">
+          <button type="submit" class="primary">Save</button>
+          <span id="slack-status" class="status"></span>
+        </form>
+      </div>
+    </section>
 
-  <div id="status" class="status">Loading…</div>
+    <div id="status" class="status">Loading…</div>
+  </main>
 
   <script>
     const invoke = window.__TAURI__?.core?.invoke;
@@ -585,7 +511,7 @@
       list.replaceChildren();
       for (const request of pending) list.appendChild(renderRequest(request));
       $("requests-empty").hidden = pending.length > 0;
-      $("requests-section").className = pending.length > 0 ? "waiting" : "";
+      $("requests-section").classList.toggle("waiting", pending.length > 0);
       for (const id of [...pickedScope.keys()]) {
         if (!pending.some((request) => request.id === id)) pickedScope.delete(id);
       }
@@ -1172,7 +1098,7 @@
         return;
       }
       if (!(view.keys || []).length) {
-        note.textContent = "Your SSH agent holds no key right now. Add one with ssh-add, then open this window again.";
+        note.textContent = "Your SSH agent holds no key right now. Add one with ssh-add, then open this page again.";
         note.hidden = false;
         return;
       }

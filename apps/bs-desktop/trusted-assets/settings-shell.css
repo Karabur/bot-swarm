@@ -1,0 +1,242 @@
+/*
+ * Shared styles of the Settings window. Core puts this file into every Settings page, before
+ * the page's own <style>, so a page rule wins over a rule here. Colors come from the palette
+ * variables that each page defines.
+ */
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  background: var(--bg);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Sidebar */
+.settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 8px 12px;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.settings-nav .nav-title { padding: 2px 10px 6px; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+.settings-nav .nav-group {
+  padding: 12px 10px 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.settings-nav a {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  color: var(--text);
+  text-decoration: none;
+  cursor: default;
+}
+.settings-nav a svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  color: var(--muted);
+}
+.settings-nav a span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-nav a:hover { background: var(--chip); }
+.settings-nav a[aria-current="page"] { background: var(--control); font-weight: 500; }
+.settings-nav a[aria-current="page"] svg { color: var(--text); }
+.settings-nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* A page that needs the user (for example a waiting access request). */
+.settings-nav a[data-attention]::after {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.settings-nav .nav-foot { margin-top: auto; padding: 14px 10px 0; }
+.trust-pill {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-line);
+  white-space: nowrap;
+}
+
+/* Page: one centered column that scrolls on its own. */
+.page {
+  --page-width: 760px;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px max(24px, calc((100% - var(--page-width)) / 2)) 32px;
+}
+.page.wide { --page-width: 1040px; }
+.page > header { margin-bottom: 20px; }
+h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; }
+h2 { margin: 0 2px 8px; font-size: 14px; font-weight: 600; line-height: 1.3; }
+h3 { margin: 16px 0 2px; font-size: 13px; font-weight: 600; }
+.sub { font-size: 12px; line-height: 1.4; color: var(--muted); }
+.page > header .sub { margin: 4px 0 0; max-width: 70ch; }
+
+/* Group: a heading above a card. */
+.group { margin-bottom: 22px; }
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.card.pad { padding: 12px 14px; }
+.card.pad > .sub:first-child { max-width: 72ch; }
+
+/* A card without padding holds rows with a divider between them. */
+.s-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 14px;
+}
+.s-row + .s-row, .s-row + table, table + .s-row { border-top: 1px solid var(--border); }
+.s-row.stack { display: block; }
+.s-text { min-width: 0; }
+.s-title { font-weight: 500; }
+.s-desc { margin-top: 1px; font-size: 12px; line-height: 1.4; color: var(--muted); max-width: 64ch; }
+.s-row > .s-desc:only-child { margin-top: 0; max-width: none; }
+
+/* Controls */
+input:not([type="radio"]):not([type="checkbox"]), select, textarea {
+  min-width: 0;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+}
+input:not([type="radio"]):not([type="checkbox"]), select { height: 28px; }
+select { padding-right: 4px; }
+textarea { padding: 6px 9px; }
+input::placeholder { color: var(--muted); opacity: 0.75; }
+input:not([type="radio"]):not([type="checkbox"]):focus, select:focus, textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+input[type="radio"], input[type="checkbox"] { accent-color: var(--accent); }
+button {
+  flex: none;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  color: var(--text);
+  background: var(--control);
+  white-space: nowrap;
+}
+button:hover:not(:disabled) { filter: brightness(0.96); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button.primary { background: var(--primary-bg); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--danger-text); border-color: var(--danger-line); background: transparent; }
+button.armed { background: var(--armed-bg); color: #fff; border-color: var(--danger); }
+button.small { height: 24px; padding: 0 8px; font-size: 12px; }
+button:disabled, select:disabled { opacity: 0.45; cursor: not-allowed; }
+@media (prefers-color-scheme: dark) {
+  button:hover:not(:disabled) { filter: brightness(1.15); }
+}
+label.mode { display: flex; gap: 8px; align-items: flex-start; margin-top: 8px; cursor: pointer; }
+label.mode input { margin: 2px 0 0; flex: none; }
+
+/* Tables. In a card without padding they run edge to edge. */
+table { width: 100%; border-collapse: collapse; }
+th, td {
+  text-align: left;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+tbody tr:last-child td { border-bottom: none; }
+th {
+  padding-top: 6px;
+  padding-bottom: 6px;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+.card:not(.pad) > table th:first-child, .card:not(.pad) > table td:first-child { padding-left: 14px; }
+.card:not(.pad) > table th:last-child, .card:not(.pad) > table td:last-child { padding-right: 14px; }
+.card.pad table { margin-top: 8px; }
+.card.pad table th:first-child, .card.pad table td:first-child { padding-left: 0; }
+.card.pad table th:last-child, .card.pad table td:last-child { padding-right: 0; }
+td.actions { white-space: nowrap; text-align: right; }
+
+/* Small parts */
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
+.badge {
+  display: inline-block;
+  flex: none;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.badge.ok { color: var(--ok-text); border-color: var(--ok); background: var(--ok-soft); }
+.badge.deny { color: var(--danger-text); border-color: var(--danger); background: var(--danger-soft); }
+.badge.warn { color: var(--warn-text); border-color: var(--warn); background: var(--warn-soft); }
+.badge.accent { color: var(--accent-text); border-color: var(--accent-line); background: var(--accent-soft); }
+.result {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  font-size: 12.5px;
+}
+.result.deny { border-color: var(--danger-line); background: var(--danger-soft); }
+.result.allow { border-color: var(--ok); background: var(--ok-soft); }
+.status { font-size: 12px; color: var(--muted); }
+.status:empty { display: none; }
+.status.error { color: var(--danger-text); }
+.status.warn { color: var(--warn-text); }
+.empty { margin-top: 8px; font-size: 12px; color: var(--muted); }
+details summary { cursor: pointer; color: var(--muted); font-weight: 500; }

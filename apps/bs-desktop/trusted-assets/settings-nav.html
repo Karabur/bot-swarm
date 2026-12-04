@@ -1,0 +1,46 @@
+<nav class="settings-nav" aria-label="Settings">
+    <div class="nav-title">Settings</div>
+    <div class="nav-group">Accounts</div>
+    <a href="providers.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg><span>Providers &amp; Sign-in</span></a>
+    <div class="nav-group">Security</div>
+    <a href="access.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>Access &amp; Security</span></a>
+    <a href="settings.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg><span>Sandbox</span></a>
+    <a href="ssh-keys.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg><span>SSH Keys</span></a>
+    <div class="nav-group">Activity</div>
+    <a href="audit.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><line x1="10" y1="9" x2="8" y2="9"/></svg><span>Audit Log</span></a>
+    <div class="nav-foot"><span class="trust-pill" title="Bot Swarm itself draws this window. A skin cannot read or change it.">Core-owned window</span></div>
+  </nav>
+  <script>
+    // Sidebar marks. Core sends "bs://settings-attention" when a page needs the user while
+    // another page is open (for example a new access request). The mark stays until the user
+    // opens that page.
+    (() => {
+      const KEY = "bs-settings-attention";
+      const links = document.querySelectorAll(".settings-nav a");
+      const read = () => {
+        try { return JSON.parse(sessionStorage.getItem(KEY) || "[]"); } catch { return []; }
+      };
+      const write = (pages) => {
+        try { sessionStorage.setItem(KEY, JSON.stringify(pages)); } catch { /* marks last for this page only */ }
+      };
+      const current = document.querySelector('.settings-nav a[aria-current="page"]')?.getAttribute("href");
+      let marked = read().filter((page) => page !== current);
+      const show = () => {
+        for (const link of links) {
+          const on = marked.includes(link.getAttribute("href"));
+          link.toggleAttribute("data-attention", on);
+          if (on) link.title = "Needs your answer";
+          else link.removeAttribute("title");
+        }
+      };
+      write(marked);
+      show();
+      window.__TAURI__?.event?.listen?.("bs://settings-attention", (event) => {
+        const page = event?.payload?.page;
+        if (typeof page !== "string" || page === current || marked.includes(page)) return;
+        marked = [...marked, page];
+        write(marked);
+        show();
+      })?.catch?.(() => {});
+    })();
+  </script>

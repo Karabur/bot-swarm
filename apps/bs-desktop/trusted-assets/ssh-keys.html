@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <title>Bot Swarm — SSH Keys</title>
+  <!-- settings-shell:style -->
   <style>
     :root {
       color-scheme: light dark;
@@ -75,120 +76,40 @@
         --diff-hunk: #79c0ff;
       }
     }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 16px 20px 28px;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-      font-size: 13px;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.45;
-    }
-    header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 10px;
-      margin-bottom: 14px;
-    }
-    h1 { margin: 0; font-size: 17px; }
-    h2 { margin: 0 0 4px; font-size: 14px; }
-    .sub { font-size: 12px; color: var(--muted); }
-    .trust-pill {
-      font-size: 11px;
-      font-weight: 600;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      padding: 4px 10px;
-      border-radius: 999px;
-      background: var(--accent-soft);
-      color: var(--accent-text);
-      border: 1px solid var(--accent-line);
-      white-space: nowrap;
-    }
-    section {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      margin-bottom: 14px;
-    }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
     .key { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
     .key.bot { margin-left: 18px; }
     .name { font-weight: 600; }
-    textarea {
-      display: block;
-      width: 100%;
-      margin-top: 6px;
-      padding: 6px 8px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--input-bg);
-      color: var(--text);
-      resize: none;
-    }
-    button {
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 6px 12px;
-      font: inherit;
-      font-weight: 600;
-      cursor: pointer;
-      color: var(--text);
-      background: var(--control);
-    }
-    button.primary { background: var(--primary-bg); border-color: var(--accent); color: #fff; }
-    button.danger { color: var(--danger-text); border-color: var(--danger); }
-    button.armed { background: var(--armed-bg); color: #fff; border-color: var(--danger); }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
-    .badge {
-      display: inline-block;
-      font-size: 11px;
-      font-weight: 600;
-      padding: 1px 7px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      color: var(--muted);
-      white-space: nowrap;
-    }
-    .badge.ok { color: var(--ok-text); border-color: var(--ok); }
-    .result { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--input-bg); }
-    .result.deny { border-color: var(--danger); }
-    .status { color: var(--muted); }
-    .status.error { color: var(--danger); }
-    .status.warn { color: var(--warn-text); }
+    textarea { display: block; width: 100%; margin-top: 6px; resize: none; }
+    #unavailable { margin-bottom: 14px; }
     ul.help { margin: 6px 0 0; padding-left: 18px; }
   </style>
 </head>
 <body>
-  <header>
-    <div>
+  <!-- settings-shell:nav -->
+  <main class="page">
+    <header>
       <h1>SSH Keys</h1>
-      <div class="sub">A Bot can use three keys: its own key, the key of its project, and the global key.
-        A Bot never sees a private key. It can only ask Bot Swarm to sign with it.</div>
+      <p class="sub">A Bot can use three keys: its own key, the key of its project, and the global key. A Bot never sees a private key. It can only ask Bot Swarm to sign with it.</p>
+    </header>
+
+    <section class="group">
+      <h2>Where to put a public key</h2>
+      <div class="card pad">
+        <div class="sub">Register the public key where the Bot must connect.</div>
+        <ul class="help">
+          <li>GitHub: repository → Settings → Deploy keys (tick 'Allow write access' if the Bot must push).</li>
+          <li>A server: add the line to <span class="mono">~/.ssh/authorized_keys</span> of the account.</li>
+        </ul>
+      </div>
+    </section>
+
+    <div id="unavailable" class="result deny" hidden>
+      No secret store is available on this computer. Bot Swarm cannot keep SSH keys here.
     </div>
-    <span class="trust-pill">core-ssh-keys isolated</span>
-  </header>
-
-  <section>
-    <h2>Where to put a public key</h2>
-    <div class="sub">Register the public key where the Bot must connect.</div>
-    <ul class="help">
-      <li>GitHub: repository → Settings → Deploy keys (tick 'Allow write access' if the Bot must push).</li>
-      <li>A server: add the line to <span class="mono">~/.ssh/authorized_keys</span> of the account.</li>
-    </ul>
-  </section>
-
-  <div id="unavailable" class="result deny" hidden>
-    No secret store is available on this computer. Bot Swarm cannot keep SSH keys here.
-  </div>
-  <div id="groups"></div>
-  <div id="status" class="status">Loading…</div>
+    <div id="groups"></div>
+    <div id="status" class="status">Loading…</div>
+  </main>
 
   <script>
     const invoke = window.__TAURI__?.core?.invoke;
@@ -331,10 +252,12 @@
     }
 
     function group(title, hint) {
-      const section = document.createElement("section");
+      // A heading above a card. The rows go into the card.
+      const section = el("section", null, "group");
       section.appendChild(el("h2", title));
-      if (hint) section.appendChild(el("div", hint, "sub"));
-      return section;
+      const card = section.appendChild(el("div", null, "card pad"));
+      if (hint) card.appendChild(el("div", hint, "sub"));
+      return { section, card };
     }
 
     function render(view) {
@@ -348,21 +271,21 @@
       for (const row of view.rows || []) {
         const kind = row.scope.scope;
         if (kind === "global") {
-          const section = group("Global key", "One key for " + SCOPE_HINTS.global + ".");
-          section.appendChild(renderRow(row));
-          groups.appendChild(section);
+          const global = group("Global key", "One key for " + SCOPE_HINTS.global + ".");
+          global.card.appendChild(renderRow(row));
+          groups.appendChild(global.section);
         } else if (kind === "project") {
           projectSection = group("Project: " + row.label, "The project key, then the key of each Bot of this project.");
-          projectSection.appendChild(renderRow(row));
-          groups.appendChild(projectSection);
+          projectSection.card.appendChild(renderRow(row));
+          groups.appendChild(projectSection.section);
         } else if (row.scope.project_id && projectSection) {
-          projectSection.appendChild(renderRow(row));
+          projectSection.card.appendChild(renderRow(row));
         } else {
           if (!looseSection) {
             looseSection = group("Bots without a project", "These Bots can use their own key and the global key.");
-            groups.appendChild(looseSection);
+            groups.appendChild(looseSection.section);
           }
-          looseSection.appendChild(renderRow(row));
+          looseSection.card.appendChild(renderRow(row));
         }
       }
     }

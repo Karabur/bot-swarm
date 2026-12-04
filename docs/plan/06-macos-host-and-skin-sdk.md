@@ -63,7 +63,7 @@
     - *Switch Skin ->* (`Classic Dashboard (Safe Default)`, plus all discovered skins)
     - *Emergency: Rollback Last Local Change* (invokes `snapshots::rollback_latest` + reloads Default Skin)
     - *Pause / Resume All Bots & Triggers* (toggles atomic flag in `T4.1`)
-    - *View Audit Log* (opens trusted Core inspector)
+    - *Settings…* (opens the trusted Core Settings window; the Audit Log is one of its pages)
     - *Quit Bot Swarm* (gracefully cancels active sessions or confirms if `task`s are running)
 - **Verification:**
   - Smoke test breaking `packages/local/broken-skin/index.html` with syntax garbage -> clicking *Switch Skin -> Classic Dashboard (Safe Default)* and *Rollback Last Local Change* from native tray restores working UI in `<1s`.

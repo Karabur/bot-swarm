@@ -1,14 +1,16 @@
-//! IPC commands of the trusted `core-settings` window (sandbox deny list, CLI run mode).
+//! IPC commands of the Sandbox page of the trusted `core-settings` window (sandbox deny list,
+//! CLI run mode).
 //!
 //! **Security boundary (`SEC-U2`, `SEC-S3`):** the deny list decides what every sandboxed agent
-//! can read, so only the compiled-in `core-settings` window may read or change it. Skins may
+//! can read, so only the compiled-in Sandbox page of the `core-settings` window may read or
+//! change it (the caller label of the page: [`crate::trusted_ui::caller_label`]). Skins may
 //! only *open* the window ([`settings_open_window`]); they never see or edit its contents.
 
 use crate::error::{DesktopError, Result};
 use crate::ipc_commands::IpcCaller;
 use crate::state::DesktopHostState;
 use crate::trusted_ui::settings_window::open_or_focus_settings_window;
-use crate::trusted_ui::TRUSTED_WINDOW_SETTINGS;
+use crate::trusted_ui::{caller_label, TRUSTED_WINDOW_SETTINGS};
 use bs_proto::CliMode;
 use bs_runtime::sandbox_policy::{
     self, PathCheck, SandboxPolicyPaths, SandboxPolicyView, UserDenyView,
@@ -16,7 +18,8 @@ use bs_runtime::sandbox_policy::{
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State, WebviewWindow};
 
-/// Only the Core-owned `"core-settings"` window may read or change sandbox settings.
+/// Only the Sandbox page of the Core-owned Settings window (caller label `"core-settings"`)
+/// may read or change sandbox settings.
 pub fn ensure_trusted_settings_caller(window_label: &str) -> Result<()> {
     if window_label == TRUSTED_WINDOW_SETTINGS {
         Ok(())
@@ -143,7 +146,7 @@ pub async fn sandbox_settings_get(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
 ) -> Result<SandboxSettingsView> {
-    sandbox_settings_get_impl(state.inner(), window.label()).await
+    sandbox_settings_get_impl(state.inner(), &caller_label(&window)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -152,7 +155,7 @@ pub async fn sandbox_deny_add(
     state: State<'_, DesktopHostState>,
     input: SandboxDenyInput,
 ) -> Result<UserDenyView> {
-    sandbox_deny_add_impl(state.inner(), window.label(), input).await
+    sandbox_deny_add_impl(state.inner(), &caller_label(&window), input).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -161,7 +164,7 @@ pub async fn sandbox_deny_remove(
     state: State<'_, DesktopHostState>,
     path: String,
 ) -> Result<bool> {
-    sandbox_deny_remove_impl(state.inner(), window.label(), &path).await
+    sandbox_deny_remove_impl(state.inner(), &caller_label(&window), &path).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -170,7 +173,7 @@ pub async fn sandbox_check_path(
     state: State<'_, DesktopHostState>,
     path: String,
 ) -> Result<PathCheck> {
-    sandbox_check_path_impl(state.inner(), window.label(), &path).await
+    sandbox_check_path_impl(state.inner(), &caller_label(&window), &path).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -179,5 +182,5 @@ pub async fn sandbox_set_cli_mode(
     state: State<'_, DesktopHostState>,
     mode: String,
 ) -> Result<CliMode> {
-    sandbox_set_cli_mode_impl(state.inner(), window.label(), &mode).await
+    sandbox_set_cli_mode_impl(state.inner(), &caller_label(&window), &mode).await
 }

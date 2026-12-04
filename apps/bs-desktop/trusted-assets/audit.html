@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <title>Bot Swarm — Audit Log</title>
+  <!-- settings-shell:style -->
   <style>
     :root {
       color-scheme: light dark;
@@ -75,88 +76,25 @@
         --diff-hunk: #79c0ff;
       }
     }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 16px 20px 24px;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-      font-size: 13px;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.4;
-    }
-    header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 10px;
-      margin-bottom: 12px;
-    }
-    h1 { margin: 0; font-size: 17px; }
-    .sub { font-size: 12px; color: var(--muted); }
-    .trust-pill {
-      font-size: 11px;
-      font-weight: 600;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      padding: 4px 10px;
-      border-radius: 999px;
-      background: var(--accent-soft);
-      color: var(--accent-text);
-      border: 1px solid var(--accent-line);
-    }
-    form {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-      gap: 8px;
-      align-items: end;
-      margin-bottom: 12px;
-    }
+    .filters { margin-bottom: 14px; }
+    form { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; align-items: end; }
     label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
-    input, select {
-      padding: 6px 8px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--input-bg);
-      color: var(--text);
-      font: inherit;
-    }
-    button {
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 7px 14px;
-      font: inherit;
-      font-weight: 600;
-      cursor: pointer;
-      color: var(--text);
-      background: var(--control);
-    }
-    button.primary { background: var(--primary-bg); border-color: var(--accent); color: #fff; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
     .actions { display: flex; gap: 8px; }
-    table { width: 100%; border-collapse: collapse; }
-    th, td {
-      text-align: left;
-      padding: 6px 8px;
-      border-bottom: 1px solid var(--border);
-      vertical-align: top;
-    }
-    th { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
-    td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    td { vertical-align: top; }
+    td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: normal; }
     td.target { word-break: break-all; max-width: 280px; }
     .decision {
       display: inline-block;
       font-size: 11px;
-      font-weight: 600;
-      padding: 1px 7px;
+      font-weight: 500;
+      line-height: 1.5;
+      padding: 0 7px;
       border-radius: 999px;
       border: 1px solid var(--border);
     }
-    .decision.allow { color: var(--ok-text); border-color: var(--ok); }
-    .decision.deny { color: var(--danger-text); border-color: var(--danger); }
-    .decision.other { color: var(--warn-text); border-color: var(--warn); }
-    details summary { cursor: pointer; color: var(--muted); }
+    .decision.allow { color: var(--ok-text); border-color: var(--ok); background: var(--ok-soft); }
+    .decision.deny { color: var(--danger-text); border-color: var(--danger); background: var(--danger-soft); }
+    .decision.other { color: var(--warn-text); border-color: var(--warn); background: var(--warn-soft); }
     details pre {
       margin: 6px 0 0;
       padding: 8px;
@@ -168,47 +106,50 @@
       max-height: 220px;
       overflow: auto;
     }
-    .status { color: var(--muted); padding: 16px 0; text-align: center; }
-    .status.error { color: var(--danger); }
+    .status { padding: 16px 0; text-align: center; }
     footer { display: flex; justify-content: center; margin-top: 12px; }
   </style>
 </head>
 <body>
-  <header>
-    <div>
-      <h1>Core Audit Log</h1>
-      <div class="sub">Read-only view of policy gate, approval and config-trust decisions (newest first).</div>
-    </div>
-    <span class="trust-pill">core-audit isolated</span>
-  </header>
+  <!-- settings-shell:nav -->
+  <main class="page wide">
+    <header>
+      <h1>Audit Log</h1>
+      <p class="sub">Read-only view of policy gate, approval and config-trust decisions (newest first).</p>
+    </header>
 
-  <form id="filters" autocomplete="off">
-    <label>Actor<input name="actor" placeholder="contains…" /></label>
-    <label>Action kind<input name="action_kind" placeholder="contains…" /></label>
-    <label>Decision
-      <select name="decision">
-        <option value="">Any</option>
-        <option value="allow">allow</option>
-        <option value="deny">deny</option>
-        <option value="pending">pending</option>
-        <option value="fallback_core_window">fallback_core_window</option>
-      </select>
-    </label>
-    <label>Text<input name="text" placeholder="search all fields…" /></label>
-    <div class="actions">
-      <button type="submit" class="primary">Apply</button>
-      <button type="button" id="reset">Reset</button>
+    <div class="card pad filters">
+      <form id="filters" autocomplete="off">
+        <label>Actor<input name="actor" placeholder="contains…" /></label>
+        <label>Action kind<input name="action_kind" placeholder="contains…" /></label>
+        <label>Decision
+          <select name="decision">
+            <option value="">Any</option>
+            <option value="allow">allow</option>
+            <option value="deny">deny</option>
+            <option value="pending">pending</option>
+            <option value="fallback_core_window">fallback_core_window</option>
+          </select>
+        </label>
+        <label>Text<input name="text" placeholder="search all fields…" /></label>
+        <div class="actions">
+          <button type="submit" class="primary">Apply</button>
+          <button type="button" id="reset">Reset</button>
+        </div>
+      </form>
     </div>
-  </form>
 
-  <table>
-    <thead>
-      <tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Decision</th><th>Details</th></tr>
-    </thead>
-    <tbody id="rows"></tbody>
-  </table>
-  <div id="status" class="status">Loading audit log…</div>
-  <footer><button type="button" id="more" hidden>Load older entries</button></footer>
+    <div class="card">
+      <table>
+        <thead>
+          <tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Decision</th><th>Details</th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div id="status" class="status">Loading audit log…</div>
+    <footer><button type="button" id="more" hidden>Load older entries</button></footer>
+  </main>
 
   <script>
     const invoke = window.__TAURI__?.core?.invoke;

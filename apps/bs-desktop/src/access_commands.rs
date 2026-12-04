@@ -1,20 +1,21 @@
-//! IPC commands of the trusted `core-access` window: access requests, grants, the settings of
-//! the security layer, and GitHub tokens for Bots.
+//! IPC commands of the Access & Security page of the trusted Settings window: access requests,
+//! grants, the settings of the security layer, and GitHub tokens for Bots.
 //!
 //! **Security boundary (`SEC-U2`, `SEC-U3`, `SEC-S3`):** these commands decide what a Bot can
-//! reach. Only the compiled-in `core-access` window may call them. A GitHub token goes from the
-//! window to the vault. No command returns a token.
+//! reach. Only the compiled-in Access & Security page (caller label `core-access`, see
+//! [`crate::trusted_ui::caller_label`]) may call them. A GitHub token goes from the page to the
+//! vault. No command returns a token.
 //!
 //! Each command has three layers:
 //! - `*_for`: the body. It works on [`StorageDb`] alone, so tests need no window.
 //! - `*_impl`: the caller check, then the body with the state of the desktop host.
-//! - the Tauri command: reads the window label and calls `*_impl`.
+//! - the Tauri command: reads the caller label of the window and calls `*_impl`.
 
 use crate::error::{DesktopError, Result};
 use crate::ipc_commands::now_ms_i64;
 use crate::ssh_keys_commands::{blocking, known_scope_label, ssh_key_scopes};
 use crate::state::DesktopHostState;
-use crate::trusted_ui::TRUSTED_WINDOW_ACCESS;
+use crate::trusted_ui::{caller_label, TRUSTED_WINDOW_ACCESS};
 use bs_runtime::access::{
     add_grant, load_access_view, load_settings, resolve_request, revoke_grant, save_settings,
     AccessGrantView, AccessRequestView, AccessView,
@@ -40,7 +41,8 @@ pub const AUDIT_GITHUB_TOKEN_SET: &str = "github_token.set";
 /// Audit `action_kind` for deleting a GitHub token.
 pub const AUDIT_GITHUB_TOKEN_DELETE: &str = "github_token.delete";
 
-/// Only the Core-owned `"core-access"` window may read or change access and security settings.
+/// Only the Access & Security page of the Core-owned Settings window (caller label
+/// `"core-access"`) may read or change access and security settings.
 pub fn ensure_trusted_access_caller(window_label: &str) -> Result<()> {
     if window_label == TRUSTED_WINDOW_ACCESS {
         Ok(())
@@ -876,7 +878,7 @@ pub async fn access_view(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
 ) -> Result<AccessWindowView> {
-    access_view_impl(state.inner(), window.label()).await
+    access_view_impl(state.inner(), &caller_label(&window)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -887,7 +889,14 @@ pub async fn access_resolve(
     approve: bool,
     scope: Option<GrantScope>,
 ) -> Result<AccessRequestView> {
-    access_resolve_impl(state.inner(), window.label(), &request_id, approve, scope).await
+    access_resolve_impl(
+        state.inner(),
+        &caller_label(&window),
+        &request_id,
+        approve,
+        scope,
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -907,7 +916,7 @@ pub async fn access_grant_add(
         scope,
         scope_id,
     };
-    access_grant_add_impl(state.inner(), window.label(), input).await
+    access_grant_add_impl(state.inner(), &caller_label(&window), input).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -916,7 +925,7 @@ pub async fn access_grant_revoke(
     state: State<'_, DesktopHostState>,
     grant_id: String,
 ) -> Result<bool> {
-    access_grant_revoke_impl(state.inner(), window.label(), &grant_id).await
+    access_grant_revoke_impl(state.inner(), &caller_label(&window), &grant_id).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -924,7 +933,7 @@ pub async fn security_settings_get(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
 ) -> Result<SecuritySettingsView> {
-    security_settings_get_impl(state.inner(), window.label()).await
+    security_settings_get_impl(state.inner(), &caller_label(&window)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -933,7 +942,7 @@ pub async fn security_settings_set(
     state: State<'_, DesktopHostState>,
     settings: SecuritySettings,
 ) -> Result<SecuritySettingsView> {
-    security_settings_set_impl(state.inner(), window.label(), settings).await
+    security_settings_set_impl(state.inner(), &caller_label(&window), settings).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -941,7 +950,7 @@ pub async fn github_tokens_list(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
 ) -> Result<GithubTokensView> {
-    github_tokens_list_impl(state.inner(), window.label()).await
+    github_tokens_list_impl(state.inner(), &caller_label(&window)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -951,7 +960,13 @@ pub async fn github_token_set(
     scope: SshKeyScope,
     token: String,
 ) -> Result<GithubTokenRow> {
-    github_token_set_impl(state.inner(), window.label(), scope, Zeroizing::new(token)).await
+    github_token_set_impl(
+        state.inner(),
+        &caller_label(&window),
+        scope,
+        Zeroizing::new(token),
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -960,7 +975,7 @@ pub async fn github_token_delete(
     state: State<'_, DesktopHostState>,
     scope: SshKeyScope,
 ) -> Result<bool> {
-    github_token_delete_impl(state.inner(), window.label(), scope).await
+    github_token_delete_impl(state.inner(), &caller_label(&window), scope).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -968,7 +983,7 @@ pub async fn user_ssh_keys_list(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
 ) -> Result<UserSshKeysView> {
-    user_ssh_keys_list_impl(state.inner(), window.label()).await
+    user_ssh_keys_list_impl(state.inner(), &caller_label(&window)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -976,7 +991,7 @@ pub async fn extension_secrets_list(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
 ) -> Result<ExtensionSecretsView> {
-    extension_secrets_list_impl(state.inner(), window.label()).await
+    extension_secrets_list_impl(state.inner(), &caller_label(&window)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -986,7 +1001,13 @@ pub async fn extension_secret_set(
     name: String,
     value: String,
 ) -> Result<()> {
-    extension_secret_set_impl(state.inner(), window.label(), &name, Zeroizing::new(value)).await
+    extension_secret_set_impl(
+        state.inner(),
+        &caller_label(&window),
+        &name,
+        Zeroizing::new(value),
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -995,7 +1016,7 @@ pub async fn extension_secret_delete(
     state: State<'_, DesktopHostState>,
     name: String,
 ) -> Result<bool> {
-    extension_secret_delete_impl(state.inner(), window.label(), &name).await
+    extension_secret_delete_impl(state.inner(), &caller_label(&window), &name).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1003,7 +1024,7 @@ pub async fn bot_secrets_list(
     window: WebviewWindow,
     state: State<'_, DesktopHostState>,
 ) -> Result<BotSecretsView> {
-    bot_secrets_list_impl(state.inner(), window.label()).await
+    bot_secrets_list_impl(state.inner(), &caller_label(&window)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1012,7 +1033,7 @@ pub async fn bot_secret_set(
     state: State<'_, DesktopHostState>,
     input: BotSecretSetInput,
 ) -> Result<bs_runtime::secret_admin::BotSecretView> {
-    bot_secret_set_impl(state.inner(), window.label(), input).await
+    bot_secret_set_impl(state.inner(), &caller_label(&window), input).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1021,5 +1042,5 @@ pub async fn bot_secret_delete(
     state: State<'_, DesktopHostState>,
     name: String,
 ) -> Result<bool> {
-    bot_secret_delete_impl(state.inner(), window.label(), &name).await
+    bot_secret_delete_impl(state.inner(), &caller_label(&window), &name).await
 }
