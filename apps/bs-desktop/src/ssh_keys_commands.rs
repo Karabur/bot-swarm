@@ -91,7 +91,8 @@ fn bot_entry(bot: &BotRecord) -> (SshKeyScope, String) {
 }
 
 /// Every scope that can own a key, with its label, in display order: the global scope, then
-/// each project followed by its Bots, then the Bots without a project.
+/// each project followed by its Bots (its own and the global Bots it attaches), then the
+/// global Bots themselves.
 ///
 /// A project that only a Bot refers to (no stored project record) still gets a project scope,
 /// because that Bot can use the key of that project.
@@ -121,6 +122,25 @@ pub fn ssh_key_scopes(
             bots.iter()
                 .filter(|b| b.scope_project_id.as_ref() == Some(project_id))
                 .map(bot_entry),
+        );
+        // A global Bot attached to this Project uses this Project's Bot key in its sessions.
+        let attached = projects
+            .iter()
+            .find(|p| &p.project_id == project_id)
+            .map(|p| p.manifest.bots.as_slice())
+            .unwrap_or_default();
+        scopes.extend(
+            bots.iter()
+                .filter(|b| b.scope_project_id.is_none() && attached.contains(&b.bot_id))
+                .map(|b| {
+                    (
+                        SshKeyScope::Bot {
+                            project_id: Some(project_id.clone()),
+                            bot_id: b.bot_id.clone(),
+                        },
+                        display_label(&b.manifest.name, b.bot_id.as_str()),
+                    )
+                }),
         );
     }
     scopes.extend(

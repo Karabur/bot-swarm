@@ -944,16 +944,15 @@ impl GroupChatRouter {
                 .collect()
         };
         if let Some((_, scheduler)) = self.scheduler() {
-            for bot in scheduler.registered_bots() {
-                if bot.scope_project_id.as_ref() != project_id
-                    || out.iter().any(|p| p.bot_id == bot.bot_id)
-                {
+            // The Project's own Bots and the global Bots attached to it.
+            for bot in scheduler.project_bots(project_id) {
+                if out.iter().any(|p| p.bot_id == bot.bot_id) {
                     continue;
                 }
                 let is_main = bot.bot_id.as_str() == MAIN_BOT_ID;
                 out.push(GroupChatParticipant::new(
                     bot.bot_id,
-                    bot.scope_project_id,
+                    project_id.cloned(),
                     is_main,
                 ));
             }

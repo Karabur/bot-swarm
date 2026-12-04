@@ -1059,10 +1059,19 @@ async fn step_sandbox(
         env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
     }
 
+    // The Project's own folder in the Bot Swarm home, as for CLI turns.
+    let project_grants = principal
+        .project_id
+        .as_ref()
+        .map(|project_id| crate::config::project_home_grants(config, project_id))
+        .unwrap_or_default();
+
     // The Bot Swarm home is denied except the step's own paths (as for CLI turns).
     let keep: Vec<PathBuf> = std::iter::once(workspace_root.to_path_buf())
         .chain(bot_workspace.map(Path::to_path_buf))
         .chain(std::iter::once(session_tmp.clone()))
+        .chain(project_grants.readable.iter().cloned())
+        .chain(project_grants.writable.iter().cloned())
         .collect();
     let mut denied = scratch.denied_paths;
     denied.extend(crate::config::bot_swarm_home_denies(config, &keep));
@@ -1072,8 +1081,14 @@ async fn step_sandbox(
         policy_gate: Arc::clone(&shared.policy_gate),
         principal: principal.clone(),
         denied: dedup_paths(denied),
-        readable: bot_workspace.map(Path::to_path_buf).into_iter().collect(),
-        writable: vec![session_tmp],
+        readable: bot_workspace
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain(project_grants.readable)
+            .collect(),
+        writable: std::iter::once(session_tmp)
+            .chain(project_grants.writable)
+            .collect(),
         env,
         search_path,
         user_home: config.user_home.clone(),

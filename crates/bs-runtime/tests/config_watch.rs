@@ -96,6 +96,7 @@ async fn setup() -> Result<Env> {
     let manifest = ProjectManifest {
         project_id: project_id.clone(),
         name: "Watched Project".to_owned(),
+        bots: Vec::new(),
         context: Vec::new(),
     };
     let project_toml = project_dir.join("project.toml");

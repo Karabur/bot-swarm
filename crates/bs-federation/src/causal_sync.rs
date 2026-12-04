@@ -1224,6 +1224,7 @@ mod tests {
                 manifest: bs_proto::ProjectManifest {
                     project_id: project_id.clone(),
                     name: "Acme".to_owned(),
+                    bots: Vec::new(),
                     context: Vec::new(),
                 },
                 trust_status: StoredTrustStatus::Trusted,

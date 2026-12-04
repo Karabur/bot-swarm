@@ -71,6 +71,7 @@ async fn host_with_project(tmp: &TempDir, repo: &Path) -> Result<DesktopHostStat
             manifest: ProjectManifest {
                 project_id: ProjectId::new(PROJECT),
                 name: "Worktree Project".to_owned(),
+                bots: Vec::new(),
                 context: Vec::new(),
             },
             trust_status: StoredTrustStatus::Trusted,

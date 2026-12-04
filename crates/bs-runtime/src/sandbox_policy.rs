@@ -83,13 +83,18 @@ pub struct CoreDenyEntry {
     /// `true` for `~/.bot-swarm/bots`: denied for every Bot except the one that owns the
     /// workspace inside it.
     pub per_bot: bool,
+    /// `true` for `~/.bot-swarm/projects`: denied except, for a session in a Project, that
+    /// Project's `context/` (read-write), `workflows/` and `project.toml` (read-only).
+    #[serde(default)]
+    pub per_project: bool,
 }
 
 /// The built-in deny list, with a reason for each entry.
 ///
 /// Matches what [`crate::config`] puts into every CLI turn: [`SandboxSpec::default_denied_paths`],
 /// the `state.db` WAL files, `node.json`, the admin socket, one denial per sibling Bot
-/// workspace, and the rest of the Bot Swarm home except the session's own paths. The per-run
+/// workspace, and the rest of the Bot Swarm home except the session's own paths (its Bot
+/// workspace, sockets, and the `context/` and `workflows/` folders of its Project). The per-run
 /// nono profile directory is added by the sandbox runner itself.
 ///
 /// The Bot Swarm home itself comes last, so a path under a more specific entry shows that
@@ -133,6 +138,7 @@ pub fn core_deny_entries(paths: &SandboxPolicyPaths) -> Vec<CoreDenyEntry> {
         .map(|p| CoreDenyEntry {
             reason: reason_for(&p).to_owned(),
             per_bot: p == bots_dir,
+            per_project: false,
             path: p.to_string_lossy().into_owned(),
         })
         .collect();
@@ -140,13 +146,25 @@ pub fn core_deny_entries(paths: &SandboxPolicyPaths) -> Vec<CoreDenyEntry> {
         path: paths.nono_profile_dir().to_string_lossy().into_owned(),
         reason: "Per-run sandbox profiles written by Bot Swarm".to_owned(),
         per_bot: false,
+        per_project: false,
+    });
+    out.push(CoreDenyEntry {
+        path: bs.join("projects").to_string_lossy().into_owned(),
+        reason: "Project folders: a session in a Project can read and write that Project's \
+                 context folder and read its workflows and project.toml. Other Projects, task \
+                 worktrees and context caches stay denied"
+            .to_owned(),
+        per_bot: false,
+        per_project: true,
     });
     out.push(CoreDenyEntry {
         path: bs.to_string_lossy().into_owned(),
         reason: "Bot Swarm's own state: other sessions' gateways and SSH agents, provider \
-                 logins, logs. A session reaches only its own workspace and sockets here"
+                 logins, logs. A session reaches only its own Bot workspace and sockets here, \
+                 plus the context and workflows folders of the Project it runs in"
             .to_owned(),
         per_bot: false,
+        per_project: false,
     });
     out
 }
@@ -288,6 +306,11 @@ pub async fn check_path(
             let explanation = if core.per_bot {
                 "Denied for every Bot except the Bot that owns this workspace (built-in, cannot \
                  be removed)."
+                    .to_owned()
+            } else if core.per_project {
+                "Denied, except for sessions in this Project: they can read and write its \
+                 `context` folder and read its `workflows` folder and `project.toml` (built-in, \
+                 cannot be removed)."
                     .to_owned()
             } else {
                 "Denied: no Bot can read or write this path (built-in, cannot be removed)."
@@ -513,6 +536,12 @@ mod tests {
     use super::*;
     use crate::config::{denied_paths_for_bot, DEFAULT_STANDALONE_HARNESS};
 
+    impl PathCheck {
+        fn per_project_hint(&self) -> bool {
+            self.explanation.contains("sessions in this Project")
+        }
+    }
+
     fn test_paths(tmp: &Path) -> (SandboxPolicyPaths, RuntimeConfig) {
         let home = tmp.join("home");
         let bs_home = home.join(".bot-swarm");
@@ -695,6 +724,12 @@ mod tests {
 
         let sibling = check_path(&db, &paths, "~/.bot-swarm/bots/reviewer/SOUL.md").await?;
         assert!(sibling.denied && sibling.explanation.contains("except the Bot"));
+
+        let context =
+            check_path(&db, &paths, "~/.bot-swarm/projects/proj_a/context/notes.md").await?;
+        assert!(context.denied && context.per_project_hint());
+        let worktree = check_path(&db, &paths, "~/.bot-swarm/worktrees/proj_a/x").await?;
+        assert!(worktree.denied && !worktree.per_project_hint());
 
         let kube = check_path(&db, &paths, "~/.kube/config").await?;
         assert!(kube.denied, "seeded user entry must deny ~/.kube");

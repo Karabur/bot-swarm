@@ -84,6 +84,7 @@ async fn boot_node(project: &ProjectId, lan: Arc<dyn LanDiscoveryBackend>) -> Re
             manifest: ProjectManifest {
                 project_id: project.clone(),
                 name: "Acme".to_owned(),
+                bots: Vec::new(),
                 context: Vec::new(),
             },
             trust_status: StoredTrustStatus::Trusted,

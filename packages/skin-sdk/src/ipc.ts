@@ -1,5 +1,6 @@
 import type {
   BotId,
+  BotListItem,
   BotManifest,
   BotModelOptions,
   BotWorkspaceFiles,
@@ -415,6 +416,21 @@ export class SkinSdkClient {
     repo_path?: string | null;
   }): Promise<ProjectSaveResult> {
     return this.transport.invoke<ProjectSaveResult>("project_save_manifest", args);
+  }
+
+  /** Attaches a global Bot to a Project (adds it to `project.toml` `bots`). */
+  project_attach_bot(args: { project_id: ProjectId; bot_id: BotId }): Promise<ProjectSaveResult> {
+    return this.transport.invoke<ProjectSaveResult>("project_attach_bot", args);
+  }
+
+  /** Detaches a Bot from a Project. The Bot and its other Projects stay. */
+  project_detach_bot(args: { project_id: ProjectId; bot_id: BotId }): Promise<ProjectSaveResult> {
+    return this.transport.invoke<ProjectSaveResult>("project_detach_bot", args);
+  }
+
+  /** Every Bot of the host, whatever Projects it is attached to. */
+  bot_list_all(): Promise<BotListItem[]> {
+    return this.transport.invoke<BotListItem[]>("bot_list_all");
   }
 
   plugin_get_settings(args: {

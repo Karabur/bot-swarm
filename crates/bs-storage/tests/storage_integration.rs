@@ -21,6 +21,7 @@ fn sample_project_manifest(id: &str, name: &str) -> ProjectManifest {
     ProjectManifest {
         project_id: ProjectId::new(id),
         name: name.to_owned(),
+        bots: Vec::new(),
         context: vec![ContextMountSpec::LocalDir {
             path: PathBuf::from("."),
             label: Some("repo".to_owned()),

@@ -183,6 +183,10 @@ pub struct WorldBot {
     pub activity: ActivityKind,
     #[serde(default)]
     pub paused: bool,
+    /// Projects this Bot is attached to (a global Bot listed in their `project.toml` `bots`,
+    /// or the one Project of a Project-scoped Bot). Empty from older nodes: use `project_id`.
+    #[serde(default)]
+    pub project_ids: Vec<ProjectId>,
 }
 
 /// Typed session entity (`chat`, `task`, or `automation`).
@@ -400,6 +404,7 @@ mod tests {
                 state: BotState::Working,
                 activity: ActivityKind::Editing,
                 paused: false,
+                project_ids: Vec::new(),
             }],
             sessions: vec![WorldSession {
                 id: task_id.clone(),

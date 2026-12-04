@@ -191,6 +191,7 @@ pub async fn bootstrap_first_run_workspace(
         ProjectManifest {
             project_id: ProjectId::new(STARTER_PROJECT_ID),
             name: "Bot Swarm Workspace".to_owned(),
+            bots: Vec::new(),
             context: Vec::new(),
         },
     )
@@ -216,7 +217,8 @@ pub async fn bootstrap_first_run_workspace(
     Some(record)
 }
 
-/// Creates the starter Bots with `harness`, or switches existing ones to it.
+/// Creates the starter Bots with `harness`, or switches existing ones to it. They are global
+/// Bots (`<home>/bots/<slug>`) attached to the starter Project.
 async fn seed_starter_bots(state: &DesktopHostState, harness: &str, record: &mut OnboardingRecord) {
     record.seeded_bots.clear();
     for (bot_id, name, role, soul, agents, max) in STARTER_BOTS {

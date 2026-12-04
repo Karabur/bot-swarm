@@ -78,12 +78,21 @@ export interface WorldProject {
 export interface WorldBot {
   id: BotId;
   node_id: NodeId;
+  /**
+   * Set only for a Bot that belongs to one Project (an older or repository-backed layout).
+   * Global Bots have `null` here and list their Projects in `project_ids`.
+   */
   project_id?: ProjectId | null;
   name: string;
   role?: string | null;
   state: BotState;
   activity: ActivityKind;
   paused: boolean;
+  /**
+   * Projects the Bot works in: the Projects whose `project.toml` `bots` attach it (or its own
+   * Project). Missing from older hosts; use `project_id` there.
+   */
+  project_ids?: ProjectId[];
 }
 
 export interface WorldSession {
@@ -274,7 +283,25 @@ export type ContextMountSpec =
 export interface ProjectManifest {
   project_id: ProjectId;
   name: string;
+  /**
+   * Global Bots attached to the Project (each must exist on the host). Leave it out of a
+   * `project_save_manifest` call to keep the Project's current Bots.
+   */
+  bots?: BotId[];
   context: ContextMountSpec[];
+}
+
+/** One Bot of the host in `bot_list_all`, with the Projects it is attached to. */
+export interface BotListItem {
+  bot_id: BotId;
+  name: string;
+  role?: string | null;
+  /** `null` for a global Bot; a Project for a Bot that belongs to that one Project. */
+  scope_project_id: ProjectId | null;
+  project_ids: ProjectId[];
+  workspace_path: string;
+  pending_config_trust: boolean;
+  paused: boolean;
 }
 
 export type CatchUpPolicy = "run_once_on_wake" | "skip_missed";

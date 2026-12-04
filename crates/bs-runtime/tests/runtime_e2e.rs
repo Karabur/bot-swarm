@@ -2717,3 +2717,139 @@ async fn missing_bot_toml_blocks_the_turn() -> Result<()> {
     );
     Ok(())
 }
+
+/// A cloud Project in `<home>/projects/<id>/` with `bots` attached and a `workflows/` folder,
+/// registered with the scheduler. `trusted` sets the stored trust status.
+async fn add_cloud_project(
+    env: &Env,
+    id: &str,
+    bots: Vec<BotId>,
+    trusted: bool,
+) -> Result<PathBuf> {
+    let paths = AppPaths::new(env.tmp.path().join("bshome"));
+    let project_id = ProjectId::new(id);
+    let project_paths = bs_storage::ProjectPaths::for_cloud(&paths, &project_id)?;
+    let manifest = bs_proto::ProjectManifest {
+        project_id: project_id.clone(),
+        name: id.to_owned(),
+        bots,
+        context: Vec::new(),
+    };
+    project_paths.init_project_workspace(&manifest).await?;
+    std::fs::create_dir_all(project_paths.workflows_dir())?;
+    ConfigTrustVerifier::trust_file(&env.db, &project_paths.project_toml(), "user").await?;
+    env.db
+        .projects()
+        .upsert_project(&bs_storage::ProjectRecord {
+            project_id: project_id.clone(),
+            name: id.to_owned(),
+            anchor_path: project_paths.config_root().to_string_lossy().into_owned(),
+            repo_path: None,
+            manifest: manifest.clone(),
+            trust_status: if trusted {
+                StoredTrustStatus::Trusted
+            } else {
+                StoredTrustStatus::PendingConfigTrust
+            },
+            updated_at_ms: 1,
+        })
+        .await?;
+    env.scheduler.register_project(bs_core::RegisteredProject {
+        project_id,
+        name: id.to_owned(),
+        manifest,
+        repo_root: None,
+        worktrees_base_dir: None,
+    });
+    Ok(project_paths.config_root().to_path_buf())
+}
+
+/// A global Bot attached to a cloud Project reaches that Project's `context/` (read-write),
+/// `workflows/` and `project.toml` (read-only) and nothing of another Project. A Project that
+/// does not attach the Bot (or whose `project.toml` is not trusted) refuses it.
+#[tokio::test]
+async fn a_bot_in_a_project_reaches_its_context_and_no_other_project() -> Result<()> {
+    let runner = streaming_runner();
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let bot = BotId::new(BOT);
+    let mine = add_cloud_project(&env, "proj_mine", vec![bot.clone()], true).await?;
+    let other = add_cloud_project(&env, "proj_other", Vec::new(), true).await?;
+
+    let chat = |project: &str| {
+        env.scheduler.start_chat_session(
+            Some(ProjectId::new(project)),
+            Some(bot.clone()),
+            None,
+            "Chat".to_owned(),
+            Some(TriggerProvenance::UserInteractive),
+        )
+    };
+    let session = chat("proj_mine").await?;
+    let result = env
+        .scheduler
+        .run_chat_turn(&session, "hi".to_owned())
+        .await?;
+    assert_eq!(
+        result.final_state,
+        SessionState::Completed,
+        "{}",
+        result.output_text
+    );
+    let request = runner.requests().remove(0);
+    let canon = bs_sandbox::canonicalize_best_effort;
+    let has = |list: &[PathBuf], p: &Path| list.iter().any(|x| canon(x) == canon(p));
+    assert!(
+        has(&request.extra_writable_paths, &mine.join("context")),
+        "context is writable: {:?}",
+        request.extra_writable_paths
+    );
+    for read_only in [mine.join("workflows"), mine.join("project.toml")] {
+        assert!(
+            has(&request.extra_readable_paths, &read_only),
+            "{read_only:?} readable"
+        );
+        assert!(
+            !request
+                .extra_writable_paths
+                .iter()
+                .any(|w| canon(&read_only).starts_with(canon(w))),
+            "{read_only:?} must not be writable"
+        );
+    }
+    let denied = |p: &Path| request.denied_paths.iter().any(|d| canon(p).starts_with(d));
+    assert!(!denied(&mine.join("context")), "{:?}", request.denied_paths);
+    assert!(
+        denied(&other),
+        "other Projects stay denied: {:?}",
+        request.denied_paths
+    );
+    assert!(denied(&mine.join("context-cache")));
+    assert!(denied(&mine.join("worktrees")));
+
+    // Not attached: refused before a session exists.
+    let refused = chat("proj_other").await;
+    assert!(
+        matches!(refused, Err(bs_core::CoreError::BotNotAttached { .. })),
+        "{refused:?}"
+    );
+
+    // Attached only in an untrusted project.toml: the turn is blocked.
+    add_cloud_project(&env, "proj_pending", vec![bot.clone()], false).await?;
+    let pending = chat("proj_pending").await?;
+    let result = env
+        .scheduler
+        .run_chat_turn(&pending, "hi".to_owned())
+        .await?;
+    assert_eq!(result.final_state, SessionState::Failed);
+    assert!(
+        result.output_text.contains("not approved"),
+        "{}",
+        result.output_text
+    );
+    assert_eq!(runner.requests().len(), 1, "no turn ran outside proj_mine");
+    Ok(())
+}

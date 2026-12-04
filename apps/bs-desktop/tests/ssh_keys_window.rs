@@ -45,6 +45,7 @@ fn project_manifest(id: &str, name: &str) -> ProjectManifest {
     ProjectManifest {
         project_id: ProjectId::new(id),
         name: name.to_owned(),
+        bots: Vec::new(),
         context: Vec::new(),
     }
 }
@@ -274,6 +275,9 @@ async fn core_ssh_keys_window_creates_replaces_and_deletes_keys_with_audit() -> 
             project_scope("proj_app"),
             main_bot.clone(),
             bot_scope(Some("proj_app"), "bot_reviewer"),
+            // The global Bots themselves (bot_main and bot_reviewer are attached to proj_app).
+            bot_scope(None, "bot_main"),
+            bot_scope(None, "bot_reviewer"),
             bot_scope(None, "bot_solo"),
         ]
     );
@@ -323,7 +327,7 @@ async fn core_ssh_keys_window_creates_replaces_and_deletes_keys_with_audit() -> 
     assert_eq!(row(&view.rows, &main_bot)?, &replaced);
 
     // Unknown projects and Bots get no key.
-    for unknown in [project_scope("proj_nope"), bot_scope(None, "bot_main")] {
+    for unknown in [project_scope("proj_nope"), bot_scope(None, "bot_ghost")] {
         assert!(matches!(
             ssh_keys_generate_impl(&state, win, unknown, false).await,
             Err(DesktopError::NotFound(_))

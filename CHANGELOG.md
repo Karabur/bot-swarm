@@ -41,6 +41,8 @@ The fixes below close the findings of the third design review (review-3). Each c
 
 ### Changed
 
+- **Bots are global.** Bot workspaces live in `~/.bot-swarm/bots/<slug>/`. A Project lists the Bots it uses in `project.toml` `bots`, and a global Bot runs sessions only in Projects that attach it. At start-up Core moves `projects/<id>/bots/<slug>` to `bots/<slug>`: it never overwrites a folder, keeps trust only when `bot.toml` is unchanged, and runs again without effect. New IPC: `project_attach_bot`, `project_detach_bot`, `bot_list_all`; World bots carry `project_ids`.
+- **Project folder access.** A session in a Project can read and write that Project's `context/` and read its `workflows/` and `project.toml` under `~/.bot-swarm/projects/<id>/`. Other Projects stay denied.
 - Test tooling: `vitest` 3 to 4.1, `happy-dom` 17 to 21, and `vite` 7 pinned. The old versions had critical advisories (`happy-dom` VM escape, `tinypool` prototype pollution) (OPS).
 - CI on Linux now lints and tests `bs-runtime` and `bs-security` too, with `bwrap`. A new `linux-desktop` job builds and tests `bs-desktop` and `bs-mobile` against WebKitGTK; it does not block yet. The plan no longer reads as if the Linux desktop shipped (OPS).
 - `docs/plan/README.md` has a status for each task and the right counts (10 phase files, 64 items with `RES-4` and `T10.0`–`T10.9`). The plan and the README roadmap say what is not shipped: the Linux desktop, desktop federation, native mobile and signed releases (OPS).

@@ -240,6 +240,7 @@ fn world_bot(
             state,
             activity: ActivityKind::Idle,
             paused: bot.paused,
+            project_ids: Vec::new(),
         },
     }
 }

@@ -413,6 +413,7 @@ mod tests {
                     state: BotState::Idle,
                     activity: ActivityKind::Idle,
                     paused: false,
+                    project_ids: Vec::new(),
                 }],
                 sessions: Vec::new(),
                 subagents: Vec::new(),
@@ -450,6 +451,7 @@ mod tests {
                     state: BotState::Working,
                     activity: ActivityKind::RunningCli,
                     paused: false,
+                    project_ids: Vec::new(),
                 }],
                 sessions: vec![WorldSession {
                     id: sess_b.clone(),
@@ -501,6 +503,7 @@ mod tests {
                     state: BotState::NeedsInput,
                     activity: ActivityKind::WaitingHuman,
                     paused: false,
+                    project_ids: Vec::new(),
                 }),
             },
         );

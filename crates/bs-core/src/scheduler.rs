@@ -656,17 +656,53 @@ impl SessionScheduler {
                 state: bs_proto::BotState::Idle,
                 activity: ActivityKind::Idle,
                 paused: false,
+                project_ids: Vec::new(),
             });
         }
     }
 
     /// Registers a Project for context manifest summaries and isolated git worktree creation.
     pub fn register_project(&self, project: RegisteredProject) {
+        self.world_hub
+            .set_project_bots(&project.project_id, &project.manifest.bots);
         let mut guard = self
             .projects
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.insert(project.project_id.clone(), project);
+    }
+
+    /// `true` when `bot_id` may work in `project_id`: a global Bot listed in the Project's
+    /// trusted `project.toml` `bots`, or a Bot scoped to that Project.
+    pub fn bot_attached_to_project(&self, project_id: &ProjectId, bot_id: &BotId) -> bool {
+        self.prompts.bot_in_project(project_id, bot_id)
+    }
+
+    /// The registered Bots of a scope: for a Project, its own Bots and the global Bots attached
+    /// to it; without a Project, the global Bots.
+    pub fn project_bots(&self, project_id: Option<&ProjectId>) -> Vec<RegisteredBotInfo> {
+        self.prompts.project_bots(project_id)
+    }
+
+    /// Refuses a session of a Bot in a registered (trusted) Project that does not include it.
+    /// The executor checks again before every turn against the stored, trusted `project.toml`.
+    fn ensure_bot_attached(
+        &self,
+        project_id: Option<&ProjectId>,
+        bot_id: Option<&BotId>,
+    ) -> Result<()> {
+        let (Some(project_id), Some(bot_id)) = (project_id, bot_id) else {
+            return Ok(());
+        };
+        if !self.is_project_registered(project_id)
+            || self.bot_attached_to_project(project_id, bot_id)
+        {
+            return Ok(());
+        }
+        Err(CoreError::BotNotAttached {
+            bot_id: bot_id.clone(),
+            project_id: project_id.clone(),
+        })
     }
 
     /// Removes a Bot registration (for example when its `bot.toml` changed outside Bot Swarm and
@@ -694,6 +730,7 @@ impl SessionScheduler {
     /// Removes a Project registration (see [`Self::unregister_bot`]). Returns `true` if the
     /// Project was registered.
     pub fn unregister_project(&self, project_id: &ProjectId) -> bool {
+        self.world_hub.set_project_bots(project_id, &[]);
         self.projects
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -728,6 +765,7 @@ impl SessionScheduler {
         title: String,
         trigger_provenance: Option<TriggerProvenance>,
     ) -> Result<SessionId> {
+        self.ensure_bot_attached(project_id.as_ref(), bot_id.as_ref())?;
         let session_id = SessionId::new_ulid();
         let policy_ctx = PolicyCheckContext {
             node_id: self.node_id.clone(),
@@ -1253,6 +1291,7 @@ impl SessionScheduler {
         origin_session_id: Option<SessionId>,
         req: BackgroundSessionRequest,
     ) -> Result<()> {
+        self.ensure_bot_attached(req.project_id.as_ref(), req.bot_id.as_ref())?;
         let policy_ctx = PolicyCheckContext {
             node_id: self.node_id.clone(),
             project_id: req.project_id.clone(),
@@ -2372,6 +2411,48 @@ async fn run_chat_turn_once(
 }
 
 impl PromptSources {
+    fn bot_in_project(&self, project_id: &ProjectId, bot_id: &BotId) -> bool {
+        let scoped = self
+            .bots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&(Some(project_id.clone()), bot_id.clone()));
+        scoped
+            || self
+                .projects
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(project_id)
+                .is_some_and(|p| p.manifest.has_bot(bot_id))
+    }
+
+    fn project_bots(&self, project_id: Option<&ProjectId>) -> Vec<RegisteredBotInfo> {
+        let attached: Vec<BotId> = project_id
+            .and_then(|pid| {
+                self.projects
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(pid)
+                    .map(|p| p.manifest.bots.clone())
+            })
+            .unwrap_or_default();
+        let all = self.registered_bots();
+        let mut out: Vec<RegisteredBotInfo> = all
+            .iter()
+            .filter(|b| b.scope_project_id.as_ref() == project_id)
+            .cloned()
+            .collect();
+        for bot in all {
+            if bot.scope_project_id.is_none()
+                && attached.contains(&bot.bot_id)
+                && !out.iter().any(|b| b.bot_id == bot.bot_id)
+            {
+                out.push(bot);
+            }
+        }
+        out
+    }
+
     fn registered_bots(&self) -> Vec<RegisteredBotInfo> {
         let mut out: Vec<RegisteredBotInfo> = self
             .bots
@@ -2437,9 +2518,8 @@ impl PromptSources {
             None => (bot_id.to_string(), None),
         };
         let sibling_bots = self
-            .registered_bots()
+            .project_bots(project_id)
             .into_iter()
-            .filter(|b| b.scope_project_id.as_ref() == project_id)
             .map(|b| SiblingBotInfo {
                 slug: slug_from_bot_id(&b.bot_id),
                 bot_id: b.bot_id,
@@ -3496,6 +3576,7 @@ mod tests {
             manifest: ProjectManifest {
                 project_id: project_id.clone(),
                 name: "Billing".to_owned(),
+                bots: Vec::new(),
                 context: vec![ContextMountSpec::LocalDir {
                     path: repo.path().to_path_buf(),
                     label: Some("repo".to_owned()),
@@ -3693,6 +3774,7 @@ mod tests {
             manifest: ProjectManifest {
                 project_id: project_id.clone(),
                 name: "Repo".to_owned(),
+                bots: Vec::new(),
                 context: Vec::new(),
             },
             repo_root: Some(repo.path().to_path_buf()),
@@ -3822,6 +3904,7 @@ mod tests {
             manifest: ProjectManifest {
                 project_id: project_id.clone(),
                 name: "Repo".to_owned(),
+                bots: Vec::new(),
                 context: Vec::new(),
             },
             repo_root: Some(repo.path().to_path_buf()),
@@ -4658,6 +4741,119 @@ mod tests {
         parent.cancel();
         assert!(child.is_cancelled());
         assert!(grandchild.is_cancelled());
+        Ok(())
+    }
+
+    /// A global Bot works only in the Projects that list it (`project.toml` `bots`).
+    #[tokio::test]
+    async fn a_global_bot_runs_only_in_projects_that_attach_it() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let scheduler = SessionScheduler::new(
+            node_id,
+            db.clone(),
+            Arc::clone(&hub),
+            Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+            Arc::new(ControlledMockExecutor::new()) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        );
+        let bot_id = BotId::new("bot_helper");
+        scheduler.register_bot(
+            None,
+            bot_id.clone(),
+            BotManifest {
+                id: Some(bot_id.clone()),
+                name: "Helper".to_owned(),
+                role: None,
+                harness: "claude".to_owned(),
+                max_concurrent_sessions: 1,
+                triggers: Vec::new(),
+                allowed_secrets: Vec::new(),
+                cli_mode: None,
+                model: None,
+                effort: None,
+            },
+            None,
+        );
+        let project = |id: &str, bots: Vec<BotId>| RegisteredProject {
+            project_id: ProjectId::new(id),
+            name: id.to_owned(),
+            manifest: ProjectManifest {
+                project_id: ProjectId::new(id),
+                name: id.to_owned(),
+                bots,
+                context: Vec::new(),
+            },
+            repo_root: None,
+            worktrees_base_dir: None,
+        };
+        scheduler.register_project(project("proj_a", vec![bot_id.clone()]));
+        scheduler.register_project(project("proj_b", Vec::new()));
+
+        let chat = |p: &str| {
+            scheduler.start_chat_session(
+                Some(ProjectId::new(p)),
+                Some(bot_id.clone()),
+                None,
+                "chat".to_owned(),
+                None,
+            )
+        };
+        chat("proj_a").await?;
+        let refused = chat("proj_b").await;
+        assert!(
+            matches!(refused, Err(CoreError::BotNotAttached { .. })),
+            "{refused:?}"
+        );
+        let task = scheduler
+            .start_background_session(BackgroundSessionRequest {
+                project_id: Some(ProjectId::new("proj_b")),
+                bot_id: Some(bot_id.clone()),
+                kind: SessionKind::Task,
+                title: "t".to_owned(),
+                prompt: "p".to_owned(),
+                distilled_brief: None,
+                context_refs: Vec::new(),
+                workflow_id: None,
+                isolate_worktree: false,
+                trigger_provenance: Some(TriggerProvenance::UserInteractive),
+            })
+            .await;
+        assert!(
+            matches!(task, Err(CoreError::BotNotAttached { .. })),
+            "{task:?}"
+        );
+
+        // The roster of each Project, and the World's view of the Bot.
+        let ids = |p: &str| -> Vec<BotId> {
+            scheduler
+                .project_bots(Some(&ProjectId::new(p)))
+                .into_iter()
+                .map(|b| b.bot_id)
+                .collect()
+        };
+        assert_eq!(ids("proj_a"), vec![bot_id.clone()]);
+        assert!(ids("proj_b").is_empty());
+        let world_bot = |hub: &WorldHub| {
+            hub.snapshot()
+                .bots
+                .into_iter()
+                .find(|b| b.id == bot_id)
+                .map(|b| b.project_ids)
+        };
+        assert_eq!(world_bot(&hub), Some(vec![ProjectId::new("proj_a")]));
+
+        // Attaching it in proj_b (a new trusted manifest) lets it work there.
+        scheduler.register_project(project("proj_b", vec![bot_id.clone()]));
+        chat("proj_b").await?;
+        assert_eq!(
+            world_bot(&hub),
+            Some(vec![ProjectId::new("proj_a"), ProjectId::new("proj_b")])
+        );
+        scheduler.unregister_project(&ProjectId::new("proj_a"));
+        assert_eq!(world_bot(&hub), Some(vec![ProjectId::new("proj_b")]));
         Ok(())
     }
 }

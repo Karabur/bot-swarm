@@ -296,6 +296,11 @@ impl HeadlessNodeRuntime {
         let db = StorageDb::open_and_migrate(paths.state_db_path())
             .await
             .context("failed to open and migrate state.db")?;
+        // Bots of older installs lived inside a Project; move them to global Bot workspaces
+        // before anything loads Bots (the old layout keeps working if this fails).
+        if let Err(err) = bs_storage::migrate_to_global_bots(&db, &paths).await {
+            tracing::warn!(error = %err, "could not move Project Bots to global Bot workspaces");
+        }
 
         let node_json = paths.node_json_path();
         let identity = if node_json.exists() {

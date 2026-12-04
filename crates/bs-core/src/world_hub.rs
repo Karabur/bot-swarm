@@ -9,7 +9,7 @@ use bs_proto::{
 };
 use bs_storage::{StorageDb, StoredTrustStatus};
 use chrono::Utc;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::RwLock;
 use tokio::sync::broadcast;
 
@@ -104,6 +104,8 @@ struct WorldState {
     /// Terminal sessions in the graph, oldest first; capped at
     /// [`MAX_RECENT_TERMINAL_SESSIONS`].
     recent_terminal: VecDeque<SessionId>,
+    /// Global Bots attached to each local Project (its trusted `project.toml` `bots`).
+    attachments: BTreeMap<ProjectId, BTreeSet<BotId>>,
 }
 
 impl WorldState {
@@ -150,6 +152,43 @@ impl WorldState {
             .get(key)
             .map(ScopeAgg::rollup)
             .unwrap_or((BotState::Idle, ActivityKind::Idle))
+    }
+
+    /// Rollup of the Bot stored under `key`. A global Bot (`key.0 == None`) works in many
+    /// Projects, so its rollup covers its sessions everywhere except in Projects that have a
+    /// Project-scoped Bot of the same id.
+    fn bot_rollup(&self, key: &ScopeKey) -> (BotState, ActivityKind) {
+        if key.0.is_some() {
+            return self.scope_rollup(key);
+        }
+        let mut merged = ScopeAgg::default();
+        for ((project, bot), agg) in &self.scope_aggs {
+            if bot != &key.1
+                || (project.is_some() && self.bots.contains_key(&(project.clone(), bot.clone())))
+            {
+                continue;
+            }
+            merged.needs_input += agg.needs_input;
+            merged.error += agg.error;
+            merged.working += agg.working;
+            merged
+                .active
+                .extend(agg.active.iter().map(|(k, v)| (k.clone(), *v)));
+        }
+        merged.rollup()
+    }
+
+    /// Projects of a local Bot: its own scope, or the Projects that list it in `bots`.
+    fn project_ids_for(&self, bot: &WorldBot) -> Vec<ProjectId> {
+        match &bot.project_id {
+            Some(scope) => vec![scope.clone()],
+            None => self
+                .attachments
+                .iter()
+                .filter(|(_, bots)| bots.contains(&bot.id))
+                .map(|(project, _)| project.clone())
+                .collect(),
+        }
     }
 
     /// Records whether a session is terminal. Returns the terminal sessions that fall out of
@@ -235,7 +274,14 @@ impl WorldHub {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         guard.projects.clear();
+        guard.attachments.clear();
         for rec in projects {
+            if rec.trust_status == StoredTrustStatus::Trusted {
+                guard.attachments.insert(
+                    rec.project_id.clone(),
+                    rec.manifest.bots.iter().cloned().collect(),
+                );
+            }
             let proj = WorldProject {
                 id: rec.project_id.clone(),
                 name: rec.name,
@@ -264,7 +310,10 @@ impl WorldHub {
                 state: base_state,
                 activity: ActivityKind::Idle,
                 paused: rec.paused,
+                project_ids: Vec::new(),
             };
+            let mut bot = bot;
+            bot.project_ids = guard.project_ids_for(&bot);
             guard.bots.insert((rec.scope_project_id, rec.bot_id), bot);
         }
 
@@ -301,7 +350,7 @@ impl WorldHub {
         // Recompute aggregate state and activity for hydrated bots.
         let bot_keys: Vec<ScopeKey> = guard.bots.keys().cloned().collect();
         for key in bot_keys {
-            let (agg_state, agg_activity) = guard.scope_rollup(&key);
+            let (agg_state, agg_activity) = guard.bot_rollup(&key);
             if let Some(bot) = guard.bots.get_mut(&key) {
                 bot.state = resolve_bot_state(bot.state, bot.paused, agg_state);
                 bot.activity = agg_activity;
@@ -365,17 +414,59 @@ impl WorldHub {
     }
 
     /// Inserts or updates a [`WorldBot`] and broadcasts `EntityUpserted`.
-    pub fn upsert_bot(&self, bot: WorldBot) {
+    ///
+    /// For a Bot of this node, `project_ids` is set from the attached Projects (see
+    /// [`Self::set_project_bots`]); a remote Bot keeps what its node sent.
+    pub fn upsert_bot(&self, mut bot: WorldBot) {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if bot.node_id == self.local_node_id {
+            bot.project_ids = guard.project_ids_for(&bot);
+        }
         guard
             .bots
             .insert((bot.project_id.clone(), bot.id.clone()), bot.clone());
         let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
             entity: WorldEntity::Bot(bot),
         });
+    }
+
+    /// Sets the global Bots attached to a local Project (its trusted `project.toml` `bots`; empty
+    /// when the Project is not trusted or is gone) and broadcasts every Bot whose
+    /// `project_ids` changed.
+    pub fn set_project_bots(&self, project_id: &ProjectId, bots: &[BotId]) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next: BTreeSet<BotId> = bots.iter().cloned().collect();
+        if next.is_empty() {
+            guard.attachments.remove(project_id);
+        } else {
+            guard.attachments.insert(project_id.clone(), next);
+        }
+        let keys: Vec<ScopeKey> = guard
+            .bots
+            .iter()
+            .filter(|(_, b)| b.node_id == self.local_node_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            let Some(bot) = guard.bots.get(&key) else {
+                continue;
+            };
+            let project_ids = guard.project_ids_for(bot);
+            if let Some(bot) = guard.bots.get_mut(&key) {
+                if bot.project_ids != project_ids {
+                    bot.project_ids = project_ids;
+                    let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
+                        entity: WorldEntity::Bot(bot.clone()),
+                    });
+                }
+            }
+        }
     }
 
     /// Inserts or updates a [`WorldSession`], updates the owning Bot's aggregate state if present,
@@ -437,7 +528,7 @@ impl WorldHub {
         let Some(key) = find_bot_key(&guard.bots, project_id, bot_id) else {
             return;
         };
-        let (agg_state, agg_activity) = guard.scope_rollup(&key);
+        let (agg_state, agg_activity) = guard.bot_rollup(&key);
         if let Some(bot) = guard.bots.get_mut(&key) {
             let next_state = resolve_bot_state(bot.state, bot.paused, agg_state);
             if bot.state != next_state || bot.activity != agg_activity {
@@ -763,6 +854,7 @@ fn synthesize_contractor_bot(session: &WorldSession) -> WorldBot {
         state,
         activity: session.activity,
         paused: false,
+        project_ids: session.project_id.iter().cloned().collect(),
     }
 }
 
@@ -994,6 +1086,7 @@ mod tests {
                 manifest: ProjectManifest {
                     project_id: project_id.clone(),
                     name: "Acme".to_owned(),
+                    bots: Vec::new(),
                     context: Vec::new(),
                 },
                 trust_status: StoredTrustStatus::Trusted,
@@ -1246,6 +1339,60 @@ mod tests {
         }
     }
 
+    /// A global Bot's state rolls up its sessions in every Project, except a Project that has
+    /// its own Bot of that id; its `project_ids` follow the attached Projects.
+    #[test]
+    fn a_global_bot_rolls_up_project_sessions_and_lists_its_projects() {
+        let hub = WorldHub::with_local_node_id(NodeId::new("node_local"));
+        let bot_id = BotId::new("bot_main");
+        let bot = |project_id: Option<ProjectId>| WorldBot {
+            id: bot_id.clone(),
+            node_id: NodeId::new("node_local"),
+            project_id,
+            name: "Main".to_owned(),
+            role: None,
+            state: BotState::Idle,
+            activity: ActivityKind::Idle,
+            paused: false,
+            project_ids: Vec::new(),
+        };
+        let proj_a = ProjectId::new("proj_a");
+        let proj_b = ProjectId::new("proj_b");
+        hub.set_project_bots(&proj_a, std::slice::from_ref(&bot_id));
+        hub.upsert_bot(bot(None));
+        hub.upsert_bot(bot(Some(proj_b.clone())));
+        let global = || hub.bot(None, &bot_id).expect("global bot");
+        assert_eq!(global().project_ids, vec![proj_a.clone()]);
+        assert_eq!(
+            hub.bot(Some(&proj_b), &bot_id).map(|b| b.project_ids),
+            Some(vec![proj_b.clone()])
+        );
+
+        // A session of proj_b's own Bot does not change the global Bot.
+        hub.upsert_session(test_session(
+            SessionId::new("sess_b"),
+            Some(proj_b.clone()),
+            Some(bot_id.clone()),
+            SessionState::WaitingInput,
+            ActivityKind::Idle,
+            1,
+        ));
+        assert_eq!(global().state, BotState::Idle);
+        hub.upsert_session(test_session(
+            SessionId::new("sess_a"),
+            Some(proj_a.clone()),
+            Some(bot_id.clone()),
+            SessionState::Acting,
+            ActivityKind::Editing,
+            2,
+        ));
+        assert_eq!(global().state, BotState::Working);
+        assert_eq!(global().activity, ActivityKind::Editing);
+
+        hub.set_project_bots(&proj_a, &[]);
+        assert!(global().project_ids.is_empty());
+    }
+
     #[test]
     fn terminal_sessions_are_capped_and_live_ones_kept() {
         let hub = WorldHub::with_local_node_id(NodeId::new("node_local"));
@@ -1259,6 +1406,7 @@ mod tests {
             state: BotState::Idle,
             activity: ActivityKind::Idle,
             paused: false,
+            project_ids: Vec::new(),
         });
         let (mut accumulated, mut rx) = hub.snapshot_and_subscribe();
 
@@ -1351,6 +1499,7 @@ mod tests {
                 state: BotState::Idle,
                 activity: ActivityKind::Idle,
                 paused: false,
+                project_ids: Vec::new(),
             });
         }
         let states = [
