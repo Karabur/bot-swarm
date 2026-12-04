@@ -656,6 +656,7 @@ impl SessionScheduler {
                 state: bs_proto::BotState::Idle,
                 activity: ActivityKind::Idle,
                 paused: false,
+                project_ids: Vec::new(),
             });
         }
     }
@@ -3496,6 +3497,7 @@ mod tests {
             manifest: ProjectManifest {
                 project_id: project_id.clone(),
                 name: "Billing".to_owned(),
+                bots: Vec::new(),
                 context: vec![ContextMountSpec::LocalDir {
                     path: repo.path().to_path_buf(),
                     label: Some("repo".to_owned()),
@@ -3693,6 +3695,7 @@ mod tests {
             manifest: ProjectManifest {
                 project_id: project_id.clone(),
                 name: "Repo".to_owned(),
+                bots: Vec::new(),
                 context: Vec::new(),
             },
             repo_root: Some(repo.path().to_path_buf()),
@@ -3822,6 +3825,7 @@ mod tests {
             manifest: ProjectManifest {
                 project_id: project_id.clone(),
                 name: "Repo".to_owned(),
+                bots: Vec::new(),
                 context: Vec::new(),
             },
             repo_root: Some(repo.path().to_path_buf()),

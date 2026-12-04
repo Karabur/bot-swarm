@@ -191,6 +191,7 @@ pub async fn bootstrap_first_run_workspace(
         ProjectManifest {
             project_id: ProjectId::new(STARTER_PROJECT_ID),
             name: "Bot Swarm Workspace".to_owned(),
+            bots: Vec::new(),
             context: Vec::new(),
         },
     )

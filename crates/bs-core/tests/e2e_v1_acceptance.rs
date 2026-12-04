@@ -241,6 +241,7 @@ async fn e2e_unblocked_chat_spawns_parallel_worktree_tasks_and_merges() -> Resul
         manifest: ProjectManifest {
             project_id: project_id.clone(),
             name: "Acme Billing".to_owned(),
+            bots: Vec::new(),
             context: vec![ContextMountSpec::LocalDir {
                 path: repo.path().to_path_buf(),
                 label: Some("repo".to_owned()),

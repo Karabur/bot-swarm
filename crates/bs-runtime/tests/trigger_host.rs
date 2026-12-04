@@ -82,6 +82,7 @@ fn world_bot(node: &NodeId, state: BotState) -> WorldBot {
         state,
         activity: ActivityKind::Idle,
         paused: false,
+        project_ids: Vec::new(),
     }
 }
 
@@ -252,6 +253,7 @@ action = { session_prompt = "Files changed in the project" }
             manifest: ProjectManifest {
                 project_id: project_id.clone(),
                 name: "Watch".to_owned(),
+                bots: Vec::new(),
                 context: Vec::new(),
             },
             trust_status: StoredTrustStatus::Trusted,

@@ -1757,6 +1757,7 @@ pub async fn bot_save_workspace_as(
         },
         activity: bs_proto::ActivityKind::Idle,
         paused: false,
+        project_ids: Vec::new(),
     });
 
     Ok(BotSaveResponse {
@@ -2063,6 +2064,7 @@ pub async fn config_trust_resolve_impl(
                 },
                 activity: bs_proto::ActivityKind::Idle,
                 paused: rec.paused,
+                project_ids: Vec::new(),
             });
             Ok(ConfigTrustResolution {
                 kind: ConfigTrustKind::Bot,

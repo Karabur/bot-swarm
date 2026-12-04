@@ -64,6 +64,7 @@ fn project_manifest(id: &str, name: &str) -> ProjectManifest {
     ProjectManifest {
         project_id: ProjectId::new(id),
         name: name.to_owned(),
+        bots: Vec::new(),
         context: Vec::new(),
     }
 }

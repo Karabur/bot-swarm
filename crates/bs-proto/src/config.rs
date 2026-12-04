@@ -22,9 +22,21 @@ pub struct ProjectManifest {
     pub project_id: ProjectId,
     /// Human-readable project display name.
     pub name: String,
+    /// Global Bots attached to this Project. Bots are independent of Projects: one Bot can be
+    /// attached to many Projects, and a session of a Bot in a Project needs the Bot listed
+    /// here. Kept before `context` so TOML writes the plain array before `[[context]]` tables.
+    #[serde(default)]
+    pub bots: Vec<BotId>,
     /// Composable local, SSH, cloud, and plugin context mounts.
     #[serde(default)]
     pub context: Vec<ContextMountSpec>,
+}
+
+impl ProjectManifest {
+    /// `true` when `bot_id` is listed in [`Self::bots`].
+    pub fn has_bot(&self, bot_id: &BotId) -> bool {
+        self.bots.iter().any(|b| b == bot_id)
+    }
 }
 
 /// Context mount source declared in a project's `[[context]]` table.

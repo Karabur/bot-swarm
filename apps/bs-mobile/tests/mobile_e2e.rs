@@ -262,6 +262,7 @@ async fn t9_1_pairing_pin_persistence_mtls_ws_reconnect_and_rogue_rejection() ->
             manifest: bs_proto::ProjectManifest {
                 project_id: proj_id.clone(),
                 name: "Acme".to_owned(),
+                bots: Vec::new(),
                 context: vec![bs_proto::ContextMountSpec::LocalDir {
                     path: ".".into(),
                     label: None,

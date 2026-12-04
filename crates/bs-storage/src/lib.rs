@@ -2,6 +2,7 @@
 //! concurrent bot memory, and `direnv`-style config hash-pinning (`T1.3`, `T1.4`, `T1.5`).
 
 pub mod backup;
+pub mod bot_layout;
 pub mod bot_memory;
 pub mod config_trust;
 pub mod db;
@@ -15,6 +16,7 @@ pub mod retention;
 pub mod workspace_layout;
 
 pub use backup::{restore_database, RestoreReport, SnapshotKind};
+pub use bot_layout::{migrate_to_global_bots, BotLayoutReport, BOT_LAYOUT_MIGRATION_ACTOR};
 pub use bot_memory::{
     append_memory_entry, load_recent_memory_entries, search_memory, MemoryEntry, MemoryHit,
 };

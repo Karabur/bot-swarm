@@ -552,6 +552,7 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
         ProjectManifest {
             project_id: ProjectId::new("proj_demo"),
             name: "Demo Project".to_owned(),
+            bots: Vec::new(),
             context: Vec::new(),
         },
     )
