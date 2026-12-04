@@ -101,6 +101,51 @@
     .result > div + div { margin-top: 3px; }
     .s-row.stack > .status { margin-top: 6px; }
     #status { margin: -8px 2px 14px; }
+
+    /* Sandbox tree */
+    .legend { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 8px; font-size: 12px; color: var(--muted); }
+    .legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .t-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+    .t-dot.denied { background: var(--danger); }
+    .t-dot.mixed { background: var(--warn); }
+    .tree-wrap { max-height: 460px; overflow: auto; border-top: 1px solid var(--border); padding: 4px 0; }
+    ul.tree, ul.tree ul { list-style: none; margin: 0; padding: 0; }
+    .t-row {
+      display: flex; align-items: center; gap: 6px; min-height: 26px;
+      padding: 2px 10px 2px calc(10px + var(--level, 0) * 16px);
+      cursor: default; border-left: 3px solid transparent;
+    }
+    .t-row:hover { background: var(--chip); }
+    .t-row:focus { outline: none; }
+    .t-row:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+    .t-row.denied { background: var(--danger-soft); border-left-color: var(--danger-line); }
+    .t-row.mixed .t-name { color: var(--warn-text); }
+    .t-row.denied .t-name { color: var(--danger-text); }
+    .t-row.allowed .t-name { color: var(--text); }
+    .t-row.missing .t-name { font-style: italic; opacity: 0.8; }
+    .t-caret {
+      flex: none; width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center;
+      color: var(--muted); transition: transform 0.12s ease;
+    }
+    .t-caret svg { width: 10px; height: 10px; fill: currentColor; }
+    li[aria-expanded="true"] > .t-row .t-caret { transform: rotate(90deg); }
+    .t-name { flex: none; white-space: nowrap; }
+    .t-row .badge { flex: none; font-size: 10.5px; padding: 0 6px; }
+    .t-reason { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
+    .t-actions { flex: none; display: flex; gap: 4px; visibility: hidden; }
+    .t-row:hover .t-actions, .t-row:focus-within .t-actions, .t-row:focus .t-actions, .t-row.editing .t-actions { visibility: visible; }
+    .t-actions button { height: 22px; padding: 0 8px; font-size: 11.5px; }
+    .t-note { display: flex; gap: 6px; align-items: center; padding: 4px 10px 6px calc(30px + var(--level, 0) * 16px); }
+    .t-note input { flex: 1 1 auto; height: 26px; }
+    .t-note button { height: 26px; }
+    .t-nested { padding: 2px 10px 4px calc(30px + var(--level, 0) * 16px); font-size: 12px; color: var(--muted); }
+    .t-nested .mono { color: var(--danger-text); }
+    .t-nested button { height: 22px; padding: 0 8px; font-size: 11.5px; margin-left: 6px; }
+    .t-msg { padding: 4px 10px 4px calc(30px + var(--level, 0) * 16px); font-size: 12px; color: var(--muted); }
+    .t-msg.error { color: var(--danger-text); }
+    #tree-detail { border-top: 1px solid var(--border); }
+    #tree-detail[hidden] { display: none; }
+    #tree-detail .mono { word-break: break-all; }
   </style>
 </head>
 <body>
@@ -162,13 +207,24 @@
     </section>
 
     <section class="group">
-      <h2>Your deny list</h2>
+      <h2>What Bots can reach</h2>
       <div class="card">
         <div class="s-row stack">
+          <div class="s-desc">Bots cannot read or write a denied path, even inside a granted folder such as a project
+            or worktree. Built-in entries protect secrets and Bot Swarm's own state and cannot be removed. Your entries
+            start with common personal-data locations. An entry that contains a Bot's own workspace or project does not
+            apply to that Bot's sessions. "Allowed" means not on the deny list: a Bot still reaches a path only when the
+            sandbox grants it for a run.</div>
+          <div class="legend" aria-hidden="true">
+            <span><i class="t-dot"></i>Allowed</span>
+            <span><i class="t-dot denied"></i>Denied</span>
+            <span><i class="t-dot mixed"></i>Contains denied paths</span>
+          </div>
+        </div>
+        <div class="s-row stack">
           <div class="s-title">Deny a path</div>
-          <div class="s-desc">Bots cannot read or write a path on this list, even inside a granted folder such as a project
-            or worktree. The list starts with common personal-data locations. An entry that contains a Bot's own
-            workspace or project does not apply to that Bot's sessions.</div>
+          <div class="s-desc">Type a path, or use <b>Deny</b> on a row of the tree. macOS may ask before Bot Swarm can list
+            Documents, Desktop or Downloads.</div>
           <form id="add-form" class="row" autocomplete="off">
             <input id="add-path" type="text" placeholder="~/clients/acme" aria-label="Path to deny" />
             <input id="add-note" type="text" placeholder="Note (optional)" aria-label="Note" />
@@ -176,23 +232,10 @@
           </form>
           <div id="add-status" class="status"></div>
         </div>
-        <table>
-          <thead><tr><th>Path</th><th>Note</th><th>Origin</th><th></th></tr></thead>
-          <tbody id="user-rows"></tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="group">
-      <h2>Built-in protections</h2>
-      <div class="card">
-        <div class="s-row">
-          <div class="s-desc">Always enforced. They protect secrets and Bot Swarm's own state and cannot be removed.</div>
+        <div class="tree-wrap">
+          <ul id="tree" class="tree" role="tree" aria-label="Files and folders Bots can reach"></ul>
         </div>
-        <table>
-          <thead><tr><th>Path</th><th>Why</th></tr></thead>
-          <tbody id="core-rows"></tbody>
-        </table>
+        <div id="tree-detail" class="s-row stack" hidden></div>
       </div>
     </section>
   </main>
@@ -236,82 +279,359 @@
       document.getElementById("mode-apply").disabled = true;
     }
 
-    function renderCore(entries) {
-      const body = document.getElementById("core-rows");
-      body.replaceChildren();
-      for (const entry of entries) {
-        const tr = document.createElement("tr");
-        tr.appendChild(el("td", entry.path, "mono"));
-        tr.appendChild(el("td", entry.reason));
-        body.appendChild(tr);
-      }
+    // ---- Sandbox tree -------------------------------------------------------------------
+    const treeEl = document.getElementById("tree");
+    const detailEl = document.getElementById("tree-detail");
+    const expanded = new Set();
+    let firstLoad = true;
+    let selectedPath = null;
+    let editing = null; // { path, mode: "deny" | "note" }
+
+    const CARET = '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5 7.5 5 3 8.5z"/></svg>';
+
+    function canOpen(node) {
+      return node.is_dir && node.status !== "denied";
     }
 
-    function renderUser(entries) {
-      const body = document.getElementById("user-rows");
-      body.replaceChildren();
-      if (entries.length === 0) {
-        const td = el("td", "No paths on your deny list.", "empty");
-        td.colSpan = 4;
-        body.appendChild(document.createElement("tr")).appendChild(td);
+    function statusLabel(node) {
+      if (node.status === "denied") return "Denied";
+      if (node.status === "mixed") {
+        return "Contains " + node.denied_inside + " denied path" + (node.denied_inside === 1 ? "" : "s");
       }
-      for (const entry of entries) {
-        const tr = document.createElement("tr");
-        const pathTd = el("td", null, "mono");
-        pathTd.appendChild(el("div", entry.path));
-        if (entry.expanded && entry.expanded !== entry.path) {
-          pathTd.appendChild(el("div", entry.expanded, "sub"));
+      return "Allowed";
+    }
+
+    function addStatus(message, isError) {
+      setStatus(document.getElementById("add-status"), message, isError);
+    }
+
+    async function denyPath(path, note) {
+      await invoke("sandbox_deny_add", { input: { path, note } });
+      addStatus("Denied " + path + ". Applies to the next agent turn.", false);
+    }
+
+    async function removeEntry(entry) {
+      await invoke("sandbox_deny_remove", { path: entry });
+      addStatus("Removed " + entry + " from your deny list. Applies to the next agent turn.", false);
+    }
+
+    /** A Remove button that asks once more before it removes `entry`. */
+    function removeButton(entry, label) {
+      const button = el("button", label || "Remove", "danger");
+      let armed = false;
+      button.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (!armed) {
+          armed = true;
+          button.textContent = "Confirm: Bots may read it";
+          button.className = "armed";
+          setTimeout(() => {
+            armed = false;
+            button.textContent = label || "Remove";
+            button.className = "danger";
+          }, 4000);
+          return;
         }
-        if (!entry.exists) pathTd.appendChild(el("span", "not present", "badge"));
-        tr.appendChild(pathTd);
+        button.disabled = true;
+        try {
+          await removeEntry(entry);
+          await refreshTree();
+        } catch (err) {
+          addStatus("Error: " + String(err), true);
+          button.disabled = false;
+        }
+      });
+      return button;
+    }
 
-        const noteTd = el("td", null, "note");
-        const noteInput = document.createElement("input");
-        noteInput.type = "text";
-        noteInput.value = entry.note || "";
-        noteTd.appendChild(noteInput);
-        tr.appendChild(noteTd);
+    function showDetail(node) {
+      selectedPath = node.path;
+      detailEl.hidden = false;
+      detailEl.replaceChildren();
+      const head = el("div");
+      head.appendChild(el("span", statusLabel(node), "badge " + (node.status === "denied" ? "deny" : node.status === "mixed" ? "warn" : "ok")));
+      head.appendChild(document.createTextNode(" "));
+      head.appendChild(el("span", node.path, "mono"));
+      detailEl.appendChild(head);
+      if (node.status === "denied") {
+        const who = node.source === "core" ? "Built-in entry: " : "Your entry: ";
+        detailEl.appendChild(el("div", who + node.matched_entry + (node.reason ? " — " + node.reason : ""), "sub mono"));
+        if (node.explanation) detailEl.appendChild(el("div", node.explanation, "s-desc"));
+      } else if (node.status === "mixed") {
+        detailEl.appendChild(el("div", "Not denied itself. Open it to see the denied paths inside.", "s-desc"));
+      } else {
+        detailEl.appendChild(el("div", "Not on the deny list. A Bot can read it only when the sandbox grants it for a run.", "s-desc"));
+      }
+      if (!node.exists) detailEl.appendChild(el("div", "This path does not exist on this computer.", "s-desc"));
+      if (node.is_symlink) detailEl.appendChild(el("div", "Symbolic link: the status is the status of its target.", "s-desc"));
+    }
 
-        tr.appendChild(el("td", null)).appendChild(el("span", entry.origin === "seed" ? "default" : "added", "badge"));
-
-        const actions = el("td", null, "actions");
-        const save = el("button", "Save note");
-        save.disabled = true;
-        noteInput.addEventListener("input", () => { save.disabled = noteInput.value === (entry.note || ""); });
-        save.addEventListener("click", async () => {
-          save.disabled = true;
-          try {
-            await invoke("sandbox_deny_add", { input: { path: entry.path, note: noteInput.value } });
-            await load();
-          } catch (err) {
-            setStatus(document.getElementById("add-status"), "Error: " + String(err), true);
+    function noteEditor(node, level, mode) {
+      const form = el("form", null, "t-note");
+      form.style.setProperty("--level", String(level - 1));
+      form.autocomplete = "off";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.placeholder = mode === "deny" ? "Note (optional)" : "Note";
+      input.value = mode === "note" ? node.reason || "" : "";
+      input.setAttribute("aria-label", "Note for " + node.path);
+      const ok = el("button", mode === "deny" ? "Deny " + node.deny_form : "Save note", "primary");
+      ok.type = "submit";
+      const cancel = el("button", "Cancel");
+      cancel.type = "button";
+      cancel.addEventListener("click", () => { editing = null; renderFromCache(); });
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        ok.disabled = true;
+        try {
+          if (mode === "deny") {
+            await denyPath(node.deny_form, input.value);
+          } else {
+            await invoke("sandbox_deny_add", { input: { path: node.user_entry, note: input.value } });
+            addStatus("Saved the note of " + node.user_entry + ".", false);
           }
+          editing = null;
+          await refreshTree();
+        } catch (err) {
+          addStatus("Error: " + String(err), true);
+          ok.disabled = false;
+        }
+      });
+      form.append(input, ok, cancel);
+      setTimeout(() => input.focus(), 0);
+      return form;
+    }
+
+    // Children per listed path, from the last fetch: { listing } or { error }.
+    const cache = new Map();
+
+    function buildItem(node, level) {
+      const li = el("li");
+      li.setAttribute("role", "treeitem");
+      li.setAttribute("aria-level", String(level));
+      li.dataset.path = node.path;
+      const open = canOpen(node) && expanded.has(node.path);
+      if (canOpen(node)) li.setAttribute("aria-expanded", open ? "true" : "false");
+      if (selectedPath === node.path) li.setAttribute("aria-selected", "true");
+
+      const row = el("div", null, "t-row " + node.status + (node.exists ? "" : " missing"));
+      row.style.setProperty("--level", String(level - 1));
+      row.tabIndex = -1;
+      const caret = el("span", null, "t-caret");
+      if (canOpen(node)) caret.innerHTML = CARET;
+      row.appendChild(caret);
+      row.appendChild(el("i", null, "t-dot " + node.status));
+      row.appendChild(el("span", node.name + (node.is_dir && node.name !== "/" && node.name !== "~" ? "/" : ""), "t-name mono"));
+      if (node.status === "denied") {
+        row.appendChild(el("span", node.source === "core" ? "built-in" : "your list", "badge " + (node.source === "core" ? "deny" : "warn")));
+        if (node.per_bot) row.appendChild(el("span", "own Bot only", "badge"));
+      }
+      if (!node.exists) row.appendChild(el("span", "not present", "badge"));
+      if (node.is_symlink) row.appendChild(el("span", "link", "badge"));
+      let reasonText = "";
+      if (node.status === "denied") {
+        reasonText = node.reason || (node.source === "user" ? "No note" : "");
+        if (node.matched_entry && node.user_entry == null && !node.core_entry) reasonText += " (inside " + node.matched_entry + ")";
+      } else if (node.status === "mixed") {
+        reasonText = statusLabel(node);
+      }
+      const reason = el("span", reasonText, "t-reason");
+      reason.title = node.explanation || reasonText;
+      row.appendChild(reason);
+
+      const actions = el("span", null, "t-actions");
+      if (node.status !== "denied") {
+        const deny = el("button", "Deny", "danger");
+        deny.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          editing = { path: node.path, mode: "deny" };
+          renderFromCache();
         });
-        const remove = el("button", "Remove", "danger");
-        let armed = false;
-        remove.addEventListener("click", async () => {
-          if (!armed) {
-            armed = true;
-            remove.textContent = "Confirm: Bots may read it";
-            remove.className = "armed";
-            setTimeout(() => { armed = false; remove.textContent = "Remove"; remove.className = "danger"; }, 4000);
-            return;
-          }
-          remove.disabled = true;
-          try {
-            await invoke("sandbox_deny_remove", { path: entry.path });
-            await load();
-          } catch (err) {
-            setStatus(document.getElementById("add-status"), "Error: " + String(err), true);
-          }
+        actions.appendChild(deny);
+      }
+      if (node.user_entry != null) {
+        const note = el("button", "Edit note");
+        note.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          editing = { path: node.path, mode: "note" };
+          renderFromCache();
         });
-        actions.appendChild(save);
-        actions.appendChild(document.createTextNode(" "));
-        actions.appendChild(remove);
-        tr.appendChild(actions);
-        body.appendChild(tr);
+        actions.appendChild(note);
+        actions.appendChild(removeButton(node.user_entry));
+      }
+      const test = el("button", "Test");
+      test.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        document.getElementById("check-path").value = node.deny_form;
+        document.getElementById("check-form").requestSubmit();
+        document.getElementById("check-path").scrollIntoView({ block: "center", behavior: "smooth" });
+      });
+      actions.appendChild(test);
+      row.appendChild(actions);
+      if (editing && editing.path === node.path) row.classList.add("editing");
+
+      row.addEventListener("click", () => {
+        showDetail(node);
+        focusRow(row);
+        if (canOpen(node)) toggle(node.path);
+      });
+      row.addEventListener("focus", () => showDetail(node));
+      row._node = node;
+      li.appendChild(row);
+
+      if (editing && editing.path === node.path) li.appendChild(noteEditor(node, level + 1, editing.mode));
+      for (const entry of node.nested_user_entries || []) {
+        const line = el("div", null, "t-nested");
+        line.style.setProperty("--level", String(level));
+        line.appendChild(document.createTextNode("Your entry inside: "));
+        line.appendChild(el("span", entry, "mono"));
+        line.appendChild(removeButton(entry));
+        li.appendChild(line);
+      }
+
+      if (open) {
+        const group = el("ul");
+        group.setAttribute("role", "group");
+        const got = cache.get(node.path);
+        if (!got) {
+          group.appendChild(msgLine("Loading…", level, false));
+        } else if (got.error) {
+          group.appendChild(msgLine(got.error, level, true));
+        } else {
+          for (const child of got.listing.children) group.appendChild(buildItem(child, level + 1));
+          if (got.listing.children.length === 0) group.appendChild(msgLine("Empty folder", level, false));
+          if (got.listing.truncated) group.appendChild(msgLine("More entries are not shown.", level, false));
+        }
+        li.appendChild(group);
+      }
+      return li;
+    }
+
+    function msgLine(text, level, isError) {
+      const li = el("li", text, "t-msg" + (isError ? " error" : ""));
+      li.setAttribute("role", "none");
+      li.style.setProperty("--level", String(level));
+      return li;
+    }
+
+    function renderFromCache() {
+      const focusedPath = document.activeElement?.closest?.("li[role=treeitem]")?.dataset.path;
+      const roots = cache.get(null);
+      treeEl.replaceChildren();
+      if (!roots) return;
+      if (roots.error) {
+        treeEl.appendChild(msgLine(roots.error, 0, true));
+        return;
+      }
+      for (const node of roots.listing.children) treeEl.appendChild(buildItem(node, 1));
+      const rows = visibleRows();
+      const target = rows.find((r) => r._node.path === focusedPath) || rows.find((r) => r._node.path === selectedPath) || rows[0];
+      for (const r of rows) r.tabIndex = r === target ? 0 : -1;
+      if (focusedPath && target && target._node.path === focusedPath && !editing) target.focus();
+    }
+
+    async function fetchListing(path) {
+      try {
+        const listing = await invoke("sandbox_tree_children", { path });
+        cache.set(path, { listing });
+        return listing;
+      } catch (err) {
+        cache.set(path, { error: String(err) });
+        return null;
       }
     }
+
+    /** Fetches `listing`'s open children again, depth first. */
+    async function fetchOpen(listing) {
+      if (!listing) return;
+      for (const node of listing.children) {
+        if (!expanded.has(node.path)) continue;
+        if (!canOpen(node)) {
+          expanded.delete(node.path);
+          continue;
+        }
+        await fetchOpen(await fetchListing(node.path));
+      }
+    }
+
+    async function refreshTree() {
+      cache.clear();
+      const roots = await fetchListing(null);
+      if (roots && firstLoad) {
+        firstLoad = false;
+        const home = roots.children.find((n) => n.name === "~");
+        if (home) expanded.add(home.path);
+      }
+      await fetchOpen(roots);
+      renderFromCache();
+      if (selectedPath) {
+        const row = visibleRows().find((r) => r._node.path === selectedPath);
+        if (row) showDetail(row._node);
+        else detailEl.hidden = true;
+      }
+    }
+
+    async function toggle(path) {
+      if (expanded.has(path)) {
+        expanded.delete(path);
+        renderFromCache();
+        return;
+      }
+      expanded.add(path);
+      renderFromCache();
+      await fetchOpen({ children: [findNode(path)].filter(Boolean) });
+      renderFromCache();
+    }
+
+    function findNode(path) {
+      for (const got of cache.values()) {
+        const hit = got.listing?.children.find((n) => n.path === path);
+        if (hit) return hit;
+      }
+      return null;
+    }
+
+    function visibleRows() {
+      return Array.from(treeEl.querySelectorAll(".t-row"));
+    }
+
+    function focusRow(row) {
+      for (const r of visibleRows()) r.tabIndex = -1;
+      row.tabIndex = 0;
+      row.focus();
+    }
+
+    treeEl.addEventListener("keydown", (ev) => {
+      const row = ev.target.closest?.(".t-row");
+      if (!row || ev.target !== row) return;
+      const rows = visibleRows();
+      const i = rows.indexOf(row);
+      const node = row._node;
+      const li = row.parentElement;
+      let next = null;
+      switch (ev.key) {
+        case "ArrowDown": next = rows[i + 1]; break;
+        case "ArrowUp": next = rows[i - 1]; break;
+        case "Home": next = rows[0]; break;
+        case "End": next = rows[rows.length - 1]; break;
+        case "ArrowRight":
+          if (canOpen(node) && !expanded.has(node.path)) toggle(node.path);
+          else if (canOpen(node)) next = rows[i + 1];
+          break;
+        case "ArrowLeft":
+          if (canOpen(node) && expanded.has(node.path)) toggle(node.path);
+          else next = li.parentElement.closest("li[role=treeitem]")?.querySelector(":scope > .t-row");
+          break;
+        case "Enter":
+        case " ":
+          if (canOpen(node)) toggle(node.path);
+          break;
+        default:
+          return;
+      }
+      ev.preventDefault();
+      if (next) focusRow(next);
+    });
 
     async function load() {
       if (!invoke) {
@@ -322,9 +642,8 @@
         const view = await invoke("sandbox_settings_get");
         renderBackend(view);
         renderMode(view.cli_mode_default);
-        renderCore(view.core || []);
-        renderUser(view.user || []);
         statusEl.hidden = true;
+        await refreshTree();
       } catch (err) {
         statusEl.hidden = false;
         setStatus(statusEl, "Error: " + String(err), true);
@@ -357,11 +676,10 @@
       const path = pathInput.value.trim();
       if (!path) return;
       try {
-        await invoke("sandbox_deny_add", { input: { path, note: noteInput.value } });
+        await denyPath(path, noteInput.value);
         pathInput.value = "";
         noteInput.value = "";
-        setStatus(addStatus, "Added. Applies to the next agent turn.", false);
-        await load();
+        await refreshTree();
       } catch (err) {
         setStatus(addStatus, "Error: " + String(err), true);
       }

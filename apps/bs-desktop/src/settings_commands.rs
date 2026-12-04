@@ -1,5 +1,5 @@
 //! IPC commands of the Sandbox page of the trusted `core-settings` window (sandbox deny list,
-//! CLI run mode).
+//! file tree, CLI run mode).
 //!
 //! **Security boundary (`SEC-U2`, `SEC-S3`):** the deny list decides what every sandboxed agent
 //! can read, so only the compiled-in Sandbox page of the `core-settings` window may read or
@@ -15,6 +15,7 @@ use bs_proto::CliMode;
 use bs_runtime::sandbox_policy::{
     self, PathCheck, SandboxPolicyPaths, SandboxPolicyView, UserDenyView,
 };
+use bs_runtime::sandbox_tree::{self, TreeListing};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State, WebviewWindow};
 
@@ -118,6 +119,17 @@ pub async fn sandbox_check_path_impl(
     Ok(sandbox_policy::check_path(&state.db, &policy_paths(state), path).await?)
 }
 
+/// The Sandbox tree: the roots for an empty `path`, else the children of `path` with their
+/// status (allowed, denied, mixed). Never lists inside a denied folder.
+pub async fn sandbox_tree_children_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    path: Option<&str>,
+) -> Result<TreeListing> {
+    ensure_trusted_settings_caller(caller_window_label)?;
+    Ok(sandbox_tree::sandbox_tree_children(&state.db, &policy_paths(state), path).await?)
+}
+
 /// Sets the node-wide default CLI run mode. Audited. Returns the new mode.
 pub async fn sandbox_set_cli_mode_impl(
     state: &DesktopHostState,
@@ -174,6 +186,15 @@ pub async fn sandbox_check_path(
     path: String,
 ) -> Result<PathCheck> {
     sandbox_check_path_impl(state.inner(), &caller_label(&window), &path).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sandbox_tree_children(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    path: Option<String>,
+) -> Result<TreeListing> {
+    sandbox_tree_children_impl(state.inner(), &caller_label(&window), path.as_deref()).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

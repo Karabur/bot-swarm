@@ -5,7 +5,8 @@ use anyhow::Result;
 use bs_desktop::ipc_commands::{classify_ipc_caller, IpcCaller};
 use bs_desktop::settings_commands::{
     sandbox_check_path_impl, sandbox_deny_add_impl, sandbox_deny_remove_impl,
-    sandbox_set_cli_mode_impl, sandbox_settings_get_impl, SandboxDenyInput,
+    sandbox_set_cli_mode_impl, sandbox_settings_get_impl, sandbox_tree_children_impl,
+    SandboxDenyInput,
 };
 use bs_desktop::state::{AckTestExecutor, DesktopHostState};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
@@ -77,6 +78,13 @@ async fn only_the_core_settings_window_reads_or_changes_the_sandbox_policy() -> 
                 .await
                 .unwrap_err()
         ));
+        for path in [None, Some("~")] {
+            assert!(is_untrusted(
+                &sandbox_tree_children_impl(&state, label, path)
+                    .await
+                    .unwrap_err()
+            ));
+        }
     }
     // Nothing changed through the rejected calls.
     assert!(state
@@ -143,6 +151,20 @@ async fn core_settings_window_manages_the_deny_list_and_mode_with_audit() -> Res
             .await?
             .denied
     );
+
+    // The tree: the home folder is a root, and a denied folder is never listed.
+    let roots = sandbox_tree_children_impl(&state, win, None).await?;
+    assert!(roots.path.is_none());
+    if std::env::var_os("HOME").is_some() {
+        assert!(roots.children.iter().any(|n| n.name == "~"));
+    }
+    let err = sandbox_tree_children_impl(&state, win, Some("~/.ssh"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not listed"), "{err}");
+    assert!(sandbox_tree_children_impl(&state, win, Some("relative"))
+        .await
+        .is_err());
 
     assert!(sandbox_set_cli_mode_impl(&state, win, "yolo")
         .await
