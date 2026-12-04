@@ -121,6 +121,46 @@ const EXTRA_CSS = `
   border-color: rgba(var(--bs-success-rgb, 62, 207, 142), 0.35);
   color: var(--bs-success, #3ecf8e);
 }
+.bs-rail-done {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+.bs-rail-done-toggle {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--bs-border, rgba(255, 255, 255, 0.1));
+  background: transparent;
+  color: var(--bs-text-muted, #8b95a7);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.bs-rail-done-toggle:hover {
+  color: var(--bs-text, #eceff4);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04);
+}
+.bs-rail-done-toggle:focus-visible {
+  outline: 2px solid var(--bs-accent, #5e8bff);
+  outline-offset: 2px;
+}
+.bs-rail-done-chevron {
+  display: inline-block;
+  width: 10px;
+  transition: transform 120ms ease;
+}
+.bs-rail-done-toggle[aria-expanded="true"] .bs-rail-done-chevron {
+  transform: rotate(90deg);
+}
+.bs-rail-done-label { flex: 1; }
+.bs-rail-done-failed { color: var(--bs-danger, #ff6b6b); }
 .bs-progress-track {
   height: 3px;
   border-radius: 999px;
@@ -152,6 +192,8 @@ export class BsActiveSessionsRail extends BsElement {
   private _kindFilter?: SessionKind;
   private _selectedSessionId?: SessionId;
   private readonly actions = new Map<SessionId, RailActionState>();
+  /** Finished tasks sit in one collapsed group at the end of the rail. */
+  private doneExpanded = false;
 
   constructor() {
     super(EXTRA_CSS);
@@ -191,6 +233,10 @@ export class BsActiveSessionsRail extends BsElement {
   set selectedSessionId(val: SessionId | undefined) {
     this._selectedSessionId = val;
     this.render();
+  }
+
+  private isFinished(s: WorldSession): boolean {
+    return s.state === "completed" || s.state === "failed" || s.state === "cancelled";
   }
 
   private isRunning(s: WorldSession): boolean {
@@ -283,16 +329,22 @@ export class BsActiveSessionsRail extends BsElement {
     if (!this._kindFilter) {
       sessions = sessions.filter((s) => s.kind !== "chat");
     }
+    const active = sessions.filter((s) => !this.isFinished(s));
+    const finished = sessions.filter((s) => this.isFinished(s));
 
     const panel = el("div", { className: "bs-panel bs-rail" });
     panel.appendChild(
       el("div", { className: "bs-rail-head" }, [
         el("h3", { className: "bs-rail-title", text: "Background Tasks" }),
-        el("span", { className: "bs-badge", text: `${sessions.length}` }),
+        el("span", {
+          className: "bs-badge",
+          text: `${active.length}`,
+          attrs: { title: `${active.length} running` },
+        }),
       ]),
     );
 
-    if (sessions.length === 0) {
+    if (active.length === 0) {
       panel.appendChild(
         el("div", {
           className: "bs-muted",
@@ -302,92 +354,115 @@ export class BsActiveSessionsRail extends BsElement {
       );
     }
 
-    for (const sess of sessions) {
-      const quickActions = el("div", { className: "bs-row" });
-      if (this.isRunning(sess)) {
-        quickActions.appendChild(this.actionButton(sess, "stop", "Stop", "Cancel task"));
-      } else if (sess.state === "completed" && sess.worktree_branch) {
-        quickActions.appendChild(
-          this.actionButton(
-            sess,
-            "merge",
-            "Merge",
-            `Merge ${sess.worktree_branch}`,
-            "bs-inline-merge",
-          ),
-        );
-      }
+    for (const sess of active) panel.appendChild(this.renderCard(sess));
 
-      const select = (): void => {
-        this._selectedSessionId = sess.id;
-        this.emitEvent("bs-session-select", {
-          sessionId: sess.id,
-          session: sess,
-        });
-        this.render();
-      };
-      const result = this.actions.get(sess.id)?.result;
-      // A div, not a button: the Stop / Merge buttons inside must be real buttons too.
-      const card = el(
-        "div",
-        {
-          className: "bs-session-card",
-          attrs: {
-            "data-session-id": sess.id,
-            "data-selected": String(sess.id === this._selectedSessionId),
+    if (finished.length > 0) {
+      const failed = finished.filter((s) => s.state === "failed").length;
+      const group = el("div", { className: "bs-rail-done", attrs: { "data-testid": "rail-done" } });
+      group.appendChild(
+        el(
+          "button",
+          {
+            className: "bs-rail-done-toggle",
+            attrs: {
+              type: "button",
+              "data-action": "toggle-finished",
+              "aria-expanded": String(this.doneExpanded),
+            },
+            onClick: () => {
+              this.doneExpanded = !this.doneExpanded;
+              this.render();
+            },
           },
-          onClick: select,
-        },
-        [
-          el("div", { className: "bs-session-top" }, [
-            el(
-              "button",
-              {
-                className: "bs-session-select bs-session-title",
-                attrs: {
-                  type: "button",
-                  "aria-pressed": String(sess.id === this._selectedSessionId),
-                },
-                onClick: (ev) => {
-                  ev.stopPropagation();
-                  select();
-                },
-              },
-              [
-                el("span", { className: `bs-dot bs-dot-${sess.state}` }),
-                el("span", { text: sess.title }),
-              ],
-            ),
-            quickActions,
-          ]),
-          el("div", { className: "bs-session-meta" }, [
-            el("span", {
-              text: `${sess.kind} · ${sess.state.replace(/_/g, " ")}`,
-            }),
-            sess.worktree_branch
-              ? el("span", { text: sess.worktree_branch })
+          [
+            el("span", { className: "bs-rail-done-chevron", text: "›", attrs: { "aria-hidden": "true" } }),
+            el("span", { className: "bs-rail-done-label", text: `Completed (${finished.length})` }),
+            failed > 0
+              ? el("span", { className: "bs-rail-done-failed", text: `${failed} failed` })
               : null,
-          ]),
-          result
-            ? el("div", {
-                className: "bs-rail-result",
-                text: result.text,
-                attrs: { role: "status", "data-testid": "rail-result", "data-ok": String(result.ok) },
-              })
-            : null,
-        ],
+          ],
+        ),
       );
-
-      if (typeof sess.progress === "number") {
-        const pct = Math.max(0, Math.min(100, Math.round(sess.progress * 100)));
-        const fill = el("div", { className: "bs-progress-fill" });
-        fill.style.width = `${pct}%`;
-        card.appendChild(el("div", { className: "bs-progress-track" }, [fill]));
+      if (this.doneExpanded) {
+        for (const sess of finished) group.appendChild(this.renderCard(sess));
       }
-
-      panel.appendChild(card);
+      panel.appendChild(group);
     }
 
     this.bodyEl.appendChild(panel);
+  }
+
+  private renderCard(sess: WorldSession): HTMLElement {
+    const quickActions = el("div", { className: "bs-row" });
+    if (this.isRunning(sess)) {
+      quickActions.appendChild(this.actionButton(sess, "stop", "Stop", "Cancel task"));
+    } else if (sess.state === "completed" && sess.worktree_branch) {
+      quickActions.appendChild(
+        this.actionButton(sess, "merge", "Merge", `Merge ${sess.worktree_branch}`, "bs-inline-merge"),
+      );
+    }
+
+    const select = (): void => {
+      this._selectedSessionId = sess.id;
+      this.emitEvent("bs-session-select", {
+        sessionId: sess.id,
+        session: sess,
+      });
+      this.render();
+    };
+    const result = this.actions.get(sess.id)?.result;
+    // A div, not a button: the Stop / Merge buttons inside must be real buttons too.
+    const card = el(
+      "div",
+      {
+        className: "bs-session-card",
+        attrs: {
+          "data-session-id": sess.id,
+          "data-selected": String(sess.id === this._selectedSessionId),
+        },
+        onClick: select,
+      },
+      [
+        el("div", { className: "bs-session-top" }, [
+          el(
+            "button",
+            {
+              className: "bs-session-select bs-session-title",
+              attrs: {
+                type: "button",
+                "aria-pressed": String(sess.id === this._selectedSessionId),
+              },
+              onClick: (ev) => {
+                ev.stopPropagation();
+                select();
+              },
+            },
+            [el("span", { className: `bs-dot bs-dot-${sess.state}` }), el("span", { text: sess.title })],
+          ),
+          quickActions,
+        ]),
+        el("div", { className: "bs-session-meta" }, [
+          el("span", {
+            text: `${sess.kind} · ${sess.state.replace(/_/g, " ")}`,
+          }),
+          sess.worktree_branch ? el("span", { text: sess.worktree_branch }) : null,
+        ]),
+        result
+          ? el("div", {
+              className: "bs-rail-result",
+              text: result.text,
+              attrs: { role: "status", "data-testid": "rail-result", "data-ok": String(result.ok) },
+            })
+          : null,
+      ],
+    );
+
+    if (typeof sess.progress === "number") {
+      const pct = Math.max(0, Math.min(100, Math.round(sess.progress * 100)));
+      const fill = el("div", { className: "bs-progress-fill" });
+      fill.style.width = `${pct}%`;
+      card.appendChild(el("div", { className: "bs-progress-track" }, [fill]));
+    }
+    return card;
   }
 }

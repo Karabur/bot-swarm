@@ -897,6 +897,42 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     );
   });
 
+  it("<bs-active-sessions-rail> keeps finished tasks in one collapsed group at the end", () => {
+    const snap = createSampleSnapshot();
+    const task = snap.sessions.find((s) => s.id === "sess_task_1")!;
+    snap.sessions.push(
+      { ...task, id: "sess_done_1", title: "Done one", state: "completed", progress: null },
+      { ...task, id: "sess_done_2", title: "Broke", state: "failed", progress: null },
+    );
+    store.loadSnapshot(snap);
+
+    const rail = new BsActiveSessionsRail();
+    rail.store = store;
+    rail.client = client;
+    rail.projectId = "proj_acme";
+    document.body.appendChild(rail);
+    const root = rail.shadowRoot!;
+
+    // Running tasks show; the badge counts only them.
+    expect(root.querySelector('[data-session-id="sess_task_1"]')).toBeTruthy();
+    expect(root.querySelector(".bs-rail-head .bs-badge")?.textContent).toBe("1");
+    // Finished tasks are hidden behind one row, which is the last thing in the rail.
+    expect(root.querySelector('[data-session-id="sess_done_1"]')).toBeNull();
+    const toggle = root.querySelector<HTMLButtonElement>('[data-action="toggle-finished"]')!;
+    expect(toggle.textContent).toContain("Completed (2)");
+    expect(toggle.textContent).toContain("1 failed");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(root.querySelector(".bs-rail")?.lastElementChild?.getAttribute("data-testid")).toBe(
+      "rail-done",
+    );
+
+    toggle.click();
+    const opened = root.querySelector<HTMLButtonElement>('[data-action="toggle-finished"]')!;
+    expect(opened.getAttribute("aria-expanded")).toBe("true");
+    expect(root.querySelector('[data-testid="rail-done"] [data-session-id="sess_done_1"]')).toBeTruthy();
+    expect(root.querySelector('[data-testid="rail-done"] [data-session-id="sess_done_2"]')).toBeTruthy();
+  });
+
   it("supports <bs-active-sessions-rail>, group chat mode, and remaining SkinSdkClient IPC methods", async () => {
     transport.onInvoke("group_chat_post", () => ({
       msg_id: "gmsg_1",
