@@ -87,11 +87,38 @@ describe("Bundled v1 skins (T7.1 - T7.3)", () => {
     mount.querySelector<HTMLButtonElement>('[data-action="open-context"]')?.click();
     expect(host.state).toMatchObject({ open: true, kind: "context_manager" });
 
-    mount.querySelector<HTMLButtonElement>('[data-action="open-bot-editor"]')?.click();
-    expect(host.state).toMatchObject({ open: true, kind: "bot_editor" });
-
     mount.querySelector<HTMLButtonElement>('[data-action="open-packages"]')?.click();
     expect(host.state).toMatchObject({ open: true, kind: "package_manager" });
+
+    // The footer is one row of four icon buttons; each has a name for tooltips and screen readers.
+    const footerBtns = Array.from(
+      mount.querySelectorAll<HTMLButtonElement>(".dash-sidebar-footer > button"),
+    );
+    expect(footerBtns.map((b) => b.dataset.action)).toEqual([
+      "open-settings",
+      "open-workflows",
+      "open-context",
+      "open-packages",
+    ]);
+    for (const btn of footerBtns) {
+      expect(btn.querySelector("svg")).toBeTruthy();
+      expect(btn.textContent).toBe("");
+      expect(btn.getAttribute("aria-label")).toBe(btn.title);
+      expect(btn.title.length).toBeGreaterThan(0);
+    }
+
+    // Settings opens the Core-owned window; the skin does not render settings itself.
+    expect(transport.calls.some((c) => c.cmd === "settings_open_window")).toBe(false);
+    mount.querySelector<HTMLButtonElement>('[data-action="open-settings"]')?.click();
+    expect(transport.calls.filter((c) => c.cmd === "settings_open_window")).toHaveLength(1);
+    expect(host.state).toMatchObject({ open: true, kind: "package_manager" });
+
+    // The Bot editor ("Agent Soul") is still reachable from the roster's edit button.
+    mount
+      .querySelector("bs-bot-roster")
+      ?.shadowRoot?.querySelector<HTMLButtonElement>("[data-edit-bot]")
+      ?.click();
+    expect(host.state).toMatchObject({ open: true, kind: "bot_editor" });
 
     const rail = mount.querySelector("bs-active-sessions-rail");
     rail?.shadowRoot
