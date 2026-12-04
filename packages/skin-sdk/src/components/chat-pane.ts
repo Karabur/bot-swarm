@@ -361,6 +361,9 @@ export type ChatMode = "dm" | "group";
 /** Makes optimistic message ids unique within one millisecond. */
 let localMessageSeq = 0;
 
+/** The message list counts as "at the bottom" within this many pixels of it. */
+const FOLLOW_LATEST_SLACK_PX = 16;
+
 /** The session and transcript of one conversation (one Bot DM or one group channel). */
 interface Conversation {
   sessionId?: SessionId;
@@ -427,6 +430,11 @@ export class BsChatPane extends BsElement {
   private errorMsg: string | null = null;
   private historyScheduled = false;
   private historyForce = false;
+  /**
+   * The message list follows the latest message while it is at the bottom. When the user
+   * scrolls up to read, it stays where it is until the user scrolls back to the bottom.
+   */
+  private followLatest = true;
 
   constructor() {
     super(EXTRA_CSS);
@@ -514,6 +522,8 @@ export class BsChatPane extends BsElement {
       this.conversations.set(key, this.conv);
       this.errorMsg = null;
       this.mentionPrefix = null;
+      // Another conversation opens at its latest message.
+      this.followLatest = true;
     }
     if (!this.conv.historyLoaded) this.scheduleHistoryLoad();
     this.render();
@@ -769,6 +779,8 @@ export class BsChatPane extends BsElement {
     const mode = this._mode;
     const projectId = this._projectId;
     conv.messages = [...conv.messages, optimistic];
+    // The user's own message and the reply to it must be in view.
+    this.followLatest = true;
     this.render();
 
     try {
@@ -872,6 +884,8 @@ export class BsChatPane extends BsElement {
     // dialog) happy-dom's getter throws, and a browser gives the same answer either way.
     const hadFocus = !!prevInput && deepActiveElement() === prevInput;
     const caret = prevInput?.selectionStart ?? this.draft.length;
+    // A render builds the list again, so it must put the scroll position back.
+    const prevScrollTop = this.root.querySelector(".bs-chat-scroll")?.scrollTop ?? 0;
     clearElement(this.bodyEl);
     const panel = el("div", { className: "bs-panel bs-chat-shell" });
     const activeBot = this.resolveActiveBot();
@@ -1194,8 +1208,19 @@ export class BsChatPane extends BsElement {
     panel.appendChild(composerDock);
     this.bodyEl.appendChild(panel);
 
-    // Keep latest message scrolled into view
-    scrollArea.scrollTop = scrollArea.scrollHeight;
+    // Follow the latest message, or stay where the user scrolled to (see `followLatest`).
+    scrollArea.scrollTop = this.followLatest ? scrollArea.scrollHeight : prevScrollTop;
+    scrollArea.addEventListener(
+      "scroll",
+      () => {
+        // A list that a render took out of the page reports nothing useful.
+        if (!scrollArea.isConnected) return;
+        const fromBottom =
+          scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight;
+        this.followLatest = fromBottom <= FOLLOW_LATEST_SLACK_PX;
+      },
+      { passive: true },
+    );
     if (hadFocus) {
       input.focus();
       input.setSelectionRange(caret, caret);

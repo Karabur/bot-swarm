@@ -131,6 +131,92 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     ).toBeTruthy();
   });
 
+  it("<bs-chat-pane> follows the latest message only while the user is at the bottom", async () => {
+    // happy-dom has no layout: give every element a list of 1000 px in a view of 400 px.
+    const proto = HTMLElement.prototype;
+    Object.defineProperty(proto, "scrollHeight", { configurable: true, get: () => 1000 });
+    Object.defineProperty(proto, "clientHeight", { configurable: true, get: () => 400 });
+    try {
+      transport.onInvoke("chat_send_message", (args) => ({
+        session_id: "sess_chat_1",
+        message: {
+          msg_id: "m_user",
+          sender_kind: "user",
+          sender_id: "user",
+          body: String(args?.body ?? ""),
+          created_at_ms: 100,
+        },
+      }));
+      const chat = new BsChatPane();
+      chat.store = store;
+      chat.client = client;
+      chat.mode = "dm";
+      chat.botId = "bot_main";
+      chat.projectId = "proj_acme";
+      document.body.appendChild(chat);
+
+      const list = () => chat.shadowRoot!.querySelector<HTMLElement>(".bs-chat-scroll")!;
+      const scrollTo = (top: number) => {
+        const area = list();
+        area.scrollTop = top;
+        area.dispatchEvent(new Event("scroll"));
+      };
+      // Any world change renders the pane again (a Bot changes state, a turn streams).
+      const worldChange = () => store.loadSnapshot(createSampleSnapshot());
+
+      // At the bottom: a render keeps the latest message in view.
+      expect(list().scrollTop).toBe(1000);
+      worldChange();
+      expect(list().scrollTop).toBe(1000);
+
+      // The user scrolls up to read: renders leave the position alone.
+      scrollTo(120);
+      const before = list();
+      worldChange();
+      worldChange();
+      expect(list()).not.toBe(before);
+      expect(list().scrollTop).toBe(120);
+
+      // A few pixels above the bottom still count as the bottom.
+      scrollTo(590);
+      worldChange();
+      expect(list().scrollTop).toBe(1000);
+
+      // Scrolled up again, then back to the bottom: following starts again.
+      scrollTo(300);
+      worldChange();
+      expect(list().scrollTop).toBe(300);
+      scrollTo(600);
+      worldChange();
+      expect(list().scrollTop).toBe(1000);
+
+      // A message the user sends is always in view, also after scrolling up.
+      scrollTo(50);
+      worldChange();
+      expect(list().scrollTop).toBe(50);
+      const input = chat.shadowRoot!.querySelector<HTMLTextAreaElement>(
+        '[data-field="chat-input"]',
+      )!;
+      input.value = "hello";
+      input.dispatchEvent(new Event("input"));
+      chat.shadowRoot!.querySelector<HTMLButtonElement>('[data-action="send-chat"]')!.click();
+      await vi.waitFor(() => {
+        expect(chat.shadowRoot!.querySelectorAll(".bs-msg").length).toBeGreaterThanOrEqual(1);
+      });
+      expect(list().scrollTop).toBe(1000);
+
+      // Another Bot's conversation opens at its latest message.
+      scrollTo(10);
+      worldChange();
+      expect(list().scrollTop).toBe(10);
+      chat.botId = "bot_reviewer";
+      expect(list().scrollTop).toBe(1000);
+    } finally {
+      delete (proto as unknown as Record<string, unknown>).scrollHeight;
+      delete (proto as unknown as Record<string, unknown>).clientHeight;
+    }
+  });
+
   it("renders <bs-session-inspector> subagent tree, steer/cancel, and worktree diff/merge", async () => {
     transport.onInvoke("worktree_get_diff", () => ({
       changed_files: ["tax.rs"],
