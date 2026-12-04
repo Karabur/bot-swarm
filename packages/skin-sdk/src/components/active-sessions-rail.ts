@@ -135,7 +135,7 @@ const EXTRA_CSS = `
   width: 100%;
   padding: 7px 10px;
   border-radius: 8px;
-  border: 1px dashed var(--bs-border, rgba(255, 255, 255, 0.1));
+  border: 0;
   background: transparent;
   color: var(--bs-text-muted, #8b95a7);
   font: inherit;
@@ -443,7 +443,11 @@ export class BsActiveSessionsRail extends BsElement {
         ]),
         el("div", { className: "bs-session-meta" }, [
           el("span", {
-            text: `${sess.kind} · ${sess.state.replace(/_/g, " ")}`,
+            // In the "Completed" group the state is plain; failed / cancelled still say so.
+            text:
+              sess.state === "completed"
+                ? sess.kind
+                : `${sess.kind} · ${sess.state.replace(/_/g, " ")}`,
           }),
           sess.worktree_branch ? el("span", { text: sess.worktree_branch }) : null,
         ]),

@@ -931,6 +931,11 @@ describe("@bot-swarm/skin-sdk custom elements", () => {
     expect(opened.getAttribute("aria-expanded")).toBe("true");
     expect(root.querySelector('[data-testid="rail-done"] [data-session-id="sess_done_1"]')).toBeTruthy();
     expect(root.querySelector('[data-testid="rail-done"] [data-session-id="sess_done_2"]')).toBeTruthy();
+    // The group already says "Completed"; a completed card does not repeat it, a failed one says so.
+    const meta = (id: string) =>
+      root.querySelector(`[data-session-id="${id}"] .bs-session-meta`)?.textContent ?? "";
+    expect(meta("sess_done_1")).not.toContain("completed");
+    expect(meta("sess_done_2")).toContain("failed");
   });
 
   it("supports <bs-active-sessions-rail>, group chat mode, and remaining SkinSdkClient IPC methods", async () => {
