@@ -65,6 +65,16 @@ pub enum CoreError {
         bot_id: BotId,
     },
 
+    /// A Bot was asked to work in a Project that does not list it in `project.toml` `bots`.
+    #[error(
+        "Bot `{bot_id}` is not attached to project `{project_id}`. Add it to the project's Bots \
+         first (project.toml `bots`)."
+    )]
+    BotNotAttached {
+        bot_id: BotId,
+        project_id: ProjectId,
+    },
+
     /// Target project could not be found.
     #[error("project not found: {0}")]
     ProjectNotFound(ProjectId),
