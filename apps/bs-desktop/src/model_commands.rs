@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{Manager, State, WebviewWindow};
 
-/// The CLI providers the selector offers, in the order of its provider rail.
+/// The CLI providers the selector offers, in the order of its row of providers.
 const CLI_KINDS: [CliHarnessKind; 3] = [
     CliHarnessKind::Claude,
     CliHarnessKind::Codex,

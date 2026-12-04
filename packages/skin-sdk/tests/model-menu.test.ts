@@ -186,10 +186,16 @@ describe("<bs-chat-pane> model indicator and selector", () => {
     expect(menu(chat).hidden).toBe(false);
     expect(indicator(chat)!.getAttribute("aria-expanded")).toBe("true");
 
-    const rail = Array.from(menu(chat).querySelectorAll<HTMLElement>("[data-model-provider]"));
-    expect(rail.map((b) => b.dataset.modelProvider)).toEqual(["claude", "codex", "agy"]);
-    expect(rail.map((b) => b.getAttribute("aria-pressed"))).toEqual(["true", "false", "false"]);
-    expect(rail[1].getAttribute("aria-label")).toBe("Codex (not installed)");
+    // The providers are one row above the search, each with its mark and its name.
+    const row = menu(chat).querySelector<HTMLElement>(".bs-model-providers")!;
+    expect(row).toBe(menu(chat).firstElementChild);
+    expect(row.nextElementSibling).toBe(search(chat));
+    const tabs = Array.from(row.querySelectorAll<HTMLElement>("[data-model-provider]"));
+    expect(tabs.map((b) => b.dataset.modelProvider)).toEqual(["claude", "codex", "agy"]);
+    expect(tabs.map((b) => b.textContent)).toEqual(["Claude", "Codex", "Antigravity"]);
+    expect(tabs.every((b) => b.querySelector("svg"))).toBe(true);
+    expect(tabs.map((b) => b.getAttribute("aria-pressed"))).toEqual(["true", "false", "false"]);
+    expect(tabs[1].getAttribute("aria-label")).toBe("Codex (not installed)");
 
     expect(rowTexts(chat)).toEqual([
       "Claude Opus 5.5",

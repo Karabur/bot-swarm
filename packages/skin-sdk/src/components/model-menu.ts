@@ -8,8 +8,8 @@ import { clearElement, el, svgEl } from "../utils/dom.js";
 
 /**
  * The model selector of the chat composer: a small indicator (provider, model, reasoning level)
- * and the popover it opens. The popover has a rail of providers, a model search, the provider's
- * models and, below the list, one row with the reasoning levels of the chosen model.
+ * and the popover it opens. From top to bottom the popover has a row of providers, a model
+ * search, the provider's models and one row with the reasoning levels of the chosen model.
  *
  * `ModelMenu` owns the popover element. The chat pane keeps that element outside the part it
  * builds again on every World update, so the search field keeps its text and its focus while a
@@ -175,12 +175,13 @@ export const MODEL_MENU_CSS = `
   z-index: 20;
   right: 8px;
   bottom: 8px;
-  width: 440px;
+  width: 400px;
   max-width: calc(100% - 16px);
   /* One height for every provider, so the popover does not jump between them. */
   height: 300px;
   max-height: calc(100% - 16px);
   display: flex;
+  flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.14));
   border-radius: 12px;
@@ -191,45 +192,43 @@ export const MODEL_MENU_CSS = `
 .bs-model-menu[hidden],
 .bs-model-efforts[hidden],
 .bs-model-note[hidden] { display: none; }
-.bs-model-rail {
+/* The providers: one row above the search. */
+.bs-model-providers {
   flex: none;
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 6px;
-  border-right: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
-  background: rgba(0, 0, 0, 0.12);
+  align-items: center;
+  gap: 2px;
+  padding: 6px 6px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
-.bs-model-rail-btn {
+.bs-model-provider {
   appearance: none;
-  width: 30px;
-  height: 30px;
+  flex: none;
+  height: 28px;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  border: 1px solid transparent;
-  border-radius: 8px;
+  gap: 6px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 7px;
   background: transparent;
   color: var(--bs-text-muted, #8b95a7);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
 }
-.bs-model-rail-btn .bs-model-icon { width: 16px; height: 16px; }
-.bs-model-rail-btn:hover { background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.06); }
-.bs-model-rail-btn[aria-pressed="true"] {
-  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.09);
-  border-color: var(--bs-border-strong, rgba(255, 255, 255, 0.14));
+.bs-model-provider:hover { color: var(--bs-text, #eceff4); }
+.bs-model-provider[aria-pressed="true"] {
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.1);
   color: var(--bs-text, #eceff4);
 }
-.bs-model-rail-btn[data-installed="false"] { opacity: 0.45; }
-.bs-model-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
+.bs-model-provider[data-installed="false"] { opacity: 0.5; }
 .bs-model-search {
   flex: none;
-  margin: 8px 8px 4px;
+  margin: 6px 8px 4px;
   height: 28px;
   padding: 0 9px;
   border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
@@ -375,7 +374,7 @@ export class ModelMenu {
   private busy = false;
   private note: ModelMenuNote | null = null;
   private readonly search: HTMLInputElement;
-  private readonly rail: HTMLDivElement;
+  private readonly providerRow: HTMLDivElement;
   private readonly list: HTMLDivElement;
   private readonly efforts: HTMLDivElement;
   private readonly noteEl: HTMLDivElement;
@@ -393,8 +392,8 @@ export class ModelMenu {
         spellcheck: "false",
       },
     });
-    this.rail = el("div", {
-      className: "bs-model-rail",
+    this.providerRow = el("div", {
+      className: "bs-model-providers",
       attrs: { role: "group", "aria-label": "Provider" },
     });
     this.list = el("div", {
@@ -418,13 +417,11 @@ export class ModelMenu {
         },
       },
       [
-        this.rail,
-        el("div", { className: "bs-model-main" }, [
-          this.search,
-          this.list,
-          this.noteEl,
-          this.efforts,
-        ]),
+        this.providerRow,
+        this.search,
+        this.list,
+        this.noteEl,
+        this.efforts,
       ],
     );
 
@@ -502,20 +499,20 @@ export class ModelMenu {
   }
 
   private render(): void {
-    this.renderRail();
+    this.renderProviders();
     this.renderList();
     this.renderEfforts();
     this.renderNote();
   }
 
-  private renderRail(): void {
-    clearElement(this.rail);
+  private renderProviders(): void {
+    clearElement(this.providerRow);
     for (const provider of this.options?.providers ?? []) {
       const title = provider.installed ? provider.label : `${provider.label} (not installed)`;
       const btn = el(
         "button",
         {
-          className: "bs-model-rail-btn",
+          className: "bs-model-provider",
           attrs: {
             type: "button",
             title,
@@ -533,9 +530,9 @@ export class ModelMenu {
             this.search.focus();
           },
         },
-        [providerIcon(provider.id)],
+        [providerIcon(provider.id), el("span", { text: provider.label })],
       );
-      this.rail.appendChild(btn);
+      this.providerRow.appendChild(btn);
     }
   }
 
