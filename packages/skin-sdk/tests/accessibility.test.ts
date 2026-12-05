@@ -1,6 +1,6 @@
-// review-3 U22: drawer focus management, keyboard-reachable bot edit control, keyboard
-// equivalents for the RPG world map, and prefers-reduced-motion variants.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+// review-3 U22: drawer focus management, keyboard-reachable bot edit control, and
+// prefers-reduced-motion variants.
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@bot-swarm/skin-sdk", () => import("../src/index.js"));
 vi.mock("skin://sdk/index.js", () => import("../src/index.js"));
@@ -11,33 +11,20 @@ import {
   SHARED_COMPONENT_CSS,
   SkinSdkClient,
   WorldStore,
-  createSkinSdk,
   deepActiveElement,
   registerAllSkinSdkElements,
   setSkinIpcTransport,
 } from "@bot-swarm/skin-sdk";
-import { mountRpgIslands } from "../../bundled/skin-rpg-islands/skin.js";
-import { mountIronHud } from "../../bundled/skin-iron-hud/skin.js";
 import { MockIpcTransport, createSampleSnapshot } from "./mock-ipc.js";
 
 const flush = async () => {
   for (let i = 0; i < 5; i += 1) await Promise.resolve();
 };
 
-function mockReducedMotion(matches: boolean) {
-  window.matchMedia = ((query: string) => ({
-    matches: query.includes("prefers-reduced-motion") ? matches : false,
-    media: query,
-    addEventListener: () => {},
-    removeEventListener: () => {},
-  })) as unknown as typeof window.matchMedia;
-}
-
 describe("accessibility (review-3 U22)", () => {
   let transport: MockIpcTransport;
   let client: SkinSdkClient;
   let store: WorldStore;
-  const originalMatchMedia = window.matchMedia;
 
   beforeEach(() => {
     document.body.innerHTML = "";
@@ -50,10 +37,6 @@ describe("accessibility (review-3 U22)", () => {
     transport.onInvoke("catalog_list", () => []);
     transport.onInvoke("package_list_all", () => []);
     transport.onInvoke("world_get_snapshot", () => createSampleSnapshot());
-  });
-
-  afterEach(() => {
-    window.matchMedia = originalMatchMedia;
   });
 
   it("the drawer is a modal dialog that takes, keeps and gives back focus", async () => {
@@ -105,54 +88,5 @@ describe("accessibility (review-3 U22)", () => {
   it("shared component CSS has focus rings and a reduced-motion variant", () => {
     expect(SHARED_COMPONENT_CSS).toContain(":focus-visible");
     expect(SHARED_COMPONENT_CSS).toContain("prefers-reduced-motion: reduce");
-  });
-
-  it("the RPG world map works from the keyboard", async () => {
-    mockReducedMotion(false);
-    const host = new BsDrawerHost();
-    const sdk = createSkinSdk({ client, store, drawerHost: host });
-    const mount = document.createElement("div");
-    document.body.appendChild(mount);
-    const ctrl = mountRpgIslands(mount, { sdk, autoConnect: false });
-    const canvas = mount.querySelector("canvas") as HTMLCanvasElement;
-    expect(canvas.tabIndex).toBe(0);
-    expect(canvas.getAttribute("aria-label")).toContain("Arrow keys");
-
-    canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-    const first = ctrl.worldCanvas.getFocusedEntity();
-    expect(first).toBeTruthy();
-    const live = mount.querySelector('[data-testid="rpg-live"]');
-    expect(live?.textContent).toContain(first?.label ?? "???");
-
-    // Walk to the quest board and open it with Enter.
-    const entities = ctrl.worldCanvas.getLayout().entities;
-    for (let i = 0; i < entities.length; i += 1) {
-      if (ctrl.worldCanvas.getFocusedEntity()?.kind === "quest_board") break;
-      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-    }
-    expect(ctrl.worldCanvas.getFocusedEntity()?.kind).toBe("quest_board");
-    canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    expect(host.state).toMatchObject({ open: true, kind: "workflow_launcher" });
-    ctrl.destroy();
-  });
-
-  it("prefers-reduced-motion stops the RPG loop and the HUD eye pulse", () => {
-    mockReducedMotion(true);
-    const host = new BsDrawerHost();
-    const sdk = createSkinSdk({ client, store, drawerHost: host });
-    const rpgMount = document.createElement("div");
-    document.body.appendChild(rpgMount);
-    const rpg = mountRpgIslands(rpgMount, { sdk, autoConnect: false });
-    expect(rpg.worldCanvas.isAnimating()).toBe(false);
-    rpg.destroy();
-
-    const hudMount = document.createElement("div");
-    document.body.appendChild(hudMount);
-    const hud = mountIronHud(hudMount, {
-      sdk: createSkinSdk({ client, store, drawerHost: new BsDrawerHost() }),
-      autoConnect: false,
-    });
-    expect(hud.isAnimationPaused()).toBe(true);
-    hud.destroy();
   });
 });

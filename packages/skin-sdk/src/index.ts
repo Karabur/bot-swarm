@@ -19,6 +19,7 @@ export { DrawerProvider, useDrawer, type DrawerApi } from "./drawer/DrawerProvid
 export type { DrawerRequest } from "./drawer/drawer-request.js";
 export { useLoad, type LoadState } from "./hooks/useLoad.js";
 export { useDismiss } from "./hooks/useDismiss.js";
+export { usePrefersReducedMotion } from "./hooks/usePrefersReducedMotion.js";
 export { Icon, ProviderLogo } from "./ui/Icon.js";
 export { Markdown } from "./ui/Markdown.js";
 export { StatusDot } from "./ui/StatusDot.js";

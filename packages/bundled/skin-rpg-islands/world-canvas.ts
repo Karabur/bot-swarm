@@ -60,6 +60,10 @@ export interface WorldLayout {
   projectiles: ProjectileArc[];
 }
 
+/** The size of the world in canvas pixels. The layout positions are made for this size. */
+export const WORLD_WIDTH = 1280;
+export const WORLD_HEIGHT = 760;
+
 export function activityToHeroPose(activity: ActivityKind): HeroPose {
   switch (activity) {
     case "reading":
@@ -90,8 +94,8 @@ export function computeWorldLayout(
   snapshot: WorldSnapshot,
   selectedProjectId?: ProjectId,
   mounts: ContextMountSpec[] = [],
-  width = 1280,
-  height = 760,
+  width = WORLD_WIDTH,
+  height = WORLD_HEIGHT,
 ): WorldLayout {
   const activeProjectId =
     selectedProjectId ?? snapshot.projects[0]?.id ?? undefined;
@@ -293,6 +297,14 @@ export function computeWorldLayout(
   return { width, height, projectId: activeProjectId, entities, projectiles };
 }
 
+/** A world with nothing on it: what the canvas shows before its first `setLayout`. */
+const EMPTY_LAYOUT: WorldLayout = {
+  width: WORLD_WIDTH,
+  height: WORLD_HEIGHT,
+  entities: [],
+  projectiles: [],
+};
+
 export class RpgWorldCanvas {
   readonly canvas: HTMLCanvasElement;
   private layout: WorldLayout;
@@ -308,7 +320,7 @@ export class RpgWorldCanvas {
   /** Entity chosen with the keyboard; drawn with a focus ring. */
   private focusedId: string | null = null;
 
-  constructor(canvas: HTMLCanvasElement, initialLayout: WorldLayout) {
+  constructor(canvas: HTMLCanvasElement, initialLayout: WorldLayout = EMPTY_LAYOUT) {
     this.canvas = canvas;
     this.layout = initialLayout;
   }
