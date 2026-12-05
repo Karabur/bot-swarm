@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "paths": {
+      "@bot-swarm/skin-sdk": ["../skin-sdk/src/index.ts"]
+    }
+  },
+  "include": ["skin-*/**/*.ts", "skin-*/**/*.tsx"],
+  "exclude": ["skin-*/test.ts"]
+}

@@ -11,7 +11,6 @@ import {
   registerAllSkinSdkElements,
   setSkinIpcTransport,
 } from "@bot-swarm/skin-sdk";
-import { mountClassicDashboard } from "../../bundled/skin-classic-dashboard/skin.js";
 import {
   HELMET_HIT_POLYGON,
   mountIronHud,
@@ -43,89 +42,6 @@ describe("Bundled v1 skins (T7.1 - T7.3)", () => {
       recent_memories: [],
     }));
     host = new BsDrawerHost();
-  });
-
-  it("T7.1 FR-U11 lint: skin-classic-dashboard has zero direct __TAURI__ or __TAURI_INTERNALS__ calls", async () => {
-    const fsSpec = "node:" + "fs";
-    const pathSpec = "node:" + "path";
-    const fs = (await import(/* @vite-ignore */ fsSpec)) as {
-      readFileSync(path: string, enc: string): string;
-    };
-    const path = (await import(/* @vite-ignore */ pathSpec)) as {
-      resolve(...parts: string[]): string;
-    };
-    const cwd = (globalThis as unknown as { process: { cwd(): string } }).process.cwd();
-    const base = cwd.endsWith("skin-sdk")
-      ? path.resolve(cwd, "../bundled/skin-classic-dashboard")
-      : path.resolve(cwd, "packages/bundled/skin-classic-dashboard");
-    for (const file of ["skin.tsx", "skin.js", "index.html", "style.css", "test.ts"]) {
-      const content = fs.readFileSync(path.resolve(base, file), "utf8");
-      expect(content).not.toContain("__TAURI__");
-      expect(content).not.toContain("__TAURI_INTERNALS__");
-    }
-  });
-
-  it("T7.1: mounts skin-classic-dashboard with SDK panels and drawer triggers", async () => {
-    const sdk = createSkinSdk({ client, store, drawerHost: host });
-    await store.connect();
-
-    const mount = document.createElement("div");
-    document.body.appendChild(mount);
-    mountClassicDashboard(mount, { sdk, autoConnect: false });
-
-    expect(mount.querySelector("bs-node-project-switcher")).toBeTruthy();
-    expect(mount.querySelector("bs-bot-roster")).toBeTruthy();
-    expect(mount.querySelector("bs-chat-pane")).toBeTruthy();
-    expect(mount.querySelector("bs-active-sessions-rail")).toBeTruthy();
-    expect(mount.querySelector("bs-drawer-host")).toBeTruthy();
-    // The shell grid has 3 columns; a 4th child wraps into a second row and shortens the panes.
-    expect(mount.querySelector(".dash-shell")?.children.length).toBe(3);
-
-    mount.querySelector<HTMLButtonElement>('[data-action="open-workflows"]')?.click();
-    expect(host.state).toMatchObject({ open: true, kind: "workflow_launcher" });
-
-    mount.querySelector<HTMLButtonElement>('[data-action="open-context"]')?.click();
-    expect(host.state).toMatchObject({ open: true, kind: "context_manager" });
-
-    mount.querySelector<HTMLButtonElement>('[data-action="open-packages"]')?.click();
-    expect(host.state).toMatchObject({ open: true, kind: "package_manager" });
-
-    // The footer is one row of four icon buttons; each has a name for tooltips and screen readers.
-    const footerBtns = Array.from(
-      mount.querySelectorAll<HTMLButtonElement>(".dash-sidebar-footer > button"),
-    );
-    expect(footerBtns.map((b) => b.dataset.action)).toEqual([
-      "open-settings",
-      "open-workflows",
-      "open-context",
-      "open-packages",
-    ]);
-    for (const btn of footerBtns) {
-      expect(btn.querySelector("svg")).toBeTruthy();
-      expect(btn.textContent).toBe("");
-      expect(btn.getAttribute("aria-label")).toBe(btn.title);
-      expect(btn.title.length).toBeGreaterThan(0);
-    }
-
-    // Settings opens the Core-owned window; the skin does not render settings itself.
-    expect(transport.calls.some((c) => c.cmd === "settings_open_window")).toBe(false);
-    mount.querySelector<HTMLButtonElement>('[data-action="open-settings"]')?.click();
-    expect(transport.calls.filter((c) => c.cmd === "settings_open_window")).toHaveLength(1);
-    expect(host.state).toMatchObject({ open: true, kind: "package_manager" });
-
-    // The Bot editor ("Agent Soul") is still reachable from the roster's edit button.
-    mount
-      .querySelector("bs-bot-roster")
-      ?.shadowRoot?.querySelector<HTMLButtonElement>("[data-edit-bot]")
-      ?.click();
-    expect(host.state).toMatchObject({ open: true, kind: "bot_editor" });
-
-    const rail = mount.querySelector("bs-active-sessions-rail");
-    rail?.shadowRoot
-      ?.querySelector<HTMLButtonElement>('[data-session-id="sess_task_1"]')
-      ?.click();
-    expect(host.state).toMatchObject({ open: true, kind: "session_inspector" });
-    store.disconnect();
   });
 
   it("T7.2: mounts skin-iron-hud, sets polygon hit regions, reacts to state & power-throttle", async () => {

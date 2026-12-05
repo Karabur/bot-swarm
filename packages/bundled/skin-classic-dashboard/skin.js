@@ -1,217 +1,192 @@
 // skin.tsx
+import { mountSkin } from "skin://sdk/index.js";
+
+// ClassicDashboard.tsx
+import { useState } from "skin://sdk/react.js";
 import {
-  BsActiveSessionsRail,
-  BsBotRoster,
-  BsChatPane,
-  BsDrawerHost,
-  BsNodeProjectSwitcher,
-  PROJECT_WORKSPACE_TOPIC,
-  canonicalChannelId,
-  createSkinSdk,
-  icon
+  ActiveSessionsRail,
+  BotRoster,
+  ChatPane,
+  NodeProjectSwitcher,
+  useDrawer as useDrawer2,
+  useWorld
 } from "skin://sdk/index.js";
-function mountClassicDashboard(container, opts) {
-  const sdk = opts?.sdk ?? createSkinSdk();
-  const { store, client, drawer } = sdk;
-  let activeProjectId = store.getProjects()[0]?.id;
-  let activeBotId = store.getBots(activeProjectId)[0]?.id ?? "bot_main";
-  let tasksPinnedOpen = null;
-  const shell = document.createElement("div");
-  shell.className = "dash-shell";
-  const switcher = new BsNodeProjectSwitcher();
-  switcher.store = store;
-  switcher.client = client;
-  switcher.selectedProjectId = activeProjectId;
-  const roster = new BsBotRoster();
-  roster.store = store;
-  roster.client = client;
-  roster.projectId = activeProjectId;
-  roster.selectedBotId = activeBotId;
-  const chat = new BsChatPane();
-  chat.store = store;
-  chat.client = client;
-  chat.mode = "dm";
-  chat.projectId = activeProjectId;
-  chat.botId = activeBotId;
-  const sessionsRail = new BsActiveSessionsRail();
-  sessionsRail.store = store;
-  sessionsRail.client = client;
-  sessionsRail.projectId = activeProjectId;
-  const drawerHost = drawer.host instanceof BsDrawerHost ? drawer.host : new BsDrawerHost();
-  drawerHost.store = store;
-  drawerHost.client = client;
-  const sidebar = document.createElement("aside");
-  sidebar.className = "dash-sidebar";
-  const sidebarScroll = document.createElement("div");
-  sidebarScroll.className = "dash-sidebar-scroll";
-  sidebarScroll.append(switcher, roster);
-  const sidebarFooter = document.createElement("footer");
-  sidebarFooter.className = "dash-sidebar-footer";
-  const makeFooterBtn = (label, action, iconName, onClick) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "dash-tool-btn";
-    btn.dataset.action = action;
-    btn.title = label;
-    btn.setAttribute("aria-label", label);
-    btn.appendChild(icon(iconName, ""));
-    btn.addEventListener("click", onClick);
-    return btn;
-  };
-  sidebarFooter.append(
-    makeFooterBtn("Settings", "open-settings", "settings", () => {
-      void client.settings_open_window().catch(() => {
-      });
-    }),
-    makeFooterBtn("Workflows", "open-workflows", "zap", () => {
-      drawer.openWorkflowLauncher(activeProjectId);
-    }),
-    makeFooterBtn("Context", "open-context", "folder-plus", () => {
-      drawer.openContextManager(activeProjectId ?? "proj_workspace");
-    }),
-    makeFooterBtn("Extensions", "open-packages", "blocks", () => {
-      drawer.openPackageManager();
-    })
+
+// SidebarFooter.tsx
+import {
+  Icon,
+  useDrawer,
+  useSkinClient
+} from "skin://sdk/index.js";
+import { jsx, jsxs } from "skin://sdk/jsx-runtime.js";
+function SidebarFooter({ projectId }) {
+  const client = useSkinClient();
+  const drawer = useDrawer();
+  return /* @__PURE__ */ jsxs("footer", { className: "dash-sidebar-footer", children: [
+    /* @__PURE__ */ jsx(
+      ToolButton,
+      {
+        label: "Settings",
+        action: "open-settings",
+        icon: "settings",
+        onClick: () => void client.settings_open_window().catch(() => {
+        })
+      }
+    ),
+    /* @__PURE__ */ jsx(
+      ToolButton,
+      {
+        label: "Workflows",
+        action: "open-workflows",
+        icon: "zap",
+        onClick: () => drawer.open({ kind: "workflow_launcher", projectId })
+      }
+    ),
+    /* @__PURE__ */ jsx(
+      ToolButton,
+      {
+        label: "Context",
+        action: "open-context",
+        icon: "folder-plus",
+        onClick: () => drawer.open({ kind: "context_manager", projectId: projectId ?? "proj_workspace" })
+      }
+    ),
+    /* @__PURE__ */ jsx(
+      ToolButton,
+      {
+        label: "Extensions",
+        action: "open-packages",
+        icon: "blocks",
+        onClick: () => drawer.open({ kind: "package_manager" })
+      }
+    )
+  ] });
+}
+function ToolButton(props) {
+  return /* @__PURE__ */ jsx(
+    "button",
+    {
+      type: "button",
+      className: "dash-tool-btn",
+      "data-action": props.action,
+      title: props.label,
+      "aria-label": props.label,
+      onClick: props.onClick,
+      children: /* @__PURE__ */ jsx(Icon, { name: props.icon, className: "" })
+    }
   );
-  sidebar.append(sidebarScroll, sidebarFooter);
-  const stage = document.createElement("main");
-  stage.className = "dash-stage";
-  const stageActions = document.createElement("div");
-  stageActions.className = "dash-stage-actions";
-  const tasksToggleBtn = document.createElement("button");
-  tasksToggleBtn.type = "button";
-  tasksToggleBtn.className = "dash-pill-btn";
-  tasksToggleBtn.dataset.action = "toggle-tasks-rail";
-  stageActions.appendChild(tasksToggleBtn);
-  stage.append(stageActions, chat);
-  const tasksDrawer = document.createElement("aside");
-  tasksDrawer.className = "dash-tasks-drawer";
-  tasksDrawer.appendChild(sessionsRail);
-  const tasksBotId = () => chat.mode === "dm" ? activeBotId : void 0;
-  const syncTasksDrawer = () => {
-    sessionsRail.botId = tasksBotId();
-    const bgTasks = store.getSessions({ projectId: activeProjectId, botId: tasksBotId() }).filter((s) => s.kind !== "chat");
-    const shouldShow = tasksPinnedOpen !== null ? tasksPinnedOpen : bgTasks.length > 0;
-    tasksDrawer.dataset.collapsed = String(!shouldShow);
-    tasksToggleBtn.dataset.active = String(shouldShow);
-    tasksToggleBtn.textContent = bgTasks.length > 0 ? `Tasks \xB7 ${bgTasks.length}` : "Tasks";
-  };
-  tasksToggleBtn.addEventListener("click", () => {
-    const currentlyCollapsed = tasksDrawer.dataset.collapsed === "true";
-    tasksPinnedOpen = currentlyCollapsed;
-    syncTasksDrawer();
-  });
-  shell.append(sidebar, stage, tasksDrawer);
-  container.replaceChildren(shell, drawerHost);
-  switcher.addEventListener("bs-project-create-request", (ev) => {
-    ev.preventDefault();
-    const dialog = drawer.openProjectCreator();
-    dialog.addEventListener("bs-project-created", (created) => {
-      const { projectId } = created.detail;
-      switcher.selectedProjectId = projectId;
-      switcher.dispatchEvent(
-        new CustomEvent("bs-project-select", { detail: { projectId } })
-      );
-    });
-  });
-  switcher.addEventListener("bs-project-select", (ev) => {
-    const detail = ev.detail;
-    activeProjectId = detail.projectId;
-    roster.projectId = activeProjectId;
-    chat.projectId = activeProjectId;
-    sessionsRail.projectId = activeProjectId;
-    syncTasksDrawer();
-    chat.focusInput();
-  });
-  roster.addEventListener("bs-group-select", (ev) => {
-    const detail = ev.detail;
-    chat.mode = "group";
-    chat.channelId = detail?.channelId ?? canonicalChannelId(PROJECT_WORKSPACE_TOPIC, activeProjectId);
-    syncTasksDrawer();
-    chat.focusInput();
-  });
-  roster.addEventListener("bs-bot-select", (ev) => {
-    const detail = ev.detail;
-    activeBotId = detail.botId;
-    chat.mode = "dm";
-    chat.botId = activeBotId;
-    syncTasksDrawer();
-    chat.focusInput();
-  });
-  roster.addEventListener("bs-bot-edit", (ev) => {
-    const detail = ev.detail;
-    activeBotId = detail.botId;
-    drawer.openBotEditor(detail.botId);
-  });
-  chat.addEventListener("bs-task-spawned", () => {
-    tasksPinnedOpen = true;
-    syncTasksDrawer();
-  });
-  sessionsRail.addEventListener("bs-session-select", (ev) => {
-    const detail = ev.detail;
-    drawer.openSessionInspector(detail.sessionId);
-  });
-  chat.addEventListener("bs-inspect-session", (ev) => {
-    const detail = ev.detail;
-    drawer.openSessionInspector(detail.sessionId);
-  });
-  window.addEventListener("keydown", (ev) => {
+}
+
+// useChatShortcuts.ts
+import { useEffect, useEffectEvent } from "skin://sdk/react.js";
+function useChatShortcuts(shortcuts) {
+  const onKeyDown = useEffectEvent((ev) => {
     if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
     if (ev.key === "0") {
       ev.preventDefault();
-      roster.groupActive = true;
-      chat.mode = "group";
-      chat.channelId = canonicalChannelId(PROJECT_WORKSPACE_TOPIC, activeProjectId);
-      syncTasksDrawer();
-      chat.focusInput();
+      shortcuts.onGroupChat();
       return;
     }
-    const idx = Number(ev.key) - 1;
-    if (idx >= 0 && idx < 9) {
-      const bots = store.getBots(activeProjectId);
-      const target = bots[idx];
-      if (target) {
-        ev.preventDefault();
-        activeBotId = target.id;
-        roster.selectedBotId = activeBotId;
-        chat.mode = "dm";
-        chat.botId = activeBotId;
-        syncTasksDrawer();
-        chat.focusInput();
+    const index = Number(ev.key) - 1;
+    if (index >= 0 && index < 9 && shortcuts.onBotChat(index)) ev.preventDefault();
+  });
+  useEffect(() => {
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+}
+
+// ClassicDashboard.tsx
+import { jsx as jsx2, jsxs as jsxs2 } from "skin://sdk/jsx-runtime.js";
+function ClassicDashboard() {
+  const world = useWorld();
+  const drawer = useDrawer2();
+  const [nodeId, setNodeId] = useState();
+  const [pickedProjectId, setPickedProjectId] = useState();
+  const [pickedBotId, setPickedBotId] = useState();
+  const [groupChat, setGroupChat] = useState(false);
+  const [tasksPinnedOpen, setTasksPinnedOpen] = useState(null);
+  const projectId = pickedProjectId ?? world.getProjects().at(0)?.id;
+  const bots = world.getBots(projectId);
+  const botId = bots.find((bot) => bot.id === pickedBotId)?.id ?? bots.at(0)?.id;
+  const openBotChat = (id) => {
+    setPickedBotId(id);
+    setGroupChat(false);
+  };
+  useChatShortcuts({
+    onGroupChat: () => setGroupChat(true),
+    onBotChat: (index) => {
+      const bot = world.getBots(projectId).at(index);
+      if (bot) openBotChat(bot.id);
+      return Boolean(bot);
+    }
+  });
+  const tasksBotId = groupChat ? void 0 : botId;
+  const taskCount = world.getSessions({ projectId, botId: tasksBotId }).filter((session) => session.kind !== "chat").length;
+  const tasksOpen = tasksPinnedOpen ?? taskCount > 0;
+  const inspectSession = (sessionId) => drawer.open({ kind: "session_inspector", sessionId });
+  return /* @__PURE__ */ jsxs2("div", { className: "dash-shell", children: [
+    /* @__PURE__ */ jsxs2("aside", { className: "dash-sidebar", children: [
+      /* @__PURE__ */ jsxs2("div", { className: "dash-sidebar-scroll", children: [
+        /* @__PURE__ */ jsx2(
+          NodeProjectSwitcher,
+          {
+            selectedNodeId: nodeId,
+            selectedProjectId: projectId,
+            onSelectNode: setNodeId,
+            onSelectProject: setPickedProjectId,
+            onCreateProject: () => drawer.open({ kind: "project_create", onCreated: setPickedProjectId })
+          }
+        ),
+        /* @__PURE__ */ jsx2(
+          BotRoster,
+          {
+            projectId,
+            selectedBotId: botId,
+            groupActive: groupChat,
+            onSelectBot: openBotChat,
+            onSelectGroup: () => setGroupChat(true),
+            onEditBot: (id) => drawer.open({ kind: "bot_editor", botId: id })
+          }
+        )
+      ] }),
+      /* @__PURE__ */ jsx2(SidebarFooter, { projectId })
+    ] }),
+    /* @__PURE__ */ jsxs2("main", { className: "dash-stage", children: [
+      /* @__PURE__ */ jsx2("div", { className: "dash-stage-actions", children: /* @__PURE__ */ jsx2(
+        "button",
+        {
+          type: "button",
+          className: "dash-pill-btn",
+          "data-action": "toggle-tasks-rail",
+          "data-active": tasksOpen,
+          onClick: () => setTasksPinnedOpen(!tasksOpen),
+          children: taskCount > 0 ? `Tasks \xB7 ${taskCount}` : "Tasks"
+        }
+      ) }),
+      /* @__PURE__ */ jsx2(
+        ChatPane,
+        {
+          mode: groupChat ? "group" : "dm",
+          projectId,
+          botId,
+          onTaskSpawned: () => setTasksPinnedOpen(true),
+          onInspectSession: inspectSession
+        }
+      )
+    ] }),
+    /* @__PURE__ */ jsx2("aside", { className: "dash-tasks-drawer", "data-collapsed": !tasksOpen, children: /* @__PURE__ */ jsx2(
+      ActiveSessionsRail,
+      {
+        projectId,
+        botId: tasksBotId,
+        onSelectSession: inspectSession
       }
-    }
-  });
-  store.subscribe(() => {
-    const projects = store.getProjects();
-    if (!activeProjectId && projects.length > 0) {
-      activeProjectId = projects[0].id;
-      switcher.selectedProjectId = activeProjectId;
-      roster.projectId = activeProjectId;
-      chat.projectId = activeProjectId;
-      sessionsRail.projectId = activeProjectId;
-    }
-    const bots = store.getBots(activeProjectId);
-    if (bots.length > 0 && !bots.some((b) => b.id === activeBotId)) {
-      activeBotId = bots[0].id;
-      roster.selectedBotId = activeBotId;
-      chat.botId = activeBotId;
-    }
-    syncTasksDrawer();
-  });
-  syncTasksDrawer();
-  if (opts?.autoConnect !== false) {
-    void store.connect().then(() => {
-      chat.focusInput();
-    });
-  }
-  return sdk;
+    ) })
+  ] });
 }
-if (typeof document !== "undefined") {
-  const root = document.getElementById("app");
-  if (root) {
-    mountClassicDashboard(root);
-  }
-}
-export {
-  mountClassicDashboard
-};
+
+// skin.tsx
+import { jsx as jsx3 } from "skin://sdk/jsx-runtime.js";
+var app = document.getElementById("app");
+if (app) mountSkin(app, /* @__PURE__ */ jsx3(ClassicDashboard, {}));

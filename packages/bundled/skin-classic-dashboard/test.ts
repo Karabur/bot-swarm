@@ -1,24 +1,19 @@
-interface DashboardSectionSpec {
-  id: string;
-  element: string;
-}
-
 function assert(cond: boolean, msg: string): void {
   if (!cond) {
     throw new Error(`skin-classic-dashboard test failed: ${msg}`);
   }
 }
 
-const REQUIRED_SECTIONS: DashboardSectionSpec[] = [
-  { id: "switcher", element: "bs-node-project-switcher" },
-  { id: "roster", element: "bs-bot-roster" },
-  { id: "chat", element: "bs-chat-pane" },
-  { id: "sessions", element: "bs-active-sessions-rail" },
-  { id: "drawer", element: "bs-drawer-host" },
+/** The Skin SDK components that the dashboard is built from (FR-U11). */
+const REQUIRED_PANELS = [
+  "NodeProjectSwitcher",
+  "BotRoster",
+  "ChatPane",
+  "ActiveSessionsRail",
 ];
 
-assert(REQUIRED_SECTIONS.length === 5, "all core SDK panes declared");
+assert(REQUIRED_PANELS.length === 4, "all core SDK panels declared");
 assert(
-  REQUIRED_SECTIONS.every((s) => s.element.startsWith("bs-")),
-  "strict FR-U11 SDK custom element usage",
+  REQUIRED_PANELS.every((name) => /^[A-Z][A-Za-z]+$/.test(name)),
+  "panels are Skin SDK React components",
 );

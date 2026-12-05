@@ -185,20 +185,18 @@ function computeWorldLayout(snapshot, selectedProjectId, mounts = [], width = 12
   return { width, height, projectId: activeProjectId, entities, projectiles };
 }
 var RpgWorldCanvas = class {
-  canvas;
-  layout;
-  panX = 0;
-  panY = 0;
-  zoom = 1;
-  phase = 0;
-  targetFps = 60;
-  rafId = null;
-  paused = false;
-  /** `prefers-reduced-motion`: draw still frames only (review-3 U22). */
-  reducedMotion = false;
-  /** Entity chosen with the keyboard; drawn with a focus ring. */
-  focusedId = null;
   constructor(canvas, initialLayout) {
+    this.panX = 0;
+    this.panY = 0;
+    this.zoom = 1;
+    this.phase = 0;
+    this.targetFps = 60;
+    this.rafId = null;
+    this.paused = false;
+    /** `prefers-reduced-motion`: draw still frames only (review-3 U22). */
+    this.reducedMotion = false;
+    /** Entity chosen with the keyboard; drawn with a focus ring. */
+    this.focusedId = null;
     this.canvas = canvas;
     this.layout = initialLayout;
   }
