@@ -24,6 +24,10 @@ export {
   NodeProjectSwitcher,
   type NodeProjectSwitcherProps,
 } from "./components/switcher/NodeProjectSwitcher.js";
+export {
+  ProjectCreateDialog,
+  type ProjectCreateDialogProps,
+} from "./components/project-create/ProjectCreateDialog.js";
 
 export { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 export { BsContextMountsManager } from "./components/context-mounts-manager.js";
