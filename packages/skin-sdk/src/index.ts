@@ -45,6 +45,10 @@ export {
   BotWorkspaceEditor,
   type BotWorkspaceEditorProps,
 } from "./components/bot-editor/BotWorkspaceEditor.js";
+export {
+  WorkflowDagView,
+  type WorkflowDagViewProps,
+} from "./components/dag/WorkflowDagView.js";
 
 export { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 export { BsContextMountsManager } from "./components/context-mounts-manager.js";
