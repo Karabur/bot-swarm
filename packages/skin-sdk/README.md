@@ -19,12 +19,15 @@ src/
   ipc.ts            SkinSdkClient: one typed method for each Core command.
   world-store.ts    WorldStore: the World Graph, kept current by deltas from Core.
   sdk-context.tsx   SkinProvider, useSkinClient(), useWorld().
+  mount.tsx         mountSkin(): renders a skin and connects it to Core.
+  drawer/           DrawerProvider, useDrawer() and the DrawerRequest type.
   hooks/            Hooks that more than one component uses.
   ui/               Small shared parts: Icon, Markdown, StatusDot.
+  styles/theme.css  The --bs-* tokens (light and dark).
   styles/base.css   Shared classes: bs-root, bs-panel, bs-btn, bs-input, ...
-  theme.css         The --bs-* tokens (light and dark).
   components/       One panel per file, or per folder when it has several parts.
-  utils/            Pure functions. No React, no DOM.
+  utils/            Pure functions and data. No React, no DOM.
+  vendor/           The entry points of the React copy that skins import.
 tests/
   harness.tsx       createTestSdk(), renderWithSdk() and small helpers.
   setup.ts          Runs before each test file: unmounts what a test rendered.
@@ -49,7 +52,7 @@ tests/
 1. Each component imports the CSS file next to it: `import "./BotRoster.css";`.
 2. The root element of a component has `className="bs-root bs-<name>"`. `bs-root` sets the font, the text color and `box-sizing`.
 3. Class names start with `bs-`. They are public: a skin can restyle a component by class. Each selector must be specific to its component, because all styles are in one global stylesheet. Do not write a bare element selector (`button { ... }`).
-4. Use the `--bs-*` tokens of `theme.css` for colors, fonts and radii.
+4. Use the `--bs-*` tokens of `styles/theme.css` for colors, fonts and radii.
 5. Use the `style` prop only for a value that is computed at run time.
 
 ## Rules for tests
@@ -58,6 +61,57 @@ tests/
 2. Use `createTestSdk()` and `renderWithSdk()` from `tests/harness.tsx`. Give answers to Core commands with `sdk.transport.onInvoke("<command>", handler)`, and read what was sent with `callsOf(sdk, "<command>")`.
 3. Find elements by their `data-*` attributes (`data-action`, `data-field`, `data-testid`) or by role. Do not find them by style classes.
 4. Wrap a World change in `act()`: `act(() => sdk.store.applyDelta(delta))`. Wait for async work with `waitFor()` or `findBy...()`.
+
+## How to write a skin
+
+A skin is a package in `packages/bundled/skin-<name>/` (or in the user's `packages/local/`). It is a web page that the desktop app serves at `skin://active/`.
+
+```text
+skin-<name>/
+  manifest.toml     Package id, window options and settings.
+  index.html        Loads skin://sdk/index.css, the skin's own CSS, and skin.js.
+  skin.tsx          The entry. It only mounts the root component.
+  <Name>.tsx        The root component. Tests import this file.
+  skin.js           Build output of skin.tsx. It is committed.
+```
+
+The entry:
+
+```tsx
+import { mountSkin } from "@bot-swarm/skin-sdk";
+import { MySkin } from "./MySkin.js";
+
+const app = document.getElementById("app");
+if (app) mountSkin(app, <MySkin />);
+```
+
+`mountSkin` gives the skin the SDK context and a drawer, and connects the World store to Core. In the root component:
+
+```tsx
+import { BotRoster, useDrawer, useWorld } from "@bot-swarm/skin-sdk";
+
+export function MySkin() {
+  const world = useWorld();
+  const drawer = useDrawer();
+  const projectId = world.getProjects().at(0)?.id;
+  return (
+    <BotRoster
+      projectId={projectId}
+      onSelectBot={(botId) => drawer.open({ kind: "bot_chat", botId, projectId })}
+      onEditBot={(botId) => drawer.open({ kind: "bot_editor", botId })}
+    />
+  );
+}
+```
+
+1. **Use the SDK panels.** Do not write a private chat, roster or editor in a skin. If a panel is missing, add it to the SDK.
+2. **Open a panel in the drawer with `useDrawer().open(request)`.** The request is data: `{ kind: "bot_chat", botId }`, `{ kind: "session_inspector", sessionId }`. `DrawerRequest` in `src/drawer/drawer-request.ts` lists each kind.
+3. **Keep the skin state in the root component** (the selected Project, the selected Bot) and pass it down as props.
+4. **Follow the component rules above** for the skin's own components: one component per file, hooks in `useX.ts`.
+5. **Run `npm run build:skins` after each change** and commit `skin.js`. A test fails when a committed `skin.js` is stale.
+6. **Test the root component** in `packages/skin-sdk/tests/skin-<name>.test.tsx` with `renderWithSdk()`.
+
+The build does not put React or the SDK into `skin.js`. It rewrites the imports of `@bot-swarm/skin-sdk`, `react` and `react/jsx-runtime` to `skin://sdk/` URLs, so the page holds one copy of each.
 
 ## Commands
 

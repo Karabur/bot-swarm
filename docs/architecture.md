@@ -164,7 +164,7 @@ credential = "{{BS_SECRET:linear_token}}"
 
 ### 3.1 Dogfooded Skin SDK & Typed Session Mapping (`FR-U11`, `FR-S1`)
 - **Every UI component in the Default Skin (Classic Dashboard) is built as part of the Shared Skin SDK (`skin://sdk`)**—including the `chat` pane, active `task` / `automation` rail, worktree diff/merge reviewer, Bot Workspace & Trigger Editor (`SOUL.md` / `AGENTS.md` / `bot.toml`), Project Context Manager, and Workflow Launcher.
-- Custom skins build their 2D/SVG/WebGL world over the **Semantic World Graph** (`NFR-S2` <1s hot-reload) and mount CSS-themeable Skin SDK drawers on demand:
+- Custom skins build their 2D/SVG/WebGL world over the **Semantic World Graph** (`NFR-S2` <1s hot-reload) and mount CSS-themeable Skin SDK drawers on demand. The SDK is a React component library ([`packages/skin-sdk/README.md`](../packages/skin-sdk/README.md)); a skin is a React app that calls `mountSkin()`:
 
 | Graph Primitive | Iron Man HUD | Classic Dashboard (Default Skin) | Software Factory | Sci-Fi Pipelines | Pixel-Art RPG Islands |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -316,7 +316,7 @@ Two of the pages decide what a Bot can reach beyond its own workspace. The desig
 | Subsystem | Primary Choice | Phase Introduced | Rationale |
 | :--- | :--- | :--- | :--- |
 | **Core Runtime & Triggers** | Rust + `tokio` + `rusqlite` + OS event hooks | Phase 1 (macOS) | Single codebase powering Desktop/Headless, typed sessions, cron timers, & OS hooks. |
-| **Desktop UI & Skin SDK** | **Tauri v2** (`wry` + `tao`) + Web Components / TS SDK | Phase 1 (macOS) | Native `WKWebView` (macOS) & `WebKitGTK` (Linux), `skin://` protocol, native tray. |
+| **Desktop UI & Skin SDK** | **Tauri v2** (`wry` + `tao`) + React 19 / TS SDK | Phase 1 (macOS) | Native `WKWebView` (macOS) & `WebKitGTK` (Linux), `skin://` protocol, native tray. |
 | **CLI Process Sandbox** | **`nono`** crate / CLI (fallback: separate OS user) | Phase 1 (macOS) | Kernel Seatbelt (macOS) & Landlock (Linux) scoping Bot/Project dirs & blocking `~/.ssh`/`~/.bot-swarm`. |
 | **Logic & Connectors** | **`rquickjs`** + WinterCG shim + Core MCP Server | Phase 1 (macOS) | <2 MB overhead, instant hot-reload, unified Workflows + Context & Trigger connectors. |
 | **Secrets & Redaction** | `keyring` + `aho-corasick` + Core Proxy / `ASKPASS` | Phase 1 (macOS) | Native macOS Keychain first; remote-unsealed vault on Linux; output scrubbing everywhere. |

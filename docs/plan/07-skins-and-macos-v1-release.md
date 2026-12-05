@@ -6,6 +6,8 @@
 
 ---
 
+> **Changed in December 2026:** the skins are now React apps on the React Skin SDK. `skin.ts` is `skin.tsx` (an entry that calls `mountSkin()`) plus a root component, and each `<bs-*>` element below is the React component of the same name. For the current rules, read [`packages/skin-sdk/README.md`](../../packages/skin-sdk/README.md).
+
 ## Task `T7.1`: Bundled Default Skin — `skin-classic-dashboard` (`packages/bundled/skin-classic-dashboard`)
 
 - **Depends On:** `T6.5`, `T6.6`, `T6.7`

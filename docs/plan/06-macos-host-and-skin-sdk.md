@@ -93,6 +93,8 @@
 
 ---
 
+> **Changed in December 2026:** the SDK is now a React 19 component library, not custom elements. Each `<bs-*>` element below is the React component of the same name (`<bs-chat-pane>` is `<ChatPane>`), `<bs-drawer-host>` is `useDrawer()`, and a skin starts with `mountSkin()`. The file lists below show the first build. For the current layout and rules, read [`packages/skin-sdk/README.md`](../../packages/skin-sdk/README.md).
+
 ## Task `T6.5`: `@bot-swarm/skin-sdk` Core Runtime, Reactive `WorldStore`, & Theme Tokens (`packages/skin-sdk`)
 
 - **Depends On:** `T6.1`

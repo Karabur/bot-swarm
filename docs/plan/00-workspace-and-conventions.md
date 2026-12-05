@@ -30,7 +30,7 @@ bot-swarm/
 │   ├── bs-headless/                   # Phase 8: WebView-free daemon binary — journald/syslog, CLI admin (`pair`, `status`, `unseal`), systemd unit generator
 │   └── bs-mobile/                     # Phase 9: Straightforward fixed-UI mobile remote client (no custom skins)
 └── packages/
-    ├── skin-sdk/                      # Phase 6: Shared TypeScript WorldStore + CSS-variable-themeable Web Components (`<bs-*>`)
+    ├── skin-sdk/                      # Phase 6: Shared TypeScript WorldStore + CSS-variable-themeable React components
     └── bundled/                       # Official Priority-3 bundled packages (copied/embedded into app bundle)
         ├── plugin-workflows/          # Phase 5: Built-in deterministic workflows package + test.js
         ├── skin-classic-dashboard/    # Phase 7: Default skin composed 100% from @bot-swarm/skin-sdk
@@ -73,7 +73,7 @@ Every task implementation **MUST** obey these invariants (automated tests in Pha
    - Always wrap child `stdout` and `stderr` readers in `bs_vault::SecretScrubber` **before** persisting to SQLite, emitting to World Graph, or returning to an LLM/CLI.
 5. **Unblocked `chat` Priority (`FR-S3`):** `SessionKind::Chat` uses a dedicated execution semaphore separate from `bot.max_concurrent_sessions` (which caps `SessionKind::Task` + `SessionKind::Automation`). Within a *single* `SessionId`, turns execute strictly one at a time in FIFO order (with live steer/cancel support).
 6. **Mandatory `PolicyGate` Interception (`SEC-U4`):** Every trigger fire, session start, subagent spawn, MCP tool call, context access, subprocess `exec`, group-chat post, and secret lease request **must** call `policy_gate.check(...)` before executing. In v1, `AllowAllPolicyGate` logs to `audit_logs` and returns `Allow`, keeping the seam 100% wired for `RES-1`.
-7. **Dogfooded Skin SDK (`FR-U11`):** `packages/bundled/skin-classic-dashboard` must not contain bespoke state/IPC/business logic—every widget it renders must live in `packages/skin-sdk` and be exported as a documented `<bs-*>` custom element + TypeScript controller.
+7. **Dogfooded Skin SDK (`FR-U11`):** `packages/bundled/skin-classic-dashboard` must not contain bespoke state/IPC/business logic—every widget it renders must live in `packages/skin-sdk` and be exported as a documented React component (see `packages/skin-sdk/README.md`).
 
 ---
 
