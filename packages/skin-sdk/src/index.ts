@@ -28,6 +28,10 @@ export {
   ProjectCreateDialog,
   type ProjectCreateDialogProps,
 } from "./components/project-create/ProjectCreateDialog.js";
+export {
+  PluginSettingsForm,
+  type PluginSettingsFormProps,
+} from "./components/plugin-settings/PluginSettingsForm.js";
 
 export { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 export { BsContextMountsManager } from "./components/context-mounts-manager.js";
