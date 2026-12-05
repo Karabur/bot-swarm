@@ -1,6 +1,6 @@
 import { build } from "esbuild";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -30,8 +30,6 @@ await build({
   jsx: "automatic",
   define: { "process.env.NODE_ENV": '"production"' },
 });
-
-copyFileSync(resolve(pkgRoot, "src/theme.css"), resolve(distDir, "theme.css"));
 
 const tscBin = resolve(pkgRoot, "../../node_modules/.bin/tsc");
 execFileSync(tscBin, ["-p", resolve(pkgRoot, "tsconfig.build.json")], {

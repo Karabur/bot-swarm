@@ -11,24 +11,16 @@
  *    must list every method and every argument key (optional ones included).
  * 2. Every `invoke("cmd", { ... })` in the trusted pages passes the same check.
  * 3. The SDK's result types declare every field of the real Rust results, and the Rust
- *    results carry every field the SDK requires. The components render the real results.
+ *    results carry every field the SDK requires. The component tests render the real
+ *    results (`hostResult()` in `harness.tsx`).
  *
  * After a host change: `BS_UPDATE_CONTRACT=1 cargo test -p bs-desktop --test ipc_contract`,
  * then `npm test`.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import hostCommandsJson from "../contract/host-commands.json";
 import responsesJson from "../contract/responses.json";
-import {
-  BsBotWorkspaceEditor,
-  BsCatalogLauncher,
-  BsPackageManager,
-  BsSessionInspector,
-  SkinSdkClient,
-  WorldStore,
-  registerAllSkinSdkElements,
-  setSkinIpcTransport,
-} from "../src/index.js";
+import { SkinSdkClient } from "../src/index.js";
 import type {
   BotListItem,
   BotManifest,
@@ -56,7 +48,7 @@ import type {
   WorktreeDiffResponse,
   WorktreeMergeResponse,
 } from "../src/index.js";
-import { MockIpcTransport, createSampleSnapshot } from "./mock-ipc.js";
+import { MockIpcTransport } from "./mock-ipc.js";
 
 interface HostArg {
   type: string;
@@ -668,127 +660,5 @@ describe("host results ↔ SDK result types", () => {
       }
     }
     expect(problems).toEqual([]);
-  });
-});
-
-describe("components render the real host results", () => {
-  let transport: MockIpcTransport;
-  let client: SkinSdkClient;
-  let store: WorldStore;
-  const fixture = <T>(cmd: string): T => structuredClone(RESPONSES[cmd]) as T;
-
-  beforeEach(() => {
-    document.body.innerHTML = "";
-    registerAllSkinSdkElements();
-    transport = new MockIpcTransport();
-    setSkinIpcTransport(transport);
-    client = new SkinSdkClient(transport);
-    store = new WorldStore(client);
-    store.loadSnapshot(createSampleSnapshot());
-  });
-
-  it("<bs-session-inspector> shows the diff and the merge / discard results", async () => {
-    const diff = fixture<WorktreeDiffResponse>("worktree_get_diff");
-    const merged = fixture<WorktreeMergeResponse>("worktree_merge");
-    const discarded = fixture<WorktreeMergeResponse>("worktree_discard");
-    transport.onInvoke("worktree_get_diff", () => diff);
-    transport.onInvoke("worktree_merge", () => merged);
-    transport.onInvoke("worktree_discard", () => discarded);
-    const inspector = new BsSessionInspector();
-    inspector.store = store;
-    inspector.client = client;
-    inspector.sessionId = "sess_task_1";
-    document.body.appendChild(inspector);
-    const q = (sel: string) => inspector.shadowRoot?.querySelector<HTMLElement>(sel) ?? null;
-
-    q('[data-action="load-diff"]')?.click();
-    await vi.waitFor(() => {
-      expect(q('[data-testid="worktree-diff"]')?.textContent).toBe(diff.unified_diff);
-    });
-    expect(q('[data-testid="worktree-changed-files"]')?.textContent).toContain(
-      diff.changed_files[0],
-    );
-
-    q('[data-action="merge-worktree"]')?.click();
-    q('[data-action="confirm-action"]')?.click();
-    await vi.waitFor(() => {
-      expect(q('[data-action-result="merge"]')?.textContent).toBe(merged.message);
-    });
-    expect(q('[data-action-result="merge"]')?.getAttribute("data-ok")).toBe("true");
-
-    q('[data-action="discard-worktree"]')?.click();
-    q('[data-action="confirm-action"]')?.click();
-    await vi.waitFor(() => {
-      expect(q('[data-action-result="discard"]')?.textContent).toBe(discarded.message);
-    });
-    expect(q('[data-action-result="discard"]')?.getAttribute("data-ok")).toBe("true");
-  });
-
-  it("<bs-bot-workspace-editor> loads and saves with the real shapes", async () => {
-    const ws = fixture<BotWorkspaceFiles>("bot_read_workspace");
-    const saved = fixture<BotSaveResult>("bot_save_workspace");
-    transport.onInvoke("bot_read_workspace", () => ws);
-    transport.onInvoke("bot_save_workspace", () => saved);
-    const editor = new BsBotWorkspaceEditor();
-    editor.store = store;
-    editor.client = client;
-    document.body.appendChild(editor);
-    editor.botId = ws.bot_id;
-    await vi.waitFor(() => {
-      const ta = editor.shadowRoot?.querySelector<HTMLTextAreaElement>(
-        '[data-editor-tab="soul"]',
-      );
-      expect(ta?.value).toBe(ws.soul_md);
-    });
-    editor.shadowRoot?.querySelector<HTMLButtonElement>('[data-tab="memory"]')?.click();
-    expect(editor.shadowRoot?.textContent).toContain(ws.recent_memories[0].file_name);
-
-    await editor.saveWorkspace();
-    const call = transport.calls.find((c) => c.cmd === "bot_save_workspace");
-    expect(call?.args?.bot_toml).toBe(ws.bot_toml);
-    expect(call?.args?.project_id).toBe(ws.project_id);
-    expect(editor.shadowRoot?.textContent).toContain(saved.sha256.slice(0, 12));
-  });
-
-  it("<bs-package-manager> offers Rollback from has_snapshots and reports the snapshot", async () => {
-    const rolled = fixture<PackageRollbackResult>("package_rollback");
-    transport.onInvoke("package_list_all", () => fixture("package_list_all"));
-    transport.onInvoke("package_rollback", () => rolled);
-    const pm = new BsPackageManager();
-    pm.store = store;
-    pm.client = client;
-    document.body.appendChild(pm);
-    await pm.loadPackages();
-    const btn = pm.shadowRoot?.querySelector<HTMLButtonElement>(
-      '[data-action="rollback-package"]',
-    );
-    expect(btn).toBeTruthy();
-    btn?.click();
-    await vi.waitFor(() => {
-      expect(pm.shadowRoot?.textContent).toContain(rolled.snapshot_id);
-    });
-  });
-
-  it("<bs-catalog-launcher> lists the host catalogs and shows the launched session", async () => {
-    const launched = fixture<CatalogLaunchResult>("catalog_launch");
-    transport.onInvoke("catalog_list", () => fixture("catalog_list"));
-    transport.onInvoke("catalog_launch", () => launched);
-    const launcher = new BsCatalogLauncher();
-    launcher.store = store;
-    launcher.client = client;
-    document.body.appendChild(launcher);
-    await launcher.loadCatalogs();
-    expect(launcher.shadowRoot?.querySelector('[data-catalog-id="workflows"]')).toBeTruthy();
-    const prompt = launcher.shadowRoot?.querySelector<HTMLTextAreaElement>(
-      'textarea[data-input="prompt"]',
-    );
-    if (prompt) {
-      prompt.value = "Review the branch";
-      prompt.dispatchEvent(new Event("input"));
-    }
-    await launcher.launch();
-    await vi.waitFor(() => {
-      expect(launcher.shadowRoot?.textContent).toContain(launched.session_id);
-    });
   });
 });

@@ -479,7 +479,7 @@ export interface CatalogWithItems {
   load_errors: CatalogLoadError[];
 }
 
-/** A catalog as `<bs-catalog-launcher>` uses it (see `normalizeCatalogEntries`). */
+/** A catalog as `<CatalogLauncher>` uses it (see `normalizeCatalogEntries`). */
 export interface CatalogListEntry {
   catalog: CatalogDescriptor;
   items: CatalogItem[];

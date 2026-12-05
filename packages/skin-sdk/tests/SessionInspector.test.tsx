@@ -1,8 +1,8 @@
 import { act, fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { SessionInspector } from "../src/components/inspector/SessionInspector.js";
-import type { SessionId } from "../src/types.js";
-import { createTestSdk, renderWithSdk, type TestSdk } from "./harness.js";
+import type { SessionId, WorktreeDiffResponse, WorktreeMergeResponse } from "../src/types.js";
+import { createTestSdk, hostResult, renderWithSdk, type TestSdk } from "./harness.js";
 
 /**
  * Renders the inspector and gives short helpers to query it, click in it and read IPC calls.
@@ -316,5 +316,36 @@ describe("<SessionInspector>", () => {
 
     act(() => sdk.store.loadSnapshot({ ...snapshot, sessions: [] }));
     expect(container.textContent).toBe('Session "sess_task_1" not found.');
+  });
+
+  it("shows the diff and the merge and discard results of the real host", async () => {
+    const sdk = createTestSdk();
+    const diff = hostResult<WorktreeDiffResponse>("worktree_get_diff");
+    const merged = hostResult<WorktreeMergeResponse>("worktree_merge");
+    const discarded = hostResult<WorktreeMergeResponse>("worktree_discard");
+    sdk.transport.onInvoke("worktree_get_diff", () => diff);
+    sdk.transport.onInvoke("worktree_merge", () => merged);
+    sdk.transport.onInvoke("worktree_discard", () => discarded);
+    const { q, click } = renderInspector(sdk);
+
+    click('[data-action="load-diff"]');
+    await waitFor(() => {
+      expect(q('[data-testid="worktree-diff"]')?.textContent).toBe(diff.unified_diff);
+    });
+    expect(q('[data-testid="worktree-changed-files"]')?.textContent).toContain(diff.changed_files[0]);
+
+    click('[data-action="merge-worktree"]');
+    click('[data-action="confirm-action"]');
+    await waitFor(() => {
+      expect(q('[data-action-result="merge"]')?.textContent).toBe(merged.message);
+    });
+    expect(q('[data-action-result="merge"]')?.getAttribute("data-ok")).toBe("true");
+
+    click('[data-action="discard-worktree"]');
+    click('[data-action="confirm-action"]');
+    await waitFor(() => {
+      expect(q('[data-action-result="discard"]')?.textContent).toBe(discarded.message);
+    });
+    expect(q('[data-action-result="discard"]')?.getAttribute("data-ok")).toBe("true");
   });
 });

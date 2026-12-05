@@ -2,7 +2,6 @@ import type {
   ActivityKind,
   BotId,
   ContextMountSpec,
-  FlowEdge,
   ProjectId,
   SessionId,
   SubagentId,

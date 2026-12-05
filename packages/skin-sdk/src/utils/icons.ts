@@ -12,7 +12,6 @@ import {
   X,
   Zap,
 } from "lucide";
-import { svgEl } from "./dom.js";
 
 /** The children of one icon: `[tag, attributes]` pairs on a 24 px grid. */
 export type IconNode = ReadonlyArray<
@@ -40,52 +39,6 @@ export const ICONS = {
 
 export type IconName = keyof typeof ICONS;
 
-function buildSvg(
-  node: IconNode,
-  attrs: Record<string, string | number>,
-  className: string | undefined,
-): SVGSVGElement {
-  const svg = svgEl(
-    "svg",
-    {
-      viewBox: "0 0 24 24",
-      width: "1em",
-      height: "1em",
-      "aria-hidden": "true",
-      focusable: "false",
-      ...attrs,
-    },
-    node.map(([tag, childAttrs]) => {
-      const defined: Record<string, string | number> = {};
-      for (const [name, value] of Object.entries(childAttrs)) {
-        if (value !== undefined) defined[name] = value;
-      }
-      return svgEl(tag as keyof SVGElementTagNameMap, defined);
-    }),
-  );
-  if (className) svg.setAttribute("class", className);
-  return svg;
-}
-
-/**
- * A Lucide outline icon as an inline `<svg>`. It is 1em square and uses `currentColor`, so
- * it takes the size and color of the text around it. Set `width` and `height` in CSS to
- * change the size.
- */
-export function icon(name: IconName, className = "bs-icon"): SVGSVGElement {
-  return buildSvg(
-    ICONS[name],
-    {
-      fill: "none",
-      stroke: "currentColor",
-      "stroke-width": 2,
-      "stroke-linecap": "round",
-      "stroke-linejoin": "round",
-    },
-    className,
-  );
-}
-
 /**
  * Provider logos, one color each (from LobeHub Icons, https://lobehub.com/icons, MIT
  * license). The marks belong to their owners. Use them only to name the provider.
@@ -104,13 +57,3 @@ export const PROVIDER_LOGOS: Record<string, { title: string; node: IconNode }> =
     node: [["path", { d: "M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" }]],
   },
 };
-
-/**
- * The provider's logo as an inline `<svg>` filled with `currentColor`. A provider with no
- * logo (an `api:*` endpoint, for example) gets the Lucide `plug` icon.
- */
-export function providerLogo(providerId: string, className?: string): SVGSVGElement {
-  const logo = PROVIDER_LOGOS[providerId];
-  if (!logo) return icon("plug", className);
-  return buildSvg(logo.node, { fill: "currentColor", "fill-rule": "evenodd" }, className);
-}

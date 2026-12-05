@@ -15,7 +15,7 @@
   "scripts": {
     "build": "npm run build --workspace=@bot-swarm/skin-sdk && npm run build:skins && npm run build --workspace=@bot-swarm/mobile",
     "build:skins": "node packages/skin-sdk/scripts/build-skins.mjs",
-    "typecheck": "tsc -b packages/skin-sdk && npm run typecheck --workspace=@bot-swarm/mobile",
+    "typecheck": "tsc -b packages/skin-sdk && tsc -p packages/bundled --noEmit && npm run typecheck --workspace=@bot-swarm/mobile",
     "test": "vitest run"
   },
   "devDependencies": {

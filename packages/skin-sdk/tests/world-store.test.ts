@@ -299,4 +299,18 @@ describe("WorldStore", () => {
     expect(ids("proj_beta")).toEqual(["bot_legacy", "bot_main", "bot_scoped"]);
     expect(store.getBots().map((b) => b.id)).toContain("bot_idle");
   });
+
+  it("replaces the World on a bs://world-resync snapshot (review-3 R21)", async () => {
+    const transport = new MockIpcTransport();
+    transport.onInvoke("world_get_snapshot", () => createSampleSnapshot());
+    const store = new WorldStore(new SkinSdkClient(transport));
+    await store.connect();
+    expect(store.getSessions().length).toBeGreaterThan(0);
+
+    const resync = createSampleSnapshot();
+    resync.sessions = [];
+    transport.emitEvent("bs://world-resync", resync);
+    expect(store.getSessions()).toEqual([]);
+    store.disconnect();
+  });
 });

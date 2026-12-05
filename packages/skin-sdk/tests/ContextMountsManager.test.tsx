@@ -1,9 +1,6 @@
 import { fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import {
-  ContextMountsManager,
-  type ContextMountsManagerProps,
-} from "../src/components/context-mounts/ContextMountsManager.js";
+import { ContextMountsManager } from "../src/components/context-mounts/ContextMountsManager.js";
 import { callsOf, createTestSdk, need, renderWithSdk, type TestSdk } from "./harness.js";
 
 const LINEAR_MOUNT = {

@@ -5,7 +5,16 @@ import {
   type BotWorkspaceEditorProps,
 } from "../src/components/bot-editor/BotWorkspaceEditor.js";
 import { MANIFEST_TRIGGERS, TOML_WITH_TRIGGERS } from "./bot-toml-fixture.js";
-import { callsOf, createTestSdk, need, renderWithSdk, type TestSdk } from "./harness.js";
+import type { BotSaveResult } from "../src/ipc.js";
+import type { BotWorkspaceFiles } from "../src/types.js";
+import {
+  callsOf,
+  createTestSdk,
+  hostResult,
+  need,
+  renderWithSdk,
+  type TestSdk,
+} from "./harness.js";
 
 /** A test SDK whose host has a workspace with two triggers for every Bot, and takes each save. */
 function workspaceSdk(): TestSdk {
@@ -391,5 +400,24 @@ describe("<BotWorkspaceEditor>", () => {
       expect(container.textContent).toContain("workspace missing");
     });
     expect(container.textContent).not.toContain("Loading workspace...");
+  });
+
+  it("loads and saves with the shapes of the real host", async () => {
+    const sdk = createTestSdk();
+    const ws = hostResult<BotWorkspaceFiles>("bot_read_workspace");
+    const saved = hostResult<BotSaveResult>("bot_save_workspace");
+    sdk.transport.onInvoke("bot_read_workspace", () => ws);
+    sdk.transport.onInvoke("bot_save_workspace", () => saved);
+    const { container } = renderWithSdk(<BotWorkspaceEditor botId={ws.bot_id} />, sdk);
+    await waitFor(() => expect(fileArea(container, "soul").value).toBe(ws.soul_md));
+
+    openTab(container, "memory");
+    expect(container.textContent).toContain(ws.recent_memories[0].file_name);
+
+    click(container, '[data-action="save-workspace"]');
+    await waitFor(() => expect(container.textContent).toContain(saved.sha256.slice(0, 12)));
+    const args = callsOf(sdk, "bot_save_workspace")[0];
+    expect(args?.bot_toml).toBe(ws.bot_toml);
+    expect(args?.project_id).toBe(ws.project_id);
   });
 });

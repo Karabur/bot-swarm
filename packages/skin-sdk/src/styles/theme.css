@@ -12,8 +12,7 @@
  * --bs-tint-rgb is the overlay color for hover and track fills (white on
  * dark, near-black on light).
  */
-:where(:root),
-:host {
+:where(:root) {
   color-scheme: light dark;
   --bs-bg: #f3f4f7;
   --bs-canvas: #fafbfc;
@@ -38,8 +37,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :where(:root:not([data-bs-theme="light"])),
-  :host {
+  :where(:root:not([data-bs-theme="light"])) {
     --bs-bg: #111318;
     --bs-canvas: #151820;
     --bs-surface: #1a1e28;

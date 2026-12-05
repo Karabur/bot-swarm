@@ -361,7 +361,7 @@ fn embedded_sdk_fallback(clean_rel: &Path) -> Option<(&'static str, &'static [u8
             "application/javascript; charset=utf-8",
             b"// Bot Swarm Skin SDK fallback stub (run `npm run build` in packages/skin-sdk)\nexport const SDK_FALLBACK_STUB = true;\n",
         )),
-        "theme.css" => Some((
+        "index.css" => Some((
             "text/css; charset=utf-8",
             b":root { --bs-bg: #0f1117; --bs-surface: #181b24; --bs-text: #eef1f7; --bs-accent: #4f8cff; }\n",
         )),
