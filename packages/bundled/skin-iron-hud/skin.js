@@ -1,4 +1,4 @@
-// packages/bundled/skin-iron-hud/skin.ts
+// skin.tsx
 import {
   BsDrawerHost,
   createSkinSdk

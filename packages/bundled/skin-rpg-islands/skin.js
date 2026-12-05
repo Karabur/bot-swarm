@@ -1,10 +1,10 @@
-// packages/bundled/skin-rpg-islands/skin.ts
+// skin.tsx
 import {
   BsDrawerHost,
   createSkinSdk
 } from "skin://sdk/index.js";
 
-// packages/bundled/skin-rpg-islands/world-canvas.ts
+// world-canvas.ts
 function activityToHeroPose(activity) {
   switch (activity) {
     case "reading":
@@ -358,7 +358,7 @@ var RpgWorldCanvas = class {
   }
 };
 
-// packages/bundled/skin-rpg-islands/skin.ts
+// skin.tsx
 function mountRpgIslands(container, opts) {
   const sdk = opts?.sdk ?? createSkinSdk();
   const { store, client, drawer } = sdk;

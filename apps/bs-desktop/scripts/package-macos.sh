@@ -58,24 +58,8 @@ cd "${REPO_ROOT}"
 echo "==> 1. Building @bot-swarm/skin-sdk"
 npm run build --workspace=@bot-swarm/skin-sdk
 
-echo "==> 2. Compiling bundled skin TypeScript entrypoints"
-ESBUILD_BIN="${REPO_ROOT}/node_modules/.bin/esbuild"
-if [[ ! -x "${ESBUILD_BIN}" ]]; then
-  echo "ERROR: esbuild binary not found at ${ESBUILD_BIN}" >&2
-  exit 1
-fi
-
-for skin in skin-classic-dashboard skin-iron-hud skin-rpg-islands; do
-  SKIN_DIR="${REPO_ROOT}/packages/bundled/${skin}"
-  "${ESBUILD_BIN}" "${SKIN_DIR}/skin.ts" \
-    --bundle \
-    --format=esm \
-    --target=es2022 \
-    --platform=browser \
-    --alias:@bot-swarm/skin-sdk=skin://sdk/index.js \
-    --external:skin://* \
-    --outfile="${SKIN_DIR}/skin.js"
-done
+echo "==> 2. Compiling bundled skin entrypoints"
+node "${REPO_ROOT}/packages/skin-sdk/scripts/build-skins.mjs"
 
 echo "==> 3. Building ${PROFILE} binary (cargo build ${CARGO_OFFLINE_ARGS[*]-} ${CARGO_PROFILE_ARGS[*]-} -p bs-desktop)"
 cargo build ${CARGO_OFFLINE_ARGS[@]+"${CARGO_OFFLINE_ARGS[@]}"} ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} -p bs-desktop

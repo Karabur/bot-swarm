@@ -13,11 +13,16 @@
     "apps/bs-mobile"
   ],
   "scripts": {
-    "build": "npm run build --workspace=@bot-swarm/skin-sdk && npm run build --workspace=@bot-swarm/mobile",
+    "build": "npm run build --workspace=@bot-swarm/skin-sdk && npm run build:skins && npm run build --workspace=@bot-swarm/mobile",
+    "build:skins": "node packages/skin-sdk/scripts/build-skins.mjs",
     "typecheck": "tsc -b packages/skin-sdk && npm run typecheck --workspace=@bot-swarm/mobile",
     "test": "vitest run"
   },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "esbuild": "^0.25.0",
     "happy-dom": "^21.0.4",
     "typescript": "^5.7.0",

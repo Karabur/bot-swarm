@@ -1,4 +1,4 @@
-// packages/bundled/skin-classic-dashboard/skin.ts
+// skin.tsx
 import {
   BsActiveSessionsRail,
   BsBotRoster,
