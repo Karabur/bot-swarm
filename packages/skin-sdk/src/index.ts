@@ -20,6 +20,10 @@ export { Icon, ProviderLogo } from "./ui/Icon.js";
 export { Markdown } from "./ui/Markdown.js";
 export { StatusDot } from "./ui/StatusDot.js";
 export { BotRoster, type BotRosterProps } from "./components/BotRoster.js";
+export {
+  NodeProjectSwitcher,
+  type NodeProjectSwitcherProps,
+} from "./components/switcher/NodeProjectSwitcher.js";
 
 export { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 export { BsContextMountsManager } from "./components/context-mounts-manager.js";
