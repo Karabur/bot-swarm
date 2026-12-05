@@ -3,6 +3,7 @@
 import { render, type RenderResult } from "@testing-library/react";
 import type { ReactNode } from "react";
 import responsesJson from "../contract/responses.json";
+import { DrawerProvider } from "../src/drawer/DrawerProvider.js";
 import { SkinSdkClient, setSkinIpcTransport } from "../src/ipc.js";
 import { SkinProvider } from "../src/sdk-context.js";
 import { WorldStore } from "../src/world-store.js";
@@ -25,14 +26,14 @@ export function createTestSdk(): TestSdk {
 }
 
 /**
- * Renders `ui` inside a `<SkinProvider>` that uses the test client and store. The result's
- * `rerender(ui)` keeps the provider.
+ * Renders `ui` the way `mountSkin` does: inside a `<SkinProvider>` that uses the test client
+ * and store, and a `<DrawerProvider>`. The result's `rerender(ui)` keeps both.
  */
 export function renderWithSdk(ui: ReactNode, sdk: TestSdk): RenderResult {
   return render(ui, {
     wrapper: ({ children }) => (
       <SkinProvider client={sdk.client} store={sdk.store}>
-        {children}
+        <DrawerProvider>{children}</DrawerProvider>
       </SkinProvider>
     ),
   });

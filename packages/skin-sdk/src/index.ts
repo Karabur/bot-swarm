@@ -14,6 +14,9 @@ export * from "./utils/errors.js";
 
 // React API. The custom elements below are being replaced by these components.
 export * from "./sdk-context.js";
+export { mountSkin, type MountSkinOptions, type SkinHandle } from "./mount.js";
+export { DrawerProvider, useDrawer, type DrawerApi } from "./drawer/DrawerProvider.js";
+export type { DrawerRequest } from "./drawer/drawer-request.js";
 export { useLoad, type LoadState } from "./hooks/useLoad.js";
 export { useDismiss } from "./hooks/useDismiss.js";
 export { Icon, ProviderLogo } from "./ui/Icon.js";
