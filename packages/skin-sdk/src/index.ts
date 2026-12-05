@@ -49,6 +49,10 @@ export {
   WorkflowDagView,
   type WorkflowDagViewProps,
 } from "./components/dag/WorkflowDagView.js";
+export {
+  SessionInspector,
+  type SessionInspectorProps,
+} from "./components/inspector/SessionInspector.js";
 
 export { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 export { BsContextMountsManager } from "./components/context-mounts-manager.js";
