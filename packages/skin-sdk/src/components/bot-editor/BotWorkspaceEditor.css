@@ -1,0 +1,27 @@
+.bs-bot-editor .bs-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--bs-border, #2c3344); padding-bottom: 8px; }
+.bs-bot-editor .bs-tab[data-active="true"] { border-color: var(--bs-accent, #5b8cff); color: var(--bs-accent, #5b8cff); }
+.bs-editor-area { min-height: 180px; }
+.bs-trigger-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 8px;
+  border: 1px solid var(--bs-border, #2c3344);
+  border-radius: 6px;
+  background: var(--bs-surface-elevated, #1f2430);
+}
+.bs-dirty-guard {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 8px;
+  border: 1px solid var(--bs-warning, #f5a623);
+  border-radius: 6px;
+}
+.bs-memory-item {
+  border: 1px solid var(--bs-border, #2c3344);
+  border-radius: 6px;
+  padding: 8px;
+  background: var(--bs-bg, #0f1117);
+}

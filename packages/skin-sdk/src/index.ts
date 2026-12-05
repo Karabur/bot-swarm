@@ -41,6 +41,10 @@ export {
   ContextMountsManager,
   type ContextMountsManagerProps,
 } from "./components/context-mounts/ContextMountsManager.js";
+export {
+  BotWorkspaceEditor,
+  type BotWorkspaceEditorProps,
+} from "./components/bot-editor/BotWorkspaceEditor.js";
 
 export { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 export { BsContextMountsManager } from "./components/context-mounts-manager.js";
