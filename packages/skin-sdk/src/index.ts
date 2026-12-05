@@ -1,3 +1,6 @@
+import "./theme.css";
+import "./styles/base.css";
+
 export * from "./types.js";
 export * from "./ipc.js";
 export * from "./world-store.js";
@@ -7,6 +10,14 @@ export * from "./utils/dom.js";
 export * from "./utils/icons.js";
 export * from "./utils/markdown.js";
 export * from "./utils/channels.js";
+export * from "./utils/errors.js";
+
+// React API. The custom elements below are being replaced by these components.
+export * from "./sdk-context.js";
+export { Icon, ProviderLogo } from "./ui/Icon.js";
+export { Markdown } from "./ui/Markdown.js";
+export { StatusDot } from "./ui/StatusDot.js";
+export { BotRoster, type BotRosterProps } from "./components/BotRoster.js";
 
 export { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 export { BsContextMountsManager } from "./components/context-mounts-manager.js";

@@ -65,6 +65,7 @@ export class WorldStore {
   private powerThrottle: PowerThrottleEvent = { target_fps: 60 };
   private generatedAtMs = 0;
   private listeners = new Set<() => void>();
+  private version = 0;
   private unsubs: Array<() => void> = [];
   private connected = false;
 
@@ -72,15 +73,22 @@ export class WorldStore {
     this.client = client ?? getDefaultSkinClient();
   }
 
-  /** Subscribes to any store state change. Returns an unsubscribe function. */
-  subscribe(listener: () => void): () => void {
+  /**
+   * Subscribes to any store state change. Returns an unsubscribe function. `subscribe` and
+   * `getVersion` are bound, so React's `useSyncExternalStore` can take them as they are.
+   */
+  subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
-  }
+  };
+
+  /** A number that grows with each state change. */
+  getVersion = (): number => this.version;
 
   private emit(): void {
+    this.version += 1;
     for (const listener of this.listeners) {
       listener();
     }
