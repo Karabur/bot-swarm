@@ -53,6 +53,10 @@ export {
   SessionInspector,
   type SessionInspectorProps,
 } from "./components/inspector/SessionInspector.js";
+export {
+  ActiveSessionsRail,
+  type ActiveSessionsRailProps,
+} from "./components/rail/ActiveSessionsRail.js";
 
 export { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 export { BsContextMountsManager } from "./components/context-mounts-manager.js";
