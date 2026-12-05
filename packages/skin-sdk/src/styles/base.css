@@ -195,7 +195,7 @@ h4.bs-md-h, h5.bs-md-h, h6.bs-md-h { font-size: 1em; }
 }
 .bs-md-table th { font-weight: 600; background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04); }
 /* Keyboard focus is always visible (review-3 U22). */
-.bs-root :focus-visible {
+:where(.bs-root) :focus-visible {
   outline: 2px solid var(--bs-accent, #5e8bff);
   outline-offset: 2px;
 }

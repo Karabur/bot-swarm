@@ -26,14 +26,15 @@ src/
   components/       One panel per file, or per folder when it has several parts.
   utils/            Pure functions. No React, no DOM.
 tests/
-  harness.tsx       createTestSdk() and renderWithSdk().
+  harness.tsx       createTestSdk(), renderWithSdk() and small helpers.
+  setup.ts          Runs before each test file: unmounts what a test rendered.
   mock-ipc.ts       MockIpcTransport and the sample World snapshot.
   <Name>.test.tsx   One test file for each component.
 ```
 
 ## Rules for a component
 
-1. **One function component per file.** The file has the name of the component: `BotRoster.tsx`. Export the component and its `<Name>Props` interface. Put a doc comment on each prop that is not obvious.
+1. **One function component per file.** The file has the name of the component: `BotRoster.tsx`. A hook file has the name of the hook: `useLoad.ts`. Every other file has a kebab-case name: `dag-layout.ts`. Export the component and its `<Name>Props` interface. Put a doc comment on each prop that is not obvious.
 2. **Keep files small.** When a component grows past about 200 lines, split it: sub-components, a hook for its state, pure helpers. Then put the files in a folder, `components/chat/`, with the main component in `ChatPane.tsx`.
 3. **Read the World with `useWorld()`.** The hook returns the store, and the component renders again after each World change. Call it in each component that reads the World; do not pass the store down as a prop.
 4. **Call Core with `useSkinClient()`.** Do not call `getDefaultSkinClient()` or `getDefaultWorldStore()` in a component.
@@ -54,7 +55,7 @@ tests/
 ## Rules for tests
 
 1. Each component has `tests/<Name>.test.tsx`.
-2. Use `createTestSdk()` and `renderWithSdk()` from `tests/harness.tsx`. Give answers to Core commands with `sdk.transport.onInvoke("<command>", handler)`.
+2. Use `createTestSdk()` and `renderWithSdk()` from `tests/harness.tsx`. Give answers to Core commands with `sdk.transport.onInvoke("<command>", handler)`, and read what was sent with `callsOf(sdk, "<command>")`.
 3. Find elements by their `data-*` attributes (`data-action`, `data-field`, `data-testid`) or by role. Do not find them by style classes.
 4. Wrap a World change in `act()`: `act(() => sdk.store.applyDelta(delta))`. Wait for async work with `waitFor()` or `findBy...()`.
 

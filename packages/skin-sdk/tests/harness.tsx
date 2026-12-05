@@ -2,6 +2,7 @@
 // render function that puts a component inside <SkinProvider>.
 import { render, type RenderResult } from "@testing-library/react";
 import type { ReactNode } from "react";
+import responsesJson from "../contract/responses.json";
 import { SkinSdkClient, setSkinIpcTransport } from "../src/ipc.js";
 import { SkinProvider } from "../src/sdk-context.js";
 import { WorldStore } from "../src/world-store.js";
@@ -23,11 +24,34 @@ export function createTestSdk(): TestSdk {
   return { transport, client, store };
 }
 
-/** Renders `ui` inside a `<SkinProvider>` that uses the test client and store. */
+/**
+ * Renders `ui` inside a `<SkinProvider>` that uses the test client and store. The result's
+ * `rerender(ui)` keeps the provider.
+ */
 export function renderWithSdk(ui: ReactNode, sdk: TestSdk): RenderResult {
-  return render(
-    <SkinProvider client={sdk.client} store={sdk.store}>
-      {ui}
-    </SkinProvider>,
-  );
+  return render(ui, {
+    wrapper: ({ children }) => (
+      <SkinProvider client={sdk.client} store={sdk.store}>
+        {children}
+      </SkinProvider>
+    ),
+  });
+}
+
+/** The arguments of each call of the Core command `cmd` so far. */
+export function callsOf(sdk: TestSdk, cmd: string): Array<Record<string, unknown> | undefined> {
+  return sdk.transport.calls.filter((c) => c.cmd === cmd).map((c) => c.args);
+}
+
+/** The element that matches `selector` under `root`. Throws when there is none. */
+export function need<T extends Element>(root: ParentNode, selector: string): T {
+  const found = root.querySelector<T>(selector);
+  if (!found) throw new Error(`missing ${selector}`);
+  return found;
+}
+
+/** A result of the real host for `cmd` (`contract/responses.json`, generated from the Rust code). */
+export function hostResult<T>(cmd: string): T {
+  const { responses } = responsesJson as unknown as { responses: Record<string, unknown> };
+  return structuredClone(responses[cmd]) as T;
 }

@@ -15,6 +15,7 @@ export * from "./utils/errors.js";
 // React API. The custom elements below are being replaced by these components.
 export * from "./sdk-context.js";
 export { useLoad, type LoadState } from "./hooks/useLoad.js";
+export { useDismiss } from "./hooks/useDismiss.js";
 export { Icon, ProviderLogo } from "./ui/Icon.js";
 export { Markdown } from "./ui/Markdown.js";
 export { StatusDot } from "./ui/StatusDot.js";
