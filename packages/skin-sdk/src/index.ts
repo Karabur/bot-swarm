@@ -37,6 +37,10 @@ export {
   CatalogLauncher,
   type CatalogLauncherProps,
 } from "./components/catalog/CatalogLauncher.js";
+export {
+  ContextMountsManager,
+  type ContextMountsManagerProps,
+} from "./components/context-mounts/ContextMountsManager.js";
 
 export { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 export { BsContextMountsManager } from "./components/context-mounts-manager.js";
