@@ -1,0 +1,109 @@
+import { useSkinClient, useWorld } from "../../sdk-context.js";
+import type { BotId, ChatMessage, SessionId } from "../../types.js";
+import { errorMessage } from "../../utils/errors.js";
+import { targetBotId } from "./chat-status.js";
+import type { ChatDelivery, ChatTarget } from "./conversation.js";
+import type { OpenConversation } from "./useConversation.js";
+
+export interface SendOptions {
+  /**
+   * How the message reaches a Bot that is working now. `steer`: the Bot stops its current
+   * reply and continues with the message as an instruction. `queue`: the Bot reads it after
+   * the current reply. The transcript shows it under the message.
+   */
+  delivery?: ChatDelivery;
+  /** The id of the failed message that this send replaces (Retry, review-3 U23). */
+  replaces?: string;
+}
+
+export interface TaskOptions {
+  /** The Bot that runs the Task. `null`: the Bot of the chat session the Task branches off. */
+  botId: BotId | null;
+  /** The Task title when the brief starts with an empty line. */
+  fallbackTitle: string;
+}
+
+export interface ChatActions {
+  /**
+   * Sends `body` to the open conversation. The message shows at once. Resolves to `false`
+   * when the host did not take it; the message then stays in the transcript as not sent.
+   */
+  send: (body: string, options?: SendOptions) => Promise<boolean>;
+  /** Starts a background Task with `brief` as its prompt, in its own worktree. */
+  spawnTask: (brief: string, options: TaskOptions) => Promise<void>;
+}
+
+/** Makes optimistic message ids unique within one millisecond. */
+let localMessageSeq = 0;
+
+function localMessage(body: string): ChatMessage {
+  const now = Date.now();
+  return {
+    msg_id: `local_${now}_${++localMessageSeq}`,
+    sender_kind: "user",
+    sender_id: "user",
+    sender_name: "You",
+    body,
+    created_at_ms: now,
+  };
+}
+
+/** What the user can do in the open conversation: send a message and start a Task. */
+export function useChatActions(
+  target: ChatTarget,
+  chat: OpenConversation,
+  onTaskSpawned?: (sessionId: SessionId) => void,
+): ChatActions {
+  const client = useSkinClient();
+  const world = useWorld();
+  // The answer of the host belongs to the conversation the request came from, even if the
+  // user switches Bot or Project before it arrives: every `dispatch` below names this `key`.
+  const { key, conversation, dispatch } = chat;
+  const project_id = target.projectId ?? null;
+
+  async function send(body: string, options: SendOptions = {}): Promise<boolean> {
+    const message = localMessage(body);
+    const localId = message.msg_id;
+    dispatch({ type: "sendStarted", key, message, ...options });
+    try {
+      if (options.delivery === "steer" && conversation.sessionId) {
+        await client.session_steer({ session_id: conversation.sessionId, instruction: body });
+        dispatch({ type: "sendSucceeded", key, localId });
+      } else if (target.mode === "group") {
+        const res = await client.group_chat_post({ channel_id: target.channelId, project_id, body });
+        dispatch({ type: "sendSucceeded", key, localId, storedId: res?.msg_id, historyStale: true });
+      } else {
+        const res = await client.chat_send_message({
+          bot_id: targetBotId(world, target) ?? "bot_main",
+          project_id,
+          session_id: conversation.sessionId ?? null,
+          body,
+        });
+        dispatch({ type: "sendSucceeded", key, localId, sessionId: res.session_id, reply: res.reply });
+      }
+      return true;
+    } catch (err) {
+      dispatch({ type: "sendFailed", key, localId, error: errorMessage(err) });
+      return false;
+    }
+  }
+
+  async function spawnTask(brief: string, options: TaskOptions): Promise<void> {
+    dispatch({ type: "errorSet", key, error: null });
+    try {
+      const res = await client.session_spawn_task({
+        bot_id: options.botId,
+        project_id,
+        origin_session_id: conversation.sessionId ?? null,
+        title: brief.split("\n")[0].slice(0, 64) || options.fallbackTitle,
+        distilled_brief: brief,
+        isolate_worktree: true,
+      });
+      onTaskSpawned?.(res.session_id);
+    } catch (err) {
+      dispatch({ type: "errorSet", key, error: errorMessage(err) });
+    }
+  }
+
+  return { send, spawnTask };
+}

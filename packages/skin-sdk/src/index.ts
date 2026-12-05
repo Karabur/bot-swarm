@@ -57,6 +57,7 @@ export {
   ActiveSessionsRail,
   type ActiveSessionsRailProps,
 } from "./components/rail/ActiveSessionsRail.js";
+export { ChatPane, type ChatPaneProps } from "./components/chat/ChatPane.js";
 
 export { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 export { BsContextMountsManager } from "./components/context-mounts-manager.js";

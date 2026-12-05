@@ -1,0 +1,158 @@
+.bs-composer-dock {
+  flex-shrink: 0;
+  padding: 8px 24px 18px;
+}
+.bs-composer-wrap {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bs-composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bs-surface, #1a1e28);
+  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.12));
+  border-radius: 12px;
+  padding: 10px 12px 8px;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.bs-composer-box:focus-within {
+  border-color: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.55);
+  box-shadow: 0 0 0 3px rgba(var(--bs-accent-rgb, 94, 139, 255), 0.12);
+}
+.bs-composer-input {
+  width: 100%;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--bs-text, #eceff4);
+  font-family: var(--bs-font-sans, sans-serif);
+  font-size: 13.5px;
+  line-height: 1.45;
+  resize: none;
+  min-height: 22px;
+  max-height: 150px;
+  padding: 0;
+}
+.bs-composer-input::placeholder {
+  color: var(--bs-text-muted, #8b95a7);
+}
+.bs-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.bs-composer-hints {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+/* In a narrow pane the hint shortens; the buttons keep their size. */
+.bs-composer-hints > .bs-muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The key hint of a direct chat: smaller than other muted text. */
+.bs-composer-hints > .bs-composer-hint {
+  font-size: 11px;
+}
+.bs-mention-pill {
+  appearance: none;
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04);
+  border: 1px solid transparent;
+  color: var(--bs-text-muted, #8b95a7);
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.bs-mention-pill:hover {
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.08);
+  color: var(--bs-text, #eceff4);
+}
+.bs-composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 100%;
+}
+.bs-task-shortcut-btn {
+  appearance: none;
+  background: transparent;
+  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  color: var(--bs-text-muted, #8b95a7);
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  font-family: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+.bs-task-shortcut-btn:hover {
+  color: var(--bs-text, #eceff4);
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.05);
+  border-color: var(--bs-border-strong, rgba(255, 255, 255, 0.16));
+}
+.bs-send-btn {
+  appearance: none;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: none;
+  background: var(--bs-accent, #5e8bff);
+  color: #fff;
+  font-size: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: opacity 120ms ease, transform 80ms ease;
+}
+.bs-send-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.bs-autocomplete {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.14));
+  background: var(--bs-surface-elevated, #212633);
+}
+/* Queue / Steer choice while the Bot is working. */
+.bs-delivery-toggle {
+  display: inline-flex;
+  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  border-radius: 999px;
+  padding: 2px;
+  gap: 2px;
+}
+.bs-delivery-toggle button {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--bs-text-muted, #8b95a7);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.bs-delivery-toggle button[aria-pressed="true"] {
+  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.18);
+  color: var(--bs-text, #eceff4);
+}

@@ -1,0 +1,225 @@
+.bs-chat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* The bottom padding keeps room for the action row of the last message. */
+  padding: 20px 24px 28px;
+  display: flex;
+  flex-direction: column;
+}
+.bs-chat-column {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  flex: 1;
+}
+.bs-empty-stage {
+  margin: auto 0;
+  padding: 28px 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 14px;
+}
+.bs-empty-monogram {
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.14);
+  border: 1px solid rgba(var(--bs-accent-rgb, 94, 139, 255), 0.28);
+  color: var(--bs-accent, #5e8bff);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 15px;
+}
+.bs-empty-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--bs-text, #eceff4);
+  margin: 0;
+}
+.bs-empty-sub {
+  font-size: 12.5px;
+  color: var(--bs-text-muted, #8b95a7);
+  max-width: 420px;
+  margin: -6px 0 0;
+}
+.bs-starter-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.bs-starter-chip {
+  appearance: none;
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.035);
+  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  color: var(--bs-text, #eceff4);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.bs-starter-chip:hover {
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.07);
+  border-color: var(--bs-border-strong, rgba(255, 255, 255, 0.16));
+}
+.bs-msg {
+  position: relative;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  transition: background 120ms ease;
+}
+.bs-msg:hover {
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.025);
+}
+.bs-msg[data-sender-kind="user"] {
+  align-self: flex-end;
+  max-width: 85%;
+  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.13);
+  border-color: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.24);
+}
+.bs-msg[data-failed="true"] {
+  border-color: var(--bs-danger, #f05a5a);
+}
+.bs-msg-failed {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--bs-danger, #f05a5a);
+}
+.bs-msg-head {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 3px;
+}
+.bs-msg-author {
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--bs-text, #eceff4);
+}
+.bs-msg[data-sender-kind="user"] .bs-msg-head {
+  display: none;
+}
+.bs-msg-body {
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+/* Right-click menu of a message (Spin off as Task, Copy). Placed against the pane. */
+.bs-msg-menu {
+  position: absolute;
+  z-index: 20;
+  min-width: 170px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bs-surface-elevated, #212633);
+  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.14));
+  border-radius: 8px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32), 0 2px 6px rgba(0, 0, 0, 0.18);
+}
+.bs-msg-menu-item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--bs-text, #eceff4);
+  font-family: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.bs-msg-menu-item:hover,
+.bs-msg-menu-item:focus-visible {
+  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.16);
+  outline: none;
+}
+.bs-msg-delivery {
+  margin-top: 4px;
+  font-size: 10.5px;
+  text-align: right;
+  color: var(--bs-text-muted, #8b95a7);
+}
+/* "Bot is working" row below the last message. */
+.bs-working {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 14px;
+  font-size: 12px;
+  color: var(--bs-text-muted, #8b95a7);
+}
+.bs-working-dots {
+  display: inline-flex;
+  gap: 3px;
+}
+.bs-working-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--bs-accent, #5e8bff);
+  animation: bs-working-bounce 1.2s infinite ease-in-out;
+}
+.bs-working-dots span:nth-child(2) { animation-delay: 0.15s; }
+.bs-working-dots span:nth-child(3) { animation-delay: 0.3s; }
+@keyframes bs-working-bounce {
+  0%, 80%, 100% { opacity: 0.3; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-3px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bs-working-dots span { animation: none; opacity: 0.7; }
+}
+.bs-ghost-action {
+  background: var(--bs-surface, #1a1e28);
+  white-space: nowrap;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+.bs-msg-actions .bs-ghost-action:hover {
+  background: var(--bs-surface-elevated, #212633);
+}
+.bs-ghost-action {
+  appearance: none;
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.05);
+  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  color: var(--bs-text-muted, #8b95a7);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.bs-ghost-action:hover {
+  color: var(--bs-text, #eceff4);
+  border-color: var(--bs-border-strong, rgba(255, 255, 255, 0.16));
+}
+.bs-callback-card {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.03);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
