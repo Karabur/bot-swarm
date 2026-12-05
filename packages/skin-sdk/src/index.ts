@@ -32,6 +32,7 @@ export {
   PluginSettingsForm,
   type PluginSettingsFormProps,
 } from "./components/plugin-settings/PluginSettingsForm.js";
+export { PackageManager } from "./components/packages/PackageManager.js";
 
 export { BsNodeProjectSwitcher } from "./components/node-project-switcher.js";
 export { BsContextMountsManager } from "./components/context-mounts-manager.js";

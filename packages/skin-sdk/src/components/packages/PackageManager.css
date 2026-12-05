@@ -1,0 +1,16 @@
+.bs-pkg-card {
+  padding: 10px;
+  border-radius: calc(var(--bs-radius, 8px) - 2px);
+  border: 1px solid var(--bs-border, #2c3344);
+  background: var(--bs-surface-elevated, #1f2430);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bs-pr-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--bs-border, #2c3344);
+}
