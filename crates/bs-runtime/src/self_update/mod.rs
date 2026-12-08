@@ -64,6 +64,9 @@ const SHOWN_LOG_CHARS: usize = 6000;
 const MAX_LISTED_COMMITS: &str = "200";
 /// File in the work area that names the request the area belongs to.
 const WORK_OWNER_FILE: &str = "request-id";
+/// Start of the message of a build that Core could not prepare.
+const SETUP_FAILURE_PREFIX: &str =
+    "Core could not prepare the build. This is not a fault of the commit:";
 /// File in the build area that holds the [`RestartPlan`] until the next start confirms it.
 const ACTIVATION_FILE: &str = "activation.json";
 
@@ -89,6 +92,18 @@ pub struct RequestInput {
     pub worktree: PathBuf,
     pub branch: Option<String>,
     pub summary: String,
+}
+
+/// What a new request is made from: who asks, and the commit to build.
+struct Seed {
+    session_id: SessionId,
+    origin_session_id: Option<String>,
+    bot_id: Option<String>,
+    project_id: Option<String>,
+    repo_root: PathBuf,
+    branch: Option<String>,
+    summary: String,
+    commit: String,
 }
 
 /// A request as the approval window shows it.
@@ -243,7 +258,7 @@ impl SelfUpdateService {
             .list()
             .into_iter()
             .rev()
-            .find(|request| request.session_id.as_deref() == Some(session.as_str()))
+            .find(|request| request.belongs_to(session))
     }
 
     /// The requests that wait for the user's decision, oldest first.
@@ -306,11 +321,8 @@ impl SelfUpdateService {
         }
     }
 
-    /// Accepts a Bot's request and starts the build. Returns as soon as the build has started.
-    pub async fn request(
-        self: &Arc<Self>,
-        input: RequestInput,
-    ) -> Result<UpdateRequest, SelfUpdateError> {
+    /// The build environment and the install of this app, or why self-update cannot run.
+    fn ready(&self) -> Result<(BuildEnv, HostInstall), SelfUpdateError> {
         let env = match &self.env {
             Ok(env) => env.clone(),
             Err(reason) => return refuse(format!("Self-update cannot run here: {reason}.")),
@@ -321,15 +333,15 @@ impl SelfUpdateService {
                  This app does not run from one.",
             );
         };
-        let summary: String = input
-            .summary
-            .trim()
-            .chars()
-            .take(MAX_SUMMARY_CHARS)
-            .collect();
-        if summary.is_empty() {
-            return refuse("Give a short `summary` of what the change does.");
-        }
+        Ok((env, host))
+    }
+
+    /// Accepts a Bot's request and starts the build. Returns as soon as the build has started.
+    pub async fn request(
+        self: &Arc<Self>,
+        input: RequestInput,
+    ) -> Result<UpdateRequest, SelfUpdateError> {
+        self.ready()?;
         if !input.worktree.join(pipeline::PACKAGE_SCRIPT).is_file() {
             return refuse("This session's worktree is not a checkout of Bot Swarm.");
         }
@@ -349,6 +361,97 @@ impl SelfUpdateService {
         if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return refuse("Could not read the commit of the worktree.");
         }
+        self.start(Seed {
+            session_id: input.session_id,
+            origin_session_id: input.origin_session_id.map(|s| s.as_str().to_owned()),
+            bot_id: input.bot_id,
+            project_id: input.project_id,
+            repo_root: input.repo_root,
+            branch: input.branch,
+            summary: input.summary,
+            commit,
+        })
+        .await
+    }
+
+    /// Builds the commit of an earlier request again, for the session that made the request
+    /// or for the session that started its task. No worktree is needed: the commit is in the
+    /// repository, and Core recorded its ID.
+    ///
+    /// This is for a build that failed for a reason outside the commit (a broken toolchain on
+    /// the machine), after the task that made the commit ended.
+    pub async fn retry(
+        self: &Arc<Self>,
+        earlier: &str,
+        session: &SessionId,
+        summary: Option<String>,
+    ) -> Result<UpdateRequest, SelfUpdateError> {
+        self.ready()?;
+        let Some(old) = self.get(earlier).filter(|old| old.belongs_to(session)) else {
+            return refuse(format!(
+                "No self-update request `{earlier}` of this session or of its tasks was found."
+            ));
+        };
+        match old.status {
+            UpdateStatus::BuildFailed | UpdateStatus::Failed | UpdateStatus::Superseded => {}
+            UpdateStatus::Building | UpdateStatus::PendingApproval | UpdateStatus::Installing => {
+                return refuse(format!(
+                    "Request `{earlier}` is still open. Read it with `{TOOL_SELF_UPDATE_STATUS}`."
+                ));
+            }
+            UpdateStatus::Installed | UpdateStatus::Active => {
+                return refuse(format!("Request `{earlier}` is installed already."));
+            }
+            UpdateStatus::Rejected => {
+                return refuse(
+                    "The user rejected this commit. Change the code in a task, commit, and ask \
+                     from that task.",
+                );
+            }
+            UpdateStatus::RolledBack => {
+                return refuse(
+                    "The build of this commit did not start. Find the cause, fix it in a \
+                     task, commit, and ask from that task.",
+                );
+            }
+        }
+        let rev = format!("{}^{{commit}}", old.commit);
+        if pipeline::git(&old.repo_root, &["cat-file", "-e", rev.as_str()])
+            .await
+            .is_err()
+        {
+            return refuse(format!(
+                "Commit {} is not in the repository any more. Make the change again in a task.",
+                &old.commit[..old.commit.len().min(12)]
+            ));
+        }
+        // The task's request goes back to the session that started the task.
+        let own = old.session_id.as_deref() == Some(session.as_str());
+        self.start(Seed {
+            session_id: session.clone(),
+            origin_session_id: if own { old.origin_session_id } else { None },
+            bot_id: old.bot_id,
+            project_id: old.project_id,
+            repo_root: old.repo_root,
+            branch: old.branch,
+            summary: summary.unwrap_or(old.summary),
+            commit: old.commit,
+        })
+        .await
+    }
+
+    /// Records a request for `seed.commit` and starts its build.
+    async fn start(self: &Arc<Self>, seed: Seed) -> Result<UpdateRequest, SelfUpdateError> {
+        let (env, host) = self.ready()?;
+        let summary: String = seed
+            .summary
+            .trim()
+            .chars()
+            .take(MAX_SUMMARY_CHARS)
+            .collect();
+        if summary.is_empty() {
+            return refuse("Give a short `summary` of what the change does.");
+        }
 
         let id = store::new_request_id();
         let guard = self.take_busy(&id)?;
@@ -361,13 +464,13 @@ impl SelfUpdateService {
             updated_at_ms: now,
             status: UpdateStatus::Building,
             summary,
-            session_id: Some(input.session_id.as_str().to_owned()),
-            origin_session_id: input.origin_session_id.map(|s| s.as_str().to_owned()),
-            bot_id: input.bot_id,
-            project_id: input.project_id,
-            repo_root: input.repo_root,
-            branch: input.branch,
-            commit,
+            session_id: Some(seed.session_id.as_str().to_owned()),
+            origin_session_id: seed.origin_session_id,
+            bot_id: seed.bot_id,
+            project_id: seed.project_id,
+            repo_root: seed.repo_root,
+            branch: seed.branch,
+            commit: seed.commit,
             base_build_id: Some(host.running_build_id.clone()),
             base_commit: None,
             build_id: None,
@@ -457,7 +560,10 @@ impl SelfUpdateService {
                     true
                 }),
                 Err(err) => {
-                    let message = err.to_string();
+                    let message = match err {
+                        BuildError::Setup(reason) => format!("{SETUP_FAILURE_PREFIX} {reason}"),
+                        step => step.to_string(),
+                    };
                     self.store.update(id, |request| {
                         request.status = UpdateStatus::BuildFailed;
                         request.message = Some(message);
@@ -817,8 +923,11 @@ impl SelfUpdateService {
             ),
             UpdateStatus::BuildFailed => (
                 8000,
-                "Read log_tail, fix the commit on your branch, commit, and call \
-                 self_update.request again.",
+                "Read message and log_tail. If the commit is at fault, fix it on your branch, \
+                 commit, and call self_update.request again. If the machine is at fault (a \
+                 program of the toolchain is missing or broken), you cannot fix it: tell the \
+                 user what to repair. After the repair, call self_update.request with \
+                 retry_request_id; this works from the chat too, after the task ended.",
             ),
             UpdateStatus::PendingApproval => (
                 0,

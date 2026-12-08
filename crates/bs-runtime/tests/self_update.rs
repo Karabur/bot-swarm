@@ -63,7 +63,8 @@ impl SandboxRunner for DirectRunner {
 }
 
 /// A packaging script with the interface of the real one. It fails when the commit has a file
-/// `FAIL_BUILD`.
+/// `FAIL_BUILD` (the commit is at fault), or when the build home has a file `FAIL_MACHINE` (the
+/// machine is at fault; the build home is a copy of the trusted build area).
 const PACKAGE_SCRIPT: &str = r#"#!/bin/bash
 set -euo pipefail
 OUT=""; BUILD=""
@@ -96,6 +97,10 @@ fi
 if [[ -f FAIL_BUILD ]]; then
   echo "error[E0000]: the fixture build fails on purpose" >&2
   exit 1
+fi
+if [[ -f "${HOME}/FAIL_MACHINE" ]]; then
+  echo "dyld: Library not loaded: the fixture machine is broken" >&2
+  exit 134
 fi
 mkdir -p "${OUT}/Bot Swarm.app/Contents/MacOS"
 printf '%s' "${BUILD}" > "${OUT}/Bot Swarm.app/Contents/MacOS/bot-swarm"
@@ -602,9 +607,9 @@ async fn a_failed_build_is_reported_with_its_log_and_can_be_fixed() -> Result<()
     assert!(view["log_tail"]
         .as_str()
         .is_some_and(|log| log.contains("the fixture build fails on purpose")));
-    assert!(view["next"]
-        .as_str()
-        .is_some_and(|next| next.contains("fix the commit")));
+    assert!(view["next"].as_str().is_some_and(
+        |next| next.contains("fix it on your branch") && next.contains("retry_request_id")
+    ));
     assert!(service.pending().is_empty());
     assert!(
         !fx.build_area().join("work").exists(),
@@ -626,6 +631,80 @@ async fn a_failed_build_is_reported_with_its_log_and_can_be_fixed() -> Result<()
         "{:?}",
         again.message
     );
+    Ok(())
+}
+
+/// A build can fail for a reason outside the commit, for example a broken program of the
+/// toolchain. After the repair, the chat that started the task asks for the same commit again.
+/// The task ended and its worktree is gone: Core recorded the commit, and needs nothing else.
+#[tokio::test]
+async fn a_build_that_the_machine_broke_is_built_again_from_the_chat() -> Result<()> {
+    let fx = Fixture::new().await?;
+    let service = fx.service(Some(&fx.running_build))?;
+    let commit = fx.commit(&[("docs/note.md", "note\n")], "docs: note")?;
+    let broken_machine = fx.build_area().join("trusted/home/FAIL_MACHINE");
+    write(&broken_machine, "x\n")?;
+
+    let request = service
+        .request(fx.input("Adds a note."))
+        .await
+        .map_err(|e| anyhow!(e))?;
+    let failed = built(&service, &request).await?;
+    assert_eq!(failed.status, UpdateStatus::BuildFailed);
+
+    // The chat reads the request of its task without a request ID.
+    let chat = SessionId::new("sess_chat");
+    assert_eq!(
+        service.latest_for_session(&chat).map(|request| request.id),
+        Some(failed.id.clone())
+    );
+    // A session that has nothing to do with the request cannot build it again.
+    let other = SessionId::new("sess_other");
+    assert!(service.latest_for_session(&other).is_none());
+    let foreign = service.retry(&failed.id, &other, None).await;
+    assert!(foreign.is_err_and(|e| e.0.contains("was found")));
+    let unknown = service.retry("sup_nothing", &chat, None).await;
+    assert!(unknown.is_err_and(|e| e.0.contains("was found")));
+
+    // The user repairs the machine. The task ended and its worktree is removed.
+    std::fs::remove_file(&broken_machine)?;
+    let worktree = fx.worktree.to_string_lossy().into_owned();
+    git(&fx.repo, &["worktree", "remove", "--force", &worktree])?;
+
+    let again = service
+        .retry(&failed.id, &chat, None)
+        .await
+        .map_err(|e| anyhow!(e))?;
+    assert_ne!(again.id, failed.id);
+    assert_eq!(again.commit, commit);
+    assert_eq!(again.summary, "Adds a note.");
+    assert_eq!(again.branch.as_deref(), Some("bs/main/task"));
+    assert_eq!(again.session_id.as_deref(), Some("sess_chat"));
+    assert_eq!(again.origin_session_id, None);
+    let again = built(&service, &again).await?;
+    assert_eq!(
+        again.status,
+        UpdateStatus::PendingApproval,
+        "{:?}",
+        again.message
+    );
+
+    // A request that is open is not built again, and neither is a commit the user rejected.
+    let open = service.retry(&again.id, &chat, None).await;
+    assert!(open.is_err_and(|e| e.0.contains("still open")));
+    service
+        .reject(&again.id, Some("not now"))
+        .await
+        .map_err(|e| anyhow!(e))?;
+    let rejected = service.retry(&again.id, &chat, None).await;
+    assert!(rejected.is_err_and(|e| e.0.contains("rejected")));
+
+    // A commit that is gone from the repository cannot be built.
+    git(&fx.repo, &["branch", "-D", "bs/main/task"])?;
+    git(&fx.repo, &["reflog", "expire", "--expire=now", "--all"])?;
+    git(&fx.repo, &["gc", "--quiet", "--prune=now"])?;
+    let gone = service.retry(&failed.id, &chat, None).await;
+    assert!(gone.is_err_and(|e| e.0.contains("not in the repository")));
     Ok(())
 }
 
@@ -918,12 +997,35 @@ async fn the_tools_exist_only_with_the_extension_and_a_request_needs_a_task_work
         .as_str()
         .is_some_and(|next| next.contains("End your turn")));
     let from_origin = call(
-        chat_bot,
+        chat_bot.clone(),
         "self_update.status",
         serde_json::json!({ "request_id": id }),
     )
     .await?;
     assert!(!from_origin.is_error);
+    // Without an ID, the chat gets the newest request of its tasks.
+    let newest = call(
+        chat_bot.clone(),
+        "self_update.status",
+        serde_json::json!({}),
+    )
+    .await?;
+    assert!(!newest.is_error, "{}", text_of(&newest));
+    let newest: serde_json::Value = serde_json::from_str(&text_of(&newest))?;
+    assert_eq!(newest["request_id"], id.as_str());
+    // A retry goes through the same tool. This request is open, so Core refuses it.
+    let retry = call(
+        chat_bot,
+        "self_update.request",
+        serde_json::json!({ "retry_request_id": id }),
+    )
+    .await?;
+    assert!(retry.is_error);
+    assert!(
+        text_of(&retry).contains("still open"),
+        "{}",
+        text_of(&retry)
+    );
 
     // Another session cannot read it, and no session can decide.
     let other = principal("sess_other", SessionKind::Chat);

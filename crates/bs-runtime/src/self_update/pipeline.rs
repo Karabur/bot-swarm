@@ -386,8 +386,71 @@ fn real_dir(binary: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Longest time for one `--version` probe of a host program.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Every executable named `name` in `search`, in order.
+fn candidates(name: &str, search: &[PathBuf]) -> Vec<PathBuf> {
+    search
+        .iter()
+        .filter_map(|dir| find_executable(name, std::slice::from_ref(dir)))
+        .collect()
+}
+
+/// Runs `<binary> --version` with an empty environment. `Err` holds why it does not run.
+///
+/// A host can have more than one copy of a program, and a copy can be broken (for example a
+/// Homebrew `node` after one of its libraries was upgraded). The probe runs a program of the
+/// host from the fixed search path, never a file of the commit.
+async fn probe(binary: &Path) -> Result<(), String> {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .arg("--version")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir("/")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(PROBE_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) => return Err(format!("it does not start: {err}")),
+        Err(_) => return Err("`--version` did not return".to_owned()),
+    };
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let first = stderr.lines().find(|line| !line.trim().is_empty());
+    Err(match first {
+        Some(line) => format!("{} ({})", line.trim(), output.status),
+        None => output.status.to_string(),
+    })
+}
+
+/// The first `name` in `search` that runs. The error names every copy and why it failed.
+async fn working_binary(name: &str, search: &[PathBuf]) -> Result<PathBuf, BuildError> {
+    let found = candidates(name, search);
+    if found.is_empty() {
+        return Err(setup(format!("`{name}` is not installed on this machine")));
+    }
+    let mut broken = Vec::new();
+    for binary in found {
+        match probe(&binary).await {
+            Ok(()) => return Ok(binary),
+            Err(reason) => broken.push(format!("{}: {reason}", binary.display())),
+        }
+    }
+    Err(setup(format!(
+        "`{name}` is installed on this machine but does not run. Repair it, then ask for the \
+         self-update again. {}",
+        broken.join("; ")
+    )))
+}
+
 impl Toolchain {
-    fn detect(env: &BuildEnv) -> Result<Self, BuildError> {
+    async fn detect(env: &BuildEnv) -> Result<Self, BuildError> {
         let home = &env.user_home;
         let mut search = env.search_path.clone();
         search.extend([
@@ -399,10 +462,8 @@ impl Toolchain {
         ]);
         let search = dedup_paths(search);
         let mut tc = Self::default();
-        let add_binary = |tc: &mut Self, name: &str| -> Result<PathBuf, BuildError> {
-            let binary = find_executable(name, &search)
-                .ok_or_else(|| setup(format!("`{name}` is not installed on this machine")))?;
-            for dir in [binary.parent().map(Path::to_path_buf), real_dir(&binary)]
+        let add_binary = |tc: &mut Self, binary: &Path| {
+            for dir in [binary.parent().map(Path::to_path_buf), real_dir(binary)]
                 .into_iter()
                 .flatten()
             {
@@ -411,12 +472,21 @@ impl Toolchain {
             if let Some(dir) = binary.parent() {
                 tc.path.push(dir.to_path_buf());
             }
-            Ok(binary)
         };
-        add_binary(&mut tc, "cargo")?;
-        add_binary(&mut tc, "rustc")?;
-        add_binary(&mut tc, "node")?;
-        let npm = add_binary(&mut tc, "npm")?;
+        let find = |name: &str| {
+            find_executable(name, &search)
+                .ok_or_else(|| setup(format!("`{name}` is not installed on this machine")))
+        };
+        add_binary(&mut tc, &find("cargo")?);
+        add_binary(&mut tc, &find("rustc")?);
+        // The first `node` that runs, and the `npm` that belongs to it.
+        let node = working_binary("node", &search).await?;
+        add_binary(&mut tc, &node);
+        let npm = match node.parent().map(|dir| dir.join("npm")) {
+            Some(beside) if beside.is_file() => beside,
+            _ => find("npm")?,
+        };
+        add_binary(&mut tc, &npm);
         // `npm` is a script link into `<prefix>/lib/node_modules/npm`.
         if let Some(package) = real_dir(&npm).and_then(|bin| bin.parent().map(Path::to_path_buf)) {
             if package.file_name().is_some_and(|name| name == "npm") {
@@ -688,7 +758,7 @@ pub async fn build(
     let src = area.work_src();
     let build_id = make_build_id(&workspace_version(&src)?, sha, profile);
 
-    let toolchain = Toolchain::detect(env)?;
+    let toolchain = Toolchain::detect(env).await?;
     let spec = sandbox_spec(env, area, &toolchain);
     let gaps = env.sandbox.capabilities().gaps(&spec);
     if !gaps.is_empty() {
@@ -743,7 +813,7 @@ pub async fn build(
 /// the build. Core runs them for real here, only after the user approved the commit, and
 /// before the build is installed. A failure stops the install.
 pub async fn run_sandbox_guard_tests(env: &BuildEnv, area: &BuildArea) -> Result<(), BuildError> {
-    let toolchain = Toolchain::detect(env)?;
+    let toolchain = Toolchain::detect(env).await?;
     let spec = sandbox_spec(env, area, &toolchain);
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -805,6 +875,49 @@ mod tests {
         );
         assert_eq!(build_id_commit("0.1.0+nogit-20261204T081916Z"), None);
         assert_eq!(build_id_commit("dev"), None);
+    }
+
+    /// Writes an executable `node` script into `dir`.
+    fn fake_node(dir: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).expect("dir");
+        let path = dir.join("node");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    #[tokio::test]
+    async fn a_broken_copy_of_a_program_is_skipped() {
+        let tmp = TempDir::new().expect("temp dir");
+        let broken = tmp.path().join("broken");
+        let good = tmp.path().join("good");
+        fake_node(
+            &broken,
+            "echo 'dyld: Library not loaded: libada.3.dylib' >&2; exit 134",
+        );
+        fake_node(&good, "echo v26.3.1");
+        let search = vec![broken.clone(), tmp.path().join("missing"), good.clone()];
+
+        let found = working_binary("node", &search).await.expect("node");
+        assert_eq!(found, good.join("node"));
+
+        // No copy runs: the error is a setup error that names the copy and the reason.
+        let err = working_binary("node", &search[..2])
+            .await
+            .expect_err("no working node");
+        assert!(matches!(err, BuildError::Setup(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("does not run"), "{text}");
+        assert!(
+            text.contains(&broken.join("node").display().to_string()),
+            "{text}"
+        );
+        assert!(text.contains("libada.3.dylib"), "{text}");
+
+        let err = working_binary("node", &search[1..2])
+            .await
+            .expect_err("no node at all");
+        assert!(err.to_string().contains("not installed"), "{err}");
     }
 
     #[test]

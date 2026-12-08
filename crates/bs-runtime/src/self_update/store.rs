@@ -132,6 +132,14 @@ pub struct UpdateRequest {
     pub message: Option<String>,
 }
 
+impl UpdateRequest {
+    /// Whether `session` made this request, or started the task that made it.
+    pub fn belongs_to(&self, session: &bs_proto::SessionId) -> bool {
+        let session = Some(session.as_str());
+        self.session_id.as_deref() == session || self.origin_session_id.as_deref() == session
+    }
+}
+
 /// Whether `id` has the form of a request identifier. Identifiers come from Bots and from the
 /// approval window, and they name a folder: nothing else may pass.
 pub fn is_request_id(id: &str) -> bool {

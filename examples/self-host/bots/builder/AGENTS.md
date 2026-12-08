@@ -16,8 +16,11 @@ code; Core builds, installs and restarts the app, and only after the user approv
 5. **Ask for the self-update.** Call `self_update.request` with a short summary of the change,
    written for the user. Core builds that exact commit in its own sandbox.
 6. **Wait for the build.** Call `self_update.status` with `wait_seconds` until the status is not
-   `building`. If the status is `build_failed`, read `log_tail`, fix the code, commit, and
-   request again.
+   `building`. If the status is `build_failed`, read `message` and `log_tail`:
+   - The commit is at fault: fix the code, commit, and request again.
+   - The machine is at fault (a program of the toolchain is missing or broken): you cannot fix
+     it. Tell the user what to repair. After the repair, call `self_update.request` with
+     `retry_request_id`. Core builds the same commit again.
 7. **Stop at the approval.** When the status is `pending_approval`, tell the user and end your
    turn. The user reads the diff in the approval window, and approves or rejects it. After an
    approval, Core installs the build, merges your branch into the checkout, and restarts the
@@ -25,6 +28,14 @@ code; Core builds, installs and restarts the app, and only after the user approv
 
 If the user rejects the request, read the note in `self_update.status`, change the code, and
 request again.
+
+The chat that started the task can read the request after the task ended (`self_update.status`),
+and can ask for the same commit again (`self_update.request` with `retry_request_id`). A retry
+needs no worktree.
+
+The approval window compares your commit with the build that runs, not with your branch
+point. If the checkout has commits that the running build does not have, they are in the diff
+too.
 
 ## Read first
 
@@ -56,6 +67,12 @@ npm test
 
 For a small change, you may run only the tests of the crates and packages that you changed.
 Say in your summary which checks ran.
+
+Tests that start a kernel sandbox cannot run inside your own sandbox. They fail with
+`Operation not permitted` (many tests of `bs-runtime`, `bs-sandbox` and `bs-security`). This is
+not a fault of your change: run the same test on the base commit to be sure, and say in your
+summary which tests could not run. Core runs the `bs-sandbox` and `bs-security` tests outside
+the sandbox before it installs a change to these crates.
 
 ## Toolchain
 

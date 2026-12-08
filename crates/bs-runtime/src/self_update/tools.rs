@@ -22,7 +22,10 @@ const MAX_WAIT_SECONDS: u64 = 50;
 
 #[derive(Debug, Deserialize)]
 struct RequestArgs {
-    summary: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    retry_request_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,17 +48,24 @@ pub(crate) fn tool_definitions() -> Vec<McpToolDefinition> {
                           it in its own sandbox, and then asks the user to approve the diff \
                           against the running build. The call returns at once with a \
                           `request_id`; follow the build with `self_update.status`. You cannot \
-                          install or restart anything yourself, and you cannot approve."
+                          install or restart anything yourself, and you cannot approve. \
+                          With `retry_request_id`, Core builds the same commit of an earlier \
+                          request again; use this after a build failed for a reason outside \
+                          the commit. A retry needs no worktree, so the chat that started the \
+                          task can call it after the task ended."
                 .to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "summary": {
                         "type": "string",
-                        "description": "What the change does and why, in a few sentences. The user reads this next to the diff."
+                        "description": "What the change does and why, in a few sentences. The user reads this next to the diff. Required, except with retry_request_id (the earlier summary is used)."
+                    },
+                    "retry_request_id": {
+                        "type": "string",
+                        "description": "The earlier request (build_failed, failed or superseded) of this session or of a task it started. Core builds its commit again."
                     }
-                },
-                "required": ["summary"]
+                }
             }),
         },
         McpToolDefinition {
@@ -64,7 +74,8 @@ pub(crate) fn tool_definitions() -> Vec<McpToolDefinition> {
                           (with the end of the build log), `pending_approval`, `rejected`, \
                           `installing`, `installed`, `active`, `failed`, `rolled_back` or \
                           `superseded`. With `wait_seconds` the call waits for the build to \
-                          end. Without `request_id` it reads your newest request."
+                          end. Without `request_id` it reads the newest request of this \
+                          session or of a task that it started."
                 .to_owned(),
             input_schema: json!({
                 "type": "object",
@@ -100,6 +111,18 @@ pub(crate) async fn request(
 ) -> Result<CallToolResult, CallToolResult> {
     ensure_enabled(shared, principal)?;
     let args: RequestArgs = parse_args(arguments)?;
+    let summary = args.summary.filter(|summary| !summary.trim().is_empty());
+    if let Some(earlier) = args.retry_request_id.as_deref() {
+        let request = shared
+            .self_update
+            .retry(earlier.trim(), &principal.session_id, summary)
+            .await
+            .map_err(fail)?;
+        return json_result(&shared.self_update.bot_view(&request));
+    }
+    let Some(summary) = summary else {
+        return Err(fail("Give a short `summary` of what the change does."));
+    };
     let session = shared
         .db
         .sessions()
@@ -112,7 +135,8 @@ pub(crate) async fn request(
         return Err(fail(
             "A self-update is built from the commit of a task worktree, and this session has \
              none. Start a task with `session.spawn_task` and `isolate_worktree: true`, make \
-             and commit the change there, and call `self_update.request` from that task.",
+             and commit the change there, and call `self_update.request` from that task. To \
+             build the commit of an earlier request again, pass `retry_request_id`.",
         ));
     };
     let Some(project_id) = principal
@@ -133,7 +157,7 @@ pub(crate) async fn request(
         repo_root,
         worktree,
         branch: session.worktree_branch.clone(),
-        summary: args.summary,
+        summary,
     };
     let request = shared.self_update.request(input).await.map_err(fail)?;
     json_result(&shared.self_update.bot_view(&request))
@@ -148,13 +172,11 @@ pub(crate) async fn status(
     ensure_enabled(shared, principal)?;
     let args: StatusArgs = parse_args(arguments)?;
     let service = &shared.self_update;
-    let own = principal.session_id.as_str();
     let found = match &args.request_id {
         // A session reads its own requests and those of the tasks it started.
-        Some(id) => service.get(id).filter(|request| {
-            request.session_id.as_deref() == Some(own)
-                || request.origin_session_id.as_deref() == Some(own)
-        }),
+        Some(id) => service
+            .get(id)
+            .filter(|request| request.belongs_to(&principal.session_id)),
         None => service.latest_for_session(&principal.session_id),
     };
     let Some(mut request) = found else {

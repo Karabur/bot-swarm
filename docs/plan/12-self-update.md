@@ -121,6 +121,10 @@ Statuses: `building`, `build_failed`, `pending_approval`, `rejected`, `supersede
   an unapproved build never changes `trusted/`. An approval promotes `work/` to `trusted/`.
 - The source is fetched from the repository into `work/src` and checked out detached.
 - The build area has its own Cargo home and npm cache. The user's caches are not read.
+- Core takes the first `node` on the search path that runs (`node --version`), and the `npm`
+  next to it. A machine can have a broken copy, for example a Homebrew `node` after a library
+  upgrade. When Core cannot prepare a build, the message of the request says that the commit
+  is not at fault.
 - The build runs `apps/bs-desktop/scripts/package-macos.sh --out … --profile … --build-id …`
   of the commit. The default profile is `debug`, because it builds much faster. `./run.sh`
   builds `release` by default. `BOT_SWARM_SELF_UPDATE_PROFILE=release` in the environment of
@@ -135,8 +139,11 @@ Statuses: `building`, `build_failed`, `pending_approval`, `rejected`, `supersede
 - `self_update.request { summary }`: refuses a session without a task worktree, a dirty
   worktree, an empty diff, and a second request while one builds or installs. A new request
   supersedes requests that wait.
-- `self_update.status { wait_seconds? }`: the request of the session or of its origin session,
-  with a `next` hint and the end of the build log.
+- `self_update.request { retry_request_id }`: builds the commit of an earlier request again
+  (`build_failed`, `failed` or `superseded`). It needs no worktree, so the chat that started
+  the task can call it after the task ended. A rejected commit is not built again.
+- `self_update.status { request_id?, wait_seconds? }`: a request of the session, or of a task
+  that the session started, with a `next` hint and the end of the build log.
 - Each step writes an audit row (`self_update.*`). The session and its origin chat get a
   session event when the status changes.
 
@@ -190,6 +197,16 @@ process is already inside Seatbelt.
 
 ---
 
+### First real run (2026-12-08)
+
+The first request from the installed app failed: the app found the Homebrew `node`, which did
+not run, before the working `fnm` one. Fixes: the `node` probe above; the `fnm` default folder
+on the default search path; `retry_request_id`; `self_update.status` without an ID from the
+chat that started the task; and `DEVELOPER_DIR` / `SDKROOT` from the toolchain extension, so
+`cargo` links in a Bot session when `xcode-select` points to an `Xcode.app`.
+
+---
+
 ## 5. Deferred Work
 
 - **Linux.** The pipeline runs `package-macos.sh` and uses `clonefile`. A headless Linux node
@@ -201,3 +218,5 @@ process is already inside Seatbelt.
 - **A sandbox for the guard tests.** The `bs-sandbox` and `bs-security` tests run after the
   approval and outside the build sandbox, because a sandbox test cannot run inside Seatbelt.
 - **Old requests.** Request folders are small and are not pruned.
+- **Sandbox tests in a Bot session.** Tests that start a kernel sandbox fail inside the Bot's
+  sandbox (`Operation not permitted`). They do not skip themselves yet.

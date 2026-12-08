@@ -2,7 +2,8 @@
 //! toolchain that is installed on this machine.
 //!
 //! Everything it opens is **read-only**: the folders of `cargo`, `rustc`, `node` and `npm`, the
-//! `npm` package folder, and the Rustup home. It never opens `~/.cargo` as a whole (with
+//! `npm` package folder, the Rustup home, and the developer folder of the system (the linker
+//! and the SDK). It never opens `~/.cargo` as a whole (with
 //! `credentials.toml`), `~/.npmrc`, or any other user folder. Build caches move into the
 //! workspace (`<workspace>/.bot-swarm-cache/`), so no session writes the user's shared caches.
 //!
@@ -62,6 +63,7 @@ impl ToolchainExtension {
             .collect();
         let path_prepend = scopes.clone();
         scopes.push(PathScope::HostBinaryPackageDir("npm".to_owned()));
+        scopes.push(PathScope::DeveloperDir);
         if let Some(rustup) = &rustup_home {
             scopes.push(PathScope::Absolute(rustup.clone()));
         }
@@ -78,6 +80,8 @@ impl ToolchainExtension {
                         "RUSTUP_HOME".to_owned(),
                         "CARGO_HOME".to_owned(),
                         "NPM_CONFIG_CACHE".to_owned(),
+                        "DEVELOPER_DIR".to_owned(),
+                        "SDKROOT".to_owned(),
                     ],
                     fs_read: scopes,
                     path_prepend,
@@ -181,6 +185,26 @@ impl SandboxExtension for ToolchainExtension {
             contribution
                 .env
                 .insert("CARGO_HOME".to_owned(), path_string(&cache.join("cargo")));
+            // The linker and the SDK. Without the variables, `cc` asks `xcrun` for the
+            // developer folder that the user selected, which can be an `Xcode.app` that the
+            // sandbox does not open. The variables name the folder that is open.
+            if let Some(developer) = host.developer_dir() {
+                let sdk = [
+                    developer.join("SDKs/MacOSX.sdk"),
+                    developer.join("Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"),
+                ]
+                .into_iter()
+                .find(|sdk| host.is_dir(sdk));
+                if let Some(sdk) = sdk {
+                    contribution
+                        .env
+                        .insert("SDKROOT".to_owned(), path_string(&sdk));
+                }
+                contribution
+                    .env
+                    .insert("DEVELOPER_DIR".to_owned(), path_string(&developer));
+                contribution.fs.push(FsRule::read(developer));
+            }
         }
         let node = host.find_host_binary("node").is_some();
         if node {
@@ -257,6 +281,7 @@ mod tests {
     struct FakeHost {
         binaries: BTreeMap<String, PathBuf>,
         env: BTreeMap<String, String>,
+        developer_dir: Option<PathBuf>,
     }
 
     impl ExtensionHost for FakeHost {
@@ -264,7 +289,7 @@ mod tests {
             self.binaries.get(name).cloned()
         }
         fn developer_dir(&self) -> Option<PathBuf> {
-            None
+            self.developer_dir.clone()
         }
         fn is_dir(&self, path: &Path) -> bool {
             path.is_dir()
@@ -351,6 +376,7 @@ mod tests {
                 .map(|name| ((*name).to_owned(), all[name].clone()))
                 .collect(),
             env: BTreeMap::from([("HOME".to_owned(), path_string(&m.home))]),
+            developer_dir: None,
         }
     }
 
@@ -469,6 +495,36 @@ mod tests {
             assert!(!off.env.contains_key(key), "{key}");
         }
         assert!(off.readable.iter().all(|p| !p.starts_with(&m.home)));
+    }
+
+    /// `cc` asks `xcrun` for the selected developer folder, which the sandbox may not open.
+    /// With cargo, the extension names the folder that is open, and its SDK.
+    #[test]
+    fn a_rust_build_gets_the_developer_folder_and_its_sdk() {
+        let m = machine();
+        let developer = m.root.join("Developer");
+        let sdk = developer.join("SDKs/MacOSX.sdk");
+        std::fs::create_dir_all(&sdk).expect("sdk");
+        let host = |binaries: &[&str]| FakeHost {
+            developer_dir: Some(developer.clone()),
+            ..host_with(&m, binaries)
+        };
+
+        let plan = plan_for(&m, host(&["cargo", "rustc"]), true);
+        assert_eq!(PathBuf::from(&plan.env["DEVELOPER_DIR"]), developer);
+        assert_eq!(PathBuf::from(&plan.env["SDKROOT"]), sdk);
+        assert!(plan.readable.contains(&developer));
+        assert!(!plan.writable.iter().any(|p| p.starts_with(&developer)));
+
+        // Node alone links nothing, and a session without the extension gets none of it.
+        for plan in [
+            plan_for(&m, host(&["node", "npm"]), true),
+            plan_for(&m, host(&["cargo", "rustc"]), false),
+        ] {
+            assert!(!plan.env.contains_key("DEVELOPER_DIR"));
+            assert!(!plan.env.contains_key("SDKROOT"));
+            assert!(!plan.readable.contains(&developer));
+        }
     }
 
     #[test]

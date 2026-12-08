@@ -74,8 +74,10 @@ Both are off by default. Switch them on for the Bot that does the work, not for 
 `bundled.sandbox.toolchain` lets a session run `cargo`, `rustc`, `node` and `npm` from this
 machine:
 
-- It reads the folders of these programs, the `npm` package folder and the Rustup home. It
-  cannot write them.
+- It reads the folders of these programs, the `npm` package folder, the Rustup home and the
+  developer folder of the system (linker and SDK). It cannot write them. `DEVELOPER_DIR` and
+  `SDKROOT` name the developer folder that is open, also when `xcode-select` points to an
+  `Xcode.app`.
 - `CARGO_HOME` and `NPM_CONFIG_CACHE` point to `.bot-swarm-cache/` in the workspace. The folder
   is git-ignored. Your own `~/.cargo` and npm cache are not used.
 - In the `proxy` network mode, the session reaches crates.io and the npm registry without
@@ -113,6 +115,11 @@ Touch ID first. **Reject** takes a note that the Bot reads.
 
 You approve one exact commit. If the Bot commits again, it must request again, and you see a
 new diff. A new request replaces a request that waits.
+
+A build can fail for a reason outside the commit, for example a broken `node` on this Mac. The
+request then says that the commit is not at fault. Repair the machine and tell the Bot: it asks
+for the same commit again (`self_update.request` with `retry_request_id`), also from the chat
+after the task ended.
 
 | Area in the window | Paths |
 | :--- | :--- |
@@ -200,6 +207,8 @@ The log is `~/.bot-swarm/self-dev/check.log`.
 | "The branch was not merged into your checkout" | Your checkout has commits or changes that block a fast-forward. The new build is installed. Merge the `bs/...` branch yourself. |
 | `cargo: command not found` in the Bot's session | The toolchain extension is off for this Bot. Do step 2. |
 | `rustup` wants to write (`could not create ... .rustup`) | The toolchain in `rust-toolchain.toml` is not installed. Run `rustup show` in the repository yourself. |
+| "`node` is installed on this machine but does not run" | Every `node` that Core found is broken. The message names each copy and its error. Repair one (for example `brew reinstall node`), then tell the Bot to retry. Core looks in the `PATH` of the app, `~/.volta/bin`, the `fnm` default (`~/.local/share/fnm/aliases/default/bin`), `/opt/homebrew/bin` and `/usr/local/bin`, and takes the first `node` that runs. |
+| Many tests fail in the Bot's session with `Operation not permitted` | A test that starts a kernel sandbox cannot run inside the Bot's sandbox. This is expected. Run these tests yourself, outside the sandbox. |
 | The build fails at `cargo fetch` or `npm ci` | The machine is offline, and the build area has no copy of a new dependency. Connect, and ask the Bot to request again. |
 
 ## Acceptance checklist

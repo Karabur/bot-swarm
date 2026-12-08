@@ -88,6 +88,9 @@ pub fn default_search_path(user_home: Option<&Path>) -> Vec<PathBuf> {
             ".npm-global/bin",
             ".bun/bin",
             ".volta/bin",
+            // The Node.js that `fnm` gives a new shell. An app that starts from the Finder
+            // has no shell `PATH`, and a version manager goes before a system package.
+            ".local/share/fnm/aliases/default/bin",
             ".cargo/bin",
             "bin",
         ] {
