@@ -84,7 +84,8 @@ export function isSubagentActive(sub: WorldSubagent): boolean {
     sub.state === "queued" ||
     sub.state === "thinking" ||
     sub.state === "acting" ||
-    sub.state === "waiting_input"
+    sub.state === "waiting_input" ||
+    sub.state === "waiting_subagents"
   );
 }
 

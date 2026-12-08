@@ -20,6 +20,12 @@ const monster = computeMonsterStats(0.65, 3);
 assert(Math.abs(monster.hp - 0.35) < 0.001, "HP = 1 - progress");
 assert(monster.scale > 1.2, "complexity scales monster");
 
-const activeStates: string[] = ["queued", "thinking", "acting", "waiting_input"];
+const activeStates: string[] = [
+  "queued",
+  "thinking",
+  "acting",
+  "waiting_input",
+  "waiting_subagents",
+];
 assert(activeStates.includes("acting"), "active subagent minion shown");
 assert(!activeStates.includes("completed"), "completed minion poofs");

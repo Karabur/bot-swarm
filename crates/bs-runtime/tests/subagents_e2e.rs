@@ -568,6 +568,367 @@ async fn cancelling_the_session_turn_cancels_its_running_subagents() -> Result<(
     Ok(())
 }
 
+/// Calls a Core MCP tool as `principal`: `(is_error, JSON answer or error text)`.
+async fn mcp_call(
+    cell: &BackendCell,
+    principal: &bs_mcp::McpSessionPrincipal,
+    name: &str,
+    args: Value,
+) -> bs_harnesses::Result<(bool, Value)> {
+    let (backend, policy) = cell.get().cloned().ok_or(HarnessError::Cancelled)?;
+    let res = dispatch_tool_call(
+        backend.as_ref(),
+        policy.as_ref(),
+        principal,
+        call(name, args),
+    )
+    .await
+    .map_err(|e| HarnessError::ToolExecution(e.to_string()))?;
+    let text = tool_text(&res);
+    let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    Ok((res.is_error, value))
+}
+
+/// Role of the run: `turn` for the session's own turn, else the subagent's role.
+fn role_of(req: &TurnRequest) -> &'static str {
+    if req.principal.subagent_id.is_none() {
+        return "turn";
+    }
+    ["grandchild", "child", "parent"]
+        .into_iter()
+        .find(|role| req.prompt.contains(&format!("role `{role}`")))
+        .unwrap_or("unknown")
+}
+
+/// Waits for the World Graph to show the subagent `role` in `state`.
+async fn wait_for_subagent_state(
+    rx: &mut broadcast::Receiver<WorldDelta>,
+    role: &str,
+    state: SessionState,
+    seen: &mut Vec<WorldDelta>,
+) -> Result<WorldSubagent> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let delta = rx.recv().await.map_err(|e| anyhow!("delta stream: {e}"))?;
+            seen.push(delta.clone());
+            if let WorldDelta::EntityUpserted {
+                entity: WorldEntity::Subagent(sub),
+            } = delta
+            {
+                if sub.role == role && sub.state == state {
+                    return Ok(sub);
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("subagent `{role}` never became {state}"))?
+}
+
+#[tokio::test]
+async fn spawn_with_wait_returns_when_the_subagent_and_its_subagents_have_finished() -> Result<()> {
+    let cell: BackendCell = Arc::new(OnceLock::new());
+    let child_started = Arc::new(Notify::new());
+    let release_child = Arc::new(Notify::new());
+    let spawn_answer: Arc<Mutex<Option<(bool, Value)>>> = Arc::default();
+    let (runner_cell, started, release, answer) = (
+        Arc::clone(&cell),
+        Arc::clone(&child_started),
+        Arc::clone(&release_child),
+        Arc::clone(&spawn_answer),
+    );
+    // The turn spawns `parent` and waits for it. `parent` starts `child` without waiting and
+    // ends its own work at once; `child` runs until the test releases it.
+    let runner = ScriptedRunner::new(Box::new(move |req, _tx, _cancel| {
+        let (cell, started, release, answer) = (
+            Arc::clone(&runner_cell),
+            Arc::clone(&started),
+            Arc::clone(&release),
+            Arc::clone(&answer),
+        );
+        Box::pin(async move {
+            match role_of(&req) {
+                "turn" => {
+                    let res = mcp_call(
+                        &cell,
+                        &req.principal,
+                        "subagent.spawn",
+                        json!({ "role": "parent", "prompt": "delegate", "wait": true }),
+                    )
+                    .await?;
+                    *answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(res);
+                    Ok(outcome("turn done"))
+                }
+                "parent" => {
+                    let (is_error, _) = mcp_call(
+                        &cell,
+                        &req.principal,
+                        "subagent.spawn",
+                        json!({ "role": "child", "prompt": "work", "wait": false }),
+                    )
+                    .await?;
+                    assert!(!is_error);
+                    Ok(outcome("parent done"))
+                }
+                _ => {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(outcome("child done"))
+                }
+            }
+        })
+    }));
+    let env = start_env(
+        "api:ollama/test-model",
+        EnvOptions {
+            runner: Some(runner as Arc<dyn AgentRunner>),
+            ..EnvOptions::default()
+        },
+    )
+    .await?;
+    let policy: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(env.db.clone()));
+    let _ = cell.set((env.runtime.mcp_backend(), policy));
+
+    let chat = new_chat(&env).await?;
+    let mut rx = env.world_hub.subscribe();
+    let scheduler = Arc::clone(&env.scheduler);
+    let turn_chat = chat.clone();
+    let turn =
+        tokio::spawn(async move { scheduler.run_chat_turn(&turn_chat, "go".to_owned()).await });
+    tokio::time::timeout(WAIT, child_started.notified()).await?;
+
+    // `parent`'s own work is done, but its subagent runs: the World Graph shows it waiting,
+    // and `subagent.spawn` (wait) has not answered yet.
+    let mut deltas = Vec::new();
+    let waiting = wait_for_subagent_state(
+        &mut rx,
+        "parent",
+        SessionState::WaitingSubagents,
+        &mut deltas,
+    )
+    .await?;
+    assert!(spawn_answer
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_none());
+    assert!(!turn.is_finished());
+
+    release_child.notify_one();
+    let result = tokio::time::timeout(WAIT, turn).await???;
+    assert_eq!(result.final_state, SessionState::Completed);
+    let (is_error, answer) = spawn_answer
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .ok_or_else(|| anyhow!("the turn did not record the spawn answer"))?;
+    assert!(!is_error, "{answer}");
+    assert_eq!(answer["state"], "completed");
+    assert_eq!(answer["output"], "parent done");
+    assert_eq!(answer["subagent_id"], waiting.id.as_str());
+
+    // `child` left the World Graph before `parent`.
+    deltas.extend(collect_turn(&mut rx, &chat).await?);
+    let removed: Vec<String> = deltas
+        .iter()
+        .filter_map(|d| match d {
+            WorldDelta::EntityRemoved {
+                entity_kind: WorldEntityKind::Subagent,
+                id,
+            } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removed.len(), 2, "{removed:?}");
+    assert_eq!(removed[1], waiting.id.as_str());
+    Ok(())
+}
+
+/// What the cancel-cascade runs saw.
+#[derive(Default)]
+struct CascadeLog {
+    cancelled_roles: Mutex<Vec<&'static str>>,
+    cancel_answer: Mutex<Option<(bool, Value)>>,
+    final_status: Mutex<Option<Value>>,
+}
+
+/// The turn starts `parent` -> `child` -> `grandchild`, then cancels `parent` through
+/// `subagent.cancel` when the test says so. With `parent_finishes`, `parent` ends its own work
+/// right after starting `child` (so it waits for it); otherwise it runs until it is cancelled.
+async fn run_cancel_cascade(parent_finishes: bool) -> Result<Arc<CascadeLog>> {
+    let cell: BackendCell = Arc::new(OnceLock::new());
+    let grandchild_started = Arc::new(Notify::new());
+    let go_cancel = Arc::new(Notify::new());
+    let log = Arc::new(CascadeLog::default());
+    let (runner_cell, started, go, runner_log) = (
+        Arc::clone(&cell),
+        Arc::clone(&grandchild_started),
+        Arc::clone(&go_cancel),
+        Arc::clone(&log),
+    );
+    let runner = ScriptedRunner::new(Box::new(move |req, _tx, cancel| {
+        let (cell, started, go, log) = (
+            Arc::clone(&runner_cell),
+            Arc::clone(&started),
+            Arc::clone(&go),
+            Arc::clone(&runner_log),
+        );
+        Box::pin(async move {
+            let role = role_of(&req);
+            let next = match role {
+                "turn" => "parent",
+                "parent" => "child",
+                "child" => "grandchild",
+                _ => "",
+            };
+            let mut spawned = Value::Null;
+            if !next.is_empty() {
+                let (is_error, value) = mcp_call(
+                    &cell,
+                    &req.principal,
+                    "subagent.spawn",
+                    json!({ "role": next, "prompt": "work", "wait": false }),
+                )
+                .await?;
+                assert!(!is_error, "{value}");
+                spawned = value["subagent_id"].clone();
+            }
+            match role {
+                "turn" => {
+                    go.notified().await;
+                    let answer = mcp_call(
+                        &cell,
+                        &req.principal,
+                        "subagent.cancel",
+                        json!({ "subagent_id": spawned }),
+                    )
+                    .await?;
+                    *log.cancel_answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(answer);
+                    // `parent` ends once it and everything below it have stopped.
+                    let status = tokio::time::timeout(WAIT, async {
+                        loop {
+                            let (_, status) = mcp_call(
+                                &cell,
+                                &req.principal,
+                                "subagent.status",
+                                json!({ "subagent_id": spawned }),
+                            )
+                            .await?;
+                            let item = status["subagents"][0].clone();
+                            if ["completed", "failed", "cancelled"]
+                                .contains(&item["state"].as_str().unwrap_or_default())
+                            {
+                                return Ok::<_, HarnessError>(item);
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await
+                    .map_err(|_| HarnessError::ToolExecution("parent never ended".into()))??;
+                    *log.final_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(status);
+                    Ok(outcome("turn done"))
+                }
+                "parent" if parent_finishes => Ok(outcome("parent done")),
+                _ => {
+                    if role == "grandchild" {
+                        started.notify_one();
+                    }
+                    cancel.cancelled().await;
+                    log.cancelled_roles
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(role);
+                    Err(HarnessError::Cancelled)
+                }
+            }
+        })
+    }));
+    let env = start_env(
+        "api:ollama/test-model",
+        EnvOptions {
+            runner: Some(runner as Arc<dyn AgentRunner>),
+            ..EnvOptions::default()
+        },
+    )
+    .await?;
+    let policy: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(env.db.clone()));
+    let _ = cell.set((env.runtime.mcp_backend(), policy));
+
+    let chat = new_chat(&env).await?;
+    let mut rx = env.world_hub.subscribe();
+    let scheduler = Arc::clone(&env.scheduler);
+    let turn_chat = chat.clone();
+    let turn =
+        tokio::spawn(async move { scheduler.run_chat_turn(&turn_chat, "go".to_owned()).await });
+    tokio::time::timeout(WAIT, grandchild_started.notified()).await?;
+    if parent_finishes {
+        let mut seen = Vec::new();
+        wait_for_subagent_state(&mut rx, "parent", SessionState::WaitingSubagents, &mut seen)
+            .await?;
+    }
+    go_cancel.notify_one();
+    let result = tokio::time::timeout(WAIT, turn).await???;
+    assert_eq!(result.final_state, SessionState::Completed);
+    Ok(log)
+}
+
+fn cancelled_roles(log: &CascadeLog) -> Vec<&'static str> {
+    let mut roles = log
+        .cancelled_roles
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    roles.sort_unstable();
+    roles
+}
+
+#[tokio::test]
+async fn cancelling_a_running_subagent_cancels_its_subagents_and_theirs() -> Result<()> {
+    let log = run_cancel_cascade(false).await?;
+    let (is_error, answer) = log
+        .cancel_answer
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .ok_or_else(|| anyhow!("no cancel answer"))?;
+    assert!(!is_error, "{answer}");
+    assert_eq!(answer["cancelled"], true);
+    assert_eq!(answer["state"], "acting");
+    assert_eq!(cancelled_roles(&log), ["child", "grandchild", "parent"]);
+    let status = log
+        .final_status
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .ok_or_else(|| anyhow!("no final status"))?;
+    assert_eq!(status["state"], "cancelled");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_waiting_subagent_cancels_its_subagents_and_ends_it_cancelled() -> Result<()> {
+    let log = run_cancel_cascade(true).await?;
+    let (is_error, answer) = log
+        .cancel_answer
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .ok_or_else(|| anyhow!("no cancel answer"))?;
+    assert!(!is_error, "{answer}");
+    assert_eq!(answer["cancelled"], true);
+    assert_eq!(answer["state"], "waiting_subagents");
+    assert_eq!(cancelled_roles(&log), ["child", "grandchild"]);
+    let status = log
+        .final_status
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .ok_or_else(|| anyhow!("no final status"))?;
+    assert_eq!(status["state"], "cancelled");
+    // Its own answer stays visible.
+    assert_eq!(status["output"], "parent done");
+    Ok(())
+}
+
 /// Scripted OpenAI-compatible (`api:ollama/*`) responses, recorded request bodies.
 struct ScriptedTransport {
     responses: Mutex<VecDeque<Value>>,

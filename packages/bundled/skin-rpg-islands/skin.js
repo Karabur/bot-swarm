@@ -33,7 +33,7 @@ function activityToHeroPose(activity) {
   }
 }
 function isSubagentActive(sub) {
-  return sub.state === "queued" || sub.state === "thinking" || sub.state === "acting" || sub.state === "waiting_input";
+  return sub.state === "queued" || sub.state === "thinking" || sub.state === "acting" || sub.state === "waiting_input" || sub.state === "waiting_subagents";
 }
 function computeWorldLayout(snapshot, selectedProjectId, mounts = [], width = WORLD_WIDTH, height = WORLD_HEIGHT) {
   const activeProjectId = selectedProjectId ?? snapshot.projects[0]?.id ?? void 0;

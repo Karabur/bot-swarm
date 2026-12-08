@@ -42,6 +42,9 @@ pub enum SessionState {
     Thinking,
     Acting,
     WaitingInput,
+    /// A subagent whose own work ended while one of its subagents still runs. It finishes
+    /// when all its subagents have finished. Sessions never enter this state.
+    WaitingSubagents,
     Completed,
     Failed,
     Cancelled,
@@ -55,6 +58,7 @@ impl SessionState {
             Self::Thinking => "thinking",
             Self::Acting => "acting",
             Self::WaitingInput => "waiting_input",
+            Self::WaitingSubagents => "waiting_subagents",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -368,6 +372,19 @@ pub enum WorldDelta {
 mod tests {
     use super::*;
     use anyhow::Result;
+
+    #[test]
+    fn waiting_subagents_is_a_live_state() -> Result<()> {
+        let state = SessionState::WaitingSubagents;
+        assert_eq!(state.as_str(), "waiting_subagents");
+        assert_eq!(serde_json::to_value(state)?, "waiting_subagents");
+        assert_eq!(
+            serde_json::from_value::<SessionState>(serde_json::json!("waiting_subagents"))?,
+            state
+        );
+        assert!(!state.is_terminal());
+        Ok(())
+    }
 
     #[test]
     fn world_snapshot_and_deltas_json_round_trip() -> Result<()> {

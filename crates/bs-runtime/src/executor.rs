@@ -1370,6 +1370,7 @@ async fn forward_events(
             HarnessEvent::ToolStarted { activity_kind, .. } => sink.tool_started(activity_kind),
             HarnessEvent::ToolFinished { .. } => sink.tool_finished(),
             HarnessEvent::SubagentSpawned(sub) => sink.subagent_spawned(sub),
+            HarnessEvent::SubagentUpdated(sub) => sink.subagent_updated(sub),
             HarnessEvent::SubagentFinished {
                 subagent_id,
                 status,

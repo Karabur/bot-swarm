@@ -28,6 +28,7 @@ const ACTIVE_SESSION_STATES = new Set<SessionState>([
   "thinking",
   "acting",
   "waiting_input",
+  "waiting_subagents",
 ]);
 
 export function isSessionActive(state: SessionState): boolean {

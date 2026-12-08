@@ -141,7 +141,7 @@
 .bs-dot-idle { background: var(--bs-text-muted, #98a2b3); }
 .bs-dot-working, .bs-dot-acting, .bs-dot-thinking, .bs-dot-running { background: var(--bs-accent, #5b8cff); }
 .bs-dot-completed, .bs-dot-online { background: var(--bs-success, #3ecf8e); }
-.bs-dot-needs_input, .bs-dot-waiting_input, .bs-dot-paused, .bs-dot-pending_config_trust { background: var(--bs-warning, #f5a623); }
+.bs-dot-needs_input, .bs-dot-waiting_input, .bs-dot-waiting_subagents, .bs-dot-paused, .bs-dot-pending_config_trust { background: var(--bs-warning, #f5a623); }
 .bs-dot-error, .bs-dot-failed, .bs-dot-cancelled { background: var(--bs-danger, #f05a5a); }
 .bs-banner {
   padding: 8px 10px;

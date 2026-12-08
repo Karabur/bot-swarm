@@ -899,7 +899,10 @@ fn session_state_to_bot_state(state: SessionState) -> BotState {
     match state {
         SessionState::WaitingInput => BotState::NeedsInput,
         SessionState::Failed => BotState::Error,
-        SessionState::Queued | SessionState::Thinking | SessionState::Acting => BotState::Working,
+        SessionState::Queued
+        | SessionState::Thinking
+        | SessionState::Acting
+        | SessionState::WaitingSubagents => BotState::Working,
         SessionState::Completed | SessionState::Cancelled => BotState::Idle,
     }
 }
@@ -916,7 +919,7 @@ fn bot_state_priority(state: BotState) -> u8 {
 fn state_priority(state: SessionState) -> u8 {
     match state {
         SessionState::WaitingInput => 4,
-        SessionState::Acting | SessionState::Thinking => 3,
+        SessionState::Acting | SessionState::Thinking | SessionState::WaitingSubagents => 3,
         SessionState::Failed => 2,
         SessionState::Queued | SessionState::Completed | SessionState::Cancelled => 1,
     }
@@ -931,6 +934,7 @@ fn default_activity_for_session(kind: SessionKind, state: SessionState) -> Activ
             SessionKind::Task | SessionKind::Automation => ActivityKind::Editing,
         },
         SessionState::Queued
+        | SessionState::WaitingSubagents
         | SessionState::Completed
         | SessionState::Failed
         | SessionState::Cancelled => ActivityKind::Idle,

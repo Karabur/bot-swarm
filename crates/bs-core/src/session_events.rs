@@ -146,6 +146,13 @@ impl SessionEventSink {
         });
     }
 
+    /// Updates a live subagent (for example one that waits for its own subagents).
+    pub fn subagent_updated(&self, subagent: WorldSubagent) {
+        if let Some(hub) = &self.world_hub {
+            hub.upsert_subagent(subagent);
+        }
+    }
+
     /// Removes a finished subagent from the live graph.
     pub fn subagent_finished(&self, subagent_id: &SubagentId, _status: SessionState) {
         if let Some(hub) = &self.world_hub {

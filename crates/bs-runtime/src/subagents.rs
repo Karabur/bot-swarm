@@ -174,7 +174,8 @@ impl SubagentExecutor for RuntimeSubagentExecutor {
                         }
                         // Lifecycle and token spend only: never the child's text, which
                         // would mix into the session's streamed reply.
-                        event @ (HarnessEvent::SubagentFinished { .. }
+                        event @ (HarnessEvent::SubagentUpdated(_)
+                        | HarnessEvent::SubagentFinished { .. }
                         | HarnessEvent::TokenUsage { .. }) => event,
                         _ => continue,
                     };

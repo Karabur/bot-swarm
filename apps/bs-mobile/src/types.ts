@@ -7,6 +7,7 @@ export type SessionState =
   | "thinking"
   | "acting"
   | "waiting_input"
+  | "waiting_subagents"
   | "completed"
   | "failed"
   | "cancelled";

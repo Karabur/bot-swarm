@@ -55,6 +55,8 @@ pub enum HarnessEvent {
         is_error: bool,
     },
     SubagentSpawned(WorldSubagent),
+    /// A running subagent changed state (for example to `waiting_subagents`).
+    SubagentUpdated(WorldSubagent),
     SubagentFinished {
         subagent_id: SubagentId,
         status: SessionState,

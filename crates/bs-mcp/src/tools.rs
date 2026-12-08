@@ -860,14 +860,16 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
              with no conversation history. It returns its final answer to you, not to the user. \
              Subagents nest at most 4 deep: a subagent you spawn is depth 1, a subagent it \
              spawns is depth 2, and so on. A subagent cannot reset its depth by naming a \
-             shallower parent. All subagents are cancelled when this session's turn ends.",
+             shallower parent. A subagent finishes only when its own subagents have finished: if \
+             its work ends first, it is `waiting_subagents` until they finish. All subagents are \
+             cancelled when this session's turn ends.",
             json!({
                 "type": "object",
                 "properties": {
                     "role": { "type": "string" },
                     "prompt": { "type": "string" },
                     "parent_subagent_id": { "type": "string" },
-                    "wait": { "type": "boolean", "default": true, "description": "Wait for the subagent's answer. With false, poll `subagent.status`." }
+                    "wait": { "type": "boolean", "default": true, "description": "Wait until the subagent and all its subagents have finished, then return its answer. With false, poll `subagent.status`." }
                 },
                 "required": ["role", "prompt"]
             }),
@@ -884,7 +886,9 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_SUBAGENT_CANCEL,
-            "Cancel an active subagent and its descendants.",
+            "Cancel a subagent that has not finished (running or `waiting_subagents`) and every \
+             subagent below it. On a subagent that already finished, it cancels nothing and \
+             returns `cancelled: false` with its state.",
             json!({
                 "type": "object",
                 "properties": {
