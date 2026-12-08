@@ -27,7 +27,7 @@ pub use runner::{
     HarnessEvent, TurnOutcome, TurnRequest,
 };
 pub use subagents::{
-    SpawnedSubagent, SubagentExecutor, SubagentManager, SubagentSnapshot,
+    SpawnedSubagent, SubagentCancel, SubagentExecutor, SubagentManager, SubagentSnapshot,
     DEFAULT_MAX_SUBAGENT_DEPTH,
 };
 

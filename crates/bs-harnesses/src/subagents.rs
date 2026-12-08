@@ -56,6 +56,35 @@ pub struct SubagentSnapshot {
     pub error: Option<String>,
 }
 
+/// What [`SubagentManager::cancel_in_session`] did with a subagent of the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentCancel {
+    /// The subagent was running and is now cancelled. Holds its state when the cancel was
+    /// sent; the state becomes `cancelled` when its run stops.
+    Cancelled(SessionState),
+    /// The subagent had already ended in this state; nothing was cancelled.
+    AlreadyEnded(SessionState),
+}
+
+impl SubagentCancel {
+    /// The `subagent.cancel` answer for `subagent_id`.
+    pub fn to_json(self, subagent_id: &SubagentId) -> serde_json::Value {
+        match self {
+            Self::Cancelled(state) => serde_json::json!({
+                "cancelled": true,
+                "subagent_id": subagent_id,
+                "state": state,
+            }),
+            Self::AlreadyEnded(state) => serde_json::json!({
+                "cancelled": false,
+                "subagent_id": subagent_id,
+                "state": state,
+                "message": format!("the subagent had already ended ({})", state.as_str()),
+            }),
+        }
+    }
+}
+
 /// Handle to a running background subagent returned by [`SubagentManager::spawn_async`].
 pub struct SpawnedSubagent {
     pub subagent_id: SubagentId,
@@ -332,16 +361,25 @@ impl SubagentManager {
         items
     }
 
-    /// Cancels `subagent_id` (and its descendants) only if it belongs to `session_id`.
-    pub fn cancel_in_session(&self, session_id: &SessionId, subagent_id: &SubagentId) -> bool {
+    /// Cancels `subagent_id` (and its descendants) only if it belongs to `session_id` and is
+    /// still running. A subagent that already ended is not cancelled again.
+    ///
+    /// Returns `None` when `session_id` has no subagent `subagent_id`.
+    pub fn cancel_in_session(
+        &self,
+        session_id: &SessionId,
+        subagent_id: &SubagentId,
+    ) -> Option<SubagentCancel> {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.get(subagent_id) {
-            Some(entry) if &entry.world.session_id == session_id => {
-                entry.cancel.cancel();
-                true
-            }
-            _ => false,
+        let entry = guard
+            .get(subagent_id)
+            .filter(|e| &e.world.session_id == session_id)?;
+        let state = entry.world.state;
+        if state.is_terminal() {
+            return Some(SubagentCancel::AlreadyEnded(state));
         }
+        entry.cancel.cancel();
+        Some(SubagentCancel::Cancelled(state))
     }
 
     /// Cancels every subagent of `session_id` and forgets them (called when the turn ends).
@@ -474,7 +512,10 @@ mod tests {
             .err();
         assert!(matches!(err, Some(HarnessError::SubagentNotFound(_))));
         assert!(mgr.status_in_session(&other_session, None).is_empty());
-        assert!(!mgr.cancel_in_session(&other_session, &first.subagent_id));
+        assert_eq!(
+            mgr.cancel_in_session(&other_session, &first.subagent_id),
+            None
+        );
 
         assert_eq!(
             first
@@ -486,6 +527,91 @@ mod tests {
         assert_eq!(mgr.status_in_session(&session, None).len(), 3);
         mgr.end_session(&session);
         assert!(mgr.status_in_session(&session, None).is_empty());
+        Ok(())
+    }
+
+    struct WaitForCancel;
+    impl SubagentExecutor for WaitForCancel {
+        fn execute<'a>(
+            &'a self,
+            _subagent: &'a WorldSubagent,
+            _prompt: &'a str,
+            _events_tx: mpsc::Sender<HarnessEvent>,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Err(HarnessError::Cancelled)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_reports_a_subagent_that_already_ended_and_does_not_cancel_it() -> Result<()> {
+        let mgr = SubagentManager::new(Arc::new(AllowAll), Arc::new(Echo));
+        let session = SessionId::new_ulid();
+        let root = principal(&session);
+        let cancel = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(64);
+
+        let done = mgr.spawn_async(&root, None, "a", "p", &cancel, tx).await?;
+        done.handle
+            .await
+            .map_err(|e| HarnessError::ToolExecution(e.to_string()))??;
+
+        let outcome = mgr.cancel_in_session(&session, &done.subagent_id);
+        assert_eq!(
+            outcome,
+            Some(SubagentCancel::AlreadyEnded(SessionState::Completed))
+        );
+        assert!(!done.cancel.is_cancelled());
+        let answer = outcome
+            .map(|o| o.to_json(&done.subagent_id))
+            .unwrap_or_default();
+        assert_eq!(answer["cancelled"], false);
+        assert_eq!(answer["subagent_id"], done.subagent_id.as_str());
+        assert_eq!(answer["state"], "completed");
+        assert_eq!(
+            answer["message"],
+            "the subagent had already ended (completed)"
+        );
+        let snapshot = mgr.status_in_session(&session, Some(&done.subagent_id));
+        assert_eq!(snapshot[0].world.state, SessionState::Completed);
+        assert_eq!(snapshot[0].output.as_deref(), Some("a"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_a_running_subagent() -> Result<()> {
+        let mgr = SubagentManager::new(Arc::new(AllowAll), Arc::new(WaitForCancel));
+        let session = SessionId::new_ulid();
+        let root = principal(&session);
+        let cancel = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(64);
+
+        let running = mgr.spawn_async(&root, None, "a", "p", &cancel, tx).await?;
+        let outcome = mgr.cancel_in_session(&session, &running.subagent_id);
+        assert_eq!(
+            outcome,
+            Some(SubagentCancel::Cancelled(SessionState::Acting))
+        );
+        assert!(running.cancel.is_cancelled());
+        let answer = outcome
+            .map(|o| o.to_json(&running.subagent_id))
+            .unwrap_or_default();
+        assert_eq!(answer["cancelled"], true);
+        assert_eq!(answer["state"], "acting");
+
+        let res = running
+            .handle
+            .await
+            .map_err(|e| HarnessError::ToolExecution(e.to_string()))?;
+        assert!(matches!(res, Err(HarnessError::Cancelled)));
+        // Once it stopped, a second cancel says that it had already ended.
+        assert_eq!(
+            mgr.cancel_in_session(&session, &running.subagent_id),
+            Some(SubagentCancel::AlreadyEnded(SessionState::Cancelled))
+        );
         Ok(())
     }
 }

@@ -275,14 +275,15 @@ pub(crate) fn mcp_cancel(
     principal: &McpSessionPrincipal,
     params: SubagentCancelParams,
 ) -> Result<CallToolResult, CallToolResult> {
-    if !shared
+    // A subagent that already ended is not cancelled again: the answer says so.
+    let Some(outcome) = shared
         .subagents
         .cancel_in_session(&principal.session_id, &params.subagent_id)
-    {
+    else {
         return Err(fail(format!(
             "subagent `{}` not found in this session",
             params.subagent_id
         )));
-    }
-    json_result(&json!({ "cancelled": true, "subagent_id": params.subagent_id }))
+    };
+    json_result(&outcome.to_json(&params.subagent_id))
 }

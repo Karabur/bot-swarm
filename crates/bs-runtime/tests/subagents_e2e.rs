@@ -318,14 +318,18 @@ type BackendCell = Arc<OnceLock<(Arc<dyn CoreMcpBackend>, Arc<dyn PolicyGate>)>>
 async fn mcp_subagent_spawn_nests_up_to_the_depth_limit_inside_the_session() -> Result<()> {
     let cell: BackendCell = Arc::new(OnceLock::new());
     let seen_status: Arc<Mutex<Vec<(usize, usize)>>> = Arc::default();
+    type CancelAnswers = Vec<(bs_mcp::CallToolResult, bs_mcp::CallToolResult)>;
+    let seen_cancel: Arc<Mutex<CancelAnswers>> = Arc::default();
     let runner_cell = Arc::clone(&cell);
     let status_log = Arc::clone(&seen_status);
+    let cancel_log = Arc::clone(&seen_cancel);
     // Every run (the turn and each subagent) spawns one subagent through Core MCP and
     // answers with what it got back. The caller never names a parent: nesting follows the
     // caller's identity.
     let runner = ScriptedRunner::new(Box::new(move |req, _tx, _cancel| {
         let cell = Arc::clone(&runner_cell);
         let status_log = Arc::clone(&status_log);
+        let cancel_log = Arc::clone(&cancel_log);
         Box::pin(async move {
             let (backend, policy) = cell.get().cloned().ok_or(HarnessError::Cancelled)?;
             let res = dispatch_tool_call(
@@ -340,10 +344,12 @@ async fn mcp_subagent_spawn_nests_up_to_the_depth_limit_inside_the_session() -> 
             .await
             .map_err(|e| HarnessError::ToolExecution(e.to_string()))?;
             let text = tool_text(&res);
+            let mut spawned_id = None;
             let answer = if res.is_error {
                 format!("refused: {text}")
             } else {
                 let value: Value = serde_json::from_str(&text)?;
+                spawned_id = value["subagent_id"].as_str().map(str::to_owned);
                 format!("ok({})", value["output"].as_str().unwrap_or_default())
             };
             if req.principal.subagent_id.is_none() {
@@ -376,6 +382,30 @@ async fn mcp_subagent_spawn_nests_up_to_the_depth_limit_inside_the_session() -> 
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .push((count(&mine), count(&theirs)));
+
+                // The subagent finished: cancelling it says so and cancels nothing. Another
+                // session cannot cancel it.
+                let cancel_args = json!({ "subagent_id": spawned_id.unwrap_or_default() });
+                let mine = dispatch_tool_call(
+                    backend.as_ref(),
+                    policy.as_ref(),
+                    &req.principal,
+                    call("subagent.cancel", cancel_args.clone()),
+                )
+                .await
+                .map_err(|e| HarnessError::ToolExecution(e.to_string()))?;
+                let theirs = dispatch_tool_call(
+                    backend.as_ref(),
+                    policy.as_ref(),
+                    &other,
+                    call("subagent.cancel", cancel_args),
+                )
+                .await
+                .map_err(|e| HarnessError::ToolExecution(e.to_string()))?;
+                cancel_log
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((mine, theirs));
             }
             Ok(outcome(answer))
         })
@@ -422,6 +452,23 @@ async fn mcp_subagent_spawn_nests_up_to_the_depth_limit_inside_the_session() -> 
             .as_slice(),
         &[(4, 0)]
     );
+    {
+        let cancels = seen_cancel.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(cancels.len(), 1);
+        let (mine, theirs) = &cancels[0];
+        assert!(!mine.is_error, "{}", tool_text(mine));
+        let answer: Value = serde_json::from_str(&tool_text(mine))?;
+        assert_eq!(answer["cancelled"], false);
+        assert_eq!(answer["state"], "completed");
+        assert_eq!(
+            answer["message"],
+            "the subagent had already ended (completed)"
+        );
+        assert!(answer["subagent_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
+        assert!(theirs.is_error && tool_text(theirs).contains("not found in this session"));
+    }
 
     let deltas = collect_turn(&mut rx, &chat).await?;
     assert_depth_chain(&deltas, &chat);

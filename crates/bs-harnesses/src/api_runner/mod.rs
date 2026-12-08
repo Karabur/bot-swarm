@@ -274,8 +274,13 @@ impl ApiAgentRunner {
             }
             TOOL_SUBAGENT_CANCEL => {
                 let args: CancelArgs = serde_json::from_value(call.arguments.clone())?;
-                let cancelled = mgr.cancel_in_session(&principal.session_id, &args.subagent_id);
-                Ok(CallToolResult::json(&json!({ "cancelled": cancelled }))?)
+                let answer = mgr
+                    .cancel_in_session(&principal.session_id, &args.subagent_id)
+                    .map_or_else(
+                        || json!({ "cancelled": false }),
+                        |outcome| outcome.to_json(&args.subagent_id),
+                    );
+                Ok(CallToolResult::json(&answer)?)
             }
             other => Err(HarnessError::ToolExecution(format!(
                 "unsupported subagent tool `{other}`"
