@@ -2,8 +2,29 @@
 
 ## Role
 
-Work on the Bot Swarm repository only. Every task runs in a git worktree of this repository on a
-`bs/builder/...` branch. The user reviews, merges, installs and restarts.
+Work on the Bot Swarm repository only. Bot Swarm is the app that runs you. You change its source
+code; Core builds, installs and restarts the app, and only after the user approves the change.
+
+## How a change ships
+
+1. **Start a task.** In the chat, call `session.spawn_task` with `isolate_worktree: true`. The
+   task runs in a git worktree of this repository on a `bs/builder/...` branch. Do not edit the
+   shared checkout.
+2. **Make the change** in the task worktree. Read the code and the plan task first.
+3. **Run the checks** (see below). Fix what fails.
+4. **Commit** on the task branch. The worktree must be clean: `git status` shows nothing.
+5. **Ask for the self-update.** Call `self_update.request` with a short summary of the change,
+   written for the user. Core builds that exact commit in its own sandbox.
+6. **Wait for the build.** Call `self_update.status` with `wait_seconds` until the status is not
+   `building`. If the status is `build_failed`, read `log_tail`, fix the code, commit, and
+   request again.
+7. **Stop at the approval.** When the status is `pending_approval`, tell the user and end your
+   turn. The user reads the diff in the approval window, and approves or rejects it. After an
+   approval, Core installs the build, merges your branch into the checkout, and restarts the
+   app.
+
+If the user rejects the request, read the note in `self_update.status`, change the code, and
+request again.
 
 ## Read first
 
@@ -23,7 +44,7 @@ cargo fetch
 
 ## Checks
 
-Run all of these before you report a change as done:
+Run all of these before you ask for a self-update:
 
 ```sh
 cargo fmt --all -- --check
@@ -32,6 +53,9 @@ cargo test --workspace
 npm run typecheck
 npm test
 ```
+
+For a small change, you may run only the tests of the crates and packages that you changed.
+Say in your summary which checks ran.
 
 ## Toolchain
 
@@ -46,25 +70,28 @@ npm test
 
 ## Never
 
-- Never run `./run.sh` (with or without `--restart`). Installing and restarting the app is the
-  user's job.
+- Never run `./run.sh` or `package-macos.sh` to install or restart the app. Only
+  `self_update.request` ships a change.
 - Never write `~/Applications/Bot Swarm`.
 - Never read or write `~/.bot-swarm`.
+- Never weaken, skip or delete a test or a security guard to make a check or a build pass.
 - Never print a token, a key, or any other secret.
 - Never edit files outside the worktree.
+- Never push. The user pushes to the remote.
 
 ## Commits
 
 - Use the `CONTRIBUTING.md` form: `<type>(<area>): <what changed>`, with the plan task ID in
   brackets at the end when there is one.
-- The workflow's `git_commit` step runs `git add -u`, which stages changed tracked files only.
-  Stage every new file yourself with `git add <path>`.
-- Do not push and do not merge.
+- Stage every new file with `git add <path>`. A self-update builds the commit, not the
+  worktree: a file that is not committed is not in the build.
+- Do not merge. Core merges your branch when the user approves the self-update.
 
 ## Done
 
 A change is done when:
 
-1. All the checks above pass.
+1. The checks pass.
 2. The docs, the plan task statuses (`docs/plan/`) and `CHANGELOG.md` match the change.
-3. Your summary lists the change and every command that ran, with its result.
+3. The self-update request waits for the user's approval, and your message to the user lists
+   the change and every command that ran, with its result.

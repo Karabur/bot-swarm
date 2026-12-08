@@ -242,6 +242,13 @@ pub(crate) async fn apply_security_layer(
     for skipped in &plan.skipped_extensions {
         tracing::debug!(extension = %skipped.id, reason = %skipped.reason, "sandbox extension skipped");
     }
+    // The self-update tools exist only for a turn where the self-dev extension is active.
+    shared.self_update.set_session_enabled(
+        &session_id,
+        plan.active_extensions
+            .iter()
+            .any(|id| id == bs_security::SELF_DEV_EXTENSION_ID),
+    );
     shared
         .applied_path_grants
         .lock()

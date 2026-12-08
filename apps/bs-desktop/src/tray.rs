@@ -695,6 +695,28 @@ fn request_exit(app: &AppHandle, kind: ExitKind) {
     });
 }
 
+/// Exit after an approved self-update. The restart helper is already running: it opens the
+/// new build when this process is gone.
+///
+/// There is no second click here. The user approved "install and restart" in the approval
+/// window, which says that running tasks are stopped.
+pub fn exit_for_self_update(app: &AppHandle) {
+    if EXIT_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let state = app.state::<DesktopHostState>();
+    let sessions: Vec<SessionId> = active_sessions(&state.world_hub.snapshot())
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let host = app_handle.state::<DesktopHostState>();
+        stop_sessions_for_exit(&host.scheduler, &sessions).await;
+        app_handle.exit(0);
+    });
+}
+
 /// How the cancellation of running sessions ended before an exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExitStopReport {

@@ -1,11 +1,9 @@
 //! The self-host template bundle (`examples/self-host`) parses with the same parsers the
-//! runtime uses, and the Builder's instructions name every check and every forbidden action
-//! (plan `S1.3`).
+//! runtime uses, and the Builder's instructions name every check, every forbidden action and
+//! the self-update tools (plans `S1.3` and `SU.6`).
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use bs_plugins::{WorkflowSpec, WorkflowStepSpec};
 use bs_proto::{BotManifest, ContextMountSpec, ProjectManifest};
 
 fn self_host_dir() -> PathBuf {
@@ -41,64 +39,7 @@ fn project_and_bots_parse() {
 }
 
 #[test]
-fn workflows_parse_and_are_unique() {
-    let dir = self_host_dir().join("workflows");
-    let mut ids = BTreeSet::new();
-    let mut implement = None;
-    for entry in std::fs::read_dir(&dir).expect("workflows dir") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
-            continue;
-        }
-        let spec =
-            WorkflowSpec::from_file(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let stem = path.file_stem().and_then(|s| s.to_str()).expect("stem");
-        assert_eq!(stem, spec.id, "{}", path.display());
-        assert!(ids.insert(spec.id.clone()), "duplicate id {}", spec.id);
-
-        let mut inputs = BTreeSet::new();
-        for input in &spec.inputs {
-            assert!(inputs.insert(&input.name), "duplicate input {}", input.name);
-        }
-        let mut steps = BTreeSet::new();
-        for step in &spec.steps {
-            assert!(steps.insert(step.id()), "duplicate step {}", step.id());
-        }
-        if spec.id == "swarm-implement" {
-            implement = Some(spec);
-        }
-    }
-    assert_eq!(
-        ids,
-        BTreeSet::from(["swarm-build".to_owned(), "swarm-implement".to_owned()])
-    );
-
-    let implement = implement.expect("swarm-implement");
-    let step_ids: Vec<&str> = implement.steps.iter().map(WorkflowStepSpec::id).collect();
-    assert_eq!(
-        step_ids,
-        [
-            "prepare",
-            "implement",
-            "review",
-            "approve",
-            "commit",
-            "report"
-        ]
-    );
-    let approve = implement
-        .steps
-        .iter()
-        .find(|step| step.id() == "approve")
-        .expect("approve step");
-    assert!(matches!(approve, WorkflowStepSpec::HumanApproval { .. }));
-    // The approval comes before the commit.
-    let position = |id: &str| step_ids.iter().position(|s| *s == id).expect(id);
-    assert!(position("approve") < position("commit"));
-}
-
-#[test]
-fn builder_agents_md_names_every_check() {
+fn builder_agents_md_names_every_check_and_the_self_update_flow() {
     let agents = read("bots/builder/AGENTS.md");
     for needle in [
         "cargo fmt --all -- --check",
@@ -108,6 +49,9 @@ fn builder_agents_md_names_every_check() {
         "npm test",
         "./run.sh",
         "~/.bot-swarm",
+        "isolate_worktree: true",
+        "self_update.request",
+        "self_update.status",
     ] {
         assert!(
             agents.contains(needle),

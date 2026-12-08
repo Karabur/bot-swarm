@@ -1,5 +1,5 @@
 name = "Builder"
-role = "Implements, tests, and commits changes in the Bot Swarm repository."
+role = "Changes Bot Swarm itself: implements, tests, commits, and asks for a self-update."
 # Change this to the provider you signed in to (see docs/self-hosting.md).
 harness = "claude"
 max_concurrent_sessions = 2

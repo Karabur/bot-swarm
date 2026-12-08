@@ -2,59 +2,77 @@
 
 ## What this is
 
-A Builder Bot works on the Bot Swarm repository itself. It reads the code, edits it, builds it,
-runs the checks, and hands back a commit on a `bs/builder/...` branch. You review the branch,
-merge it, and restart the app.
+A Bot works on the Bot Swarm repository itself, and the running app updates itself from the
+Bot's commit:
 
-The Bot does **not** replace the running app. Installing a build and restarting stay with you.
+1. You ask the Bot for a change.
+2. The Bot makes the change in a git worktree, runs the checks, and commits.
+3. The Bot calls `self_update.request`. Core builds that commit in its own sandbox.
+4. The approval window shows the diff against the running build, and the build result.
+5. You approve. Core installs the build, merges the commit into your checkout, and restarts
+   the app. Or you reject, and nothing changes.
 
-The plan for this feature is [`docs/plan/11-self-hosting-swarm-builder.md`](./plan/11-self-hosting-swarm-builder.md).
+The Bot never builds the installed app, never installs it, and never restarts it. Core does
+these steps from a fixed pipeline, and only after your approval.
+
+Everything is local. Nothing is pushed. You push your checkout to a remote when you want.
+
+The plans for this feature are
+[`docs/plan/11-self-hosting-swarm-builder.md`](./plan/11-self-hosting-swarm-builder.md) (the
+toolchain and the Builder template) and
+[`docs/plan/12-self-update.md`](./plan/12-self-update.md) (the self-update).
 
 ## Prerequisites
 
-- The macOS desktop app, built from this repository (`./run.sh`, see [README.md](../README.md)).
+- macOS, and the desktop app installed from this repository with `./run.sh` (see
+  [README.md](../README.md)). A self-update needs the versioned install in
+  `~/Applications/Bot Swarm`. A `tauri dev` run cannot update itself.
 - A provider that you signed in to in Bot Swarm (Claude, Codex or Antigravity).
 - Rust (rustup) and Node.js on this machine: the normal developer setup in
   [CONTRIBUTING.md](../CONTRIBUTING.md). Install the toolchain that `rust-toolchain.toml` pins
-  before you start (`rustup show` in the repository installs it). The Bot cannot install it.
+  before you start (`rustup show` in the repository installs it). The Bot and the build sandbox
+  cannot install it.
 
-## 1. Install the template
+## 1. Give a Project the repository
 
-In the repository root:
+Use one of these.
+
+**A Project that you have.** Add the checkout to the Project as a local folder
+(`[[context]] kind = "local_dir"` in its `project.toml`). Put the text of
+[`examples/self-host/bots/builder/AGENTS.md`](../examples/self-host/bots/builder/AGENTS.md) into
+the `AGENTS.md` of the Bot that does the work.
+
+**The template.** In the repository root:
 
 ```sh
 cargo build -p bs-headless
 ./target/debug/bot-swarm-daemon selfhost install --repo .
 ```
 
-This writes:
+This writes `.bot-swarm/project.toml` (the Project `proj_bot_swarm`, which mounts the
+repository) and `.bot-swarm/bots/builder/` (the Builder Bot: `bot.toml`, `SOUL.md`,
+`AGENTS.md`). The command refuses to overwrite an existing `project.toml`. Add `--force` to
+write the files again. The Builder uses the `claude` harness. If you signed in to another
+provider, change `harness` in `bot.toml`.
 
-- `.bot-swarm/project.toml`: the Project `proj_bot_swarm`, which mounts the repository.
-- `.bot-swarm/bots/builder/`: the Builder Bot (`bot.toml`, `SOUL.md`, `AGENTS.md`).
-- `.bot-swarm/workflows/`: `swarm-implement.yaml` and `swarm-build.yaml`.
+Then open the repository as a Project in Bot Swarm. A config file that an agent or a tool wrote
+is not trusted until you approve it: the approval window shows `project.toml` and `bot.toml`
+as pending. Approve both.
 
-The command refuses to overwrite an existing `project.toml`. Add `--force` to write the
-template files again. The source of the template is [`examples/self-host/`](../examples/self-host).
+## 2. Enable the two extensions
 
-The Builder uses the `claude` harness. If you signed in to another provider, change `harness`
-in `.bot-swarm/bots/builder/bot.toml` (for example `codex`) before the next step.
+Both are off by default. Switch them on for the Bot that does the work, not for all Bots:
 
-## 2. Trust the configs
+- tray → **Settings…** → **Access & Security** → **Sandbox extensions**, or
+- on the command line:
 
-Open the repository as a Project in Bot Swarm. A config file that an agent or a tool wrote is
-not trusted until you approve it. The approval window shows `project.toml` and `bot.toml` as
-pending. Approve both. The Builder then appears in the Project.
+  ```sh
+  bot-swarm-daemon security extension bundled.sandbox.toolchain on --bot bot_builder
+  bot-swarm-daemon security extension bundled.sandbox.self-dev on --bot bot_builder
+  ```
 
-## 3. Enable the toolchain
-
-The `bundled.sandbox.toolchain` extension is off by default. Switch it on for the Builder Bot
-only:
-
-- tray → **Settings…** → **Access & Security** → **Sandbox extensions** → `bundled.sandbox.toolchain` → on for
-  the Builder Bot, or
-- `bot-swarm-daemon security extension bundled.sandbox.toolchain on --bot bot_builder`
-
-With it on, a Builder session can run `cargo`, `rustc`, `node` and `npm` from this machine:
+`bundled.sandbox.toolchain` lets a session run `cargo`, `rustc`, `node` and `npm` from this
+machine:
 
 - It reads the folders of these programs, the `npm` package folder and the Rustup home. It
   cannot write them.
@@ -63,71 +81,144 @@ With it on, a Builder session can run `cargo`, `rustc`, `node` and `npm` from th
 - In the `proxy` network mode, the session reaches crates.io and the npm registry without
   asking.
 
-## 4. Ask the Builder
+`bundled.sandbox.self-dev` opens no path, no host and no secret. It gives the session two tools,
+`self_update.request` and `self_update.status`, and tells the Bot how to use them. It applies
+only in a checkout of the Bot Swarm repository. Without it, a Bot has no way to ask for a
+self-update.
 
-Open a chat with the Builder and say:
+## 3. Ask for a change
 
-> Run the swarm-implement workflow with task: \<your change\>
+Open a chat with the Bot and say what you want. The Bot starts a task in a new git worktree,
+makes the change, runs the checks, and commits on a `bs/<bot>/...` branch. Then it calls
+`self_update.request` and tells you that the request waits for you.
 
-`workflow.run` works from the Bot's `chat` session. The run starts a task session in a new git
-worktree. The workflow prepares the worktree, implements and checks the change, reviews the
-diff, and then waits for your approval.
+## 4. Approve or reject
 
-To build the desktop app in a worktree without changing code, ask for the `swarm-build`
-workflow instead.
+The build starts when the Bot asks. The request reaches the approval window (tray →
+**Approvals**) only after the build passes. A failed build goes back to the Bot with the end of
+the build log, and you see no request.
 
-## 5. Review, merge, restart
+The approval window shows:
 
-1. Read the summary and the review in the approval request. Approve to commit, or deny to stop.
-2. The run commits on a `bs/builder/...` branch, with the subject `self-host: <task>`.
-3. Review the commit:
+- The Bot's summary, marked as the Bot's words.
+- The commits and the changed files, with the full diff. The diff compares the commit with the
+  build that runs now, not with the branch point.
+- Warnings, for example commits of the running build that this update drops.
+- The sensitive areas that the diff touches (see the table below).
+- The build time and the end of the build log.
 
-   ```sh
-   git log -1 --stat <branch>
-   git diff main...<branch>
-   ```
+**Approve, install and restart** installs the build, merges the commit into your checkout
+(fast-forward only), and restarts the app. If the diff touches a sensitive area, macOS asks for
+Touch ID first. **Reject** takes a note that the Bot reads.
 
-4. Merge the branch.
-5. Run `./run.sh --restart`. The tray menu shows the new build name.
+You approve one exact commit. If the Bot commits again, it must request again, and you see a
+new diff. A new request replaces a request that waits.
+
+| Area in the window | Paths |
+| :--- | :--- |
+| Security code | `crates/bs-sandbox`, `bs-security`, `bs-vault`, `bs-mcp`, `bs-federation`, the policy and approval gates, the session security code, the trusted windows |
+| The self-update system | `crates/bs-runtime/src/self_update`, the desktop self-update commands, `live_update.rs` |
+| Build scripts and dependencies | `run.sh`, `scripts/`, `build.rs`, `Cargo.toml`, `Cargo.lock`, `package.json`, `package-lock.json`, `.cargo/`, `.npmrc`, the toolchain files |
+| Database migration | `crates/bs-storage/src/migrations`. After a migration runs, an older build cannot open the data, so a rollback does not work. |
+| Bot instructions | `AGENTS.md`, `CLAUDE.md`, `.claude/`, `examples/self-host/` |
+
+The list is compiled into the running app (`crates/bs-runtime/src/self_update/classify.rs`). A
+commit cannot change the rules for its own review.
+
+## 5. After the restart
+
+The new build starts and reports that it is healthy. The tray menu shows the new build name, and
+the Bot's chat gets a note that the update is active.
+
+If the new build does not start, a helper script from the old build points `current` back to the
+previous build and opens it. The request then shows `rolled_back`.
+
+A build that starts, but is wrong in use, is not detected. Go back yourself:
+
+```sh
+./run.sh --rollback
+```
+
+## How the build is contained
+
+When the build runs, nobody has reviewed the Bot's commit, and a build runs code from the
+commit (`build.rs`, proc macros). Thus Core builds in a kernel sandbox of its own, not in the
+Bot's session:
+
+- **Files.** The build writes only the build area, `~/.bot-swarm/self-dev/work`. It reads the
+  toolchain folders and the system. It cannot read your home folder, `~/.bot-swarm`, `~/.ssh`
+  or the vault.
+- **Environment.** The build starts from an empty environment. No token and no key is passed.
+- **Network.** The build has no network. Before the build, two fixed commands can download
+  dependencies: `cargo fetch --locked` and `npm ci --ignore-scripts`. They run no code from
+  the commit. Core tries them offline first. It never goes online for a commit that has a
+  `.cargo/` folder or an `.npmrc` file.
+- **Source.** Core takes the commit from the git object store, not from the worktree. A file
+  that the Bot did not commit is not in the build.
+- **Script.** Core runs `apps/bs-desktop/scripts/package-macos.sh` of the commit. A change to
+  it shows as a build-script change in the approval window.
+- **Guard tests.** If the diff touches `crates/bs-sandbox` or `crates/bs-security`, Core runs
+  the tests of these two crates after your approval and before the install. A failure stops
+  the install.
+
+One limit: the installed app is not sandboxed. A change that you approve runs with your rights
+after the restart. The approval window is the gate. Read the diff.
+
+## Check the build pipeline by hand
+
+```sh
+./target/debug/bot-swarm-daemon selfdev check --repo . --commit HEAD
+```
+
+This runs the same sandboxed build for a commit, without a request and without an install. Add
+`--promote` to keep the result as the trusted build area, which makes the next build faster.
+The log is `~/.bot-swarm/self-dev/check.log`.
 
 ## What the Bot cannot do
 
 - Install the app or restart it. `~/Applications/Bot Swarm` is outside the workspace, so the
-  sandbox refuses the write. The Builder's instructions also forbid `./run.sh`.
+  sandbox refuses the write. The Bot's instructions also forbid `./run.sh`.
+- Approve its own request. Only the trusted approval window can call the approve command.
+- Change what you approved. The request names a commit ID. The build, the diff, the install
+  and the merge all use that ID.
 - Read or write `~/.bot-swarm`. The core deny list does not change.
-- Read `~/.ssh`, `~/.cargo/credentials.toml` or `~/.npmrc`. The extension opens only the
-  program folders and the Rustup home.
-- Merge or push. It commits on its task branch only.
+- Read `~/.ssh`, `~/.cargo/credentials.toml` or `~/.npmrc`.
+- Push. Nothing in this flow pushes.
 
 ## Troubleshooting
 
 | Problem | Cause and fix |
 | :--- | :--- |
-| `cargo: command not found` | The toolchain extension is off for this Bot. Do step 3. Also check that the daemon finds `cargo` (Settings shows the extension as not applicable when it does not). |
-| Offline dependency errors (`failed to download`, `ENOTFOUND`) | The build cache in the new worktree is cold. Ask the Builder to run `cargo fetch` and `npm ci` in the chat first. In `proxy` mode, check that the extension is on. |
-| `rustup` wants to write (`could not create ... .rustup`) | The toolchain in `rust-toolchain.toml` is not installed. Run `rustup show` in the repository yourself, outside the sandbox. |
-| `npm` is missing | Node.js is not installed where the daemon looks (`PATH`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.volta/bin`, …). Install Node.js 22 or newer, or start the app from a shell that has `node` on its `PATH`. |
+| The Bot has no `self_update.request` tool | `bundled.sandbox.self-dev` is off for this Bot, or the Project folder is not a Bot Swarm checkout. Do step 2. |
+| "A self-update is built from the commit of a task worktree, and this session has none" | The Bot called the tool from the chat. It must start a task with `isolate_worktree: true`. |
+| "The worktree has changes that are not committed" | The Bot must commit, or remove the files, before it asks. |
+| "Self-update needs the desktop app from a versioned install" | The app runs from `tauri dev` or from a copied bundle. Install it with `./run.sh`. |
+| "the running build changed since the request" | The app restarted into another build after the request. Ask the Bot to request again. |
+| "The branch was not merged into your checkout" | Your checkout has commits or changes that block a fast-forward. The new build is installed. Merge the `bs/...` branch yourself. |
+| `cargo: command not found` in the Bot's session | The toolchain extension is off for this Bot. Do step 2. |
+| `rustup` wants to write (`could not create ... .rustup`) | The toolchain in `rust-toolchain.toml` is not installed. Run `rustup show` in the repository yourself. |
+| The build fails at `cargo fetch` or `npm ci` | The machine is offline, and the build area has no copy of a new dependency. Connect, and ask the Bot to request again. |
 
 ## Acceptance checklist
 
-Manual, on macOS, with the desktop app built from this repository.
+Manual, on macOS, with the desktop app installed by `./run.sh`.
 
-1. `cargo test -p bs-security && cargo test -p bs-runtime --test self_host_templates && cargo test -p bs-headless selfhost`
+1. `cargo test -p bs-security && cargo test -p bs-runtime --test self_update --test self_host_templates && cargo test -p bs-headless selfhost`
    passes.
-2. `./target/debug/bot-swarm-daemon selfhost install --repo .` writes
-   `.bot-swarm/{project.toml,workflows/,bots/builder/}`.
-3. The app lists the repository as a Project; approving the pending configs makes the Builder
-   appear. `bot.toml` and `project.toml` are pinned in `state.db`.
-4. With `bundled.sandbox.toolchain` off, a Builder turn that runs `cargo --version` fails.
-   With it on for the Builder, it prints a version. The extension list shows it as off by
-   default on the node.
-5. The Builder runs `swarm-implement` with a small task (for example, fix a typo in
-   `docs/highlights.md`). It edits, checks, and asks for approval.
-6. After approval, `git log --oneline --all --grep="self-host:"` shows one commit on a
-   `bs/builder/...` branch, and the worktree is clean.
-7. Merging the branch and running `./run.sh --restart` starts the new build. The tray menu shows
-   the new build name.
-8. A Builder turn that tries `./run.sh --restart` or writing
-   `~/Applications/Bot Swarm` fails. A turn that tries to read `~/.bot-swarm/state.db` or
-   `~/.cargo/credentials.toml` fails.
-9. `cargo clippy --workspace --all-targets -- -D warnings` passes.
+2. `bot-swarm-daemon selfdev check --repo . --commit HEAD` builds the app in the sandbox.
+3. With `bundled.sandbox.self-dev` off, the Bot's tool list has no `self_update.*` tool. With it
+   on, in a Project that mounts the checkout, the list has both.
+4. The Bot makes a small change (for example, a typo in `docs/highlights.md`) in a task
+   worktree, commits, and asks for a self-update. The approval window shows the request after
+   the build, with the diff and no sensitive area.
+5. **Reject** with a note: the Bot's session gets the note, and nothing is installed.
+6. **Approve**: the app restarts, the tray menu shows the new build name,
+   `~/Applications/Bot Swarm/current` points to it, the checkout `HEAD` is the Bot's commit,
+   and the Bot's chat says that the update is active.
+7. A change to `crates/bs-security` shows the security area, and the approval asks for Touch
+   ID.
+8. A commit that breaks start-up (for example, a panic at the top of `main`) is rolled back:
+   the previous build opens again, and the request shows `rolled_back`.
+9. A Bot turn that tries `./run.sh --restart`, or a write to `~/Applications/Bot Swarm`, fails.
+   A turn that tries to read `~/.bot-swarm/state.db` fails.
+10. `cargo clippy --workspace --all-targets -- -D warnings` passes.

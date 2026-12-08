@@ -31,6 +31,7 @@ The fixes below close the findings of the third design review (review-3). Each c
 ### Added
 
 - Self-hosting: a Builder Bot can work on the Bot Swarm repository with a read-only toolchain and a workspace build cache. See docs/self-hosting.md.
+- Self-update: with the `bundled.sandbox.self-dev` extension on, a Bot asks for a self-update of its commit (`self_update.request`, `self_update.status`). Core builds the commit in its own sandbox, the approval window shows the diff against the running build with the sensitive areas marked, and an approval installs the build, merges the commit into the checkout and restarts the app. A build that does not start is rolled back. `bot-swarm-daemon selfdev check` runs the sandboxed build by hand. The extension is off by default. See docs/self-hosting.md and docs/plan/12-self-update.md.
 - Tests for `nono` profile checks, the live `bwrap` sandbox and KDF header bounds (S-TESTS).
 - `LICENSE-MIT` and `LICENSE-APACHE`, matching `MIT OR Apache-2.0` in `Cargo.toml` (OPS).
 - `SECURITY.md`, `CONTRIBUTING.md`, `RELEASING.md` and this changelog (OPS).

@@ -14,6 +14,7 @@ pub mod live_update;
 pub mod logging;
 pub mod model_commands;
 pub mod onboarding;
+pub mod self_update_commands;
 pub mod settings_commands;
 pub mod skin_protocol;
 pub mod ssh_keys_commands;
@@ -273,6 +274,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             upstream_pr_commands::package_upstream_pr_status,
             upstream_pr_commands::upstream_prs_pending,
             upstream_pr_commands::upstream_pr_resolve,
+            self_update_commands::self_update_list,
+            self_update_commands::self_update_resolve,
             ipc_commands::approval_list_pending,
             ipc_commands::approval_resolve,
             ipc_commands::config_trust_list_pending,
@@ -386,6 +389,9 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                     tracing::warn!(error = %err, "could not open the welcome view");
                 }
             }
+            // Before the live-update watcher: a self-update that was installed before this
+            // start is confirmed here, and the restart helper waits for that.
+            self_update_commands::start(&app_handle);
             live_update::start(&app_handle);
             // A new access request brings up the Access & Security window.
             trusted_ui::access_window::spawn_pending_request_watcher(&app_handle);

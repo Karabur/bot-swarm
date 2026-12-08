@@ -22,6 +22,8 @@
 //! - Logic plugins ([`LogicPluginHost`]): approved plugin packages run in QuickJS; their
 //!   tools join the Core MCP tools for the sessions their manifest allows, and reload after
 //!   an approved change.
+//! - Self-update ([`self_update`]): a Bot asks Core to build and install a commit of Bot
+//!   Swarm; Core builds it in a sandbox and installs it only after the user approves the diff.
 //! - [`ConfigTrustMonitor`]: watches pinned `bot.toml` / `project.toml` files and moves a
 //!   Bot or Project to `PendingConfigTrust` when one changes outside Bot Swarm (`SEC-S2`).
 
@@ -41,6 +43,7 @@ pub mod sandbox_policy;
 pub mod sandbox_tree;
 pub mod secret_admin;
 pub mod security_host;
+pub mod self_update;
 mod session_security;
 pub mod session_tmp;
 pub mod ssh_broker;

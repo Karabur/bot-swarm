@@ -6,6 +6,11 @@
 > **Status (2026-12-03):** `S1.1`–`S1.5` built. All automated exit criteria pass. The manual
 > acceptance checklist ([§8](#8-acceptance-checklist)) is not run yet: it needs the desktop app
 > and a signed-in provider.
+> **Superseded in part (2026-12-08):** [`12-self-update.md`](./12-self-update.md) replaces the
+> manual merge, install and restart. The `swarm-implement` and `swarm-build` workflows are
+> deleted, and invariants 3 and 5 of [§3](#3-security-invariants) changed: Core installs and
+> merges after the user approves the commit. The task texts below are the record of what was
+> built on 2026-12-03.
 
 This plan takes the swarm from "a Bot can change Bot Swarm packages" to "a Bot can change the
 Bot Swarm repository": read the code, edit it, build it, run its tests, and hand back a committed

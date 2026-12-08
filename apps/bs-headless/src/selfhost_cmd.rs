@@ -1,5 +1,5 @@
-//! `bot-swarm-daemon selfhost install`: writes the self-host template (a Project, the Builder
-//! Bot and two workflows) into `<repo>/.bot-swarm/` of a Bot Swarm checkout.
+//! `bot-swarm-daemon selfhost install`: writes the self-host template (a Project and the
+//! Builder Bot) into `<repo>/.bot-swarm/` of a Bot Swarm checkout.
 //!
 //! The templates are the files in `examples/self-host/`, embedded at build time. The command
 //! only writes files. The app still asks the user to trust `project.toml` and `bot.toml`
@@ -24,18 +24,6 @@ const BOTS: &[(&str, &str, &str, &str)] = &[(
     BUILDER_AGENTS_MD,
 )];
 
-/// Workflows of the template: (file name, contents).
-const WORKFLOWS: &[(&str, &str)] = &[
-    (
-        "swarm-implement.yaml",
-        include_str!("../../../examples/self-host/workflows/swarm-implement.yaml"),
-    ),
-    (
-        "swarm-build.yaml",
-        include_str!("../../../examples/self-host/workflows/swarm-build.yaml"),
-    ),
-];
-
 #[derive(Debug, Args)]
 pub struct SelfhostArgs {
     #[command(subcommand)]
@@ -45,8 +33,8 @@ pub struct SelfhostArgs {
 /// Self-host commands.
 #[derive(Debug, Subcommand)]
 pub enum SelfhostCommand {
-    /// Write the self-host template (Project, Builder Bot, workflows) into
-    /// `<repo>/.bot-swarm/`. Works without the daemon.
+    /// Write the self-host template (Project, Builder Bot) into `<repo>/.bot-swarm/`. Works
+    /// without the daemon.
     Install {
         /// The Bot Swarm repository checkout.
         #[arg(long, default_value = ".")]
@@ -65,7 +53,8 @@ pub async fn run(args: SelfhostArgs) -> Result<()> {
             println!(
                 "Installed the self-host template in {}. Next: open the repository in Bot \
                  Swarm, trust project.toml and bot.toml in the approval window, enable \
-                 bundled.sandbox.toolchain for Builder, and start a chat.",
+                 bundled.sandbox.toolchain and bundled.sandbox.self-dev for Builder, and start \
+                 a chat.",
                 repo.join(".bot-swarm").display()
             );
             Ok(())
@@ -109,25 +98,12 @@ pub async fn install(repo: &Path, force: bool) -> Result<PathBuf> {
             .await
             .with_context(|| format!("could not write the {slug} Bot"))?;
     }
-
-    let workflows = paths.workflows_dir();
-    std::fs::create_dir_all(&workflows)
-        .with_context(|| format!("could not create {}", workflows.display()))?;
-    for (name, contents) in WORKFLOWS {
-        let path = workflows.join(name);
-        if path.exists() && !force {
-            continue;
-        }
-        std::fs::write(&path, contents)
-            .with_context(|| format!("could not write {}", path.display()))?;
-    }
     Ok(repo)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bs_plugins::WorkflowSpec;
     use tempfile::TempDir;
 
     fn checkout() -> TempDir {
@@ -161,12 +137,8 @@ mod tests {
             std::fs::read_to_string(builder.join("AGENTS.md")).expect("AGENTS.md"),
             BUILDER_AGENTS_MD
         );
-
-        for (name, _) in WORKFLOWS {
-            let spec = WorkflowSpec::from_file(&root.join("workflows").join(name))
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(format!("{}.yaml", spec.id), *name);
-        }
+        // The template has no workflows: a self-update ships a change.
+        assert!(!root.join("workflows/swarm-implement.yaml").exists());
     }
 
     #[tokio::test]

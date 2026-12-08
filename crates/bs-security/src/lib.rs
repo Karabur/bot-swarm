@@ -29,6 +29,7 @@ pub use extensions::gh::{
     gh_placeholder_token, GhExtension, GH_EXTENSION_ID, GH_PLACEHOLDER_TOKEN,
 };
 pub use extensions::git::{risky_git_config_keys, GitExtension, GIT_EXTENSION_ID};
+pub use extensions::self_dev::{SelfDevExtension, SELF_DEV_EXTENSION_ID, SELF_DEV_REPO_MARKER};
 pub use extensions::ssh::{ssh_proxy_command_script, SshExtension, SSH_EXTENSION_ID};
 pub use extensions::toolchain::{ToolchainExtension, TOOLCHAIN_CACHE_DIR, TOOLCHAIN_EXTENSION_ID};
 pub use grants::{covers, describe_request, grant_key, Grant, GrantScope, GrantSet};

@@ -359,6 +359,8 @@ mod tests {
         let approval_html = String::from_utf8_lossy(&approval.body);
         assert!(approval_html.contains("config_trust_list_pending"));
         assert!(approval_html.contains("config_trust_resolve"));
+        assert!(approval_html.contains("self_update_list"));
+        assert!(approval_html.contains("self_update_resolve"));
     }
 
     #[test]

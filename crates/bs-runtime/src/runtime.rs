@@ -129,6 +129,8 @@ pub(crate) struct RuntimeShared {
     pub context: crate::project_context::ProjectContextService,
     /// Logic plugins of the installed packages and their MCP tools.
     pub logic_plugins: Arc<crate::logic_plugins::LogicPluginHost>,
+    /// Self-update: builds and installs a Bot's commit of Bot Swarm after the user approves.
+    pub self_update: Arc<crate::self_update::SelfUpdateService>,
 }
 
 impl RuntimeShared {
@@ -268,7 +270,14 @@ impl AgentRuntime {
             deps.db.clone(),
             Arc::clone(&deps.policy_gate),
         );
+        let self_update = crate::self_update::SelfUpdateService::new(
+            &config,
+            &sandbox,
+            deps.db.clone(),
+            Arc::clone(&deps.world_hub),
+        );
         let shared = Arc::new_cyclic(|weak: &Weak<RuntimeShared>| RuntimeShared {
+            self_update,
             subagents: Arc::new(SubagentManager::new(
                 Arc::clone(&deps.policy_gate),
                 Arc::new(crate::subagents::RuntimeSubagentExecutor::new(weak.clone())),
@@ -394,6 +403,11 @@ impl AgentRuntime {
         ssh: Option<Arc<dyn bs_core::SshTransport>>,
     ) {
         self.shared.context.set_test_transports(http, ssh);
+    }
+
+    /// The self-update service of this node.
+    pub fn self_update(&self) -> Arc<crate::self_update::SelfUpdateService> {
+        Arc::clone(&self.shared.self_update)
     }
 
     /// The security kernel of this node (registered sandbox extensions).

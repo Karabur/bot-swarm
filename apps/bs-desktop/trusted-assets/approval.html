@@ -200,6 +200,32 @@
       font-size: 12px;
       font-weight: 500;
     }
+    .su-summary {
+      font-size: 13px;
+      margin-bottom: 10px;
+      padding: 8px 10px;
+      border-left: 3px solid var(--accent-line);
+      background: var(--accent-soft);
+      border-radius: 0 6px 6px 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .su-box {
+      font-size: 13px;
+      margin-bottom: 10px;
+      padding: 8px 10px;
+      border-radius: 6px;
+    }
+    .su-box.sensitive { border: 1px solid var(--danger-line); background: var(--danger-soft); color: var(--danger-text); }
+    .su-box.warning { border: 1px solid var(--warn); background: var(--warn-soft); color: var(--warn-text); }
+    .su-box ul { margin: 4px 0 0; padding-left: 18px; }
+    .su-box code, .su-list code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .su-list { font-size: 12px; margin: 0 0 10px; }
+    .su-list summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-bottom: 4px; }
+    .su-list ul { margin: 4px 0 0; padding-left: 18px; }
+    pre.diff.su-diff { max-height: 460px; }
+    .su-status { font-size: 12px; color: var(--muted); margin-top: 8px; }
+    .su-status.done { color: var(--ok-text); font-weight: 600; }
   </style>
 </head>
 <body>
@@ -211,6 +237,7 @@
     <span class="trust-pill">core-approval:// isolated</span>
   </header>
 
+  <section id="self-updates"></section>
   <main id="queue"><div class="empty">Loading pending approvals...</div></main>
   <section id="workflow-approvals"></section>
   <section id="upstream-prs"></section>
@@ -610,8 +637,166 @@
       }
     }
 
+    // A self-update: a Bot's commit of Bot Swarm itself, built by Core in its sandbox. Every
+    // text that comes from the Bot or the repository is shown as text only.
+    async function resolveSelfUpdate(view, approved, noteEl, errEl, statusEl, buttons) {
+      let done = null;
+      await runDecision(
+        buttons,
+        errEl,
+        async () => {
+          statusEl.className = "su-status";
+          statusEl.textContent = approved
+            ? "Installing… Bot Swarm restarts when the install is done."
+            : "";
+          try {
+            done = await invoke("self_update_resolve", {
+              request_id: view.request.id,
+              approved,
+              note: noteEl.value.trim() || null,
+            });
+          } catch (err) {
+            statusEl.textContent = "";
+            throw err;
+          }
+        },
+        async () => {
+          // After an approval the card stays, with the result, until the app restarts.
+          if (approved && done) {
+            statusEl.className = "su-status done";
+            statusEl.textContent = done.message;
+            return;
+          }
+          await loadSelfUpdates();
+        },
+      );
+    }
+
+    function suList(title, items, open, render) {
+      const details = el("details", "su-list");
+      details.open = open;
+      details.appendChild(el("summary", null, title + " (" + items.length + ")"));
+      const ul = el("ul");
+      for (const item of items) ul.appendChild(render(item));
+      details.appendChild(ul);
+      return details;
+    }
+
+    function suCodeLine(code, text) {
+      const li = el("li");
+      li.appendChild(el("code", null, code));
+      if (text) li.appendChild(document.createTextNode(" " + text));
+      return li;
+    }
+
+    function renderSelfUpdate(view) {
+      const req = view.request;
+      const card = el("section", "card");
+      const meta = el("div", "meta");
+      const fields = [
+        ["Request", req.id],
+        ["Bot", req.bot_id || "unknown"],
+        ["Branch", req.branch || "n/a"],
+        ["Commit", String(req.commit).slice(0, 12)],
+        ["Running build", req.base_build_id || "unknown"],
+        ["New build", req.build_id || "n/a"],
+        ["Build", "passed in Core's sandbox" + (req.build_seconds != null ? " (" + req.build_seconds + " s)" : "")],
+      ];
+      for (const [k, v] of fields) {
+        const d = el("div");
+        d.appendChild(el("strong", null, k + ": "));
+        d.appendChild(document.createTextNode(String(v ?? "")));
+        meta.appendChild(d);
+      }
+      card.appendChild(meta);
+
+      const summary = el("div", "su-summary");
+      summary.appendChild(el("strong", null, "The Bot says: "));
+      summary.appendChild(document.createTextNode(String(req.summary ?? "")));
+      card.appendChild(summary);
+
+      if (req.flags && req.flags.length > 0) {
+        const box = el("div", "su-box sensitive");
+        box.appendChild(el("strong", null, "This update changes sensitive areas. Read these parts of the diff with care:"));
+        const ul = el("ul");
+        for (const flag of req.flags) {
+          const li = el("li", null, flag.title);
+          const paths = el("ul");
+          for (const path of flag.paths) paths.appendChild(suCodeLine(path));
+          li.appendChild(paths);
+          ul.appendChild(li);
+        }
+        box.appendChild(ul);
+        card.appendChild(box);
+      }
+      if (req.warnings && req.warnings.length > 0) {
+        const box = el("div", "su-box warning");
+        const ul = el("ul");
+        for (const warning of req.warnings) ul.appendChild(el("li", null, warning));
+        box.appendChild(ul);
+        card.appendChild(box);
+      }
+      if (req.reverts && req.reverts.length > 0) {
+        card.appendChild(suList("Commits of the running build that this update removes", req.reverts, true,
+          (c) => suCodeLine(c.sha, c.subject)));
+      }
+      card.appendChild(suList("Commits added", req.commits || [], true, (c) => suCodeLine(c.sha, c.subject)));
+      card.appendChild(suList("Files changed", req.files || [], false, (f) => suCodeLine(
+        f.status + " " + f.path,
+        f.additions == null ? "(binary)" : "+" + f.additions + " −" + f.deletions,
+      )));
+
+      card.appendChild(el("h3", "section", "Diff against the running build"));
+      const diff = el("pre", "diff su-diff");
+      diff.innerHTML = renderDiff(view.diff);
+      card.appendChild(diff);
+      if (view.diff_truncated) {
+        const more = el("div", "su-status", "The diff is longer than this window shows. Read the rest with git: git diff "
+          + String(req.base_commit || "").slice(0, 12) + " " + String(req.commit).slice(0, 12));
+        card.appendChild(more);
+      }
+
+      const log = el("details", "su-list");
+      log.appendChild(el("summary", null, "End of the build log"));
+      log.appendChild(el("pre", "config", view.log_tail));
+      card.appendChild(log);
+
+      const note = el("textarea");
+      note.placeholder = "Optional note for the Bot (why you reject, what to change)...";
+      card.appendChild(note);
+      const errEl = el("div", "cfg-error");
+      card.appendChild(errEl);
+      const statusEl = el("div", "su-status",
+        "Approve installs this build and restarts Bot Swarm. Running tasks are stopped. If the new build does not start, the previous build starts again.");
+      card.appendChild(statusEl);
+      const actions = el("div", "actions");
+      const reject = el("button", "reject", "Reject");
+      const approve = el("button", "approve", "Approve, install and restart" + (view.needs_touch_id ? " (TouchID)" : ""));
+      const buttons = [reject, approve];
+      reject.addEventListener("click", () => resolveSelfUpdate(view, false, note, errEl, statusEl, buttons));
+      approve.addEventListener("click", () => resolveSelfUpdate(view, true, note, errEl, statusEl, buttons));
+      actions.appendChild(reject);
+      actions.appendChild(approve);
+      card.appendChild(actions);
+      return card;
+    }
+
+    async function loadSelfUpdates() {
+      const root = document.getElementById("self-updates");
+      if (!invoke) return;
+      try {
+        const items = await invoke("self_update_list");
+        root.replaceChildren();
+        if (!items || items.length === 0) return;
+        root.appendChild(el("h3", "section", "Self-update of Bot Swarm waiting for your approval"));
+        for (const item of items) root.appendChild(renderSelfUpdate(item));
+      } catch (err) {
+        root.replaceChildren(el("div", "cfg-error", "Error loading self-updates: " + String(err)));
+      }
+    }
+
     async function loadAll() {
-      await Promise.all([loadQueue(), loadWorkflowApprovals(), loadUpstreamPrs(), loadConfigTrust()]);
+      await Promise.all([loadSelfUpdates(), loadQueue(), loadWorkflowApprovals(), loadUpstreamPrs(), loadConfigTrust()]);
     }
 
     window.addEventListener("focus", () => {

@@ -151,7 +151,7 @@ fn access_tool_definitions() -> Vec<McpToolDefinition> {
     ]
 }
 
-fn parse_args<T: serde::de::DeserializeOwned>(
+pub(crate) fn parse_args<T: serde::de::DeserializeOwned>(
     arguments: Value,
 ) -> std::result::Result<T, CallToolResult> {
     let arguments = if arguments.is_null() {
@@ -1144,6 +1144,10 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
     fn extra_tools_for(&self, principal: &McpSessionPrincipal) -> Vec<McpToolDefinition> {
         let mut tools = access_tool_definitions();
         if let Some(shared) = self.shared.upgrade() {
+            // Only where the self-dev extension is active for the session's turn.
+            if shared.self_update.session_enabled(&principal.session_id) {
+                tools.extend(crate::self_update::tools::tool_definitions());
+            }
             tools.extend(shared.logic_plugins.tools_for(principal));
         }
         tools
@@ -1162,6 +1166,18 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                 TOOL_ACCESS_REQUEST_LIST => {
                     done(self.access_request_list(principal, arguments).await)
                 }
+                crate::self_update::TOOL_SELF_UPDATE_REQUEST => match self.shared() {
+                    Ok(shared) => done(
+                        crate::self_update::tools::request(&shared, principal, arguments).await,
+                    ),
+                    Err(err) => Ok(err),
+                },
+                crate::self_update::TOOL_SELF_UPDATE_STATUS => match self.shared() {
+                    Ok(shared) => {
+                        done(crate::self_update::tools::status(&shared, principal, arguments).await)
+                    }
+                    Err(err) => Ok(err),
+                },
                 other => {
                     let shared = match self.shared() {
                         Ok(shared) => shared,

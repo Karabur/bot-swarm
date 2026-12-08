@@ -809,6 +809,29 @@
       "file": "access_commands.rs",
       "returns": "Result<SecuritySettingsView>"
     },
+    "self_update_list": {
+      "args": {},
+      "file": "self_update_commands.rs",
+      "returns": "Result<Vec<ApprovalView>>"
+    },
+    "self_update_resolve": {
+      "args": {
+        "approved": {
+          "optional": false,
+          "type": "bool"
+        },
+        "note": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "request_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "self_update_commands.rs",
+      "returns": "Result<SelfUpdateResolution>"
+    },
     "session_cancel": {
       "args": {
         "session_id": {

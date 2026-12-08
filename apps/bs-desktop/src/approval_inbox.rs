@@ -1,8 +1,8 @@
 //! Everything the approval window lists, counted for the tray, and when the window opens by
 //! itself (review-3 U9).
 //!
-//! The window lists four kinds of items: package change requests, configs that wait for trust,
-//! paused workflow steps and upstream pull requests. A background task reads them every 1.5
+//! The window lists five kinds of items: self-updates, package change requests, configs that
+//! wait for trust, paused workflow steps and upstream pull requests. A background task reads them every 1.5
 //! seconds. It keeps the tray's *Approvals* count current and opens the window when an item
 //! appears that was not there on the last look: also at startup, and for a `bot.toml` or
 //! `project.toml` that an edit outside Bot Swarm made untrusted.
@@ -39,6 +39,9 @@ pub async fn pending_approval_keys(state: &DesktopHostState) -> Result<Vec<Strin
     }
     for item in upstream_prs_pending_impl(state, label)? {
         keys.push(format!("upstream-pr:{}", item.request_id));
+    }
+    for id in crate::self_update_commands::self_update_pending_ids(state) {
+        keys.push(format!("self-update:{id}"));
     }
     Ok(keys)
 }

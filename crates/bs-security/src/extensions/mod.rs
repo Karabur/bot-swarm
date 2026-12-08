@@ -4,6 +4,7 @@
 pub mod docker;
 pub mod gh;
 pub mod git;
+pub mod self_dev;
 pub mod ssh;
 pub mod toolchain;
 
@@ -25,5 +26,8 @@ pub fn builtin() -> Vec<Arc<dyn SandboxExtension>> {
         )),
         // Off by default. Opens the host's Rust and Node toolchains read-only.
         Arc::new(toolchain::ToolchainExtension::new()),
+        // Off by default. Opens nothing; lets the Bot ask Core for a self-update. It comes
+        // after the toolchain extension, which it needs.
+        Arc::new(self_dev::SelfDevExtension::new()),
     ]
 }

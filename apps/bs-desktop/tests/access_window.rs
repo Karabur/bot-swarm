@@ -711,14 +711,17 @@ async fn security_settings_are_read_and_stored_with_an_audit_row() -> Result<()>
             SSH_EXTENSION_ID,
             GH_EXTENSION_ID,
             bs_security::DOCKER_EXTENSION_ID,
-            bs_security::TOOLCHAIN_EXTENSION_ID
+            bs_security::TOOLCHAIN_EXTENSION_ID,
+            bs_security::SELF_DEV_EXTENSION_ID
         ]
     );
     // Every built-in extension is on by default, except Docker (it can reach the whole
-    // machine) and the toolchain (it opens host toolchain folders).
+    // machine), the toolchain (it opens host toolchain folders) and self-dev (the Bot can
+    // propose a change to the app itself).
     let off_by_default = [
         bs_security::DOCKER_EXTENSION_ID,
         bs_security::TOOLCHAIN_EXTENSION_ID,
+        bs_security::SELF_DEV_EXTENSION_ID,
     ];
     assert!(view.extensions.iter().all(|e| !e.description.is_empty()
         && e.default_enabled == !off_by_default.contains(&e.id.as_str())));
