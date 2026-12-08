@@ -322,7 +322,12 @@ const __result = { val, src: re.source };
         let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/bundled");
         let mut checked = 0;
         for pkg in std::fs::read_dir(&bundled)? {
-            for file in std::fs::read_dir(pkg?.path())? {
+            let pkg = pkg?.path();
+            // `packages/bundled` also holds files (`tsconfig.json`).
+            if !pkg.is_dir() {
+                continue;
+            }
+            for file in std::fs::read_dir(pkg)? {
                 let path = file?.path();
                 if path.extension().is_some_and(|ext| ext == "ts") {
                     let source = std::fs::read_to_string(&path)?;
