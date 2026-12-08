@@ -2,133 +2,88 @@
 import { mountSkin } from "skin://sdk/index.js";
 
 // ClassicDashboard.tsx
-import { useState } from "skin://sdk/react.js";
+import { useEffect, useEffectEvent, useState } from "skin://sdk/react.js";
 import {
   ActiveSessionsRail,
   BotRoster,
   ChatPane,
+  Icon,
   NodeProjectSwitcher,
-  useDrawer as useDrawer2,
+  useDrawer,
+  useSkinClient,
   useWorld
 } from "skin://sdk/index.js";
-
-// SidebarFooter.tsx
-import {
-  Icon,
-  useDrawer,
-  useSkinClient
-} from "skin://sdk/index.js";
 import { jsx, jsxs } from "skin://sdk/jsx-runtime.js";
-function SidebarFooter({ projectId }) {
-  const client = useSkinClient();
-  const drawer = useDrawer();
-  return /* @__PURE__ */ jsxs("footer", { className: "dash-sidebar-footer", children: [
-    /* @__PURE__ */ jsx(
-      ToolButton,
-      {
-        label: "Settings",
-        action: "open-settings",
-        icon: "settings",
-        onClick: () => void client.settings_open_window().catch(() => {
-        })
-      }
-    ),
-    /* @__PURE__ */ jsx(
-      ToolButton,
-      {
-        label: "Workflows",
-        action: "open-workflows",
-        icon: "zap",
-        onClick: () => drawer.open({ kind: "workflow_launcher", projectId })
-      }
-    ),
-    /* @__PURE__ */ jsx(
-      ToolButton,
-      {
-        label: "Context",
-        action: "open-context",
-        icon: "folder-plus",
-        onClick: () => drawer.open({ kind: "context_manager", projectId: projectId ?? "proj_workspace" })
-      }
-    ),
-    /* @__PURE__ */ jsx(
-      ToolButton,
-      {
-        label: "Extensions",
-        action: "open-packages",
-        icon: "blocks",
-        onClick: () => drawer.open({ kind: "package_manager" })
-      }
-    )
-  ] });
-}
-function ToolButton(props) {
-  return /* @__PURE__ */ jsx(
-    "button",
-    {
-      type: "button",
-      className: "dash-tool-btn",
-      "data-action": props.action,
-      title: props.label,
-      "aria-label": props.label,
-      onClick: props.onClick,
-      children: /* @__PURE__ */ jsx(Icon, { name: props.icon, className: "" })
-    }
-  );
-}
-
-// useChatShortcuts.ts
-import { useEffect, useEffectEvent } from "skin://sdk/react.js";
-function useChatShortcuts(shortcuts) {
-  const onKeyDown = useEffectEvent((ev) => {
-    if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
-    if (ev.key === "0") {
-      ev.preventDefault();
-      shortcuts.onGroupChat();
-      return;
-    }
-    const index = Number(ev.key) - 1;
-    if (index >= 0 && index < 9 && shortcuts.onBotChat(index)) ev.preventDefault();
-  });
-  useEffect(() => {
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-}
-
-// ClassicDashboard.tsx
-import { jsx as jsx2, jsxs as jsxs2 } from "skin://sdk/jsx-runtime.js";
 function ClassicDashboard() {
   const world = useWorld();
-  const drawer = useDrawer2();
+  const client = useSkinClient();
+  const drawer = useDrawer();
   const [nodeId, setNodeId] = useState();
   const [pickedProjectId, setPickedProjectId] = useState();
   const [pickedBotId, setPickedBotId] = useState();
   const [groupChat, setGroupChat] = useState(false);
   const [tasksPinnedOpen, setTasksPinnedOpen] = useState(null);
-  const projectId = pickedProjectId ?? world.getProjects().at(0)?.id;
+  const projects = world.getProjects(nodeId);
+  const projectId = projects.find((project) => project.id === pickedProjectId)?.id ?? projects.at(0)?.id;
   const bots = world.getBots(projectId);
   const botId = bots.find((bot) => bot.id === pickedBotId)?.id ?? bots.at(0)?.id;
   const openBotChat = (id) => {
     setPickedBotId(id);
     setGroupChat(false);
   };
-  useChatShortcuts({
-    onGroupChat: () => setGroupChat(true),
-    onBotChat: (index) => {
-      const bot = world.getBots(projectId).at(index);
-      if (bot) openBotChat(bot.id);
-      return Boolean(bot);
+  const onKeyDown = useEffectEvent((ev) => {
+    if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
+    if (ev.key === "0") {
+      ev.preventDefault();
+      setGroupChat(true);
+      return;
+    }
+    const index = Number(ev.key) - 1;
+    const bot = index >= 0 && index < 9 ? world.getBots(projectId).at(index) : void 0;
+    if (bot) {
+      ev.preventDefault();
+      openBotChat(bot.id);
     }
   });
+  useEffect(() => {
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
   const tasksBotId = groupChat ? void 0 : botId;
   const taskCount = world.getSessions({ projectId, botId: tasksBotId }).filter((session) => session.kind !== "chat").length;
   const tasksOpen = tasksPinnedOpen ?? taskCount > 0;
   const inspectSession = (sessionId) => drawer.open({ kind: "session_inspector", sessionId });
-  return /* @__PURE__ */ jsxs2("div", { className: "dash-shell", children: [
-    /* @__PURE__ */ jsxs2("aside", { className: "dash-sidebar", children: [
-      /* @__PURE__ */ jsxs2("div", { className: "dash-sidebar-scroll", children: [
-        /* @__PURE__ */ jsx2(
+  const footerActions = [
+    {
+      label: "Settings",
+      action: "open-settings",
+      icon: "settings",
+      onClick: () => void client.settings_open_window().catch(() => {
+      })
+    },
+    {
+      label: "Workflows",
+      action: "open-workflows",
+      icon: "zap",
+      onClick: () => drawer.open({ kind: "workflow_launcher", projectId })
+    },
+    {
+      label: "Context",
+      action: "open-context",
+      icon: "folder-plus",
+      onClick: () => drawer.open({ kind: "context_manager", projectId: projectId ?? "proj_workspace" })
+    },
+    {
+      label: "Extensions",
+      action: "open-packages",
+      icon: "blocks",
+      onClick: () => drawer.open({ kind: "package_manager" })
+    }
+  ];
+  return /* @__PURE__ */ jsxs("div", { className: "dash-shell", children: [
+    /* @__PURE__ */ jsxs("aside", { className: "dash-sidebar", children: [
+      /* @__PURE__ */ jsxs("div", { className: "dash-sidebar-scroll", children: [
+        /* @__PURE__ */ jsx(
           NodeProjectSwitcher,
           {
             selectedNodeId: nodeId,
@@ -138,7 +93,7 @@ function ClassicDashboard() {
             onCreateProject: () => drawer.open({ kind: "project_create", onCreated: setPickedProjectId })
           }
         ),
-        /* @__PURE__ */ jsx2(
+        /* @__PURE__ */ jsx(
           BotRoster,
           {
             projectId,
@@ -150,10 +105,22 @@ function ClassicDashboard() {
           }
         )
       ] }),
-      /* @__PURE__ */ jsx2(SidebarFooter, { projectId })
+      /* @__PURE__ */ jsx("footer", { className: "dash-sidebar-footer", children: footerActions.map((item) => /* @__PURE__ */ jsx(
+        "button",
+        {
+          type: "button",
+          className: "dash-tool-btn",
+          "data-action": item.action,
+          title: item.label,
+          "aria-label": item.label,
+          onClick: item.onClick,
+          children: /* @__PURE__ */ jsx(Icon, { name: item.icon, className: "" })
+        },
+        item.action
+      )) })
     ] }),
-    /* @__PURE__ */ jsxs2("main", { className: "dash-stage", children: [
-      /* @__PURE__ */ jsx2("div", { className: "dash-stage-actions", children: /* @__PURE__ */ jsx2(
+    /* @__PURE__ */ jsxs("main", { className: "dash-stage", children: [
+      /* @__PURE__ */ jsx("div", { className: "dash-stage-actions", children: /* @__PURE__ */ jsx(
         "button",
         {
           type: "button",
@@ -164,7 +131,7 @@ function ClassicDashboard() {
           children: taskCount > 0 ? `Tasks \xB7 ${taskCount}` : "Tasks"
         }
       ) }),
-      /* @__PURE__ */ jsx2(
+      /* @__PURE__ */ jsx(
         ChatPane,
         {
           mode: groupChat ? "group" : "dm",
@@ -175,7 +142,7 @@ function ClassicDashboard() {
         }
       )
     ] }),
-    /* @__PURE__ */ jsx2("aside", { className: "dash-tasks-drawer", "data-collapsed": !tasksOpen, children: /* @__PURE__ */ jsx2(
+    /* @__PURE__ */ jsx("aside", { className: "dash-tasks-drawer", "data-collapsed": !tasksOpen, children: /* @__PURE__ */ jsx(
       ActiveSessionsRail,
       {
         projectId,
@@ -187,6 +154,6 @@ function ClassicDashboard() {
 }
 
 // skin.tsx
-import { jsx as jsx3 } from "skin://sdk/jsx-runtime.js";
+import { jsx as jsx2 } from "skin://sdk/jsx-runtime.js";
 var app = document.getElementById("app");
-if (app) mountSkin(app, /* @__PURE__ */ jsx3(ClassicDashboard, {}));
+if (app) mountSkin(app, /* @__PURE__ */ jsx2(ClassicDashboard, {}));

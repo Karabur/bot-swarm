@@ -54,5 +54,6 @@ export function need<T extends Element>(root: ParentNode, selector: string): T {
 /** A result of the real host for `cmd` (`contract/responses.json`, generated from the Rust code). */
 export function hostResult<T>(cmd: string): T {
   const { responses } = responsesJson as unknown as { responses: Record<string, unknown> };
+  if (!(cmd in responses)) throw new Error(`unknown hostResult command: ${cmd}`);
   return structuredClone(responses[cmd]) as T;
 }

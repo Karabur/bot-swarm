@@ -2,183 +2,17 @@
 import { mountSkin } from "skin://sdk/index.js";
 
 // RpgIslands.tsx
-import { useState as useState3 } from "skin://sdk/react.js";
-import { useWorld as useWorld4 } from "skin://sdk/index.js";
-
-// IslandBar.tsx
-import { useWorld as useWorld2 } from "skin://sdk/index.js";
-
-// QuickActions.tsx
-import { useDrawer } from "skin://sdk/index.js";
-
-// drawer-requests.ts
-function contextMountsRequest(projectId) {
-  return { kind: "context_manager", projectId: projectId ?? "proj_default" };
-}
-function entityDrawerRequest(entity, projectId, leadBotId) {
-  switch (entity.kind) {
-    case "command_tent":
-      return { kind: "bot_chat", botId: leadBotId, projectId };
-    case "hero":
-      return entity.botId ? { kind: "bot_chat", botId: entity.botId, projectId } : null;
-    case "quest_board":
-      return { kind: "workflow_launcher", projectId };
-    case "portal":
-      return contextMountsRequest(projectId);
-    case "monster":
-    case "watchtower":
-    case "minion":
-      return entity.sessionId ? { kind: "session_inspector", sessionId: entity.sessionId } : null;
-  }
-}
-
-// useLeadBotId.ts
-import { useWorld } from "skin://sdk/index.js";
-function useLeadBotId(projectId) {
-  return useWorld().getBots(projectId).at(0)?.id ?? "bot_main";
-}
-
-// QuickActions.tsx
-import { jsx } from "skin://sdk/jsx-runtime.js";
-function QuickActions({ projectId }) {
-  const drawer = useDrawer();
-  const leadBotId = useLeadBotId(projectId);
-  const actions = [
-    {
-      label: "Quest Board",
-      meaning: "Workflows",
-      action: "open-quest-board",
-      request: { kind: "workflow_launcher", projectId }
-    },
-    {
-      label: "Portals",
-      meaning: "Project context mounts",
-      action: "open-portals",
-      request: contextMountsRequest(projectId)
-    },
-    {
-      label: "Hero Sheet",
-      meaning: "Edit Bot",
-      action: "open-hero-editor",
-      request: { kind: "bot_editor", botId: leadBotId }
-    },
-    {
-      label: "Packages",
-      meaning: "Packages and skins",
-      action: "open-packages",
-      request: { kind: "package_manager" }
-    }
-  ];
-  return /* @__PURE__ */ jsx("div", { className: "rpg-quick-actions", children: actions.map(({ label, meaning, action, request }) => /* @__PURE__ */ jsx(
-    "button",
-    {
-      type: "button",
-      className: "rpg-btn",
-      "data-action": action,
-      title: meaning,
-      "aria-label": `${label}: ${meaning}`,
-      onClick: () => drawer.open(request),
-      children: label
-    },
-    action
-  )) });
-}
-
-// IslandBar.tsx
-import { jsx as jsx2, jsxs } from "skin://sdk/jsx-runtime.js";
-function IslandBar({ projectId, onSelectProject }) {
-  const world = useWorld2();
-  return /* @__PURE__ */ jsxs("header", { className: "rpg-island-bar", children: [
-    /* @__PURE__ */ jsx2("div", { className: "rpg-islands-tabs", role: "group", "aria-label": "Projects", children: world.getProjects().map((project) => {
-      const active = project.id === projectId;
-      return /* @__PURE__ */ jsx2(
-        "button",
-        {
-          type: "button",
-          className: "rpg-btn",
-          "data-island-project-id": project.id,
-          "data-active": active,
-          title: `Project: ${project.name}`,
-          "aria-pressed": active,
-          onClick: () => onSelectProject(project.id),
-          children: `\u{1F3DD} ${project.name}`
-        },
-        project.id
-      );
-    }) }),
-    /* @__PURE__ */ jsx2(QuickActions, { projectId })
-  ] });
-}
-
-// WorldStage.tsx
-import { useMemo, useRef as useRef2, useState as useState2 } from "skin://sdk/react.js";
 import {
-  useDrawer as useDrawer2,
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from "skin://sdk/react.js";
+import {
+  useDrawer,
   usePrefersReducedMotion,
-  useWorld as useWorld3
+  useWorld
 } from "skin://sdk/index.js";
-
-// useMapKeyboard.ts
-import { useState } from "skin://sdk/react.js";
-function describe(entity) {
-  return entity.intentTooltip ? `${entity.label}: ${entity.intentTooltip}` : entity.label;
-}
-function useMapKeyboard(engineRef, onActivate) {
-  const [announcement, setAnnouncement] = useState("");
-  const moveFocus = (engine, step) => {
-    const entities = engine.getLayout().entities;
-    if (entities.length === 0) {
-      setAnnouncement("Nothing on this island yet.");
-      return;
-    }
-    const current = engine.getFocusedEntity();
-    const idx = current ? entities.findIndex((e) => e.id === current.id) : -1;
-    const next = idx < 0 ? step > 0 ? 0 : entities.length - 1 : (idx + step + entities.length) % entities.length;
-    const entity = entities[next];
-    engine.setFocusedEntity(entity.id);
-    setAnnouncement(`${describe(entity)} (${next + 1} of ${entities.length})`);
-  };
-  const onKeyDown = (ev) => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    switch (ev.key) {
-      case "ArrowRight":
-      case "ArrowDown":
-        ev.preventDefault();
-        moveFocus(engine, 1);
-        break;
-      case "ArrowLeft":
-      case "ArrowUp":
-        ev.preventDefault();
-        moveFocus(engine, -1);
-        break;
-      case "Home":
-        ev.preventDefault();
-        engine.setFocusedEntity(null);
-        moveFocus(engine, 1);
-        break;
-      case "Enter":
-      case " ": {
-        const entity = engine.getFocusedEntity();
-        if (entity) {
-          ev.preventDefault();
-          onActivate(entity);
-        }
-        break;
-      }
-      case "Escape":
-        if (engine.getFocusedEntity()) {
-          engine.setFocusedEntity(null);
-          setAnnouncement("");
-        }
-        break;
-    }
-  };
-  return { announcement, onKeyDown };
-}
-
-// useWorldCanvas.ts
-import { useEffect, useRef } from "skin://sdk/react.js";
 
 // world-canvas.ts
 var WORLD_WIDTH = 1280;
@@ -370,61 +204,31 @@ var EMPTY_LAYOUT = {
 };
 var RpgWorldCanvas = class {
   constructor(canvas, initialLayout = EMPTY_LAYOUT) {
-    this.panX = 0;
-    this.panY = 0;
-    this.zoom = 1;
     this.phase = 0;
     this.targetFps = 60;
     this.rafId = null;
-    this.paused = false;
-    /** `prefers-reduced-motion`: draw still frames only (review-3 U22). */
     this.reducedMotion = false;
     /** Entity chosen with the keyboard; drawn with a focus ring. */
     this.focusedId = null;
     this.canvas = canvas;
     this.layout = initialLayout;
   }
-  setLayout(layout) {
-    this.layout = layout;
-    this.draw();
-  }
   getLayout() {
     return this.layout;
   }
-  setPanZoom(panX, panY, zoom) {
-    this.panX = panX;
-    this.panY = panY;
-    this.zoom = Math.max(0.4, Math.min(2.5, zoom));
-    this.draw();
-  }
-  setTargetFps(fps) {
-    this.targetFps = fps;
-    if (fps <= 0) {
-      this.paused = true;
+  /** Applies layout + throttling settings in one pass and starts or stops the loop. */
+  sync(layout, targetFps, reducedMotion) {
+    this.layout = layout;
+    this.targetFps = targetFps;
+    this.reducedMotion = reducedMotion;
+    if (reducedMotion || targetFps <= 0) {
       this.stop();
+      if (reducedMotion) this.phase = 0;
       this.draw();
     } else {
-      this.paused = false;
-      this.start();
-    }
-  }
-  isPaused() {
-    return this.paused;
-  }
-  /** Stops (or allows) animation for users who ask for less motion. */
-  setReducedMotion(reduce) {
-    this.reducedMotion = reduce;
-    if (reduce) {
-      this.stop();
-      this.phase = 0;
       this.draw();
-    } else if (this.targetFps > 0) {
-      this.paused = false;
       this.start();
     }
-  }
-  isAnimating() {
-    return this.rafId !== null;
   }
   /** Marks the keyboard-selected entity (`null` clears it). */
   setFocusedEntity(id) {
@@ -435,12 +239,10 @@ var RpgWorldCanvas = class {
     return this.layout.entities.find((e) => e.id === this.focusedId) ?? null;
   }
   hitTest(clientX, clientY) {
-    const wx = (clientX - this.panX) / this.zoom;
-    const wy = (clientY - this.panY) / this.zoom;
     for (let i = this.layout.entities.length - 1; i >= 0; i--) {
       const ent = this.layout.entities[i];
-      const dx = wx - ent.x;
-      const dy = wy - ent.y;
+      const dx = clientX - ent.x;
+      const dy = clientY - ent.y;
       if (dx * dx + dy * dy <= ent.radius * ent.radius) {
         return ent;
       }
@@ -448,18 +250,21 @@ var RpgWorldCanvas = class {
     return null;
   }
   start() {
-    if (this.reducedMotion) {
+    if (this.reducedMotion || this.targetFps <= 0) {
       this.draw();
       return;
     }
-    if (this.targetFps <= 0 || this.rafId !== null) return;
+    if (this.rafId !== null) return;
     if (typeof requestAnimationFrame !== "function") {
       this.draw();
       return;
     }
     let lastTs = 0;
     const loop = (ts) => {
-      if (this.paused) return;
+      if (this.reducedMotion || this.targetFps <= 0) {
+        this.rafId = null;
+        return;
+      }
       const interval = 1e3 / Math.max(1, this.targetFps);
       if (ts - lastTs >= interval) {
         lastTs = ts;
@@ -483,8 +288,6 @@ var RpgWorldCanvas = class {
     const h = this.canvas.height || this.layout.height;
     ctx.clearRect(0, 0, w, h);
     ctx.save();
-    ctx.translate(this.panX, this.panY);
-    ctx.scale(this.zoom, this.zoom);
     ctx.fillStyle = "#166534";
     ctx.strokeStyle = "#d97706";
     ctx.lineWidth = 6;
@@ -540,35 +343,28 @@ var RpgWorldCanvas = class {
   }
 };
 
-// useWorldCanvas.ts
-function useWorldCanvas(canvasRef, { layout, targetFps, reducedMotion }) {
-  const engineRef = useRef(null);
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const engine = new RpgWorldCanvas(canvas);
-    engineRef.current = engine;
-    engine.start();
-    return () => {
-      engine.stop();
-      engineRef.current = null;
-    };
-  }, [canvasRef]);
-  useEffect(() => {
-    engineRef.current?.setLayout(layout);
-  }, [layout]);
-  useEffect(() => {
-    engineRef.current?.setTargetFps(targetFps);
-  }, [targetFps]);
-  useEffect(() => {
-    engineRef.current?.setReducedMotion(reducedMotion);
-  }, [reducedMotion]);
-  return engineRef;
+// RpgIslands.tsx
+import { jsx, jsxs } from "skin://sdk/jsx-runtime.js";
+function contextMountsRequest(projectId) {
+  return { kind: "context_manager", projectId: projectId ?? "proj_default" };
 }
-
-// WorldStage.tsx
-import { jsx as jsx3, jsxs as jsxs2 } from "skin://sdk/jsx-runtime.js";
-function locate(ev) {
+function entityDrawerRequest(entity, projectId, leadBotId) {
+  switch (entity.kind) {
+    case "command_tent":
+      return { kind: "bot_chat", botId: leadBotId, projectId };
+    case "hero":
+      return entity.botId ? { kind: "bot_chat", botId: entity.botId, projectId } : null;
+    case "quest_board":
+      return { kind: "workflow_launcher", projectId };
+    case "portal":
+      return contextMountsRequest(projectId);
+    case "monster":
+    case "watchtower":
+    case "minion":
+      return entity.sessionId ? { kind: "session_inspector", sessionId: entity.sessionId } : null;
+  }
+}
+function locateOnCanvas(ev) {
   const canvas = ev.currentTarget;
   const rect = canvas.getBoundingClientRect();
   const left = ev.clientX - rect.left;
@@ -580,91 +376,206 @@ function locate(ev) {
     y: top * (rect.height > 0 ? canvas.height / rect.height : 1)
   };
 }
-function WorldStage({ projectId, mounts }) {
-  const world = useWorld3();
-  const drawer = useDrawer2();
-  const leadBotId = useLeadBotId(projectId);
+function describeEntity(entity) {
+  return entity.intentTooltip ? `${entity.label}: ${entity.intentTooltip}` : entity.label;
+}
+function RpgIslands({ mountsByProject }) {
+  const world = useWorld();
+  const drawer = useDrawer();
   const reducedMotion = usePrefersReducedMotion();
+  const [pickedProjectId, setPickedProjectId] = useState();
+  const [tooltip, setTooltip] = useState(null);
+  const [announcement, setAnnouncement] = useState("");
+  const canvasRef = useRef(null);
+  const engineRef = useRef(null);
+  const projects = world.getProjects();
+  const projectId = projects.find((project) => project.id === pickedProjectId)?.id ?? projects.at(0)?.id;
+  const leadBotId = world.getBots(projectId).at(0)?.id ?? "bot_main";
+  const mounts = projectId ? mountsByProject?.[projectId] : void 0;
   const targetFps = world.getPowerThrottle().target_fps;
   const worldVersion = world.getVersion();
   const layout = useMemo(
     () => computeWorldLayout(world.getSnapshot(), projectId, mounts),
     [world, worldVersion, projectId, mounts]
   );
-  const canvasRef = useRef2(null);
-  const engineRef = useWorldCanvas(canvasRef, { layout, targetFps, reducedMotion });
-  const [tooltip, setTooltip] = useState2(null);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const engine = new RpgWorldCanvas(canvas);
+    engineRef.current = engine;
+    return () => {
+      engine.stop();
+      engineRef.current = null;
+    };
+  }, []);
+  useEffect(() => {
+    engineRef.current?.sync(layout, targetFps, reducedMotion);
+  }, [layout, targetFps, reducedMotion]);
+  useEffect(() => {
+    setTooltip(null);
+    setAnnouncement("");
+    engineRef.current?.setFocusedEntity(null);
+  }, [projectId]);
   const activate = (entity) => {
     const request = entityDrawerRequest(entity, projectId, leadBotId);
     if (request) drawer.open(request);
   };
-  const keyboard = useMapKeyboard(engineRef, activate);
-  const onClick = (ev) => {
-    const { x, y } = locate(ev);
-    const hit = engineRef.current?.hitTest(x, y);
-    if (hit) activate(hit);
-  };
-  const onMouseMove = (ev) => {
-    const { x, y, left, top } = locate(ev);
-    const text = engineRef.current?.hitTest(x, y)?.intentTooltip;
-    setTooltip(text ? { text, left: left + 12, top: top + 12 } : null);
-  };
-  return /* @__PURE__ */ jsxs2(
-    "main",
-    {
-      className: "rpg-stage",
-      "data-animation": reducedMotion || targetFps <= 0 ? "paused" : "running",
-      children: [
-        /* @__PURE__ */ jsx3(
-          "canvas",
-          {
-            ref: canvasRef,
-            className: "rpg-canvas",
-            width: WORLD_WIDTH,
-            height: WORLD_HEIGHT,
-            tabIndex: 0,
-            role: "application",
-            "aria-roledescription": "world map",
-            "aria-label": "Project world. Arrow keys move between places and Bots, Enter or Space opens the selected one, Escape clears the selection.",
-            onClick,
-            onMouseMove,
-            onKeyDown: keyboard.onKeyDown
-          }
-        ),
-        /* @__PURE__ */ jsx3(
-          "div",
-          {
-            className: "rpg-tooltip",
-            "data-testid": "rpg-tooltip",
-            style: tooltip ? { display: "block", left: tooltip.left, top: tooltip.top } : void 0,
-            children: tooltip?.text
-          }
-        ),
-        /* @__PURE__ */ jsx3("div", { className: "rpg-sr-only", "aria-live": "polite", "data-testid": "rpg-live", children: keyboard.announcement })
-      ]
+  const moveFocus = (engine, step) => {
+    const entities = engine.getLayout().entities;
+    if (entities.length === 0) {
+      setAnnouncement("Nothing on this island yet.");
+      return;
     }
-  );
-}
-
-// RpgIslands.tsx
-import { jsx as jsx4, jsxs as jsxs3 } from "skin://sdk/jsx-runtime.js";
-function RpgIslands({ mountsByProject }) {
-  const world = useWorld4();
-  const [pickedProjectId, setPickedProjectId] = useState3();
-  const projectId = pickedProjectId ?? world.getProjects().at(0)?.id;
-  return /* @__PURE__ */ jsxs3("div", { className: "rpg-shell", children: [
-    /* @__PURE__ */ jsx4(IslandBar, { projectId, onSelectProject: setPickedProjectId }),
-    /* @__PURE__ */ jsx4(
-      WorldStage,
+    const current = engine.getFocusedEntity();
+    const idx = current ? entities.findIndex((e) => e.id === current.id) : -1;
+    const next = idx < 0 ? step > 0 ? 0 : entities.length - 1 : (idx + step + entities.length) % entities.length;
+    const entity = entities[next];
+    engine.setFocusedEntity(entity.id);
+    setAnnouncement(`${describeEntity(entity)} (${next + 1} of ${entities.length})`);
+  };
+  const onCanvasKeyDown = (ev) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    switch (ev.key) {
+      case "ArrowRight":
+      case "ArrowDown":
+        ev.preventDefault();
+        moveFocus(engine, 1);
+        break;
+      case "ArrowLeft":
+      case "ArrowUp":
+        ev.preventDefault();
+        moveFocus(engine, -1);
+        break;
+      case "Home":
+        ev.preventDefault();
+        engine.setFocusedEntity(null);
+        moveFocus(engine, 1);
+        break;
+      case "Enter":
+      case " ": {
+        const entity = engine.getFocusedEntity();
+        if (entity) {
+          ev.preventDefault();
+          activate(entity);
+        }
+        break;
+      }
+      case "Escape":
+        if (engine.getFocusedEntity()) {
+          engine.setFocusedEntity(null);
+          setAnnouncement("");
+        }
+        break;
+    }
+  };
+  const quickActions = [
+    {
+      label: "Quest Board",
+      meaning: "Workflows",
+      action: "open-quest-board",
+      request: { kind: "workflow_launcher", projectId }
+    },
+    {
+      label: "Portals",
+      meaning: "Project context mounts",
+      action: "open-portals",
+      request: contextMountsRequest(projectId)
+    },
+    {
+      label: "Hero Sheet",
+      meaning: "Edit Bot",
+      action: "open-hero-editor",
+      request: { kind: "bot_editor", botId: leadBotId }
+    },
+    {
+      label: "Packages",
+      meaning: "Packages and skins",
+      action: "open-packages",
+      request: { kind: "package_manager" }
+    }
+  ];
+  return /* @__PURE__ */ jsxs("div", { className: "rpg-shell", children: [
+    /* @__PURE__ */ jsxs("header", { className: "rpg-island-bar", children: [
+      /* @__PURE__ */ jsx("div", { className: "rpg-islands-tabs", role: "group", "aria-label": "Projects", children: projects.map((project) => {
+        const active = project.id === projectId;
+        return /* @__PURE__ */ jsx(
+          "button",
+          {
+            type: "button",
+            className: "rpg-btn",
+            "data-island-project-id": project.id,
+            "data-active": active,
+            title: `Project: ${project.name}`,
+            "aria-pressed": active,
+            onClick: () => setPickedProjectId(project.id),
+            children: `\u{1F3DD} ${project.name}`
+          },
+          project.id
+        );
+      }) }),
+      /* @__PURE__ */ jsx("div", { className: "rpg-quick-actions", children: quickActions.map(({ label, meaning, action, request }) => /* @__PURE__ */ jsx(
+        "button",
+        {
+          type: "button",
+          className: "rpg-btn",
+          "data-action": action,
+          title: meaning,
+          "aria-label": `${label}: ${meaning}`,
+          onClick: () => drawer.open(request),
+          children: label
+        },
+        action
+      )) })
+    ] }),
+    /* @__PURE__ */ jsxs(
+      "main",
       {
-        projectId,
-        mounts: projectId ? mountsByProject?.[projectId] : void 0
+        className: "rpg-stage",
+        "data-animation": reducedMotion || targetFps <= 0 ? "paused" : "running",
+        children: [
+          /* @__PURE__ */ jsx(
+            "canvas",
+            {
+              ref: canvasRef,
+              className: "rpg-canvas",
+              width: WORLD_WIDTH,
+              height: WORLD_HEIGHT,
+              tabIndex: 0,
+              role: "application",
+              "aria-roledescription": "world map",
+              "aria-label": "Project world. Arrow keys move between places and Bots, Enter or Space opens the selected one, Escape clears the selection.",
+              onClick: (ev) => {
+                const { x, y } = locateOnCanvas(ev);
+                const hit = engineRef.current?.hitTest(x, y);
+                if (hit) activate(hit);
+              },
+              onMouseMove: (ev) => {
+                const { x, y, left, top } = locateOnCanvas(ev);
+                const text = engineRef.current?.hitTest(x, y)?.intentTooltip;
+                setTooltip(text ? { text, left: left + 12, top: top + 12 } : null);
+              },
+              onMouseLeave: () => setTooltip(null),
+              onKeyDown: onCanvasKeyDown
+            }
+          ),
+          /* @__PURE__ */ jsx(
+            "div",
+            {
+              className: "rpg-tooltip",
+              "data-testid": "rpg-tooltip",
+              style: tooltip ? { display: "block", left: tooltip.left, top: tooltip.top } : void 0,
+              children: tooltip?.text
+            }
+          ),
+          /* @__PURE__ */ jsx("div", { className: "rpg-sr-only", "aria-live": "polite", "data-testid": "rpg-live", children: announcement })
+        ]
       }
     )
   ] });
 }
 
 // skin.tsx
-import { jsx as jsx5 } from "skin://sdk/jsx-runtime.js";
+import { jsx as jsx2 } from "skin://sdk/jsx-runtime.js";
 var app = document.getElementById("app");
-if (app) mountSkin(app, /* @__PURE__ */ jsx5(RpgIslands, {}));
+if (app) mountSkin(app, /* @__PURE__ */ jsx2(RpgIslands, {}));

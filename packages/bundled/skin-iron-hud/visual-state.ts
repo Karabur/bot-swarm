@@ -10,11 +10,58 @@ export interface HudVisualState {
   pulse: boolean;
   /** Bots and Sessions that need the user or failed. */
   alertCount: number;
-  activeTasks: number;
 }
 
 /** The eye glow while all Bots are idle, until the `eye_idle_color` setting arrives. */
 export const DEFAULT_IDLE_EYE_COLOR = "#38bdf8";
+
+/** A closed shape in window coordinates normalized to 0..1, as `skin_set_hit_regions` takes it. */
+export type HitPolygon = Array<[number, number]>;
+
+/** Normalized (0..1) concave helmet silhouette polygon for click-through hit-testing. */
+export const HELMET_HIT_POLYGON: HitPolygon = [
+  [0.5, 0.05],
+  [0.74, 0.13],
+  [0.84, 0.35],
+  [0.8, 0.6],
+  [0.86, 0.68],
+  [0.73, 0.87],
+  [0.6, 0.95],
+  [0.4, 0.95],
+  [0.27, 0.87],
+  [0.14, 0.68],
+  [0.2, 0.6],
+  [0.16, 0.35],
+  [0.26, 0.13],
+];
+
+export const FULL_WINDOW_POLYGON: HitPolygon = [
+  [0, 0],
+  [1, 0],
+  [1, 1],
+  [0, 1],
+];
+
+/** Axis-aligned rectangle (CSS px) → normalized polygon for `skin_set_hit_regions`. */
+export function rectToHitPolygon(
+  rect: { left: number; top: number; right: number; bottom: number },
+  width: number,
+  height: number,
+): HitPolygon {
+  const clamp = (v: number): number => Math.min(1, Math.max(0, v));
+  const w = Math.max(1, width);
+  const h = Math.max(1, height);
+  const l = clamp(rect.left / w);
+  const r = clamp(rect.right / w);
+  const t = clamp(rect.top / h);
+  const b = clamp(rect.bottom / h);
+  return [
+    [l, t],
+    [r, t],
+    [r, b],
+    [l, b],
+  ];
+}
 
 export function resolveHudVisualState(
   bots: WorldBot[],
@@ -24,41 +71,26 @@ export function resolveHudVisualState(
   const alertCount =
     bots.filter((b) => b.state === "needs_input" || b.state === "error").length +
     sessions.filter((s) => s.state === "waiting_input" || s.state === "failed").length;
-  const activeTasks = sessions.filter(
+  const hasActiveTask = sessions.some(
     (s) =>
       s.kind !== "chat" &&
       (s.state === "queued" ||
         s.state === "thinking" ||
         s.state === "acting" ||
         s.state === "waiting_input"),
-  ).length;
+  );
 
   const hasError =
     bots.some((b) => b.state === "error") || sessions.some((s) => s.state === "failed");
   const needsInput =
     bots.some((b) => b.state === "needs_input") ||
     sessions.some((s) => s.state === "waiting_input");
-  const isWorking = bots.some((b) => b.state === "working") || activeTasks > 0;
+  const isWorking = bots.some((b) => b.state === "working") || hasActiveTask;
 
-  let status: HudAggregateStatus = "idle";
-  let eyeColor = idleColor;
-  let pulse = false;
-
-  if (hasError) {
-    status = "error";
-    eyeColor = "#f05a5a";
-    pulse = true;
-  } else if (needsInput) {
-    status = "needs_input";
-    eyeColor = "#f05a5a";
-    pulse = true;
-  } else if (isWorking) {
-    status = "working";
-    eyeColor = "#f5a623";
-    pulse = true;
-  }
-
-  return { status, eyeColor, pulse, alertCount, activeTasks };
+  if (hasError) return { status: "error", eyeColor: "#f05a5a", pulse: true, alertCount };
+  if (needsInput) return { status: "needs_input", eyeColor: "#f05a5a", pulse: true, alertCount };
+  if (isWorking) return { status: "working", eyeColor: "#f5a623", pulse: true, alertCount };
+  return { status: "idle", eyeColor: idleColor, pulse: false, alertCount };
 }
 
 /** Accepts `#rgb`, `#rrggbb` or `#rrggbbaa`; anything else is `null`. */

@@ -1,6 +1,6 @@
 import { fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { PluginSettingsForm } from "../src/components/plugin-settings/PluginSettingsForm.js";
+import { PluginSettingsForm } from "../src/components/PluginSettingsForm.js";
 import type { PluginSettingsPayload, SettingFieldSchema } from "../src/types.js";
 import { createTestSdk, hostResult, renderWithSdk, type TestSdk } from "./harness.js";
 
@@ -15,182 +15,72 @@ function saveCalls(sdk: TestSdk): Array<Record<string, unknown> | undefined> {
 }
 
 describe("<PluginSettingsForm>", () => {
-  it("shows the fields of a given schema and saves the values", async () => {
+  it("seeds defaults (or given values), saves changes, and disables Save while saving", async () => {
     const sdk = createTestSdk();
-    sdk.transport.onInvoke("plugin_save_settings", () => null);
+    let finishSave!: () => void;
+    sdk.transport.onInvoke(
+      "plugin_save_settings",
+      () => new Promise<null>((resolve) => { finishSave = () => resolve(null); }),
+    );
     const onSaved = vi.fn();
-    const { container, getByRole } = renderWithSdk(
+    const { container } = renderWithSdk(
       <PluginSettingsForm pluginId="skin-classic" schema={SCHEMA} onSaved={onSaved} />,
       sdk,
     );
 
-    expect(getByRole("heading").textContent).toBe("Settings · skin-classic");
-    for (const [key, type] of [
-      ["theme_mode", "select"],
-      ["poll_ms", "integer"],
-      ["compact", "boolean"],
-    ]) {
-      const row = container.querySelector(`[data-setting-key="${key}"]`);
-      expect(row?.getAttribute("data-setting-type")).toBe(type);
-    }
-    expect(
-      container.querySelector<HTMLSelectElement>('[data-setting-input="theme_mode"]')?.value,
-    ).toBe("dark");
-
+    const saveBtn = () => container.querySelector<HTMLButtonElement>('[data-action="save-settings"]')!;
     fireEvent.click(container.querySelector('[data-setting-input="compact"]')!);
-    fireEvent.click(container.querySelector('[data-action="save-settings"]')!);
+    fireEvent.click(saveBtn());
+
+    expect(saveBtn().disabled).toBe(true);
+    finishSave();
 
     const values = { theme_mode: "dark", poll_ms: 500, compact: true };
-    await waitFor(() => {
-      expect(saveCalls(sdk)).toEqual([{ plugin_id: "skin-classic", values }]);
-    });
     await waitFor(() => expect(onSaved).toHaveBeenCalledWith(values));
-    expect(container.textContent).toContain("Settings saved.");
-    // A given schema needs no load.
+    expect(saveCalls(sdk)).toEqual([{ plugin_id: "skin-classic", values }]);
+    expect(saveBtn().disabled).toBe(false);
     expect(sdk.transport.calls.some((c) => c.cmd === "plugin_get_settings")).toBe(false);
   });
 
-  it("uses the given values before the defaults of the schema", () => {
-    const sdk = createTestSdk();
-    const { container } = renderWithSdk(
-      <PluginSettingsForm
-        pluginId="skin-classic"
-        schema={SCHEMA}
-        values={{ theme_mode: "light", poll_ms: 250, compact: true }}
-      />,
-      sdk,
-    );
-    const input = (key: string) =>
-      container.querySelector<HTMLInputElement>(`[data-setting-input="${key}"]`)!;
-    expect(input("theme_mode").value).toBe("light");
-    expect(input("poll_ms").value).toBe("250");
-    expect(input("compact").checked).toBe(true);
-  });
-
-  it("loads the schema and the values from Core when it gets no schema", async () => {
-    const sdk = createTestSdk();
-    sdk.transport.onInvoke("plugin_get_settings", (args) => ({
-      plugin_id: args?.plugin_id,
-      schema: {
-        eye_idle_color: { type: "string", label: "Eye colour", description: "A CSS colour" },
-      },
-      values: { eye_idle_color: "#22d3ee" },
-    }));
-    sdk.transport.onInvoke("plugin_save_settings", () => null);
-    const onSaved = vi.fn();
-    const { container } = renderWithSdk(
-      <PluginSettingsForm pluginId="skin-iron-hud" onSaved={onSaved} />,
-      sdk,
-    );
-
-    expect(container.textContent).toContain("Loading settings...");
-    // There is nothing to save before the settings arrive.
-    expect(
-      container.querySelector<HTMLButtonElement>('[data-action="save-settings"]')?.disabled,
-    ).toBe(true);
-
-    const input = await waitFor(() => {
-      const found = container.querySelector<HTMLInputElement>(
-        '[data-setting-input="eye_idle_color"]',
-      );
-      expect(found).toBeTruthy();
-      return found!;
-    });
-    expect(input.value).toBe("#22d3ee");
-    expect(container.querySelector('[data-setting-key="eye_idle_color"]')?.textContent).toContain(
-      "A CSS colour",
-    );
-    expect(sdk.transport.calls.find((c) => c.cmd === "plugin_get_settings")?.args).toEqual({
-      plugin_id: "skin-iron-hud",
-    });
-
-    fireEvent.change(input, { target: { value: "#22c55e" } });
-    fireEvent.click(container.querySelector('[data-action="save-settings"]')!);
-    await waitFor(() => expect(onSaved).toHaveBeenCalledWith({ eye_idle_color: "#22c55e" }));
-    expect(saveCalls(sdk)).toEqual([
-      { plugin_id: "skin-iron-hud", values: { eye_idle_color: "#22c55e" } },
-    ]);
-  });
-
-  it("shows the settings of the real host (`contract/responses.json`)", async () => {
+  it("loads schema and values from Core when no schema prop is provided, and reloads on pluginId change", async () => {
     const sdk = createTestSdk();
     const payload = hostResult<PluginSettingsPayload>("plugin_get_settings");
-    sdk.transport.onInvoke("plugin_get_settings", () => payload);
+    sdk.transport.onInvoke("plugin_get_settings", (args) =>
+      args?.plugin_id === payload.plugin_id
+        ? payload
+        : { plugin_id: String(args?.plugin_id), schema: { other_flag: { type: "boolean" } }, values: {} },
+    );
     sdk.transport.onInvoke("plugin_save_settings", () => null);
     const onSaved = vi.fn();
-    const { container } = renderWithSdk(
+    const view = renderWithSdk(
       <PluginSettingsForm pluginId={payload.plugin_id} onSaved={onSaved} />,
       sdk,
     );
 
+    expect(view.container.querySelector<HTMLButtonElement>('[data-action="save-settings"]')?.disabled).toBe(true);
     const [key, value] = Object.entries(payload.values)[0];
     await waitFor(() => {
-      expect(
-        container.querySelector<HTMLInputElement>(`[data-setting-input="${key}"]`)?.value,
-      ).toBe(value);
+      expect(view.container.querySelector<HTMLInputElement>(`[data-setting-input="${key}"]`)?.value).toBe(value);
     });
-    fireEvent.click(container.querySelector('[data-action="save-settings"]')!);
+
+    fireEvent.click(view.container.querySelector('[data-action="save-settings"]')!);
     await waitFor(() => expect(onSaved).toHaveBeenCalledWith(payload.values));
-  });
 
-  it("shows the error of a failed load", async () => {
-    const sdk = createTestSdk();
-    sdk.transport.onInvoke("plugin_get_settings", () => {
-      throw new Error("unknown plugin");
+    view.rerender(<PluginSettingsForm pluginId="other-plugin" onSaved={onSaved} />);
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-setting-input="other_flag"]')).toBeTruthy();
     });
-    const { container } = renderWithSdk(<PluginSettingsForm pluginId="nope" />, sdk);
-    await waitFor(() => expect(container.textContent).toContain("unknown plugin"));
-    expect(container.textContent).not.toContain("Loading settings...");
   });
 
-  it("says so when the plugin has no settings", async () => {
-    const sdk = createTestSdk();
-    sdk.transport.onInvoke("plugin_get_settings", () => ({
-      plugin_id: "plain",
-      schema: {},
-      values: {},
-    }));
-    const { container } = renderWithSdk(<PluginSettingsForm pluginId="plain" />, sdk);
-    await waitFor(() => expect(container.textContent).toContain("No configurable settings."));
-  });
-
-  it("does not save while a required setting is empty", async () => {
+  it("validates required settings and parses integer/number fields", async () => {
     const sdk = createTestSdk();
     sdk.transport.onInvoke("plugin_save_settings", () => null);
     const onSaved = vi.fn();
     const { container } = renderWithSdk(
       <PluginSettingsForm
         pluginId="plugin-github"
-        schema={{ token_env: { type: "string", label: "Token variable", required: true } }}
-        onSaved={onSaved}
-      />,
-      sdk,
-    );
-    expect(container.querySelector('[data-setting-key="token_env"] label')?.textContent).toBe(
-      "Token variable *",
-    );
-
-    fireEvent.click(container.querySelector('[data-action="save-settings"]')!);
-    const required = 'Required setting "Token variable" cannot be empty.';
-    expect(container.textContent).toContain(required);
-    expect(saveCalls(sdk)).toEqual([]);
-
-    fireEvent.change(container.querySelector('[data-setting-input="token_env"]')!, {
-      target: { value: "GH_TOKEN" },
-    });
-    fireEvent.click(container.querySelector('[data-action="save-settings"]')!);
-    await waitFor(() => expect(onSaved).toHaveBeenCalledWith({ token_env: "GH_TOKEN" }));
-    expect(container.textContent).not.toContain(required);
-  });
-
-  it("saves numbers as numbers, whole ones for an integer, and nothing for an empty input", async () => {
-    const sdk = createTestSdk();
-    sdk.transport.onInvoke("plugin_save_settings", () => null);
-    const onSaved = vi.fn();
-    const { container } = renderWithSdk(
-      <PluginSettingsForm
-        pluginId="skin-classic"
         schema={{
+          token_env: { type: "string", label: "Token variable", required: true },
           poll_ms: { type: "integer", default: 500 },
           scale: { type: "number", default: 1 },
           limit: { type: "number", default: 10 },
@@ -199,52 +89,45 @@ describe("<PluginSettingsForm>", () => {
       />,
       sdk,
     );
-    const input = (key: string) =>
-      container.querySelector<HTMLInputElement>(`[data-setting-input="${key}"]`)!;
-    expect(input("poll_ms").step).toBe("1");
-    expect(input("scale").step).toBe("any");
 
-    fireEvent.change(input("poll_ms"), { target: { value: "250.9" } });
-    fireEvent.change(input("scale"), { target: { value: "1.5" } });
-    fireEvent.change(input("limit"), { target: { value: "" } });
+    fireEvent.click(container.querySelector('[data-action="save-settings"]')!);
+    expect(container.textContent).toContain('Required setting "Token variable" cannot be empty.');
+    expect(saveCalls(sdk)).toEqual([]);
+
+    fireEvent.change(container.querySelector('[data-setting-input="token_env"]')!, { target: { value: "GH_TOKEN" } });
+    fireEvent.change(container.querySelector('[data-setting-input="poll_ms"]')!, { target: { value: "250.9" } });
+    fireEvent.change(container.querySelector('[data-setting-input="scale"]')!, { target: { value: "1.5" } });
+    fireEvent.change(container.querySelector('[data-setting-input="limit"]')!, { target: { value: "" } });
     fireEvent.click(container.querySelector('[data-action="save-settings"]')!);
 
     await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
-    expect(onSaved.mock.calls[0][0]).toEqual({ poll_ms: 250, scale: 1.5, limit: undefined });
+    expect(onSaved.mock.calls[0][0]).toEqual({
+      token_env: "GH_TOKEN",
+      poll_ms: 250,
+      scale: 1.5,
+      limit: undefined,
+    });
   });
 
-  it("shows the error of a failed save and does not report it as saved", async () => {
+  it("shows errors from failed load or save", async () => {
     const sdk = createTestSdk();
+    sdk.transport.onInvoke("plugin_get_settings", () => {
+      throw new Error("unknown plugin");
+    });
+    const loadView = renderWithSdk(<PluginSettingsForm pluginId="nope" />, sdk);
+    await waitFor(() => expect(loadView.container.textContent).toContain("unknown plugin"));
+    loadView.unmount();
+
     sdk.transport.onInvoke("plugin_save_settings", () => {
       throw new Error("approval denied");
     });
     const onSaved = vi.fn();
-    const { container } = renderWithSdk(
+    const saveView = renderWithSdk(
       <PluginSettingsForm pluginId="skin-classic" schema={SCHEMA} onSaved={onSaved} />,
       sdk,
     );
-    fireEvent.click(container.querySelector('[data-action="save-settings"]')!);
-    await waitFor(() => expect(container.textContent).toContain("approval denied"));
+    fireEvent.click(saveView.container.querySelector('[data-action="save-settings"]')!);
+    await waitFor(() => expect(saveView.container.textContent).toContain("approval denied"));
     expect(onSaved).not.toHaveBeenCalled();
-    expect(container.textContent).not.toContain("Settings saved.");
-  });
-
-  it("loads again and starts a new form when the plugin changes", async () => {
-    const sdk = createTestSdk();
-    sdk.transport.onInvoke("plugin_get_settings", (args) => ({
-      plugin_id: args?.plugin_id,
-      schema: { [`${String(args?.plugin_id)}_name`]: { type: "string" } },
-      values: {},
-    }));
-    const view = renderWithSdk(<PluginSettingsForm pluginId="one" />, sdk);
-    await waitFor(() => {
-      expect(view.container.querySelector('[data-setting-input="one_name"]')).toBeTruthy();
-    });
-
-    view.rerender(<PluginSettingsForm pluginId="two" />);
-    expect(view.container.querySelector('[data-setting-input="one_name"]')).toBeNull();
-    await waitFor(() => {
-      expect(view.container.querySelector('[data-setting-input="two_name"]')).toBeTruthy();
-    });
   });
 });

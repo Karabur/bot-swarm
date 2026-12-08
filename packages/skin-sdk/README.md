@@ -37,19 +37,18 @@ tests/
 
 ## Rules for a component
 
-1. **One function component per file.** The file has the name of the component: `BotRoster.tsx`. A hook file has the name of the hook: `useLoad.ts`. Every other file has a kebab-case name: `dag-layout.ts`. Export the component and its `<Name>Props` interface. Put a doc comment on each prop that is not obvious.
-2. **Keep files small.** When a component grows past about 200 lines, split it: sub-components, a hook for its state, pure helpers. Then put the files in a folder, `components/chat/`, with the main component in `ChatPane.tsx`.
-3. **Read the World with `useWorld()`.** The hook returns the store, and the component renders again after each World change. Call it in each component that reads the World; do not pass the store down as a prop.
-4. **Call Core with `useSkinClient()`.** Do not call `getDefaultSkinClient()` or `getDefaultWorldStore()` in a component.
-5. **Props down, callbacks up.** A component tells its parent what happened through a callback prop named `on<Verb><Noun>`: `onSelectBot`, `onSaved`. Do not dispatch DOM events. When the parent must know a value (the selected Bot), the parent holds it and passes it as a prop.
-6. **Load data with `useLoad()`.** For a form, load in an outer component and give the result to an inner form component as its first values. Then the form state needs no effect to copy the loaded data.
-7. **Show errors with `errorMessage(err)`** in a `bs-error` element.
-8. **No raw HTML.** Do not use `dangerouslySetInnerHTML` or `innerHTML`. Text from Bots goes through `<Markdown>`.
-9. **No `any`.** No non-null `!` in `src/`.
+1. **Co-locate private parts.** Keep private sub-components, single-use hooks, and small helpers in the same file as the panel that uses them (see `BotRoster.tsx`, `PluginSettingsForm.tsx`). Split into a folder (`components/chat/`) only when a panel genuinely grows past ~300 lines or has distinct reusable/testable modules — avoid tiny single-use files. Export the main component and its `<Name>Props` interface.
+2. **Read the World with `useWorld()`.** The hook returns the store, and the component renders again after each World change. Call it in each component that reads the World; do not pass the store down as a prop.
+3. **Call Core with `useSkinClient()`.** Do not call `getDefaultSkinClient()` or `getDefaultWorldStore()` in a component.
+4. **Props down, callbacks up.** A component tells its parent what happened through a callback prop named `on<Verb><Noun>`: `onSelectBot`, `onSaved`. Do not dispatch DOM events. When the parent must know a value (the selected Bot), the parent holds it and passes it as a prop.
+5. **Load data with `useLoad()`.** For a form, load in an outer component and give the result to an inner form component as its first values. Then the form state needs no effect to copy the loaded data.
+6. **Show errors with `errorMessage(err)`** in a `bs-error` element.
+7. **No raw HTML.** Do not use `dangerouslySetInnerHTML` or `innerHTML`. Text from Bots goes through `<Markdown>`.
+8. **No `any`.** No non-null `!` in `src/`.
 
 ## Rules for styles
 
-1. Each component imports the CSS file next to it: `import "./BotRoster.css";`.
+1. Put component-specific CSS next to the component (`import "./BotRoster.css";`), or use `styles/base.css` instead of creating tiny one-line CSS files.
 2. The root element of a component has `className="bs-root bs-<name>"`. `bs-root` sets the font, the text color and `box-sizing`.
 3. Class names start with `bs-`. They are public: a skin can restyle a component by class. Each selector must be specific to its component, because all styles are in one global stylesheet. Do not write a bare element selector (`button { ... }`).
 4. Use the `--bs-*` tokens of `styles/theme.css` for colors, fonts and radii.
@@ -57,9 +56,9 @@ tests/
 
 ## Rules for tests
 
-1. Each component has `tests/<Name>.test.tsx`.
+1. Each panel has `tests/<Name>.test.tsx`. Test user-visible behavior and IPC contracts — avoid testing static markup/copy, CSS file text, pixel layout constants, or React's built-in guarantees.
 2. Use `createTestSdk()` and `renderWithSdk()` from `tests/harness.tsx`. Give answers to Core commands with `sdk.transport.onInvoke("<command>", handler)`, and read what was sent with `callsOf(sdk, "<command>")`.
-3. Find elements by their `data-*` attributes (`data-action`, `data-field`, `data-testid`) or by role. Do not find them by style classes.
+3. Find elements by role, label, or `data-*` attributes (`data-action`, `data-field`, `data-testid`). Do not find them by style classes.
 4. Wrap a World change in `act()`: `act(() => sdk.store.applyDelta(delta))`. Wait for async work with `waitFor()` or `findBy...()`.
 
 ## How to write a skin
@@ -107,7 +106,7 @@ export function MySkin() {
 1. **Use the SDK panels.** Do not write a private chat, roster or editor in a skin. If a panel is missing, add it to the SDK.
 2. **Open a panel in the drawer with `useDrawer().open(request)`.** The request is data: `{ kind: "bot_chat", botId }`, `{ kind: "session_inspector", sessionId }`. `DrawerRequest` in `src/drawer/drawer-request.ts` lists each kind.
 3. **Keep the skin state in the root component** (the selected Project, the selected Bot) and pass it down as props.
-4. **Follow the component rules above** for the skin's own components: one component per file, hooks in `useX.ts`.
+4. **Follow the component rules above** for the skin's own code: keep a small skin flat rather than splitting single-use sub-components and hooks into separate files.
 5. **Run `npm run build:skins` after each change** and commit `skin.js`. A test fails when a committed `skin.js` is stale.
 6. **Test the root component** in `packages/skin-sdk/tests/skin-<name>.test.tsx` with `renderWithSdk()`.
 

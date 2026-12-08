@@ -1,15 +1,12 @@
-import { useState, type ReactNode } from "react";
-import { useLoad } from "../../hooks/useLoad.js";
-import { useSkinClient } from "../../sdk-context.js";
-import { errorMessage } from "../../utils/errors.js";
-import { SettingRow } from "./SettingRow.js";
-import {
-  missingRequired,
-  seedDefaults,
-  type SettingValues,
-  type SettingsSchema,
-} from "./setting-values.js";
-import "./PluginSettingsForm.css";
+import { useId, useState, type ReactNode } from "react";
+import { useLoad } from "../hooks/useLoad.js";
+import { useSkinClient } from "../sdk-context.js";
+import type { SettingFieldSchema } from "../types.js";
+import { errorMessage } from "../utils/errors.js";
+
+/** The `[settings]` fields of a plugin's `manifest.toml`, by setting key. */
+export type SettingsSchema = Record<string, SettingFieldSchema>;
+export type SettingValues = Record<string, unknown>;
 
 export interface PluginSettingsFormProps {
   /** The plugin or skin whose settings the form edits. */
@@ -88,6 +85,7 @@ function SettingsFields(props: {
   const entries = Object.entries(schema);
 
   async function save(): Promise<void> {
+    if (saving) return;
     const missing = missingRequired(schema, values);
     if (missing !== undefined) {
       setError(`Required setting "${missing}" cannot be empty.`);
@@ -111,7 +109,7 @@ function SettingsFields(props: {
     <SettingsPanel
       pluginId={pluginId}
       saveLabel={saving ? "Saving..." : "Save Settings"}
-      onSave={() => void save()}
+      onSave={saving ? undefined : () => void save()}
     >
       {entries.length === 0 && <div className="bs-muted">No configurable settings.</div>}
       {entries.map(([key, field]) => (
@@ -129,7 +127,7 @@ function SettingsFields(props: {
   );
 }
 
-/** The panel and its header. The Save button is off until there are settings to save. */
+/** The panel and its header. The Save button is disabled while loading or saving. */
 function SettingsPanel(props: {
   pluginId: string;
   saveLabel: string;
@@ -153,4 +151,121 @@ function SettingsPanel(props: {
       {props.children}
     </div>
   );
+}
+
+function SettingRow(props: {
+  name: string;
+  field: SettingFieldSchema;
+  value: unknown;
+  onChange: (value: unknown) => void;
+}): ReactNode {
+  const { name, field } = props;
+  const id = useId();
+  return (
+    <div className="bs-setting-row" data-setting-key={name} data-setting-type={field.type}>
+      <label htmlFor={id}>{`${field.label ?? name}${field.required ? " *" : ""}`}</label>
+      {field.description && <span className="bs-muted">{field.description}</span>}
+      <SettingInput {...props} id={id} />
+    </div>
+  );
+}
+
+function SettingInput({
+  id,
+  name,
+  field,
+  value,
+  onChange,
+}: {
+  id: string;
+  name: string;
+  field: SettingFieldSchema;
+  value: unknown;
+  onChange: (value: unknown) => void;
+}): ReactNode {
+  switch (field.type) {
+    case "boolean":
+      return (
+        <input
+          id={id}
+          type="checkbox"
+          data-setting-input={name}
+          checked={Boolean(value)}
+          onChange={(event) => onChange(event.target.checked)}
+        />
+      );
+    case "select":
+      return (
+        <select
+          id={id}
+          className="bs-select"
+          data-setting-input={name}
+          value={typeof value === "string" ? value : ""}
+          onChange={(event) => onChange(event.target.value)}
+        >
+          {(field.options ?? []).map((option, index) => (
+            <option key={index} value={option}>
+              {option}
+            </option>
+          ))}
+        </select>
+      );
+    case "number":
+    case "integer": {
+      const integer = field.type === "integer";
+      // Not controlled: the typed text ("1.", "-") holds more than the number made from it.
+      return (
+        <input
+          id={id}
+          className="bs-input"
+          type="number"
+          step={integer ? "1" : "any"}
+          data-setting-input={name}
+          defaultValue={value === undefined || value === null ? "" : String(value)}
+          onChange={(event) => onChange(parseNumber(event.target.value, integer))}
+        />
+      );
+    }
+    default:
+      return (
+        <input
+          id={id}
+          className="bs-input"
+          type="text"
+          data-setting-input={name}
+          value={typeof value === "string" ? value : ""}
+          onChange={(event) => onChange(event.target.value)}
+        />
+      );
+  }
+}
+
+function seedDefaults(schema: SettingsSchema, values: SettingValues): SettingValues {
+  const seeded = { ...values };
+  for (const [key, field] of Object.entries(schema)) {
+    if (seeded[key] === undefined) {
+      if (field.default !== undefined) seeded[key] = field.default;
+      else if (field.type === "boolean") seeded[key] = false;
+    }
+    if (field.type === "select" && typeof seeded[key] !== "string") {
+      seeded[key] = field.options?.[0] ?? "";
+    }
+  }
+  return seeded;
+}
+
+function missingRequired(schema: SettingsSchema, values: SettingValues): string | undefined {
+  for (const [key, field] of Object.entries(schema)) {
+    const value = values[key];
+    if (field.required && (value === undefined || value === null || value === "")) {
+      return field.label ?? key;
+    }
+  }
+  return undefined;
+}
+
+function parseNumber(text: string, integer: boolean): number | undefined {
+  if (text === "") return undefined;
+  const parsed = Number(text);
+  return integer ? Math.trunc(parsed) : parsed;
 }

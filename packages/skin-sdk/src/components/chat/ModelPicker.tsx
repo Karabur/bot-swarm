@@ -1,32 +1,172 @@
-import type { ReactNode } from "react";
-import type { BotId, ProjectId } from "../../types.js";
-import { ModelIndicator } from "./ModelIndicator.js";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { createPortal } from "react-dom";
+import { useDismiss } from "../../hooks/useDismiss.js";
+import { useSkinClient } from "../../sdk-context.js";
+import type { BotId, BotModelOptions, ProjectId } from "../../types.js";
+import { ProviderLogo } from "../../ui/Icon.js";
+import { ModelMenu } from "./ModelMenu.js";
 import "./ModelPicker.css";
-import { useModelOptions } from "./useModelOptions.js";
+import { modelIndicatorParts, type ModelPick } from "./model-options.js";
 
 export interface ModelPickerProps {
   /** The Bot whose model shows. Without a Bot (a group chat) nothing shows. */
   botId?: BotId;
   projectId?: ProjectId;
   /** The chat pane. The model popover goes into it and is placed against it. */
-  container: HTMLElement | null;
+  containerRef: RefObject<HTMLDivElement | null>;
+}
+
+interface MenuPlace {
+  right: number;
+  bottom: number;
+}
+
+function placeAbove(pane: HTMLElement, indicator: HTMLElement, menu: HTMLElement): MenuPlace {
+  const paneBox = pane.getBoundingClientRect();
+  const anchor = indicator.getBoundingClientRect();
+  const room = paneBox.width - menu.offsetWidth - 8;
+  const right = Math.min(paneBox.right - anchor.right, room);
+  return {
+    right: Math.max(8, Math.round(right)),
+    bottom: Math.max(8, Math.round(paneBox.bottom - anchor.top + 6)),
+  };
 }
 
 /**
  * Shows what a Bot runs and lets the user change it. Nothing shows until the host has
  * answered, and when it has nothing to say about the Bot.
  */
-export function ModelPicker({ botId, projectId, container }: ModelPickerProps): ReactNode {
-  const model = useModelOptions(botId, projectId);
-  if (!model.options) return null;
+export function ModelPicker({ botId, projectId, containerRef }: ModelPickerProps): ReactNode {
+  const client = useSkinClient();
+  const subject = botId ? JSON.stringify([projectId ?? null, botId]) : null;
+  const [known, setKnown] = useState<Record<string, BotModelOptions | null>>({});
+  const [reads, setReads] = useState(0);
+
+  useEffect(() => {
+    if (!botId || !subject) return;
+    let cancelled = false;
+    client.bot_model_options({ bot_id: botId, project_id: projectId ?? null }).then(
+      (options) => {
+        if (!cancelled) setKnown((prev) => ({ ...prev, [subject]: options ?? null }));
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [client, botId, projectId, subject, reads]);
+
+  async function save(choice: ModelPick): Promise<BotModelOptions | null> {
+    if (!botId || !subject) return null;
+    const options = await client.bot_set_model({
+      bot_id: botId,
+      project_id: projectId ?? null,
+      provider: choice.provider,
+      model: choice.model,
+      effort: choice.effort,
+    });
+    if (options) setKnown((prev) => ({ ...prev, [subject]: options }));
+    return options ?? null;
+  }
+
+  const options = subject ? (known[subject] ?? null) : null;
+  if (!options) return null;
   return (
-    // The key gives each Bot its own indicator, so another Bot closes the popover.
     <ModelIndicator
-      key={model.subject}
-      options={model.options}
-      container={container}
-      onOpen={model.refresh}
-      onPick={model.save}
+      key={subject}
+      options={options}
+      containerRef={containerRef}
+      onOpen={() => setReads((n) => n + 1)}
+      onPick={save}
     />
+  );
+}
+
+function ModelIndicator({
+  options,
+  containerRef,
+  onOpen,
+  onPick,
+}: {
+  options: BotModelOptions;
+  containerRef: RefObject<HTMLDivElement | null>;
+  onOpen: () => void;
+  onPick: (choice: ModelPick) => Promise<BotModelOptions | null>;
+}): ReactNode {
+  const [open, setOpen] = useState(false);
+  const [place, setPlace] = useState<MenuPlace>();
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const parts = modelIndicatorParts(options);
+
+  function close(): void {
+    const focused = document.activeElement;
+    if (!focused || focused === document.body || menuRef.current?.contains(focused)) {
+      buttonRef.current?.focus();
+    }
+    setOpen(false);
+  }
+
+  function toggle(): void {
+    if (open) {
+      close();
+      return;
+    }
+    setOpen(true);
+    onOpen();
+  }
+
+  useDismiss(open, [menuRef, buttonRef], close);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const container = containerRef.current;
+    const button = buttonRef.current;
+    const menu = menuRef.current;
+    if (!container || !button || !menu) return;
+    const update = (): void => {
+      const next = placeAbove(container, button, menu);
+      setPlace((prev) => (prev?.right === next.right && prev.bottom === next.bottom ? prev : next));
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(container);
+    observer.observe(button);
+    return () => observer.disconnect();
+  }, [open, containerRef, options]);
+
+  const container = containerRef.current;
+  return (
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        className="bs-model-indicator"
+        data-action="open-model-menu"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title={parts.title}
+        aria-label={parts.title}
+        onClick={toggle}
+      >
+        <ProviderLogo providerId={parts.providerId} className="bs-model-icon" />
+        <span className="bs-model-indicator-name">{parts.model}</span>
+        {parts.effort && <span className="bs-model-indicator-effort">{parts.effort}</span>}
+      </button>
+      {open &&
+        container &&
+        createPortal(
+          <ModelMenu ref={menuRef} options={options} onPick={onPick} style={place} />,
+          container,
+        )}
+    </>
   );
 }

@@ -1,17 +1,18 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useState, type ReactNode } from "react";
 import {
   ActiveSessionsRail,
   BotRoster,
   ChatPane,
+  Icon,
   NodeProjectSwitcher,
   useDrawer,
+  useSkinClient,
   useWorld,
   type BotId,
+  type IconName,
   type NodeId,
   type ProjectId,
 } from "@bot-swarm/skin-sdk";
-import { SidebarFooter } from "./SidebarFooter.js";
-import { useChatShortcuts } from "./useChatShortcuts.js";
 
 /**
  * The default skin: a native split view built only from Skin SDK components. Left: Projects
@@ -19,6 +20,7 @@ import { useChatShortcuts } from "./useChatShortcuts.js";
  */
 export function ClassicDashboard(): ReactNode {
   const world = useWorld();
+  const client = useSkinClient();
   const drawer = useDrawer();
   const [nodeId, setNodeId] = useState<NodeId>();
   const [pickedProjectId, setPickedProjectId] = useState<ProjectId>();
@@ -27,8 +29,10 @@ export function ClassicDashboard(): ReactNode {
   // null: the Tasks rail opens by itself when there are Tasks.
   const [tasksPinnedOpen, setTasksPinnedOpen] = useState<boolean | null>(null);
 
-  // The user's picks, while they exist in the World; else the first Project and Bot.
-  const projectId = pickedProjectId ?? world.getProjects().at(0)?.id;
+  // The user's picks while they still exist in the World; otherwise the first Project and Bot.
+  const projects = world.getProjects(nodeId);
+  const projectId =
+    projects.find((project) => project.id === pickedProjectId)?.id ?? projects.at(0)?.id;
   const bots = world.getBots(projectId);
   const botId = bots.find((bot) => bot.id === pickedBotId)?.id ?? bots.at(0)?.id;
 
@@ -36,16 +40,27 @@ export function ClassicDashboard(): ReactNode {
     setPickedBotId(id);
     setGroupChat(false);
   };
-  useChatShortcuts({
-    onGroupChat: () => setGroupChat(true),
-    onBotChat: (index) => {
-      const bot = world.getBots(projectId).at(index);
-      if (bot) openBotChat(bot.id);
-      return Boolean(bot);
-    },
-  });
 
-  // In a Bot's chat the Tasks rail lists that Bot's Tasks; in the group chat, the Project's.
+  // Global shortcuts: ⌘0 opens the Project group chat, ⌘1..⌘9 open Bots by roster position.
+  const onKeyDown = useEffectEvent((ev: KeyboardEvent): void => {
+    if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
+    if (ev.key === "0") {
+      ev.preventDefault();
+      setGroupChat(true);
+      return;
+    }
+    const index = Number(ev.key) - 1;
+    const bot = index >= 0 && index < 9 ? world.getBots(projectId).at(index) : undefined;
+    if (bot) {
+      ev.preventDefault();
+      openBotChat(bot.id);
+    }
+  });
+  useEffect(() => {
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const tasksBotId = groupChat ? undefined : botId;
   const taskCount = world
     .getSessions({ projectId, botId: tasksBotId })
@@ -53,6 +68,34 @@ export function ClassicDashboard(): ReactNode {
   const tasksOpen = tasksPinnedOpen ?? taskCount > 0;
   const inspectSession = (sessionId: string): void =>
     drawer.open({ kind: "session_inspector", sessionId });
+
+  const footerActions: Array<{ label: string; action: string; icon: IconName; onClick: () => void }> = [
+    {
+      label: "Settings",
+      action: "open-settings",
+      icon: "settings",
+      onClick: () => void client.settings_open_window().catch(() => {}),
+    },
+    {
+      label: "Workflows",
+      action: "open-workflows",
+      icon: "zap",
+      onClick: () => drawer.open({ kind: "workflow_launcher", projectId }),
+    },
+    {
+      label: "Context",
+      action: "open-context",
+      icon: "folder-plus",
+      onClick: () =>
+        drawer.open({ kind: "context_manager", projectId: projectId ?? "proj_workspace" }),
+    },
+    {
+      label: "Extensions",
+      action: "open-packages",
+      icon: "blocks",
+      onClick: () => drawer.open({ kind: "package_manager" }),
+    },
+  ];
 
   return (
     <div className="dash-shell">
@@ -67,7 +110,6 @@ export function ClassicDashboard(): ReactNode {
               drawer.open({ kind: "project_create", onCreated: setPickedProjectId })
             }
           />
-          {/* A Bot's soul is edited from the pencil button on its roster row. */}
           <BotRoster
             projectId={projectId}
             selectedBotId={botId}
@@ -77,7 +119,21 @@ export function ClassicDashboard(): ReactNode {
             onEditBot={(id) => drawer.open({ kind: "bot_editor", botId: id })}
           />
         </div>
-        <SidebarFooter projectId={projectId} />
+        <footer className="dash-sidebar-footer">
+          {footerActions.map((item) => (
+            <button
+              key={item.action}
+              type="button"
+              className="dash-tool-btn"
+              data-action={item.action}
+              title={item.label}
+              aria-label={item.label}
+              onClick={item.onClick}
+            >
+              <Icon name={item.icon} className="" />
+            </button>
+          ))}
+        </footer>
       </aside>
 
       <main className="dash-stage">

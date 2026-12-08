@@ -16,23 +16,17 @@ import { activeBot, targetBotId } from "./chat-status.js";
 import {
   EMPTY_CONVERSATION,
   conversationKey,
+  conversationsReducer,
   turnMessageId,
   type ChatTarget,
   type Conversation,
+  type ConversationAction,
 } from "./conversation.js";
-import { conversationsReducer, type ConversationAction } from "./conversation-reducer.js";
-import { useIsMounted } from "../../hooks/useIsMounted.js";
 
 export interface OpenConversation {
-  /** Names the conversation on screen (see `conversationKey`). */
   key: string;
   conversation: Conversation;
-  /** Changes a conversation. Does nothing after the pane left the page. */
   dispatch: Dispatch<ConversationAction>;
-  /**
-   * Whether `key` is the conversation on screen now. For code that waited for the host; it
-   * is `false` after the pane left the page.
-   */
   isOpen: (key: string) => boolean;
 }
 
@@ -41,11 +35,6 @@ interface StoredHistory {
   sessionId?: SessionId | null;
 }
 
-/**
- * Reads the stored transcript of a conversation (review-3 U5): a Bot's direct chat (which
- * also names the session to continue after a restart) or a group channel with the Bots'
- * answers.
- */
 async function fetchHistory(
   client: SkinSdkClient,
   target: ChatTarget,
@@ -73,47 +62,27 @@ function finishedTurnIds(world: WorldStore, sessionId: SessionId | null | undefi
 }
 
 /**
- * The conversation that `target` names, with its session and transcript. The pane keeps one
- * conversation per Bot and Project (review-3 U4): another `target` shows another transcript,
- * and the first one is there again when the user comes back.
- *
- * The hook loads the stored history of each conversation and mirrors the reply that the Bot
- * streams into the transcript. `sessionId` names the session of the conversation that is
- * open when it gets its value.
+ * The conversation that `target` names, with its session and transcript. Keeps one
+ * conversation per Bot and Project, loads stored history, and mirrors streamed replies.
  */
 export function useConversation(target: ChatTarget, sessionId?: SessionId): OpenConversation {
   const client = useSkinClient();
   const world = useWorld();
-  const isMounted = useIsMounted();
-  const [conversations, dispatchNow] = useReducer(conversationsReducer, {});
+  const [conversations, dispatch] = useReducer(conversationsReducer, {});
   const key = conversationKey(target);
   const conversation = conversations[key] ?? EMPTY_CONVERSATION;
 
-  const dispatch = useCallback(
-    (action: ConversationAction): void => {
-      if (isMounted()) dispatchNow(action);
-    },
-    [isMounted],
-  );
-
-  // A new `sessionId` belongs to the conversation that is open now. It is set during the
-  // render, so the first history request of the conversation already asks for that session.
-  // A later change of Bot alone does not carry the session over to the other Bot.
+  // A new `sessionId` belongs to the conversation that is open now, before history loads.
   const [givenSessionId, setGivenSessionId] = useState<SessionId>();
   if (sessionId !== givenSessionId) {
     setGivenSessionId(sessionId);
-    if (sessionId) dispatchNow({ type: "sessionSet", key, sessionId });
+    if (sessionId) dispatch({ type: "sessionSet", key, sessionId });
   }
 
-  // What is on screen now, for the answers of the host that arrive later.
+  // Track latest key/conversations for async callbacks.
   const latest = useRef({ key, conversations });
-  useLayoutEffect(() => {
-    latest.current = { key, conversations };
-  });
+  latest.current = { key, conversations };
 
-  // The stored history is read once per conversation, and again when it changed: after the
-  // user's own post to the channel, and when the host reports a new message in the channel
-  // (a Bot's answer). The stamp names the state of the history that the transcript holds.
   const botId = targetBotId(world, target);
   const newestGroupFlow =
     target.mode === "group"
@@ -128,7 +97,6 @@ export function useConversation(target: ChatTarget, sessionId?: SessionId): Open
     fetchHistory(client, target, botId, conversation.sessionId).then(
       (stored) => {
         if (cancelled) return;
-        // A send can have started the session while the request was in flight.
         const session = latest.current.conversations[key]?.sessionId ?? stored.sessionId;
         dispatch({
           type: "historyLoaded",
@@ -146,11 +114,8 @@ export function useConversation(target: ChatTarget, sessionId?: SessionId): Open
     return () => {
       cancelled = true;
     };
-    // `key` stands for `target`. A failed load is tried again when the conversation opens
-    // the next time, not in a loop.
   }, [client, key, botId, historyStamp]);
 
-  // Mirrors the streamed turns of the open direct chat into its transcript.
   const worldVersion = world.getVersion();
   useEffect(() => {
     if (target.mode !== "dm" || !conversation.sessionId) return;
@@ -163,14 +128,9 @@ export function useConversation(target: ChatTarget, sessionId?: SessionId): Open
     dispatch({ type: "turnsStreamed", key, turns, bot });
   }, [worldVersion, key, conversation.sessionId, conversation.hiddenTurnIds]);
 
-  // A conversation opens without the error of its last visit. The failed message is still
-  // in its transcript, with Retry.
   useLayoutEffect(() => dispatch({ type: "errorSet", key, error: null }), [key]);
 
-  const isOpen = useCallback(
-    (asked: string): boolean => isMounted() && latest.current.key === asked,
-    [isMounted],
-  );
+  const isOpen = useCallback((asked: string): boolean => latest.current.key === asked, []);
 
   return { key, conversation, dispatch, isOpen };
 }

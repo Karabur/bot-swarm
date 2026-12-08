@@ -1,10 +1,10 @@
-import type { ReactNode } from "react";
-import { useWorld } from "../../sdk-context.js";
+import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { NodeId, ProjectId, WorldNode, WorldProject } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import { StatusDot } from "../../ui/StatusDot.js";
-import { QuickCreateForm } from "./QuickCreateForm.js";
-import { useQuickCreate } from "./useQuickCreate.js";
+import { errorMessage } from "../../utils/errors.js";
+import { projectIdFromName } from "../../utils/project-id.js";
 import "./NodeProjectSwitcher.css";
 
 export interface NodeProjectSwitcherProps {
@@ -24,22 +24,51 @@ export interface NodeProjectSwitcherProps {
 
 /** The Projects of a node, a button to add a Project, and the federated nodes. */
 export function NodeProjectSwitcher(props: NodeProjectSwitcherProps): ReactNode {
+  const client = useSkinClient();
   const world = useWorld();
-  const quickCreate = useQuickCreate((projectId) => props.onSelectProject?.(projectId));
+  const [creating, setCreating] = useState(false);
+  const [draftName, setDraftName] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
+
   const nodes = world.getNodes();
   const activeNodeId =
     props.selectedNodeId ?? nodes.find((node) => node.is_local)?.id ?? nodes[0]?.id;
   const projects = world.getProjects(activeNodeId);
   const activeProjectId = props.selectedProjectId ?? projects[0]?.id;
-  const createLabel = quickCreate.open ? "Cancel" : "New Project";
+  const createLabel = creating ? "Cancel" : "New Project";
 
   function requestCreate(): void {
-    // A skin that shows the "New Project" popup takes the request.
-    if (!quickCreate.open && props.onCreateProject) {
+    if (!creating && props.onCreateProject) {
       props.onCreateProject();
       return;
     }
-    quickCreate.toggle();
+    setCreating((value) => !value);
+  }
+
+  async function submitCreate(): Promise<void> {
+    const trimmed = draftName.trim();
+    if (!trimmed) return;
+    const project_id = projectIdFromName(trimmed);
+    setCreateError(null);
+    try {
+      await client.project_save_manifest({
+        manifest: { project_id, name: trimmed, context: [] },
+      });
+      setCreating(false);
+      setDraftName("");
+      props.onSelectProject?.(project_id);
+    } catch (err) {
+      setCreateError(errorMessage(err));
+    }
+  }
+
+  function onQuickCreateKeyDown(ev: KeyboardEvent<HTMLInputElement>): void {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void submitCreate();
+    } else if (ev.key === "Escape") {
+      setCreating(false);
+    }
   }
 
   return (
@@ -54,7 +83,7 @@ export function NodeProjectSwitcher(props: NodeProjectSwitcherProps): ReactNode 
           aria-label={createLabel}
           onClick={requestCreate}
         >
-          <Icon name={quickCreate.open ? "x" : "plus"} />
+          <Icon name={creating ? "x" : "plus"} />
         </button>
       </div>
 
@@ -72,7 +101,28 @@ export function NodeProjectSwitcher(props: NodeProjectSwitcherProps): ReactNode 
         )}
       </div>
 
-      {quickCreate.open && <QuickCreateForm form={quickCreate} />}
+      {creating && (
+        <div className="bs-new-proj">
+          <input
+            className="bs-input"
+            type="text"
+            placeholder="Project name…"
+            data-field="new-project-name"
+            autoFocus
+            value={draftName}
+            onChange={(ev) => setDraftName(ev.target.value)}
+            onKeyDown={onQuickCreateKeyDown}
+          />
+          <button
+            type="button"
+            className="bs-btn bs-btn-primary"
+            data-action="create-project"
+            onClick={() => void submitCreate()}
+          >
+            Add
+          </button>
+        </div>
+      )}
 
       {nodes.length > 0 && (
         <div className="bs-node-strip">
@@ -88,7 +138,7 @@ export function NodeProjectSwitcher(props: NodeProjectSwitcherProps): ReactNode 
         </div>
       )}
 
-      {quickCreate.error && <div className="bs-error">{quickCreate.error}</div>}
+      {createError && <div className="bs-error">{createError}</div>}
     </div>
   );
 }
@@ -120,7 +170,6 @@ function ProjectRow(props: {
 function NodeChip(props: {
   node: WorldNode;
   active: boolean;
-  /** True when this is the only node: then the chip is a label, with no "active" look. */
   single: boolean;
   onSelect: () => void;
 }): ReactNode {

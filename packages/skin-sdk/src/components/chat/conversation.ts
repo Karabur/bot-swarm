@@ -23,9 +23,8 @@ export interface ChatTarget {
 const PROJECT_WORKSPACE_CHANNEL = new RegExp(`^proj:[^:]+:${PROJECT_WORKSPACE_TOPIC}$`);
 
 /**
- * The group chat channel: `proj:<project>:workspace` for a Project's group chat (review-3
- * U24). A legacy short name (`workspace`, `group`) is resolved with the current Project. The
- * group chat of another Project follows the switch to the current Project's.
+ * The group chat channel: `proj:<project>:workspace` for a Project's group chat.
+ * Legacy short names (`workspace`, `group`) resolve against the current Project.
  */
 export function groupChannelId(channelId: string, projectId?: ProjectId): string {
   if (projectId && PROJECT_WORKSPACE_CHANNEL.test(channelId)) {
@@ -34,11 +33,7 @@ export function groupChannelId(channelId: string, projectId?: ProjectId): string
   return canonicalChannelId(channelId, projectId);
 }
 
-/**
- * Conversations are keyed by mode, Project and Bot (or channel). Switching Bot or Project
- * swaps the session and transcript, so Bot A's messages never show or send under Bot B
- * (review-3 U4).
- */
+/** Conversations are keyed by mode, Project and Bot (or channel). */
 export function conversationKey(target: ChatTarget): string {
   const subject = target.mode === "group" ? `#${target.channelId}` : (target.botId ?? "");
   return JSON.stringify([target.mode, target.projectId ?? null, subject]);
@@ -48,25 +43,15 @@ export function conversationKey(target: ChatTarget): string {
 export interface Conversation {
   sessionId?: SessionId;
   messages: ChatMessage[];
-  /** A message of this conversation is on its way to the host. */
   sending: boolean;
-  /** Why the last send or Task spin-off failed. */
   error: string | null;
-  /**
-   * Which stored history the transcript holds: the stamp of the last load (see
-   * `useConversation`). `undefined`: the history is not loaded.
-   */
   historyStamp?: string;
-  /** Raised when the stored history must be read again (the user posted to the channel). */
   historyRevision: number;
   historyError?: string;
-  /** Streamed turns that the loaded history already holds as stored messages. */
   hiddenTurnIds: ReadonlySet<string>;
-  /** How each message sent while the Bot was working was delivered, by message id. */
   deliveredAs: Readonly<Record<string, ChatDelivery>>;
 }
 
-/** A conversation that nobody opened yet. */
 export const EMPTY_CONVERSATION: Conversation = {
   messages: [],
   sending: false,
@@ -78,9 +63,7 @@ export const EMPTY_CONVERSATION: Conversation = {
 
 /**
  * Stored history first, then the pane's own messages that the history does not hold: a send
- * still in flight, a failed send, or a streamed turn not stored yet. An optimistic message
- * that the host stored meanwhile (same text, stored no earlier than 2 s before it was sent)
- * is dropped.
+ * still in flight, a failed send, or a streamed turn not stored yet.
  */
 export function mergeHistory(
   history: ChatMessage[],
@@ -103,12 +86,10 @@ export function mergeHistory(
   return [...history, ...rest];
 }
 
-/** The id of the transcript message that shows a streamed turn. */
 export function turnMessageId(turn: SessionTurnView): string {
   return `turn_${turn.turn_id}`;
 }
 
-/** Who a streamed turn is shown as. */
 export interface TurnAuthor {
   id: string;
   name: string;
@@ -129,11 +110,7 @@ function turnMessage(turn: SessionTurnView, bot: TurnAuthor): ChatMessage {
   };
 }
 
-/**
- * Mirrors the streamed turns of a direct chat session into its transcript: a new turn goes to
- * the end, a turn the transcript has is updated in place. Returns `messages` itself when
- * nothing changed.
- */
+/** Mirrors the streamed turns of a direct chat session into its transcript. */
 export function mirrorTurns(
   messages: ChatMessage[],
   turns: SessionTurnView[],
@@ -157,4 +134,115 @@ export function mirrorTurns(
     }
   }
   return next;
+}
+
+export type Conversations = Readonly<Record<string, Conversation>>;
+
+export type ConversationAction = { key: string } & (
+  | { type: "sessionSet"; sessionId: SessionId }
+  | {
+      type: "historyLoaded";
+      stamp: string;
+      history?: ChatMessage[];
+      sessionId?: SessionId | null;
+      finishedTurnIds: string[];
+    }
+  | { type: "historyFailed"; error: string }
+  | { type: "turnsStreamed"; turns: SessionTurnView[]; bot: TurnAuthor }
+  | {
+      type: "sendStarted";
+      message: ChatMessage;
+      delivery?: ChatDelivery;
+      replaces?: string;
+    }
+  | {
+      type: "sendSucceeded";
+      localId: string;
+      sessionId?: SessionId;
+      storedId?: string;
+      historyStale?: boolean;
+      reply?: ChatMessage | null;
+    }
+  | { type: "sendFailed"; localId: string; error: string }
+  | { type: "errorSet"; error: string | null }
+);
+
+export function conversationsReducer(
+  state: Conversations,
+  action: ConversationAction,
+): Conversations {
+  const conv = state[action.key] ?? EMPTY_CONVERSATION;
+  const next = reduceConversation(conv, action);
+  return next === conv ? state : { ...state, [action.key]: next };
+}
+
+function reduceConversation(conv: Conversation, action: ConversationAction): Conversation {
+  switch (action.type) {
+    case "sessionSet":
+      return conv.sessionId === action.sessionId ? conv : { ...conv, sessionId: action.sessionId };
+
+    case "historyLoaded": {
+      const hiddenTurnIds = new Set([...conv.hiddenTurnIds, ...action.finishedTurnIds]);
+      const loaded = {
+        ...conv,
+        sessionId: conv.sessionId ?? action.sessionId ?? undefined,
+        hiddenTurnIds,
+        historyStamp: action.stamp,
+      };
+      if (!Array.isArray(action.history)) return loaded;
+      return {
+        ...loaded,
+        historyError: undefined,
+        messages: mergeHistory(action.history, conv.messages, hiddenTurnIds),
+      };
+    }
+
+    case "historyFailed":
+      return { ...conv, historyError: action.error };
+
+    case "turnsStreamed": {
+      const messages = mirrorTurns(conv.messages, action.turns, conv.hiddenTurnIds, action.bot);
+      return messages === conv.messages ? conv : { ...conv, messages };
+    }
+
+    case "sendStarted": {
+      const kept = conv.messages.filter((m) => m.msg_id !== action.replaces);
+      return {
+        ...conv,
+        sending: true,
+        error: null,
+        messages: [...kept, action.message],
+        deliveredAs: action.delivery
+          ? { ...conv.deliveredAs, [action.message.msg_id]: action.delivery }
+          : conv.deliveredAs,
+      };
+    }
+
+    case "sendSucceeded": {
+      const { storedId, reply } = action;
+      const messages = storedId
+        ? conv.messages.map((m) => (m.msg_id === action.localId ? { ...m, msg_id: storedId } : m))
+        : conv.messages;
+      return {
+        ...conv,
+        sending: false,
+        sessionId: action.sessionId ?? conv.sessionId,
+        messages: reply ? [...messages, reply] : messages,
+        historyRevision: conv.historyRevision + (action.historyStale ? 1 : 0),
+      };
+    }
+
+    case "sendFailed":
+      return {
+        ...conv,
+        sending: false,
+        error: action.error,
+        messages: conv.messages.map((m) =>
+          m.msg_id === action.localId ? { ...m, failed: true } : m,
+        ),
+      };
+
+    case "errorSet":
+      return conv.error === action.error ? conv : { ...conv, error: action.error };
+  }
 }

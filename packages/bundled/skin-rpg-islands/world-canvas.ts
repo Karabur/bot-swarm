@@ -307,14 +307,9 @@ const EMPTY_LAYOUT: WorldLayout = {
 export class RpgWorldCanvas {
   readonly canvas: HTMLCanvasElement;
   private layout: WorldLayout;
-  private panX = 0;
-  private panY = 0;
-  private zoom = 1;
   private phase = 0;
   private targetFps = 60;
   private rafId: number | null = null;
-  private paused = false;
-  /** `prefers-reduced-motion`: draw still frames only (review-3 U22). */
   private reducedMotion = false;
   /** Entity chosen with the keyboard; drawn with a focus ring. */
   private focusedId: string | null = null;
@@ -324,53 +319,23 @@ export class RpgWorldCanvas {
     this.layout = initialLayout;
   }
 
-  setLayout(layout: WorldLayout): void {
-    this.layout = layout;
-    this.draw();
-  }
-
   getLayout(): WorldLayout {
     return this.layout;
   }
 
-  setPanZoom(panX: number, panY: number, zoom: number): void {
-    this.panX = panX;
-    this.panY = panY;
-    this.zoom = Math.max(0.4, Math.min(2.5, zoom));
-    this.draw();
-  }
-
-  setTargetFps(fps: number): void {
-    this.targetFps = fps;
-    if (fps <= 0) {
-      this.paused = true;
+  /** Applies layout + throttling settings in one pass and starts or stops the loop. */
+  sync(layout: WorldLayout, targetFps: number, reducedMotion: boolean): void {
+    this.layout = layout;
+    this.targetFps = targetFps;
+    this.reducedMotion = reducedMotion;
+    if (reducedMotion || targetFps <= 0) {
       this.stop();
+      if (reducedMotion) this.phase = 0;
       this.draw();
     } else {
-      this.paused = false;
-      this.start();
-    }
-  }
-
-  isPaused(): boolean {
-    return this.paused;
-  }
-
-  /** Stops (or allows) animation for users who ask for less motion. */
-  setReducedMotion(reduce: boolean): void {
-    this.reducedMotion = reduce;
-    if (reduce) {
-      this.stop();
-      this.phase = 0;
       this.draw();
-    } else if (this.targetFps > 0) {
-      this.paused = false;
       this.start();
     }
-  }
-
-  isAnimating(): boolean {
-    return this.rafId !== null;
   }
 
   /** Marks the keyboard-selected entity (`null` clears it). */
@@ -384,12 +349,10 @@ export class RpgWorldCanvas {
   }
 
   hitTest(clientX: number, clientY: number): WorldRenderEntity | null {
-    const wx = (clientX - this.panX) / this.zoom;
-    const wy = (clientY - this.panY) / this.zoom;
     for (let i = this.layout.entities.length - 1; i >= 0; i--) {
       const ent = this.layout.entities[i];
-      const dx = wx - ent.x;
-      const dy = wy - ent.y;
+      const dx = clientX - ent.x;
+      const dy = clientY - ent.y;
       if (dx * dx + dy * dy <= ent.radius * ent.radius) {
         return ent;
       }
@@ -398,18 +361,21 @@ export class RpgWorldCanvas {
   }
 
   start(): void {
-    if (this.reducedMotion) {
+    if (this.reducedMotion || this.targetFps <= 0) {
       this.draw();
       return;
     }
-    if (this.targetFps <= 0 || this.rafId !== null) return;
+    if (this.rafId !== null) return;
     if (typeof requestAnimationFrame !== "function") {
       this.draw();
       return;
     }
     let lastTs = 0;
     const loop = (ts: number): void => {
-      if (this.paused) return;
+      if (this.reducedMotion || this.targetFps <= 0) {
+        this.rafId = null;
+        return;
+      }
       const interval = 1000 / Math.max(1, this.targetFps);
       if (ts - lastTs >= interval) {
         lastTs = ts;
@@ -437,8 +403,6 @@ export class RpgWorldCanvas {
     ctx.clearRect(0, 0, w, h);
 
     ctx.save();
-    ctx.translate(this.panX, this.panY);
-    ctx.scale(this.zoom, this.zoom);
 
     // Draw Island Terrain
     ctx.fillStyle = "#166534";

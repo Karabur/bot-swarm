@@ -3,15 +3,6 @@ import { ICONS, PROVIDER_LOGOS, type IconName, type IconNode } from "../utils/ic
 
 type SvgAttrs = Record<string, string | number | undefined>;
 
-/** `clip-rule` becomes `clipRule`, the name React uses for the attribute. */
-function camelCaseAttrs(attrs: SvgAttrs): SvgAttrs {
-  const out: SvgAttrs = {};
-  for (const [name, value] of Object.entries(attrs)) {
-    out[name.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase())] = value;
-  }
-  return out;
-}
-
 function Svg(props: { node: IconNode; className?: string; attrs: SvgAttrs }): ReactNode {
   return (
     <svg
@@ -23,9 +14,7 @@ function Svg(props: { node: IconNode; className?: string; attrs: SvgAttrs }): Re
       className={props.className}
       {...props.attrs}
     >
-      {props.node.map(([tag, attrs], index) =>
-        createElement(tag, { key: index, ...camelCaseAttrs(attrs) }),
-      )}
+      {props.node.map(([tag, attrs], index) => createElement(tag, { key: index, ...attrs }))}
     </svg>
   );
 }

@@ -1,26 +1,20 @@
 import { memo, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
-import type { ChatMessage, SessionId } from "../../types.js";
+import type { ChatMessage, SessionId, TaskCallbackEvent } from "../../types.js";
+import { Icon } from "../../ui/Icon.js";
 import { Markdown } from "../../ui/Markdown.js";
+import { StatusDot } from "../../ui/StatusDot.js";
 import type { ChatDelivery, ChatMode } from "./conversation.js";
-import { TaskCallbackCard } from "./TaskCallbackCard.js";
 
 export interface MessageProps {
   message: ChatMessage;
   mode: ChatMode;
-  /** The note under a message that was sent while the Bot was working. */
   delivery?: ChatDelivery;
-  /** Retry of a failed message is off while another message is on its way. */
   retryDisabled: boolean;
   onRetry: (message: ChatMessage) => void;
-  /** The user asked for the menu of the message, at viewport point (`x`, `y`). */
   onOpenMenu: (message: ChatMessage, x: number, y: number) => void;
   onInspectSession?: (sessionId: SessionId) => void;
 }
 
-/**
- * The text of a message. It renders again only when the text changes, so a long transcript
- * costs little while a reply streams in.
- */
 const MessageBody = memo(function MessageBody({ text }: { text: string }): ReactNode {
   return (
     <div className="bs-msg-body">
@@ -33,7 +27,6 @@ const MessageBody = memo(function MessageBody({ text }: { text: string }): React
 export function Message(props: MessageProps): ReactNode {
   const { message, delivery } = props;
   const menuable = !message.failed && !message.task_callback && !!message.body.trim();
-  // In a direct chat every reply is from the same Bot: no name above each message.
   const showAuthor = !(props.mode === "dm" && message.sender_kind === "bot");
 
   function onContextMenu(ev: MouseEvent): void {
@@ -94,6 +87,38 @@ export function Message(props: MessageProps): ReactNode {
           </div>
         )
       )}
+    </div>
+  );
+}
+
+function TaskCallbackCard({
+  callback,
+  onInspectSession,
+}: {
+  callback: TaskCallbackEvent;
+  onInspectSession?: (sessionId: SessionId) => void;
+}): ReactNode {
+  return (
+    <div className="bs-callback-card" data-task-callback={callback.task_session_id}>
+      <div className="bs-row">
+        <StatusDot state={callback.status} />
+        <strong>{callback.title}</strong>
+        <span className="bs-badge">{callback.status}</span>
+      </div>
+      {callback.worktree_branch && (
+        <span className="bs-muted">Branch: {callback.worktree_branch}</span>
+      )}
+      <div className="bs-row">
+        <button
+          type="button"
+          className="bs-ghost-action bs-with-icon"
+          data-action="inspect-callback"
+          onClick={() => onInspectSession?.(callback.task_session_id)}
+        >
+          Inspect Task
+          <Icon name="arrow-right" />
+        </button>
+      </div>
     </div>
   );
 }

@@ -1,10 +1,15 @@
-import type { ReactNode } from "react";
-import { useWorld } from "../../sdk-context.js";
-import type { BotId, ProjectId, SessionId, SessionKind, WorldSession } from "../../types.js";
-import { FinishedTasks } from "./FinishedTasks.js";
-import { SessionCard } from "./SessionCard.js";
-import { isFinished } from "./session-state.js";
-import { useRailActions } from "./useRailActions.js";
+import { useState, type ReactNode } from "react";
+import { useSkinClient, useWorld } from "../../sdk-context.js";
+import type {
+  BotId,
+  ProjectId,
+  SessionId,
+  SessionKind,
+  SessionState,
+  WorldSession,
+} from "../../types.js";
+import { StatusDot } from "../../ui/StatusDot.js";
+import { errorMessage } from "../../utils/errors.js";
 import "./ActiveSessionsRail.css";
 
 export interface ActiveSessionsRailProps {
@@ -19,27 +24,75 @@ export interface ActiveSessionsRailProps {
   onSelectSession?: (sessionId: SessionId) => void;
 }
 
+type RailAction = "stop" | "merge";
+
+interface RailActionState {
+  confirming?: RailAction;
+  busy?: RailAction;
+  result?: { ok: boolean; text: string };
+}
+
+const IDLE: RailActionState = {};
+const ACTION_LABEL: Record<RailAction, string> = { stop: "Stop", merge: "Merge" };
+
+function isFinished(state: SessionState): boolean {
+  return state === "completed" || state === "failed" || state === "cancelled";
+}
+
+function percent(fraction: number): number {
+  return Math.max(0, Math.min(100, Math.round(fraction * 100)));
+}
+
 /**
  * The background tasks and automations, live, each with an inline Stop or Merge (two clicks
  * each). Finished ones collapse into one group at the end.
  */
 export function ActiveSessionsRail(props: ActiveSessionsRailProps): ReactNode {
+  const client = useSkinClient();
   const world = useWorld();
-  const actions = useRailActions();
+  const [actionStates, setActionStates] = useState<Record<SessionId, RailActionState | undefined>>({});
+  const [finishedOpen, setFinishedOpen] = useState(false);
+
   const sessions = world
     .getSessions({ projectId: props.projectId, botId: props.botId, kind: props.kindFilter })
     .filter((session) => props.kindFilter || session.kind !== "chat");
   const active = sessions.filter((session) => !isFinished(session.state));
   const finished = sessions.filter((session) => isFinished(session.state));
+  const failedCount = finished.filter((session) => session.state === "failed").length;
 
-  const card = (session: WorldSession): ReactNode => (
+  const setActionState = (sessionId: SessionId, state: RailActionState): void =>
+    setActionStates((prev) => ({ ...prev, [sessionId]: state }));
+
+  async function triggerAction(sessionId: SessionId, action: RailAction): Promise<void> {
+    const current = actionStates[sessionId] ?? IDLE;
+    if (current.busy) return;
+    if (current.confirming !== action) {
+      setActionState(sessionId, { confirming: action });
+      return;
+    }
+    setActionState(sessionId, { busy: action });
+    try {
+      if (action === "stop") {
+        await client.session_cancel({ session_id: sessionId });
+        setActionState(sessionId, { result: { ok: true, text: "Stopped." } });
+      } else {
+        const res = await client.worktree_merge({ session_id: sessionId, cleanup: true });
+        setActionState(sessionId, { result: { ok: res.outcome === "merged", text: res.message } });
+      }
+    } catch (err) {
+      const verb = action === "stop" ? "Stop" : "Merge";
+      setActionState(sessionId, { result: { ok: false, text: `${verb} failed: ${errorMessage(err)}` } });
+    }
+  }
+
+  const renderCard = (session: WorldSession): ReactNode => (
     <SessionCard
       key={session.id}
       session={session}
       selected={session.id === props.selectedSessionId}
-      action={actions.stateOf(session.id)}
+      action={actionStates[session.id] ?? IDLE}
       onSelect={() => props.onSelectSession?.(session.id)}
-      onAction={(action) => void actions.trigger(session.id, action)}
+      onAction={(action) => void triggerAction(session.id, action)}
     />
   );
 
@@ -56,13 +109,114 @@ export function ActiveSessionsRail(props: ActiveSessionsRailProps): ReactNode {
           No background tasks running. Press ⌘Enter in chat to spin one off.
         </div>
       )}
-      {active.map(card)}
-      <FinishedTasks
-        count={finished.length}
-        failed={finished.filter((session) => session.state === "failed").length}
-      >
-        {finished.map(card)}
-      </FinishedTasks>
+      {active.map(renderCard)}
+      {finished.length > 0 && (
+        <div className="bs-rail-done" data-testid="rail-done">
+          <button
+            type="button"
+            className="bs-rail-done-toggle"
+            data-action="toggle-finished"
+            aria-expanded={finishedOpen}
+            onClick={() => setFinishedOpen((value) => !value)}
+          >
+            <span className="bs-rail-done-chevron" aria-hidden="true">
+              ›
+            </span>
+            <span className="bs-rail-done-label">{`Completed (${finished.length})`}</span>
+            {failedCount > 0 && <span className="bs-rail-done-failed">{`${failedCount} failed`}</span>}
+          </button>
+          {finishedOpen && finished.map(renderCard)}
+        </div>
+      )}
     </div>
+  );
+}
+
+function SessionCard(props: {
+  session: WorldSession;
+  selected: boolean;
+  action: RailActionState;
+  onSelect: () => void;
+  onAction: (action: RailAction) => void;
+}): ReactNode {
+  const { session, selected, action } = props;
+  const { result } = action;
+  const branch = session.worktree_branch;
+  const canMerge = session.state === "completed" && Boolean(branch);
+
+  return (
+    <div
+      className="bs-session-card"
+      data-session-id={session.id}
+      data-selected={selected}
+      onClick={props.onSelect}
+    >
+      <div className="bs-session-top">
+        <button type="button" className="bs-session-select bs-session-title" aria-pressed={selected}>
+          <StatusDot state={session.state} />
+          <span>{session.title}</span>
+        </button>
+        <div className="bs-row">
+          {!isFinished(session.state) ? (
+            <ActionButton action="stop" title="Cancel task" state={action} onAction={props.onAction} />
+          ) : (
+            canMerge && (
+              <ActionButton
+                action="merge"
+                title={`Merge ${branch}`}
+                state={action}
+                onAction={props.onAction}
+              />
+            )
+          )}
+        </div>
+      </div>
+      <div className="bs-session-meta" data-testid="session-meta">
+        <span>
+          {session.state === "completed"
+            ? session.kind
+            : `${session.kind} · ${session.state.replace(/_/g, " ")}`}
+        </span>
+        {branch && <span>{branch}</span>}
+      </div>
+      {result && (
+        <div className="bs-rail-result" role="status" data-testid="rail-result" data-ok={result.ok}>
+          {result.text}
+        </div>
+      )}
+      {typeof session.progress === "number" && (
+        <div className="bs-progress-track">
+          <div className="bs-progress-fill" style={{ width: `${percent(session.progress)}%` }} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ActionButton(props: {
+  action: RailAction;
+  title: string;
+  state: RailActionState;
+  onAction: (action: RailAction) => void;
+}): ReactNode {
+  const { action, title, state } = props;
+  const label = ACTION_LABEL[action];
+  const confirming = state.confirming === action;
+  return (
+    <button
+      type="button"
+      className={action === "merge" ? "bs-inline-btn bs-inline-merge" : "bs-inline-btn"}
+      title={title}
+      aria-label={confirming ? `Confirm: ${title}` : title}
+      data-action={`${action}-session`}
+      data-confirming={confirming}
+      disabled={Boolean(state.busy)}
+      onClick={(ev) => {
+        ev.stopPropagation();
+        props.onAction(action);
+      }}
+    >
+      {state.busy === action ? "…" : confirming ? `Confirm ${label.toLowerCase()}?` : label}
+    </button>
   );
 }

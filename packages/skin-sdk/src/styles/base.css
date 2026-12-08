@@ -66,6 +66,11 @@
   flex-direction: column;
   gap: 8px;
 }
+.bs-setting-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
 .bs-btn {
   appearance: none;
   background: var(--bs-surface-elevated, #1f2430);

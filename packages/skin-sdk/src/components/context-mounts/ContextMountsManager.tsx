@@ -1,11 +1,10 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { pendingConfigTrustNotice } from "../../ipc.js";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { pendingConfigTrustNotice, type ProjectManifestView } from "../../ipc.js";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
-import type { ProjectId, ProjectManifest } from "../../types.js";
+import type { ContextMountSpec, ProjectId, ProjectManifest } from "../../types.js";
 import { errorMessage } from "../../utils/errors.js";
 import { MountForm } from "./MountForm.js";
-import { summarizeMount } from "./mounts.js";
-import { useContextMounts } from "./useContextMounts.js";
+import { mergeMounts, summarizeMount } from "./mounts.js";
 import "./ContextMountsManager.css";
 
 export interface ContextMountsManagerProps {
@@ -14,6 +13,8 @@ export interface ContextMountsManagerProps {
   /** Core took the save. `manifest` is the manifest that was sent. */
   onSaved?: (manifest: ProjectManifest) => void;
 }
+
+type LoadOutcome = { view: ProjectManifestView | null; error: string | null };
 
 /** Configure the `local_dir`, `ssh_dir`, `google_drive` and `linear` mounts of a Project. */
 export function ContextMountsManager(props: ContextMountsManagerProps): ReactNode {
@@ -24,30 +25,82 @@ export function ContextMountsManager(props: ContextMountsManagerProps): ReactNod
 function MountsPanel({ projectId, onSaved }: ContextMountsManagerProps): ReactNode {
   const client = useSkinClient();
   const world = useWorld();
-  const [{ mounts, stored, loading, loadError }, dispatch] = useContextMounts(projectId);
-  /** The user pressed Save, and the save waits for the stored mounts. */
-  const [saveWaiting, setSaveWaiting] = useState(false);
+  const [mounts, setMounts] = useState<ContextMountSpec[]>([]);
+  const [stored, setStored] = useState<ProjectManifestView | null>(null);
+  const [loading, setLoading] = useState(Boolean(projectId));
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const save = async (): Promise<void> => {
+  // Kept in sync with `mounts` so an async `save()` after awaiting a load sees the latest list.
+  const mountsRef = useRef(mounts);
+  mountsRef.current = mounts;
+  const loadPromiseRef = useRef<Promise<LoadOutcome> | null>(null);
+  const activeLoadRef = useRef(0);
+
+  const loadManifest = useCallback((): Promise<LoadOutcome> => {
+    if (!projectId) return Promise.resolve({ view: null, error: null });
+    const token = ++activeLoadRef.current;
+    setLoading(true);
+    const promise = client.project_read_manifest({ project_id: projectId }).then(
+      (raw): LoadOutcome => {
+        const view = raw ?? null;
+        if (activeLoadRef.current === token) {
+          const merged = mergeMounts(view?.manifest.context ?? [], mountsRef.current);
+          mountsRef.current = merged;
+          setMounts(merged);
+          setStored(view);
+          setLoading(false);
+          setLoadError(null);
+        }
+        return { view, error: null };
+      },
+      (err: unknown): LoadOutcome => {
+        const msg = errorMessage(err);
+        if (activeLoadRef.current === token) {
+          setLoading(false);
+          setLoadError(msg);
+        }
+        return { view: null, error: msg };
+      },
+    );
+    loadPromiseRef.current = promise;
+    return promise;
+  }, [client, projectId]);
+
+  useEffect(() => {
     if (!projectId) return;
-    if (loadError) {
-      setError(`Existing mounts could not be loaded, so nothing was saved: ${loadError}`);
+    void loadManifest();
+    return () => {
+      activeLoadRef.current += 1;
+    };
+  }, [projectId, loadManifest]);
+
+  const save = async (): Promise<void> => {
+    if (!projectId) {
+      setError("Select a project before saving context mounts.");
       return;
     }
+    setError(null);
+    setStatus(null);
+    // Never save over mounts this editor has not seen: wait for the initial load, or retry if it failed.
+    const outcome = loadError && !loading ? await loadManifest() : await loadPromiseRef.current;
+    if (outcome?.error) {
+      setError(`Existing mounts could not be loaded, so nothing was saved: ${outcome.error}`);
+      return;
+    }
+    const latestStored = outcome?.view ?? stored;
     const project = world.getProjects().find((p) => p.id === projectId);
-    // Start from the stored manifest and change only the mounts.
     const manifest: ProjectManifest = {
-      ...(stored?.manifest ?? {}),
+      ...(latestStored?.manifest ?? {}),
       project_id: projectId,
-      name: stored?.manifest.name || project?.name || projectId,
-      context: mounts,
+      name: latestStored?.manifest.name || project?.name || projectId,
+      context: mountsRef.current,
     };
     try {
       const res = await client.project_save_manifest({
         manifest,
-        repo_path: stored?.repo_path ?? null,
+        repo_path: latestStored?.repo_path ?? null,
       });
       setStatus(
         res?.pending_config_trust ? pendingConfigTrustNotice(res) : "Context mounts saved.",
@@ -59,26 +112,6 @@ function MountsPanel({ projectId, onSaved }: ContextMountsManagerProps): ReactNo
     onSaved?.(manifest);
   };
 
-  const requestSave = (): void => {
-    if (!projectId) {
-      setError("Select a project before saving context mounts.");
-      return;
-    }
-    setError(null);
-    setStatus(null);
-    // A save after a failed load tries the load again.
-    if (loadError && !loading) dispatch({ type: "retryLoad" });
-    setSaveWaiting(true);
-  };
-
-  // Never save over mounts this editor has not seen (review-3 U6): the save starts when the
-  // load has ended, with the stored mounts already in `mounts`.
-  useEffect(() => {
-    if (!saveWaiting || loading) return;
-    setSaveWaiting(false);
-    void save();
-  }, [saveWaiting, loading]);
-
   return (
     <div className="bs-root bs-panel bs-col bs-context-mounts">
       <div className="bs-header">
@@ -87,7 +120,7 @@ function MountsPanel({ projectId, onSaved }: ContextMountsManagerProps): ReactNo
           type="button"
           className="bs-btn bs-btn-primary"
           data-action="save-mounts"
-          onClick={requestSave}
+          onClick={() => void save()}
         >
           Save Manifest
         </button>
@@ -116,7 +149,11 @@ function MountsPanel({ projectId, onSaved }: ContextMountsManagerProps): ReactNo
             type="button"
             className="bs-btn"
             data-remove-index={index}
-            onClick={() => dispatch({ type: "remove", index })}
+            onClick={() => {
+              const next = mounts.filter((_, i) => i !== index);
+              mountsRef.current = next;
+              setMounts(next);
+            }}
           >
             Remove
           </button>
@@ -126,7 +163,9 @@ function MountsPanel({ projectId, onSaved }: ContextMountsManagerProps): ReactNo
       <MountForm
         onAdd={(mount) => {
           setError(null);
-          dispatch({ type: "add", mount });
+          const next = [...mounts, mount];
+          mountsRef.current = next;
+          setMounts(next);
         }}
         onInvalid={setError}
       />

@@ -4,36 +4,53 @@ import type { ProjectId, WorldBot } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import "./Composer.css";
 import type { ChatDelivery, ChatMode } from "./conversation.js";
-import { DeliveryToggle } from "./DeliveryToggle.js";
-import { MentionMenu } from "./MentionMenu.js";
-import { botSlug, insertMention, mentionPrefix, mentionSuggestions } from "./mentions.js";
 
 export interface ComposerProps {
   mode: ChatMode;
-  /** The Project whose Bots the user can mention. */
   projectId?: ProjectId;
-  /** Who reads the message, for the placeholder: the Bot's name, or the channel's short name. */
   recipient: string;
   draft: string;
   onDraftChange: (draft: string) => void;
-  /** The textarea. The chat pane puts the focus in it. */
   inputRef: RefObject<HTMLTextAreaElement | null>;
-  /** The Bot is working on a reply that can be steered: the composer offers Queue / Steer. */
   steerable: boolean;
-  /** Queue (after the current reply) or Steer (interrupt and redirect) while the Bot works. */
   delivery: ChatDelivery;
   onDeliveryChange: (delivery: ChatDelivery) => void;
-  /** A message is on its way to the host: Send is off. */
   sending: boolean;
-  /** Enter, or the Send button. */
   onSend: () => void;
-  /** ⌘Enter, or the Task button: the draft runs as a background Task. */
   onSpawnTask: () => void;
-  /** Why the last send or Task failed. */
   error: string | null;
   historyError?: string;
-  /** The model indicator, in a direct chat. */
   modelPicker?: ReactNode;
+}
+
+const MENTION_AT_END = /(^|\s)@([a-zA-Z0-9_-]*)$/;
+
+const DELIVERY_CHOICES: Array<{ value: ChatDelivery; label: string; title: string }> = [
+  { value: "queue", label: "Queue", title: "Send after the current reply ends" },
+  { value: "steer", label: "Steer", title: "Interrupt the current reply and redirect it now" },
+];
+
+function botSlug(bot: WorldBot): string {
+  return bot.id.replace(/^bot_/, "");
+}
+
+function mentionSuggestions(bots: WorldBot[], draft: string): WorldBot[] {
+  const prefix = MENTION_AT_END.exec(draft)?.[2] ?? null;
+  if (prefix === null) return [];
+  const needle = prefix.toLowerCase();
+  return bots.filter(
+    (bot) =>
+      botSlug(bot).toLowerCase().startsWith(needle) || bot.name.toLowerCase().startsWith(needle),
+  );
+}
+
+function insertMention(draft: string, bot: WorldBot): string {
+  const mention = `@${botSlug(bot)} `;
+  if (MENTION_AT_END.test(draft)) {
+    return draft.replace(MENTION_AT_END, (_match, before: string) => `${before}${mention}`);
+  }
+  const separator = draft.length > 0 && !draft.endsWith(" ") ? " " : "";
+  return `${draft}${separator}${mention}`;
 }
 
 /** The message box at the bottom of the chat pane, with `@bot` autocomplete and its buttons. */
@@ -41,8 +58,8 @@ export function Composer(props: ComposerProps): ReactNode {
   const { mode, recipient, draft, inputRef, steerable, delivery } = props;
   const bots = useWorld().getBots(props.projectId);
   const steering = steerable && delivery === "steer";
+  const matches = mentionSuggestions(bots, draft);
 
-  // The textarea is as tall as its text, from one line up to 150 px.
   useLayoutEffect(() => {
     const input = inputRef.current;
     if (!input) return;
@@ -61,7 +78,6 @@ export function Composer(props: ComposerProps): ReactNode {
       ev.preventDefault();
       props.onSpawnTask();
     } else if (!ev.shiftKey) {
-      // Shift+Enter starts a new line.
       ev.preventDefault();
       props.onSend();
     }
@@ -89,20 +105,49 @@ export function Composer(props: ComposerProps): ReactNode {
     ));
   } else if (steerable) {
     hints = (
-      <DeliveryToggle
-        delivery={delivery}
-        onChange={(next) => {
-          props.onDeliveryChange(next);
-          inputRef.current?.focus();
-        }}
-      />
+      <div
+        className="bs-delivery-toggle"
+        role="group"
+        aria-label="While the Bot is working"
+        data-testid="delivery-toggle"
+      >
+        {DELIVERY_CHOICES.map((choice) => (
+          <button
+            key={choice.value}
+            type="button"
+            data-delivery={choice.value}
+            aria-pressed={delivery === choice.value}
+            title={choice.title}
+            onClick={() => {
+              props.onDeliveryChange(choice.value);
+              inputRef.current?.focus();
+            }}
+          >
+            {choice.label}
+          </button>
+        ))}
+      </div>
     );
   }
 
   return (
     <div className="bs-composer-dock">
       <div className="bs-composer-wrap">
-        <MentionMenu bots={mentionSuggestions(bots, mentionPrefix(draft))} onPick={mention} />
+        {matches.length > 0 && (
+          <div className="bs-autocomplete" data-testid="mention-autocomplete">
+            {matches.map((bot) => (
+              <button
+                key={bot.id}
+                type="button"
+                className="bs-btn"
+                data-mention-bot={bot.id}
+                onClick={() => mention(bot)}
+              >
+                @{botSlug(bot)} ({bot.name})
+              </button>
+            ))}
+          </div>
+        )}
         <div className="bs-composer-box">
           <textarea
             ref={inputRef}

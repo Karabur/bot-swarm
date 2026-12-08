@@ -37,7 +37,7 @@ export {
 export {
   PluginSettingsForm,
   type PluginSettingsFormProps,
-} from "./components/plugin-settings/PluginSettingsForm.js";
+} from "./components/PluginSettingsForm.js";
 export { PackageManager } from "./components/packages/PackageManager.js";
 export {
   CatalogLauncher,

@@ -1,53 +1,62 @@
-import { act, render, waitFor } from "@testing-library/react";
+import { fireEvent, render, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { useLoad, type LoadState } from "../src/hooks/useLoad.js";
 
-function Probe(props: { id: string; load: (id: string) => Promise<string>; onState: (s: LoadState<string>) => void }) {
+function Probe<T>(props: {
+  id: string;
+  load: (id: string) => Promise<T>;
+  onState: (state: LoadState<T>) => void;
+}) {
   const state = useLoad(() => props.load(props.id), [props.id]);
   props.onState(state);
-  return <div data-testid="value">{state.loading ? "loading" : (state.error ?? state.data)}</div>;
+  return <button onClick={state.reload}>reload</button>;
 }
 
 describe("useLoad", () => {
   it("loads on mount, clears the value when deps change, and keeps it on reload", async () => {
-    let last: LoadState<string> | undefined;
     const calls: string[] = [];
-    const load = async (id: string): Promise<string> => {
+    let last: LoadState<string> | undefined;
+    const load = (id: string) => {
       calls.push(id);
-      return `value of ${id}`;
+      return Promise.resolve(`${id}:${calls.length}`);
     };
-    const onState = (s: LoadState<string>): void => {
-      last = s;
-    };
+    const view = render(<Probe id="a" load={load} onState={(s) => (last = s)} />);
 
-    const view = render(<Probe id="a" load={load} onState={onState} />);
-    expect(last?.loading).toBe(true);
-    await waitFor(() => expect(last?.data).toBe("value of a"));
+    await waitFor(() => expect(last?.data).toBe("a:1"));
+    expect(last?.loading).toBe(false);
 
-    view.rerender(<Probe id="b" load={load} onState={onState} />);
-    expect(last?.data).toBeUndefined();
-    await waitFor(() => expect(last?.data).toBe("value of b"));
+    view.rerender(<Probe id="b" load={load} onState={(s) => (last = s)} />);
+    await waitFor(() => expect(last?.data).toBe("b:2"));
 
-    act(() => last?.reload());
-    expect(last?.loading).toBe(true);
-    expect(last?.data).toBe("value of b");
-    await waitFor(() => expect(last?.loading).toBe(false));
+    fireEvent.click(view.getByText("reload"));
+    expect(last?.data).toBe("b:2");
+    await waitFor(() => expect(last?.data).toBe("b:3"));
     expect(calls).toEqual(["a", "b", "b"]);
   });
 
   it("reports a failed load and ignores a result that arrives after unmount", async () => {
     let last: LoadState<string> | undefined;
-    const view = render(
-      <Probe
-        id="a"
-        load={() => Promise.reject(new Error("no access"))}
-        onState={(s) => {
-          last = s;
-        }}
-      />,
+    const failed = render(
+      <Probe id="a" load={() => Promise.reject(new Error("no access"))} onState={(s) => (last = s)} />,
     );
     await waitFor(() => expect(last?.error).toBe("no access"));
     expect(last?.data).toBeUndefined();
-    view.unmount();
+    failed.unmount();
+
+    // A pending load that resolves after unmount must not update state.
+    let resolveLate!: (value: string) => void;
+    let updates = 0;
+    const pending = render(
+      <Probe
+        id="late"
+        load={() => new Promise<string>((resolve) => { resolveLate = resolve; })}
+        onState={() => { updates += 1; }}
+      />,
+    );
+    const beforeUnmount = updates;
+    pending.unmount();
+    resolveLate("too late");
+    await Promise.resolve();
+    expect(updates).toBe(beforeUnmount);
   });
 });

@@ -5,7 +5,7 @@ import { ChatPane } from "../components/chat/ChatPane.js";
 import { ContextMountsManager } from "../components/context-mounts/ContextMountsManager.js";
 import { SessionInspector } from "../components/inspector/SessionInspector.js";
 import { PackageManager } from "../components/packages/PackageManager.js";
-import { PluginSettingsForm } from "../components/plugin-settings/PluginSettingsForm.js";
+import { PluginSettingsForm } from "../components/PluginSettingsForm.js";
 import { ProjectCreateDialog } from "../components/project-create/ProjectCreateDialog.js";
 import type { DrawerRequest } from "./drawer-request.js";
 

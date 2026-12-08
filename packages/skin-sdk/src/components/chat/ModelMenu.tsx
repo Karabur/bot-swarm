@@ -9,58 +9,47 @@ import {
 } from "react";
 import { pendingConfigTrustNotice } from "../../ipc.js";
 import type { BotModelOptions, ModelProvider, ReasoningEffort } from "../../types.js";
-import { ProviderLogo } from "../../ui/Icon.js";
+import { Icon, ProviderLogo } from "../../ui/Icon.js";
 import { errorMessage } from "../../utils/errors.js";
-import { EffortBar } from "./EffortBar.js";
-import { ModelList } from "./ModelList.js";
 import {
   currentModelIndex,
+  effortLabel,
+  effortName,
   effortsFor,
   findProvider,
   modelRows,
   providerNote,
   type ModelNote,
   type ModelPick,
+  type ModelRow,
 } from "./model-options.js";
-import { useIsMounted } from "../../hooks/useIsMounted.js";
 
 export interface ModelMenuProps {
-  /** What the Bot runs and can run. New options keep the open provider and the search text. */
   options: BotModelOptions;
-  /**
-   * Saves the user's choice. Resolves to what the Bot runs after the save, and rejects when
-   * the host refuses the change.
-   */
   onPick: (choice: ModelPick) => Promise<BotModelOptions | null>;
-  /** The place of the popover in the chat pane. */
   style?: CSSProperties;
   ref?: Ref<HTMLDivElement>;
 }
 
 /**
- * The model popover of the chat composer. From top to bottom: a row of providers, a model
- * search, the provider's models, a note, and one row with the reasoning levels of the Bot's
- * model. It stays open after a choice, so the user can set the model and then its level.
+ * The model popover of the chat composer: provider row, model search, model list, note, and
+ * reasoning levels. Stays open after a choice so the user can pick both model and effort.
  */
 export function ModelMenu({ options, onPick, style, ref }: ModelMenuProps): ReactNode {
-  const isMounted = useIsMounted();
   const searchRef = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState(options.provider);
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
-  /** What the last save left to say: a wait for approval, or the host's refusal. */
   const [saveNote, setSaveNote] = useState<ModelNote | null>(null);
 
   const provider: ModelProvider | undefined =
     findProvider(options, tab) ?? findProvider(options, options.provider) ?? options.providers[0];
   const onBotProvider = provider?.id === options.provider;
-  // A Bot stays on its provider even when the CLI is gone; another provider needs its CLI.
   const usable = !!provider && (provider.installed || onBotProvider);
   const rows = provider ? modelRows(options, provider, query) : [];
   const levels = provider && onBotProvider ? effortsFor(provider, options.model ?? null) : [];
   const note = saveNote ?? (provider ? providerNote(options, provider) : null);
 
-  /** The row that Enter picks. It starts at the Bot's model. */
   const [active, setActive] = useState(() => (provider ? currentModelIndex(options, provider) : 0));
   const activeIndex = Math.max(0, Math.min(active, rows.length - 1));
 
@@ -71,19 +60,18 @@ export function ModelMenu({ options, onPick, style, ref }: ModelMenuProps): Reac
     setBusy(true);
     try {
       const saved = await onPick(choice);
-      if (isMounted() && saved?.pending_config_trust) {
+      if (saved?.pending_config_trust) {
         setSaveNote({ kind: "warning", text: pendingConfigTrustNotice(saved) });
       }
     } catch (err) {
-      if (isMounted()) setSaveNote({ kind: "error", text: errorMessage(err) });
+      setSaveNote({ kind: "error", text: errorMessage(err) });
     } finally {
-      if (isMounted()) setBusy(false);
+      setBusy(false);
     }
   }
 
   function pickModel(model: string | null): void {
     if (!provider || !usable || busy) return;
-    // Keep the reasoning level when the new model has it.
     const kept = options.effort ?? null;
     const effort = kept && effortsFor(provider, model).includes(kept) ? kept : null;
     void save({ provider: provider.id, model, effort });
@@ -109,7 +97,6 @@ export function ModelMenu({ options, onPick, style, ref }: ModelMenuProps): Reac
       }
       return;
     }
-    // Arrow keys and Enter work the model list from the search field.
     if (ev.target !== searchRef.current) return;
     if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
       ev.preventDefault();
@@ -175,16 +162,100 @@ export function ModelMenu({ options, onPick, style, ref }: ModelMenuProps): Reac
         disabled={busy || !usable}
         onPick={pickModel}
       />
-      <div className="bs-model-note" role="status" data-kind={note?.kind ?? "info"} hidden={!note}>
-        {note?.text}
+      {note && (
+        <div className="bs-model-note" role="status" data-kind={note.kind}>
+          {note.text}
+        </div>
+      )}
+      {levels.length > 0 && (
+        <EffortBar
+          levels={levels}
+          current={options.effort ?? null}
+          providerLabel={provider?.label ?? ""}
+          disabled={busy}
+          onPick={pickEffort}
+        />
+      )}
+    </div>
+  );
+}
+
+function ModelList({
+  rows,
+  activeIndex,
+  disabled,
+  onPick,
+}: {
+  rows: ModelRow[];
+  activeIndex: number;
+  disabled: boolean;
+  onPick: (model: string | null) => void;
+}): ReactNode {
+  return (
+    <div className="bs-model-list" role="group" aria-label="Model">
+      {rows.map((row, index) => {
+        const id = row.custom
+          ? { "data-model-custom": row.model ?? "" }
+          : { "data-model-id": row.model ?? "" };
+        return (
+          <button
+            key={`${row.custom ? "typed" : "model"}:${row.model ?? ""}`}
+            type="button"
+            className="bs-model-row"
+            aria-pressed={row.checked}
+            data-active={index === activeIndex}
+            data-muted={row.muted ? "true" : undefined}
+            {...id}
+            disabled={disabled}
+            onClick={() => onPick(row.model)}
+          >
+            <span className="bs-model-row-label">{row.label}</span>
+            <span className="bs-model-check">{row.checked && <Icon name="check" />}</span>
+            {index < 9 && <span className="bs-model-key">⌘{index + 1}</span>}
+          </button>
+        );
+      })}
+      {rows.length === 0 && <div className="bs-model-empty">No model matches.</div>}
+    </div>
+  );
+}
+
+function EffortBar({
+  levels,
+  current,
+  providerLabel,
+  disabled,
+  onPick,
+}: {
+  levels: ReasoningEffort[];
+  current: ReasoningEffort | null;
+  providerLabel: string;
+  disabled: boolean;
+  onPick: (effort: ReasoningEffort | null) => void;
+}): ReactNode {
+  const level = (effort: ReasoningEffort | null, label: string, name: string): ReactNode => (
+    <button
+      key={effort ?? ""}
+      type="button"
+      className="bs-model-effort"
+      title={name}
+      aria-label={name}
+      aria-pressed={current === effort}
+      data-effort={effort ?? ""}
+      disabled={disabled}
+      onClick={() => onPick(effort)}
+    >
+      {label}
+    </button>
+  );
+
+  return (
+    <div className="bs-model-efforts" role="group" aria-label="Effort">
+      <span className="bs-model-efforts-title">Effort</span>
+      <div className="bs-model-effort-row">
+        {level(null, "Default", `${providerLabel} default effort`)}
+        {levels.map((effort) => level(effort, effortLabel(effort), `${effortName(effort)} effort`))}
       </div>
-      <EffortBar
-        levels={levels}
-        current={options.effort ?? null}
-        providerLabel={provider?.label ?? ""}
-        disabled={busy}
-        onPick={pickEffort}
-      />
     </div>
   );
 }
