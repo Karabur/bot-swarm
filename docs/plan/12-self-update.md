@@ -122,8 +122,9 @@ Statuses: `building`, `build_failed`, `pending_approval`, `rejected`, `supersede
 - The source is fetched from the repository into `work/src` and checked out detached.
 - The build area has its own Cargo home and npm cache. The user's caches are not read.
 - The build runs `apps/bs-desktop/scripts/package-macos.sh --out … --profile … --build-id …`
-  of the commit. `BOT_SWARM_SELF_UPDATE_PROFILE=release` selects a release build; the default
-  is `debug`, the same as `./run.sh`.
+  of the commit. The default profile is `debug`, because it builds much faster. `./run.sh`
+  builds `release` by default. `BOT_SWARM_SELF_UPDATE_PROFILE=release` in the environment of
+  the app selects a release build.
 
 ### Task `SU.4`: Service, Bot Tools and `selfdev check`
 

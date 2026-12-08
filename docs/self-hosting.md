@@ -157,6 +157,9 @@ Bot's session:
   that the Bot did not commit is not in the build.
 - **Script.** Core runs `apps/bs-desktop/scripts/package-macos.sh` of the commit. A change to
   it shows as a build-script change in the approval window.
+- **Profile.** A self-update is a debug build (the build ID ends in `-debug`), because a debug
+  build is much faster. `./run.sh` installs a release build. To make self-updates release
+  builds, start the app with `BOT_SWARM_SELF_UPDATE_PROFILE=release` in its environment.
 - **Guard tests.** If the diff touches `crates/bs-sandbox` or `crates/bs-security`, Core runs
   the tests of these two crates after your approval and before the install. A failure stops
   the install.
