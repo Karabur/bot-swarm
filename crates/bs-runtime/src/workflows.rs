@@ -901,6 +901,7 @@ impl StepTemplate {
             origin_session_id: self.origin_session_id.clone(),
             title: self.title.clone(),
             input_prompt: prompt,
+            attachments: Vec::new(),
             distilled_brief: self.distilled_brief.clone(),
             context_refs: self.context_refs.clone(),
             // A step turn is a plain harness turn (never a nested workflow).

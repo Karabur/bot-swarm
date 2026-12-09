@@ -6,6 +6,7 @@
 
 pub mod access_commands;
 pub mod approval_inbox;
+pub mod chat_attachments;
 pub mod error;
 pub mod hit_test;
 pub mod integration_commands;
@@ -238,6 +239,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::chat_send_message,
             ipc_commands::group_chat_post,
             ipc_commands::chat_history,
+            ipc_commands::chat_attachment_get,
             ipc_commands::group_chat_history,
             ipc_commands::session_spawn_task,
             ipc_commands::session_steer,

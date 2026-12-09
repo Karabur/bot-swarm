@@ -29,6 +29,7 @@ import type {
   BotWorkspaceFiles,
   CatalogLaunchResult,
   CatalogWithItems,
+  ChatAttachmentData,
   ChatHistoryResult,
   ChatMessage,
   ChatSendResult,
@@ -109,7 +110,16 @@ const SAMPLE_MANIFEST: BotManifest = {
 /** One call per SDK method, with every argument key the SDK can send. */
 const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = {
   world_get_snapshot: [],
-  chat_send_message: [{ bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", body: "hi" }],
+  chat_send_message: [
+    {
+      bot_id: "bot_main",
+      project_id: "proj_a",
+      session_id: "sess_1",
+      body: "see [image 1]",
+      attachments: [{ mime: "image/png", bytes_base64: "iVBORw0KGgo=", name: "a.png", label: "image 1" }],
+    },
+  ],
+  chat_attachment_get: [{ session_id: "sess_1", attachment_id: "att_01jz0000000000000000000000" }],
   chat_history: [{ bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", limit: 50 }],
   group_chat_history: [{ channel_id: "workspace", project_id: "proj_a", limit: 50 }],
   group_chat_post: [
@@ -391,6 +401,7 @@ const CHAT_MESSAGE_SPEC: Spec<ChatMessage> = {
   created_at_ms: "required",
   mentions: "optional",
   task_callback: "optional",
+  attachments: "optional",
   // Client-side only.
   streaming: "optional",
   failed: "optional",
@@ -429,6 +440,9 @@ const RESULT_SPECS: Record<
     nested: { messages: { spec: CHAT_MESSAGE_SPEC, many: true } },
   },
   group_chat_history: { many: true, spec: CHAT_MESSAGE_SPEC },
+  chat_attachment_get: {
+    spec: { mime: "required", data_url: "required", size: "required" } satisfies Spec<ChatAttachmentData>,
+  },
   group_chat_post: {
     spec: {
       msg_id: "required",

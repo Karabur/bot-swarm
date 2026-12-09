@@ -1,6 +1,6 @@
 //! External `claude` CLI adapter (`--output-format stream-json`, `--mcp-config`, `--resume`) (`T3.7`).
 
-use crate::cli_runner::{CliHarnessKind, CliParseState};
+use crate::cli_runner::{prompt_with_attachments, CliHarnessKind, CliParseState};
 use crate::error::Result;
 use crate::models::cli_model_args;
 use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
@@ -48,7 +48,12 @@ pub fn build_claude_args(req: &TurnRequest, mcp_config_path: &Path) -> Vec<Strin
         }
     }
 
-    args.push(req.prompt.clone());
+    // The CLI reads attached images itself, from the paths listed after the prompt.
+    args.push(prompt_with_attachments(
+        &req.prompt,
+        &req.attachments,
+        false,
+    ));
     args
 }
 

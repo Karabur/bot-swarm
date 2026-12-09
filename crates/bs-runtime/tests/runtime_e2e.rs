@@ -2875,6 +2875,147 @@ async fn a_bot_in_a_project_reaches_its_context_and_no_other_project() -> Result
     Ok(())
 }
 
+/// Stores a PNG as an attachment of `session`, the way the desktop host does.
+fn store_png(home: &Path, session: &SessionId, label: &str) -> Result<bs_proto::ChatAttachment> {
+    let att = bs_proto::ChatAttachment {
+        id: bs_proto::new_attachment_id(),
+        label: label.to_owned(),
+        mime: "image/png".to_owned(),
+        size: 12,
+        name: Some("shot.png".to_owned()),
+    };
+    let dir = AppPaths::new(home).session_attachments_dir(session)?;
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join(att.file_name().ok_or_else(|| anyhow!("bad id"))?),
+        b"\x89PNG\r\n\x1a\nDATA",
+    )?;
+    Ok(att)
+}
+
+fn echo_runner() -> Arc<ScriptedRunner> {
+    ScriptedRunner::new(Box::new(|req, _tx, _cancel| {
+        Box::pin(async move {
+            Ok(TurnOutcome {
+                final_message: format!("echo: {}", req.prompt),
+                external_session_id: None,
+                tool_calls_executed: 0,
+                cancelled: false,
+            })
+        })
+    }))
+}
+
+/// A CLI turn gets the user's text unchanged and copies of the attached files in the
+/// session's temp folder (which its sandbox can read); the home stays out of reach.
+#[tokio::test]
+async fn cli_turn_gets_attached_files_in_its_session_temp_folder() -> Result<()> {
+    let runner = echo_runner();
+    let kernel = bs_sandbox::KernelSandboxRunner::nono_cli("/nonexistent/nono");
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        sandbox: SandboxChoice::Runner(Arc::new(kernel)),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let chat = new_chat(&env).await?;
+    let home = env.tmp.path().join("bshome");
+    let att = store_png(&home, &chat, "image 1")?;
+    let done = env
+        .scheduler
+        .submit_chat_turn_with_attachments(
+            &chat,
+            "what is [image 1]?".to_owned(),
+            vec![att.clone()],
+        )
+        .await?;
+    let result = done.await??;
+    assert_eq!(
+        result.final_state,
+        SessionState::Completed,
+        "{}",
+        result.output_text
+    );
+    let req = runner.requests().remove(0);
+    assert_eq!(req.prompt, "what is [image 1]?");
+    assert_eq!(req.attachments.len(), 1);
+    let copy = &req.attachments[0].path;
+    let session_tmp = env.tmp.path().join("sess").join(chat.as_str());
+    assert_eq!(
+        copy,
+        &session_tmp
+            .join("attachments")
+            .join(att.file_name().unwrap_or_default())
+    );
+    assert_eq!(std::fs::read(copy)?, b"\x89PNG\r\n\x1a\nDATA");
+    assert_eq!(req.attachments[0].label, "image 1");
+    Ok(())
+}
+
+/// An API turn reads the stored file (the host sends it as an image part). The next turn's
+/// history has the earlier message with a note instead of the image, and never repeats the
+/// current prompt, also when it is only an image.
+#[tokio::test]
+async fn api_turn_gets_stored_files_and_history_notes_them() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (paths, db, bot_ws) = setup_db(tmp.path(), "api:ollama/test-model").await?;
+    let runner = echo_runner();
+    let env = start_env_with_db(
+        tmp,
+        paths.clone(),
+        db,
+        bot_ws,
+        EnvOptions {
+            runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+            ..EnvOptions::default()
+        },
+    )
+    .await?;
+    env.runtime.start(&env.scheduler, None, None).await?;
+    let chat = new_chat(&env).await?;
+    let first = store_png(paths.home_dir(), &chat, "image 1")?;
+    let done = env
+        .scheduler
+        .submit_chat_turn_with_attachments(&chat, String::new(), vec![first.clone()])
+        .await?;
+    done.await??;
+    let second = store_png(paths.home_dir(), &chat, "image 1")?;
+    let done = env
+        .scheduler
+        .submit_chat_turn_with_attachments(&chat, "and [image 1]?".to_owned(), vec![second.clone()])
+        .await?;
+    done.await??;
+
+    let requests = runner.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].history.is_empty(), "{:?}", requests[0].history);
+    assert_eq!(
+        requests[0].attachments[0].path,
+        paths
+            .session_attachments_dir(&chat)?
+            .join(first.file_name().unwrap_or_default())
+    );
+    let history: Vec<(bs_harnesses::ChatRole, String)> = requests[1]
+        .history
+        .iter()
+        .map(|m| (m.role, m.content.clone()))
+        .collect();
+    assert_eq!(
+        history,
+        vec![
+            (
+                bs_harnesses::ChatRole::User,
+                "(Attached to this message: [image 1] (image/png, 12 B). Not shown again.)"
+                    .to_owned()
+            ),
+            (bs_harnesses::ChatRole::Assistant, "echo: ".to_owned()),
+        ]
+    );
+    assert_eq!(requests[1].prompt, "and [image 1]?");
+    assert_eq!(requests[1].attachments.len(), 1);
+    Ok(())
+}
+
 /// After a restart, a chat created before the boot learns it on its first turn only: the
 /// build change, and that the previous run did not shut down cleanly. A boot record that is
 /// missing or unreadable makes the previous build unknown; it never stops the start.

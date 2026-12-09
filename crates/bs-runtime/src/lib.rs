@@ -50,6 +50,7 @@ pub mod session_tmp;
 pub mod ssh_broker;
 mod subagents;
 pub mod trigger_host;
+mod turn_attachments;
 mod workflow_tools;
 pub mod workflows;
 

@@ -40,6 +40,7 @@ export function MessageList(props: MessageListProps): ReactNode {
                 message={message}
                 mode={props.mode}
                 delivery={how === "queue" && !working.busy ? undefined : how}
+                sessionId={conversation.sessionId}
                 retryDisabled={conversation.sending}
                 onRetry={props.onRetry}
                 onOpenMenu={(opened, x, y) => setMenu({ message: opened, x, y })}

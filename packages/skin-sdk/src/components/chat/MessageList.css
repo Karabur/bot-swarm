@@ -223,3 +223,60 @@
   flex-direction: column;
   gap: 6px;
 }
+
+/* Images of a message: thumbnails; a click shows one full size. */
+.bs-msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+.bs-msg-attachment {
+  appearance: none;
+  padding: 0;
+  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.12));
+  border-radius: 8px;
+  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04);
+  cursor: zoom-in;
+  overflow: hidden;
+  max-width: 220px;
+  max-height: 160px;
+}
+.bs-msg-attachment:disabled {
+  cursor: default;
+}
+.bs-msg-attachment img {
+  display: block;
+  max-width: 220px;
+  max-height: 160px;
+  object-fit: contain;
+}
+.bs-msg-attachment-placeholder {
+  display: inline-block;
+  padding: 18px 14px;
+  font-size: 11.5px;
+  color: var(--bs-text-muted, #8b95a7);
+}
+.bs-image-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.78);
+  cursor: zoom-out;
+}
+.bs-image-overlay img {
+  max-width: 100%;
+  max-height: calc(100% - 32px);
+  object-fit: contain;
+  border-radius: 6px;
+}
+.bs-image-overlay-caption {
+  font-size: 12px;
+  color: #eceff4;
+}

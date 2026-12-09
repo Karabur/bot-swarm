@@ -116,6 +116,26 @@ An API Bot (`harness = "api:<provider>/<model>"`) names its model in `harness` a
 
 The model lists are a snapshot of what each CLI offered when this version was built. They are in `crates/bs-harnesses/src/models.rs`.
 
+## Images in chat
+
+In the direct chat with a Bot, you can attach images to a message:
+
+1. Paste an image into the message box (for example a screenshot: ⌘⌃⇧4 copies one).
+2. A thumbnail shows above the text, and `[image 1]` is put where the cursor is. Refer to the image by that name in your text. **✕** on a thumbnail removes the image and its name.
+3. Send. A message can have only images and no text.
+
+Limits: PNG, JPEG, GIF and WebP only; at most 8 images in a message; at most 10 MB each. If the clipboard also holds text (for example a copy from a word processor), the text is pasted.
+
+How the Bot sees the images:
+
+- **`claude` and `agy`:** the prompt lists each image with a path in the session's temporary folder, for example `[image 1] /…/sessions/sess_…/attachments/att_….png (image/png, 123 KB)`. The CLI opens the file with its file-reading tool.
+- **`codex`:** the images are attached with `--image`, and the prompt lists their paths too.
+- **API Bots** (`api:anthropic/…`, `api:openai/…`, `api:gemini/…`, `api:ollama/…`): the images go to the model as image parts of the message. Later turns get only a note that the message had images.
+
+The transcript shows the images; click one to see it full size. They are stored in `~/.bot-swarm/attachments/<session>/` and deleted when the messages that use them are deleted.
+
+Not in this version: drag and drop of image files, images in group chat, with **Steer**, in a background Task (⌘Enter), and in the mobile app. Images are not sent to paired nodes. The secret scrubber does not look inside images: do not attach a picture of a secret.
+
 ## Sandbox and permissions
 
 Bot Swarm runs every CLI agent (`claude`, `codex`, `agy`) inside the OS kernel sandbox (`nono`, or the built-in macOS Seatbelt profile). The sandbox is the guard: inside it, the CLIs run with full access by default, because agent turns cannot answer permission prompts. If no kernel sandbox is available, agent runs fail instead of running unsandboxed.

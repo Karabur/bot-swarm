@@ -239,6 +239,20 @@
       "file": "ipc_commands.rs",
       "returns": "Result<Vec<CatalogWithItems>>"
     },
+    "chat_attachment_get": {
+      "args": {
+        "attachment_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "session_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<ChatAttachmentData>"
+    },
     "chat_history": {
       "args": {
         "bot_id": {
@@ -263,6 +277,10 @@
     },
     "chat_send_message": {
       "args": {
+        "attachments": {
+          "optional": true,
+          "type": "Option<Vec<ChatAttachmentUpload>>"
+        },
         "body": {
           "optional": true,
           "type": "Option<String>"

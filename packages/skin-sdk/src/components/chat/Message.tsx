@@ -4,11 +4,14 @@ import { Icon } from "../../ui/Icon.js";
 import { Markdown } from "../../ui/Markdown.js";
 import { StatusDot } from "../../ui/StatusDot.js";
 import type { ChatDelivery, ChatMode } from "./conversation.js";
+import { MessageAttachments } from "./MessageAttachments.js";
 
 export interface MessageProps {
   message: ChatMessage;
   mode: ChatMode;
   delivery?: ChatDelivery;
+  /** The direct chat session of the message (its stored images are read from it). */
+  sessionId?: SessionId;
   retryDisabled: boolean;
   onRetry: (message: ChatMessage) => void;
   onOpenMenu: (message: ChatMessage, x: number, y: number) => void;
@@ -58,7 +61,10 @@ export function Message(props: MessageProps): ReactNode {
           <span className="bs-msg-author">{message.sender_name ?? message.sender_id}</span>
         </div>
       )}
-      <MessageBody text={message.body} />
+      {(message.body || !message.attachments?.length) && <MessageBody text={message.body} />}
+      {message.attachments && message.attachments.length > 0 && (
+        <MessageAttachments attachments={message.attachments} sessionId={props.sessionId} />
+      )}
       {message.failed ? (
         <div className="bs-msg-failed">
           <span>Not sent</span>

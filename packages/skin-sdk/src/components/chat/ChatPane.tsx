@@ -4,6 +4,17 @@ import type { BotId, ChatMessage, ProjectId, SessionId } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import { StatusDot } from "../../ui/StatusDot.js";
 import { PROJECT_WORKSPACE_TOPIC } from "../../utils/channels.js";
+import { errorMessage } from "../../utils/errors.js";
+import {
+  acceptImages,
+  objectUrlOf,
+  outgoingFromAttachment,
+  outgoingImage,
+  removeToken,
+  revokeObjectUrl,
+  type DraftImage,
+  type OutgoingImage,
+} from "./attachments.js";
 import "./ChatPane.css";
 import { activeBot, channelLabel, chatHeading, targetBotId, workingStatus } from "./chat-status.js";
 import { Composer } from "./Composer.js";
@@ -65,12 +76,47 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
 
   const [draft, setDraft] = useState("");
   const [delivery, setDelivery] = useState<ChatDelivery>("queue");
+  // Images pasted into the draft of a direct chat. Their labels count up per draft.
+  const [images, setImages] = useState<DraftImage[]>([]);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const imageNumber = useRef(0);
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
   const paneRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => inputRef.current?.focus(), [chat.key]);
+  // The thumbnails' object URLs go with the pane.
+  useEffect(() => () => imagesRef.current.forEach((image) => revokeObjectUrl(image.url)), []);
 
-  async function deliver(body: string, how: { steer?: boolean; retryOf?: string } = {}): Promise<void> {
+  /** Adds images to the draft; returns the labels of those it took. */
+  function addImages(files: File[]): string[] {
+    if (group) return [];
+    const { accepted, error } = acceptImages(images.length, files);
+    setImageError(error);
+    const added = accepted.map((file) => {
+      const number = ++imageNumber.current;
+      return { key: `img_${number}`, label: `image ${number}`, file, url: objectUrlOf(file) };
+    });
+    if (added.length > 0) setImages((now) => [...now, ...added]);
+    return added.map((image) => image.label);
+  }
+
+  /** Removes an image from the draft, and its `[image N]` token from the text. */
+  function removeImage(key: string): void {
+    const image = images.find((i) => i.key === key);
+    if (!image) return;
+    revokeObjectUrl(image.url);
+    setImages((now) => now.filter((i) => i.key !== key));
+    setDraft((now) => removeToken(now, image.label));
+    setImageError(null);
+    inputRef.current?.focus();
+  }
+
+  async function deliver(
+    body: string,
+    how: { steer?: boolean; retryOf?: string; attachments?: OutgoingImage[] } = {},
+  ): Promise<void> {
     const sentFrom = chat.key;
     scroll.follow();
     inputRef.current?.focus();
@@ -78,22 +124,52 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
     const accepted = await actions.send(body, {
       delivery: how.steer ? "steer" : queued ? "queue" : undefined,
       replaces: how.retryOf,
+      attachments: how.attachments,
     });
     if (!accepted && !how.retryOf && chat.isOpen(sentFrom)) {
       setDraft((now) => (now.trim() ? now : body));
     }
   }
 
-  function submit(body: string): void {
-    if (!body || conversation.sending) return;
+  /** Sends `body` with the draft's images (`withImages`, the composer) or text only. */
+  function submit(body: string, withImages = true): void {
+    // A group chat takes no images (they stay in the direct chat's draft).
+    const attached = withImages && !group ? images : [];
+    if ((!body && attached.length === 0) || conversation.sending) return;
+    const steer = steerable && delivery === "steer";
+    if (attached.length > 0 && steer) {
+      setImageError("Images cannot steer the current reply. Choose Queue to send them after it.");
+      return;
+    }
     setDraft("");
-    void deliver(body, { steer: steerable && delivery === "steer" });
+    if (attached.length === 0) {
+      void deliver(body, { steer });
+      return;
+    }
+    setImages([]);
+    imageNumber.current = 0;
+    setImageError(null);
+    void Promise.all(attached.map(outgoingImage)).then(
+      (outgoing) => {
+        attached.forEach((image) => revokeObjectUrl(image.url));
+        return deliver(body, { attachments: outgoing });
+      },
+      (err: unknown) => {
+        // Nothing was sent: the draft comes back as it was.
+        setImages(attached);
+        setDraft((now) => (now.trim() ? now : body));
+        setImageError(`An image could not be read: ${errorMessage(err)}`);
+      },
+    );
   }
 
   function retry(message: ChatMessage): void {
     if (conversation.sending) return;
     if (draft.trim() === message.body) setDraft("");
-    void deliver(message.body, { retryOf: message.msg_id });
+    const attachments = (message.attachments ?? [])
+      .map(outgoingFromAttachment)
+      .filter((image): image is OutgoingImage => image !== null);
+    void deliver(message.body, { retryOf: message.msg_id, attachments });
   }
 
   function spawnTask(brief: string): void {
@@ -105,6 +181,10 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
 
   function spawnDraftAsTask(): void {
     const brief = draft.trim();
+    if (images.length > 0) {
+      setImageError("A background Task cannot take images yet. Send them in the chat.");
+      return;
+    }
     if (!brief) return;
     setDraft("");
     spawnTask(brief);
@@ -139,7 +219,7 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
             <EmptyStage
               name={heading}
               title={group ? `Collaborate in #${channelLabel(target)}` : `Ask ${heading} anything`}
-              onSend={submit}
+              onSend={(text) => submit(text, false)}
               onSpawnTask={spawnTask}
             />
           }
@@ -160,6 +240,10 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
           sending={conversation.sending}
           onSend={() => submit(draft.trim())}
           onSpawnTask={spawnDraftAsTask}
+          images={group ? undefined : images}
+          onAddImages={group ? undefined : addImages}
+          onRemoveImage={removeImage}
+          imageError={imageError}
           error={conversation.error}
           historyError={conversation.historyError}
           modelPicker={<ModelPicker botId={dmBotId} projectId={projectId} containerRef={paneRef} />}

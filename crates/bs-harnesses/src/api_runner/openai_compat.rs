@@ -43,10 +43,22 @@ pub fn build_request(
 
     for msg in messages {
         match msg {
-            ApiTurnMessage::User(text) => {
+            ApiTurnMessage::User { text, images } => {
+                let content = if images.is_empty() {
+                    json!(text)
+                } else {
+                    let mut parts = Vec::new();
+                    if !text.is_empty() {
+                        parts.push(json!({ "type": "text", "text": text }));
+                    }
+                    parts.extend(images.iter().map(|image| {
+                        json!({ "type": "image_url", "image_url": { "url": image.data_url() } })
+                    }));
+                    Value::Array(parts)
+                };
                 api_messages.push(json!({
                     "role": "user",
-                    "content": text,
+                    "content": content,
                 }));
             }
             ApiTurnMessage::Assistant { text, tool_calls } => {

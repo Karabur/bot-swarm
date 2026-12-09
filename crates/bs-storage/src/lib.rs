@@ -1,6 +1,7 @@
 //! SQLite persistence, migrations, CRUD repositories, workspace layout,
 //! concurrent bot memory, and `direnv`-style config hash-pinning (`T1.3`, `T1.4`, `T1.5`).
 
+pub mod attachments;
 pub mod backup;
 pub mod bot_memory;
 pub mod config_trust;
@@ -14,6 +15,7 @@ pub mod repos;
 pub mod retention;
 pub mod workspace_layout;
 
+pub use attachments::{AttachmentSweepReport, ATTACHMENT_SWEEP_GRACE};
 pub use backup::{restore_database, RestoreReport, SnapshotKind};
 pub use bot_memory::{
     append_memory_entry, delete_memory_entry, load_recent_memory_entries, search_memory,
@@ -56,6 +58,6 @@ pub use repos::{
 };
 pub use retention::{RetentionPolicy, RetentionReport};
 pub use workspace_layout::{
-    init_bot_workspace, load_bot_context, AppPaths, BotContext, BotWorkspacePaths, ProjectBacking,
-    ProjectPaths,
+    init_bot_workspace, is_plain_session_id, load_bot_context, AppPaths, BotContext,
+    BotWorkspacePaths, ProjectBacking, ProjectPaths,
 };

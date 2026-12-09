@@ -1,6 +1,7 @@
 import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { BotId, ChatMessage, SessionId } from "../../types.js";
 import { errorMessage } from "../../utils/errors.js";
+import { localAttachmentOf, uploadOf, type OutgoingImage } from "./attachments.js";
 import { targetBotId } from "./chat-status.js";
 import type { ChatDelivery, ChatTarget } from "./conversation.js";
 import type { OpenConversation } from "./useConversation.js";
@@ -14,6 +15,8 @@ export interface SendOptions {
   delivery?: ChatDelivery;
   /** The id of the failed message that this send replaces (Retry, review-3 U23). */
   replaces?: string;
+  /** Images attached to the message (direct chat only; not with `steer`). */
+  attachments?: OutgoingImage[];
 }
 
 export interface TaskOptions {
@@ -36,7 +39,7 @@ export interface ChatActions {
 /** Makes optimistic message ids unique within one millisecond. */
 let localMessageSeq = 0;
 
-function localMessage(body: string): ChatMessage {
+function localMessage(body: string, images: OutgoingImage[]): ChatMessage {
   const now = Date.now();
   return {
     msg_id: `local_${now}_${++localMessageSeq}`,
@@ -45,6 +48,7 @@ function localMessage(body: string): ChatMessage {
     sender_name: "You",
     body,
     created_at_ms: now,
+    ...(images.length > 0 ? { attachments: images.map(localAttachmentOf) } : {}),
   };
 }
 
@@ -62,9 +66,16 @@ export function useChatActions(
   const project_id = target.projectId ?? null;
 
   async function send(body: string, options: SendOptions = {}): Promise<boolean> {
-    const message = localMessage(body);
+    const images = options.attachments ?? [];
+    const message = localMessage(body, images);
     const localId = message.msg_id;
-    dispatch({ type: "sendStarted", key, message, ...options });
+    dispatch({
+      type: "sendStarted",
+      key,
+      message,
+      delivery: options.delivery,
+      replaces: options.replaces,
+    });
     try {
       if (options.delivery === "steer" && conversation.sessionId) {
         await client.session_steer({ session_id: conversation.sessionId, instruction: body });
@@ -78,6 +89,7 @@ export function useChatActions(
           project_id,
           session_id: conversation.sessionId ?? null,
           body,
+          ...(images.length > 0 ? { attachments: images.map(uploadOf) } : {}),
         });
         dispatch({ type: "sendSucceeded", key, localId, sessionId: res.session_id, reply: res.reply });
       }

@@ -25,6 +25,50 @@ use ulid::Ulid;
 /// How long stderr may stay open after the CLI exited (a descendant can hold the pipe).
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The prompt of a CLI turn with its attached files listed after the user's text:
+///
+/// ```text
+/// <the user's text, unchanged>
+///
+/// Attached files:
+/// [image 1] /tmp/…/sessions/sess_…/attachments/att_….png (image/png, 123 KB)
+/// Open it with your file-reading tool to see it.
+/// ```
+///
+/// `attached_natively`: the CLI also received the images as image input (codex `--image`),
+/// so the closing line says so instead of asking the agent to open the files.
+pub fn prompt_with_attachments(
+    prompt: &str,
+    attachments: &[crate::runner::TurnAttachment],
+    attached_natively: bool,
+) -> String {
+    if attachments.is_empty() {
+        return prompt.to_owned();
+    }
+    let mut block = String::from("Attached files:\n");
+    for att in attachments {
+        block.push_str(&format!(
+            "[{}] {} ({}, {})\n",
+            att.label,
+            att.path.display(),
+            att.mime,
+            bs_proto::human_size(att.size)
+        ));
+    }
+    let one = attachments.len() == 1;
+    block.push_str(match (attached_natively, one) {
+        (true, true) => "The image is attached to this message; the file is at this path.",
+        (true, false) => "The images are attached to this message; the files are at these paths.",
+        (false, true) => "Open it with your file-reading tool to see it.",
+        (false, false) => "Open them with your file-reading tool to see them.",
+    });
+    if prompt.trim().is_empty() {
+        block
+    } else {
+        format!("{prompt}\n\n{block}")
+    }
+}
+
 /// Supported external CLI harness adapters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliHarnessKind {

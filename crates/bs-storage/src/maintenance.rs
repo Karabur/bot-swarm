@@ -21,6 +21,7 @@
 //! workflow_runs_days = 90
 //! ```
 
+use crate::attachments::{AttachmentSweepReport, ATTACHMENT_SWEEP_GRACE};
 use crate::backup::{backups_dir, list_snapshots, prune_snapshots, SnapshotKind};
 use crate::db::StorageDb;
 use crate::error::Result;
@@ -104,6 +105,8 @@ pub struct MaintenanceReport {
     pub snapshots_pruned: usize,
     /// Rows deleted by retention.
     pub retention: RetentionReport,
+    /// Chat attachment files that no stored message names any more.
+    pub attachments: AttachmentSweepReport,
 }
 
 fn newest_snapshot_age(dir: &Path, kind: SnapshotKind) -> Result<Option<Duration>> {
@@ -147,6 +150,17 @@ impl StorageDb {
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         report.retention = self.apply_retention(&policy.retention, now_ms).await?;
+        // Files of messages that retention just deleted, or of deleted sessions. A failed sweep
+        // is retried at the next pass; it must not stop space reclamation.
+        if let Some(home) = db_path.parent() {
+            match self
+                .sweep_chat_attachments(&home.join("attachments"), ATTACHMENT_SWEEP_GRACE)
+                .await
+            {
+                Ok(swept) => report.attachments = swept,
+                Err(err) => warn!(%err, "chat attachment sweep failed"),
+            }
+        }
         self.reclaim_space().await?;
         Ok(report)
     }
@@ -169,11 +183,13 @@ pub async fn run_maintenance_loop(db: StorageDb, policy: StoragePolicy) {
                 if report.snapshot.is_some()
                     || report.snapshots_pruned > 0
                     || report.retention.total() > 0
+                    || report.attachments.files_deleted > 0
                 {
                     info!(
                         snapshot = ?report.snapshot,
                         pruned = report.snapshots_pruned,
                         rows_deleted = report.retention.total(),
+                        attachments_deleted = report.attachments.files_deleted,
                         "storage maintenance pass"
                     );
                 }

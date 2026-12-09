@@ -104,11 +104,42 @@ export function getSkinIpcTransport(): SkinIpcTransport {
   return customTransport ?? createTauriIpcTransport();
 }
 
+/** One image sent with `chat_send_message`: bytes only, never a path. */
+export interface ChatAttachmentUpload {
+  /** `image/png`, `image/jpeg`, `image/gif` or `image/webp`; the host checks the bytes. */
+  mime: string;
+  /** The file, standard base64 (at most 10 MiB decoded). */
+  bytes_base64: string;
+  /** The original file name. */
+  name?: string | null;
+  /** How the text refers to it, without brackets (`image 1`). */
+  label?: string | null;
+}
+
 export interface ChatSendMessageArgs {
   bot_id: BotId;
   project_id?: ProjectId | null;
   session_id?: SessionId | null;
+  /** The text; it may be empty when `attachments` has images. */
   body: string;
+  /** Images attached to the message: at most 8, each at most 10 MiB. */
+  attachments?: ChatAttachmentUpload[] | null;
+}
+
+/** Arguments of `chat_attachment_get`. */
+export interface ChatAttachmentGetArgs {
+  /** The direct chat session of the message. */
+  session_id: SessionId;
+  /** The attachment's `id` from `chat_history`. */
+  attachment_id: string;
+}
+
+/** Result of `chat_attachment_get`. */
+export interface ChatAttachmentData {
+  mime: string;
+  /** `data:<mime>;base64,…`, ready for an `<img src>`. */
+  data_url: string;
+  size: number;
 }
 
 /**
@@ -303,6 +334,11 @@ export class SkinSdkClient {
   /** Stored transcript of a Bot's direct chat (survives restarts). */
   chat_history(args: ChatHistoryArgs): Promise<ChatHistoryResult> {
     return this.transport.invoke<ChatHistoryResult>("chat_history", { ...args });
+  }
+
+  /** An image attached to a message of a direct chat session, as a `data:` URL. */
+  chat_attachment_get(args: ChatAttachmentGetArgs): Promise<ChatAttachmentData> {
+    return this.transport.invoke<ChatAttachmentData>("chat_attachment_get", { ...args });
   }
 
   /** Stored messages of a group chat channel, including the woken Bots' answers. */

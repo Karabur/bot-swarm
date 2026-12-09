@@ -357,6 +357,7 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
         created_at_ms: 1,
         mentions: Vec::new(),
         task_callback: None,
+        attachments: Vec::new(),
     };
     r.insert(
         "chat_history",
@@ -364,6 +365,16 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             session_id: Some(sid()),
             messages: vec![
                 history_msg("user", "Hello"),
+                ChatHistoryMessage {
+                    attachments: vec![bs_proto::ChatAttachment {
+                        id: "att_01jz0000000000000000000000".to_owned(),
+                        label: "image 1".to_owned(),
+                        mime: "image/png".to_owned(),
+                        size: 2048,
+                        name: Some("shot.png".to_owned()),
+                    }],
+                    ..history_msg("user", "What is in [image 1]?")
+                },
                 ChatHistoryMessage {
                     task_callback: Some(bs_core::TaskCallbackEvent {
                         task_session_id: SessionId::new("sess_task_1"),
@@ -383,6 +394,14 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             mentions: vec!["reviewer".to_owned()],
             ..history_msg("bot", "Looks good @reviewer")
         }])?,
+    );
+    r.insert(
+        "chat_attachment_get",
+        wire(bs_desktop::chat_attachments::ChatAttachmentData {
+            mime: "image/png".to_owned(),
+            data_url: "data:image/png;base64,iVBORw0KGgo=".to_owned(),
+            size: 8,
+        })?,
     );
     r.insert(
         "session_spawn_task",

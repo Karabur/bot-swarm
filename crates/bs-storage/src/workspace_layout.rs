@@ -3,7 +3,7 @@
 
 use crate::bot_memory::{load_recent_memory_entries_sync, MemoryEntry};
 use crate::error::{Result, StorageError};
-use bs_proto::{BotManifest, ProjectId, ProjectManifest};
+use bs_proto::{BotManifest, ProjectId, ProjectManifest, SessionId};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -92,6 +92,22 @@ impl AppPaths {
     /// Directory of the app's own log files (`<home>/logs/`).
     pub fn logs_dir(&self) -> PathBuf {
         self.home_dir.join("logs")
+    }
+
+    /// Files attached to chat messages (`<home>/attachments/`), one folder per session.
+    pub fn attachments_dir(&self) -> PathBuf {
+        self.home_dir.join("attachments")
+    }
+
+    /// The attachment folder of one session (`<home>/attachments/<session_id>/`). Only an id of
+    /// the form `sess_<letters and digits>` becomes a path.
+    pub fn session_attachments_dir(&self, session_id: &SessionId) -> Result<PathBuf> {
+        if !is_plain_session_id(session_id.as_str()) {
+            return Err(StorageError::InvalidArgument(format!(
+                "invalid session id `{session_id}`"
+            )));
+        }
+        Ok(self.attachments_dir().join(session_id.as_str()))
     }
 
     /// Root directory for extension packages (`<home>/packages/`).
@@ -415,6 +431,13 @@ pub(crate) fn atomic_write_file_sync(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// `sess_` followed by ASCII letters and digits only (the form `SessionId::new_ulid` makes).
+pub fn is_plain_session_id(id: &str) -> bool {
+    id.strip_prefix("sess_").is_some_and(|rest| {
+        !rest.is_empty() && rest.len() <= 64 && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
 }
 
 fn validate_slug(slug: &str) -> Result<()> {

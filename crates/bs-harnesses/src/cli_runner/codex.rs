@@ -1,6 +1,6 @@
 //! External `codex` CLI adapter (`codex exec --json`) (`T3.7`).
 
-use crate::cli_runner::{CliHarnessKind, CliParseState};
+use crate::cli_runner::{prompt_with_attachments, CliHarnessKind, CliParseState};
 use crate::error::Result;
 use crate::models::cli_model_args;
 use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
@@ -77,17 +77,35 @@ pub fn build_codex_args(req: &TurnRequest, bot_swarm_bin: &Path) -> Vec<String> 
         args.push(format!("model_reasoning_effort=\"{}\"", effort.as_str()));
     }
 
-    if let Some(ref ext_id) = req.external_session_id {
-        if !ext_id.trim().is_empty() {
-            args.push("resume".to_owned());
-            args.push(ext_id.clone());
-        }
+    let resume_id = req
+        .external_session_id
+        .as_ref()
+        .filter(|id| !id.trim().is_empty());
+    if resume_id.is_some() {
+        args.push("resume".to_owned());
+    }
+    // Attached images go to the model with `--image` (an option of `exec` and of
+    // `exec resume`, verified with codex-cli 0.170.0). The option takes several values, so
+    // `--` ends the options before the positional session id and prompt.
+    let images: Vec<String> = req
+        .attachments
+        .iter()
+        .map(|a| format!("--image={}", a.path.to_string_lossy()))
+        .collect();
+    let has_images = !images.is_empty();
+    args.extend(images);
+    if has_images {
+        args.push("--".to_owned());
+    }
+    if let Some(ext_id) = resume_id {
+        args.push(ext_id.clone());
     }
 
+    let prompt = prompt_with_attachments(&req.prompt, &req.attachments, true);
     let combined_prompt = if req.system_preamble.trim().is_empty() {
-        req.prompt.clone()
+        prompt
     } else {
-        format!("{}\n\n{}", req.system_preamble, req.prompt)
+        format!("{}\n\n{}", req.system_preamble, prompt)
     };
     args.push(combined_prompt);
     args
@@ -264,6 +282,49 @@ mod tests {
         req.skip_permission_prompts = skip_permission_prompts;
         req.external_session_id = resume.map(ToOwned::to_owned);
         req
+    }
+
+    fn image(label: &str, path: &str) -> crate::runner::TurnAttachment {
+        crate::runner::TurnAttachment {
+            label: label.to_owned(),
+            mime: "image/png".to_owned(),
+            size: 2048,
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn attached_images_use_codex_image_option_before_the_positionals() {
+        let mcp = Path::new("/tmp/m.json");
+        let mut req = request(true, None);
+        req.attachments = vec![image("image 1", "/s/a.png"), image("image 2", "/s/b.png")];
+        let args = build_codex_args(&req, mcp);
+        let n = args.len();
+        assert_eq!(
+            &args[n - 4..n - 1],
+            ["--image=/s/a.png", "--image=/s/b.png", "--"]
+        );
+        let prompt = &args[n - 1];
+        assert!(
+            prompt.starts_with("hello\n\nAttached files:\n[image 1] /s/a.png (image/png, 2 KB)\n")
+        );
+        assert!(prompt
+            .ends_with("The images are attached to this message; the files are at these paths."));
+
+        // Resumed: `exec … resume --image=… -- <thread> <prompt>`.
+        let mut req = request(true, Some("thread_1"));
+        req.attachments = vec![image("image 1", "/s/a.png")];
+        let args = build_codex_args(&req, mcp);
+        let n = args.len();
+        assert_eq!(
+            &args[n - 5..n - 1],
+            ["resume", "--image=/s/a.png", "--", "thread_1"]
+        );
+
+        // Without images nothing changes.
+        let args = build_codex_args(&request(true, Some("thread_1")), mcp);
+        let n = args.len();
+        assert_eq!(&args[n - 3..], ["resume", "thread_1", "hello"]);
     }
 
     #[test]

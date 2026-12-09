@@ -76,10 +76,28 @@ pub fn parse_api_harness_spec(spec: &str) -> Result<ApiProviderKind> {
     }
 }
 
+/// An image sent with a user message (a file the user attached to it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiImage {
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub mime: String,
+    /// The file's bytes, standard base64.
+    pub data_base64: String,
+}
+
+impl ApiImage {
+    /// `data:<mime>;base64,<data>` (the OpenAI-compatible `image_url` form).
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime, self.data_base64)
+    }
+}
+
 /// Normalized conversation item exchanged with provider adapters.
 #[derive(Debug, Clone)]
 pub enum ApiTurnMessage {
-    User(String),
+    /// A user message: its text and the images attached to it. A provider adapter leaves an
+    /// empty text out when there are images.
+    User { text: String, images: Vec<ApiImage> },
     Assistant {
         text: String,
         tool_calls: Vec<ApiToolCall>,
@@ -90,6 +108,47 @@ pub enum ApiTurnMessage {
         content: String,
         is_error: bool,
     },
+}
+
+impl ApiTurnMessage {
+    /// A user message with text only.
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::User {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+}
+
+/// Reads the files attached to the turn's prompt for an API request. Each must still be an
+/// allowed image no larger than the limit: the host checked it when the user sent it, and the
+/// type is checked again from the bytes.
+async fn load_turn_images(req: &TurnRequest) -> Result<Vec<ApiImage>> {
+    use base64::Engine as _;
+    let mut images = Vec::with_capacity(req.attachments.len());
+    for att in &req.attachments {
+        let bytes = tokio::fs::read(&att.path).await.map_err(|e| {
+            HarnessError::ToolExecution(format!(
+                "attached file [{}] cannot be read: {e}",
+                att.label
+            ))
+        })?;
+        if bytes.len() > bs_proto::MAX_CHAT_ATTACHMENT_BYTES
+            || bs_proto::sniff_image_mime(&bytes) != Some(att.mime.as_str())
+        {
+            return Err(HarnessError::ToolExecution(format!(
+                "attached file [{}] is not a {} image of at most {} bytes",
+                att.label,
+                att.mime,
+                bs_proto::MAX_CHAT_ATTACHMENT_BYTES
+            )));
+        }
+        images.push(ApiImage {
+            mime: att.mime.clone(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        });
+    }
+    Ok(images)
 }
 
 /// Normalized tool invocation requested by an LLM provider.
@@ -308,14 +367,18 @@ impl AgentRunner for ApiAgentRunner {
                 .history
                 .iter()
                 .map(|m| match m.role {
-                    ChatRole::User => ApiTurnMessage::User(m.content.clone()),
+                    ChatRole::User => ApiTurnMessage::user(m.content.clone()),
                     ChatRole::Assistant => ApiTurnMessage::Assistant {
                         text: m.content.clone(),
                         tool_calls: Vec::new(),
                     },
                 })
                 .collect();
-            messages.push(ApiTurnMessage::User(req.prompt.clone()));
+            // Images go with the current prompt only; earlier messages keep a text note.
+            messages.push(ApiTurnMessage::User {
+                text: req.prompt.clone(),
+                images: load_turn_images(&req).await?,
+            });
 
             let max_turns = req.max_tool_turns.max(1);
             let mut tool_calls_executed = 0usize;

@@ -652,6 +652,14 @@ async fn plan_turn(
     request.system_preamble = ctx.system_context.clone();
     request.external_session_id =
         previous_external_session(shared, &ctx.session_id, &harness).await;
+    // The files of the user's message travel beside the prompt; the prompt stays the user's
+    // text, so the history reload below still finds it.
+    request.attachments = crate::turn_attachments::stored_turn_attachments(
+        &shared.config.bot_swarm_home,
+        &ctx.session_id,
+        &ctx.attachments,
+    )
+    .map_err(|e| Blocked(format!("Could not use the attached files: {e}")))?;
 
     if harness.starts_with("cli:") {
         // The Bot's model and reasoning level go with the Bot's own harness. A turn that runs
@@ -946,6 +954,10 @@ async fn plan_cli(
             session_tmp.display()
         ))
     })?;
+    // The sandboxed CLI cannot read the home: it gets copies in its own temp folder.
+    crate::turn_attachments::copy_into_session_tmp(&mut request.attachments, &session_tmp)
+        .await
+        .map_err(|e| Blocked(format!("Could not prepare the attached files: {e}")))?;
 
     let mut search_path = config.search_path.clone();
     let mut readable = Vec::new();
@@ -1212,11 +1224,21 @@ async fn load_chat_history(shared: &RuntimeShared, ctx: &SessionTurnContext) -> 
     else {
         return Vec::new();
     };
+    // Each message with the note about its attached files, if it had any. The note is added
+    // after the current prompt is found, which is compared by its text alone.
+    let mut notes: Vec<Option<String>> = Vec::new();
     let mut history: Vec<ChatMessage> = events
         .into_iter()
         .filter_map(|ev| {
             let text = ev.payload.get("text").and_then(|v| v.as_str())?.to_owned();
-            match ev.role.as_str() {
+            let note = (ev.role == "user")
+                .then(|| {
+                    crate::turn_attachments::history_note(&bs_proto::attachments_from_payload(
+                        &ev.payload,
+                    ))
+                })
+                .flatten();
+            let message = match ev.role.as_str() {
                 "user" => Some(ChatMessage {
                     role: ChatRole::User,
                     content: text,
@@ -1252,7 +1274,11 @@ async fn load_chat_history(shared: &RuntimeShared, ctx: &SessionTurnContext) -> 
                     })
                 }
                 _ => None,
+            };
+            if message.is_some() {
+                notes.push(note);
             }
+            message
         })
         .collect();
     // The scheduler persisted the current prompt (a user message or a task callback) before
@@ -1269,6 +1295,16 @@ async fn load_chat_history(shared: &RuntimeShared, ctx: &SessionTurnContext) -> 
                     }))
     }) {
         history.pop();
+        notes.pop();
+    }
+    for (message, note) in history.iter_mut().zip(notes) {
+        if let Some(note) = note {
+            if message.content.is_empty() {
+                message.content = note;
+            } else {
+                message.content = format!("{}\n\n{note}", message.content);
+            }
+        }
     }
     // Providers expect user and assistant turns to alternate (a change request notice is a
     // user message).

@@ -84,6 +84,21 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// A file attached to the user's message of this turn (v1: an image).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnAttachment {
+    /// `image 1`: the message text calls it `[image 1]`.
+    pub label: String,
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub mime: String,
+    /// Size in bytes.
+    pub size: u64,
+    /// Where the turn finds the file. For a CLI harness, a copy in the session's temp folder,
+    /// which the sandboxed CLI can read; for an API harness, the stored file, which the host
+    /// reads and sends to the provider.
+    pub path: PathBuf,
+}
+
 /// Input parameters for a single [`AgentRunner::run_turn`] execution.
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
@@ -93,6 +108,11 @@ pub struct TurnRequest {
     pub workspace_root: PathBuf,
     pub system_preamble: String,
     pub prompt: String,
+    /// Files attached to `prompt` (the user's message of a direct chat turn). A CLI harness
+    /// lists their paths after the prompt (codex also attaches them with `--image`); an API
+    /// harness sends them as image parts of the user message. Their bytes are not scrubbed
+    /// for secrets.
+    pub attachments: Vec<TurnAttachment>,
     pub history: Vec<ChatMessage>,
     /// Prior external CLI session ID for `--resume` continuity (`T3.7`).
     pub external_session_id: Option<String>,
@@ -164,6 +184,7 @@ impl TurnRequest {
             workspace_root: workspace_root.into(),
             system_preamble: String::new(),
             prompt: prompt.into(),
+            attachments: Vec::new(),
             history: Vec::new(),
             external_session_id: None,
             model: None,

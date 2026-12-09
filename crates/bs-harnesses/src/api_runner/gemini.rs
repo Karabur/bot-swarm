@@ -43,16 +43,23 @@ pub fn build_request(
                     }
                 }));
             }
-            ApiTurnMessage::User(text) => {
+            ApiTurnMessage::User { text, images } => {
                 if !pending_fn_responses.is_empty() {
                     contents.push(json!({
                         "role": "user",
                         "parts": std::mem::take(&mut pending_fn_responses),
                     }));
                 }
+                let mut parts = Vec::new();
+                if !text.is_empty() || images.is_empty() {
+                    parts.push(json!({ "text": text }));
+                }
+                parts.extend(images.iter().map(|image| {
+                    json!({ "inline_data": { "mime_type": image.mime, "data": image.data_base64 } })
+                }));
                 contents.push(json!({
                     "role": "user",
-                    "parts": [{ "text": text }],
+                    "parts": parts,
                 }));
             }
             ApiTurnMessage::Assistant { text, tool_calls } => {

@@ -1,5 +1,9 @@
 //! Typed Tauri v2 IPC commands matching `@bot-swarm/skin-sdk` and Core-only security boundaries (`T6.1`, `SEC-S3`).
 
+use crate::chat_attachments::{
+    read_chat_attachment, remove_stored_attachments, store_chat_attachments,
+    validate_chat_attachments, ChatAttachmentData, ChatAttachmentUpload,
+};
 use crate::error::{DesktopError, Result};
 use crate::state::DesktopHostState;
 use crate::trusted_ui::approval_window::{
@@ -228,6 +232,9 @@ pub struct ChatHistoryMessage {
     /// Set on the card a finished background task posts back into its origin chat.
     #[serde(default)]
     pub task_callback: Option<TaskCallbackEvent>,
+    /// Files attached to a user message (metadata; `chat_attachment_get` reads one).
+    #[serde(default)]
+    pub attachments: Vec<bs_proto::ChatAttachment>,
 }
 
 /// Result of `chat_history`.
@@ -747,7 +754,36 @@ pub async fn chat_send_message_impl(
     session_id: Option<String>,
     message: String,
 ) -> Result<ChatSendResponse> {
-    if message.trim().is_empty() {
+    chat_send_message_with_attachments_impl(
+        state,
+        bot_id,
+        project_id,
+        session_id,
+        message,
+        Vec::new(),
+    )
+    .await
+}
+
+/// Like [`chat_send_message_impl`], with files attached to the message (v1: images). The
+/// uploads are checked before a session is touched; a message may then have no text. The
+/// files are stored before the turn is queued and removed again if it cannot be queued.
+pub async fn chat_send_message_with_attachments_impl(
+    state: &DesktopHostState,
+    bot_id: Option<String>,
+    project_id: Option<String>,
+    session_id: Option<String>,
+    message: String,
+    attachments: Vec<ChatAttachmentUpload>,
+) -> Result<ChatSendResponse> {
+    let validated = if attachments.is_empty() {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(move || validate_chat_attachments(attachments))
+            .await
+            .map_err(|e| DesktopError::InvalidArgument(format!("attachment check failed: {e}")))??
+    };
+    if message.trim().is_empty() && validated.is_empty() {
         return Err(DesktopError::InvalidArgument(
             "chat message cannot be empty".to_owned(),
         ));
@@ -783,10 +819,32 @@ pub async fn chat_send_message_impl(
         }
     };
 
+    let stored = if validated.is_empty() {
+        Vec::new()
+    } else {
+        let paths = state.paths.clone();
+        let sid = sess_id.clone();
+        tokio::task::spawn_blocking(move || store_chat_attachments(&paths, &sid, validated))
+            .await
+            .map_err(|e| {
+                DesktopError::InvalidArgument(format!("cannot store attachments: {e}"))
+            })??
+    };
+
     // Enqueue only (FR-S3): the reply streams to skins as `session_output_delta` /
     // `session_turn_finished` World deltas, so this IPC call never waits on the agent.
     // Dropping the completion receiver is fine; the turn still runs and persists its result.
-    let _completion = state.scheduler.submit_chat_turn(&sess_id, message).await?;
+    let _completion = match state
+        .scheduler
+        .submit_chat_turn_with_attachments(&sess_id, message, stored.clone())
+        .await
+    {
+        Ok(completion) => completion,
+        Err(err) => {
+            remove_stored_attachments(&state.paths, &sess_id, &stored);
+            return Err(err.into());
+        }
+    };
     Ok(ChatSendResponse {
         session_id: sess_id,
         output_text: String::new(),
@@ -927,6 +985,7 @@ fn chat_messages_from_events(
                 created_at_ms: ev.created_at_ms,
                 mentions: Vec::new(),
                 task_callback: None,
+                attachments: bs_proto::attachments_from_payload(&ev.payload),
             }),
             "assistant" => {
                 let final_state = ev
@@ -950,6 +1009,7 @@ fn chat_messages_from_events(
                     created_at_ms: ev.created_at_ms,
                     mentions: Vec::new(),
                     task_callback: None,
+                    attachments: Vec::new(),
                 });
             }
             "system_task_callback" => {
@@ -963,6 +1023,7 @@ fn chat_messages_from_events(
                         created_at_ms: ev.created_at_ms,
                         mentions: Vec::new(),
                         task_callback: Some(cb),
+                        attachments: Vec::new(),
                     });
                 }
             }
@@ -1043,6 +1104,27 @@ pub async fn chat_history_impl(
     })
 }
 
+/// Reads an attachment of a message in `session_id`, which must be an existing direct chat
+/// session (as for `chat_history`). The id is checked before it becomes a path inside that
+/// session's attachment folder; no path is taken from the caller.
+pub async fn chat_attachment_get_impl(
+    state: &DesktopHostState,
+    session_id: String,
+    attachment_id: String,
+) -> Result<ChatAttachmentData> {
+    if !bs_proto::is_valid_attachment_id(&attachment_id) {
+        return Err(DesktopError::InvalidArgument(
+            "invalid attachment id".to_owned(),
+        ));
+    }
+    let id = session_id.parse::<SessionId>()?;
+    ensure_chat_session_matches(state, &id, None, None).await?;
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || read_chat_attachment(&paths, &id, &attachment_id))
+        .await
+        .map_err(|e| DesktopError::InvalidArgument(format!("cannot read attachment: {e}")))?
+}
+
 /// Stored messages of a group chat channel in one Project (or in none), oldest first, including
 /// the answers of woken Bots (review-3 U5).
 pub async fn group_chat_history_impl(
@@ -1110,6 +1192,7 @@ pub async fn group_chat_history_impl(
                 created_at_ms: m.created_at_ms,
                 mentions: m.mentions,
                 task_callback: None,
+                attachments: Vec::new(),
             }
         })
         .collect();
@@ -3071,7 +3154,8 @@ pub async fn world_get_snapshot(state: State<'_, DesktopHostState>) -> Result<Wo
 }
 
 /// Accepts the message as `message` or `body` (the Skin SDK sends `body`) with snake_case
-/// argument names, and returns as soon as the turn is enqueued.
+/// argument names, and returns as soon as the turn is enqueued. `attachments`: images sent
+/// with the message as bytes (see [`chat_send_message_with_attachments_impl`]).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn chat_send_message(
     state: State<'_, DesktopHostState>,
@@ -3080,9 +3164,29 @@ pub async fn chat_send_message(
     session_id: Option<String>,
     message: Option<String>,
     body: Option<String>,
+    attachments: Option<Vec<ChatAttachmentUpload>>,
 ) -> Result<ChatSendResponse> {
     let text = message.or(body).unwrap_or_default();
-    chat_send_message_impl(state.inner(), bot_id, project_id, session_id, text).await
+    chat_send_message_with_attachments_impl(
+        state.inner(),
+        bot_id,
+        project_id,
+        session_id,
+        text,
+        attachments.unwrap_or_default(),
+    )
+    .await
+}
+
+/// One stored attachment of a direct chat message, for the transcript. Only ids of that
+/// session's own files are found; see [`chat_attachment_get_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn chat_attachment_get(
+    state: State<'_, DesktopHostState>,
+    session_id: String,
+    attachment_id: String,
+) -> Result<ChatAttachmentData> {
+    chat_attachment_get_impl(state.inner(), session_id, attachment_id).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

@@ -644,6 +644,25 @@ export interface TaskCallbackEvent {
   worktree_branch?: string | null;
 }
 
+/**
+ * A file attached to a direct chat message (v1: an image). The host makes the id and stores the
+ * bytes; `chat_attachment_get` reads them for the transcript.
+ */
+export interface ChatAttachment {
+  /** `att_<ulid>`. Absent on a message the host has not accepted yet. */
+  id?: string;
+  /** How the message text refers to it, without brackets: `image 1` for `[image 1]`. */
+  label: string;
+  /** `image/png`, `image/jpeg`, `image/gif` or `image/webp`. */
+  mime: string;
+  /** Size in bytes. */
+  size: number;
+  /** The original file name, if the file had one. */
+  name?: string | null;
+  /** Client-side only: a `data:` URL of the image of a message sent from this pane. */
+  preview_url?: string;
+}
+
 export interface ChatMessage {
   msg_id: string;
   sender_kind: "user" | "bot" | "system";
@@ -653,6 +672,8 @@ export interface ChatMessage {
   created_at_ms: number;
   mentions?: string[];
   task_callback?: TaskCallbackEvent | null;
+  /** Files attached to a user message of a direct chat. */
+  attachments?: ChatAttachment[];
   streaming?: boolean;
   /** Client-side only: the host did not accept this message; the pane offers Retry. */
   failed?: boolean;

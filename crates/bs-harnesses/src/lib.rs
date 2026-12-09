@@ -14,8 +14,8 @@ pub use api_runner::builtin_tools::{
 };
 pub use api_runner::{parse_api_harness_spec, ApiAgentRunner, ApiProviderKind};
 pub use cli_runner::{
-    build_mcp_config_json, parse_cli_harness_spec, CliHarnessConfig, CliHarnessKind,
-    CliHarnessRunner, CliParseState,
+    build_mcp_config_json, parse_cli_harness_spec, prompt_with_attachments, CliHarnessConfig,
+    CliHarnessKind, CliHarnessRunner, CliParseState,
 };
 pub use error::{HarnessError, Result};
 pub use models::{
@@ -24,7 +24,7 @@ pub use models::{
 };
 pub use runner::{
     activity_kind_for_tool, AgentRunner, BoxFuture, CancellationToken, ChatMessage, ChatRole,
-    HarnessEvent, TurnOutcome, TurnRequest,
+    HarnessEvent, TurnAttachment, TurnOutcome, TurnRequest,
 };
 pub use subagents::{
     SpawnedSubagent, SubagentCancel, SubagentExecutor, SubagentManager, SubagentSnapshot,

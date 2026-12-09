@@ -46,16 +46,38 @@ pub fn build_request(
                     "is_error": is_error,
                 }));
             }
-            ApiTurnMessage::User(text) => {
+            ApiTurnMessage::User { text, images } => {
                 if !pending_tool_results.is_empty() {
                     api_messages.push(json!({
                         "role": "user",
                         "content": std::mem::take(&mut pending_tool_results),
                     }));
                 }
+                let content = if images.is_empty() {
+                    json!(text)
+                } else {
+                    // Images first, then the text that refers to them.
+                    let mut blocks: Vec<Value> = images
+                        .iter()
+                        .map(|image| {
+                            json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": image.mime,
+                                    "data": image.data_base64,
+                                },
+                            })
+                        })
+                        .collect();
+                    if !text.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    }
+                    Value::Array(blocks)
+                };
                 api_messages.push(json!({
                     "role": "user",
-                    "content": text,
+                    "content": content,
                 }));
             }
             ApiTurnMessage::Assistant { text, tool_calls } => {

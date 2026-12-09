@@ -7,7 +7,7 @@
 //!   `tool` (`tool_name` + `tool_info.parameters`, then the same `step_index` reaches `DONE`).
 //! - `{"event":"result","result":{"status":"SUCCESS"|…,"response":"…"}}` — final outcome.
 
-use crate::cli_runner::{CliHarnessKind, CliParseState};
+use crate::cli_runner::{prompt_with_attachments, CliHarnessKind, CliParseState};
 use crate::error::Result;
 use crate::models::cli_model_args;
 use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
@@ -117,10 +117,12 @@ pub fn write_agy_mcp_config(
 /// `agy` has no system-prompt flag, so the Bot's preamble is prepended to the prompt. It has no
 /// per-invocation MCP config flag either: see [`write_agy_mcp_config`].
 pub fn build_agy_args(req: &TurnRequest, _mcp_config_path: &Path) -> Vec<String> {
+    // agy 1.5 has no image flag: it reads attached images from the paths after the prompt.
+    let prompt = prompt_with_attachments(&req.prompt, &req.attachments, false);
     let combined_prompt = if req.system_preamble.trim().is_empty() {
-        req.prompt.clone()
+        prompt
     } else {
-        format!("{}\n\n{}", req.system_preamble, req.prompt)
+        format!("{}\n\n{}", req.system_preamble, prompt)
     };
 
     let mut args = vec![
@@ -314,6 +316,41 @@ mod tests {
         req.skip_permission_prompts = skip_permission_prompts;
         req.external_session_id = resume.map(ToOwned::to_owned);
         req
+    }
+
+    /// agy and claude have no image option: the attached files are listed after the user's
+    /// text, which stays unchanged, with an instruction to open them.
+    #[test]
+    fn attached_files_are_listed_after_the_prompt() {
+        let mcp = Path::new("/tmp/m.json");
+        let mut req = request(true, None);
+        req.system_preamble = "You are a bot.".to_owned();
+        req.attachments = vec![crate::runner::TurnAttachment {
+            label: "image 1".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            size: 123 * 1024,
+            path: "/tmp/sess/attachments/att_1.jpg".into(),
+        }];
+        let expected_prompt = "hello\n\nAttached files:\n\
+             [image 1] /tmp/sess/attachments/att_1.jpg (image/jpeg, 123 KB)\n\
+             Open it with your file-reading tool to see it.";
+        let agy = build_agy_args(&req, mcp);
+        assert_eq!(agy[1], format!("You are a bot.\n\n{expected_prompt}"));
+        let claude = crate::cli_runner::claude::build_claude_args(&req, mcp);
+        assert_eq!(claude.last().map(String::as_str), Some(expected_prompt));
+
+        // An image without text: only the list.
+        req.prompt = String::new();
+        let claude = crate::cli_runner::claude::build_claude_args(&req, mcp);
+        assert!(claude
+            .last()
+            .is_some_and(|p| p.starts_with("Attached files:\n[image 1] ")));
+
+        // No attachments: the prompt is unchanged.
+        req.attachments.clear();
+        req.prompt = "hello".to_owned();
+        let claude = crate::cli_runner::claude::build_claude_args(&req, mcp);
+        assert_eq!(claude.last().map(String::as_str), Some("hello"));
     }
 
     #[test]

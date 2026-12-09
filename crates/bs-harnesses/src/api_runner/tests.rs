@@ -54,7 +54,7 @@ fn read_tool() -> McpToolDefinition {
 /// failed), and a follow-up prompt.
 fn conversation() -> Vec<ApiTurnMessage> {
     vec![
-        ApiTurnMessage::User("hi".to_owned()),
+        ApiTurnMessage::user("hi"),
         ApiTurnMessage::Assistant {
             text: "Checking".to_owned(),
             tool_calls: vec![
@@ -82,7 +82,7 @@ fn conversation() -> Vec<ApiTurnMessage> {
             content: "no such dir".to_owned(),
             is_error: true,
         },
-        ApiTurnMessage::User("next".to_owned()),
+        ApiTurnMessage::user("next"),
     ]
 }
 
@@ -103,6 +103,152 @@ fn anthropic_sse(events: &[Value]) -> String {
 // ---------------------------------------------------------------------------
 // Request building
 // ---------------------------------------------------------------------------
+
+/// A user message with an attached image (and one with an image and no text).
+fn image_messages() -> Vec<ApiTurnMessage> {
+    let image = super::ApiImage {
+        mime: "image/png".to_owned(),
+        data_base64: "iVBORw0KGgo=".to_owned(),
+    };
+    vec![
+        ApiTurnMessage::user("earlier"),
+        ApiTurnMessage::Assistant {
+            text: "ok".to_owned(),
+            tool_calls: Vec::new(),
+        },
+        ApiTurnMessage::User {
+            text: "What is in [image 1]?".to_owned(),
+            images: vec![image.clone()],
+        },
+        ApiTurnMessage::Assistant {
+            text: "A cat".to_owned(),
+            tool_calls: Vec::new(),
+        },
+        ApiTurnMessage::User {
+            text: String::new(),
+            images: vec![image],
+        },
+    ]
+}
+
+#[test]
+fn attached_images_are_native_image_parts_for_each_provider() -> Result<()> {
+    let messages = image_messages();
+    let anthropic_body = body_of(&anthropic::build_request(
+        "claude-x",
+        None,
+        None,
+        "",
+        &messages,
+        &[],
+    )?)?;
+    assert_eq!(
+        anthropic_body["messages"],
+        json!([
+            { "role": "user", "content": "earlier" },
+            { "role": "assistant", "content": [{ "type": "text", "text": "ok" }] },
+            { "role": "user", "content": [
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } },
+                { "type": "text", "text": "What is in [image 1]?" }
+            ]},
+            { "role": "assistant", "content": [{ "type": "text", "text": "A cat" }] },
+            { "role": "user", "content": [
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } }
+            ]}
+        ])
+    );
+
+    let openai_body = body_of(&openai_compat::build_request(
+        "gpt-x",
+        None,
+        false,
+        None,
+        "",
+        &messages,
+        &[],
+    )?)?;
+    assert_eq!(
+        openai_body["messages"][2],
+        json!({ "role": "user", "content": [
+            { "type": "text", "text": "What is in [image 1]?" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }
+        ]})
+    );
+    assert_eq!(
+        openai_body["messages"][4],
+        json!({ "role": "user", "content": [
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }
+        ]})
+    );
+    assert_eq!(
+        openai_body["messages"][0],
+        json!({ "role": "user", "content": "earlier" })
+    );
+
+    let gemini_body = body_of(&gemini::build_request(
+        "gemini-x",
+        None,
+        None,
+        "",
+        &messages,
+        &[],
+    )?)?;
+    assert_eq!(
+        gemini_body["contents"][2],
+        json!({ "role": "user", "parts": [
+            { "text": "What is in [image 1]?" },
+            { "inline_data": { "mime_type": "image/png", "data": "iVBORw0KGgo=" } }
+        ]})
+    );
+    assert_eq!(
+        gemini_body["contents"][4],
+        json!({ "role": "user", "parts": [
+            { "inline_data": { "mime_type": "image/png", "data": "iVBORw0KGgo=" } }
+        ]})
+    );
+    assert_eq!(
+        gemini_body["contents"][0],
+        json!({ "role": "user", "parts": [{ "text": "earlier" }] })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn turn_images_are_read_and_checked_again() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let png = dir.path().join("a.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")?;
+    let fake = dir.path().join("b.png");
+    std::fs::write(&fake, b"<svg onload=alert(1)>")?;
+    let attachment = |path: &std::path::Path| crate::runner::TurnAttachment {
+        label: "image 1".to_owned(),
+        mime: "image/png".to_owned(),
+        size: 16,
+        path: path.to_path_buf(),
+    };
+    let mut req = TurnRequest::new(
+        test_principal(bs_proto::SessionKind::Chat),
+        "api:anthropic/claude-x",
+        dir.path(),
+        "hi",
+    );
+    req.attachments = vec![attachment(&png)];
+    let images = super::load_turn_images(&req).await?;
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].mime, "image/png");
+    assert_eq!(images[0].data_base64, "iVBORw0KGgoAAAANSUhEUg==");
+
+    req.attachments = vec![attachment(&fake)];
+    let err = super::load_turn_images(&req)
+        .await
+        .err()
+        .context("fake png")?;
+    assert!(err.to_string().contains("[image 1]"), "{err}");
+
+    req.attachments = vec![attachment(&dir.path().join("gone.png"))];
+    assert!(super::load_turn_images(&req).await.is_err());
+    Ok(())
+}
 
 #[test]
 fn anthropic_request_groups_tool_results_into_one_user_turn() -> Result<()> {

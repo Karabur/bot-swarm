@@ -9,9 +9,10 @@ use crate::restart_notice::{with_restart_notice, RestartNotices, RESTART_NOTICE_
 use crate::session_events::SessionEventSink;
 use crate::world_hub::WorldHub;
 use bs_proto::{
-    ActivityKind, BotId, BotManifest, ContextMountSpec, FlowEdge, FlowKind, NodeId, PolicyAction,
-    PolicyCheckContext, PolicyGate, ProjectId, ProjectManifest, SessionId, SessionKind,
-    SessionState, TriggerProvenance, WorldBot, WorldSession, DEFAULT_MAX_CONCURRENT_SESSIONS,
+    ActivityKind, BotId, BotManifest, ChatAttachment, ContextMountSpec, FlowEdge, FlowKind, NodeId,
+    PolicyAction, PolicyCheckContext, PolicyGate, ProjectId, ProjectManifest, SessionId,
+    SessionKind, SessionState, TriggerProvenance, WorldBot, WorldSession,
+    DEFAULT_MAX_CONCURRENT_SESSIONS,
 };
 use bs_sandbox::{TaskWorktree, WorktreeManager};
 use bs_storage::retention::TASK_SEED_EVENT_ROLE;
@@ -55,6 +56,9 @@ pub struct SessionTurnContext {
     pub origin_session_id: Option<SessionId>,
     pub title: String,
     pub input_prompt: String,
+    /// Files the user attached to the message of this chat turn (the bytes are in
+    /// `<home>/attachments/<session_id>/`). Empty for every other turn.
+    pub attachments: Vec<ChatAttachment>,
     pub distilled_brief: Option<String>,
     pub context_refs: Vec<String>,
     pub workflow_id: Option<String>,
@@ -308,8 +312,13 @@ struct QueuedBackgroundJob {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "origin", rename_all = "snake_case")]
 pub enum ChatTurnOrigin {
-    /// A message the user sent (its `user` session event is already persisted).
-    User,
+    /// A message the user sent (its `user` session event is already persisted), with the
+    /// files attached to it. A row stored before attachments existed (`{"origin":"user"}`)
+    /// reads as a message without attachments.
+    User {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ChatAttachment>,
+    },
     /// A group chat wake: the [`crate::GroupChatRouter`] posts the answer to `channel_id`.
     GroupWake {
         channel_id: String,
@@ -326,7 +335,7 @@ pub enum ChatTurnOrigin {
 impl ChatTurnOrigin {
     fn as_str(&self) -> &'static str {
         match self {
-            Self::User => "user",
+            Self::User { .. } => "user",
             Self::GroupWake { .. } => "group_wake",
             Self::TaskCallback { .. } => "task_callback",
             Self::SelfUpdate { .. } => "self_update",
@@ -351,7 +360,17 @@ struct ChatTurn {
     /// The worker's cancel epoch when the turn was queued (set by `ChatLane::dispatch`).
     epoch: u64,
     input_prompt: String,
+    /// Files attached to the user's message (empty for other origins).
+    attachments: Vec<ChatAttachment>,
     done_tx: Option<oneshot::Sender<Result<SessionTurnResult>>>,
+}
+
+/// The files of a persisted queued turn: those of a user message, read from its origin.
+fn pending_turn_attachments(origin_json: Option<&serde_json::Value>) -> Vec<ChatAttachment> {
+    match origin_json.and_then(|v| serde_json::from_value::<ChatTurnOrigin>(v.clone()).ok()) {
+        Some(ChatTurnOrigin::User { attachments }) => attachments,
+        _ => Vec::new(),
+    }
 }
 
 struct ChatSessionWorker {
@@ -822,6 +841,7 @@ impl SessionScheduler {
                 pending_id,
                 epoch: 0,
                 input_prompt: prompt,
+                attachments: Vec::new(),
                 done_tx: None,
             },
         )?;
@@ -894,8 +914,26 @@ impl SessionScheduler {
         session_id: &SessionId,
         user_message: String,
     ) -> Result<oneshot::Receiver<Result<SessionTurnResult>>> {
-        self.submit_chat_turn_with_origin(session_id, user_message, ChatTurnOrigin::User)
+        self.submit_chat_turn_with_attachments(session_id, user_message, Vec::new())
             .await
+    }
+
+    /// Like [`Self::submit_chat_turn`], for a user message with attached files. The files must
+    /// already be stored in the session's attachment folder; the `user` session event and the
+    /// queued turn keep their metadata, so the transcript shows them and a restart replays
+    /// the turn with them.
+    pub async fn submit_chat_turn_with_attachments(
+        &self,
+        session_id: &SessionId,
+        user_message: String,
+        attachments: Vec<ChatAttachment>,
+    ) -> Result<oneshot::Receiver<Result<SessionTurnResult>>> {
+        self.submit_chat_turn_with_origin(
+            session_id,
+            user_message,
+            ChatTurnOrigin::User { attachments },
+        )
+        .await
     }
 
     /// Like [`Self::submit_chat_turn`], with the origin persisted alongside the queued turn.
@@ -909,13 +947,21 @@ impl SessionScheduler {
         let record = self.chat_record(session_id).await?;
 
         let now = now_ms_i64();
+        let attachments = match &origin {
+            ChatTurnOrigin::User { attachments } => attachments.clone(),
+            _ => Vec::new(),
+        };
+        let mut payload = serde_json::json!({ "text": message });
+        if !attachments.is_empty() {
+            payload["attachments"] = serde_json::to_value(&attachments)?;
+        }
         self.db
             .sessions()
             .append_session_event(&NewSessionEvent {
                 session_id: session_id.clone(),
                 seq: None,
                 role: "user".to_owned(),
-                payload: serde_json::json!({ "text": message }),
+                payload,
                 created_at_ms: now,
             })
             .await?;
@@ -939,6 +985,7 @@ impl SessionScheduler {
                 pending_id,
                 epoch: 0,
                 input_prompt: message,
+                attachments,
                 done_tx: Some(done_tx),
             },
         )?;
@@ -999,6 +1046,7 @@ impl SessionScheduler {
             ChatTurn {
                 pending_id: turn.id,
                 epoch: 0,
+                attachments: pending_turn_attachments(turn.origin_json.as_ref()),
                 input_prompt: turn.input_prompt,
                 done_tx: Some(done_tx),
             },
@@ -1778,6 +1826,7 @@ impl SessionScheduler {
                 ChatTurn {
                     pending_id: turn.id,
                     epoch: 0,
+                    attachments: pending_turn_attachments(turn.origin_json.as_ref()),
                     input_prompt: turn.input_prompt,
                     done_tx: None,
                 },
@@ -2492,6 +2541,7 @@ async fn run_chat_turn_once(
         origin_session_id: None,
         title: record.title.clone(),
         input_prompt,
+        attachments: turn.attachments,
         distilled_brief: None,
         context_refs: Vec::new(),
         workflow_id: None,
@@ -2871,6 +2921,7 @@ async fn execute_background_job(
         origin_session_id: job.record.origin_session_id.clone(),
         title: job.record.title.clone(),
         input_prompt,
+        attachments: Vec::new(),
         distilled_brief: job.distilled_brief,
         context_refs: job.context_refs,
         workflow_id: job.workflow_id,
@@ -3154,6 +3205,7 @@ async fn queue_task_callback_turn(
             pending_id,
             epoch: 0,
             input_prompt: prompt,
+            attachments: Vec::new(),
             done_tx: None,
         },
     )
@@ -3306,6 +3358,8 @@ mod tests {
 
     struct RecordedContext {
         session_id: SessionId,
+        input_prompt: String,
+        attachments: Vec<ChatAttachment>,
         system_context: String,
         worktree_path: Option<PathBuf>,
     }
@@ -3340,6 +3394,8 @@ mod tests {
                         .unwrap_or_else(|p| p.into_inner());
                     guard.push(RecordedContext {
                         session_id: ctx.session_id.clone(),
+                        input_prompt: ctx.input_prompt.clone(),
+                        attachments: ctx.attachments.clone(),
                         system_context: ctx.system_context.clone(),
                         worktree_path: ctx.worktree_path.clone(),
                     });
@@ -3971,6 +4027,147 @@ mod tests {
             .filter(|e| e.role == "assistant")
             .count();
         assert_eq!(replies, 1);
+        Ok(())
+    }
+
+    fn test_attachment(label: &str) -> ChatAttachment {
+        ChatAttachment {
+            id: bs_proto::new_attachment_id(),
+            label: label.to_owned(),
+            mime: "image/png".to_owned(),
+            size: 1234,
+            name: Some("shot.png".to_owned()),
+        }
+    }
+
+    /// Queued turns stored before attachments existed (`{"origin":"user"}`) still read.
+    #[test]
+    fn old_user_origin_rows_read_without_attachments() -> Result<()> {
+        let old: ChatTurnOrigin = serde_json::from_value(serde_json::json!({ "origin": "user" }))?;
+        assert_eq!(
+            old,
+            ChatTurnOrigin::User {
+                attachments: Vec::new()
+            }
+        );
+        // A message without files is stored in the old form.
+        assert_eq!(
+            serde_json::to_value(&old)?,
+            serde_json::json!({ "origin": "user" })
+        );
+        assert!(
+            pending_turn_attachments(Some(&serde_json::json!({ "origin": "user" }))).is_empty()
+        );
+        assert!(pending_turn_attachments(None).is_empty());
+        let att = test_attachment("image 1");
+        let origin = ChatTurnOrigin::User {
+            attachments: vec![att.clone()],
+        };
+        let json = serde_json::to_value(&origin)?;
+        assert_eq!(pending_turn_attachments(Some(&json)), vec![att]);
+        Ok(())
+    }
+
+    /// A message with files: the `user` event and the queued turn keep their metadata, the
+    /// executor gets them, and a restart replays the queued turn with them.
+    #[tokio::test]
+    async fn chat_turn_attachments_are_stored_and_replayed() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let make = |exec: Arc<ControlledMockExecutor>| {
+            SessionScheduler::new(
+                node_id.clone(),
+                db.clone(),
+                Arc::new(WorldHub::with_local_node_id(node_id.clone())),
+                Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+                exec as Arc<dyn SessionExecutor>,
+                Arc::new(WorktreeManager::new()),
+            )
+        };
+        let exec = Arc::new(ControlledMockExecutor::new());
+        let first = make(Arc::clone(&exec));
+        let chat_id = first
+            .start_chat_session(None, None, None, "DM".to_owned(), None)
+            .await?;
+        let att = test_attachment("image 1");
+        let done = first
+            .submit_chat_turn_with_attachments(
+                &chat_id,
+                "see [image 1]".to_owned(),
+                vec![att.clone()],
+            )
+            .await?;
+        done.await??;
+        let user_event = db
+            .sessions()
+            .list_session_events(&chat_id, None, None)
+            .await?
+            .into_iter()
+            .find(|e| e.role == "user")
+            .ok_or_else(|| anyhow::anyhow!("no user event"))?;
+        assert_eq!(user_event.payload["text"], "see [image 1]");
+        assert_eq!(
+            bs_proto::attachments_from_payload(&user_event.payload),
+            vec![att.clone()]
+        );
+        {
+            let recorded = exec
+                .recorded_contexts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert_eq!(recorded.len(), 1);
+            // The prompt stays the user's text; the files travel beside it.
+            assert_eq!(recorded[0].input_prompt, "see [image 1]");
+            assert_eq!(recorded[0].attachments, vec![att.clone()]);
+        }
+
+        // A turn queued behind a running one, then the process dies.
+        let _running = first
+            .submit_chat_turn(&chat_id, "hold_chat forever".to_owned())
+            .await?;
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while first.running_turn_count() == 0 {
+            assert!(Instant::now() < wait_until, "first turn never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let second_att = test_attachment("image 2");
+        let _queued = first
+            .submit_chat_turn_with_attachments(&chat_id, String::new(), vec![second_att.clone()])
+            .await?;
+        // An old row queued by a build without attachments.
+        db.sessions()
+            .insert_pending_chat_turn(
+                &chat_id,
+                "old message",
+                "user",
+                Some(&serde_json::json!({ "origin": "user" })),
+                now_ms_i64(),
+            )
+            .await?;
+
+        let replay_exec = Arc::new(ControlledMockExecutor::new());
+        let second = make(Arc::clone(&replay_exec));
+        let report = second.recover_interrupted_sessions().await?;
+        assert_eq!(report.replayed_chat_turns, 2);
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while !db.sessions().list_pending_chat_turns().await?.is_empty() {
+            assert!(Instant::now() < wait_until, "replayed turns did not finish");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let recorded = replay_exec
+            .recorded_contexts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let seen: Vec<(String, Vec<ChatAttachment>)> = recorded
+            .iter()
+            .map(|c| (c.input_prompt.clone(), c.attachments.clone()))
+            .collect();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "");
+        assert_eq!(seen[0].1, vec![second_att]);
+        assert!(seen[1].0.ends_with("old message"));
+        assert!(seen[1].1.is_empty());
         Ok(())
     }
 
