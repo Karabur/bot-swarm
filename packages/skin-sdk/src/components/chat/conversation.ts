@@ -7,6 +7,17 @@ import {
 
 export type ChatMode = "dm" | "group";
 
+/**
+ * `sender_id` of the system message that opens a session started by `/new` (host
+ * `SESSION_DIVIDER_SENDER_ID`). The transcript shows it as a divider.
+ */
+export const SESSION_DIVIDER_SENDER_ID = "session_divider";
+
+/** `true` for the "New session started" divider of a session that `/new` started. */
+export function isSessionDivider(message: ChatMessage): boolean {
+  return message.sender_kind === "system" && message.sender_id === SESSION_DIVIDER_SENDER_ID;
+}
+
 /** How a message sent while the Bot is working is delivered. */
 export type ChatDelivery = "queue" | "steer";
 
@@ -140,6 +151,8 @@ export type Conversations = Readonly<Record<string, Conversation>>;
 
 export type ConversationAction = { key: string } & (
   | { type: "sessionSet"; sessionId: SessionId }
+  /** `/new`: the conversation continues in a new, empty session; its history loads again. */
+  | { type: "sessionStarted"; sessionId: SessionId }
   | {
       type: "historyLoaded";
       stamp: string;
@@ -180,6 +193,15 @@ function reduceConversation(conv: Conversation, action: ConversationAction): Con
   switch (action.type) {
     case "sessionSet":
       return conv.sessionId === action.sessionId ? conv : { ...conv, sessionId: action.sessionId };
+
+    case "sessionStarted":
+      // The old session's messages and streamed turns go; the history of the new session
+      // (its "New session started" divider) loads because the revision changes.
+      return {
+        ...EMPTY_CONVERSATION,
+        sessionId: action.sessionId,
+        historyRevision: conv.historyRevision + 1,
+      };
 
     case "historyLoaded": {
       const hiddenTurnIds = new Set([...conv.hiddenTurnIds, ...action.finishedTurnIds]);

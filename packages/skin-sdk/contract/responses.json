@@ -163,6 +163,21 @@
       "mime": "image/png",
       "size": 8
     },
+    "chat_command_run": {
+      "ended_session_id": "sess_contract_1",
+      "kind": "new_session",
+      "reused": false,
+      "session_id": "sess_new_1"
+    },
+    "chat_commands_list": [
+      {
+        "args_hint": "<title>",
+        "badge": "Bot Swarm",
+        "description": "End this session and start a new one in this chat",
+        "name": "new",
+        "takes_args": false
+      }
+    ],
     "chat_history": {
       "messages": [
         {

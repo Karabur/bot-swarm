@@ -17,7 +17,7 @@
 4. **[Highlights](./docs/highlights.md)**
    The benefits and design decisions worth talking about (zero-trust security, Bots with their own identity, bring your own agent, approved self-evolution, skins, local-first federation), each with a link to the details and an honest-limits list.
 5. **[Complete v1 Implementation Plan](./docs/plan/README.md)**
-   Dependency-ordered implementation plan in 10 phase files (`53` tasks in phases 1–9, plus `RES-4` and `T10.0`–`T10.9` in phase 10, across [`docs/plan/`](./docs/plan/)) with locked Cargo/JS workspace conventions, SQLite schemas, IPC/MCP contracts, security invariants, and per-task verification commands engineered for execution by smaller coding models. It has a status for each task.
+   Dependency-ordered implementation plan in 10 phase files (`55` tasks in phases 1–9, plus `RES-4` and `T10.0`–`T10.9` in phase 10, across [`docs/plan/`](./docs/plan/)) with locked Cargo/JS workspace conventions, SQLite schemas, IPC/MCP contracts, security invariants, and per-task verification commands engineered for execution by smaller coding models. It has a status for each task.
 
 ## Build and run (macOS)
 
@@ -135,6 +135,18 @@ How the Bot sees the images:
 The transcript shows the images; click one to see it full size. They are stored in `~/.bot-swarm/attachments/<session>/` and deleted when the messages that use them are deleted.
 
 Not in this version: drag and drop of image files, images in group chat, with **Steer**, in a background Task (⌘Enter), and in the mobile app. Images are not sent to paired nodes. The secret scrubber does not look inside images: do not attach a picture of a secret.
+
+## Slash commands in chat
+
+In the direct chat with a Bot, type `/` at the start of the message box. A popup above the box lists the commands; type to filter them by name or description. **↑**/**↓** choose, **Tab** completes the name, **Enter** (or a click) runs the command, **Esc** closes the popup and keeps your text. Hover a command to read its whole description.
+
+A message that starts with a known command runs the command; it is not sent to the Bot. Text that starts with any other `/word` is sent to the Bot as a normal message.
+
+| Command | What it does |
+| --- | --- |
+| `/new` | Ends this session and starts a new one in the same chat. The Bot starts a fresh conversation: it does not see the earlier messages (its own memory and the project notes stay). A reply that is running is cancelled. Tasks the Bot started before keep running and report back in the new session. Open access requests of the old session expire. The draft, and images in it, are cleared. `/new` again right away keeps the new, empty session. |
+
+Group chat has no commands yet.
 
 ## Sandbox and permissions
 

@@ -183,6 +183,54 @@ export interface ChatHistoryResult {
   messages: ChatMessage[];
 }
 
+/** Where a chat pane runs slash commands: a Bot's direct chat or a group chat. */
+export type ChatCommandContext = "direct" | "group";
+
+/** Arguments of `chat_commands_list`. */
+export interface ChatCommandsListArgs {
+  bot_id?: BotId | null;
+  project_id?: ProjectId | null;
+  session_id?: SessionId | null;
+  context: ChatCommandContext;
+}
+
+/** One slash command, as the `/` popup lists it (host `ChatCommandSpec`). */
+export interface ChatCommandSpec {
+  /** The name without the slash (`new`). */
+  name: string;
+  /** One line for the popup; the tooltip shows all of it. */
+  description: string;
+  /** What to type after the name (`<title>`), when the command takes arguments. */
+  args_hint?: string | null;
+  /** A short label for where the command comes from (a plugin's name). */
+  badge?: string | null;
+  /** `true` when the command reads text after its name. */
+  takes_args: boolean;
+}
+
+/** Arguments of `chat_command_run`. */
+export interface ChatCommandRunArgs {
+  /** The command name, without the slash. */
+  name: string;
+  /** The text after the name. */
+  args?: string | null;
+  bot_id?: BotId | null;
+  project_id?: ProjectId | null;
+  /** The session the pane shows. */
+  session_id?: SessionId | null;
+}
+
+/** What a slash command did (host `ChatCommandResult`), for the pane to act on. */
+export type ChatCommandResult = {
+  /** `/new`: the chat continues in `session_id`. */
+  kind: "new_session";
+  session_id: SessionId;
+  /** The session that ended, if the chat had one. */
+  ended_session_id?: SessionId | null;
+  /** `true` when the current session was blank and is kept. */
+  reused?: boolean;
+};
+
 export interface GroupChatHistoryArgs {
   channel_id: string;
   project_id?: ProjectId | null;
@@ -339,6 +387,16 @@ export class SkinSdkClient {
   /** An image attached to a message of a direct chat session, as a `data:` URL. */
   chat_attachment_get(args: ChatAttachmentGetArgs): Promise<ChatAttachmentData> {
     return this.transport.invoke<ChatAttachmentData>("chat_attachment_get", { ...args });
+  }
+
+  /** The slash commands of a chat (`/new`, …). A group chat has none yet. */
+  chat_commands_list(args: ChatCommandsListArgs): Promise<ChatCommandSpec[]> {
+    return this.transport.invoke<ChatCommandSpec[]>("chat_commands_list", { ...args });
+  }
+
+  /** Runs a slash command in a Bot's direct chat; the message is not sent to the Bot. */
+  chat_command_run(args: ChatCommandRunArgs): Promise<ChatCommandResult> {
+    return this.transport.invoke<ChatCommandResult>("chat_command_run", { ...args });
   }
 
   /** Stored messages of a group chat channel, including the woken Bots' answers. */

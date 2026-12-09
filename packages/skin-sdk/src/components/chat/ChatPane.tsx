@@ -21,7 +21,9 @@ import { Composer } from "./Composer.js";
 import { groupChannelId, type ChatDelivery, type ChatMode, type ChatTarget } from "./conversation.js";
 import { MessageList } from "./MessageList.js";
 import { ModelPicker } from "./ModelPicker.js";
+import { parseSlashCommand } from "./slash-commands.js";
 import { useChatActions } from "./useChatActions.js";
+import { useChatCommands } from "./useChatCommands.js";
 import { useConversation } from "./useConversation.js";
 import { useFollowLatest } from "./useFollowLatest.js";
 
@@ -51,7 +53,9 @@ export interface ChatPaneProps {
 
 /**
  * A full-height conversation with a Bot, or with all Bots of a Project in a group chat.
- * Enter sends the draft; ⌘Enter runs it as a background Task.
+ * Enter sends the draft; ⌘Enter runs it as a background Task. A draft whose first word is a
+ * slash command of the host (`/new`) runs that command instead of being sent; `/` opens a
+ * popup of the commands.
  */
 export function ChatPane(props: ChatPaneProps): ReactNode {
   const { mode = "dm", botId } = props;
@@ -84,6 +88,8 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
   imagesRef.current = images;
   const paneRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const commands = useChatCommands(mode, dmBotId, projectId, conversation.sessionId);
+  const commandRunning = useRef(false);
 
   useEffect(() => inputRef.current?.focus(), [chat.key]);
   // The thumbnails' object URLs go with the pane.
@@ -131,8 +137,40 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
     }
   }
 
+  /** Drops the draft's images (a command that starts a new session takes them with it). */
+  function clearImages(): void {
+    imagesRef.current.forEach((image) => revokeObjectUrl(image.url));
+    setImages([]);
+    imageNumber.current = 0;
+    setImageError(null);
+  }
+
+  /**
+   * Runs slash command `name` with `args`. It never reaches the Bot. On success the draft is
+   * cleared and its images are dropped (`/new` starts a clean conversation); on failure the
+   * draft stays and the host's error shows.
+   */
+  function runCommand(name: string, args: string): void {
+    if (commandRunning.current) return;
+    commandRunning.current = true;
+    const ranFrom = chat.key;
+    scroll.follow();
+    void actions.runCommand(name, args).then((ok) => {
+      commandRunning.current = false;
+      if (!ok || !chat.isOpen(ranFrom)) return;
+      setDraft("");
+      clearImages();
+      inputRef.current?.focus();
+    });
+  }
+
   /** Sends `body` with the draft's images (`withImages`, the composer) or text only. */
   function submit(body: string, withImages = true): void {
+    const command = parseSlashCommand(body, commands);
+    if (command) {
+      runCommand(command.command.name, command.args);
+      return;
+    }
     // A group chat takes no images (they stay in the direct chat's draft).
     const attached = withImages && !group ? images : [];
     if ((!body && attached.length === 0) || conversation.sending) return;
@@ -244,6 +282,8 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
           onAddImages={group ? undefined : addImages}
           onRemoveImage={removeImage}
           imageError={imageError}
+          commands={commands}
+          onRunCommand={runCommand}
           error={conversation.error}
           historyError={conversation.historyError}
           modelPicker={<ModelPicker botId={dmBotId} projectId={projectId} containerRef={paneRef} />}

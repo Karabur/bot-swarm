@@ -34,6 +34,11 @@ export interface ChatActions {
   send: (body: string, options?: SendOptions) => Promise<boolean>;
   /** Starts a background Task with `brief` as its prompt, in its own worktree. */
   spawnTask: (brief: string, options: TaskOptions) => Promise<void>;
+  /**
+   * Runs slash command `name` with `args` in the direct chat (it is not sent to the Bot) and
+   * applies its result. Resolves to `false` when the host refused it; the error shows.
+   */
+  runCommand: (name: string, args: string) => Promise<boolean>;
 }
 
 /** Makes optimistic message ids unique within one millisecond. */
@@ -117,5 +122,25 @@ export function useChatActions(
     }
   }
 
-  return { send, spawnTask };
+  async function runCommand(name: string, args: string): Promise<boolean> {
+    dispatch({ type: "errorSet", key, error: null });
+    try {
+      const res = await client.chat_command_run({
+        name,
+        args,
+        bot_id: targetBotId(world, target) ?? "bot_main",
+        project_id,
+        session_id: conversation.sessionId ?? null,
+      });
+      if (res?.kind === "new_session") {
+        dispatch({ type: "sessionStarted", key, sessionId: res.session_id });
+      }
+      return true;
+    } catch (err) {
+      dispatch({ type: "errorSet", key, error: errorMessage(err) });
+      return false;
+    }
+  }
+
+  return { send, spawnTask, runCommand };
 }

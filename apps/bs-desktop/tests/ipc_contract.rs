@@ -389,6 +389,24 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
         })?,
     );
     r.insert(
+        "chat_commands_list",
+        wire(vec![bs_desktop::chat_commands::ChatCommandSpec {
+            name: "new".to_owned(),
+            description: "End this session and start a new one in this chat".to_owned(),
+            args_hint: Some("<title>".to_owned()),
+            badge: Some("Bot Swarm".to_owned()),
+            takes_args: false,
+        }])?,
+    );
+    r.insert(
+        "chat_command_run",
+        wire(bs_desktop::chat_commands::ChatCommandResult::NewSession {
+            session_id: SessionId::new("sess_new_1"),
+            ended_session_id: Some(sid()),
+            reused: false,
+        })?,
+    );
+    r.insert(
         "group_chat_history",
         wire(vec![ChatHistoryMessage {
             mentions: vec!["reviewer".to_owned()],

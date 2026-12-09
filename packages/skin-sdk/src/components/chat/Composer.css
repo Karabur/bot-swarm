@@ -204,3 +204,66 @@
 .bs-composer-thumb-remove:hover {
   background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.35);
 }
+/* The `/` command popup: above the composer box, as wide as it; about ten rows, then it scrolls. */
+.bs-composer-wrap {
+  position: relative;
+}
+.bs-slash-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 20;
+  max-height: 312px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 12px;
+  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.13));
+  background: var(--bs-surface, #1a1e28);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+.bs-slash-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 30px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.bs-slash-row[aria-selected="true"] {
+  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.14);
+}
+.bs-slash-name {
+  flex-shrink: 0;
+  font-family: var(--bs-font-mono, monospace);
+  color: var(--bs-text-muted, #8b95a7);
+}
+.bs-slash-hit {
+  color: var(--bs-text, #eceff4);
+  font-weight: 600;
+}
+.bs-slash-args {
+  flex-shrink: 0;
+  font-family: var(--bs-font-mono, monospace);
+  color: var(--bs-text-muted, #8b95a7);
+  opacity: 0.8;
+}
+.bs-slash-desc {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--bs-text-muted, #8b95a7);
+}
+.bs-slash-badge {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.13));
+  color: var(--bs-text-muted, #8b95a7);
+  font-size: 11px;
+}

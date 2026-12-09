@@ -253,6 +253,54 @@
       "file": "ipc_commands.rs",
       "returns": "Result<ChatAttachmentData>"
     },
+    "chat_command_run": {
+      "args": {
+        "args": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "bot_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "name": {
+          "optional": false,
+          "type": "String"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "session_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "chat_commands.rs",
+      "returns": "Result<ChatCommandResult>"
+    },
+    "chat_commands_list": {
+      "args": {
+        "bot_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "context": {
+          "optional": false,
+          "type": "String"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "session_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "chat_commands.rs",
+      "returns": "Result<Vec<ChatCommandSpec>>"
+    },
     "chat_history": {
       "args": {
         "bot_id": {

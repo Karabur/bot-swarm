@@ -3,7 +3,7 @@ import type { ChatMessage, SessionId, TaskCallbackEvent } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import { Markdown } from "../../ui/Markdown.js";
 import { StatusDot } from "../../ui/StatusDot.js";
-import type { ChatDelivery, ChatMode } from "./conversation.js";
+import { isSessionDivider, type ChatDelivery, type ChatMode } from "./conversation.js";
 import { MessageAttachments } from "./MessageAttachments.js";
 
 export interface MessageProps {
@@ -29,6 +29,19 @@ const MessageBody = memo(function MessageBody({ text }: { text: string }): React
 /** One message of the transcript. Its right-click menu has "Spin off as Task" and "Copy text". */
 export function Message(props: MessageProps): ReactNode {
   const { message, delivery } = props;
+  if (isSessionDivider(message)) {
+    return (
+      <div
+        className="bs-msg-divider"
+        role="separator"
+        data-msg-id={message.msg_id}
+        data-sender-kind={message.sender_kind}
+        data-testid="session-divider"
+      >
+        <span>{message.body}</span>
+      </div>
+    );
+  }
   const menuable = !message.failed && !message.task_callback && !!message.body.trim();
   const showAuthor = !(props.mode === "dm" && message.sender_kind === "bot");
 

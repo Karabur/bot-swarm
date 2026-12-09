@@ -30,6 +30,8 @@ import type {
   CatalogLaunchResult,
   CatalogWithItems,
   ChatAttachmentData,
+  ChatCommandResult,
+  ChatCommandSpec,
   ChatHistoryResult,
   ChatMessage,
   ChatSendResult,
@@ -121,6 +123,12 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   ],
   chat_attachment_get: [{ session_id: "sess_1", attachment_id: "att_01jz0000000000000000000000" }],
   chat_history: [{ bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", limit: 50 }],
+  chat_commands_list: [
+    { bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", context: "direct" },
+  ],
+  chat_command_run: [
+    { name: "new", args: "", bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1" },
+  ],
   group_chat_history: [{ channel_id: "workspace", project_id: "proj_a", limit: 50 }],
   group_chat_post: [
     { channel_id: "workspace", project_id: "proj_a", body: "hi", reply_to_msg_id: "msg_0" },
@@ -440,6 +448,24 @@ const RESULT_SPECS: Record<
     nested: { messages: { spec: CHAT_MESSAGE_SPEC, many: true } },
   },
   group_chat_history: { many: true, spec: CHAT_MESSAGE_SPEC },
+  chat_commands_list: {
+    many: true,
+    spec: {
+      name: "required",
+      description: "required",
+      args_hint: "optional",
+      badge: "optional",
+      takes_args: "required",
+    } satisfies Spec<ChatCommandSpec>,
+  },
+  chat_command_run: {
+    spec: {
+      kind: "required",
+      session_id: "required",
+      ended_session_id: "optional",
+      reused: "optional",
+    } satisfies Spec<ChatCommandResult>,
+  },
   chat_attachment_get: {
     spec: { mime: "required", data_url: "required", size: "required" } satisfies Spec<ChatAttachmentData>,
   },

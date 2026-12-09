@@ -1,17 +1,22 @@
 import {
+  useId,
   useLayoutEffect,
   useRef,
+  useState,
   type ClipboardEvent,
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
 } from "react";
+import type { ChatCommandSpec } from "../../ipc.js";
 import { useWorld } from "../../sdk-context.js";
 import type { ProjectId, WorldBot } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import { imageFilesOf, insertAtSelection, type DraftImage } from "./attachments.js";
 import "./Composer.css";
 import type { ChatDelivery, ChatMode } from "./conversation.js";
+import { completedDraft, rankCommands, slashQuery } from "./slash-commands.js";
+import { SlashCommandMenu, slashOptionId } from "./SlashCommandMenu.js";
 
 export interface ComposerProps {
   mode: ChatMode;
@@ -39,6 +44,13 @@ export interface ComposerProps {
   onRemoveImage?: (key: string) => void;
   /** Why an image was not attached or cannot be sent. */
   imageError?: string | null;
+  /**
+   * The slash commands of this chat. While the draft starts with `/` and the caret is in its
+   * first word, a popup lists the ones that match. None: no popup.
+   */
+  commands?: ChatCommandSpec[];
+  /** Runs a command chosen in the popup, with the text after its name. */
+  onRunCommand?: (name: string, args: string) => void;
 }
 
 const MENTION_AT_END = /(^|\s)@([a-zA-Z0-9_-]*)$/;
@@ -71,15 +83,37 @@ function insertMention(draft: string, bot: WorldBot): string {
   return `${draft}${separator}${mention}`;
 }
 
-/** The message box at the bottom of the chat pane, with `@bot` autocomplete and its buttons. */
+/**
+ * The message box at the bottom of the chat pane, with `@bot` autocomplete, the `/` command
+ * popup and its buttons.
+ */
 export function Composer(props: ComposerProps): ReactNode {
   const { mode, recipient, draft, inputRef, steerable, delivery } = props;
   const bots = useWorld().getBots(props.projectId);
   const steering = steerable && delivery === "steer";
-  const matches = mentionSuggestions(bots, draft);
+  const mentions = mentionSuggestions(bots, draft);
   const images = props.images ?? [];
   // Where the caret goes after the `[image N]` tokens are inserted.
   const pendingCaret = useRef<number | null>(null);
+
+  // The `/` command popup. It follows the caret and the focus; Esc hides it for the text
+  // typed so far, and the highlighted row starts at the top for each new text.
+  const menuId = useId();
+  const [caret, setCaret] = useState(0);
+  const [blurred, setBlurred] = useState(false);
+  const [dismissedQuery, setDismissedQuery] = useState<string | null>(null);
+  const [highlight, setHighlight] = useState<{ query: string; index: number }>({
+    query: "",
+    index: 0,
+  });
+  const commands = props.commands ?? [];
+  const query = commands.length > 0 ? slashQuery(draft, caret) : null;
+  const commandMatches = query === null ? [] : rankCommands(commands, query);
+  const menuOpen = commandMatches.length > 0 && !blurred && dismissedQuery !== query;
+  const active =
+    menuOpen && highlight.query === query
+      ? Math.min(highlight.index, commandMatches.length - 1)
+      : 0;
 
   useLayoutEffect(() => {
     const input = inputRef.current;
@@ -102,6 +136,7 @@ export function Composer(props: ComposerProps): ReactNode {
     const tokens = labels.map((label) => `[${label}]`).join(" ");
     const next = insertAtSelection(draft, start, end, tokens);
     pendingCaret.current = next.caret;
+    setCaret(next.caret);
     props.onDraftChange(next.text);
     input?.focus();
   }
@@ -121,7 +156,76 @@ export function Composer(props: ComposerProps): ReactNode {
     inputRef.current?.focus();
   }
 
+  function onDraftInput(value: string, at: number | null): void {
+    const nextCaret = at ?? value.length;
+    setCaret(nextCaret);
+    setBlurred(false);
+    // A new `/` opens the popup again after Esc.
+    if (slashQuery(value, nextCaret) === null) setDismissedQuery(null);
+    props.onDraftChange(value);
+  }
+
+  /** Puts `value` in the draft with the caret at its end. */
+  function replaceDraft(value: string): void {
+    pendingCaret.current = value.length;
+    setCaret(value.length);
+    props.onDraftChange(value);
+  }
+
+  /** Enter or a click on row `index`: runs the command, or completes it when it needs text. */
+  function chooseCommand(index: number): void {
+    const match = commandMatches[index];
+    if (!match) return;
+    const { command } = match;
+    const firstWordEnd = draft.search(/\s/);
+    const rest = firstWordEnd < 0 ? "" : draft.slice(firstWordEnd).trim();
+    if (command.takes_args && !rest) {
+      replaceDraft(completedDraft(command, draft));
+      inputRef.current?.focus();
+      return;
+    }
+    props.onRunCommand?.(command.name, rest);
+  }
+
+  /** Keys of the open `/` popup. Returns `true` when the key was used. */
+  function onMenuKey(ev: KeyboardEvent<HTMLTextAreaElement>): boolean {
+    const count = commandMatches.length;
+    const move = (index: number): void => setHighlight({ query: query ?? "", index });
+    const plain = !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey;
+    switch (ev.key) {
+      case "ArrowDown":
+        move((active + 1) % count);
+        return true;
+      case "ArrowUp":
+        move((active - 1 + count) % count);
+        return true;
+      case "Tab": {
+        if (!plain) return false;
+        const match = commandMatches[active];
+        if (match) replaceDraft(completedDraft(match.command, draft));
+        return true;
+      }
+      case "Enter":
+        // ⌘Enter keeps its meaning (a background Task), Shift+Enter a new line.
+        if (!plain) return false;
+        chooseCommand(active);
+        return true;
+      case "Escape":
+        setDismissedQuery(query);
+        return true;
+      default:
+        return false;
+    }
+  }
+
   function onKeyDown(ev: KeyboardEvent<HTMLTextAreaElement>): void {
+    if (ev.nativeEvent.isComposing) return;
+    if (menuOpen && onMenuKey(ev)) {
+      ev.preventDefault();
+      // Esc closes the popup only, not a drawer or dialog around the pane.
+      ev.stopPropagation();
+      return;
+    }
     if (ev.key !== "Enter") return;
     if (ev.metaKey || ev.ctrlKey) {
       ev.preventDefault();
@@ -182,9 +286,18 @@ export function Composer(props: ComposerProps): ReactNode {
   return (
     <div className="bs-composer-dock">
       <div className="bs-composer-wrap">
-        {matches.length > 0 && (
+        {menuOpen && (
+          <SlashCommandMenu
+            id={menuId}
+            matches={commandMatches}
+            active={active}
+            onHover={(index) => setHighlight({ query: query ?? "", index })}
+            onChoose={chooseCommand}
+          />
+        )}
+        {mentions.length > 0 && (
           <div className="bs-autocomplete" data-testid="mention-autocomplete">
-            {matches.map((bot) => (
+            {mentions.map((bot) => (
               <button
                 key={bot.id}
                 type="button"
@@ -239,7 +352,17 @@ export function Composer(props: ComposerProps): ReactNode {
             placeholder={placeholder}
             data-field="chat-input"
             value={draft}
-            onChange={(ev) => props.onDraftChange(ev.target.value)}
+            aria-autocomplete={commands.length > 0 ? "list" : undefined}
+            aria-controls={menuOpen ? menuId : undefined}
+            aria-activedescendant={menuOpen ? slashOptionId(menuId, active) : undefined}
+            onChange={(ev) => onDraftInput(ev.target.value, ev.target.selectionStart)}
+            onSelect={(ev) => {
+              // React reports a key's selection after its keydown handler ran; a caret that
+              // the composer is about to move (a completion) wins over that old one.
+              if (pendingCaret.current === null) setCaret(ev.currentTarget.selectionStart ?? 0);
+            }}
+            onFocus={() => setBlurred(false)}
+            onBlur={() => setBlurred(true)}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
           />

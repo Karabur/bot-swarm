@@ -48,7 +48,9 @@ pub use restart_notice::{
     RESTART_NOTICE_MARKER, RESTART_NOTICE_SESSION_EVENT,
 };
 pub use scheduler::{
-    task_callback_prompt, BOT_SWARM_NOTICE_SESSION_EVENT, TASK_CALLBACK_EVENT_ROLE,
+    task_callback_prompt, NewDirectChat, BOT_SWARM_NOTICE_SESSION_EVENT,
+    CHAT_SESSION_ENDED_EVENT_ROLE, CHAT_SESSION_STARTED_EVENT_ROLE, NEW_SESSION_STARTED_TEXT,
+    TASK_CALLBACK_EVENT_ROLE,
 };
 pub use scheduler::{
     BackgroundSessionRequest, BoxFuture, CancellationToken, ChatTurnOrigin, PendingGroupWake,

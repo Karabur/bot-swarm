@@ -549,6 +549,64 @@ async fn harness_events_stream_as_world_deltas_and_resume_next_turn() -> Result<
     Ok(())
 }
 
+/// The agent CLI session id is kept per Bot Swarm session: after `/new`, the first turn of
+/// the new session starts a fresh CLI conversation (no `--resume`), and the ended session is not
+/// resumed from the new one.
+#[tokio::test]
+async fn a_session_from_new_starts_a_fresh_cli_conversation() -> Result<()> {
+    let runner = streaming_runner();
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let bot = BotId::new(BOT);
+    let old = env
+        .scheduler
+        .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
+        .await?
+        .session_id;
+    let first = env.scheduler.run_chat_turn(&old, "hi".to_owned()).await?;
+    assert_eq!(
+        first.final_state,
+        SessionState::Completed,
+        "{}",
+        first.output_text
+    );
+    env.scheduler
+        .run_chat_turn(&old, "again".to_owned())
+        .await?;
+    assert_eq!(
+        runner.requests()[1].external_session_id.as_deref(),
+        Some("ext_123"),
+        "the same session resumes its CLI conversation"
+    );
+
+    let new = env
+        .scheduler
+        .start_new_direct_chat(None, bot, "Chat".to_owned())
+        .await?;
+    assert_eq!(new.ended_session_id.as_ref(), Some(&old));
+    let fresh = env
+        .scheduler
+        .run_chat_turn(&new.session_id, "fresh".to_owned())
+        .await?;
+    assert_eq!(
+        fresh.final_state,
+        SessionState::Completed,
+        "{}",
+        fresh.output_text
+    );
+    let requests = runner.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2].external_session_id, None,
+        "no --resume after /new"
+    );
+    assert_eq!(requests[2].principal.session_id, new.session_id);
+    Ok(())
+}
+
 /// The user deny list and the CLI run mode are read from `state.db` for every CLI turn.
 #[tokio::test]
 async fn user_deny_list_and_cli_mode_apply_to_every_cli_turn() -> Result<()> {

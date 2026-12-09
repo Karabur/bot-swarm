@@ -949,8 +949,13 @@ fn keep_last<T>(mut items: Vec<T>, limit: usize) -> Vec<T> {
     items
 }
 
+/// `sender_id` of the system message that opens a session started by `/new`. The Skin SDK
+/// shows it as a divider ("New session started").
+pub const SESSION_DIVIDER_SENDER_ID: &str = "session_divider";
+
 /// Turns stored `session_events` of a chat session into transcript messages: user messages,
-/// assistant answers (failed or cancelled turns as system notes) and task callbacks.
+/// assistant answers (failed or cancelled turns as system notes), task callbacks, and the
+/// divider of a session that `/new` started.
 fn chat_messages_from_events(
     record: &SessionRecord,
     events: Vec<bs_storage::SessionEventRecord>,
@@ -1027,6 +1032,18 @@ fn chat_messages_from_events(
                     });
                 }
             }
+            // `/new` started this session: the transcript shows a divider.
+            bs_core::CHAT_SESSION_STARTED_EVENT_ROLE => out.push(ChatHistoryMessage {
+                msg_id,
+                sender_kind: "system".to_owned(),
+                sender_id: SESSION_DIVIDER_SENDER_ID.to_owned(),
+                sender_name: Some("Bot Swarm".to_owned()),
+                body: text_of(&ev.payload),
+                created_at_ms: ev.created_at_ms,
+                mentions: Vec::new(),
+                task_callback: None,
+                attachments: Vec::new(),
+            }),
             _ => {}
         }
     }
@@ -1036,9 +1053,10 @@ fn chat_messages_from_events(
 /// Stored transcript of a Bot's direct chat (review-3 U5).
 ///
 /// With `session_id`, reads that session after the same Bot/Project check as
-/// `chat_send_message`. Without it, picks the Bot's most recently used direct chat session in
-/// exactly that Project (group chat sessions are not direct chats), so a restarted app
-/// continues the conversation. Returns the last `limit` messages, oldest first.
+/// `chat_send_message`. Without it, picks the Bot's current direct chat session in exactly
+/// that Project: the most recently used one that `/new` has not ended (group chat sessions are
+/// not direct chats), so a restarted app continues the conversation. Returns the last `limit`
+/// messages, oldest first.
 pub async fn chat_history_impl(
     state: &DesktopHostState,
     bot_id: Option<String>,
@@ -1066,18 +1084,9 @@ pub async fn chat_history_impl(
                 ));
             };
             state
-                .db
-                .sessions()
-                .list_sessions(parsed_proj.as_ref(), Some(bot))
+                .scheduler
+                .current_direct_chat(parsed_proj.as_ref(), bot)
                 .await?
-                .into_iter()
-                .filter(|s| {
-                    s.kind == SessionKind::Chat
-                        && s.channel_key.is_none()
-                        && s.project_id == parsed_proj
-                        && s.bot_id.as_ref() == Some(bot)
-                })
-                .max_by_key(|s| (s.updated_at_ms, s.created_at_ms))
         }
     };
     let Some(record) = record else {
@@ -1093,7 +1102,12 @@ pub async fn chat_history_impl(
         .sessions()
         .list_session_events_tail(
             &record.session_id,
-            &["user", "assistant", bs_core::TASK_CALLBACK_EVENT_ROLE],
+            &[
+                "user",
+                "assistant",
+                bs_core::TASK_CALLBACK_EVENT_ROLE,
+                bs_core::CHAT_SESSION_STARTED_EVENT_ROLE,
+            ],
             history_limit(limit),
         )
         .await?;
