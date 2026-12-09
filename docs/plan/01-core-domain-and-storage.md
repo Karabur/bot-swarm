@@ -57,7 +57,7 @@
      - `SessionState`: `Queued | Thinking | Acting | WaitingInput | Completed | Failed | Cancelled`.
      - `BotState`: `Idle | Working | NeedsInput | Error | Paused | PendingConfigTrust`.
      - `ActivityKind`: `Idle | Thinking | Reading | Editing | RunningCli | Testing | Committing | Chatting | WaitingHuman`.
-     - `WorldNode`, `WorldProject`, `WorldBot`, `WorldSession` (includes `kind: SessionKind`, `bot_id: Option<BotId>`, `origin_session_id: Option<SessionId>`, `worktree_branch: Option<String>`, `progress: Option<f32>`, `complexity: Option<u8>`, `dag_steps: Vec<DagStepView>`), `WorldSubagent` (includes `parent_subagent_id: Option<SubagentId>`), `FlowEdge` (`id`, `timestamp_ms`, `from_id`, `to_id`, `kind`, `summary`).
+     - `WorldNode`, `WorldProject`, `WorldBot`, `WorldSession` (includes `kind: SessionKind`, `bot_id: Option<BotId>`, `origin_session_id: Option<SessionId>`, `worktree_branch: Option<String>`, `harness: Option<String>` (provider id of the agent that runs it: `claude`, `codex`, `agy`, `api:<provider>`), `progress: Option<f32>`, `complexity: Option<u8>`, `dag_steps: Vec<DagStepView>`), `WorldSubagent` (includes `parent_subagent_id: Option<SubagentId>`), `FlowEdge` (`id`, `timestamp_ms`, `from_id`, `to_id`, `kind`, `summary`).
      - `WorldSnapshot` + `WorldDelta` (`EntityUpserted`, `EntityRemoved`, `FlowEmitted`, `ApprovalRequested`, `ApprovalResolved`).
 - **Verification:**
   - Write round-trip TOML/JSON unit tests in `crates/bs-proto` parsing the exact `bot.toml` and `project.toml` examples from `docs/architecture.md` Section 2.3 and testing `HlcClock` monotonicity across clock skews.

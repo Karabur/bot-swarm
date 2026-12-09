@@ -8,6 +8,7 @@ import type {
   SessionState,
   WorldSession,
 } from "../../types.js";
+import { ProviderLogo } from "../../ui/Icon.js";
 import { StatusDot } from "../../ui/StatusDot.js";
 import { errorMessage } from "../../utils/errors.js";
 import "./ActiveSessionsRail.css";
@@ -37,6 +38,19 @@ const ACTION_LABEL: Record<RailAction, string> = { stop: "Stop", merge: "Merge" 
 
 function isFinished(state: SessionState): boolean {
   return state === "completed" || state === "failed" || state === "cancelled";
+}
+
+/** The state as words: `waiting_input` reads "waiting input". */
+function stateText(state: SessionState): string {
+  return state.replace(/_/g, " ");
+}
+
+const CLI_LABEL: Record<string, string> = { claude: "Claude", codex: "Codex", agy: "Antigravity" };
+
+/** `Claude` for `claude`, and `anthropic API` for `api:anthropic`. */
+function agentLabel(providerId: string): string {
+  if (providerId.startsWith("api:")) return `${providerId.slice(4)} API`;
+  return CLI_LABEL[providerId] ?? providerId;
 }
 
 function percent(fraction: number): number {
@@ -153,8 +167,8 @@ function SessionCard(props: {
     >
       <div className="bs-session-top">
         <button type="button" className="bs-session-select bs-session-title" aria-pressed={selected}>
-          <StatusDot state={session.state} />
-          <span>{session.title}</span>
+          <SessionAgent session={session} />
+          <span className="bs-session-name">{session.title}</span>
         </button>
         <div className="bs-row">
           {!isFinished(session.state) ? (
@@ -171,14 +185,11 @@ function SessionCard(props: {
           )}
         </div>
       </div>
-      <div className="bs-session-meta" data-testid="session-meta">
-        <span>
-          {session.state === "completed"
-            ? session.kind
-            : `${session.kind} · ${session.state.replace(/_/g, " ")}`}
-        </span>
-        {branch && <span>{branch}</span>}
-      </div>
+      {session.state !== "completed" && (
+        <div className="bs-session-meta" data-testid="session-meta">
+          {stateText(session.state)}
+        </div>
+      )}
       {result && (
         <div className="bs-rail-result" role="status" data-testid="rail-result" data-ok={result.ok}>
           {result.text}
@@ -190,6 +201,21 @@ function SessionCard(props: {
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * The logo of the agent that runs the session, tinted by its state (dimmed when cancelled, red
+ * when failed). The state is in its title and label. Without a known agent: the state dot.
+ */
+function SessionAgent({ session }: { session: WorldSession }): ReactNode {
+  const harness = session.harness;
+  if (!harness) return <StatusDot state={session.state} />;
+  const label = `${agentLabel(harness)} · ${stateText(session.state)}`;
+  return (
+    <span className="bs-session-agent" data-state={session.state} role="img" aria-label={label} title={label}>
+      <ProviderLogo providerId={harness} className="bs-session-agent-logo" />
+    </span>
   );
 }
 

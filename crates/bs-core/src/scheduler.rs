@@ -3303,6 +3303,7 @@ fn session_record_to_world(
         state: rec.state,
         activity,
         worktree_branch: rec.worktree_branch.clone(),
+        harness: None,
         progress: None,
         complexity: None,
         dag_steps: Vec::new(),

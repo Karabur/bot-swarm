@@ -845,6 +845,7 @@ impl GroupChatRouter {
                     state: SessionState::WaitingInput,
                     activity: ActivityKind::WaitingHuman,
                     worktree_branch: sess.worktree_branch,
+                    harness: None,
                     progress: None,
                     complexity: None,
                     dag_steps: Vec::new(),

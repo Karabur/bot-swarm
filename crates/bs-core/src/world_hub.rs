@@ -2,10 +2,10 @@
 
 use crate::error::Result;
 use bs_proto::{
-    ActivityKind, BotId, BotState, ChangeReqId, DagStepView, FlowEdge, NodeId, ProjectId,
-    SessionId, SessionKind, SessionOutputChannel, SessionState, SubagentId, TokenUsage, WorldBot,
-    WorldDelta, WorldEntity, WorldEntityKind, WorldNode, WorldProject, WorldSession, WorldSnapshot,
-    WorldSubagent,
+    harness_provider_id, ActivityKind, BotId, BotState, ChangeReqId, DagStepView, FlowEdge, NodeId,
+    ProjectId, SessionId, SessionKind, SessionOutputChannel, SessionState, SubagentId, TokenUsage,
+    WorldBot, WorldDelta, WorldEntity, WorldEntityKind, WorldNode, WorldProject, WorldSession,
+    WorldSnapshot, WorldSubagent,
 };
 use bs_storage::{StorageDb, StoredTrustStatus};
 use chrono::Utc;
@@ -293,7 +293,12 @@ impl WorldHub {
         }
 
         guard.bots.clear();
+        // What each Bot runs now: the best guess for a session until its next turn starts.
+        let mut bot_harnesses: BTreeMap<ScopeKey, String> = BTreeMap::new();
         for rec in bots {
+            if let Some(provider) = harness_provider_id(&rec.manifest.harness) {
+                bot_harnesses.insert((rec.scope_project_id.clone(), rec.bot_id.clone()), provider);
+            }
             let base_state = if rec.trust_status != StoredTrustStatus::Trusted {
                 BotState::PendingConfigTrust
             } else if rec.paused {
@@ -323,6 +328,11 @@ impl WorldHub {
         for rec in live.into_iter().chain(terminal) {
             let activity = default_activity_for_session(rec.kind, rec.state);
             let terminal = rec.state.is_terminal();
+            let harness = rec
+                .bot_id
+                .as_ref()
+                .and_then(|bot_id| find_bot_key(&guard.bots, rec.project_id.as_ref(), bot_id))
+                .and_then(|key| bot_harnesses.get(&key).cloned());
             let sess = WorldSession {
                 id: rec.session_id.clone(),
                 kind: rec.kind,
@@ -334,6 +344,7 @@ impl WorldHub {
                 state: rec.state,
                 activity,
                 worktree_branch: rec.worktree_branch,
+                harness,
                 progress: None,
                 complexity: None,
                 dag_steps: Vec::new(),
@@ -496,6 +507,9 @@ impl WorldHub {
             }
             if session.token_usage.is_none() {
                 session.token_usage = existing.token_usage;
+            }
+            if session.harness.is_none() {
+                session.harness = existing.harness.clone();
             }
         }
         let bot_id = session.bot_id.clone();
@@ -688,6 +702,22 @@ impl WorldHub {
             total += usage;
             session.token_usage = Some(total);
             session.updated_at_ms = now_ms_u64();
+            true
+        })
+    }
+
+    /// Records the harness that runs the session's turn (a harness spec such as `cli:claude`
+    /// or `api:anthropic/<model>`), as a provider id, and broadcasts the session when it
+    /// changed. Returns `false` when the session is unknown.
+    pub fn set_session_harness(&self, session_id: &SessionId, harness: &str) -> bool {
+        let Some(provider) = harness_provider_id(harness) else {
+            return self.session(session_id).is_some();
+        };
+        self.modify_session(session_id, |session| {
+            if session.harness.as_deref() == Some(provider.as_str()) {
+                return false;
+            }
+            session.harness = Some(provider);
             true
         })
     }
@@ -1146,6 +1176,8 @@ mod tests {
         assert_eq!(accumulated.projects.len(), 1);
         assert_eq!(accumulated.bots.len(), 1);
         assert_eq!(accumulated.sessions.len(), 1);
+        // A hydrated session shows what its Bot runs.
+        assert_eq!(accumulated.sessions[0].harness.as_deref(), Some("claude"));
 
         // Run parallel session/subagent/flow mutations across tasks.
         let mut handles = Vec::new();
@@ -1169,6 +1201,7 @@ mod tests {
                     state: SessionState::Acting,
                     activity: ActivityKind::Editing,
                     worktree_branch: None,
+                    harness: None,
                     progress: Some(0.5),
                     complexity: Some(2),
                     dag_steps: Vec::new(),
@@ -1232,6 +1265,7 @@ mod tests {
             state: SessionState::Thinking,
             activity: ActivityKind::Reading,
             worktree_branch: None,
+            harness: None,
             progress: None,
             complexity: None,
             dag_steps: Vec::new(),
@@ -1275,6 +1309,7 @@ mod tests {
                 state,
                 activity: ActivityKind::Idle,
                 worktree_branch: None,
+                harness: None,
                 progress: None,
                 complexity: None,
                 dag_steps: Vec::new(),
@@ -1334,6 +1369,7 @@ mod tests {
             state,
             activity,
             worktree_branch: None,
+            harness: None,
             progress: None,
             complexity: None,
             dag_steps: Vec::new(),
@@ -1596,6 +1632,49 @@ mod tests {
         assert!(hub.session(&terminal[4]).is_none());
         assert!(hub.session(&terminal[5]).is_some());
         Ok(())
+    }
+
+    #[test]
+    fn session_harness_is_set_by_the_turn_and_kept_across_upserts() {
+        let hub = WorldHub::with_local_node_id(NodeId::new("node_local"));
+        let id = SessionId::new_ulid();
+        let session = |state| test_session(id.clone(), None, None, state, ActivityKind::Idle, 1);
+        assert!(!hub.set_session_harness(&id, "cli:claude"));
+
+        hub.upsert_session(session(SessionState::Queued));
+        let mut rx = hub.subscribe();
+        assert!(hub.set_session_harness(&id, "cli:codex"));
+        assert_eq!(
+            hub.session(&id).and_then(|s| s.harness).as_deref(),
+            Some("codex")
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorldDelta::EntityUpserted { entity: WorldEntity::Session(s) })
+                if s.harness.as_deref() == Some("codex")
+        ));
+
+        // The same harness again broadcasts nothing; an unknown spec changes nothing.
+        assert!(hub.set_session_harness(&id, "codex"));
+        assert!(hub.set_session_harness(&id, "cli:gemini"));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            hub.session(&id).and_then(|s| s.harness).as_deref(),
+            Some("codex")
+        );
+
+        // A state change from a session record (no harness) keeps the known harness.
+        hub.upsert_session(session(SessionState::Completed));
+        assert_eq!(
+            hub.session(&id).and_then(|s| s.harness).as_deref(),
+            Some("codex")
+        );
+
+        assert!(hub.set_session_harness(&id, "api:anthropic/claude-x"));
+        assert_eq!(
+            hub.session(&id).and_then(|s| s.harness).as_deref(),
+            Some("api:anthropic")
+        );
     }
 
     #[test]

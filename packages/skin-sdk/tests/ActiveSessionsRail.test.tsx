@@ -42,8 +42,8 @@ describe("<ActiveSessionsRail>", () => {
     fireEvent.click(toggle);
     expect(q(`[data-testid="rail-done"] ${card("sess_done_1")}`)).toBeTruthy();
     expect(q(`[data-testid="rail-done"] ${card("sess_done_2")}`)).toBeTruthy();
-    expect(q(`${card("sess_done_1")} [data-testid="session-meta"]`)?.textContent).not.toContain("completed");
-    expect(q(`${card("sess_done_2")} [data-testid="session-meta"]`)?.textContent).toContain("failed");
+    expect(q(`${card("sess_done_1")} [data-testid="session-meta"]`)).toBeNull();
+    expect(q(`${card("sess_done_2")} [data-testid="session-meta"]`)?.textContent).toBe("failed");
 
     fireEvent.click(q(TOGGLE)!);
     expect(q(card("sess_done_1"))).toBeNull();
@@ -129,6 +129,59 @@ describe("<ActiveSessionsRail>", () => {
     fireEvent.click(container.querySelector(TOGGLE)!);
     expect(container.querySelector(`${card("sess_failed")} [data-action]`)).toBeNull();
     expect(container.querySelector(`${card("sess_plain")} [data-action]`)).toBeNull();
+  });
+
+  it("shows only the state in the meta line, without the kind or the branch", () => {
+    const sdk = createTestSdk();
+    addTasks(sdk, { id: "sess_waiting", state: "waiting_input" });
+    const { container } = renderWithSdk(<ActiveSessionsRail projectId="proj_acme" />, sdk);
+    const meta = (id: string) => container.querySelector(`${card(id)} [data-testid="session-meta"]`)?.textContent;
+
+    expect(meta("sess_task_1")).toBe("acting");
+    expect(meta("sess_waiting")).toBe("waiting input");
+    expect(container.querySelector(card("sess_task_1"))?.textContent).not.toContain("bs/main/billing-tax-fix");
+  });
+
+  it("keeps the branch in the Merge button title", () => {
+    const sdk = createTestSdk();
+    addTasks(sdk, { id: "sess_done_1", state: "completed", progress: null });
+    const { container } = renderWithSdk(<ActiveSessionsRail projectId="proj_acme" />, sdk);
+    fireEvent.click(container.querySelector(TOGGLE)!);
+    const merge = container.querySelector(`${card("sess_done_1")} [data-action="merge-session"]`);
+    expect(merge?.getAttribute("title")).toBe("Merge bs/main/billing-tax-fix");
+    expect(container.querySelector(card("sess_done_1"))?.textContent).not.toContain("bs/main/");
+  });
+
+  it("shows the logo of the agent that runs the session, with its state, or the state dot", () => {
+    const sdk = createTestSdk();
+    addTasks(
+      sdk,
+      { id: "sess_claude", harness: "claude", state: "thinking" },
+      { id: "sess_api", harness: "api:openrouter", state: "waiting_input" },
+      { id: "sess_failed", harness: "codex", state: "failed" },
+      { id: "sess_cancelled", harness: "agy", state: "cancelled" },
+    );
+    const { container } = renderWithSdk(<ActiveSessionsRail projectId="proj_acme" />, sdk);
+    fireEvent.click(container.querySelector(TOGGLE)!);
+    const agent = (id: string) => container.querySelector(`${card(id)} .bs-session-agent`);
+
+    const claude = agent("sess_claude")!;
+    expect(claude.getAttribute("aria-label")).toBe("Claude · thinking");
+    expect(claude.getAttribute("title")).toBe("Claude · thinking");
+    expect(claude.getAttribute("data-state")).toBe("thinking");
+    expect(claude.querySelector("svg")?.getAttribute("data-provider")).toBe("claude");
+    expect(container.querySelector(`${card("sess_claude")} .bs-dot`)).toBeNull();
+
+    expect(agent("sess_api")?.getAttribute("aria-label")).toBe("openrouter API · waiting input");
+    expect(agent("sess_api")?.querySelector("svg")?.getAttribute("data-provider")).toBe("api");
+    expect(agent("sess_failed")?.getAttribute("aria-label")).toBe("Codex · failed");
+    expect(agent("sess_failed")?.getAttribute("data-state")).toBe("failed");
+    expect(agent("sess_cancelled")?.getAttribute("aria-label")).toBe("Antigravity · cancelled");
+    expect(agent("sess_cancelled")?.getAttribute("data-state")).toBe("cancelled");
+
+    // No known agent: the state dot stays.
+    expect(agent("sess_task_1")).toBeNull();
+    expect(container.querySelector(`${card("sess_task_1")} .bs-dot-acting`)).toBeTruthy();
   });
 
   it("filters by kind, Bot, and Project, hiding chat by default", () => {

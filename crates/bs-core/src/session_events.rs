@@ -79,6 +79,14 @@ impl SessionEventSink {
         }
     }
 
+    /// Records the harness that runs this turn (`cli:claude`, `api:<provider>/<model>`, ...),
+    /// so the UI can show the agent's logo.
+    pub fn harness(&self, harness: &str) {
+        if let Some(hub) = &self.world_hub {
+            hub.set_session_harness(&self.session_id, harness);
+        }
+    }
+
     fn output(&self, channel: SessionOutputChannel, text: &str) {
         self.output_chunk(channel, text, false);
     }

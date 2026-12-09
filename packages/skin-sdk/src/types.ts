@@ -107,6 +107,11 @@ export interface WorldSession {
   state: SessionState;
   activity: ActivityKind;
   worktree_branch?: string | null;
+  /**
+   * Provider of the agent that runs the session: `claude`, `codex`, `agy`, or `api:<provider>`
+   * (a `ProviderLogo` id). Absent until it is known, and from older hosts.
+   */
+  harness?: string | null;
   progress?: number | null;
   complexity?: number | null;
   dag_steps: DagStepView[];

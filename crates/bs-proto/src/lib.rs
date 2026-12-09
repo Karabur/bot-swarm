@@ -32,7 +32,7 @@ pub use remote::{
 };
 pub use usage::TokenUsage;
 pub use world::{
-    ActivityKind, BotState, DagStepStatus, DagStepView, FlowEdge, FlowKind, SessionKind,
-    SessionOutputChannel, SessionState, WorldBot, WorldDelta, WorldEntity, WorldEntityKind,
-    WorldNode, WorldProject, WorldSession, WorldSnapshot, WorldSubagent,
+    harness_provider_id, ActivityKind, BotState, DagStepStatus, DagStepView, FlowEdge, FlowKind,
+    SessionKind, SessionOutputChannel, SessionState, WorldBot, WorldDelta, WorldEntity,
+    WorldEntityKind, WorldNode, WorldProject, WorldSession, WorldSnapshot, WorldSubagent,
 };

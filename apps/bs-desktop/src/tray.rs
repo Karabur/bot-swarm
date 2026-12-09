@@ -838,6 +838,7 @@ mod tests {
             state,
             activity: bs_proto::ActivityKind::Idle,
             worktree_branch: None,
+            harness: None,
             progress: None,
             complexity: None,
             dag_steps: Vec::new(),

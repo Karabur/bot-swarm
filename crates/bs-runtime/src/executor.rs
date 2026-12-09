@@ -624,6 +624,8 @@ async fn plan_turn(
         .or_else(|| bot.as_ref().map(|b| b.manifest.harness.clone()))
         .unwrap_or_else(|| shared.config.default_harness.clone());
     let harness = normalize_harness(&raw_harness)?;
+    // The UI shows the logo of the agent that runs the session.
+    ctx.events.harness(&harness);
     // Before anything runs: every stored secret must be redactable from the output.
     turn_scrubber(shared)?;
 

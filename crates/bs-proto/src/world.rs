@@ -211,6 +211,10 @@ pub struct WorldSession {
     pub activity: ActivityKind,
     #[serde(default)]
     pub worktree_branch: Option<String>,
+    /// Provider of the agent that runs the session: `claude`, `codex`, `agy`, or
+    /// `api:<provider>` (see [`harness_provider_id`]). `None` until it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     #[serde(default)]
     pub progress: Option<f32>,
     #[serde(default)]
@@ -368,10 +372,43 @@ pub enum WorldDelta {
     },
 }
 
+/// The provider id of a harness spec, as the UI names providers: `claude`, `codex` or `agy`
+/// for a CLI harness (with or without `cli:`), and `api:<provider>` for an
+/// `api:<provider>/<model>` harness. `None` for a spec that names no known provider.
+pub fn harness_provider_id(harness: &str) -> Option<String> {
+    let spec = harness.trim();
+    if let Some(api) = spec.strip_prefix("api:") {
+        let provider = api.split('/').next().unwrap_or_default().trim();
+        return (!provider.is_empty()).then(|| format!("api:{provider}"));
+    }
+    match spec.strip_prefix("cli:").unwrap_or(spec) {
+        cli @ ("claude" | "codex" | "agy") => Some(cli.to_owned()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use anyhow::Result;
+
+    #[test]
+    fn harness_provider_id_names_the_provider() {
+        assert_eq!(harness_provider_id("claude").as_deref(), Some("claude"));
+        assert_eq!(harness_provider_id("cli:codex").as_deref(), Some("codex"));
+        assert_eq!(harness_provider_id(" cli:agy ").as_deref(), Some("agy"));
+        assert_eq!(
+            harness_provider_id("api:anthropic/claude-sonnet-4-5").as_deref(),
+            Some("api:anthropic")
+        );
+        assert_eq!(
+            harness_provider_id("api:openrouter").as_deref(),
+            Some("api:openrouter")
+        );
+        assert_eq!(harness_provider_id("api:/model"), None);
+        assert_eq!(harness_provider_id("cli:gemini"), None);
+        assert_eq!(harness_provider_id(""), None);
+    }
 
     #[test]
     fn waiting_subagents_is_a_live_state() -> Result<()> {
@@ -434,6 +471,7 @@ mod tests {
                 state: SessionState::Acting,
                 activity: ActivityKind::Testing,
                 worktree_branch: Some("bs/main/billing-tax-fix".to_owned()),
+                harness: Some("claude".to_owned()),
                 progress: Some(0.65),
                 complexity: Some(3),
                 dag_steps: vec![DagStepView {

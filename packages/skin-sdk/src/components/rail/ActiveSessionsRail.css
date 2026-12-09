@@ -27,14 +27,14 @@
   gap: 6px;
   padding: 9px 10px;
   border-radius: 8px;
-  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.07));
-  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.03);
+  border: 0;
+  background: transparent;
   cursor: pointer;
   width: 100%;
   text-align: left;
   color: inherit;
   font-family: inherit;
-  transition: background 120ms ease, border-color 120ms ease;
+  transition: background 120ms ease;
 }
 .bs-session-select {
   appearance: none;
@@ -60,7 +60,7 @@
   background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.055);
 }
 .bs-session-card[data-selected="true"] {
-  border-color: var(--bs-accent, #5e8bff);
+  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.14);
 }
 .bs-session-top {
   display: flex;
@@ -79,11 +79,34 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.bs-session-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* The agent's logo; its tint and opacity show the session state. */
+.bs-session-agent {
+  display: inline-flex;
+  flex: none;
+  color: var(--bs-text-muted, #8b95a7);
+}
+.bs-session-agent-logo {
+  width: 14px;
+  height: 14px;
+}
+.bs-session-agent-logo[data-provider="claude"] { color: var(--bs-provider-claude, #d97757); }
+.bs-session-agent-logo[data-provider="agy"] { color: var(--bs-provider-agy, #6b9bff); }
+.bs-session-agent[data-state="waiting_input"] .bs-session-agent-logo,
+.bs-session-agent[data-state="waiting_subagents"] .bs-session-agent-logo {
+  color: var(--bs-warning, #f5a623);
+}
+.bs-session-agent[data-state="failed"] .bs-session-agent-logo {
+  color: var(--bs-danger, #ff6b6b);
+}
+.bs-session-agent[data-state="cancelled"] {
+  opacity: 0.45;
+}
 .bs-session-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
   font-size: 11px;
   color: var(--bs-text-muted, #8b95a7);
 }
