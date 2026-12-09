@@ -110,8 +110,8 @@ The approval window shows:
 - The build time and the end of the build log.
 
 **Approve, install and restart** installs the build, merges the commit into your checkout
-(fast-forward only), and restarts the app. If the diff touches a sensitive area, macOS asks for
-Touch ID first. **Reject** takes a note that the Bot reads.
+(fast-forward only), and restarts the app. The window lists the sensitive areas that the diff
+touches; there is no Touch ID step. **Reject** takes a note that the Bot reads.
 
 You approve one exact commit. If the Bot commits again, it must request again, and you see a
 new diff. A new request replaces a request that waits.
@@ -138,7 +138,9 @@ The new build starts and reports that it is healthy. The tray menu shows the new
 the Bot's chat gets a note that the update is active.
 
 If the new build does not start, a helper script from the old build points `current` back to the
-previous build and opens it. The request then shows `rolled_back`.
+previous build and opens it. The request then shows `rolled_back`. The helper runs as a one-shot
+launchd job (`dev.botswarm.self-update-restart`, property list in `~/.bot-swarm/run/`), not as a
+child of the app, so the Dock does not keep a grayed-out tile of the old build.
 
 The note wakes the chat that started the task: Core queues a chat turn that starts with
 `[Self-update] Request <id> is active` (or `rolled_back`), names the change, and says that the

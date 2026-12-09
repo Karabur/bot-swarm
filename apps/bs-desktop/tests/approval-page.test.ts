@@ -97,7 +97,6 @@ const SELF_UPDATE_VIEW = {
   diff: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+<script>new</script>",
   diff_truncated: false,
   log_tail: "Finished `dev` profile",
-  needs_touch_id: true,
 };
 
 function buttonsOf(rootId: string) {
@@ -228,7 +227,7 @@ describe("approval page decisions", () => {
     expect(root.textContent).toContain("fix: older fix");
     expect(root.textContent).toContain("(binary)");
     const [, approve] = buttonsOf("self-updates");
-    expect(approve.textContent).toBe("Approve, install and restart (TouchID)");
+    expect(approve.textContent).toBe("Approve, install and restart");
   });
 
   it("keeps the self-update card with the result after an approval, and reloads after a reject", async () => {

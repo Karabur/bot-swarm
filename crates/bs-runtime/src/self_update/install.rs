@@ -8,9 +8,13 @@
 //! A version folder is never changed after it is published, and the running app keeps its own
 //! folder, so the previous build stays ready for a rollback.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::helper_process::spawn_helper;
+pub use crate::helper_process::HelperHost;
 
 /// Folder under the install root with one folder for each build.
 pub const VERSIONS_DIR: &str = "versions";
@@ -231,83 +235,77 @@ pub const START_GRACE_SECS: u32 = 20;
 /// is no longer running after the grace time, the helper stops what is left of the new build,
 /// points `current` back at the previous build and opens it.
 ///
-/// The outer shell exits at once, so the caller can reap it and the helper outlives the app.
+/// [`spawn_restart_helper`] runs it apart from the app, so it outlives the app.
 const RESTART_SCRIPT: &str = r#"pid="$1"; launcher="$2"; new_app="$3"; old_app="$4"; marker="$5"
 new_build="$6"; root="$7"; old_build="$8"; wait_secs="$9"; grace_secs="${10}"
-(
-  i=0
-  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 3000 ]; do
-    sleep 0.2
-    i=$((i + 1))
-  done
-  rm -f "$marker"
-  "$launcher" -n "$new_app"
-  i=0
-  while [ "$i" -lt "$wait_secs" ]; do
-    if [ "$(cat "$marker" 2>/dev/null)" = "$new_build" ]; then
-      exit 0
-    fi
-    if [ "$i" -ge "$grace_secs" ] && ! ps -axo comm= | grep -F -q "$new_app/Contents/MacOS/"; then
-      break
-    fi
-    sleep 1
-    i=$((i + 1))
-  done
-  ps -axo pid=,comm= | while read -r p c; do
-    case "$c" in "$new_app"/*) kill -9 "$p" 2>/dev/null ;; esac
-  done
-  tmp="$root/.current.tmp.$$"
-  rm -f "$tmp"
-  ln -s "versions/$old_build" "$tmp" &&
-    { mv -f -h "$tmp" "$root/current" 2>/dev/null || mv -f -T "$tmp" "$root/current"; }
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 3000 ]; do
+  sleep 0.2
+  i=$((i + 1))
+done
+rm -f "$marker"
+"$launcher" -n "$new_app"
+i=0
+while [ "$i" -lt "$wait_secs" ]; do
+  if [ "$(cat "$marker" 2>/dev/null)" = "$new_build" ]; then
+    exit 0
+  fi
+  if [ "$i" -ge "$grace_secs" ] && ! ps -axo comm= | grep -F -q "$new_app/Contents/MacOS/"; then
+    break
+  fi
   sleep 1
-  exec "$launcher" -n "$old_app"
-) </dev/null >/dev/null 2>&1 &
+  i=$((i + 1))
+done
+ps -axo pid=,comm= | while read -r p c; do
+  case "$c" in "$new_app"/*) kill -9 "$p" 2>/dev/null ;; esac
+done
+tmp="$root/.current.tmp.$$"
+rm -f "$tmp"
+ln -s "versions/$old_build" "$tmp" &&
+  { mv -f -h "$tmp" "$root/current" 2>/dev/null || mv -f -T "$tmp" "$root/current"; }
+sleep 1
+exec "$launcher" -n "$old_app"
 "#;
 
-/// Starts the detached restart helper for `plan`. It acts when process `wait_pid` has exited.
-/// `launcher` is the program that opens an app bundle (`/usr/bin/open`).
+/// launchd label of the restart helper.
+pub const RESTART_HELPER_LABEL: &str = "dev.botswarm.self-update-restart";
+
+/// Starts the restart helper for `plan`. It acts when process `wait_pid` has exited.
+/// `launcher` is the program that opens an app bundle (`/usr/bin/open`). The app passes
+/// [`HelperHost::Launchd`], so the helper is not its child (see [`crate::helper_process`]).
 pub fn spawn_restart_helper(
     plan: &RestartPlan,
     launcher: &Path,
     wait_pid: u32,
     health_wait_secs: u32,
     start_grace_secs: u32,
+    host: HelperHost<'_>,
 ) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-
     if !is_build_id(&plan.new_build_id) || !is_build_id(&plan.previous_build_id) {
         return Err(std::io::Error::other(
             "the restart plan has an invalid build ID",
         ));
     }
-    let status = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(RESTART_SCRIPT)
-        .arg("bs-self-update-restart")
-        .arg(wait_pid.to_string())
-        .arg(launcher)
-        .arg(&plan.new_app)
-        .arg(&plan.previous_app)
-        .arg(&plan.health_marker)
-        .arg(&plan.new_build_id)
-        .arg(&plan.install_root)
-        .arg(&plan.previous_build_id)
-        .arg(health_wait_secs.to_string())
-        .arg(start_grace_secs.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "the restart helper ended with {status}"
-        )))
-    }
+    let wait_pid = wait_pid.to_string();
+    let health_wait_secs = health_wait_secs.to_string();
+    let start_grace_secs = start_grace_secs.to_string();
+    spawn_helper(
+        RESTART_SCRIPT,
+        "bs-self-update-restart",
+        &[
+            OsStr::new(&wait_pid),
+            launcher.as_os_str(),
+            plan.new_app.as_os_str(),
+            plan.previous_app.as_os_str(),
+            plan.health_marker.as_os_str(),
+            OsStr::new(&plan.new_build_id),
+            plan.install_root.as_os_str(),
+            OsStr::new(&plan.previous_build_id),
+            OsStr::new(&health_wait_secs),
+            OsStr::new(&start_grace_secs),
+        ],
+        host,
+    )
 }
 
 #[cfg(test)]
@@ -539,7 +537,8 @@ mod tests {
         let marker = root.join("healthy");
         let launcher = fake_launcher(&root, &marker, NEW, true);
         let plan = plan_for(&root, &host, &marker);
-        spawn_restart_helper(&plan, &launcher, dead_pid(), 10, 5).expect("helper");
+        spawn_restart_helper(&plan, &launcher, dead_pid(), 10, 5, HelperHost::Child)
+            .expect("helper");
         wait_for("the new build is opened", || marker.is_file());
         // Give the helper time to see the marker and end.
         std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -559,7 +558,8 @@ mod tests {
         let launcher = fake_launcher(&root, &marker, NEW, false);
         let plan = plan_for(&root, &host, &marker);
         // No process of the new build exists, so the helper gives up after the grace time.
-        spawn_restart_helper(&plan, &launcher, dead_pid(), 60, 1).expect("helper");
+        spawn_restart_helper(&plan, &launcher, dead_pid(), 60, 1, HelperHost::Child)
+            .expect("helper");
         wait_for("current points back at the previous build", || {
             current_build(&root).as_deref() == Some(OLD)
         });
@@ -575,6 +575,14 @@ mod tests {
         let (root, host) = two_versions(tmp.path());
         let mut plan = plan_for(&root, &host, &root.join("healthy"));
         plan.previous_build_id = "../../x".to_owned();
-        assert!(spawn_restart_helper(&plan, Path::new("/usr/bin/true"), 1, 1, 1).is_err());
+        assert!(spawn_restart_helper(
+            &plan,
+            Path::new("/usr/bin/true"),
+            1,
+            1,
+            1,
+            HelperHost::Child
+        )
+        .is_err());
     }
 }

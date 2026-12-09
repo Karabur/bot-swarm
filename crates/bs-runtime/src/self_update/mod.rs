@@ -117,8 +117,6 @@ pub struct ApprovalView {
     pub diff_truncated: bool,
     /// The end of the build log.
     pub log_tail: String,
-    /// Whether the approval needs Touch ID.
-    pub needs_touch_id: bool,
 }
 
 /// Frees the busy slot of request `id` when the build or install ends, also on an early
@@ -329,7 +327,6 @@ impl SelfUpdateService {
         let diff: String = full.chars().take(MAX_SHOWN_DIFF_CHARS).collect();
         let diff_truncated = diff.len() < full.len();
         Some(ApprovalView {
-            needs_touch_id: !request.flags.is_empty(),
             log_tail: self.log_tail(id, SHOWN_LOG_CHARS),
             diff,
             diff_truncated,

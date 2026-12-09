@@ -31,7 +31,7 @@ self_update.status   <---  build_failed (log tail)
 fix, commit, request
                            pending_approval          --->  approval window:
                                                            diff, flags, warnings, log
-                           <------------------------------  approve (Touch ID if flagged)
+                           <------------------------------  approve
                            guard tests (if flagged)
                            install, switch `current`
                            ff-merge into the checkout
@@ -60,7 +60,8 @@ Every change to the self-update code must keep these true. A test shows each one
 4. **The diff is against the running build.** The base is the commit of the build that runs,
    not the branch point. Commits that the update drops show as a warning.
 5. **Only the trusted approval window approves.** `self_update_resolve` checks the caller
-   window. A flagged diff also needs Touch ID.
+   window. A flagged diff is marked in the window; it needs no Touch ID (removed 2026-12-09:
+   the window is the gate, and the extra prompt added friction, not a boundary).
 6. **The sensitive-path rules are in the running app.** A commit cannot change the rules that
    review it.
 7. **The build is contained.** Own kernel sandbox, empty environment, no network, writes only
@@ -161,6 +162,10 @@ Statuses: `building`, `build_failed`, `pending_approval`, `rejected`, `supersede
 - The helper waits for the old process, opens the new app, and waits for
   `<home>/run/self-update-healthy` to hold the new build ID (300 s, or 20 s with no process).
   Without it, the helper kills the new app, points `current` back, and opens the previous app.
+- The helper is a one-shot launchd job in the user's GUI domain (`bs_runtime::helper_process`),
+  not a child of the app. A child keeps the old app's Dock tile, grayed out ("background tasks
+  running"), and a click on it started the old build next to the new one. *Restart to Update*
+  starts its helper the same way. A copy that finds the home lock taken exits quietly.
 - With `<home>/codesign-identity` set, Core signs the approved build with that identity
   before it publishes the bundle (`codesign --force --deep --preserve-metadata=entitlements`).
   The designated requirement then stays the same across builds, so the Keychain does not ask

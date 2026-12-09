@@ -18,11 +18,15 @@
 //! root and is never touched by an update. When the app is not running from a versioned install
 //! (for example `cargo run` or `target/release/bundle`), live update is disabled quietly.
 
+use bs_runtime::helper_process::{spawn_helper, HelperHost};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
+
+use crate::state::DesktopHostState;
 
 /// Build ID embedded at compile time by `build.rs`
 /// (`<version>+<git sha>[-dirty][-debug]-<UTC timestamp>`).
@@ -43,18 +47,18 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Program the relaunch helper uses to open the new bundle.
 const MACOS_OPEN: &str = "/usr/bin/open";
 
-/// Waits (at most 10 minutes) for PID `$1` to exit, then runs `$2 -n $3` in the background.
-/// The outer shell exits at once, so the caller can reap it and the helper outlives the app.
+/// Waits (at most 10 minutes) for PID `$1` to exit, then runs `$2 -n $3`.
 const RELAUNCH_SCRIPT: &str = r#"pid="$1"; launcher="$2"; app="$3"
-(
-  i=0
-  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 3000 ]; do
-    sleep 0.2
-    i=$((i + 1))
-  done
-  exec "$launcher" -n "$app"
-) </dev/null >/dev/null 2>&1 &
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 3000 ]; do
+  sleep 0.2
+  i=$((i + 1))
+done
+exec "$launcher" -n "$app"
 "#;
+
+/// launchd label of the relaunch helper.
+const RELAUNCH_HELPER_LABEL: &str = "dev.botswarm.relaunch";
 
 /// Parsed form of a build ID such as `0.1.0+fc8d5a9-dirty-20261201T175100Z`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,7 +393,17 @@ pub fn prepare_restart(app: &AppHandle) -> std::result::Result<Option<PendingUpd
         return Ok(None);
     };
 
-    match spawn_relaunch_helper(Path::new(MACOS_OPEN), &update.app_path, std::process::id()) {
+    let run_dir = app.state::<DesktopHostState>().paths.home_dir().join("run");
+    let host = HelperHost::Launchd {
+        label: RELAUNCH_HELPER_LABEL,
+        plist_dir: &run_dir,
+    };
+    match spawn_relaunch_helper(
+        Path::new(MACOS_OPEN),
+        &update.app_path,
+        std::process::id(),
+        host,
+    ) {
         Ok(()) => {
             tracing::info!(
                 new_build = %update.build_id,
@@ -408,46 +422,26 @@ pub fn prepare_restart(app: &AppHandle) -> std::result::Result<Option<PendingUpd
     }
 }
 
-/// Starts a detached helper that waits for `wait_pid` to exit and then runs
-/// `<launcher> -n <app_path>`.
-#[cfg(unix)]
+/// Starts a helper that waits for `wait_pid` to exit and then runs `<launcher> -n <app_path>`.
+/// The app passes [`HelperHost::Launchd`], so the helper is not its child and the Dock does
+/// not keep the old app (see [`bs_runtime::helper_process`]).
 pub fn spawn_relaunch_helper(
     launcher: &Path,
     app_path: &Path,
     wait_pid: u32,
+    host: HelperHost<'_>,
 ) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    let status = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(RELAUNCH_SCRIPT)
-        .arg("bs-relaunch")
-        .arg(wait_pid.to_string())
-        .arg(launcher)
-        .arg(app_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "relaunch helper exited with {status}"
-        )))
-    }
-}
-
-/// Relaunching is only supported on Unix.
-#[cfg(not(unix))]
-pub fn spawn_relaunch_helper(
-    _launcher: &Path,
-    _app_path: &Path,
-    _wait_pid: u32,
-) -> std::io::Result<()> {
-    Err(std::io::Error::other("relaunch is only supported on Unix"))
+    let wait_pid = wait_pid.to_string();
+    spawn_helper(
+        RELAUNCH_SCRIPT,
+        "bs-relaunch",
+        &[
+            OsStr::new(&wait_pid),
+            launcher.as_os_str(),
+            app_path.as_os_str(),
+        ],
+        host,
+    )
 }
 
 #[cfg(test)]
@@ -668,7 +662,7 @@ mod tests {
             .spawn()
             .unwrap();
         let app_path = dir.path().join("New Build.app");
-        spawn_relaunch_helper(&launcher, &app_path, waited_on.id()).unwrap();
+        spawn_relaunch_helper(&launcher, &app_path, waited_on.id(), HelperHost::Child).unwrap();
 
         std::thread::sleep(Duration::from_millis(300));
         assert!(!marker.exists(), "launched before the old process exited");

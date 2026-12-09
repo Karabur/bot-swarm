@@ -39,7 +39,7 @@ use crate::window_manager::{
 };
 use bs_plugins::overlay::replace_dir_with_copy;
 use bs_proto::WorldDelta;
-use bs_storage::AppPaths;
+use bs_storage::{AppPaths, HomeLock, StorageError};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::{Emitter, Manager, WindowEvent};
@@ -179,6 +179,14 @@ fn register_palette_shortcut(app: &tauri::AppHandle) {
 /// Builds and launches the Tauri v2 macOS desktop daemon (`FR-U1`, `T6.1`–`T6.4`).
 pub fn run_desktop_app() -> anyhow::Result<()> {
     let paths = AppPaths::default_home()?;
+    // Another copy owns this home, for example one started from the Dock while a restart
+    // after an update runs. This copy ends quietly. Without this check it fails later, in the
+    // setup hook, and macOS reports a crash. The probe drops the lock at once; the state takes
+    // it again below.
+    if let Err(err @ StorageError::HomeLocked { .. }) = HomeLock::acquire(paths.home_dir()) {
+        tracing::warn!(error = %err, "another Bot Swarm runs; this copy exits");
+        return Ok(());
+    }
     let sdk_dist_dir = resolve_default_sdk_dist_dir();
 
     tauri::Builder::default()

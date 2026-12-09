@@ -399,7 +399,6 @@ async fn an_approved_request_is_built_installed_merged_and_confirmed() -> Result
     let view = service
         .approval_view(&request.id)
         .ok_or_else(|| anyhow!("no view"))?;
-    assert!(view.needs_touch_id);
     assert!(view.diff.contains("+hello"));
     assert!(view.log_tail.contains("fixture build"));
     // Nothing is installed before the decision.
@@ -493,12 +492,6 @@ async fn a_rejected_request_installs_nothing_and_a_new_request_replaces_a_waitin
         UpdateStatus::PendingApproval,
         "{:?}",
         first.message
-    );
-    assert!(
-        !service
-            .approval_view(&first.id)
-            .ok_or_else(|| anyhow!("view"))?
-            .needs_touch_id
     );
 
     // The Bot commits again and asks again: the waiting request is replaced.

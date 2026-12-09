@@ -771,7 +771,7 @@
       card.appendChild(statusEl);
       const actions = el("div", "actions");
       const reject = el("button", "reject", "Reject");
-      const approve = el("button", "approve", "Approve, install and restart" + (view.needs_touch_id ? " (TouchID)" : ""));
+      const approve = el("button", "approve", "Approve, install and restart");
       const buttons = [reject, approve];
       reject.addEventListener("click", () => resolveSelfUpdate(view, false, note, errEl, statusEl, buttons));
       approve.addEventListener("click", () => resolveSelfUpdate(view, true, note, errEl, statusEl, buttons));

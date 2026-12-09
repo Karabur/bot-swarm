@@ -34,6 +34,7 @@ pub mod config;
 pub mod config_watch;
 pub mod executor;
 pub mod fs_watch;
+pub mod helper_process;
 pub mod integrations;
 pub mod logic_plugins;
 pub mod mcp_backend;
