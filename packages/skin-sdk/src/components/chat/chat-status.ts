@@ -74,11 +74,10 @@ export function workingStatus(
   const busy =
     turnOpen || (session ? BUSY_STATES.has(session.state) : false) || conversation.sending;
   if (!busy) return IDLE;
-  const name = activeBot(world, target)?.name ?? "Bot";
   const activity = session?.activity ?? "thinking";
   const what =
     session?.state === "queued" && !turnOpen
       ? "Starting"
       : (ACTIVITY_LABELS[activity] ?? "Working");
-  return { busy: true, label: `${name} · ${what}…` };
+  return { busy: true, label: `${what}…` };
 }

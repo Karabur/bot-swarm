@@ -1,5 +1,6 @@
 import { useState, type ReactNode, type RefObject } from "react";
 import type { ChatMessage, SessionId } from "../../types.js";
+import { Icon } from "../../ui/Icon.js";
 import type { WorkingStatus } from "./chat-status.js";
 import type { ChatMode, Conversation } from "./conversation.js";
 import { Message } from "./Message.js";
@@ -50,11 +51,7 @@ export function MessageList(props: MessageListProps): ReactNode {
           })}
           {working.busy && (
             <div className="bs-working" role="status" aria-live="polite" data-testid="bot-working">
-              <span className="bs-working-dots" aria-hidden="true">
-                <span />
-                <span />
-                <span />
-              </span>
+              <Icon name="brain" className="bs-working-icon" />
               <span>{working.label}</span>
             </div>
           )}

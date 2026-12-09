@@ -35,6 +35,9 @@ describe("<ChatPane> conversations", () => {
 
     chat.send("Summarize status");
     expect(working()).toBeTruthy();
+    // The DM working row shows an animated brain and the activity, without the Bot's name.
+    expect(working()?.querySelector("svg.bs-working-icon[aria-hidden='true']")).toBeTruthy();
+    expect(working()?.textContent).toMatch(/^(Thinking|Starting)…$/);
     await waitFor(() => expect(chat.callsOf("chat_send_message").length).toBe(1));
 
     act(() =>
