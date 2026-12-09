@@ -47,6 +47,11 @@ Subcommand:
                          ./run.sh headless run --home /tmp/bs-home --json-logs
                          ./run.sh headless status
 
+Signing:
+  A build has an ad-hoc signature, so the Keychain asks again after every update. To stop
+  that, put the name of a code-signing certificate from your keychain into
+  ~/.bot-swarm/codesign-identity (list them: security find-identity -v -p codesigning).
+
 Environment:
   BOT_SWARM_INSTALL_ROOT   Install root (default: ~/Applications/Bot Swarm).
   BOT_SWARM_KEEP_VERSIONS  Number of newest versions to keep (default: 3).
@@ -340,6 +345,34 @@ after_switch() {
   fi
 }
 
+# The user's code-signing identity: the first line of <Bot Swarm home>/codesign-identity that
+# is not empty and not a comment. Prints nothing when no identity is set.
+signing_identity() {
+  local file="${BOT_SWARM_HOME:-${HOME}/.bot-swarm}/codesign-identity" id=""
+  if [[ -f "${file}" ]]; then
+    id="$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' -e '/^#/d' "${file}" | head -n 1)"
+  fi
+  case "${id}" in -*) id="" ;; esac
+  printf '%s\n' "${id}"
+}
+
+# Signs the built app with the user's identity, if one is set. An ad-hoc signature is different
+# for every build, so the Keychain asks again after every update. One identity keeps the
+# permission. Core does the same when it installs a self-update (self_update/install.rs).
+sign_with_identity() {
+  local app="$1" id
+  id="$(signing_identity)"
+  [[ -n "${id}" ]] || return 0
+  say "Signing with ${id}"
+  if codesign --force --deep --preserve-metadata=entitlements --sign "${id}" "${app}" \
+    && codesign --verify --deep --strict "${app}"; then
+    note "signed: the Keychain keeps its permission across updates"
+  else
+    note "WARNING: could not sign with this identity. The build keeps its ad-hoc signature,"
+    note "so the Keychain asks again."
+  fi
+}
+
 cmd_install() {
   local profile="$1" build staging dest
   check_app_build_prereqs
@@ -359,6 +392,7 @@ cmd_install() {
   say "Building ${build} (${profile})"
   "${PACKAGE_SCRIPT}" --out "${staging}" --profile "${profile}" --build-id "${build}" --quiet
   [[ -x "${staging}/${APP_NAME}/${APP_EXE_REL}" ]] || die "packaging did not produce ${APP_NAME}"
+  sign_with_identity "${staging}/${APP_NAME}"
 
   mv "${staging}" "${dest}"
   STAGING_DIR=""

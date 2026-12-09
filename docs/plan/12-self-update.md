@@ -160,6 +160,11 @@ Statuses: `building`, `build_failed`, `pending_approval`, `rejected`, `supersede
 - The helper waits for the old process, opens the new app, and waits for
   `<home>/run/self-update-healthy` to hold the new build ID (300 s, or 20 s with no process).
   Without it, the helper kills the new app, points `current` back, and opens the previous app.
+- With `<home>/codesign-identity` set, Core signs the approved build with that identity
+  before it publishes the bundle (`codesign --force --deep --preserve-metadata=entitlements`).
+  The designated requirement then stays the same across builds, so the Keychain does not ask
+  again after an update. The build sandbox never has the key. `./run.sh` signs the same way.
+  When signing fails, the build keeps its ad-hoc signature and the request has a note.
 - At start-up the app writes the marker (`confirm_startup`) and sets the request to `active`, or
   to `rolled_back` when the previous build runs again.
 

@@ -59,6 +59,81 @@ pub fn health_marker(bot_swarm_home: &Path) -> PathBuf {
     bot_swarm_home.join("run").join("self-update-healthy")
 }
 
+/// File in the Bot Swarm home with the code-signing identity of the user (one line: the name
+/// or the SHA-1 of a certificate in the user's keychain). No file: builds keep their ad-hoc
+/// signature. `./run.sh` reads the same file.
+pub const SIGN_IDENTITY_FILE: &str = "codesign-identity";
+
+/// Longest time for `codesign`. The first use of the key can ask the user for a password.
+const SIGN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The code-signing identity that the user set, if any.
+///
+/// An ad-hoc signature is different for every build, so the Keychain treats every update as a
+/// new app and asks again for each secret. A build that is signed with one identity keeps
+/// the same designated requirement, and "Always Allow" stays valid across updates.
+///
+/// The file is in the Bot Swarm home, which no Bot can read or write.
+pub fn signing_identity(bot_swarm_home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(bot_swarm_home.join(SIGN_IDENTITY_FILE)).ok()?;
+    let identity = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))?;
+    // `-` means ad-hoc, and a leading `-` would be read as an option.
+    (!identity.starts_with('-') && identity.len() <= 256).then(|| identity.to_owned())
+}
+
+/// Signs app bundle `app` with `identity`, in place. The entitlements of the build stay.
+///
+/// Core calls this after the user approved the build, outside the build sandbox: the build
+/// never has the key. On an error the bundle keeps the signature that the build made.
+pub async fn sign_bundle(app: &Path, identity: &str) -> Result<(), String> {
+    let run = |args: Vec<&std::ffi::OsStr>| {
+        let mut command = tokio::process::Command::new("/usr/bin/codesign");
+        command
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        async move {
+            let output = tokio::time::timeout(SIGN_TIMEOUT, command.output())
+                .await
+                .map_err(|_| "codesign did not return".to_owned())?
+                .map_err(|e| format!("codesign did not start: {e}"))?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                Err(stderr
+                    .trim()
+                    .lines()
+                    .last()
+                    .unwrap_or("codesign failed")
+                    .to_owned())
+            }
+        }
+    };
+    let os = std::ffi::OsStr::new;
+    run(vec![
+        os("--force"),
+        os("--deep"),
+        os("--preserve-metadata=entitlements"),
+        os("--sign"),
+        os(identity),
+        app.as_os_str(),
+    ])
+    .await?;
+    run(vec![
+        os("--verify"),
+        os("--deep"),
+        os("--strict"),
+        app.as_os_str(),
+    ])
+    .await
+}
+
 /// Whether `build_id` is safe as the name of a version folder.
 pub fn is_build_id(build_id: &str) -> bool {
     !build_id.is_empty()
@@ -257,6 +332,98 @@ mod tests {
         std::fs::create_dir_all(app.join("Contents/MacOS")).expect("dir");
         std::fs::write(app.join("Contents/MacOS/bot-swarm"), "bin").expect("write");
         app
+    }
+
+    #[test]
+    fn the_signing_identity_is_one_line_of_a_file_and_never_an_option() {
+        let tmp = TempDir::new().expect("temp dir");
+        let file = tmp.path().join(SIGN_IDENTITY_FILE);
+        assert_eq!(signing_identity(tmp.path()), None);
+        std::fs::write(
+            &file,
+            "# my certificate\n\n  Apple Development: me (ABC)  \n",
+        )
+        .expect("write");
+        assert_eq!(
+            signing_identity(tmp.path()).as_deref(),
+            Some("Apple Development: me (ABC)")
+        );
+        for off in ["", "\n# nothing\n", "-\n", "--force\n"] {
+            std::fs::write(&file, off).expect("write");
+            assert_eq!(signing_identity(tmp.path()), None, "{off:?}");
+        }
+    }
+
+    /// `codesign` output for `args`, or `None` when it fails.
+    fn codesign(args: &[&str], app: &Path) -> Option<String> {
+        let output = std::process::Command::new("/usr/bin/codesign")
+            .args(args)
+            .arg(app)
+            .output()
+            .ok()?;
+        output.status.success().then(|| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_bundle_is_signed_again_with_its_entitlements_and_a_bad_identity_changes_nothing() {
+        let tmp = TempDir::new().expect("temp dir");
+        let app = tmp.path().join("Probe.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).expect("dir");
+        std::fs::copy("/usr/bin/true", app.join("Contents/MacOS/probe")).expect("copy");
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+             <key>CFBundleExecutable</key><string>probe</string>\
+             <key>CFBundleIdentifier</key><string>dev.botswarm.test.probe</string>\
+             <key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n",
+        )
+        .expect("plist");
+        let entitlements = tmp.path().join("e.plist");
+        std::fs::write(
+            &entitlements,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+             <key>com.apple.security.network.client</key><true/></dict></plist>\n",
+        )
+        .expect("entitlements");
+        // What the build does: an ad-hoc signature with entitlements.
+        let entitlements_arg = entitlements.to_string_lossy().into_owned();
+        let built = codesign(
+            &[
+                "--force",
+                "--deep",
+                "--sign",
+                "-",
+                "--entitlements",
+                &entitlements_arg,
+            ],
+            &app,
+        );
+        if built.is_none() {
+            eprintln!("skipped: codesign cannot sign here");
+            return;
+        }
+
+        // An identity that is not in any keychain: an error, and the bundle is still valid.
+        let err = sign_bundle(&app, "Bot Swarm Test: no such identity")
+            .await
+            .expect_err("unknown identity");
+        assert!(!err.is_empty());
+        assert!(codesign(&["--verify", "--deep", "--strict"], &app).is_some());
+
+        // The ad-hoc identity stands in for a real one: same steps, no key.
+        sign_bundle(&app, "-").await.expect("sign again");
+        let shown = codesign(&["-d", "--entitlements", "-"], &app).expect("entitlements");
+        assert!(
+            shown.contains("com.apple.security.network.client"),
+            "{shown}"
+        );
     }
 
     #[test]

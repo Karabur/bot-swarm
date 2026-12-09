@@ -634,6 +634,37 @@ async fn a_failed_build_is_reported_with_its_log_and_can_be_fixed() -> Result<()
     Ok(())
 }
 
+/// With a signing identity set, Core signs the approved build. When the key cannot be used,
+/// the update is still installed: the build keeps its own signature, and the request says so.
+#[tokio::test]
+async fn a_signing_identity_that_cannot_sign_does_not_stop_the_install() -> Result<()> {
+    let fx = Fixture::new().await?;
+    let service = fx.service(Some(&fx.running_build))?;
+    write(
+        &fx.home.join(install::SIGN_IDENTITY_FILE),
+        "Bot Swarm Test: no such identity\n",
+    )?;
+    fx.commit(&[("docs/note.md", "note\n")], "docs: note")?;
+    let request = service
+        .request(fx.input("Adds a note."))
+        .await
+        .map_err(|e| anyhow!(e))?;
+    let request = built(&service, &request).await?;
+    assert_eq!(request.status, UpdateStatus::PendingApproval);
+
+    let plan = service.approve(&request.id).await.map_err(|e| anyhow!(e))?;
+    assert!(plan.new_app.join("Contents/MacOS/bot-swarm").is_file());
+    let installed = service.get(&request.id).ok_or_else(|| anyhow!("gone"))?;
+    assert_eq!(installed.status, UpdateStatus::Installed);
+    let message = installed.message.unwrap_or_default();
+    assert!(
+        message.contains("not signed with your identity"),
+        "{message}"
+    );
+    assert!(message.contains("Keychain asks again"), "{message}");
+    Ok(())
+}
+
 /// A build can fail for a reason outside the commit, for example a broken program of the
 /// toolchain. After the repair, the chat that started the task asks for the same commit again.
 /// The task ended and its worktree is gone: Core recorded the commit, and needs nothing else.

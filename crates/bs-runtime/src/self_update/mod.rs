@@ -783,12 +783,29 @@ impl SelfUpdateService {
                 })?;
         }
 
+        // The user's signing identity, if one is set. The build had no key: Core signs the
+        // approved build here, so the Keychain sees the same app after every update.
+        let mut notes = Vec::new();
+        if let Some(identity) = install::signing_identity(&self.bot_swarm_home) {
+            match install::sign_bundle(&built_app, &identity).await {
+                Ok(()) => {
+                    tracing::info!(request = %request.id, "self-update build signed with the user's identity");
+                }
+                Err(reason) => {
+                    tracing::warn!(request = %request.id, %reason, "could not sign the self-update build");
+                    notes.push(format!(
+                        "The build was not signed with your identity ({reason}). It keeps its \
+                         ad-hoc signature, so the Keychain asks again."
+                    ));
+                }
+            }
+        }
+
         let new_app = install::install_bundle(&host, &built_app, &build_id)
             .map_err(|e| format!("could not install the app bundle: {e}"))?;
         install::switch_current(&host.install_root, &build_id)
             .map_err(|e| format!("could not make the new version current: {e}"))?;
 
-        let mut notes = Vec::new();
         if let Err(reason) = merge_into_checkout(request).await {
             notes.push(format!(
                 "The branch was not merged into your checkout ({reason}). Merge commit {} \

@@ -146,6 +146,40 @@ A build that starts, but is wrong in use, is not detected. Go back yourself:
 ./run.sh --rollback
 ```
 
+## Keychain questions after an update
+
+A build has an ad-hoc signature, which is different for every build. To the Keychain, each
+update is thus a new app, and it asks again for each secret ("Always Allow" holds only for
+that build).
+
+To stop this, give your builds one signing identity:
+
+1. Find a code-signing certificate in your keychain:
+
+   ```sh
+   security find-identity -v -p codesigning
+   ```
+
+   An "Apple Development" certificate from Xcode works. A self-signed code-signing
+   certificate from Keychain Access (Certificate Assistant) works too.
+2. Write its name into `~/.bot-swarm/codesign-identity`, on one line.
+3. Install a build: `./run.sh --restart`. macOS asks one time if `codesign` can use the key.
+   Select **Always Allow**.
+4. In the new build, the Keychain asks one more time for each secret. Select **Always Allow**.
+
+After that, `./run.sh` and every self-update sign with this identity, and the Keychain does not
+ask again. For a self-update, Core signs the build after your approval, when it installs. The
+build sandbox never has the key.
+
+What you give up: the Keychain question was a second check on every new build. With one
+identity, a build that you approve reads the secrets at once. Also, a program that runs as you
+and can use the key can sign a copy of the app that reads them. A Bot cannot: its sandbox has
+no Keychain access, and it cannot read `~/.bot-swarm`.
+
+If Core cannot sign (the certificate expired, or you denied the key), the update is still
+installed. It keeps its ad-hoc signature, the Keychain asks again, and the request says why.
+To go back to ad-hoc builds, delete the file.
+
 ## How the build is contained
 
 When the build runs, nobody has reviewed the Bot's commit, and a build runs code from the
