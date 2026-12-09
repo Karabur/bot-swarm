@@ -4,7 +4,7 @@
 //! All tests run headlessly in `TempDir`; no OS windows or real `~/.bot-swarm`.
 
 use anyhow::Result;
-use bs_desktop::approval_inbox::{pending_approval_keys, ApprovalInboxWatcher};
+use bs_desktop::approval_inbox::{pending_approvals, SlotSubject};
 use bs_desktop::ipc_commands::{
     approval_list_pending_impl, approval_resolve_impl, audit_log_query_impl, bot_save_workspace_as,
     catalog_list_impl, classify_ipc_caller, config_trust_list_pending_impl,
@@ -364,11 +364,11 @@ async fn third_party_bot_save_stays_pending_until_core_approval_confirms_exact_c
         Some(BotState::PendingConfigTrust)
     );
 
-    // Only the core-approval window may list / resolve pending configs.
+    // Only the core-approval panel may list / resolve pending configs.
     for label in ["main-skin", "core-audit", "core-palette"] {
         let err = config_trust_list_pending_impl(&state, label)
             .await
-            .expect_err("non-approval windows cannot list pending configs");
+            .expect_err("non-approval panels cannot list pending configs");
         assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
     }
     let pending = config_trust_list_pending_impl(&state, "core-approval").await?;
@@ -800,7 +800,7 @@ async fn package_export_writes_files_for_trusted_callers_only_and_round_trips() 
     );
     assert_eq!(fs::read(&out)?, bytes);
 
-    // The export imports back through the approval window to the same files.
+    // The export imports back through the approval panel to the same files.
     fs::remove_dir_all(paths.packages_installed_dir().join("acme.neon"))?;
     let outcome = package_import_zip_as(
         &state,
@@ -1047,9 +1047,8 @@ async fn external_bot_toml_edit_is_noticed_and_waits_for_approval() -> Result<()
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    // The tray's approval inbox has looked once and seen nothing waiting.
-    let mut inbox = ApprovalInboxWatcher::default();
-    assert!(!inbox.observe(&pending_approval_keys(&state).await?));
+    // Nothing waits yet.
+    assert!(pending_approvals(&state).await?.is_empty());
     let mut text = fs::read_to_string(&bot_toml)?;
     text.push_str("\n[[triggers]]\nkind = \"timer\"\ncron = \"* * * * *\"\n");
     fs::write(&bot_toml, text)?;
@@ -1072,14 +1071,18 @@ async fn external_bot_toml_edit_is_noticed_and_waits_for_approval() -> Result<()
         .find(|p| p.bot_id.as_ref() == Some(&bot_id))
         .expect("edited bot is listed for approval");
     assert!(item.previously_trusted);
-    // The pending config is counted for the tray and opens the approval window (review-3 U9).
-    let keys = pending_approval_keys(&state).await?;
-    assert_eq!(keys.len(), 1, "{keys:?}");
-    assert!(keys[0].starts_with("config:"), "{keys:?}");
-    assert!(inbox.observe(&keys));
-    assert!(
-        !inbox.observe(&keys),
-        "the same item does not take the focus again"
-    );
+    // The pending config is counted for the tray, and it waits in the chat of its Bot
+    // (review-3 U9, docs/ux-rules.md).
+    let waiting = pending_approvals(&state).await?;
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].key.starts_with("config:"), "{waiting:?}");
+    assert_eq!(waiting[0].kind, "config");
+    assert_eq!(waiting[0].bot_id.as_deref(), Some(bot_id.as_str()));
+    let chat_of = |bot: &str| SlotSubject {
+        bot_id: Some(bot.to_owned()),
+        ..SlotSubject::default()
+    };
+    assert!(waiting[0].belongs_to(&chat_of(bot_id.as_str())));
+    assert!(!waiting[0].belongs_to(&chat_of("bot_other")));
     Ok(())
 }

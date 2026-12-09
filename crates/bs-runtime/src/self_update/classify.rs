@@ -3,7 +3,7 @@
 //! The rules are compiled into Core. A file in the repository cannot change them for the build
 //! that is under review: the running app decides, not the commit.
 //!
-//! A flag does not block an update. It names the area in the approval window, and any flag
+//! A flag does not block an update. It names the area in the approval panel, and any flag
 //! makes the approval need Touch ID.
 
 use serde::{Deserialize, Serialize};

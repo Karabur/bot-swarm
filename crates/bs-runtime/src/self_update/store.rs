@@ -141,7 +141,7 @@ impl UpdateRequest {
 }
 
 /// Whether `id` has the form of a request identifier. Identifiers come from Bots and from the
-/// approval window, and they name a folder: nothing else may pass.
+/// approval panel, and they name a folder: nothing else may pass.
 pub fn is_request_id(id: &str) -> bool {
     id.strip_prefix(REQUEST_ID_PREFIX).is_some_and(|rest| {
         rest.len() == 26

@@ -4,6 +4,7 @@ import { mountSkin } from "skin://sdk/index.js";
 // IronHud.tsx
 import { useEffect, useRef, useState } from "skin://sdk/react.js";
 import {
+  ApprovalBadge,
   useDrawer,
   useLoad,
   usePrefersReducedMotion,
@@ -137,11 +138,12 @@ function IronHud() {
     const task = world.getSessions({ kind: "task" }).at(0) ?? world.getSessions().at(0);
     if (task) drawer.open({ kind: "session_inspector", sessionId: task.id });
   };
+  const chatBotId = world.getBots().at(0)?.id ?? "bot_main";
   const actions = [
     {
       label: "Chat",
       action: "open-chat",
-      onClick: () => drawer.open({ kind: "bot_chat", botId: world.getBots().at(0)?.id ?? "bot_main" })
+      onClick: () => drawer.open({ kind: "bot_chat", botId: chatBotId })
     },
     {
       label: "Workflows",
@@ -253,7 +255,7 @@ function IronHud() {
               children: "\u283F"
             }
           ),
-          actions.map((item) => /* @__PURE__ */ jsx(
+          actions.map((item) => /* @__PURE__ */ jsxs(
             "button",
             {
               type: "button",
@@ -262,7 +264,10 @@ function IronHud() {
               title: item.title,
               "aria-label": item.ariaLabel,
               onClick: item.onClick,
-              children: item.label
+              children: [
+                item.label,
+                item.action === "open-chat" && /* @__PURE__ */ jsx(ApprovalBadge, { bot_id: chatBotId })
+              ]
             },
             item.action
           ))

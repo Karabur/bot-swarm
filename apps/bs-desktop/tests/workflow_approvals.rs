@@ -1,4 +1,4 @@
-//! Only the Core approval window lists or answers paused workflow steps (`T5.3`, `SEC-U1`).
+//! Only the Core approval panel lists or answers paused workflow steps (`T5.3`, `SEC-U1`).
 
 use anyhow::Result;
 use bs_desktop::state::{AckTestExecutor, DesktopHostState};

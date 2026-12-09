@@ -86,6 +86,11 @@ body {
   cursor: pointer;
 }
 
+.hud-action-btn .bs-approval-badge {
+  display: inline-block;
+  margin-left: 5px;
+}
+
 .hud-action-btn:hover {
   border-color: var(--bs-accent, #5b8cff);
 }

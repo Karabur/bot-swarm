@@ -708,7 +708,7 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
     let skins = skin_list_available_impl(&state)?;
     assert!(skins.iter().any(|s| s.id == "custom-skin"));
 
-    // Sanitizing sends nothing; only the approval window submits (see tests/upstream_pr.rs).
+    // Sanitizing sends nothing; only the approval panel submits (see tests/upstream_pr.rs).
     let pr_out = prepare_upstream_pr(
         &state,
         UpstreamPrSubmitInput {

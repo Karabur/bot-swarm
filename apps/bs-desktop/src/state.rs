@@ -117,7 +117,7 @@ pub struct DesktopHostState {
     /// Timer, OS-event and integration triggers of every trusted Bot (`T4.1`–`T4.3`). They
     /// share [`Self::paused_flag`].
     pub triggers: Arc<bs_runtime::trigger_host::TriggerHost>,
-    /// Upstream PRs queued by skins, waiting for the trusted approval window (`T5.6`).
+    /// Upstream PRs queued by skins, waiting for the trusted approval panel (`T5.6`).
     pub upstream_prs: crate::upstream_pr_commands::UpstreamPrQueue,
     /// Signed webhooks and Slack Socket Mode (`T4.3`); off until the user turns them on.
     pub integrations: Arc<bs_runtime::integrations::IntegrationService>,

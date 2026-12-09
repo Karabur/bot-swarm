@@ -53,6 +53,11 @@ body {
   gap: 6px;
 }
 
+.rpg-btn .bs-approval-badge {
+  display: inline-block;
+  margin-left: 6px;
+}
+
 .rpg-btn {
   appearance: none;
   background: var(--bs-surface-elevated);

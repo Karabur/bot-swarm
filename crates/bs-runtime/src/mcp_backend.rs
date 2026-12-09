@@ -1469,7 +1469,8 @@ impl CoreRuntimeMcpBackend {
             (AccessOutcome::Denied { reason }, _) => reason.clone(),
             (AccessOutcome::Pending { request_id }, _) => format!(
                 "The user has not answered yet. Continue with other work, or tell the user \
-                 that you wait for an answer in the Access window. Ask again later with \
+                 that the request waits for an answer in this chat (the approval panel above the \
+                 message box). Ask again later with \
                  `access.status` and the request id {request_id}."
             ),
         };

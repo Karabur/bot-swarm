@@ -1,4 +1,7 @@
 import type {
+  ApprovalSlotRect,
+  ApprovalSlotSubject,
+  ApprovalsState,
   BotId,
   BotListItem,
   BotManifest,
@@ -290,8 +293,8 @@ export interface ConfigSaveResult {
   /** Canonical SHA-256 of the saved file. */
   sha256: string;
   /**
-   * `true` when the host saved the file but did not trust it: the user must confirm it in the
-   * Core approval window before its triggers / context mounts activate (`SEC-S2`).
+   * `true` when the host saved the file but did not trust it: the user must confirm it in
+   * Core's approval panel before its triggers / context mounts activate (`SEC-S2`).
    */
   pending_config_trust: boolean;
   /**
@@ -333,7 +336,7 @@ export interface ProjectManifestView {
 
 /** User-facing notice for a config save that waits for Core approval. */
 export const PENDING_CONFIG_TRUST_NOTICE =
-  "Saved. Confirm this change in the Bot Swarm approval window to activate it.";
+  "Saved. The change waits for your approval: open a chat of this Bot or Project to approve it.";
 
 /** Saves a Bot workspace. Send the manifest as raw `bot_toml` text or as a parsed `manifest`. */
 export interface BotSaveWorkspaceArgs {
@@ -615,8 +618,9 @@ export class SkinSdkClient {
   }
 
   /**
-   * Queues a PR of a local override for the user's approval. Core sanitizes it and opens the
-   * trusted approval window; nothing is sent until the user presses *Submit* there.
+   * Queues a PR of a local override for the user's approval. Core sanitizes it and shows it
+   * in the approval panel of the Packages view; nothing is sent until the user presses
+   * *Submit* there.
    */
   package_submit_upstream_pr(
     args: UpstreamPrRequest,
@@ -651,6 +655,35 @@ export class SkinSdkClient {
    */
   settings_open_window(): Promise<void> {
     return this.transport.invoke<void>("settings_open_window");
+  }
+
+  /**
+   * Reserves the place of Core's approval panel in this window, or moves it. `subject` says
+   * what the user looks at there; Core shows the approvals that belong to it. `rect` is `null`
+   * while something of the skin covers the slot. A skin cannot read or answer an approval.
+   * Use `<ApprovalSlot>`, which makes these calls.
+   */
+  approval_slot_set(args: {
+    slot_id: string;
+    subject: ApprovalSlotSubject;
+    rect: ApprovalSlotRect | null;
+  }): Promise<void> {
+    return this.transport.invoke<void>("approval_slot_set", args);
+  }
+
+  /** Gives the approval slot back (the view with the slot closed). */
+  approval_slot_clear(args: { slot_id: string }): Promise<void> {
+    return this.transport.invoke<void>("approval_slot_clear", args);
+  }
+
+  /** What waits for the user's decision (kind and owner only), for badges. */
+  approvals_state(): Promise<ApprovalsState> {
+    return this.transport.invoke<ApprovalsState>("approvals_state");
+  }
+
+  /** Fires when the waiting approvals or the height of the open slot change. */
+  onApprovals(cb: (state: ApprovalsState) => void): Promise<() => void> {
+    return this.transport.listen<ApprovalsState>("bs://approvals", cb);
   }
 
   onWorldDelta(cb: (delta: WorldDelta) => void): Promise<() => void> {

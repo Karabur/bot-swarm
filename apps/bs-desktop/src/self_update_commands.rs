@@ -1,11 +1,13 @@
-//! Self-updates in the trusted approval window: list, approve or reject, then restart.
+//! Self-updates in the trusted approval panel: list, approve or reject, then restart.
 //!
 //! A Bot can only ask (`self_update.request`). Core built the commit in its sandbox, and the
 //! user decides here. Approve installs the build that Core made, then the app restarts into
 //! it. A detached helper watches the new build and starts the previous one again if the new
 //! build does not report that it is healthy.
 
-use bs_runtime::self_update::{install, ApprovalView, HostInstall, SelfUpdateService};
+use bs_runtime::self_update::{
+    install, ApprovalView, HostInstall, SelfUpdateService, UpdateRequest,
+};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,7 +21,7 @@ use crate::state::DesktopHostState;
 /// Program that opens an app bundle.
 const MACOS_OPEN: &str = "/usr/bin/open";
 
-/// What the approval window gets back from a decision.
+/// What the approval panel gets back from a decision.
 #[derive(Debug, Clone, Serialize)]
 pub struct SelfUpdateResolution {
     pub request_id: String,
@@ -63,7 +65,7 @@ pub fn start(app: &AppHandle) {
     });
 }
 
-/// Self-updates that wait for the user's decision. Trusted approval window only.
+/// Self-updates that wait for the user's decision. Trusted approval panel only.
 pub fn self_update_list_impl(
     state: &DesktopHostState,
     caller_window_label: &str,
@@ -77,14 +79,14 @@ pub fn self_update_list_impl(
         .collect())
 }
 
-/// Identifiers of the self-updates that wait for a decision (for the tray count).
-pub fn self_update_pending_ids(state: &DesktopHostState) -> Vec<String> {
+/// The self-updates that wait for a decision (for the approval inbox).
+pub fn self_update_pending(state: &DesktopHostState) -> Vec<UpdateRequest> {
     service(state)
-        .map(|service| service.pending().into_iter().map(|r| r.id).collect())
+        .map(|service| service.pending())
         .unwrap_or_default()
 }
 
-/// Approves or rejects a self-update. Trusted approval window only.
+/// Approves or rejects a self-update. Trusted approval panel only.
 ///
 /// On approval the build is installed. The returned plan tells the caller to restart; the
 /// `_impl` does not restart, so tests can call it.

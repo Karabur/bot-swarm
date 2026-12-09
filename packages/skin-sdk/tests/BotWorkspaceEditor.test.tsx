@@ -99,7 +99,7 @@ describe("<BotWorkspaceEditor>", () => {
     const { container } = await mountEditor(sdk, { botId: "bot_main" });
 
     click(container, '[data-action="save-workspace"]');
-    await waitFor(() => expect(container.textContent).toContain("approval window"));
+    await waitFor(() => expect(container.textContent).toContain("waits for your approval"));
     expect(container.textContent).toContain("A third-party skin ran");
   });
 

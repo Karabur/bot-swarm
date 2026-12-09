@@ -22,6 +22,7 @@ import hostCommandsJson from "../contract/host-commands.json";
 import responsesJson from "../contract/responses.json";
 import { SkinSdkClient } from "../src/index.js";
 import type {
+  ApprovalsState,
   BotListItem,
   BotManifest,
   BotModelOptions,
@@ -48,6 +49,7 @@ import type {
   SessionSpawnTaskResult,
   SkinInfo,
   SkinTrustStatus,
+  WaitingApproval,
   WorktreeDiffResponse,
   WorktreeMergeResponse,
 } from "../src/index.js";
@@ -213,6 +215,15 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   package_upstream_pr_status: ["req_1"],
   providers_open_window: [],
   settings_open_window: [],
+  approval_slot_set: [
+    {
+      slot_id: "slot_1",
+      subject: { bot_id: "bot_main", project_id: "proj_a", packages: false },
+      rect: { x: 0, y: 500, width: 600, height: 96 },
+    },
+  ],
+  approval_slot_clear: [{ slot_id: "slot_1" }],
+  approvals_state: [],
 };
 
 describe("Skin SDK ↔ host IPC contract", () => {
@@ -615,6 +626,22 @@ const RESULT_SPECS: Record<
   },
   skin_list_available: { many: true, spec: SKIN_SPEC },
   skin_activate: { spec: SKIN_SPEC },
+  approvals_state: {
+    spec: {
+      waiting: "required",
+      slot: "required",
+    } satisfies Spec<ApprovalsState>,
+    nested: {
+      waiting: {
+        many: true,
+        spec: {
+          kind: "required",
+          bot_id: "required",
+          project_id: "required",
+        } satisfies Spec<WaitingApproval>,
+      },
+    },
+  },
   skin_trust_status: {
     spec: {
       active_skin_id: "required",

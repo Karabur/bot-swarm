@@ -2,6 +2,7 @@ import { useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { useLoad } from "../../hooks/useLoad.js";
 import { useSkinClient } from "../../sdk-context.js";
 import { errorMessage } from "../../utils/errors.js";
+import { ApprovalSlot } from "../approvals/ApprovalSlot.js";
 import { PackageCard } from "./PackageCard.js";
 import { UpstreamPrForm } from "./UpstreamPrForm.js";
 import { useUpstreamPr, type Notice } from "./useUpstreamPr.js";
@@ -42,7 +43,7 @@ export function PackageManager(): ReactNode {
         throw new Error(`Import rejected: ${res.errors.join("; ")}`);
       }
       return res.outcome === "queued_for_approval"
-        ? `Import of ${res.package_id} is waiting for your approval in the Bot Swarm approval window.`
+        ? `Import of ${res.package_id} waits for your approval at the top of this view.`
         : `Imported ${res.package_id} (${res.version})`;
     });
 
@@ -95,6 +96,8 @@ export function PackageManager(): ReactNode {
           </button>
         </div>
       </div>
+      {/* Core shows the approvals that belong to no Bot and no Project here. */}
+      <ApprovalSlot packages />
       <input
         ref={fileInput}
         type="file"

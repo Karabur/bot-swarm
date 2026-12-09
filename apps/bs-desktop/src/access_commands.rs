@@ -12,7 +12,7 @@
 //! - the Tauri command: reads the caller label of the window and calls `*_impl`.
 
 use crate::error::{DesktopError, Result};
-use crate::ipc_commands::now_ms_i64;
+use crate::ipc_commands::{ensure_trusted_approval_caller, now_ms_i64};
 use crate::ssh_keys_commands::{blocking, known_scope_label, ssh_key_scopes};
 use crate::state::DesktopHostState;
 use crate::trusted_ui::{caller_label, TRUSTED_WINDOW_ACCESS};
@@ -752,41 +752,6 @@ pub async fn bot_secret_delete_impl(
 
 // --- Opening the window for a new request ---------------------------------------------------
 
-/// Decides when a waiting request must bring up the Access & Security window.
-///
-/// The app shows it the newest waiting request at a fixed interval. The window opens once for
-/// each request that is newer than every request seen before. So these cases do not take the
-/// focus again:
-/// - the same request on the next look;
-/// - an older request that is the newest again, because the user answered a newer one;
-/// - a request that already waited when the app started.
-#[derive(Debug, Default)]
-pub struct PendingRequestWatcher {
-    started: bool,
-    /// `(created_at_ms, id)` of the newest request seen so far.
-    newest_seen: Option<(i64, String)>,
-}
-
-impl PendingRequestWatcher {
-    /// Takes `(created_at_ms, id)` of the newest waiting request, or `None` when nothing waits.
-    /// Returns `true` when the window must open.
-    pub fn observe(&mut self, newest: Option<(i64, &str)>) -> bool {
-        let first_look = !std::mem::replace(&mut self.started, true);
-        let Some((created_at_ms, id)) = newest else {
-            return false;
-        };
-        let is_new = self
-            .newest_seen
-            .as_ref()
-            .is_none_or(|(seen_ms, seen_id)| (created_at_ms, id) > (*seen_ms, seen_id.as_str()));
-        if !is_new {
-            return false;
-        }
-        self.newest_seen = Some((created_at_ms, id.to_owned()));
-        !first_look
-    }
-}
-
 // --- Caller check plus desktop state ----------------------------------------------------------
 
 pub async fn access_view_impl(
@@ -804,8 +769,23 @@ pub async fn access_resolve_impl(
     approve: bool,
     scope: Option<GrantScope>,
 ) -> Result<AccessRequestView> {
-    ensure_trusted_access_caller(caller_window_label)?;
+    ensure_request_caller(caller_window_label)?;
     access_resolve_for(&state.db, request_id, approve, scope).await
+}
+
+/// The requests that wait for an answer, oldest first. Trusted approval panel only.
+pub async fn access_requests_pending_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+) -> Result<Vec<AccessRequestView>> {
+    ensure_trusted_approval_caller(caller_window_label)?;
+    Ok(load_access_view(&state.db).await?.pending)
+}
+
+/// A request is answered on the Access & Security page or in the approval panel.
+fn ensure_request_caller(window_label: &str) -> Result<()> {
+    ensure_trusted_access_caller(window_label)
+        .or_else(|_| ensure_trusted_approval_caller(window_label))
 }
 
 pub async fn access_grant_add_impl(
@@ -879,6 +859,14 @@ pub async fn access_view(
     state: State<'_, DesktopHostState>,
 ) -> Result<AccessWindowView> {
     access_view_impl(state.inner(), &caller_label(&window)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn access_requests_pending(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+) -> Result<Vec<AccessRequestView>> {
+    access_requests_pending_impl(state.inner(), window.label()).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

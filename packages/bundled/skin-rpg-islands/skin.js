@@ -9,6 +9,7 @@ import {
   useState
 } from "skin://sdk/react.js";
 import {
+  ApprovalBadge,
   useDrawer,
   usePrefersReducedMotion,
   useWorld
@@ -514,7 +515,7 @@ function RpgIslands({ mountsByProject }) {
           project.id
         );
       }) }),
-      /* @__PURE__ */ jsx("div", { className: "rpg-quick-actions", children: quickActions.map(({ label, meaning, action, request }) => /* @__PURE__ */ jsx(
+      /* @__PURE__ */ jsx("div", { className: "rpg-quick-actions", children: quickActions.map(({ label, meaning, action, request }) => /* @__PURE__ */ jsxs(
         "button",
         {
           type: "button",
@@ -523,7 +524,10 @@ function RpgIslands({ mountsByProject }) {
           title: meaning,
           "aria-label": `${label}: ${meaning}`,
           onClick: () => drawer.open(request),
-          children: label
+          children: [
+            label,
+            request.kind === "package_manager" && /* @__PURE__ */ jsx(ApprovalBadge, { packages: true })
+          ]
         },
         action
       )) })

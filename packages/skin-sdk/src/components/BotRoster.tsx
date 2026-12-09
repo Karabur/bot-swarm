@@ -4,6 +4,7 @@ import type { BotId, ProjectId, WorldBot } from "../types.js";
 import { Icon } from "../ui/Icon.js";
 import { StatusDot } from "../ui/StatusDot.js";
 import { PROJECT_WORKSPACE_TOPIC, canonicalChannelId } from "../utils/channels.js";
+import { ApprovalBadge } from "./approvals/ApprovalBadge.js";
 import "./BotRoster.css";
 
 export interface BotRosterProps {
@@ -40,6 +41,11 @@ export function BotRoster(props: BotRosterProps): ReactNode {
           <span className="bs-hash">#</span>
           <span className="bs-bot-name">{PROJECT_WORKSPACE_TOPIC}</span>
         </div>
+        {props.projectId && (
+          <div className="bs-nav-right">
+            <ApprovalBadge project_id={props.projectId} />
+          </div>
+        )}
       </button>
 
       <SectionHead label="Bots" />
@@ -48,6 +54,7 @@ export function BotRoster(props: BotRosterProps): ReactNode {
         <BotRow
           key={bot.id}
           bot={bot}
+          projectId={props.projectId ?? null}
           selected={!props.groupActive && bot.id === props.selectedBotId}
           onSelect={() => props.onSelectBot?.(bot.id)}
           onEdit={() => props.onEditBot?.(bot.id)}
@@ -67,6 +74,7 @@ function SectionHead({ label }: { label: string }): ReactNode {
 
 function BotRow(props: {
   bot: WorldBot;
+  projectId: ProjectId | null;
   selected: boolean;
   onSelect: () => void;
   onEdit: () => void;
@@ -93,6 +101,7 @@ function BotRow(props: {
           </div>
         </div>
         <div className="bs-nav-right">
+          <ApprovalBadge bot_id={bot.id} project_id={props.projectId} />
           <span className="bs-count-pill" data-session-count={activeSessionCount}>
             {activeSessionCount}
           </span>

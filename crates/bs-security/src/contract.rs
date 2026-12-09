@@ -708,7 +708,7 @@ pub enum Decision {
         /// Reason shown to the agent.
         reason: String,
     },
-    /// The user must decide in the trusted approval window.
+    /// The user must decide in the trusted approval panel.
     AskUser {
         /// Question shown to the user.
         prompt: String,

@@ -5,6 +5,7 @@ import { mountSkin } from "skin://sdk/index.js";
 import { useEffect, useEffectEvent, useState } from "skin://sdk/react.js";
 import {
   ActiveSessionsRail,
+  ApprovalBadge,
   BotRoster,
   ChatPane,
   Icon,
@@ -77,7 +78,8 @@ function ClassicDashboard() {
       label: "Extensions",
       action: "open-packages",
       icon: "blocks",
-      onClick: () => drawer.open({ kind: "package_manager" })
+      onClick: () => drawer.open({ kind: "package_manager" }),
+      badge: /* @__PURE__ */ jsx(ApprovalBadge, { packages: true })
     }
   ];
   return /* @__PURE__ */ jsxs("div", { className: "dash-shell", children: [
@@ -105,7 +107,7 @@ function ClassicDashboard() {
           }
         )
       ] }),
-      /* @__PURE__ */ jsx("footer", { className: "dash-sidebar-footer", children: footerActions.map((item) => /* @__PURE__ */ jsx(
+      /* @__PURE__ */ jsx("footer", { className: "dash-sidebar-footer", children: footerActions.map((item) => /* @__PURE__ */ jsxs(
         "button",
         {
           type: "button",
@@ -114,7 +116,10 @@ function ClassicDashboard() {
           title: item.label,
           "aria-label": item.label,
           onClick: item.onClick,
-          children: /* @__PURE__ */ jsx(Icon, { name: item.icon, className: "" })
+          children: [
+            /* @__PURE__ */ jsx(Icon, { name: item.icon, className: "" }),
+            item.badge
+          ]
         },
         item.action
       )) })

@@ -1,6 +1,19 @@
 {
   "_generated": "by apps/bs-desktop/tests/ipc_contract.rs; do not edit",
   "responses": {
+    "approvals_state": {
+      "slot": {
+        "height": 96.0,
+        "slot_id": "slot_1"
+      },
+      "waiting": [
+        {
+          "bot_id": "bot_main",
+          "kind": "self_update",
+          "project_id": "proj_a"
+        }
+      ]
+    },
     "bot_list_all": [
       {
         "bot_id": "bot_main",

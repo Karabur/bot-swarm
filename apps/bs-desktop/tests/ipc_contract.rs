@@ -599,6 +599,21 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
     r.insert("skin_list_available", wire(vec![skin.clone()])?);
     r.insert("skin_activate", wire(skin)?);
     r.insert(
+        "approvals_state",
+        wire(bs_desktop::approval_panel::ApprovalsState {
+            waiting: vec![bs_desktop::approval_inbox::PendingApproval {
+                key: "self-update:sup_1".to_owned(),
+                kind: "self_update",
+                bot_id: Some("bot_main".to_owned()),
+                project_id: Some("proj_a".to_owned()),
+            }],
+            slot: Some(bs_desktop::approval_panel::SlotHeight {
+                slot_id: "slot_1".to_owned(),
+                height: 96.0,
+            }),
+        })?,
+    );
+    r.insert(
         "skin_trust_status",
         wire(SkinTrustStatus {
             active_skin_id: "bundled.skin-classic-dashboard".to_owned(),

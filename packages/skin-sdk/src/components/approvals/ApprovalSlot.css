@@ -1,0 +1,20 @@
+/* The box that Core's approval panel covers. It has no content of its own. */
+.bs-approval-slot {
+  flex-shrink: 0;
+  width: 100%;
+  min-width: 0;
+}
+
+/* A count of approvals that wait in another place: it informs, it never interrupts. */
+.bs-approval-badge {
+  flex-shrink: 0;
+  min-width: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  color: var(--bs-warn-text, #1b1300);
+  background: var(--bs-warn, #f5a623);
+}

@@ -6,6 +6,7 @@
 
 pub mod access_commands;
 pub mod approval_inbox;
+pub mod approval_panel;
 pub mod chat_attachments;
 pub mod chat_commands;
 pub mod error;
@@ -32,7 +33,6 @@ pub use state::{DesktopHostState, DEFAULT_SKIN_ID};
 
 use crate::ipc_commands::ensure_trusted_approval_caller;
 use crate::skin_protocol::{error_to_http_response, resolve_skin_request_for_window};
-use crate::trusted_ui::approval_window::open_or_focus_approval_window;
 use crate::trusted_ui::{resolve_trusted_asset, TRUSTED_WINDOW_APPROVAL};
 use crate::window_manager::{
     clamp_main_window_if_needed, open_or_recreate_main_skin_window, EVENT_WORLD_DELTA,
@@ -243,7 +243,23 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             };
             responder.respond(resp);
         })
+        // A page load in the main window ends the skin's approval slot: the new page
+        // reserves its own.
+        .on_page_load(|webview, payload| {
+            if webview.label() == ipc_commands::MAIN_SKIN_WINDOW_LABEL
+                && payload.event() == tauri::webview::PageLoadEvent::Started
+            {
+                approval_panel::clear_slots(webview.app_handle());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            approval_panel::approval_slot_set,
+            approval_panel::approval_slot_clear,
+            approval_panel::approvals_state,
+            approval_panel::approval_panel_view,
+            approval_panel::approval_panel_set_height,
+            approval_panel::approval_panel_set_busy,
+            access_commands::access_requests_pending,
             ipc_commands::world_get_snapshot,
             ipc_commands::chat_send_message,
             ipc_commands::group_chat_post,
@@ -347,6 +363,10 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                         // Keep Rust daemon & tray alive when closing the main skin window (`FR-U1`).
                         api.prevent_close();
                         let _ = window.hide();
+                        approval_panel::main_window_shown_or_hidden(window.app_handle());
+                    }
+                    WindowEvent::Focused(true) => {
+                        approval_panel::main_window_shown_or_hidden(window.app_handle());
                     }
                     WindowEvent::Moved(position) => {
                         let scale = window.scale_factor().unwrap_or(1.0);
@@ -355,6 +375,18 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                         if let Some(state) = app.try_state::<DesktopHostState>() {
                             let skin_id = state.active_skin_id();
                             state.remember_window_position(&skin_id, [logical.x, logical.y]);
+                        }
+                        approval_panel::main_window_changed(app);
+                    }
+                    WindowEvent::Resized(_) => {
+                        approval_panel::main_window_changed(window.app_handle());
+                    }
+                    // The approval panel is a part of the main window: it goes with it.
+                    WindowEvent::Destroyed => {
+                        let app = window.app_handle();
+                        approval_panel::clear_slots(app);
+                        if let Some(panel) = app.get_webview_window(TRUSTED_WINDOW_APPROVAL) {
+                            let _ = panel.destroy();
                         }
                     }
                     WindowEvent::ScaleFactorChanged { .. } => {
@@ -388,6 +420,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 .flatten();
 
             app.manage(host_state);
+            app.manage(approval_panel::ApprovalPanelState::default());
 
             let app_handle = app.handle().clone();
             {
@@ -406,11 +439,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             // start is confirmed here, and the restart helper waits for that.
             self_update_commands::start(&app_handle);
             live_update::start(&app_handle);
-            // A new access request brings up the Access & Security window.
-            trusted_ui::access_window::spawn_pending_request_watcher(&app_handle);
-            // The tray counts what waits in the approval window, and the window opens for new
-            // items: at startup, for a config an outside edit made untrusted, for a paused
-            // workflow step (review-3 U9).
+            // The tray, the skin and the approval panel learn what waits for a decision. No
+            // window opens for it (docs/ux-rules.md).
             approval_inbox::spawn_approval_inbox_watcher(&app_handle);
 
             let _poller =
@@ -491,7 +521,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 });
             }
 
-            // Forward live WorldDelta events to the active skin & pop open core-approval:// on requests.
+            // Forward live WorldDelta events to the active skin.
             let delta_app = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let mut tray_status = None;
@@ -520,9 +550,6 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                         WorldDelta::EntityUpserted { .. } | WorldDelta::EntityRemoved { .. }
                     ) {
                         tray::refresh_tray_status(&delta_app, &mut tray_status);
-                    }
-                    if matches!(delta, WorldDelta::ApprovalRequested { .. }) {
-                        let _ = open_or_focus_approval_window(&delta_app);
                     }
                     if let Some(win) = delta_app.get_webview_window("main-skin") {
                         let _ = win.emit(EVENT_WORLD_DELTA, &delta);

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Bot Swarm — Core Security Approval</title>
+  <title>Bot Swarm approvals</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -76,21 +76,85 @@
       }
     }
     * { box-sizing: border-box; }
+    html, body { margin: 0; }
     body {
-      margin: 0;
-      padding: 20px;
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      font-size: 13px;
       background: var(--bg);
       color: var(--text);
       line-height: 1.45;
     }
+    #panel {
+      padding: 8px 12px 10px;
+      border-top: 2px solid var(--accent-line);
+    }
     header {
       display: flex;
-      justify-content: space-between;
       align-items: center;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 12px;
-      margin-bottom: 16px;
+      gap: 8px;
+      margin-bottom: 6px;
+      min-width: 0;
+    }
+    header h2 { margin: 0; font-size: 13px; white-space: nowrap; }
+    #context {
+      flex: 1;
+      min-width: 0;
+      color: var(--muted);
+      font-size: 12px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    details.item {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-top: 6px;
+    }
+    details.item > summary {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      cursor: pointer;
+      list-style: none;
+      min-width: 0;
+    }
+    details.item > summary::-webkit-details-marker { display: none; }
+    .item-kind {
+      flex-shrink: 0;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--warn-soft);
+      color: var(--warn-text);
+      border: 1px solid var(--warn);
+    }
+    .item-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .item-open { flex-shrink: 0; color: var(--accent-text); font-weight: 600; font-size: 12px; }
+    details.item[open] .item-open::after { content: "Close"; }
+    details.item:not([open]) .item-open::after { content: "Review"; }
+    details.item > .card { border: 0; border-top: 1px solid var(--border); border-radius: 0 0 8px 8px; margin: 0; }
+    /* Just after the panel moved, a click cannot approve (see `settle`). */
+    body.settling button.approve { pointer-events: none; opacity: 0.5; }
+    .quote { margin: 8px 0; }
+    .quote blockquote {
+      margin: 4px 0 0;
+      padding: 6px 10px;
+      border-left: 3px solid var(--border);
+      background: var(--code-bg);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .sub { color: var(--muted); font-size: 12px; }
+    select {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 8px;
+      background: var(--input-bg);
+      color: var(--text);
+      font: inherit;
     }
     .trust-pill {
       font-size: 11px;
@@ -107,8 +171,7 @@
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 16px;
-      margin-bottom: 16px;
+      padding: 12px;
     }
     .meta {
       display: grid;
@@ -178,7 +241,7 @@
     button.approve { background: var(--approve-bg); border-color: var(--approve-line); color: #fff; }
     button.reject { background: var(--reject-bg); border-color: var(--reject-line); color: #fff; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .empty { color: var(--muted); text-align: center; padding: 48px 16px; }
+    .empty { color: var(--muted); padding: 6px 2px; }
     h3.section { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 18px 0 8px; }
     pre.config {
       margin: 0;
@@ -229,19 +292,14 @@
   </style>
 </head>
 <body>
-  <header>
-    <div>
-      <h2 style="margin:0;font-size:17px;">Core Security Approval Queue</h2>
-      <div style="font-size:12px;color:var(--muted);">Deterministic out-of-AI gate (SEC-U1 / SEC-S3)</div>
-    </div>
-    <span class="trust-pill">core-approval:// isolated</span>
-  </header>
-
-  <section id="self-updates"></section>
-  <main id="queue"><div class="empty">Loading pending approvals...</div></main>
-  <section id="workflow-approvals"></section>
-  <section id="upstream-prs"></section>
-  <section id="config-trust"></section>
+  <div id="panel">
+    <header>
+      <h2>Waiting for your approval</h2>
+      <span id="context"></span>
+      <span class="trust-pill" title="This panel is a part of Bot Swarm Core. A skin or a Bot cannot read it or click in it.">Bot Swarm Core</span>
+    </header>
+    <main id="items"><div class="empty">Loading…</div></main>
+  </div>
 
   <script>
     const invoke = window.__TAURI__?.core?.invoke;
@@ -292,9 +350,6 @@
       return items.join("");
     }
 
-    // Decisions in flight. While one runs, a focus change (the TouchID prompt takes the focus
-    // and gives it back) must not rebuild the cards, or the answer lands in a removed card.
-    let resolving = 0;
 
     // Under a failed decision: nothing was decided, and the item may have changed since it
     // was shown (a changed file, a new hash), so the user reloads and reads it again.
@@ -313,19 +368,21 @@
 
     // Runs one decision: the buttons stay disabled until it ends. On success `reload` shows the
     // new list; on failure the card stays, with the error, the hint and the buttons enabled.
+    //
+    // From the start of a decision the panel is "busy": Core keeps it in its place and the page
+    // keeps its cards, although the item may no longer wait. So the user sees how the decision
+    // ended. The next full reload (`reloadAll`) ends that.
     async function runDecision(buttons, errEl, call, reload) {
       buttons.forEach((b) => { b.disabled = true; });
       errEl.replaceChildren();
-      resolving += 1;
       let ok = false;
       try {
+        await invoke("approval_panel_set_busy", { busy: true });
         await call();
         ok = true;
       } catch (err) {
         showResolveError(errEl, err, reload);
         buttons.forEach((b) => { b.disabled = false; });
-      } finally {
-        resolving -= 1;
       }
       if (ok) await reload();
     }
@@ -336,7 +393,7 @@
         buttons,
         errEl,
         () => invoke("approval_resolve", { req_id: item.req_id, approved, note }),
-        loadQueue,
+        reloadAll,
       );
     }
 
@@ -377,31 +434,11 @@
       const approve = el("button", "approve", "Approve" + (item.requires_touchid ? " (TouchID)" : ""));
       const buttons = [reject, approve];
       reject.addEventListener("click", () => resolveReq(item, false, note, errEl, buttons));
-      approve.addEventListener("click", () => resolveReq(item, true, note, errEl, buttons));
+      approve.addEventListener("click", whenSettled(() => resolveReq(item, true, note, errEl, buttons)));
       actions.appendChild(reject);
       actions.appendChild(approve);
       card.appendChild(actions);
       return card;
-    }
-
-    async function loadQueue() {
-      const root = document.getElementById("queue");
-      if (!invoke) {
-        root.replaceChildren(el("div", "empty", "Tauri IPC bridge unavailable."));
-        return;
-      }
-      try {
-        const items = await invoke("approval_list_pending");
-        if (!items || items.length === 0) {
-          root.replaceChildren(el("div", "empty", "No pending package changes."));
-          return;
-        }
-        root.replaceChildren(...items.map(renderQueueItem));
-      } catch (err) {
-        const failed = el("div", "empty", "Error: " + String(err));
-        failed.style.color = "var(--danger)";
-        root.replaceChildren(failed);
-      }
     }
 
     function el(tag, className, textValue) {
@@ -425,7 +462,7 @@
             note: noteEl.value.trim() || null,
           },
         }),
-        loadConfigTrust,
+        reloadAll,
       );
     }
 
@@ -472,28 +509,11 @@
       if (item.parse_error) approve.disabled = true;
       const buttons = [reject, approve];
       reject.addEventListener("click", () => resolveConfig(item, false, note, errEl, buttons));
-      approve.addEventListener("click", () => resolveConfig(item, true, note, errEl, buttons));
+      approve.addEventListener("click", whenSettled(() => resolveConfig(item, true, note, errEl, buttons)));
       actions.appendChild(reject);
       actions.appendChild(approve);
       card.appendChild(actions);
       return card;
-    }
-
-    async function loadConfigTrust() {
-      const root = document.getElementById("config-trust");
-      if (!invoke) return;
-      try {
-        const items = await invoke("config_trust_list_pending");
-        root.replaceChildren();
-        if (!items || items.length === 0) return;
-        root.appendChild(el("h3", "section", "Config changes awaiting trust (SEC-S2)"));
-        const hint = el("div", null, "These files were saved by a skin or changed outside Bot Swarm. Their triggers and context mounts stay inactive until you trust the exact content shown.");
-        hint.style.cssText = "font-size:12px;color:var(--muted);margin-bottom:10px;";
-        root.appendChild(hint);
-        for (const item of items) root.appendChild(renderConfigItem(item));
-      } catch (err) {
-        root.replaceChildren(el("div", "cfg-error", "Error loading pending configs: " + String(err)));
-      }
     }
 
     async function resolveWorkflow(item, approved, errEl, buttons) {
@@ -505,7 +525,7 @@
           step_id: item.step_id,
           approved,
         }),
-        loadWorkflowApprovals,
+        reloadAll,
       );
     }
 
@@ -535,25 +555,11 @@
       const approve = el("button", "approve", "Approve and continue");
       const buttons = [deny, approve];
       deny.addEventListener("click", () => resolveWorkflow(item, false, errEl, buttons));
-      approve.addEventListener("click", () => resolveWorkflow(item, true, errEl, buttons));
+      approve.addEventListener("click", whenSettled(() => resolveWorkflow(item, true, errEl, buttons)));
       actions.appendChild(deny);
       actions.appendChild(approve);
       card.appendChild(actions);
       return card;
-    }
-
-    async function loadWorkflowApprovals() {
-      const root = document.getElementById("workflow-approvals");
-      if (!invoke) return;
-      try {
-        const items = await invoke("workflow_approvals_list");
-        root.replaceChildren();
-        if (!items || items.length === 0) return;
-        root.appendChild(el("h3", "section", "Workflows waiting for your approval"));
-        for (const item of items) root.appendChild(renderWorkflowItem(item));
-      } catch (err) {
-        root.replaceChildren(el("div", "cfg-error", "Error loading workflow approvals: " + String(err)));
-      }
     }
 
     async function resolvePr(item, submit, errEl, buttons) {
@@ -574,7 +580,7 @@
             errEl.textContent = "Not submitted: " + failed;
             return;
           }
-          await loadUpstreamPrs();
+          await reloadAll();
         },
       );
     }
@@ -616,25 +622,11 @@
       const submit = el("button", "approve", "Submit pull request");
       const buttons = [discard, submit];
       discard.addEventListener("click", () => resolvePr(item, false, errEl, buttons));
-      submit.addEventListener("click", () => resolvePr(item, true, errEl, buttons));
+      submit.addEventListener("click", whenSettled(() => resolvePr(item, true, errEl, buttons)));
       actions.appendChild(discard);
       actions.appendChild(submit);
       card.appendChild(actions);
       return card;
-    }
-
-    async function loadUpstreamPrs() {
-      const root = document.getElementById("upstream-prs");
-      if (!invoke) return;
-      try {
-        const items = await invoke("upstream_prs_pending");
-        root.replaceChildren();
-        if (!items || items.length === 0) return;
-        root.appendChild(el("h3", "section", "Pull requests waiting for your approval"));
-        for (const item of items) root.appendChild(renderPrItem(item));
-      } catch (err) {
-        root.replaceChildren(el("div", "cfg-error", "Error loading pull requests: " + String(err)));
-      }
     }
 
     // A self-update: a Bot's commit of Bot Swarm itself, built by Core in its sandbox. Every
@@ -667,7 +659,7 @@
             statusEl.textContent = done.message;
             return;
           }
-          await loadSelfUpdates();
+          await reloadAll();
         },
       );
     }
@@ -774,35 +766,235 @@
       const approve = el("button", "approve", "Approve, install and restart");
       const buttons = [reject, approve];
       reject.addEventListener("click", () => resolveSelfUpdate(view, false, note, errEl, statusEl, buttons));
-      approve.addEventListener("click", () => resolveSelfUpdate(view, true, note, errEl, statusEl, buttons));
+      approve.addEventListener("click", whenSettled(() => resolveSelfUpdate(view, true, note, errEl, statusEl, buttons)));
       actions.appendChild(reject);
       actions.appendChild(approve);
       card.appendChild(actions);
       return card;
     }
 
-    async function loadSelfUpdates() {
-      const root = document.getElementById("self-updates");
-      if (!invoke) return;
-      try {
-        const items = await invoke("self_update_list");
-        root.replaceChildren();
-        if (!items || items.length === 0) return;
-        root.appendChild(el("h3", "section", "Self-update of Bot Swarm waiting for your approval"));
-        for (const item of items) root.appendChild(renderSelfUpdate(item));
-      } catch (err) {
-        root.replaceChildren(el("div", "cfg-error", "Error loading self-updates: " + String(err)));
+    // An access request: a Bot asks for a folder, a network host or an SSH host.
+    const SCOPE_CHOICES = {
+      once: "This time only",
+      session: "This session",
+      bot: "This Bot",
+      project: "This project",
+      global: "Every Bot",
+    };
+    const ACCESS_SOURCES = { bot: "Asked by the Bot", egress_proxy: "Network gateway", ssh_agent: "SSH agent" };
+
+    function renderAccessRequest(request) {
+      const card = el("section", "card");
+      const meta = el("div", "meta");
+      const fields = [
+        ["Asked by", request.bot_id ? "Bot " + request.bot_id : "Session " + request.session_id],
+        ["Source", ACCESS_SOURCES[request.source] || request.source],
+      ];
+      if (request.project_id) fields.push(["Project", request.project_id]);
+      for (const [k, v] of fields) {
+        const d = el("div");
+        d.appendChild(el("strong", null, k + ": "));
+        d.appendChild(document.createTextNode(String(v ?? "")));
+        meta.appendChild(d);
       }
+      card.appendChild(meta);
+      // Written by Bot Swarm.
+      card.appendChild(el("div", null, request.summary));
+      // Written by the Bot: untrusted, so a marked quote of plain text.
+      if (request.reason) {
+        const quote = el("div", "quote");
+        quote.appendChild(el("div", "sub", "Reason in the Bot's own words. Bot Swarm did not check it."));
+        quote.appendChild(el("blockquote", null, request.reason));
+        card.appendChild(quote);
+      } else if (request.source === "bot") {
+        card.appendChild(el("div", "sub", "The Bot gave no reason."));
+      }
+      const errEl = el("div", "cfg-error");
+      card.appendChild(errEl);
+      const actions = el("div", "actions");
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", "How far the permission reaches");
+      const scopes = request.scopes || [];
+      for (const scope of scopes) {
+        const option = el("option", null, SCOPE_CHOICES[scope] || scope);
+        option.value = scope;
+        select.appendChild(option);
+      }
+      const deny = el("button", "reject", "Deny");
+      const allow = el("button", "approve", "Allow");
+      // A request with no possible scope can only be denied.
+      const buttons = scopes.length === 0 ? [deny] : [deny, allow];
+      allow.disabled = scopes.length === 0;
+      const answer = (approve) => runDecision(
+        buttons,
+        errEl,
+        () => invoke("access_resolve", {
+          request_id: request.id,
+          approve,
+          scope: approve ? select.value : null,
+        }),
+        reloadAll,
+      );
+      deny.addEventListener("click", () => answer(false));
+      allow.addEventListener("click", whenSettled(() => answer(true)));
+      actions.append(el("span", "sub", "Allow for"), select, deny, allow);
+      card.appendChild(actions);
+      return card;
     }
 
-    async function loadAll() {
-      await Promise.all([loadSelfUpdates(), loadQueue(), loadWorkflowApprovals(), loadUpstreamPrs(), loadConfigTrust()]);
+    // Every kind of item: the command that lists it, its key (the same key Core makes in
+    // `approval_inbox.rs`), and how its row and its card look.
+    const KINDS = [
+      {
+        cmd: "self_update_list",
+        label: "Self-update",
+        key: (view) => "self-update:" + view.request.id,
+        title: (view) => view.request.summary,
+        render: renderSelfUpdate,
+      },
+      {
+        cmd: "access_requests_pending",
+        label: "Access request",
+        key: (request) => "access:" + request.id,
+        title: (request) => request.summary,
+        render: renderAccessRequest,
+      },
+      {
+        cmd: "approval_list_pending",
+        label: "Package change",
+        key: (item) => "package:" + item.req_id,
+        title: (item) => item.target_package_id + ": " + item.rationale,
+        render: renderQueueItem,
+      },
+      {
+        cmd: "workflow_approvals_list",
+        label: "Workflow step",
+        key: (item) => "workflow:" + item.run_id + "/" + item.step_id,
+        title: (item) => item.workflow_id + " · " + item.step_id,
+        render: renderWorkflowItem,
+      },
+      {
+        cmd: "upstream_prs_pending",
+        label: "Pull request",
+        key: (item) => "upstream-pr:" + item.request_id,
+        title: (item) => item.request.title,
+        render: renderPrItem,
+      },
+      {
+        cmd: "config_trust_list_pending",
+        label: "Config change",
+        key: (item) => "config:" + item.config_path + ":" + item.sha256,
+        title: (item) => (item.kind === "bot" ? "bot.toml" : "project.toml") + " of " + item.name,
+        render: renderConfigItem,
+      },
+    ];
+
+    // Just after the panel appeared or moved, a click cannot approve. So a skin cannot put an
+    // Approve button under the pointer at the moment of a click.
+    const SETTLE_MS = 700;
+    let settleTimer = null;
+    function settle() {
+      document.body.classList.add("settling");
+      clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => document.body.classList.remove("settling"), SETTLE_MS);
+    }
+    function whenSettled(action) {
+      return () => {
+        if (!document.body.classList.contains("settling")) action();
+      };
+    }
+    // Only a click of the pointer approves: Enter and Space on an Approve button do nothing.
+    for (const type of ["keydown", "keyup"]) {
+      document.addEventListener(type, (event) => {
+        if ((event.key === "Enter" || event.key === " ") && event.target?.closest?.("button.approve")) {
+          event.preventDefault();
+        }
+      }, true);
     }
 
-    window.addEventListener("focus", () => {
-      if (resolving === 0) loadAll();
+    // The rows on the page, by key. A row that still waits is kept as it is, so a note that
+    // the user types and an open card survive a change of the list.
+    const rows = new Map();
+    let shownHeight = -1;
+
+    function reportHeight() {
+      const height = Math.ceil(document.getElementById("panel").getBoundingClientRect().height);
+      if (height === shownHeight) return;
+      shownHeight = height;
+      invoke?.("approval_panel_set_height", { height })?.catch?.(() => {});
+    }
+
+    function renderRow(kind, key, item) {
+      const row = el("details", "item");
+      row.dataset.key = key;
+      const summary = el("summary");
+      summary.appendChild(el("span", "item-kind", kind.label));
+      summary.appendChild(el("span", "item-title", kind.title(item)));
+      summary.appendChild(el("span", "item-open"));
+      row.appendChild(summary);
+      row.appendChild(kind.render(item));
+      row.addEventListener("toggle", reportHeight);
+      return row;
+    }
+
+    // Reads what the panel shows here and draws it. `fresh` draws every row again (after a
+    // decision, when an item may have changed).
+    async function loadAll(fresh) {
+      const root = document.getElementById("items");
+      if (!invoke) {
+        root.replaceChildren(el("div", "empty", "Tauri IPC bridge unavailable."));
+        return;
+      }
+      let view;
+      let lists;
+      try {
+        if (fresh) await invoke("approval_panel_set_busy", { busy: false });
+        view = await invoke("approval_panel_view");
+        // A decision runs or its result is on the page: keep the cards.
+        if (view.busy && !fresh) return;
+        lists = await Promise.all(KINDS.map((kind) => invoke(kind.cmd).then(
+          (items) => ({ kind, items: items || [] }),
+          (err) => ({ kind, items: [], error: String(err) }),
+        )));
+      } catch (err) {
+        const failed = el("div", "cfg-error", "Error: " + String(err));
+        root.replaceChildren(failed);
+        reportHeight();
+        return;
+      }
+      document.getElementById("context").textContent = view.context || "";
+      const keys = new Set(view.keys || []);
+      if (fresh) rows.clear();
+      const nodes = [];
+      const seen = new Set();
+      for (const { kind, items, error } of lists) {
+        if (error) nodes.push(el("div", "cfg-error", kind.label + ": " + error));
+        for (const item of items) {
+          const key = kind.key(item);
+          if (!keys.has(key)) continue;
+          seen.add(key);
+          if (!rows.has(key)) rows.set(key, renderRow(kind, key, item));
+          nodes.push(rows.get(key));
+        }
+      }
+      for (const key of [...rows.keys()]) if (!seen.has(key)) rows.delete(key);
+      if (nodes.length === 0) nodes.push(el("div", "empty", "Nothing waits here."));
+      root.replaceChildren(...nodes);
+      reportHeight();
+    }
+
+    const reloadAll = () => loadAll(true);
+
+    // Core says that the list, the context or the place of the panel changed.
+    window.__TAURI__?.event?.listen?.("bs://approval-panel", (event) => {
+      if (event?.payload?.moved) settle();
+      loadAll(false);
     });
-    loadAll();
+    window.addEventListener("resize", reportHeight);
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(reportHeight).observe(document.getElementById("panel"));
+    }
+    loadAll(false);
   </script>
 </body>
 </html>

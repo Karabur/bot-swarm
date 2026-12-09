@@ -4,7 +4,6 @@
 //! The Settings window (`core-settings`) shows several pages; its sidebar switches between
 //! them. Each page keeps its own IPC rights: see [`SettingsSection`] and [`caller_label`].
 
-pub mod access_window;
 pub mod approval_window;
 pub mod palette_window;
 pub mod providers_window;
@@ -234,7 +233,7 @@ fn trusted_html(body: Vec<u8>) -> SkinAssetResponse {
 /// Serves compiled-in trusted HTML assets exclusively to matching Core window labels.
 ///
 /// Never reads from `packages/local/` (`SEC-S3`). The Settings window gets every Settings page;
-/// the approval window and the palette get only their own page.
+/// the approval panel and the palette get only their own page.
 pub fn resolve_trusted_asset(rel_path: &str, window_label: &str) -> Result<SkinAssetResponse> {
     let trimmed = rel_path.trim_start_matches('/');
     let not_found = || {
@@ -281,14 +280,14 @@ mod tests {
         let approval = resolve_trusted_asset("approval.html", TRUSTED_WINDOW_APPROVAL)
             .expect("core-approval must load embedded approval.html");
         assert_eq!(approval.status, 200);
-        assert!(String::from_utf8_lossy(&approval.body).contains("Core Security Approval Queue"));
+        assert!(String::from_utf8_lossy(&approval.body).contains("Waiting for your approval"));
 
         let palette = resolve_trusted_asset("palette.html", TRUSTED_WINDOW_PALETTE)
             .expect("core-palette must load embedded palette.html");
         assert_eq!(palette.status, 200);
         assert!(String::from_utf8_lossy(&palette.body).contains("Command Palette"));
 
-        // Only the Settings window loads a Settings page. The approval window and the palette
+        // Only the Settings window loads a Settings page. The approval panel and the palette
         // load only their own page, and no other label loads anything.
         for section in SettingsSection::ALL {
             for label in [TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_PALETTE] {

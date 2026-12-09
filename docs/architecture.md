@@ -246,7 +246,7 @@ sequenceDiagram
     participant Bot as Bot / Session
     participant Core as Rust Core (Deterministic Gate)
     participant Sandbox as Verification Sandbox
-    participant TrustedUI as Native Core Approval Dialog / Paired Client
+    participant TrustedUI as Core Approval Panel / Paired Client
 
     Bot->>Core: Submit ChangeRequest (diff + target package + rationale)
     Core->>Sandbox: Lint + validate manifest + run sandboxed test.js
@@ -256,6 +256,13 @@ sequenceDiagram
     Core->>Core: If approved: snapshot code + plugin state, write packages/local/, hot-reload (<1s)
     Core-->>Bot: ApprovalResult (applied | rejected)
 ```
+
+**The approval panel (desktop).** Every item that waits for the user's decision shows in one Core-owned panel: self-updates, package change requests, configs that wait for trust, paused workflow steps, upstream pull requests and access requests.
+
+- **It is in the chat, and it is not the skin.** The panel is a window without a frame, with its own WebView (`core-approval`, page `core-approval://`), attached to the main window as a child. To the user it is a part of the chat. The skin cannot read it, change it or click in it, and only a call from this WebView may list or answer an item.
+- **The skin says where, Core says what.** A skin puts `<ApprovalSlot>` (Skin SDK) in a view: an empty box. It reports the place of the box and what the user looks at there (a Bot, a Project, or the Packages view). Core puts the panel over the box and shows the items that belong to that context. The page reads each item from Core. Nothing that the skin sends is shown. The skin gets only the kind and the owner of each waiting item, for badges (`<ApprovalBadge>`).
+- **What a skin can do, and what not.** It can hide the panel, move it inside the main window, or draw a false one. It cannot make the panel approve: no skin command answers an item. The page ignores a click on an approve button for a short time after the panel moved, and the keyboard cannot approve, so a skin cannot bring a button under the pointer or send a key to it.
+- **Nothing opens by itself.** An approval waits in its context until the user goes there ([UX rule 1](./ux-rules.md#1-one-context-no-interruptions)). The tray menu, the Bot rows and the Packages button show counts.
 
 ### 5.4 Host-Level Secret Placeholders & Vault Unlock (`SEC-U3`, `SEC-S1`)
 1. **Vault Storage & Unlock:** Phase 1 macOS uses native **macOS Keychain** (`keyring`); Phase 2 headless Linux uses an encrypted vault defaulting to **Remote Unlock ("Unseal")** over Tailscale/LAN (key in server RAM only), with optional **`systemd-creds` / TPM2** auto-unlock.
@@ -267,7 +274,7 @@ One Core-owned window, **Settings** (`core-settings`, tray → **Settings…**),
 
 - **Pages.** Each page is compiled into the app and served only to the Settings window (`skin://core-trusted/<page>`). Core adds the shared styles and the sidebar when it serves a page. A skin cannot load these pages and cannot call their commands.
 - **Rights of a page.** A command of a page works only while the Settings window shows that page. Core reads the page from the URL of the window and gives the call the caller label of that page (`core-providers`, `core-access`, `core-settings`, `core-ssh-keys`, `core-audit`). So the script of one page cannot call the commands of another page. A Settings window on any other URL has no rights.
-- **A page that needs the user.** A new access request opens the window on Access & Security. When the window already shows another page, it stays there (no input and no sign-in flow is lost) and the sidebar marks Access & Security.
+- **A page that needs the user.** The window never opens by itself ([UX rule 1](./ux-rules.md#1-one-context-no-interruptions)). A new access request waits in the approval panel of the chat it belongs to (§5.3). The Access & Security page lists it too.
 
 Two of the pages decide what a Bot can reach beyond its own workspace. The design of the layer behind them is in [`res-4-sandbox-extensions-design.md`](./plan/spikes/res-4-sandbox-extensions-design.md).
 

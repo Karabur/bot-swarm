@@ -9,11 +9,11 @@
 use anyhow::Result;
 use bs_desktop::access_commands::{
     access_grant_add_for, access_grant_add_impl, access_grant_revoke_for, access_grant_revoke_impl,
-    access_resolve_for, access_resolve_impl, access_view_for, access_view_impl,
-    builtin_extension_manifests, clean_host_pattern, ensure_trusted_access_caller,
-    github_token_delete_impl, github_token_set_impl, github_tokens_list_impl, scope_options,
-    security_settings_get_for, security_settings_get_impl, security_settings_set_for,
-    security_settings_set_impl, GrantAddInput, GrantKind, PendingRequestWatcher, ScopeOption,
+    access_requests_pending_impl, access_resolve_for, access_resolve_impl, access_view_for,
+    access_view_impl, builtin_extension_manifests, clean_host_pattern,
+    ensure_trusted_access_caller, github_token_delete_impl, github_token_set_impl,
+    github_tokens_list_impl, scope_options, security_settings_get_for, security_settings_get_impl,
+    security_settings_set_for, security_settings_set_impl, GrantAddInput, GrantKind, ScopeOption,
     ACCESS_ACTOR, AUDIT_GITHUB_TOKEN_DELETE, AUDIT_GITHUB_TOKEN_SET,
 };
 use bs_desktop::ipc_commands::{
@@ -251,11 +251,21 @@ async fn only_the_core_access_window_reads_or_changes_access_and_security() -> R
         assert!(is_untrusted(
             &access_view_impl(&state, label).await.unwrap_err()
         ));
-        assert!(is_untrusted(
-            &access_resolve_impl(&state, label, &request_id, true, Some(GrantScope::Global))
-                .await
-                .unwrap_err()
-        ));
+        // The approval panel may answer a request (and only that): see the end of this test.
+        if label != "core-approval" {
+            assert!(is_untrusted(
+                &access_resolve_impl(&state, label, &request_id, true, Some(GrantScope::Global))
+                    .await
+                    .unwrap_err()
+            ));
+        }
+        if label != "core-approval" {
+            assert!(is_untrusted(
+                &access_requests_pending_impl(&state, label)
+                    .await
+                    .unwrap_err()
+            ));
+        }
         assert!(is_untrusted(
             &access_grant_add_impl(
                 &state,
@@ -329,10 +339,25 @@ async fn only_the_core_access_window_reads_or_changes_access_and_security() -> R
         assert!(audit_actors(&state.db, kind).await?.is_empty(), "{kind}");
     }
 
-    // The trusted window can answer the request.
-    let answered =
-        access_resolve_impl(&state, win, &request_id, true, Some(GrantScope::Bot)).await?;
+    // The approval panel lists the request. The panel or the trusted page can answer it.
+    let waiting = access_requests_pending_impl(&state, "core-approval").await?;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id, request_id);
+    let answered = access_resolve_impl(
+        &state,
+        "core-approval",
+        &request_id,
+        true,
+        Some(GrantScope::Bot),
+    )
+    .await?;
     assert_eq!(answered.status, "approved");
+    assert!(access_requests_pending_impl(&state, "core-approval")
+        .await?
+        .is_empty());
+    assert!(is_untrusted(
+        &access_requests_pending_impl(&state, win).await.unwrap_err()
+    ));
     Ok(())
 }
 
@@ -966,33 +991,6 @@ async fn without_a_secret_store_the_window_says_so_and_stores_no_token() -> Resu
         Err(DesktopError::SecretStoreUnavailable)
     ));
     Ok(())
-}
-
-#[test]
-fn the_window_opens_once_for_each_new_request() {
-    // Nothing waits: nothing opens.
-    let mut watcher = PendingRequestWatcher::default();
-    assert!(!watcher.observe(None));
-    // A new request opens the window once.
-    assert!(watcher.observe(Some((1_000, "req_a"))));
-    assert!(!watcher.observe(Some((1_000, "req_a"))));
-    // A newer one opens it again.
-    assert!(watcher.observe(Some((2_000, "req_b"))));
-    assert!(!watcher.observe(Some((2_000, "req_b"))));
-    // The user answers `req_b`. The older `req_a` is the newest again: no second focus.
-    assert!(!watcher.observe(Some((1_000, "req_a"))));
-    // Everything is answered, then a new request arrives.
-    assert!(!watcher.observe(None));
-    assert!(watcher.observe(Some((3_000, "req_c"))));
-    // Two requests in the same millisecond: the later id is newer.
-    assert!(watcher.observe(Some((3_000, "req_d"))));
-    assert!(!watcher.observe(Some((3_000, "req_c"))));
-
-    // A request that already waited when the app started does not open the window.
-    let mut watcher = PendingRequestWatcher::default();
-    assert!(!watcher.observe(Some((1_000, "req_old"))));
-    assert!(!watcher.observe(Some((1_000, "req_old"))));
-    assert!(watcher.observe(Some((2_000, "req_new"))));
 }
 
 /// Secrets for package extensions: only names come back, the vault name has the `ext.` prefix,

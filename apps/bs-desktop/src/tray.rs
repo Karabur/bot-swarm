@@ -7,7 +7,6 @@ use crate::ipc_commands::{
 };
 use crate::live_update::{self, LiveUpdateState, PendingUpdate};
 use crate::state::{DesktopHostState, DEFAULT_SKIN_ID};
-use crate::trusted_ui::approval_window::open_or_focus_approval_window;
 use crate::trusted_ui::palette_window::open_or_focus_palette_window;
 use crate::trusted_ui::settings_window::open_or_focus_settings_window;
 use crate::window_manager::{open_or_recreate_main_skin_window, show_main_window};
@@ -57,7 +56,7 @@ static EXIT_ARMED: Mutex<Option<(ExitKind, Instant)>> = Mutex::new(None);
 /// Set once sessions are being stopped for an exit; later clicks do nothing.
 static EXIT_STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Items the approval window lists now; kept by the approval inbox watcher.
+/// Items the approval panel lists now; kept by the approval inbox watcher.
 static PENDING_APPROVALS: AtomicUsize = AtomicUsize::new(0);
 
 /// Stores the number of waiting approvals. Returns `true` when it changed.
@@ -65,12 +64,12 @@ pub fn set_pending_approvals(count: usize) -> bool {
     PENDING_APPROVALS.swap(count, Ordering::Relaxed) != count
 }
 
-/// Number of items the approval window lists, as of the last look.
+/// Number of items the approval panel lists, as of the last look.
 pub fn pending_approvals() -> usize {
     PENDING_APPROVALS.load(Ordering::Relaxed)
 }
 
-/// Label of the tray item that reopens the approval window.
+/// Label of the tray item that reopens the approval panel.
 pub fn approvals_label(pending: usize) -> String {
     if pending == 0 {
         "Approvals…".to_owned()
@@ -163,7 +162,7 @@ pub struct SkinMenuEntry {
 }
 
 /// Computes the aggregate tray status from the sessions and Bots of [`WorldSnapshot`], the
-/// number of items in the approval window and the global pause flag (review-3 U10).
+/// number of items in the approval panel and the global pause flag (review-3 U10).
 ///
 /// A session that waits for input, a waiting approval or a Bot in error or waiting for config
 /// trust needs attention; a queued or running session means work is going on.
@@ -587,9 +586,11 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
         return;
     }
 
+    // The user asks what waits: show the main window, where each waiting item has a badge on
+    // its Bot or on Packages. The approval itself is in the chat of that Bot.
     if menu_id == MENU_ID_APPROVALS {
-        if let Err(err) = open_or_focus_approval_window(app) {
-            tracing::warn!(error = %err, "could not open the approval window");
+        if let Err(err) = show_main_window(app) {
+            tracing::warn!(error = %err, "could not show the main window");
         }
         return;
     }

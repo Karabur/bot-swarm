@@ -297,7 +297,7 @@ pub fn activity_kind_for_tool(
         | "group_chat.ack_no_reply"
         | "group_chat.list_channels" => ActivityKind::Chatting,
 
-        // The agent waits for the user's answer in the trusted Access window.
+        // The agent waits for the user's answer in the trusted approval panel.
         "access.request" | "access.status" => ActivityKind::WaitingHuman,
 
         "session.spawn_task" | "session.steer" | "session.cancel" | "subagent.spawn"

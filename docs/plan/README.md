@@ -100,7 +100,7 @@ Status of each task on 2026-12-03. A phase file holds the details in its **Statu
 | `T6.1` | Tauri macOS app, `skin://`, typed IPC | Built | |
 | `T6.2` | Polygon hit-testing, clamping, FPS throttling | Built | macOS. The Linux path is in `T8.1`. |
 | `T6.3` | Tray safe-mode menu | Built | |
-| `T6.4` | Trusted windows, TouchID, command palette | Built | |
+| `T6.4` | Trusted windows, TouchID, command palette | Built, differs | Approvals show in a Core-owned panel in the chat, not in a window. No Touch ID for a self-update. |
 | `T6.5` | Skin SDK runtime and `WorldStore` | Built | |
 | `T6.6` | Skin SDK chat, task and workspace components | Built | |
 | `T6.7` | Skin SDK launcher, settings, overlay manager | Built | |

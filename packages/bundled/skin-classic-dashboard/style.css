@@ -61,6 +61,7 @@ body {
   color: var(--bs-text-muted, #8b95a7);
   border: none;
   border-radius: 6px;
+  position: relative;
   width: 30px;
   height: 28px;
   padding: 0;
@@ -70,6 +71,18 @@ body {
   justify-content: center;
   flex: none;
   transition: background 120ms ease, color 120ms ease;
+}
+
+/* A count on a tool button (approvals that wait in the Packages view). */
+.dash-tool-btn .bs-approval-badge {
+  position: absolute;
+  top: -5px;
+  right: -7px;
+  min-width: 15px;
+  padding: 0 4px;
+  font-size: 10px;
+  line-height: 15px;
+  pointer-events: none;
 }
 
 .dash-tool-btn svg {

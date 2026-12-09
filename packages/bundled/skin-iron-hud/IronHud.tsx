@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  ApprovalBadge,
   useDrawer,
   useLoad,
   usePrefersReducedMotion,
@@ -99,6 +100,7 @@ export function IronHud(): ReactNode {
     if (task) drawer.open({ kind: "session_inspector", sessionId: task.id });
   };
 
+  const chatBotId = world.getBots().at(0)?.id ?? "bot_main";
   const actions: Array<{
     label: string;
     action: string;
@@ -110,7 +112,7 @@ export function IronHud(): ReactNode {
       label: "Chat",
       action: "open-chat",
       onClick: () =>
-        drawer.open({ kind: "bot_chat", botId: world.getBots().at(0)?.id ?? "bot_main" }),
+        drawer.open({ kind: "bot_chat", botId: chatBotId }),
     },
     {
       label: "Workflows",
@@ -221,6 +223,7 @@ export function IronHud(): ReactNode {
               onClick={item.onClick}
             >
               {item.label}
+              {item.action === "open-chat" && <ApprovalBadge bot_id={chatBotId} />}
             </button>
           ))}
         </div>

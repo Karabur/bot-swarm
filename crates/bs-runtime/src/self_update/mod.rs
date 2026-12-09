@@ -9,7 +9,7 @@
 //!    of the session's task worktree.
 //! 2. **Build.** Core builds that commit in its own sandbox ([`pipeline`]): no network, no
 //!    secrets, its own build folders.
-//! 3. **Approval.** The trusted approval window shows the diff against the *running build*,
+//! 3. **Approval.** The trusted approval panel shows the diff against the *running build*,
 //!    the sensitive areas it touches ([`classify`]) and the build result. A sensitive area
 //!    makes the approval need Touch ID.
 //! 4. **Install.** After approval Core installs the bundle that it built ([`install`]), merges
@@ -58,9 +58,9 @@ pub const SELF_UPDATE_SESSION_EVENT: &str = "self_update";
 const MAX_SUMMARY_CHARS: usize = 2000;
 /// Largest diff that is stored.
 const MAX_STORED_DIFF_BYTES: usize = 8 * 1024 * 1024;
-/// Largest diff text that the approval window receives.
+/// Largest diff text that the approval panel receives.
 const MAX_SHOWN_DIFF_CHARS: usize = 400_000;
-/// Build log text that the approval window receives.
+/// Build log text that the approval panel receives.
 const SHOWN_LOG_CHARS: usize = 6000;
 /// Most commits listed in a request.
 const MAX_LISTED_COMMITS: &str = "200";
@@ -108,7 +108,7 @@ struct Seed {
     commit: String,
 }
 
-/// A request as the approval window shows it.
+/// A request as the approval panel shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct ApprovalView {
     pub request: UpdateRequest,
@@ -320,7 +320,7 @@ impl SelfUpdateService {
         store::tail(&text, max_chars)
     }
 
-    /// Request `id` with its diff and build log, for the approval window.
+    /// Request `id` with its diff and build log, for the approval panel.
     pub fn approval_view(&self, id: &str) -> Option<ApprovalView> {
         let request = self.store.load(id)?;
         let full = self.store.read_text(id, DIFF_FILE);
@@ -985,7 +985,8 @@ impl SelfUpdateService {
             UpdateStatus::PendingApproval => (
                 0,
                 "The build passed and the user must decide. End your turn and tell the user \
-                 that the update waits in the approval window. Do not poll.",
+                 that the update waits for approval in this chat (the approval panel above the \
+                 message box). Do not poll.",
             ),
             UpdateStatus::Installing | UpdateStatus::Installed => (
                 0,

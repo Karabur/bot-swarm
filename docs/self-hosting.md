@@ -8,7 +8,7 @@ Bot's commit:
 1. You ask the Bot for a change.
 2. The Bot makes the change in a git worktree, runs the checks, and commits.
 3. The Bot calls `self_update.request`. Core builds that commit in its own sandbox.
-4. The approval window shows the diff against the running build, and the build result.
+4. The approval panel shows the diff against the running build, and the build result.
 5. You approve. Core installs the build, merges the commit into your checkout, and restarts
    the app. Or you reject, and nothing changes.
 
@@ -56,7 +56,7 @@ write the files again. The Builder uses the `claude` harness. If you signed in t
 provider, change `harness` in `bot.toml`.
 
 Then open the repository as a Project in Bot Swarm. A config file that an agent or a tool wrote
-is not trusted until you approve it: the approval window shows `project.toml` and `bot.toml`
+is not trusted until you approve it: the approval panel shows `project.toml` and `bot.toml`
 as pending. Approve both.
 
 ## 2. Enable the two extensions
@@ -96,11 +96,12 @@ makes the change, runs the checks, and commits on a `bs/<bot>/...` branch. Then 
 
 ## 4. Approve or reject
 
-The build starts when the Bot asks. The request reaches the approval window (tray →
-**Approvals**) only after the build passes. A failed build goes back to the Bot with the end of
+The build starts when the Bot asks. The request reaches the approval panel only after
+the build passes. The panel is in the chat of the Bot that asked, above the message box. No
+window opens: when you are in another chat, the Bot's row shows a count, and the request waits. A failed build goes back to the Bot with the end of
 the build log, and you see no request.
 
-The approval window shows:
+The approval panel shows:
 
 - The Bot's summary, marked as the Bot's words.
 - The commits and the changed files, with the full diff. The diff compares the commit with the
@@ -215,7 +216,7 @@ Bot's session:
 - **Source.** Core takes the commit from the git object store, not from the worktree. A file
   that the Bot did not commit is not in the build.
 - **Script.** Core runs `apps/bs-desktop/scripts/package-macos.sh` of the commit. A change to
-  it shows as a build-script change in the approval window.
+  it shows as a build-script change in the approval panel.
 - **Profile.** A self-update is a debug build (the build ID ends in `-debug`), because a debug
   build is much faster. `./run.sh` installs a release build. To make self-updates release
   builds, start the app with `BOT_SWARM_SELF_UPDATE_PROFILE=release` in its environment.
@@ -224,7 +225,7 @@ Bot's session:
   the install.
 
 One limit: the installed app is not sandboxed. A change that you approve runs with your rights
-after the restart. The approval window is the gate. Read the diff.
+after the restart. The approval panel is the gate. Read the diff.
 
 ## Check the build pipeline by hand
 
@@ -240,7 +241,7 @@ The log is `~/.bot-swarm/self-dev/check.log`.
 
 - Install the app or restart it. `~/Applications/Bot Swarm` is outside the workspace, so the
   sandbox refuses the write. The Bot's instructions also forbid `./run.sh`.
-- Approve its own request. Only the trusted approval window can call the approve command.
+- Approve its own request. Only the trusted approval panel can call the approve command.
 - Change what you approved. The request names a commit ID. The build, the diff, the install
   and the merge all use that ID.
 - Read or write `~/.bot-swarm`. The core deny list does not change.
@@ -273,7 +274,7 @@ Manual, on macOS, with the desktop app installed by `./run.sh`.
 3. With `bundled.sandbox.self-dev` off, the Bot's tool list has no `self_update.*` tool. With it
    on, in a Project that mounts the checkout, the list has both.
 4. The Bot makes a small change (for example, a typo in `docs/highlights.md`) in a task
-   worktree, commits, and asks for a self-update. The approval window shows the request after
+   worktree, commits, and asks for a self-update. The approval panel shows the request after
    the build, with the diff and no sensitive area.
 5. **Reject** with a note: the Bot's session gets the note, and nothing is installed.
 6. **Approve**: the app restarts, the tray menu shows the new build name,

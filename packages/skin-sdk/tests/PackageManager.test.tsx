@@ -110,7 +110,7 @@ describe("<PackageManager>", () => {
     }));
     pickZip(container, "neon.zip");
     await waitFor(() => {
-      expect(container.textContent).toContain("Import of acme.neon is waiting for your approval");
+      expect(container.textContent).toContain("Import of acme.neon waits for your approval at the top of this view");
     });
     expect(callsOf(sdk, "package_import_zip")).toEqual([
       { filename: "neon.zip", bytes_base64: "UEs=" },

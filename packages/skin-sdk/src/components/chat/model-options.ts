@@ -160,7 +160,7 @@ export function providerNote(options: BotModelOptions, provider: ModelProvider):
   if (options.pending_config_trust) {
     return {
       kind: "warning",
-      text: "This Bot's settings wait for your approval. The Bot runs again after you approve them.",
+      text: "This Bot's settings wait for your approval above the message box. The Bot runs again after you approve them.",
     };
   }
   return null;

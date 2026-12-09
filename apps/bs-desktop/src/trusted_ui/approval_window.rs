@@ -1,12 +1,10 @@
-//! Isolated `core-approval://` window spawning and pending approval view models (`T6.4`, `SEC-S3`).
+//! View model of a package change request in the approval panel (`T6.4`, `SEC-S3`). The panel
+//! window itself is [`crate::approval_panel`].
 
-use crate::error::Result;
 use crate::trusted_ui::touchid_macos::requires_biometric_confirmation;
-use crate::trusted_ui::TRUSTED_WINDOW_APPROVAL;
 use bs_plugins::PermissionDelta;
 use bs_storage::ChangeRequestRecord;
 use serde::Serialize;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 /// Serializable view model rendered by `trusted-assets/approval.html`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -38,27 +36,4 @@ pub fn build_approval_queue_item(rec: &ChangeRequestRecord) -> ApprovalQueueItem
         session_id: rec.session_id.as_ref().map(ToString::to_string),
         created_at_ms: rec.created_at_ms,
     }
-}
-
-/// Opens or focuses the isolated Core-only `"core-approval"` WebView window.
-pub fn open_or_focus_approval_window(app: &AppHandle) -> Result<()> {
-    if let Some(existing) = app.get_webview_window(TRUSTED_WINDOW_APPROVAL) {
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
-    let url: tauri::Url = "core-approval://localhost/index.html"
-        .parse()
-        .map_err(|e: url::ParseError| crate::error::DesktopError::Tauri(e.to_string()))?;
-
-    WebviewWindowBuilder::new(app, TRUSTED_WINDOW_APPROVAL, WebviewUrl::External(url))
-        .title("Bot Swarm — Core Security Approval")
-        .inner_size(780.0, 640.0)
-        .min_inner_size(600.0, 480.0)
-        .always_on_top(true)
-        .center()
-        .build()?;
-
-    Ok(())
 }

@@ -16,7 +16,7 @@
 //! `SOUL.md` and `AGENTS.md` are not pinned: Bots may edit their own workspaces. Events for them
 //! never change trust.
 //!
-//! A missing or unreadable config file does not change the stored status (the approval window
+//! A missing or unreadable config file does not change the stored status (the approval panel
 //! can only show a file it can read), but the executor still refuses to run the Bot
 //! ([`check_config_file`] is not `Trusted`).
 

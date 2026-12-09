@@ -38,6 +38,11 @@
       "file": "access_commands.rs",
       "returns": "Result<bool>"
     },
+    "access_requests_pending": {
+      "args": {},
+      "file": "access_commands.rs",
+      "returns": "Result<Vec<AccessRequestView>>"
+    },
     "access_resolve": {
       "args": {
         "approve": {
@@ -66,6 +71,31 @@
       "file": "ipc_commands.rs",
       "returns": "Result<Vec<ApprovalQueueItem>>"
     },
+    "approval_panel_set_busy": {
+      "args": {
+        "busy": {
+          "optional": false,
+          "type": "bool"
+        }
+      },
+      "file": "approval_panel.rs",
+      "returns": "Result<()>"
+    },
+    "approval_panel_set_height": {
+      "args": {
+        "height": {
+          "optional": false,
+          "type": "f64"
+        }
+      },
+      "file": "approval_panel.rs",
+      "returns": "Result<()>"
+    },
+    "approval_panel_view": {
+      "args": {},
+      "file": "approval_panel.rs",
+      "returns": "Result<ApprovalPanelView>"
+    },
     "approval_resolve": {
       "args": {
         "approved": {
@@ -83,6 +113,39 @@
       },
       "file": "ipc_commands.rs",
       "returns": "Result<ApprovalResolution>"
+    },
+    "approval_slot_clear": {
+      "args": {
+        "slot_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "approval_panel.rs",
+      "returns": "Result<()>"
+    },
+    "approval_slot_set": {
+      "args": {
+        "rect": {
+          "optional": true,
+          "type": "Option<SlotRect>"
+        },
+        "slot_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "subject": {
+          "optional": false,
+          "type": "SlotSubject"
+        }
+      },
+      "file": "approval_panel.rs",
+      "returns": "Result<()>"
+    },
+    "approvals_state": {
+      "args": {},
+      "file": "approval_panel.rs",
+      "returns": "Result<ApprovalsState>"
     },
     "audit_log_query": {
       "args": {

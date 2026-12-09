@@ -29,7 +29,7 @@ self_update.request  --->  record the request
                            build the commit in a sandbox
 self_update.status   <---  build_failed (log tail)
 fix, commit, request
-                           pending_approval          --->  approval window:
+                           pending_approval          --->  approval panel:
                                                            diff, flags, warnings, log
                            <------------------------------  approve
                            guard tests (if flagged)
@@ -59,9 +59,9 @@ Every change to the self-update code must keep these true. A test shows each one
    use the commit ID of the request. A new commit needs a new request.
 4. **The diff is against the running build.** The base is the commit of the build that runs,
    not the branch point. Commits that the update drops show as a warning.
-5. **Only the trusted approval window approves.** `self_update_resolve` checks the caller
-   window. A flagged diff is marked in the window; it needs no Touch ID (removed 2026-12-09:
-   the window is the gate, and the extra prompt added friction, not a boundary).
+5. **Only the trusted approval panel approves.** `self_update_resolve` checks the caller
+   WebView. A flagged diff is marked in the panel; it needs no Touch ID (removed 2026-12-09:
+   the panel is the gate, and the extra prompt added friction, not a boundary).
 6. **The sensitive-path rules are in the running app.** A commit cannot change the rules that
    review it.
 7. **The build is contained.** Own kernel sandbox, empty environment, no network, writes only
@@ -90,7 +90,7 @@ rights. The approval is the gate.
 | `SU.3` | Sandboxed build pipeline | Built |
 | `SU.4` | Service, Bot tools and `selfdev check` | Built |
 | `SU.5` | Install, restart helper and rollback | Built |
-| `SU.6` | Approval window and desktop commands | Built |
+| `SU.6` | Approval panel and desktop commands | Built |
 | `SU.7` | Builder template, runbook and CHANGELOG | Built, manual checklist open |
 | `SU.8` | Outcome callback and restart notice | Built |
 
@@ -174,12 +174,15 @@ Statuses: `building`, `build_failed`, `pending_approval`, `rejected`, `supersede
 - At start-up the app writes the marker (`confirm_startup`) and sets the request to `active`, or
   to `rolled_back` when the previous build runs again.
 
-### Task `SU.6`: Approval Window and Desktop Commands (`apps/bs-desktop`)
+### Task `SU.6`: Approval Panel and Desktop Commands (`apps/bs-desktop`)
 
 > **Status (2026-12-08):** Built. `self_update_commands.rs` (`self_update_list`,
 > `self_update_resolve`), a section in `trusted-assets/approval.html`, keys `self-update:<id>`
 > in the approval inbox, `tray::exit_for_self_update`. Page tests in
 > `tests/approval-page.test.ts`.
+>
+> **Status (2026-12-09):** The approval window is now the approval panel in the chat of the
+> Bot that asked (`approval_panel.rs`, architecture §5.3). No window opens for a request.
 
 ### Task `SU.7`: Builder Template, Runbook and CHANGELOG
 

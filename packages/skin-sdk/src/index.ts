@@ -64,4 +64,11 @@ export {
   type ActiveSessionsRailProps,
 } from "./components/rail/ActiveSessionsRail.js";
 export { ChatPane, type ChatPaneProps } from "./components/chat/ChatPane.js";
+export { ApprovalSlot, type ApprovalSlotProps } from "./components/approvals/ApprovalSlot.js";
+export { ApprovalBadge } from "./components/approvals/ApprovalBadge.js";
+export {
+  approvalBelongsTo,
+  countWaitingApprovals,
+  useApprovals,
+} from "./components/approvals/approvals-store.js";
 export type { ChatDelivery, ChatMode } from "./components/chat/conversation.js";

@@ -22,6 +22,7 @@ import { groupChannelId, type ChatDelivery, type ChatMode, type ChatTarget } fro
 import { MessageList } from "./MessageList.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { parseSlashCommand } from "./slash-commands.js";
+import { ApprovalSlot } from "../approvals/ApprovalSlot.js";
 import { useChatActions } from "./useChatActions.js";
 import { useChatCommands } from "./useChatCommands.js";
 import { useConversation } from "./useConversation.js";
@@ -265,6 +266,8 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
           onSpinOff={spinOffTask}
           onInspectSession={props.onInspectSession}
         />
+        {/* Core shows the approvals of this chat here, in its own panel. */}
+        <ApprovalSlot botId={dmBotId} projectId={projectId} />
         <Composer
           mode={mode}
           projectId={projectId}

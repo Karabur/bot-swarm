@@ -275,7 +275,7 @@ pub struct SandboxCeilingSpec {
 }
 
 impl SandboxCeilingSpec {
-    /// One plain line per item of the ceiling, for the approval window.
+    /// One plain line per item of the ceiling, for the approval panel.
     pub fn describe(&self) -> Vec<String> {
         let mut lines = Vec::new();
         let mut add = |what: &str, items: &[String]| {

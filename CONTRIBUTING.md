@@ -72,6 +72,7 @@ To run the app on macOS, use `./run.sh`. See the [README](./README.md#build-and-
 - Add a test for each bug fix where you can. Put a regression test next to the code it covers, or in the crate's `tests/` folder.
 - Do not commit generated build output, `target/`, `node_modules/` or secrets.
 - A change to a security guard (sandbox, vault, gateway, approvals, plugin limits, federation roles) needs a test that shows the guard refuses the bad case.
+- A change to a screen must follow [`docs/ux-rules.md`](./docs/ux-rules.md). The first rule: work stays in its context and waits there. Nothing opens or takes the focus for work in another context.
 
 ## Commit messages
 

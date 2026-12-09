@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useState, type ReactNode } from "react";
 import {
   ActiveSessionsRail,
+  ApprovalBadge,
   BotRoster,
   ChatPane,
   Icon,
@@ -69,7 +70,14 @@ export function ClassicDashboard(): ReactNode {
   const inspectSession = (sessionId: string): void =>
     drawer.open({ kind: "session_inspector", sessionId });
 
-  const footerActions: Array<{ label: string; action: string; icon: IconName; onClick: () => void }> = [
+  const footerActions: Array<{
+    label: string;
+    action: string;
+    icon: IconName;
+    onClick: () => void;
+    /** A sign that something waits behind this button. */
+    badge?: ReactNode;
+  }> = [
     {
       label: "Settings",
       action: "open-settings",
@@ -94,6 +102,7 @@ export function ClassicDashboard(): ReactNode {
       action: "open-packages",
       icon: "blocks",
       onClick: () => drawer.open({ kind: "package_manager" }),
+      badge: <ApprovalBadge packages />,
     },
   ];
 
@@ -131,6 +140,7 @@ export function ClassicDashboard(): ReactNode {
               onClick={item.onClick}
             >
               <Icon name={item.icon} className="" />
+              {item.badge}
             </button>
           ))}
         </footer>

@@ -42,8 +42,8 @@ function prNotice(status: UpstreamPrStatus): Notice {
       return {
         kind: "status",
         text:
-          `Pull request for ${status.package_id} waits for your approval in the approval ` +
-          `window (${status.file_count} files, ${status.redaction_count} redactions).`,
+          `Pull request for ${status.package_id} waits for your approval at the top of this ` +
+          `view (${status.file_count} files, ${status.redaction_count} redactions).`,
       };
     case "submitted":
       return { kind: "status", text: `Opened PR #${status.pr_number}: ${status.pr_url}` };
@@ -60,7 +60,7 @@ function prNotice(status: UpstreamPrStatus): Notice {
 /**
  * The upstream pull request of a local package: the form, the request to Core, and the state
  * of the request after that. A skin can only queue a pull request. The user submits or
- * discards it in the approval window, so the hook asks Core for the state every few seconds
+ * discards it in Core's approval panel, so the hook asks Core for the state every few seconds
  * until the user decides.
  *
  * `notify` gets a notice for each state. It must be a stable function (a state setter).

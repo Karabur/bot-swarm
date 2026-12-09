@@ -1,4 +1,4 @@
-//! Upstream PRs: a skin can only queue one; the trusted approval window submits it with the
+//! Upstream PRs: a skin can only queue one; the trusted approval panel submits it with the
 //! stored GitHub token (`T5.6`, `SEC-U1`).
 
 use anyhow::Result;
@@ -153,7 +153,7 @@ async fn a_queued_pr_is_sent_only_after_approval_with_the_stored_token() -> Resu
     assert!(queued.redaction_count >= 2, "{queued:?}");
     assert!(seen.lock().expect("lock").is_empty());
 
-    // Only the approval window reads the content or decides.
+    // Only the approval panel reads the content or decides.
     assert!(matches!(
         upstream_prs_pending_impl(&state, "main-skin"),
         Err(DesktopError::UntrustedWindowCaller { .. })

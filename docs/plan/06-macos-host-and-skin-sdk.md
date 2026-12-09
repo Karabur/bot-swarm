@@ -74,6 +74,8 @@
 
 > **Status (2026-12-02).** `Cmd+Shift+Space` opens the trusted Command Palette from any app (`tauri-plugin-global-shortcut`, used from Rust only; no web page can call the plugin). A global `Cmd+K` is not used: it would take that key from every other app. If another app owns the shortcut, registration fails with a log line and the tray item still works. Not verified in a running app yet. TouchID calls `LAContext` in-process through `objc2-local-authentication` (device-owner policy: Touch ID, or the account password), with a 2-minute limit; no Swift toolchain is needed. The prompt itself was not tried in a running app; a test checks the binding without a prompt.
 
+> **Status (2026-12-09): Differs.** No approval window any more. Approvals show in the **approval panel**: the same `core-approval` WebView, in a window without a frame that is a child of the main window and covers a box that the skin reserves (`<ApprovalSlot>`). It shows only the items of the open context, and nothing opens by itself ([UX rule 1](../ux-rules.md#1-one-context-no-interruptions), architecture §5.3). Files: `approval_panel.rs`, `approval_inbox.rs`; `trusted_ui/access_window.rs` is deleted. The text below describes the first design. Not verified in a running app yet: the place of the panel, the keyboard focus, and the page load in a hidden window.
+
 - **Depends On:** `T5.5`, `T6.1`
 - **Files to Create:**
   - `apps/bs-desktop/src/trusted_ui/{mod.rs, approval_window.rs, touchid_macos.rs, palette_window.rs}`

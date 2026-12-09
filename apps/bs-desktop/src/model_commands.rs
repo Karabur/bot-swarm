@@ -13,8 +13,7 @@
 
 use crate::error::{DesktopError, Result};
 use crate::ipc_commands::{
-    bot_read_workspace_impl, bot_save_workspace_as, classify_ipc_caller, find_bot_record,
-    surface_pending_config_trust, IpcCaller,
+    bot_read_workspace_impl, bot_save_workspace_as, classify_ipc_caller, find_bot_record, IpcCaller,
 };
 use crate::state::DesktopHostState;
 use bs_harnesses::{
@@ -25,7 +24,7 @@ use bs_proto::{BotId, BotManifest, ProjectId, ReasoningEffort};
 use bs_storage::{ConfigTrustVerifier, StoredTrustStatus, TrustStatus};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tauri::{Manager, State, WebviewWindow};
+use tauri::{State, WebviewWindow};
 
 /// The CLI providers the selector offers, in the order of its row of providers.
 const CLI_KINDS: [CliHarnessKind; 3] = [
@@ -388,8 +387,5 @@ pub async fn bot_set_model(
         &installed_clis(),
     )
     .await?;
-    if view.pending_config_trust {
-        surface_pending_config_trust(window.app_handle());
-    }
     Ok(view)
 }

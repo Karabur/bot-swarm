@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  ApprovalBadge,
   useDrawer,
   usePrefersReducedMotion,
   useWorld,
@@ -252,6 +253,7 @@ export function RpgIslands({ mountsByProject }: RpgIslandsProps): ReactNode {
               onClick={() => drawer.open(request)}
             >
               {label}
+              {request.kind === "package_manager" && <ApprovalBadge packages />}
             </button>
           ))}
         </div>

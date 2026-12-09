@@ -583,7 +583,7 @@ export interface UpstreamPrRequest {
 
 /**
  * State of an upstream PR request. A skin can only queue a PR; the user submits or discards it
- * in the trusted approval window, and Core uses the stored GitHub token. A skin never sees the
+ * in the trusted approval panel, and Core uses the stored GitHub token. A skin never sees the
  * token or the content sent.
  */
 export type UpstreamPrStatus = {
@@ -737,4 +737,48 @@ export interface PluginSettingsPayload {
   plugin_id: string;
   schema: Record<string, SettingFieldSchema>;
   values: Record<string, unknown>;
+}
+
+/**
+ * What the user looks at where a skin reserves an approval slot: the chat of a Bot (and its
+ * Project), a view of a Project, or the Packages view.
+ */
+export interface ApprovalSlotSubject {
+  bot_id?: BotId | null;
+  project_id?: ProjectId | null;
+  /** `true` for the Packages view. */
+  packages?: boolean;
+}
+
+/** The place of an approval slot: CSS pixels from the top-left corner of the window. */
+export interface ApprovalSlotRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type ApprovalKind =
+  | "self_update"
+  | "package"
+  | "config"
+  | "workflow"
+  | "upstream_pr"
+  | "access";
+
+/**
+ * Something that waits for the user's decision. A skin learns only its kind and its owner,
+ * for a badge. The item itself is shown by Core, in the approval panel.
+ */
+export interface WaitingApproval {
+  kind: ApprovalKind;
+  bot_id: BotId | null;
+  project_id: ProjectId | null;
+}
+
+/** What waits, and the height that Core wants for the approval slot that is open now. */
+export interface ApprovalsState {
+  waiting: WaitingApproval[];
+  /** `height` is `0` when nothing waits for the subject of slot `slot_id`. */
+  slot: { slot_id: string; height: number } | null;
 }

@@ -2,7 +2,8 @@
 //!
 //! A request comes from the Bot itself (the Core MCP tool `access.request`) or from a broker
 //! that acts for it (the session gateway for a new network host, the SSH agent for a new SSH
-//! host). The user answers in the trusted Access window or with `bot-swarm-daemon access`.
+//! host). The user answers in the trusted approval panel, on the Access & Security page of Settings, or
+//! with `bot-swarm-daemon access`.
 //!
 //! Rules that no answer can change:
 //! - A request never opens an entry of the deny list. Only Settings can change that list.

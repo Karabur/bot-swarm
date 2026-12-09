@@ -16,7 +16,9 @@
    Rust-first architecture across macOS, Linux (GUI + Headless syslog daemon), and Mobile (straightforward fixed remote UI); dual API/CLI harness backends; typed session priority pools & `session.spawn_task` context handoffs; `bot.toml` triggers & `project.toml` multi-source context mounts; Semantic World Graph + dogfooded Skin SDK; `nono` sandboxing + `direnv`-style config hash-pinning; and sink-scoped secret substitution.
 4. **[Highlights](./docs/highlights.md)**
    The benefits and design decisions worth talking about (zero-trust security, Bots with their own identity, bring your own agent, approved self-evolution, skins, local-first federation), each with a link to the details and an honest-limits list.
-5. **[Complete v1 Implementation Plan](./docs/plan/README.md)**
+5. **[UX Rules](./docs/ux-rules.md)**
+   Rules for every screen. The first: one context, no interruptions. Work waits in its own context until the user goes there.
+6. **[Complete v1 Implementation Plan](./docs/plan/README.md)**
    Dependency-ordered implementation plan in 10 phase files (`55` tasks in phases 1–9, plus `RES-4` and `T10.0`–`T10.9` in phase 10, across [`docs/plan/`](./docs/plan/)) with locked Cargo/JS workspace conventions, SQLite schemas, IPC/MCP contracts, security invariants, and per-task verification commands engineered for execution by smaller coding models. It has a status for each task.
 
 ## Build and run (macOS)

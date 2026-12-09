@@ -94,7 +94,7 @@ impl SandboxExtension for SelfDevExtension {
         Ok(Contribution {
             notices: vec![UserNotice {
                 text: "This Bot can ask for a self-update of Bot Swarm. Nothing is installed \
-                       until you approve the diff in the approval window."
+                       until you approve the diff in the approval panel of the chat."
                     .to_owned(),
             }],
             preamble: Some(PREAMBLE.to_owned()),

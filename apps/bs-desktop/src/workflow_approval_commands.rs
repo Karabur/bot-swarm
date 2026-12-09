@@ -1,6 +1,6 @@
 //! Trusted answers to workflow `human_approval` steps (`T5.3`).
 //!
-//! A paused workflow waits until the user answers in the Core-owned approval window. Only that
+//! A paused workflow waits until the user answers in the Core-owned approval panel. Only that
 //! window may list or answer the steps; a skin or an agent cannot.
 
 use bs_proto::SessionId;

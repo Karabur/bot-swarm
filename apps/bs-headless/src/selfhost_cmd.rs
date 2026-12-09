@@ -3,7 +3,7 @@
 //!
 //! The templates are the files in `examples/self-host/`, embedded at build time. The command
 //! only writes files. The app still asks the user to trust `project.toml` and `bot.toml`
-//! before the Builder can run, so nothing here bypasses the approval window.
+//! before the Builder can run, so nothing here bypasses the approval panel.
 
 use anyhow::{bail, Context, Result};
 use bs_proto::{BotManifest, ProjectManifest};
@@ -52,7 +52,7 @@ pub async fn run(args: SelfhostArgs) -> Result<()> {
             let repo = install(&repo, force).await?;
             println!(
                 "Installed the self-host template in {}. Next: open the repository in Bot \
-                 Swarm, trust project.toml and bot.toml in the approval window, enable \
+                 Swarm, trust project.toml and bot.toml in the approval panel of the chat, enable \
                  bundled.sandbox.toolchain and bundled.sandbox.self-dev for Builder, and start \
                  a chat.",
                 repo.join(".bot-swarm").display()

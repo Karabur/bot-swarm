@@ -2,7 +2,7 @@
 //!
 //! A skin may only *queue* a PR: Core sanitizes the override (secrets, keys, e-mail addresses
 //! and home paths removed) and keeps the request in memory. Nothing is sent and no token is
-//! read until the user presses *Submit* in the Core approval window. Then Core uses the GitHub
+//! read until the user presses *Submit* in the Core approval panel. Then Core uses the GitHub
 //! token stored for all Bots (`github.token.global`), or else the user's own `gh` login, and
 //! opens the PR over HTTPS. A skin never sees a token; it sees only the request state.
 //!
@@ -14,7 +14,7 @@ use bs_plugins::{GitHubPrClient, RedactionFinding, UpstreamPrRequest};
 use bs_storage::NewAuditLog;
 use bs_vault::{GithubTokenStore, SshKeyScope};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{State, WebviewWindow};
 use zeroize::Zeroizing;
 
 use crate::error::{DesktopError, Result};
@@ -22,7 +22,6 @@ use crate::ipc_commands::{
     ensure_trusted_approval_caller, prepare_upstream_pr, UpstreamPrSubmitInput,
 };
 use crate::state::DesktopHostState;
-use crate::trusted_ui::approval_window::open_or_focus_approval_window;
 
 /// Audit action for a submitted or discarded upstream PR.
 pub const AUDIT_UPSTREAM_PR: &str = "package.upstream_pr";
@@ -37,7 +36,7 @@ pub enum UpstreamPrState {
     Discarded,
 }
 
-/// A queued PR as the trusted approval window shows it (sanitized content only).
+/// A queued PR as the trusted approval panel shows it (sanitized content only).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamPrReview {
     pub request_id: String,
@@ -196,7 +195,7 @@ fn resolve_github_token(state: &DesktopHostState) -> Result<Zeroizing<String>> {
     Ok(bs_vault::read_user_gh_token(&gh)?)
 }
 
-/// Submits (`submit = true`) or discards a queued PR. Trusted approval window only.
+/// Submits (`submit = true`) or discards a queued PR. Trusted approval panel only.
 pub async fn upstream_pr_resolve_impl(
     state: &DesktopHostState,
     caller_window_label: &str,
@@ -270,18 +269,14 @@ pub async fn upstream_pr_resolve_impl(
     upstream_pr_status_impl(state, request_id)
 }
 
-/// Queues a PR for approval and brings up the approval window. Any window may call it.
+/// Queues a PR for approval. The approval panel of the Packages view shows it. Any window may
+/// call it.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn package_submit_upstream_pr(
-    app: AppHandle,
     state: State<'_, DesktopHostState>,
     input: UpstreamPrSubmitInput,
 ) -> Result<UpstreamPrStatus> {
-    let status = upstream_pr_queue_impl(state.inner(), input).await?;
-    if let Err(err) = open_or_focus_approval_window(&app) {
-        tracing::warn!(error = %err, "could not open the approval window");
-    }
-    Ok(status)
+    upstream_pr_queue_impl(state.inner(), input).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

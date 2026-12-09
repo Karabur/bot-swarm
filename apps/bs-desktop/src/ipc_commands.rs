@@ -6,9 +6,7 @@ use crate::chat_attachments::{
 };
 use crate::error::{DesktopError, Result};
 use crate::state::DesktopHostState;
-use crate::trusted_ui::approval_window::{
-    build_approval_queue_item, open_or_focus_approval_window, ApprovalQueueItem,
-};
+use crate::trusted_ui::approval_window::{build_approval_queue_item, ApprovalQueueItem};
 use crate::trusted_ui::providers_window::{open_or_focus_providers_window, providers_window_sink};
 use crate::trusted_ui::touchid_macos::{requires_biometric_confirmation, BiometricOutcome};
 use crate::trusted_ui::{
@@ -46,7 +44,7 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri::{AppHandle, State, WebviewWindow};
 
 pub(crate) fn now_ms_i64() -> i64 {
     SystemTime::now()
@@ -378,7 +376,7 @@ pub struct BotSaveResponse {
     pub sha256: String,
     pub workspace_path: String,
     /// `true` when the saved `bot.toml` is not trusted yet and waits for the user to confirm
-    /// it in the Core approval window.
+    /// it in the Core approval panel.
     #[serde(default)]
     pub pending_config_trust: bool,
     /// Why this save waits for approval when Bot Swarm's own UI would have trusted it: the
@@ -392,7 +390,7 @@ pub struct ProjectSaveResponse {
     pub project_id: ProjectId,
     pub sha256: String,
     pub project_toml_path: String,
-    /// `true` when the saved `project.toml` waits for user trust in the Core approval window.
+    /// `true` when the saved `project.toml` waits for user trust in the Core approval panel.
     #[serde(default)]
     pub pending_config_trust: bool,
     /// Why this save waits for approval (see [`BotSaveResponse::pending_reason`]).
@@ -2763,7 +2761,7 @@ async fn package_import_direct(
 /// Imports a package from a Git repository (`FR-S11`): `git_ref` (tag, branch or commit) of
 /// `url` is fetched with hardened host `git` into a temp directory and queued as a
 /// `ChangeRequest` through [`bs_core::ApprovalGate::submit_git_import`]. Every caller, Core
-/// included, goes through the approval window: nothing is installed until the user approves.
+/// included, goes through the approval panel: nothing is installed until the user approves.
 pub async fn package_import_git_as(
     state: &DesktopHostState,
     caller: &IpcCaller,
@@ -2964,7 +2962,7 @@ pub async fn package_graduate_override_as(
 }
 
 /// Sanitizes a local override into a PR request (secrets, keys, e-mail addresses and home
-/// paths removed). Sends nothing: only the trusted approval window may submit it.
+/// paths removed). Sends nothing: only the trusted approval panel may submit it.
 pub async fn prepare_upstream_pr(
     state: &DesktopHostState,
     input: UpstreamPrSubmitInput,
@@ -3381,13 +3379,6 @@ pub async fn bot_read_workspace(
     bot_read_workspace_impl(state.inner(), bot_id, project_id).await
 }
 
-/// Brings the Core approval window forward so the user can confirm a pending config.
-pub(crate) fn surface_pending_config_trust(app: &AppHandle) {
-    if let Err(err) = open_or_focus_approval_window(app) {
-        tracing::warn!(error = %err, "failed to open core-approval window for pending config trust");
-    }
-}
-
 /// `bot_save_workspace` takes the manifest either parsed (`manifest`) or as the raw text the
 /// editor shows (`bot_toml`). The raw form is parsed here; the file is written from the parsed
 /// manifest, so TOML comments are not kept.
@@ -3432,9 +3423,6 @@ pub async fn bot_save_workspace(
         agents_md,
     )
     .await?;
-    if resp.pending_config_trust {
-        surface_pending_config_trust(window.app_handle());
-    }
     Ok(resp)
 }
 
@@ -3459,9 +3447,6 @@ pub async fn project_save_manifest(
     let caller = classify_ipc_caller(state.inner(), window.label());
     let manifest = project_manifest_from_ipc(state.inner(), manifest).await?;
     let resp = project_save_manifest_as(state.inner(), &caller, repo_path, manifest).await?;
-    if resp.pending_config_trust {
-        surface_pending_config_trust(window.app_handle());
-    }
     Ok(resp)
 }
 
@@ -3504,9 +3489,6 @@ async fn project_set_bot_attached(
         attached,
     )
     .await?;
-    if resp.pending_config_trust {
-        surface_pending_config_trust(window.app_handle());
-    }
     Ok(resp)
 }
 
