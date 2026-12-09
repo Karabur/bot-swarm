@@ -1235,10 +1235,16 @@ async fn load_chat_history(shared: &RuntimeShared, ctx: &SessionTurnContext) -> 
                     role: ChatRole::User,
                     content: text,
                 }),
-                // The user approved or rejected a change this session asked for.
+                // The user approved or rejected a change this session asked for, or Bot Swarm
+                // woke the chat with a marked message (a self-update outcome).
                 "system"
-                    if ev.payload.get("event").and_then(|v| v.as_str())
-                        == Some(bs_core::CHANGE_RESOLVED_SESSION_EVENT) =>
+                    if matches!(
+                        ev.payload.get("event").and_then(|v| v.as_str()),
+                        Some(
+                            bs_core::CHANGE_RESOLVED_SESSION_EVENT
+                                | bs_core::BOT_SWARM_NOTICE_SESSION_EVENT
+                        )
+                    ) =>
                 {
                     Some(ChatMessage {
                         role: ChatRole::User,
@@ -1250,11 +1256,18 @@ async fn load_chat_history(shared: &RuntimeShared, ctx: &SessionTurnContext) -> 
         })
         .collect();
     // The scheduler persisted the current prompt (a user message or a task callback) before
-    // running the turn.
-    if history
-        .last()
-        .is_some_and(|m| m.role == ChatRole::User && m.content == ctx.input_prompt)
-    {
+    // running the turn. After a restart the turn input starts with a restart notice that is
+    // not in the history, so the persisted prompt is the end of the input.
+    if history.last().is_some_and(|m| {
+        m.role == ChatRole::User
+            && (m.content == ctx.input_prompt
+                || ctx
+                    .input_prompt
+                    .strip_suffix(m.content.as_str())
+                    .is_some_and(|head| {
+                        head.ends_with("\n\n") && head.starts_with(bs_core::RESTART_NOTICE_MARKER)
+                    }))
+    }) {
         history.pop();
     }
     // Providers expect user and assistant turns to alternate (a change request notice is a

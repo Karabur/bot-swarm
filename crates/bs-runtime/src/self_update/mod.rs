@@ -20,6 +20,8 @@
 //! One request builds or installs at a time. A new request replaces one that waits for
 //! approval.
 
+#[cfg(test)]
+mod callback_tests;
 pub mod classify;
 pub mod install;
 pub mod pipeline;
@@ -28,10 +30,10 @@ pub(crate) mod tools;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use bs_core::WorldHub;
+use bs_core::{ChatTurnOrigin, RestartReason, SessionScheduler, WorldHub};
 use bs_proto::SessionId;
 use bs_sandbox::SandboxRunner;
 use bs_storage::{NewAuditLog, StorageDb};
@@ -153,6 +155,8 @@ pub struct SelfUpdateService {
     busy: Mutex<Option<String>>,
     /// Wakes callers that wait for a request to change.
     changed: tokio::sync::Notify,
+    /// Queues the callback turn in the chat that asked ([`Self::attach_scheduler`]).
+    scheduler: RwLock<Option<Weak<SessionScheduler>>>,
 }
 
 impl std::fmt::Debug for SelfUpdateService {
@@ -193,6 +197,7 @@ impl SelfUpdateService {
             enabled_sessions: Mutex::new(HashSet::new()),
             busy: Mutex::new(None),
             changed: tokio::sync::Notify::new(),
+            scheduler: RwLock::new(None),
         })
     }
 
@@ -225,6 +230,40 @@ impl SelfUpdateService {
     /// The versioned install of the running app, if the app runs from one.
     pub fn host(&self) -> Option<HostInstall> {
         self.host.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Lets the service wake the chat that asked for a self-update with a callback turn.
+    pub fn attach_scheduler(&self, scheduler: &Arc<SessionScheduler>) {
+        *self.scheduler.write().unwrap_or_else(|p| p.into_inner()) =
+            Some(Arc::downgrade(scheduler));
+    }
+
+    fn scheduler(&self) -> Option<Arc<SessionScheduler>> {
+        self.scheduler
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+
+    /// Whether this start, which runs build `running_build_id`, is the restart of an approved
+    /// self-update: its new build runs, or the previous build runs again. Reads the activation
+    /// record that [`Self::confirm_startup`] closes later; changes nothing.
+    pub fn restart_reason(&self, running_build_id: &str) -> Option<RestartReason> {
+        let bytes = std::fs::read(self.area.root().join(ACTIVATION_FILE)).ok()?;
+        let plan: RestartPlan = serde_json::from_slice(&bytes).ok()?;
+        if running_build_id == plan.new_build_id {
+            Some(RestartReason::SelfUpdateActive {
+                request_id: plan.request_id,
+            })
+        } else if running_build_id == plan.previous_build_id {
+            Some(RestartReason::SelfUpdateRolledBack {
+                request_id: plan.request_id,
+                failed_build_id: plan.new_build_id,
+            })
+        } else {
+            None
+        }
     }
 
     fn busy_id(&self) -> Option<String> {
@@ -1051,7 +1090,108 @@ impl SelfUpdateService {
                 false,
             );
         }
+        self.wake_chat(request, text).await;
     }
+
+    /// Wakes the chat that asked for `request` with a marked callback turn, when the outcome is
+    /// one that nobody would read otherwise:
+    ///
+    /// - `active` and `rolled_back`: always (they come after a restart, when no turn waits).
+    /// - `build_failed`, `rejected` and `failed`: only when the session that asked has ended.
+    ///   A session that still runs reads `self_update.status` itself.
+    ///
+    /// The chat is the request's origin session, or the session that asked when that is a
+    /// chat (a retry from the chat). A task session never gets a callback turn.
+    async fn wake_chat(&self, request: &UpdateRequest, text: &str) {
+        let always = matches!(
+            request.status,
+            UpdateStatus::Active | UpdateStatus::RolledBack
+        );
+        let if_ended = matches!(
+            request.status,
+            UpdateStatus::BuildFailed | UpdateStatus::Rejected | UpdateStatus::Failed
+        );
+        if !always && !if_ended {
+            return;
+        }
+        let Some(scheduler) = self.scheduler() else {
+            return;
+        };
+        if if_ended {
+            if let Some(asker) = &request.session_id {
+                let asker = SessionId::new(asker.clone());
+                if let Ok(Some(record)) = self.db.sessions().get_session(&asker).await {
+                    if !record.state.is_terminal() {
+                        return;
+                    }
+                }
+            }
+        }
+        let Some(chat) = request
+            .origin_session_id
+            .as_ref()
+            .or(request.session_id.as_ref())
+        else {
+            return;
+        };
+        let chat = SessionId::new(chat.clone());
+        let origin = ChatTurnOrigin::SelfUpdate {
+            request_id: request.id.clone(),
+        };
+        match scheduler
+            .deliver_notice_turn(&chat, origin, self_update_callback_prompt(request, text))
+            .await
+        {
+            Ok(true) => {
+                tracing::info!(request = %request.id, session = %chat, "self-update outcome sent to the chat")
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(request = %request.id, session = %chat, error = %err, "could not wake the chat with the self-update outcome")
+            }
+        }
+    }
+}
+
+/// First words of the callback turn that tells a chat the outcome of its self-update.
+pub const SELF_UPDATE_CALLBACK_MARKER: &str = "[Self-update]";
+
+/// The marked message that wakes the chat with the outcome of `request` (`text` says what
+/// happened).
+pub fn self_update_callback_prompt(request: &UpdateRequest, text: &str) -> String {
+    let status = serde_json::to_value(request.status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{:?}", request.status));
+    let next = match request.status {
+        UpdateStatus::Active => "Tell the user that the change is live.",
+        UpdateStatus::RolledBack => {
+            "Tell the user. Find out why the new build did not start before you ask again."
+        }
+        UpdateStatus::BuildFailed => {
+            "Read `self_update.status` for the message and the build log. Tell the user what \
+             failed; fix the commit, or ask the user to repair the machine."
+        }
+        UpdateStatus::Rejected => "Tell the user, and ask what to change.",
+        UpdateStatus::Failed => "Tell the user. Nothing changed.",
+        _ => "Tell the user.",
+    };
+    let mut lines = vec![format!(
+        "{SELF_UPDATE_CALLBACK_MARKER} Request `{}` is {status}: {}",
+        request.id,
+        text.trim()
+    )];
+    if let Some(summary) = request.summary.lines().find(|line| !line.trim().is_empty()) {
+        let summary: String = summary.trim().chars().take(300).collect();
+        lines.push(format!("Change: {summary}"));
+    }
+    if let Some(commit) = request.commit.get(..7) {
+        lines.push(format!("Commit: `{commit}`"));
+    }
+    lines.push(format!(
+        "This message is from Bot Swarm, not from the user. {next}"
+    ));
+    lines.join("\n")
 }
 
 /// Splits `text` at NUL bytes, without empty parts.

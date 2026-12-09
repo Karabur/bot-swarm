@@ -140,6 +140,22 @@ the Bot's chat gets a note that the update is active.
 If the new build does not start, a helper script from the old build points `current` back to the
 previous build and opens it. The request then shows `rolled_back`.
 
+The note wakes the chat that started the task: Core queues a chat turn that starts with
+`[Self-update] Request <id> is active` (or `rolled_back`), names the change, and says that the
+message is from Bot Swarm, not from you. The Bot tells you the outcome. The chat also gets this
+turn for `build_failed`, `rejected` and `failed` when the task that asked has already ended,
+because nobody else reads the result. A task that still runs reads `self_update.status` itself
+and gets no extra turn.
+
+After every restart, also one without a self-update, the first turn of each older session starts
+with a `[Bot Swarm restarted]` notice: when the app started, the build change (`old → new`, or
+"same build"), the reason (the self-update that is active or rolled back, or a restart, and
+whether the previous run did not shut down cleanly), and what this session lost: a turn that was
+cut off, its subagents, tasks that were requeued or failed, and access requests that expired.
+Each session gets the notice once. When the self-update note is the chat's first turn, the
+notice is in front of it, so the Bot gets one message, not two. The previous build and start
+time are in `~/.bot-swarm/run/boot-state.json`, which every start rewrites.
+
 A build that starts, but is wrong in use, is not detected. Go back yourself:
 
 ```sh

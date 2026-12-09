@@ -371,6 +371,12 @@ impl DesktopHostState {
         // Restart recovery: requeue / fail sessions interrupted by the previous shutdown.
         match &agent_runtime {
             Some(runtime) => {
+                // The restart notice names the build change and tells a self-update restart.
+                runtime.set_build_id(
+                    crate::live_update::InstallLayout::detect()
+                        .map(|layout| layout.running_build())
+                        .unwrap_or_else(|| crate::live_update::BUILD_ID.to_owned()),
+                );
                 runtime
                     .start(
                         &scheduler,

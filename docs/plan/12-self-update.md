@@ -3,7 +3,7 @@
 > **Pre-Read Required:** [`00-workspace-and-conventions.md`](./00-workspace-and-conventions.md)
 > **Milestone:** self-host preview (no release tag)
 > **Satisfies:** `FR-U10`, `FR-U12`, `SEC-U1`, `SEC-S3`
-> **Status (2026-12-08):** `SU.1`–`SU.7` built, macOS only. All automated checks pass. The
+> **Status (2026-12-08):** `SU.1`–`SU.8` built, macOS only. All automated checks pass. The
 > manual acceptance checklist in [`docs/self-hosting.md`](../self-hosting.md) is not run yet:
 > it needs the desktop app, a signed-in provider and a real restart.
 
@@ -91,6 +91,7 @@ rights. The approval is the gate.
 | `SU.5` | Install, restart helper and rollback | Built |
 | `SU.6` | Approval window and desktop commands | Built |
 | `SU.7` | Builder template, runbook and CHANGELOG | Built, manual checklist open |
+| `SU.8` | Outcome callback and restart notice | Built |
 
 ### Task `SU.1`: `self-dev` Sandbox Extension (`crates/bs-security`)
 
@@ -180,6 +181,30 @@ Statuses: `building`, `build_failed`, `pending_approval`, `rejected`, `supersede
 > **Status (2026-12-08):** Built, manual checklist open. `examples/self-host/bots/builder/AGENTS.md`
 > describes the self-update flow. The two workflows are deleted, and `selfhost install` no
 > longer writes them. `docs/self-hosting.md` is the runbook and holds the acceptance checklist.
+
+### Task `SU.8`: Outcome Callback and Restart Notice (`crates/bs-core`, `crates/bs-runtime`)
+
+> **Status (2026-12-08):** Built. In the first real run the user approved a self-update, the
+> app restarted, and the status became `active`, but the Bot's chat was never told: the
+> session event and the live output line do not reach the Bot's next turn.
+
+- **Outcome callback.** `SelfUpdateService::notify` also queues a marked chat turn
+  (`[Self-update] Request <id> is <status>: …`, origin `ChatTurnOrigin::SelfUpdate`) in the
+  chat that started the task, with `SessionScheduler::deliver_notice_turn`, like a task
+  callback. It does so for `active` and `rolled_back`, and for `build_failed`, `rejected` and
+  `failed` when the asking session has ended. A task session never gets this turn. The message
+  is in the chat history as a `system` event `bot_swarm_notice`, which API harnesses read.
+- **Restart notice.** `bs_core::RestartNotices`: the runtime declares the boot before restart
+  recovery; recovery records what each session lost (a cut-off turn and its subagents,
+  requeued or failed tasks, expired access requests). The first turn of every session created
+  before the boot gets a `[Bot Swarm restarted]` notice in front of its turn input (chat turns
+  and background turns; not workflow runs), once per session per boot. The turn input, not the
+  system preamble, so that `claude --resume` sees it as a message.
+- **Boot record.** `<home>/run/boot-state.json` (`bs_runtime::boot_state`): build ID, start
+  time, process ID, and the time of a clean shutdown (`shutdown_agents` writes it). No database
+  change, so a rollback is not affected. A missing or unreadable file makes the previous build
+  unknown. The desktop app names its build with `AgentRuntime::set_build_id`. The restart
+  reason comes from the self-update activation record that `confirm_startup` closes later.
 
 ---
 

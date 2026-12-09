@@ -5,6 +5,7 @@ use crate::error::{CoreError, Result};
 use crate::group_chat::slug_from_bot_id;
 use crate::policy_gate::enforce_policy;
 use crate::prompt_builder::{PromptBuilder, PromptContext, SiblingBotInfo};
+use crate::restart_notice::{with_restart_notice, RestartNotices, RESTART_NOTICE_SESSION_EVENT};
 use crate::session_events::SessionEventSink;
 use crate::world_hub::WorldHub;
 use bs_proto::{
@@ -317,6 +318,9 @@ pub enum ChatTurnOrigin {
     },
     /// A spawned task reported back ([`TaskCallbackEvent`], review-3 R7).
     TaskCallback { task_session_id: SessionId },
+    /// A self-update that this chat asked for (or whose task it started) reached an outcome
+    /// the Bot must tell the user (see [`SessionScheduler::deliver_notice_turn`]).
+    SelfUpdate { request_id: String },
 }
 
 impl ChatTurnOrigin {
@@ -325,6 +329,7 @@ impl ChatTurnOrigin {
             Self::User => "user",
             Self::GroupWake { .. } => "group_wake",
             Self::TaskCallback { .. } => "task_callback",
+            Self::SelfUpdate { .. } => "self_update",
         }
     }
 }
@@ -387,6 +392,8 @@ struct ChatLane {
     /// A worker with an empty queue for this long exits and leaves the map (review-3 R18).
     idle_timeout: Duration,
     next_worker_id: AtomicU64,
+    /// The notice that the first turn of a session gets after a host restart.
+    restart_notices: Arc<RestartNotices>,
 }
 
 #[derive(Debug, Clone)]
@@ -487,6 +494,7 @@ impl SessionScheduler {
             limits: turn_limits.clone(),
             idle_timeout: DEFAULT_CHAT_WORKER_IDLE_TIMEOUT,
             next_worker_id: AtomicU64::new(0),
+            restart_notices: Arc::new(RestartNotices::new()),
         });
         Self {
             node_id,
@@ -754,6 +762,70 @@ impl SessionScheduler {
     /// Subscribes to [`TaskCallbackEvent`] notifications routed back to `origin_session_id`.
     pub fn subscribe_task_callbacks(&self) -> broadcast::Receiver<(SessionId, TaskCallbackEvent)> {
         self.callback_tx.subscribe()
+    }
+
+    /// The restart notices of this boot. The app declares the boot
+    /// ([`RestartNotices::begin_boot`]) before [`Self::recover_interrupted_sessions`].
+    pub fn restart_notices(&self) -> Arc<RestartNotices> {
+        Arc::clone(&self.chat.restart_notices)
+    }
+
+    /// Wakes chat session `session_id` with a marked message from Bot Swarm (`prompt`), like a
+    /// task callback: the message is recorded in the session's history (role `system`, event
+    /// [`BOT_SWARM_NOTICE_SESSION_EVENT`]), and a chat turn with `origin` is persisted and
+    /// queued, so the Bot reads it and can tell the user. A restart replays the turn.
+    ///
+    /// Returns `false` (and does nothing) when the session is unknown or not a chat. Like a
+    /// task callback, it is delivered while Bots are paused.
+    pub async fn deliver_notice_turn(
+        &self,
+        session_id: &SessionId,
+        origin: ChatTurnOrigin,
+        prompt: String,
+    ) -> Result<bool> {
+        let Some(record) = self.db.sessions().get_session(session_id).await? else {
+            return Ok(false);
+        };
+        if record.kind != SessionKind::Chat {
+            return Ok(false);
+        }
+        let now = now_ms_i64();
+        let origin_json = serde_json::to_value(&origin)?;
+        self.db
+            .sessions()
+            .append_session_event(&NewSessionEvent {
+                session_id: session_id.clone(),
+                seq: None,
+                role: "system".to_owned(),
+                payload: serde_json::json!({
+                    "event": BOT_SWARM_NOTICE_SESSION_EVENT,
+                    "origin": origin_json,
+                    "text": prompt,
+                }),
+                created_at_ms: now,
+            })
+            .await?;
+        let pending_id = self
+            .db
+            .sessions()
+            .insert_pending_chat_turn(
+                session_id,
+                &prompt,
+                origin.as_str(),
+                Some(&origin_json),
+                now,
+            )
+            .await?;
+        self.chat.dispatch(
+            &record,
+            ChatTurn {
+                pending_id,
+                epoch: 0,
+                input_prompt: prompt,
+                done_tx: None,
+            },
+        )?;
+        Ok(true)
     }
 
     /// Creates an interactive `SessionKind::Chat` session without occupying any background worker slot.
@@ -1444,9 +1516,30 @@ impl SessionScheduler {
     ///   with [`INTERRUPTED_BY_RESTART`]; tasks spawned from chat notify their origin session.
     ///
     /// Call once at host startup, after Bots and Projects are registered.
+    ///
+    /// When the app declared the boot ([`RestartNotices::begin_boot`]), recovery also records
+    /// what each session lost, for the restart notice of its next turn.
     pub async fn recover_interrupted_sessions(&self) -> Result<RecoveryReport> {
+        let result = self.recover_interrupted_sessions_inner().await;
+        // Turns that wait for their restart notice go on, also after a failed recovery.
+        self.chat.restart_notices.recovery_done();
+        result
+    }
+
+    async fn recover_interrupted_sessions_inner(&self) -> Result<RecoveryReport> {
+        let notices = self.chat.restart_notices.boot().is_some();
         // Taken first: failing a task below queues callback turns that must not be replayed.
         let queued_chat_turns = self.db.sessions().list_pending_chat_turns().await?;
+        // Open access requests before recovery: the ones that expire below are listed in the
+        // restart notices.
+        let pending_access = if notices {
+            self.db
+                .access()
+                .list_requests(Some(bs_storage::ACCESS_STATUS_PENDING), 1000)
+                .await?
+        } else {
+            Vec::new()
+        };
         let sessions = self.db.sessions().list_sessions(None, None).await?;
         let mut report = RecoveryReport::default();
 
@@ -1474,6 +1567,7 @@ impl SessionScheduler {
                 None
             };
 
+            let interrupted = record.clone();
             match seed {
                 // Workflow-bound sessions are requeued too: the executor resumes the run from
                 // its workflow journal checkpoint instead of starting over.
@@ -1481,14 +1575,23 @@ impl SessionScheduler {
                     let session_id = record.session_id.clone();
                     if self.requeue_recovered_session(record, seed).await? {
                         report.requeued.push(session_id);
+                        if notices {
+                            self.record_interrupted(&interrupted, None);
+                        }
                     } else {
                         report.failed.push(session_id);
+                        if notices {
+                            self.record_interrupted(&interrupted, Some(WORKTREE_UNAVAILABLE));
+                        }
                     }
                 }
                 None => {
                     let session_id = record.session_id.clone();
                     self.fail_interrupted_session(record).await?;
                     report.failed.push(session_id);
+                    if notices {
+                        self.record_interrupted(&interrupted, Some(INTERRUPTED_BY_RESTART));
+                    }
                 }
             }
         }
@@ -1498,6 +1601,9 @@ impl SessionScheduler {
         // After the sessions above were failed: requests of every ended session expire.
         report.expired_access_requests =
             self.db.access().expire_pending_for_ended_sessions().await?;
+        if report.expired_access_requests > 0 && !pending_access.is_empty() {
+            self.record_expired_access(pending_access).await?;
+        }
 
         if !report.requeued.is_empty()
             || !report.failed.is_empty()
@@ -1511,6 +1617,87 @@ impl SessionScheduler {
             );
         }
         Ok(report)
+    }
+
+    /// Records, for the restart notices, that recovery requeued `record` (`failed` is `None`)
+    /// or failed it with reason `failed`: in the session itself and in the chat that started
+    /// it.
+    fn record_interrupted(&self, record: &SessionRecord, failed: Option<&str>) {
+        let notices = &self.chat.restart_notices;
+        let own = match (record.kind, failed) {
+            (SessionKind::Chat, _) => format!(
+                "Your turn that was running was stopped and failed (`{INTERRUPTED_BY_RESTART}`). \
+                 Subagents it had started ended. What it did not finish is not done."
+            ),
+            (_, None) => "This session was interrupted and requeued: it starts again from its \
+                          task prompt. Subagents it had started ended."
+                .to_owned(),
+            (_, Some(reason)) => format!(
+                "This session was interrupted and failed (`{reason}`). Subagents it had started \
+                 ended."
+            ),
+        };
+        notices.record_loss(&record.session_id, own);
+        if let Some(origin) = &record.origin_session_id {
+            let what = match failed {
+                None => "was interrupted and requeued; it runs again".to_owned(),
+                Some(reason) => format!("was interrupted and failed (`{reason}`)"),
+            };
+            notices.record_loss(
+                origin,
+                format!(
+                    "Your task `{}` (session `{}`) {what}.",
+                    record.title, record.session_id
+                ),
+            );
+        }
+    }
+
+    /// Records, for the restart notices, the access requests of `pending` that recovery
+    /// expired: in the session that asked and in the chat that started it.
+    async fn record_expired_access(
+        &self,
+        pending: Vec<bs_storage::AccessRequestRecord>,
+    ) -> Result<()> {
+        let still_pending: HashSet<String> = self
+            .db
+            .access()
+            .list_requests(Some(bs_storage::ACCESS_STATUS_PENDING), 1000)
+            .await?
+            .into_iter()
+            .map(|request| request.id)
+            .collect();
+        let notices = &self.chat.restart_notices;
+        for request in pending {
+            if still_pending.contains(&request.id) {
+                continue;
+            }
+            let session_id = SessionId::new(request.session_id.clone());
+            notices.record_loss(
+                &session_id,
+                format!(
+                    "Your access request `{}` ({}) expired. Ask again if you still need it.",
+                    request.id, request.summary
+                ),
+            );
+            let origin = self
+                .db
+                .sessions()
+                .get_session(&session_id)
+                .await?
+                .and_then(|record| record.origin_session_id);
+            if let Some(origin) = origin {
+                notices.record_loss(
+                    &origin,
+                    format!(
+                        "The access request `{}` ({}) of your task session `{session_id}` \
+                         expired.",
+                        request.id, request.summary
+                    ),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Startup sweep (`FR-S13`): drops git's records of worktree directories that are gone,
@@ -2295,6 +2482,7 @@ async fn run_chat_turn_once(
         .prompts
         .bot_system_preamble(record.project_id.as_ref(), record.bot_id.as_ref(), true)
         .await;
+    let input_prompt = apply_restart_notice(lane, record, turn.input_prompt).await;
     let ctx = SessionTurnContext {
         session_id: record.session_id.clone(),
         node_id: node_id.clone(),
@@ -2303,7 +2491,7 @@ async fn run_chat_turn_once(
         kind: SessionKind::Chat,
         origin_session_id: None,
         title: record.title.clone(),
-        input_prompt: turn.input_prompt,
+        input_prompt,
         distilled_brief: None,
         context_refs: Vec::new(),
         workflow_id: None,
@@ -2668,6 +2856,12 @@ async fn execute_background_job(
         ActivityKind::Thinking,
     ));
 
+    // A workflow-bound session resumes from its journal: its input is the run's, not a message.
+    let input_prompt = if job.workflow_id.is_some() {
+        job.input_prompt
+    } else {
+        apply_restart_notice(chat, &job.record, job.input_prompt).await
+    };
     let ctx = SessionTurnContext {
         session_id: job.session_id.clone(),
         node_id: node_id.clone(),
@@ -2676,7 +2870,7 @@ async fn execute_background_job(
         kind: job.record.kind,
         origin_session_id: job.record.origin_session_id.clone(),
         title: job.record.title.clone(),
-        input_prompt: job.input_prompt,
+        input_prompt,
         distilled_brief: job.distilled_brief,
         context_refs: job.context_refs,
         workflow_id: job.workflow_id,
@@ -2967,6 +3161,39 @@ async fn queue_task_callback_turn(
 
 /// Session event role of a persisted [`TaskCallbackEvent`] in the origin chat session.
 pub const TASK_CALLBACK_EVENT_ROLE: &str = "system_task_callback";
+
+/// `event` of the `system` session event that records a marked Bot Swarm message delivered as
+/// a chat turn ([`SessionScheduler::deliver_notice_turn`]). Its `text` is the turn's input,
+/// and the chat history shows it to the model as a user message.
+pub const BOT_SWARM_NOTICE_SESSION_EVENT: &str = "bot_swarm_notice";
+
+/// Prepends the restart notice to `input` when this turn is the first one of `record` after a
+/// host restart, and records the notice in the session log. Every chat turn and every
+/// background turn passes through here before it reaches the executor.
+async fn apply_restart_notice(chat: &ChatLane, record: &SessionRecord, input: String) -> String {
+    let Some(notice) = chat
+        .restart_notices
+        .take(&record.session_id, record.created_at_ms)
+        .await
+    else {
+        return input;
+    };
+    let _ = chat
+        .db
+        .sessions()
+        .append_session_event(&NewSessionEvent {
+            session_id: record.session_id.clone(),
+            seq: None,
+            role: "system".to_owned(),
+            payload: serde_json::json!({
+                "event": RESTART_NOTICE_SESSION_EVENT,
+                "text": notice,
+            }),
+            created_at_ms: now_ms_i64(),
+        })
+        .await;
+    with_restart_notice(&notice, &input)
+}
 
 /// The marked chat message a [`TaskCallbackEvent`] becomes in the origin chat session: the
 /// prompt of the callback turn and the history entry of the event.
@@ -4275,6 +4502,262 @@ mod tests {
             .await?
             .ok_or_else(|| anyhow::anyhow!("missing session"))?;
         assert_eq!(record.state, SessionState::Completed);
+        Ok(())
+    }
+
+    /// Waits until `session` has `count` assistant replies and returns their texts.
+    async fn wait_for_replies(
+        db: &StorageDb,
+        session: &SessionId,
+        count: usize,
+    ) -> Result<Vec<String>> {
+        let wait_until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let replies: Vec<String> = db
+                .sessions()
+                .list_session_events(session, None, None)
+                .await?
+                .into_iter()
+                .filter(|e| e.role == "assistant")
+                .filter_map(|e| e.payload["text"].as_str().map(ToOwned::to_owned))
+                .collect();
+            if replies.len() >= count {
+                return Ok(replies);
+            }
+            assert!(
+                Instant::now() < wait_until,
+                "session {session} has {} of {count} replies: {replies:?}",
+                replies.len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// After a restart, the first turn of each session created before the boot starts with
+    /// the restart notice: the build change, the reason, and what the session lost. Later
+    /// turns, and sessions created after the boot, get none.
+    #[tokio::test]
+    async fn a_restart_notice_reaches_the_first_turn_of_older_sessions_only() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let make = || {
+            let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+            SessionScheduler::new(
+                node_id.clone(),
+                db.clone(),
+                hub,
+                Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+                Arc::new(ControlledMockExecutor::new()) as Arc<dyn SessionExecutor>,
+                Arc::new(WorktreeManager::new()),
+            )
+        };
+
+        // Before the restart: an idle chat that started a task, which asked for access, and a
+        // chat whose turn runs.
+        let first = make();
+        let idle_chat = first
+            .start_chat_session(None, None, None, "Idle".to_owned(), None)
+            .await?;
+        let busy_chat = first
+            .start_chat_session(None, None, None, "Busy".to_owned(), None)
+            .await?;
+        let task_id = SessionId::new_ulid();
+        db.sessions()
+            .upsert_session(&SessionRecord {
+                session_id: task_id.clone(),
+                project_id: None,
+                bot_id: None,
+                kind: SessionKind::Task,
+                channel_key: None,
+                origin_session_id: Some(idle_chat.clone()),
+                title: "Orphan".to_owned(),
+                state: SessionState::Thinking,
+                worktree_path: None,
+                worktree_branch: None,
+                trigger_provenance: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            })
+            .await?;
+        let access = db
+            .access()
+            .create_request(bs_storage::NewAccessRequest {
+                session_id: task_id.as_str().to_owned(),
+                bot_id: None,
+                project_id: None,
+                source: "bot".to_owned(),
+                request_json: "{}".to_owned(),
+                what_key: "net:example.com".to_owned(),
+                summary: "network example.com".to_owned(),
+                reason: String::new(),
+            })
+            .await?;
+        let _running = first
+            .submit_chat_turn(&busy_chat, "hold_chat forever".to_owned())
+            .await?;
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while first.running_turn_count() == 0 {
+            assert!(Instant::now() < wait_until, "the busy turn never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        // The process dies; the next one declares its boot and recovers.
+        let second = make();
+        second
+            .restart_notices()
+            .begin_boot(crate::restart_notice::BootInfo {
+                booted_at_ms: now_ms_i64(),
+                build_id: Some("build-new".to_owned()),
+                previous_build_id: Some("build-old".to_owned()),
+                reason: crate::restart_notice::RestartReason::SelfUpdateActive {
+                    request_id: "sup_test".to_owned(),
+                },
+            });
+        let report = second.recover_interrupted_sessions().await?;
+        assert_eq!(report.expired_access_requests, 1);
+
+        // The task callback is the idle chat's first turn: it carries the notice.
+        let replies = wait_for_replies(&db, &idle_chat, 1).await?;
+        let first_reply = &replies[0];
+        assert!(
+            first_reply.starts_with(&format!("chat-reply: {}", crate::RESTART_NOTICE_MARKER)),
+            "{first_reply}"
+        );
+        for part in [
+            "build `build-old` → `build-new`",
+            "self-update `sup_test` is active",
+            &format!("Your task `Orphan` (session `{task_id}`) was interrupted and failed"),
+            &format!("access request `{}`", access.id),
+            "This message is from Bot Swarm, not from the user.",
+            "[Task callback]",
+        ] {
+            assert!(
+                first_reply.contains(part),
+                "missing {part:?} in {first_reply}"
+            );
+        }
+        assert_eq!(first_reply.matches(crate::RESTART_NOTICE_MARKER).count(), 1);
+
+        // Its next turn has no notice.
+        let rx = second
+            .submit_chat_turn(&idle_chat, "hello again".to_owned())
+            .await?;
+        assert_eq!(rx.await??.output_text, "chat-reply: hello again");
+
+        // The chat whose turn was cut off learns it on its next message.
+        let rx = second.submit_chat_turn(&busy_chat, "hi".to_owned()).await?;
+        let text = rx.await??.output_text;
+        assert!(text.contains(crate::RESTART_NOTICE_MARKER), "{text}");
+        assert!(
+            text.contains("Your turn that was running was stopped"),
+            "{text}"
+        );
+        assert!(text.ends_with("\n\nhi"), "{text}");
+        let logged = db
+            .sessions()
+            .list_session_events(&busy_chat, None, None)
+            .await?
+            .into_iter()
+            .filter(|e| e.payload["event"] == crate::RESTART_NOTICE_SESSION_EVENT)
+            .count();
+        assert_eq!(logged, 1, "the notice is in the session log");
+
+        // A session created after the boot gets no notice.
+        let fresh = second
+            .start_chat_session(None, None, None, "Fresh".to_owned(), None)
+            .await?;
+        let rx = second.submit_chat_turn(&fresh, "fresh".to_owned()).await?;
+        assert_eq!(rx.await??.output_text, "chat-reply: fresh");
+        Ok(())
+    }
+
+    /// Without a declared boot (a scheduler the app did not start), no turn gets a notice.
+    #[tokio::test]
+    async fn no_restart_notice_without_a_declared_boot() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let scheduler = SessionScheduler::new(
+            node_id.clone(),
+            db.clone(),
+            Arc::new(WorldHub::with_local_node_id(node_id)),
+            Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+            Arc::new(ControlledMockExecutor::new()) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        );
+        let chat = scheduler
+            .start_chat_session(None, None, None, "DM".to_owned(), None)
+            .await?;
+        scheduler.recover_interrupted_sessions().await?;
+        let rx = scheduler.submit_chat_turn(&chat, "hi".to_owned()).await?;
+        assert_eq!(rx.await??.output_text, "chat-reply: hi");
+        Ok(())
+    }
+
+    /// A marked Bot Swarm message wakes a chat once and is kept in its history; a task
+    /// session is never woken this way.
+    #[tokio::test]
+    async fn a_notice_turn_wakes_a_chat_but_not_a_task() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let scheduler = SessionScheduler::new(
+            node_id.clone(),
+            db.clone(),
+            Arc::new(WorldHub::with_local_node_id(node_id)),
+            Arc::new(AllowAllV1PolicyGate::new(db.clone())),
+            Arc::new(ControlledMockExecutor::new()) as Arc<dyn SessionExecutor>,
+            Arc::new(WorktreeManager::new()),
+        );
+        let chat = scheduler
+            .start_chat_session(None, None, None, "DM".to_owned(), None)
+            .await?;
+        let origin = ChatTurnOrigin::SelfUpdate {
+            request_id: "sup_1".to_owned(),
+        };
+        assert!(
+            scheduler
+                .deliver_notice_turn(&chat, origin.clone(), "[Self-update] live".to_owned())
+                .await?
+        );
+        let replies = wait_for_replies(&db, &chat, 1).await?;
+        assert_eq!(replies, vec!["chat-reply: [Self-update] live".to_owned()]);
+        let events = db.sessions().list_session_events(&chat, None, None).await?;
+        assert!(events.iter().any(|e| e.role == "system"
+            && e.payload["event"] == BOT_SWARM_NOTICE_SESSION_EVENT
+            && e.payload["origin"]["origin"] == "self_update"));
+
+        let task = SessionId::new_ulid();
+        db.sessions()
+            .upsert_session(&SessionRecord {
+                session_id: task.clone(),
+                project_id: None,
+                bot_id: None,
+                kind: SessionKind::Task,
+                channel_key: None,
+                origin_session_id: Some(chat.clone()),
+                title: "Task".to_owned(),
+                state: SessionState::Thinking,
+                worktree_path: None,
+                worktree_branch: None,
+                trigger_provenance: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            })
+            .await?;
+        assert!(
+            !scheduler
+                .deliver_notice_turn(&task, origin, "[Self-update] live".to_owned())
+                .await?
+        );
+        assert!(!db
+            .sessions()
+            .list_pending_chat_turns()
+            .await?
+            .iter()
+            .any(|turn| turn.session_id == task));
         Ok(())
     }
 

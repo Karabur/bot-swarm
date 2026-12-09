@@ -11,6 +11,7 @@ pub mod node_clock;
 pub mod panic_hook;
 pub mod policy_gate;
 pub mod prompt_builder;
+pub mod restart_notice;
 pub mod scheduler;
 pub mod session_events;
 pub mod triggers;
@@ -42,7 +43,13 @@ pub use policy_gate::{enforce_policy, AllowAllV1PolicyGate, RuleMockPolicyGate};
 pub use prompt_builder::{
     PromptBuilder, PromptContext, SiblingBotInfo, BOT_MEMORY_RULE, PROJECT_STATE_HYGIENE_RULE,
 };
-pub use scheduler::{task_callback_prompt, TASK_CALLBACK_EVENT_ROLE};
+pub use restart_notice::{
+    render_notice, with_restart_notice, BootInfo, RestartNotices, RestartReason,
+    RESTART_NOTICE_MARKER, RESTART_NOTICE_SESSION_EVENT,
+};
+pub use scheduler::{
+    task_callback_prompt, BOT_SWARM_NOTICE_SESSION_EVENT, TASK_CALLBACK_EVENT_ROLE,
+};
 pub use scheduler::{
     BackgroundSessionRequest, BoxFuture, CancellationToken, ChatTurnOrigin, PendingGroupWake,
     RecoveryReport, RegisteredBotInfo, RegisteredProject, ResumeClaim, SessionExecutor,

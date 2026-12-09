@@ -1401,10 +1401,19 @@ async fn restart_recovery_requeues_tasks_and_fails_the_rest() -> Result<()> {
     })
     .await
     .map_err(|_| anyhow!("timed out waiting for recovered turns"))??;
-    assert_eq!(
-        finished_turns[&task_with_seed.session_id],
-        (SessionState::Completed, "recovered: resume me".to_owned())
+    // The requeued task was created before this boot: its first turn starts with the restart
+    // notice, then its persisted prompt.
+    let (task_state, task_output) = &finished_turns[&task_with_seed.session_id];
+    assert_eq!(*task_state, SessionState::Completed);
+    assert!(
+        task_output.starts_with(&format!("recovered: {}", bs_core::RESTART_NOTICE_MARKER)),
+        "{task_output}"
     );
+    assert!(
+        task_output.contains("This session was interrupted and requeued"),
+        "{task_output}"
+    );
+    assert!(task_output.ends_with("\n\nresume me"), "{task_output}");
     let (wf_state, wf_output) = &finished_turns[&workflow_task.session_id];
     assert_eq!(*wf_state, SessionState::Failed);
     assert!(wf_output.contains("`wf_x` cannot run"), "{wf_output}");
@@ -2863,5 +2872,112 @@ async fn a_bot_in_a_project_reaches_its_context_and_no_other_project() -> Result
         result.output_text
     );
     assert_eq!(runner.requests().len(), 1, "no turn ran outside proj_mine");
+    Ok(())
+}
+
+/// After a restart, a chat created before the boot learns it on its first turn only: the
+/// build change, and that the previous run did not shut down cleanly. A boot record that is
+/// missing or unreadable makes the previous build unknown; it never stops the start.
+#[tokio::test]
+async fn a_chat_is_told_once_that_bot_swarm_restarted() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    // An API harness: its turns need no kernel sandbox, and it reads the chat history.
+    let (paths, db, bot_ws) = setup_db(tmp.path(), "api:ollama/test-model").await?;
+    let boot_state = bs_runtime::boot_state::boot_state_path(paths.home_dir());
+    let echo = || {
+        ScriptedRunner::new(Box::new(|req, _tx, _cancel| {
+            // The history must not repeat the message of this turn, notice or not.
+            let repeated = req.history.last().is_some_and(|m| {
+                m.role == bs_harnesses::ChatRole::User && req.prompt.ends_with(&m.content)
+            });
+            Box::pin(async move {
+                Ok(TurnOutcome {
+                    final_message: if repeated {
+                        format!("repeated: {}", req.prompt)
+                    } else {
+                        format!("echo: {}", req.prompt)
+                    },
+                    external_session_id: None,
+                    tool_calls_executed: 0,
+                    cancelled: false,
+                })
+            })
+        })) as Arc<dyn AgentRunner>
+    };
+    // Each start is a new process: a new runtime and scheduler on the same home and database.
+    let boot = |build: &'static str| {
+        let (paths, db, bot_ws) = (paths.clone(), db.clone(), bot_ws.clone());
+        async move {
+            let env = start_env_with_db(
+                tempfile::tempdir()?,
+                paths,
+                db,
+                bot_ws,
+                EnvOptions {
+                    runner: Some(echo()),
+                    ..EnvOptions::default()
+                },
+            )
+            .await?;
+            env.runtime.set_build_id(build);
+            env.runtime.start(&env.scheduler, None, None).await?;
+            Ok::<_, anyhow::Error>(env)
+        }
+    };
+    let say = |env: &Env, chat: &SessionId, text: &str| {
+        let (scheduler, chat, text) = (Arc::clone(&env.scheduler), chat.clone(), text.to_owned());
+        async move {
+            let result = tokio::time::timeout(WAIT, scheduler.run_chat_turn(&chat, text))
+                .await
+                .map_err(|_| anyhow!("chat turn timed out"))??;
+            assert_eq!(
+                result.final_state,
+                SessionState::Completed,
+                "{}",
+                result.output_text
+            );
+            Ok::<_, anyhow::Error>(result.output_text)
+        }
+    };
+
+    // First start ever: no boot record yet, and the chat is created after the boot.
+    let first = boot("build-1").await?;
+    let chat = first
+        .scheduler
+        .start_chat_session(
+            None,
+            Some(BotId::new(BOT)),
+            None,
+            "DM".to_owned(),
+            Some(TriggerProvenance::UserInteractive),
+        )
+        .await?;
+    assert_eq!(say(&first, &chat, "one").await?, "echo: one");
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    // The app was killed (no clean shutdown) and a new build starts.
+    let second = boot("build-2").await?;
+    let told = say(&second, &chat, "two").await?;
+    assert!(
+        told.starts_with(&format!("echo: {}", bs_core::RESTART_NOTICE_MARKER)),
+        "{told}"
+    );
+    assert!(told.contains("build `build-1` → `build-2`"), "{told}");
+    assert!(told.contains("did not shut down cleanly"), "{told}");
+    assert!(told.ends_with("\n\ntwo"), "{told}");
+    assert_eq!(say(&second, &chat, "three").await?, "echo: three");
+    drop(second);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    // An unreadable boot record: the previous build is unknown.
+    std::fs::write(&boot_state, b"{ not json")?;
+    let third = boot("build-2").await?;
+    let told = say(&third, &chat, "four").await?;
+    assert!(told.contains(bs_core::RESTART_NOTICE_MARKER), "{told}");
+    assert!(told.contains("the previous build is unknown"), "{told}");
+    assert!(!told.contains("did not shut down cleanly"), "{told}");
+    let record = bs_runtime::boot_state::read(&boot_state).expect("boot record rewritten");
+    assert_eq!(record.build_id.as_deref(), Some("build-2"));
     Ok(())
 }

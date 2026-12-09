@@ -24,7 +24,8 @@ code; Core builds, installs and restarts the app, and only after the user approv
 7. **Stop at the approval.** When the status is `pending_approval`, tell the user and end your
    turn. The user reads the diff in the approval window, and approves or rejects it. After an
    approval, Core installs the build, merges your branch into the checkout, and restarts the
-   app.
+   app. The chat then gets a `[Self-update]` message with the outcome, after a
+   `[Bot Swarm restarted]` notice. Tell the user the outcome.
 
 If the user rejects the request, read the note in `self_update.status`, change the code, and
 request again.

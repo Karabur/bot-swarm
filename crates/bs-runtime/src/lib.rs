@@ -28,6 +28,7 @@
 //!   Bot or Project to `PendingConfigTrust` when one changes outside Bot Swarm (`SEC-S2`).
 
 pub mod access;
+pub mod boot_state;
 mod bot_secrets;
 pub mod config;
 pub mod config_watch;

@@ -131,6 +131,8 @@ pub(crate) struct RuntimeShared {
     pub logic_plugins: Arc<crate::logic_plugins::LogicPluginHost>,
     /// Self-update: builds and installs a Bot's commit of Bot Swarm after the user approves.
     pub self_update: Arc<crate::self_update::SelfUpdateService>,
+    /// Build ID of the running app, if the app named it ([`AgentRuntime::set_build_id`]).
+    pub build_id: RwLock<Option<String>>,
 }
 
 impl RuntimeShared {
@@ -205,6 +207,8 @@ pub fn agent_process_journal(bot_swarm_home: &Path) -> PathBuf {
 pub async fn shutdown_agents(scheduler: &SessionScheduler, timeout: std::time::Duration) {
     let still_running = scheduler.drain(timeout).await;
     let killed = bs_sandbox::kill_all_process_groups();
+    // The next start reads that this run ended cleanly (restart notice).
+    crate::boot_state::mark_clean_shutdown();
     tracing::info!(still_running, killed, "agent shutdown drain finished");
 }
 
@@ -311,6 +315,7 @@ impl AgentRuntime {
             services: RwLock::new(Services::default()),
             mcp: Mutex::new(None),
             external_sessions: Mutex::new(HashMap::new()),
+            build_id: RwLock::new(None),
         });
         // `bs.secrets.lease` of logic plugins: Bot secret records, PolicyGate, lease manager.
         shared.logic_plugins.set_secret_leaser(Arc::new(
@@ -410,6 +415,56 @@ impl AgentRuntime {
         Arc::clone(&self.shared.self_update)
     }
 
+    /// Names the build of the running app. Call before [`AgentRuntime::start`]: the restart
+    /// notice names the build change, and tells a self-update restart from another one.
+    pub fn set_build_id(&self, build_id: impl Into<String>) {
+        let build_id = build_id.into();
+        *self
+            .shared
+            .build_id
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = (!build_id.trim().is_empty()).then_some(build_id);
+    }
+
+    /// Declares this boot to the scheduler's restart notices and records it for the next
+    /// start (`<home>/run/boot-state.json`).
+    fn declare_boot(&self, scheduler: &SessionScheduler) {
+        let booted_at_ms = chrono::Utc::now().timestamp_millis();
+        let build_id = self
+            .shared
+            .build_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .or_else(|| {
+                self.shared
+                    .self_update
+                    .host()
+                    .map(|host| host.running_build_id)
+            });
+        let previous = crate::boot_state::begin_run(
+            &crate::boot_state::boot_state_path(&self.shared.config.bot_swarm_home),
+            build_id.clone(),
+            booted_at_ms,
+        );
+        let reason = build_id
+            .as_deref()
+            .and_then(|build| self.shared.self_update.restart_reason(build))
+            .unwrap_or(bs_core::RestartReason::Restart {
+                clean_shutdown: previous
+                    .as_ref()
+                    .map(|run| run.clean_shutdown_at_ms.is_some()),
+            });
+        let boot = bs_core::BootInfo {
+            booted_at_ms,
+            build_id,
+            previous_build_id: previous.and_then(|run| run.build_id),
+            reason,
+        };
+        tracing::info!(?boot, "declared this boot for restart notices");
+        scheduler.restart_notices().begin_boot(boot);
+    }
+
     /// The security kernel of this node (registered sandbox extensions).
     pub fn security_kernel(&self) -> Arc<bs_security::SecurityKernel> {
         Arc::clone(&self.shared.security)
@@ -494,6 +549,10 @@ impl AgentRuntime {
             }
         }
 
+        // A self-update outcome wakes the chat that asked for it.
+        self.shared.self_update.attach_scheduler(scheduler);
+        // Before recovery: recovery records what each session lost for its restart notice.
+        self.declare_boot(scheduler);
         let report = scheduler.recover_interrupted_sessions().await?;
         // Per-session TMPDIRs of finished sessions are removed (review-3 R11).
         tokio::spawn(crate::session_tmp::run_session_tmp_sweeper(
