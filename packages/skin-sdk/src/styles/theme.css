@@ -116,7 +116,9 @@
   --bs-selected: color-mix(in srgb, var(--bs-text) 8%, transparent);
   --bs-focus-border: color-mix(in srgb, var(--bs-text) 24%, transparent);
   --bs-focus-ring: 0 0 0 3px color-mix(in srgb, var(--bs-text) 6%, transparent);
-  --bs-user-message-bg: var(--bs-surface-elevated);
+  /* Light: halfway between the canvas and the elevated surface, so the bubble stays quiet.
+     Dark: the elevated surface. */
+  --bs-user-message-bg: light-dark(#eeece8, #302e2c);
 
   /* Tints of the status colors: markers, banners. */
   --bs-accent-soft: color-mix(in srgb, var(--bs-accent) 14%, transparent);
