@@ -24,31 +24,32 @@
 
   /* ---------- 1. Palette ---------- */
 
-  --bs-bg: light-dark(#f3f4f7, #111318);               /* window, sidebars, input wells */
-  --bs-canvas: light-dark(#fafbfc, #151820);           /* main content area */
-  --bs-surface: light-dark(#ffffff, #1a1e28);          /* cards, composer, dialogs */
-  --bs-surface-elevated: light-dark(#eef0f4, #212633); /* menus, raised controls */
+  /* "Bone & Oxblood": warm near-gray paper, a muted oxblood accent. */
+  --bs-bg: light-dark(#eeedea, #1a1918);               /* window, sidebars, input wells */
+  --bs-canvas: light-dark(#f6f5f2, #1f1e1d);           /* main content area */
+  --bs-surface: light-dark(#fcfbf9, #282725);          /* cards, composer, dialogs */
+  --bs-surface-elevated: light-dark(#e7e5e0, #302e2c); /* menus, raised controls */
 
-  --bs-text: light-dark(#1b1f27, #eceff4);
-  --bs-text-muted: light-dark(#5f6b7d, #8b95a7);
+  --bs-text: light-dark(#2b2927, #ebe8e4);
+  --bs-text-muted: light-dark(#716d68, #9a958f);
 
-  --bs-accent: light-dark(#3d6ef5, #5e8bff);
-  --bs-success: light-dark(#1f9d63, #3ecf8e);
-  --bs-warning: light-dark(#c27c0e, #f5a623);
-  --bs-danger: light-dark(#d93c3c, #f05a5a);
+  --bs-accent: light-dark(#984d49, #cf8580);
+  --bs-success: light-dark(#5e7a5a, #95b88d);
+  --bs-warning: light-dark(#a07040, #d8aa74);
+  --bs-danger: light-dark(#b0504a, #e08a82);
 
   /* Text and icons on a solid fill of the color above. */
-  --bs-on-accent: #ffffff;
-  --bs-on-success: #091310;
-  --bs-on-warning: #1b1300;
-  --bs-on-danger: #ffffff;
+  --bs-on-accent: light-dark(#fcf6f5, #2a1513);
+  --bs-on-success: light-dark(#ffffff, #121a10);
+  --bs-on-warning: #1f1408;
+  --bs-on-danger: light-dark(#ffffff, #2a1210);
 
   /* Brand colors of the agent logos. */
   --bs-provider-claude: #d97757;
   --bs-provider-agy: #6b9bff;
 
-  --bs-shadow-color: light-dark(rgb(15 23 42 / 0.14), rgb(0 0 0 / 0.42));
-  --bs-overlay: light-dark(rgb(15 23 42 / 0.32), rgb(5 7 11 / 0.58)); /* behind dialogs */
+  --bs-shadow-color: light-dark(rgb(43 41 39 / 0.12), rgb(0 0 0 / 0.42));
+  --bs-overlay: light-dark(rgb(43 41 39 / 0.3), rgb(8 7 6 / 0.58)); /* behind dialogs */
   --bs-scrim: rgb(0 0 0 / 0.78);                                       /* behind a full-size image */
   --bs-on-scrim: #eceff4;
 
@@ -67,7 +68,7 @@
   --bs-line-height: 1.45;
 
   /* Spacing: one multiplier for every padding, margin and gap. 0.7 = 30% tighter. */
-  --bs-density: 1;
+  --bs-density: 0.7;
   --bs-space-2: calc(2px * var(--bs-density));
   --bs-space-4: calc(4px * var(--bs-density));
   --bs-space-6: calc(6px * var(--bs-density));
@@ -80,7 +81,7 @@
   --bs-space-28: calc(28px * var(--bs-density));
 
   /* Corners: one multiplier for every radius. 1.3 = 30% rounder. */
-  --bs-radius-scale: 1;
+  --bs-radius-scale: 1.3;
   --bs-radius-xs: calc(4px * var(--bs-radius-scale));  /* inline code, glyphs */
   --bs-radius-sm: calc(6px * var(--bs-radius-scale));  /* buttons, inputs, list rows */
   --bs-radius-md: calc(8px * var(--bs-radius-scale));  /* cards, menu rows */
