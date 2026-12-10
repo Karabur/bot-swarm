@@ -13,7 +13,15 @@ import {
   type IconName,
   type NodeId,
   type ProjectId,
+  type SessionId,
 } from "@bot-swarm/skin-sdk";
+
+/** The chat the user opened: a direct chat session of a Bot in a Project. */
+interface OpenChat {
+  projectId?: ProjectId;
+  botId: BotId;
+  sessionId: SessionId;
+}
 
 /**
  * The default skin: a native split view built only from Skin SDK components. Left: Projects
@@ -27,6 +35,7 @@ export function ClassicDashboard(): ReactNode {
   const [pickedProjectId, setPickedProjectId] = useState<ProjectId>();
   const [pickedBotId, setPickedBotId] = useState<BotId>();
   const [groupChat, setGroupChat] = useState(false);
+  const [openChat, setOpenChat] = useState<OpenChat>();
   // null: the Tasks rail opens by itself when there are Tasks.
   const [tasksPinnedOpen, setTasksPinnedOpen] = useState<boolean | null>(null);
 
@@ -37,9 +46,18 @@ export function ClassicDashboard(): ReactNode {
   const bots = world.getBots(projectId);
   const botId = bots.find((bot) => bot.id === pickedBotId)?.id ?? bots.at(0)?.id;
 
-  const openBotChat = (id: BotId): void => {
+  // The open chat of the Bot, when the user (or the pane) named one; else the pane shows the
+  // Bot's most recent chat.
+  const sessionId =
+    openChat && openChat.botId === botId && openChat.projectId === projectId
+      ? openChat.sessionId
+      : undefined;
+
+  /** Opens a chat of Bot `id`: `chatId`, or the one the pane shows for it. */
+  const openBotChat = (id: BotId, chatId?: SessionId): void => {
     setPickedBotId(id);
     setGroupChat(false);
+    setOpenChat(chatId ? { projectId, botId: id, sessionId: chatId } : undefined);
   };
 
   // Global shortcuts: ⌘0 opens the Project group chat, ⌘1..⌘9 open Bots by roster position.
@@ -122,8 +140,10 @@ export function ClassicDashboard(): ReactNode {
           <BotRoster
             projectId={projectId}
             selectedBotId={botId}
+            selectedSessionId={sessionId}
             groupActive={groupChat}
             onSelectBot={openBotChat}
+            onSelectChat={openBotChat}
             onSelectGroup={() => setGroupChat(true)}
             onEditBot={(id) => drawer.open({ kind: "bot_editor", botId: id })}
           />
@@ -162,6 +182,10 @@ export function ClassicDashboard(): ReactNode {
           mode={groupChat ? "group" : "dm"}
           projectId={projectId}
           botId={botId}
+          sessionId={groupChat ? undefined : sessionId}
+          onSessionChange={(id) => {
+            if (botId) setOpenChat({ projectId, botId, sessionId: id });
+          }}
           onTaskSpawned={() => setTasksPinnedOpen(true)}
           onInspectSession={inspectSession}
         />

@@ -23,14 +23,17 @@ function ClassicDashboard() {
   const [pickedProjectId, setPickedProjectId] = useState();
   const [pickedBotId, setPickedBotId] = useState();
   const [groupChat, setGroupChat] = useState(false);
+  const [openChat, setOpenChat] = useState();
   const [tasksPinnedOpen, setTasksPinnedOpen] = useState(null);
   const projects = world.getProjects(nodeId);
   const projectId = projects.find((project) => project.id === pickedProjectId)?.id ?? projects.at(0)?.id;
   const bots = world.getBots(projectId);
   const botId = bots.find((bot) => bot.id === pickedBotId)?.id ?? bots.at(0)?.id;
-  const openBotChat = (id) => {
+  const sessionId = openChat && openChat.botId === botId && openChat.projectId === projectId ? openChat.sessionId : void 0;
+  const openBotChat = (id, chatId) => {
     setPickedBotId(id);
     setGroupChat(false);
+    setOpenChat(chatId ? { projectId, botId: id, sessionId: chatId } : void 0);
   };
   const onKeyDown = useEffectEvent((ev) => {
     if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
@@ -53,7 +56,7 @@ function ClassicDashboard() {
   const tasksBotId = groupChat ? void 0 : botId;
   const taskCount = world.getSessions({ projectId, botId: tasksBotId }).filter((session) => session.kind !== "chat").length;
   const tasksOpen = tasksPinnedOpen ?? taskCount > 0;
-  const inspectSession = (sessionId) => drawer.open({ kind: "session_inspector", sessionId });
+  const inspectSession = (sessionId2) => drawer.open({ kind: "session_inspector", sessionId: sessionId2 });
   const footerActions = [
     {
       label: "Settings",
@@ -100,8 +103,10 @@ function ClassicDashboard() {
           {
             projectId,
             selectedBotId: botId,
+            selectedSessionId: sessionId,
             groupActive: groupChat,
             onSelectBot: openBotChat,
+            onSelectChat: openBotChat,
             onSelectGroup: () => setGroupChat(true),
             onEditBot: (id) => drawer.open({ kind: "bot_editor", botId: id })
           }
@@ -142,6 +147,10 @@ function ClassicDashboard() {
           mode: groupChat ? "group" : "dm",
           projectId,
           botId,
+          sessionId: groupChat ? void 0 : sessionId,
+          onSessionChange: (id) => {
+            if (botId) setOpenChat({ projectId, botId, sessionId: id });
+          },
           onTaskSpawned: () => setTasksPinnedOpen(true),
           onInspectSession: inspectSession
         }

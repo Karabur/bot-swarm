@@ -58,12 +58,10 @@ pub struct ChatCommandSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChatCommandResult {
-    /// `/new`: the chat continues in `session_id`. `ended_session_id` is the session that
-    /// ended, if any; `reused` is `true` when the current session was blank and is kept.
+    /// `/new`: the pane opens chat `session_id`, a new chat of the Bot. `reused` is `true` when
+    /// it is the Bot's blank chat (nothing was said in it yet). The Bot's other chats go on.
     NewSession {
         session_id: SessionId,
-        #[serde(default)]
-        ended_session_id: Option<SessionId>,
         #[serde(default)]
         reused: bool,
     },
@@ -96,7 +94,7 @@ pub const NEW_COMMAND: &str = "new";
 /// Every built-in command, in the order the popup lists them when nothing is typed.
 const COMMANDS: &[CommandDef] = &[CommandDef {
     name: NEW_COMMAND,
-    description: "End this session and start a new one in this chat",
+    description: "Start a new chat with this Bot (this one stays in the list)",
     args_hint: None,
     badge: None,
     contexts: &[ChatCommandContext::Direct],
@@ -166,8 +164,8 @@ pub async fn chat_command_run_impl(
     }
 }
 
-/// `/new`: ends the Bot's current direct chat session (cancelling a running turn) and starts a
-/// new one; see [`bs_core::SessionScheduler::start_new_direct_chat`].
+/// `/new`: starts a new direct chat of the Bot and leaves the open one as it is; see
+/// [`bs_core::SessionScheduler::start_new_direct_chat`].
 async fn run_new(
     state: &DesktopHostState,
     bot_id: Option<String>,
@@ -199,7 +197,6 @@ async fn run_new(
         .await?;
     Ok(ChatCommandResult::NewSession {
         session_id: outcome.session_id,
-        ended_session_id: outcome.ended_session_id,
         reused: outcome.reused,
     })
 }

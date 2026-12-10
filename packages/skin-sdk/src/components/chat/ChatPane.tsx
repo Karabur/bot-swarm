@@ -42,10 +42,16 @@ export interface ChatPaneProps {
    */
   channelId?: string;
   /**
-   * The chat session to continue. It belongs to the conversation that is open when the prop
-   * gets its value. Default: the session of the Bot's stored chat.
+   * The chat to show: a direct chat session of the Bot (a Bot has several). It belongs to the
+   * Bot that is open when the prop gets its value. Default: the Bot's most recent chat, or a
+   * new one with the first message.
    */
   sessionId?: SessionId;
+  /**
+   * The pane shows another chat than `sessionId`: the Bot's latest chat was loaded, the first
+   * message started a chat, or `/new` opened a new one. A skin that lists the chats marks it.
+   */
+  onSessionChange?: (sessionId: SessionId) => void;
   /** The user started a background Task, from the composer or from a message. */
   onTaskSpawned?: (sessionId: SessionId) => void;
   /** The user asked to see the Task of a "Task Completed" card. */
@@ -65,7 +71,7 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
   const target: ChatTarget = { mode, botId, projectId, channelId };
 
   const world = useWorld();
-  const chat = useConversation(target, props.sessionId);
+  const chat = useConversation(target, props.sessionId, props.onSessionChange);
   const actions = useChatActions(target, chat, props.onTaskSpawned);
   const { conversation } = chat;
 
@@ -77,7 +83,7 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
   const dmBotId = group ? undefined : targetBotId(world, target);
   const lastMsg = conversation.messages.at(-1);
   const scrollSignal = `${conversation.messages.length}:${lastMsg?.msg_id ?? ""}:${lastMsg?.body.length ?? 0}:${working.busy}`;
-  const scroll = useFollowLatest(chat.key, scrollSignal);
+  const scroll = useFollowLatest(chat.viewKey, scrollSignal);
 
   const [draft, setDraft] = useState("");
   const [delivery, setDelivery] = useState<ChatDelivery>("queue");
@@ -92,7 +98,7 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
   const commands = useChatCommands(mode, dmBotId, projectId, conversation.sessionId);
   const commandRunning = useRef(false);
 
-  useEffect(() => inputRef.current?.focus(), [chat.key]);
+  useEffect(() => inputRef.current?.focus(), [chat.viewKey]);
   // The thumbnails' object URLs go with the pane.
   useEffect(() => () => imagesRef.current.forEach((image) => revokeObjectUrl(image.url)), []);
 
@@ -148,17 +154,18 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
 
   /**
    * Runs slash command `name` with `args`. It never reaches the Bot. On success the draft is
-   * cleared and its images are dropped (`/new` starts a clean conversation); on failure the
+   * cleared and its images are dropped (`/new` opens a new chat with the Bot); on failure the
    * draft stays and the host's error shows.
    */
   function runCommand(name: string, args: string): void {
     if (commandRunning.current) return;
     commandRunning.current = true;
-    const ranFrom = chat.key;
+    // `/new` opens another chat of the same Bot: the draft goes if that Bot is still open.
+    const ranFrom = chat.paneKey;
     scroll.follow();
     void actions.runCommand(name, args).then((ok) => {
       commandRunning.current = false;
-      if (!ok || !chat.isOpen(ranFrom)) return;
+      if (!ok || !chat.isPaneOpen(ranFrom)) return;
       setDraft("");
       clearImages();
       inputRef.current?.focus();

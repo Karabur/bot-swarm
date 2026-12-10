@@ -88,6 +88,44 @@ describe("skin-classic-dashboard", () => {
     expect(rail.getAttribute("data-collapsed")).toBe("true");
   });
 
+  it("lists a Bot's chats under it, opens the one clicked, and + opens a new chat", async () => {
+    const sdk = createTestSdk();
+    let list = [
+      { session_id: "sess_b", title: "Second chat", created_at_ms: 2, updated_at_ms: 20 },
+      { session_id: "sess_a", title: "First chat", created_at_ms: 1, updated_at_ms: 10 },
+    ];
+    sdk.transport.onInvoke("chat_list", (args) => (args?.bot_id === "bot_main" ? list : []));
+    sdk.transport.onInvoke("chat_history", (args) => ({
+      session_id: args?.session_id ?? "sess_b",
+      messages: [],
+    }));
+    sdk.transport.onInvoke("chat_command_run", () => {
+      list = [{ session_id: "sess_c", title: "New chat", created_at_ms: 3, updated_at_ms: 30 }, ...list];
+      return { kind: "new_session", session_id: "sess_c", reused: false };
+    });
+    const view = mountDashboard(sdk);
+    const row = (id: string) => view.container.querySelector(`[data-chat-session-id="${id}"]`);
+
+    // The Bot's latest chat opens, and its row is selected.
+    await waitFor(() => expect(row("sess_b")?.getAttribute("data-selected")).toBe("true"));
+    expect(row("sess_a")?.getAttribute("data-selected")).toBe("false");
+
+    view.click('[data-chat-session-id="sess_a"]');
+    await waitFor(() => expect(row("sess_a")?.getAttribute("data-selected")).toBe("true"));
+    await waitFor(() =>
+      expect(callsOf(sdk, "chat_history").at(-1)).toMatchObject({ session_id: "sess_a" }),
+    );
+
+    // The Bot row opens its most recent chat again.
+    view.click('[data-bot-id="bot_main"]');
+    await waitFor(() => expect(row("sess_b")?.getAttribute("data-selected")).toBe("true"));
+
+    view.click('[data-new-chat="bot_main"]');
+    await waitFor(() => expect(row("sess_c")?.getAttribute("data-selected")).toBe("true"));
+    expect(callsOf(sdk, "chat_history").at(-1)).toMatchObject({ session_id: "sess_c" });
+    expect(row("sess_a")).toBeTruthy();
+  });
+
   it("picks the first Project and Bot when the World arrives", async () => {
     const sdk = createTestSdk();
     act(() =>

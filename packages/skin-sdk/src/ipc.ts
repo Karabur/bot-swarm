@@ -224,14 +224,29 @@ export interface ChatCommandRunArgs {
 
 /** What a slash command did (host `ChatCommandResult`), for the pane to act on. */
 export type ChatCommandResult = {
-  /** `/new`: the chat continues in `session_id`. */
+  /** `/new`: open chat `session_id`, a new chat of the Bot. The Bot's other chats go on. */
   kind: "new_session";
   session_id: SessionId;
-  /** The session that ended, if the chat had one. */
-  ended_session_id?: SessionId | null;
-  /** `true` when the current session was blank and is kept. */
+  /** `true` when it is the Bot's blank chat (nothing was said in it yet). */
   reused?: boolean;
 };
+
+/** Arguments of `chat_list`. */
+export interface ChatListArgs {
+  bot_id: BotId;
+  /** The Project; `null` lists the Bot's chats outside any Project. */
+  project_id?: ProjectId | null;
+}
+
+/** One direct chat of a Bot (host `ChatListItem`). */
+export interface ChatListItem {
+  session_id: SessionId;
+  /** The first user message, shortened to one line; `New chat` until there is one. */
+  title: string;
+  created_at_ms: number;
+  /** Last activity (a turn started or ended). */
+  updated_at_ms: number;
+}
 
 export interface GroupChatHistoryArgs {
   channel_id: string;
@@ -384,6 +399,11 @@ export class SkinSdkClient {
   /** Stored transcript of a Bot's direct chat (survives restarts). */
   chat_history(args: ChatHistoryArgs): Promise<ChatHistoryResult> {
     return this.transport.invoke<ChatHistoryResult>("chat_history", { ...args });
+  }
+
+  /** The direct chats of a Bot in a Project, newest activity first. */
+  chat_list(args: ChatListArgs): Promise<ChatListItem[]> {
+    return this.transport.invoke<ChatListItem[]>("chat_list", { ...args });
   }
 
   /** An image attached to a message of a direct chat session, as a `data:` URL. */

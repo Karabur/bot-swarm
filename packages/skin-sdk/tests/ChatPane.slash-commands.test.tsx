@@ -11,13 +11,12 @@ import {
   slashQuery,
 } from "../src/components/chat/slash-commands.js";
 import type { ChatCommandSpec } from "../src/index.js";
-import type { ChatMessage } from "../src/types.js";
 import { mountChat, settle, type MountedChat } from "./chat-fixture.js";
 import { createTestSdk } from "./harness.js";
 
 const DM = { mode: "dm", botId: "bot_main", projectId: "proj_acme" } as const;
 
-const NEW_DESCRIPTION = "End this session and start a new one in this chat";
+const NEW_DESCRIPTION = "Start a new chat with this Bot (this one stays in the list)";
 const LONG_DESCRIPTION =
   "Create or update a scheduled task that runs a prompt at a time you choose, every day or once";
 
@@ -36,19 +35,6 @@ const COMMANDS: ChatCommandSpec[] = [
   { name: "help", description: "Show help", takes_args: false },
 ];
 
-function divider(): ChatMessage {
-  return {
-    msg_id: "ev_9",
-    sender_kind: "system",
-    sender_id: "session_divider",
-    sender_name: "Bot Swarm",
-    body: "New session started",
-    created_at_ms: 9,
-    mentions: [],
-    task_callback: null,
-  };
-}
-
 /** A host with `commands` for direct chats, none for group chats, and a working `/new`. */
 function commandHost(commands: ChatCommandSpec[] = COMMANDS) {
   const sdk = createTestSdk();
@@ -58,12 +44,11 @@ function commandHost(commands: ChatCommandSpec[] = COMMANDS) {
   sdk.transport.onInvoke("chat_command_run", () => ({
     kind: "new_session",
     session_id: "sess_new_2",
-    ended_session_id: "sess_old_1",
     reused: false,
   }));
   sdk.transport.onInvoke("chat_history", (args) =>
     args?.session_id === "sess_new_2"
-      ? { session_id: "sess_new_2", messages: [divider()] }
+      ? { session_id: "sess_new_2", messages: [] }
       : {
           session_id: "sess_old_1",
           messages: [
@@ -266,9 +251,11 @@ describe("<ChatPane> slash commands", () => {
     expect(menu(chat)).toBeTruthy();
   });
 
-  it("Enter runs the highlighted command: /new is not sent to the Bot and shows the new session", async () => {
-    const chat = await mounted();
+  it("Enter runs the highlighted command: /new is not sent to the Bot and opens a new chat", async () => {
+    const opened: string[] = [];
+    const chat = await mounted(commandHost(), { ...DM, onSessionChange: (id) => opened.push(id) });
     await waitFor(() => expect(chat.container.textContent).toContain("Earlier hello"));
+    expect(opened).toEqual(["sess_old_1"]);
     chat.type("/ne");
     key(chat, "Enter");
     await waitFor(() =>
@@ -283,19 +270,24 @@ describe("<ChatPane> slash commands", () => {
       ]),
     );
     expect(chat.callsOf("chat_send_message")).toEqual([]);
-    await waitFor(() =>
-      expect(chat.container.querySelector('[data-testid="session-divider"]')?.textContent).toBe(
-        "New session started",
-      ),
-    );
+    await waitFor(() => expect(opened).toEqual(["sess_old_1", "sess_new_2"]));
+    await waitFor(() => expect(chat.container.querySelector(".bs-empty-stage")).toBeTruthy());
     expect(chat.container.textContent).not.toContain("Earlier hello");
     expect(chat.input().value).toBe("");
     expect(chat.callsOf("chat_history").at(-1)).toMatchObject({ session_id: "sess_new_2" });
 
-    // The next message goes to the new session.
+    // The next message goes to the new chat.
     chat.send("Hello again");
     await waitFor(() => expect(chat.callsOf("chat_send_message")).toHaveLength(1));
     expect(chat.callsOf("chat_send_message")[0]).toMatchObject({ session_id: "sess_new_2" });
+
+    // The old chat was kept: reopening it shows its transcript, and a message goes to it.
+    chat.setProps({ ...DM, sessionId: "sess_old_1" });
+    await waitFor(() => expect(chat.container.textContent).toContain("Earlier hello"));
+    expect(chat.container.textContent).not.toContain("Hello again");
+    chat.send("Back in the old chat");
+    await waitFor(() => expect(chat.callsOf("chat_send_message")).toHaveLength(2));
+    expect(chat.callsOf("chat_send_message")[1]).toMatchObject({ session_id: "sess_old_1" });
   });
 
   it("a typed known command runs on Send; an unknown /word is sent as a message", async () => {

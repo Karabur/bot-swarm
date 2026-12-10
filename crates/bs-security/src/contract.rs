@@ -653,7 +653,8 @@ pub struct Contribution {
     /// Network destinations the session may reach in [`NetworkMode::Proxy`].
     #[serde(default)]
     pub network: Vec<NetRule>,
-    /// Notices for the user.
+    /// Notices about what the session can do here. The runtime writes them to the log; they
+    /// are not posted to the chat.
     #[serde(default)]
     pub notices: Vec<UserNotice>,
     /// Text for the agent: what works here and how to ask for more.

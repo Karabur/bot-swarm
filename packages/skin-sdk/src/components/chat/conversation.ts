@@ -8,12 +8,12 @@ import {
 export type ChatMode = "dm" | "group";
 
 /**
- * `sender_id` of the system message that opens a session started by `/new` (host
- * `SESSION_DIVIDER_SENDER_ID`). The transcript shows it as a divider.
+ * `sender_id` of the system message that opens a session started by `/new` of an older host
+ * (host `SESSION_DIVIDER_SENDER_ID`). The transcript shows it as a divider.
  */
 export const SESSION_DIVIDER_SENDER_ID = "session_divider";
 
-/** `true` for the "New session started" divider of a session that `/new` started. */
+/** `true` for the "New session started" divider of a session that an older `/new` started. */
 export function isSessionDivider(message: ChatMessage): boolean {
   return message.sender_kind === "system" && message.sender_id === SESSION_DIVIDER_SENDER_ID;
 }
@@ -44,13 +44,21 @@ export function groupChannelId(channelId: string, projectId?: ProjectId): string
   return canonicalChannelId(channelId, projectId);
 }
 
-/** Conversations are keyed by mode, Project and Bot (or channel). */
-export function conversationKey(target: ChatTarget): string {
+/**
+ * The subject of a chat pane: mode, Project and Bot (or channel). A group chat, and a direct
+ * chat whose session is not known yet, are keyed by it.
+ */
+export function paneKey(target: ChatTarget): string {
   const subject = target.mode === "group" ? `#${target.channelId}` : (target.botId ?? "");
   return JSON.stringify([target.mode, target.projectId ?? null, subject]);
 }
 
-/** The session and transcript of one conversation (one Bot DM or one group channel). */
+/** A direct chat whose session is known is keyed by its session: a Bot has several chats. */
+export function sessionKey(sessionId: SessionId): string {
+  return JSON.stringify(["dm-session", sessionId]);
+}
+
+/** The session and transcript of one conversation (one chat with a Bot, or one group channel). */
 export interface Conversation {
   sessionId?: SessionId;
   messages: ChatMessage[];
@@ -150,9 +158,16 @@ export function mirrorTurns(
 export type Conversations = Readonly<Record<string, Conversation>>;
 
 export type ConversationAction = { key: string } & (
-  | { type: "sessionSet"; sessionId: SessionId }
-  /** `/new`: the conversation continues in a new, empty session; its history loads again. */
+  /**
+   * `/new` opened chat `sessionId` (the conversation of `key`). Its history loads (again: a
+   * blank chat that `/new` returned may be shown already).
+   */
   | { type: "sessionStarted"; sessionId: SessionId }
+  /**
+   * The direct chat of `key` (keyed by its pane) now has a session: it moves to `to`, the key
+   * of that session. When `to` holds a conversation already, that one stays and loads again.
+   */
+  | { type: "adopted"; to: string }
   | {
       type: "historyLoaded";
       stamp: string;
@@ -184,21 +199,32 @@ export function conversationsReducer(
   state: Conversations,
   action: ConversationAction,
 ): Conversations {
+  if (action.type === "adopted") {
+    const from = state[action.key];
+    if (!from || action.to === action.key) return state;
+    const next: Record<string, Conversation> = { ...state };
+    delete next[action.key];
+    const existing = state[action.to];
+    next[action.to] = existing
+      ? { ...existing, historyRevision: existing.historyRevision + 1 }
+      : from;
+    return next;
+  }
   const conv = state[action.key] ?? EMPTY_CONVERSATION;
   const next = reduceConversation(conv, action);
   return next === conv ? state : { ...state, [action.key]: next };
 }
 
-function reduceConversation(conv: Conversation, action: ConversationAction): Conversation {
+function reduceConversation(
+  conv: Conversation,
+  action: Exclude<ConversationAction, { type: "adopted" }>,
+): Conversation {
   switch (action.type) {
-    case "sessionSet":
-      return conv.sessionId === action.sessionId ? conv : { ...conv, sessionId: action.sessionId };
-
     case "sessionStarted":
-      // The old session's messages and streamed turns go; the history of the new session
-      // (its "New session started" divider) loads because the revision changes.
+      // The other chats keep their conversations; this one's history loads because the
+      // revision changes.
       return {
-        ...EMPTY_CONVERSATION,
+        ...conv,
         sessionId: action.sessionId,
         historyRevision: conv.historyRevision + 1,
       };

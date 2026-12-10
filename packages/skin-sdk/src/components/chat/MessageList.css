@@ -132,7 +132,7 @@
   text-align: right;
   color: var(--bs-text-muted);
 }
-/* The divider that opens a session started by `/new`. */
+/* The divider that opens a session started by `/new` of an older build. */
 .bs-msg-divider {
   display: flex;
   align-items: center;

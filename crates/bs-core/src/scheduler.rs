@@ -30,8 +30,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 
 mod new_chat;
 pub use new_chat::{
-    NewDirectChat, CHAT_SESSION_ENDED_EVENT_ROLE, CHAT_SESSION_STARTED_EVENT_ROLE,
-    NEW_SESSION_STARTED_TEXT,
+    direct_chat_title, DirectChatSummary, NewDirectChat, CHAT_SESSION_STARTED_EVENT_ROLE,
+    CHAT_TITLE_MAX_CHARS, NEW_CHAT_TITLE,
 };
 
 /// Boxed `Send` future returned by [`SessionExecutor`].
@@ -419,8 +419,8 @@ struct ChatLane {
     next_worker_id: AtomicU64,
     /// The notice that the first turn of a session gets after a host restart.
     restart_notices: Arc<RestartNotices>,
-    /// Serializes `/new` ([`SessionScheduler::start_new_direct_chat`]) with itself and with the
-    /// delivery of task callbacks and notices, so none lands in a session while it ends.
+    /// Serializes `/new` ([`SessionScheduler::start_new_direct_chat`]) with itself, so two at
+    /// once find the same blank chat instead of creating two.
     session_switch: tokio::sync::Mutex<()>,
 }
 
@@ -805,22 +805,20 @@ impl SessionScheduler {
     /// queued, so the Bot reads it and can tell the user. A restart replays the turn.
     ///
     /// Returns `false` (and does nothing) when the session is unknown or not a chat. Like a
-    /// task callback, it is delivered while Bots are paused. A direct chat session that `/new`
-    /// ended passes the notice on to the chat's current session.
+    /// task callback, it is delivered while Bots are paused, to the chat it names (a Bot's
+    /// other chats do not get it).
     pub async fn deliver_notice_turn(
         &self,
         session_id: &SessionId,
         origin: ChatTurnOrigin,
         prompt: String,
     ) -> Result<bool> {
-        let _switch = self.chat.session_switch.lock().await;
         let Some(record) = self.db.sessions().get_session(session_id).await? else {
             return Ok(false);
         };
         if record.kind != SessionKind::Chat {
             return Ok(false);
         }
-        let (record, _) = new_chat::live_chat_target(&self.db, record).await?;
         self.queue_notice_in(&record, origin, prompt).await?;
         Ok(true)
     }
@@ -969,14 +967,6 @@ impl SessionScheduler {
     ) -> Result<oneshot::Receiver<Result<SessionTurnResult>>> {
         self.ensure_not_paused()?;
         let record = self.chat_record(session_id).await?;
-        if new_chat::is_direct_chat(&record)
-            && new_chat::chat_session_ended(&self.db, session_id).await?
-        {
-            return Err(CoreError::InvalidOperation(format!(
-                "chat session `{session_id}` has ended (/new started a new session); send the \
-                 message to the chat's current session"
-            )));
-        }
 
         let now = now_ms_i64();
         let attachments = match &origin {
@@ -3166,32 +3156,20 @@ async fn deliver_task_callback(
         summary: summary.clone(),
         worktree_branch: record.worktree_branch.clone(),
     };
-    // `/new` cannot end the origin session while the callback is recorded in it.
-    let switch = chat.session_switch.lock().await;
-    // A direct chat that `/new` ended passes the callback on to the chat's current session,
-    // where the user reads the chat.
-    let target = match chat.db.sessions().get_session(&origin_id).await {
-        Ok(Some(origin)) => match new_chat::live_chat_target(&chat.db, origin).await {
-            Ok((target, redirected)) => Some((target, redirected)),
-            Err(err) => {
-                tracing::warn!(origin = %origin_id, error = %err, "cannot resolve the chat session of a task callback");
-                None
-            }
-        },
-        _ => None,
-    };
-    let to_id = match &target {
-        Some((target, redirected)) => {
-            let note = redirected.then(|| new_chat::earlier_session_note(&origin_id));
-            if let Err(err) = new_chat::queue_callback_in(chat, target, &callback, note, now).await
-            {
+    // The callback goes to the chat that started the task, even when the user has opened
+    // another chat of the Bot since: each chat keeps its own tasks.
+    match chat.db.sessions().get_session(&origin_id).await {
+        Ok(Some(origin)) => {
+            if let Err(err) = new_chat::queue_callback_in(chat, &origin, &callback, now).await {
                 tracing::warn!(origin = %origin_id, task = %record.session_id, error = %err, "cannot queue the task callback turn");
             }
-            target.session_id.clone()
         }
-        None => origin_id.clone(),
-    };
-    drop(switch);
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(origin = %origin_id, error = %err, "cannot read the chat session of a task callback");
+        }
+    }
+    let to_id = origin_id;
 
     let _ = callback_tx.send((to_id.clone(), callback));
 
@@ -5578,118 +5556,165 @@ mod tests {
         }
     }
 
-    /// `/new` on a chat with no session starts one; on a blank session it keeps that session;
-    /// after a conversation it ends the session (`Completed`, marked ended, access requests
-    /// expired, no new message taken) and the chat's current session is the new one.
+    async fn chat_ids(scheduler: &SessionScheduler, bot: &BotId) -> Result<Vec<SessionId>> {
+        Ok(scheduler
+            .list_direct_chats(None, bot)
+            .await?
+            .into_iter()
+            .map(|c| c.session_id)
+            .collect())
+    }
+
+    /// A Bot has several direct chats. `/new` returns a blank chat while there is one, and
+    /// otherwise starts a new chat without ending the others. The list holds only the Bot's
+    /// direct chats (not group chat sessions, not other Bots' chats), newest activity first,
+    /// each named by its first message.
     #[tokio::test]
-    async fn new_chat_ends_the_session_and_starts_a_fresh_one() -> Result<()> {
+    async fn several_chats_per_bot_are_listed_newest_first() -> Result<()> {
         let dir = TempDir::new()?;
         let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
         let (scheduler, _exec) = new_chat_scheduler(&db);
         let bot = BotId::new("bot_a");
         let other_bot = BotId::new("bot_b");
+        assert!(scheduler.list_direct_chats(None, &bot).await?.is_empty());
+        assert_eq!(scheduler.latest_direct_chat(None, &bot).await?, None);
 
         let first = scheduler
             .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
             .await?;
-        assert_eq!(first.ended_session_id, None);
         assert!(!first.reused);
         let again = scheduler
             .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
             .await?;
-        assert!(again.reused, "a blank session is kept");
+        assert!(again.reused, "a blank chat is returned again");
         assert_eq!(again.session_id, first.session_id);
 
-        let old = first.session_id;
-        scheduler.run_chat_turn(&old, "hello".to_owned()).await?;
-        let other = scheduler
-            .start_chat_session(None, Some(other_bot.clone()), None, "B".to_owned(), None)
-            .await?;
-        let ask = |session: &SessionId| bs_storage::NewAccessRequest {
-            session_id: session.as_str().to_owned(),
-            bot_id: None,
-            project_id: None,
-            source: "bot".to_owned(),
-            request_json: "{}".to_owned(),
-            what_key: "net:example.com".to_owned(),
-            summary: "net".to_owned(),
-            reason: String::new(),
-        };
-        let request = db.access().create_request(ask(&old)).await?;
-
-        let new = scheduler
-            .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
-            .await?;
-        assert_eq!(new.ended_session_id.as_ref(), Some(&old));
-        assert!(!new.reused && !new.cancelled_turn);
-        assert_ne!(new.session_id, old);
-        assert_eq!(session_state(&db, &old).await?, SessionState::Completed);
-        assert!(scheduler.is_chat_session_ended(&old).await?);
-        assert!(!scheduler.is_chat_session_ended(&new.session_id).await?);
-        assert_eq!(
-            db.access()
-                .get_request(&request.id)
-                .await?
-                .map(|r| r.status)
-                .as_deref(),
-            Some(bs_storage::ACCESS_STATUS_EXPIRED)
-        );
-        let current = scheduler.current_direct_chat(None, &bot).await?;
-        assert_eq!(current.map(|r| r.session_id), Some(new.session_id.clone()));
-        // Other Bots' chats are not touched.
-        assert_eq!(
-            scheduler
-                .current_direct_chat(None, &other_bot)
-                .await?
-                .map(|r| r.session_id),
-            Some(other)
-        );
-        let started =
-            events_with_role(&db, &new.session_id, CHAT_SESSION_STARTED_EVENT_ROLE).await?;
-        assert_eq!(started.len(), 1);
-        assert_eq!(started[0]["previous_session_id"], old.as_str());
-        assert_eq!(started[0]["text"], NEW_SESSION_STARTED_TEXT);
-
-        // The ended session takes no new message; the new one does.
-        let refused = scheduler.submit_chat_turn(&old, "late".to_owned()).await;
-        assert!(
-            matches!(&refused, Err(CoreError::InvalidOperation(m)) if m.contains("has ended")),
-            "{refused:?}"
-        );
-        let reply = scheduler
-            .run_chat_turn(&new.session_id, "fresh".to_owned())
-            .await?;
-        assert_eq!(reply.output_text, "chat-reply: fresh");
-
-        // Even when the old session was updated last (a late cancelled reply), it stays ended
-        // and the chat shows the new session.
-        db.sessions()
-            .update_session_state(&old, SessionState::Completed, now_ms_i64() + 60_000)
-            .await?;
-        let current = scheduler.current_direct_chat(None, &bot).await?;
-        assert_eq!(current.map(|r| r.session_id), Some(new.session_id.clone()));
-
-        // A self-update outcome for the old session is told in the current one.
-        let delivered = scheduler
-            .deliver_notice_turn(
-                &old,
-                ChatTurnOrigin::SelfUpdate {
-                    request_id: "sup_1".to_owned(),
-                },
-                "[Self-update] live".to_owned(),
+        scheduler
+            .run_chat_turn(
+                &first.session_id,
+                "Plan the release\nwith details".to_owned(),
             )
             .await?;
-        assert!(delivered);
-        let replies = wait_for_replies(&db, &new.session_id, 2).await?;
-        assert_eq!(replies[1], "chat-reply: [Self-update] live");
-        assert_eq!(wait_for_replies(&db, &old, 1).await?.len(), 1);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let second = scheduler
+            .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
+            .await?;
+        assert!(!second.reused);
+        assert_ne!(second.session_id, first.session_id);
+        // A group chat session and another Bot's chat are not direct chats of this Bot.
+        scheduler
+            .start_chat_session(
+                None,
+                Some(bot.clone()),
+                Some("proj:none:workspace".to_owned()),
+                "Group".to_owned(),
+                None,
+            )
+            .await?;
+        scheduler
+            .start_chat_session(None, Some(other_bot.clone()), None, "B".to_owned(), None)
+            .await?;
+
+        // The first chat did not end: no marker, still `Completed`, and it is listed.
+        assert_eq!(
+            session_state(&db, &first.session_id).await?,
+            SessionState::Completed
+        );
+        assert!(
+            events_with_role(&db, &first.session_id, "chat_session_ended")
+                .await?
+                .is_empty()
+        );
+        let chats = scheduler.list_direct_chats(None, &bot).await?;
+        let listed: Vec<(&SessionId, &str)> = chats
+            .iter()
+            .map(|c| (&c.session_id, c.title.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                (&second.session_id, NEW_CHAT_TITLE),
+                (&first.session_id, "Plan the release"),
+            ]
+        );
+        assert_eq!(
+            scheduler
+                .latest_direct_chat(None, &bot)
+                .await?
+                .map(|r| r.session_id),
+            Some(second.session_id.clone())
+        );
+        assert_eq!(
+            scheduler.list_direct_chats(None, &other_bot).await?.len(),
+            1
+        );
+
+        // Talking in the first chat again makes it the newest.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        scheduler
+            .run_chat_turn(&first.session_id, "next".to_owned())
+            .await?;
+        assert_eq!(
+            chat_ids(&scheduler, &bot).await?,
+            vec![first.session_id.clone(), second.session_id.clone()]
+        );
+        // The blank second chat is still the one `/new` returns.
+        let third = scheduler
+            .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
+            .await?;
+        assert!(third.reused);
+        assert_eq!(third.session_id, second.session_id);
         Ok(())
     }
 
-    /// `/new` during a running turn cancels it and the turns queued behind it, as Stop does;
-    /// the old session ends `Cancelled`, and the next turn runs in the new session.
+    /// An older chat can be reopened: a message sent to it runs there, with that chat's own
+    /// session, and the newer chat is not touched.
     #[tokio::test]
-    async fn new_chat_cancels_a_running_turn() -> Result<()> {
+    async fn an_older_chat_can_be_reopened_and_takes_new_messages() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let (scheduler, exec) = new_chat_scheduler(&db);
+        let bot = BotId::new("bot_a");
+        let old = scheduler
+            .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
+            .await?
+            .session_id;
+        scheduler.run_chat_turn(&old, "hello".to_owned()).await?;
+        let new = scheduler
+            .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
+            .await?
+            .session_id;
+        scheduler.run_chat_turn(&new, "fresh".to_owned()).await?;
+
+        let reply = scheduler
+            .run_chat_turn(&old, "back again".to_owned())
+            .await?;
+        assert_eq!(reply.output_text, "chat-reply: back again");
+        let last = exec
+            .recorded_contexts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last()
+            .map(|c| c.session_id.clone());
+        assert_eq!(last, Some(old.clone()));
+        let in_old: Vec<String> = events_with_role(&db, &old, "user")
+            .await?
+            .into_iter()
+            .filter_map(|p| p["text"].as_str().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(in_old, vec!["hello".to_owned(), "back again".to_owned()]);
+        assert_eq!(
+            wait_for_replies(&db, &new, 1).await?,
+            vec!["chat-reply: fresh"]
+        );
+        assert_eq!(events_with_role(&db, &new, "user").await?.len(), 1);
+        Ok(())
+    }
+
+    /// `/new` while the current chat is working starts a new chat and leaves the old one as it
+    /// is: its running turn is not cancelled and finishes in the old chat.
+    #[tokio::test]
+    async fn new_chat_keeps_the_old_chat_and_its_running_turn() -> Result<()> {
         let dir = TempDir::new()?;
         let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
         let (scheduler, exec) = new_chat_scheduler(&db);
@@ -5702,45 +5727,32 @@ mod tests {
             .submit_chat_turn(&old, "hold_chat".to_owned())
             .await?;
         wait_for_running_turn(&scheduler).await;
-        let queued = scheduler
-            .submit_chat_turn(&old, "queued".to_owned())
-            .await?;
 
         let new = scheduler
-            .start_new_direct_chat(None, bot, "Chat".to_owned())
+            .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
             .await?;
-        assert!(new.cancelled_turn);
-        assert_eq!(new.ended_session_id.as_ref(), Some(&old));
-        for rx in [running, queued] {
-            let outcome = tokio::time::timeout(Duration::from_secs(2), rx).await??;
-            assert!(matches!(outcome, Err(CoreError::Cancelled)), "{outcome:?}");
-        }
-        assert_eq!(session_state(&db, &old).await?, SessionState::Cancelled);
-        assert!(scheduler.is_chat_session_ended(&old).await?);
-        assert!(db
-            .sessions()
-            .list_pending_chat_turns()
-            .await?
-            .iter()
-            .all(|t| t.session_id != old));
-
+        assert!(!new.reused, "a working chat is not blank");
+        assert_ne!(new.session_id, old);
         let reply = scheduler
             .run_chat_turn(&new.session_id, "next".to_owned())
             .await?;
         assert_eq!(reply.output_text, "chat-reply: next");
-        let contexts = exec
-            .recorded_contexts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let last = contexts.last().map(|c| c.session_id.clone());
-        assert_eq!(last, Some(new.session_id));
+
+        exec.task_release.notify_one();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), running).await??;
+        assert_eq!(outcome?.output_text, "chat-reply: hold_chat");
+        assert_eq!(session_state(&db, &old).await?, SessionState::Completed);
+        assert_eq!(wait_for_replies(&db, &old, 1).await?.len(), 1);
+        let ids = chat_ids(&scheduler, &bot).await?;
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&old) && ids.contains(&new.session_id));
         Ok(())
     }
 
-    /// Two `/new` at once are serialized: one ends the session, the other finds the new blank
-    /// session and keeps it.
+    /// Two `/new` at once are serialized: one creates the chat, the other finds it blank and
+    /// returns it.
     #[tokio::test]
-    async fn two_new_chats_at_once_end_the_session_once() -> Result<()> {
+    async fn two_new_chats_at_once_create_one_chat() -> Result<()> {
         let dir = TempDir::new()?;
         let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
         let (scheduler, _exec) = new_chat_scheduler(&db);
@@ -5758,69 +5770,27 @@ mod tests {
         let (a, b) = (a?, b?);
         assert_eq!(a.session_id, b.session_id);
         assert_eq!(a.reused as u8 + b.reused as u8, 1, "{a:?} {b:?}");
-        let chats = db
-            .sessions()
-            .list_sessions(None, Some(&bot))
-            .await?
-            .into_iter()
-            .filter(|s| s.kind == SessionKind::Chat)
-            .count();
-        assert_eq!(chats, 2);
+        assert_eq!(chat_ids(&scheduler, &bot).await?.len(), 2);
         Ok(())
     }
 
-    /// Callbacks of tasks started before `/new` reach the chat's current session: one that
-    /// arrives later is redirected there, and one that waited in the old session's queue moves
-    /// with the switch. The old session gets no callback turn after it ended.
+    /// A task's callback goes to the chat that started it, also when the user has started and
+    /// used another chat of the Bot since: the other chat gets nothing.
     #[tokio::test]
-    async fn task_callbacks_after_new_reach_the_current_session() -> Result<()> {
+    async fn task_callbacks_go_to_the_chat_that_spawned_the_task() -> Result<()> {
         let dir = TempDir::new()?;
         let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
         let (scheduler, exec) = new_chat_scheduler(&db);
         let mut callbacks = scheduler.subscribe_task_callbacks();
         let bot = BotId::new("bot_a");
-        let old = scheduler
+        let origin = scheduler
             .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
             .await?
             .session_id;
-        // A turn holds the old chat, so the quick task's callback waits in its queue.
-        let _running = scheduler
-            .submit_chat_turn(&old, "hold_chat".to_owned())
-            .await?;
-        wait_for_running_turn(&scheduler).await;
-        let quick = scheduler
+        scheduler.run_chat_turn(&origin, "hello".to_owned()).await?;
+        let task = scheduler
             .spawn_task_from_chat(
-                &old,
-                "Quick".to_owned(),
-                "quick no_edit".to_owned(),
-                Vec::new(),
-                false,
-                None,
-            )
-            .await?;
-        let wait_until = Instant::now() + Duration::from_secs(5);
-        loop {
-            let queued = db.sessions().list_pending_chat_turns().await?;
-            if queued
-                .iter()
-                .any(|t| t.session_id == old && t.origin == "task_callback")
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < wait_until,
-                "the quick callback never queued"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let (_, first_cb) =
-            tokio::time::timeout(Duration::from_secs(5), callbacks.recv()).await??;
-        assert_eq!(first_cb.task_session_id, quick);
-
-        // A slow task is still running at `/new`.
-        let slow = scheduler
-            .spawn_task_from_chat(
-                &old,
+                &origin,
                 "Slow".to_owned(),
                 "hold no_edit".to_owned(),
                 Vec::new(),
@@ -5828,41 +5798,73 @@ mod tests {
                 None,
             )
             .await?;
-        let new = scheduler
+        let other = scheduler
+            .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
+            .await?
+            .session_id;
+        assert_ne!(other, origin);
+        scheduler
+            .run_chat_turn(&other, "elsewhere".to_owned())
+            .await?;
+
+        exec.task_release.notify_one();
+        let (to, callback) =
+            tokio::time::timeout(Duration::from_secs(5), callbacks.recv()).await??;
+        assert_eq!(callback.task_session_id, task);
+        assert_eq!(
+            to, origin,
+            "the callback goes to the chat that spawned the task"
+        );
+
+        let replies = wait_for_replies(&db, &origin, 2).await?;
+        assert!(
+            replies[1].contains("[Task callback]") && replies[1].contains(task.as_str()),
+            "{replies:?}"
+        );
+        assert!(!replies[1].contains("earlier session"), "{replies:?}");
+        assert_eq!(
+            events_with_role(&db, &origin, TASK_CALLBACK_EVENT_ROLE)
+                .await?
+                .len(),
+            1
+        );
+        assert!(events_with_role(&db, &other, TASK_CALLBACK_EVENT_ROLE)
+            .await?
+            .is_empty());
+        assert_eq!(wait_for_replies(&db, &other, 1).await?.len(), 1);
+        Ok(())
+    }
+
+    /// A self-update notice goes to the chat it names, not to the Bot's newest chat.
+    #[tokio::test]
+    async fn a_notice_turn_goes_to_the_chat_it_names() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let (scheduler, _exec) = new_chat_scheduler(&db);
+        let bot = BotId::new("bot_a");
+        let asked = scheduler
+            .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
+            .await?
+            .session_id;
+        scheduler.run_chat_turn(&asked, "update".to_owned()).await?;
+        let newer = scheduler
             .start_new_direct_chat(None, bot, "Chat".to_owned())
             .await?
             .session_id;
-        exec.task_release.notify_one();
-        let (to, slow_cb) =
-            tokio::time::timeout(Duration::from_secs(5), callbacks.recv()).await??;
-        assert_eq!(slow_cb.task_session_id, slow);
-        assert_eq!(to, new, "the late callback goes to the current session");
 
-        // Both callbacks are recorded in the new session and wake its Bot there.
-        let replies = wait_for_replies(&db, &new, 2).await?;
-        for task in [&quick, &slow] {
-            assert!(
-                replies.iter().any(|r| r.contains("[Task callback]")
-                    && r.contains(task.as_str())
-                    && r.contains("earlier session of this chat")),
-                "no callback reply for {task}: {replies:?}"
-            );
-        }
-        let recorded: Vec<String> = events_with_role(&db, &new, TASK_CALLBACK_EVENT_ROLE)
-            .await?
-            .into_iter()
-            .filter_map(|p| p["task_session_id"].as_str().map(ToOwned::to_owned))
-            .collect();
-        assert_eq!(recorded.len(), 2, "{recorded:?}");
-        // The old session has only the quick callback, recorded before the switch.
-        let in_old = events_with_role(&db, &old, TASK_CALLBACK_EVENT_ROLE).await?;
-        assert_eq!(in_old.len(), 1);
-        assert!(db
-            .sessions()
-            .list_pending_chat_turns()
-            .await?
-            .iter()
-            .all(|t| t.session_id != old));
+        let delivered = scheduler
+            .deliver_notice_turn(
+                &asked,
+                ChatTurnOrigin::SelfUpdate {
+                    request_id: "sup_1".to_owned(),
+                },
+                "[Self-update] live".to_owned(),
+            )
+            .await?;
+        assert!(delivered);
+        let replies = wait_for_replies(&db, &asked, 2).await?;
+        assert_eq!(replies[1], "chat-reply: [Self-update] live");
+        assert!(wait_for_replies(&db, &newer, 0).await?.is_empty());
         Ok(())
     }
 
@@ -5897,7 +5899,8 @@ mod tests {
         let new = second
             .start_new_direct_chat(None, bot, "Chat".to_owned())
             .await?;
-        assert_eq!(new.ended_session_id, Some(old));
+        assert!(!new.reused);
+        assert_ne!(new.session_id, old);
         let reply = second
             .run_chat_turn(&new.session_id, "fresh".to_owned())
             .await?;
@@ -5910,6 +5913,21 @@ mod tests {
             .map(|c| c.input_prompt.clone())
             .collect();
         assert_eq!(inputs, vec!["fresh".to_owned()]);
+
+        // The older chat, reopened, gets the restart notice in front of its next turn.
+        second.run_chat_turn(&old, "back".to_owned()).await?;
+        let last = exec
+            .recorded_contexts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last()
+            .map(|c| (c.session_id.clone(), c.input_prompt.clone()));
+        let (session, input) = last.ok_or_else(|| anyhow::anyhow!("no turn ran"))?;
+        assert_eq!(session, old);
+        assert!(
+            input.contains(crate::restart_notice::RESTART_NOTICE_MARKER) && input.ends_with("back"),
+            "{input}"
+        );
         Ok(())
     }
 }

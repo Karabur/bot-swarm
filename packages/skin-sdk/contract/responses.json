@@ -177,7 +177,6 @@
       "size": 8
     },
     "chat_command_run": {
-      "ended_session_id": "sess_contract_1",
       "kind": "new_session",
       "reused": false,
       "session_id": "sess_new_1"
@@ -186,7 +185,7 @@
       {
         "args_hint": "<title>",
         "badge": "Bot Swarm",
-        "description": "End this session and start a new one in this chat",
+        "description": "Start a new chat with this Bot (this one stays in the list)",
         "name": "new",
         "takes_args": false
       }
@@ -243,6 +242,20 @@
       ],
       "session_id": "sess_contract_1"
     },
+    "chat_list": [
+      {
+        "created_at_ms": 3,
+        "session_id": "sess_new_1",
+        "title": "New chat",
+        "updated_at_ms": 3
+      },
+      {
+        "created_at_ms": 1,
+        "session_id": "sess_contract_1",
+        "title": "Plan the release",
+        "updated_at_ms": 2
+      }
+    ],
     "chat_send_message": {
       "final_state": "queued",
       "output_text": "",

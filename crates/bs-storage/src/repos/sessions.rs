@@ -46,6 +46,14 @@ pub struct SessionEventRecord {
     pub created_at_ms: i64,
 }
 
+/// A direct chat of a Bot (a `chat` session without a group channel key), with the text of
+/// its first user message that has text, if any. See [`SessionsRepo::list_direct_chats`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectChatRecord {
+    pub record: SessionRecord,
+    pub first_user_text: Option<String>,
+}
+
 /// Persisted row in the `pending_chat_turns` table: a chat turn queued on a session's FIFO
 /// that has not finished yet.
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +194,58 @@ impl SessionsRepo {
                 let mut out = Vec::new();
                 for row in rows {
                     out.push(row?.into_record()?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// The direct chats of `bot_id` in exactly `project_id` (`None`: the chats outside any
+    /// Project): `chat` sessions without a group channel key, newest activity first
+    /// (`updated_at_ms`, then `created_at_ms`, then id). Each comes with the text of its first
+    /// user message that has text, for the chat's title.
+    pub async fn list_direct_chats(
+        &self,
+        project_id: Option<&ProjectId>,
+        bot_id: &BotId,
+    ) -> Result<Vec<DirectChatRecord>> {
+        let proj = project_id.map(|p| p.as_str().to_owned());
+        let bot = bot_id.as_str().to_owned();
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT s.session_id, s.project_id, s.bot_id, s.kind, s.channel_key,
+                            s.origin_session_id, s.title, s.state, s.worktree_path,
+                            s.worktree_branch, s.trigger_provenance_json, s.created_at_ms,
+                            s.updated_at_ms,
+                            (SELECT json_extract(e.payload_json, '$.text')
+                               FROM session_events e
+                              WHERE e.session_id = s.session_id
+                                AND e.role = 'user'
+                                AND trim(COALESCE(json_extract(e.payload_json, '$.text'), ''))
+                                    != ''
+                              ORDER BY e.seq ASC
+                              LIMIT 1) AS first_user_text
+                     FROM sessions s
+                     WHERE s.kind = 'chat'
+                       AND s.channel_key IS NULL
+                       AND s.bot_id = ?2
+                       AND s.project_id IS ?1
+                     ORDER BY s.updated_at_ms DESC, s.created_at_ms DESC, s.session_id DESC",
+                )?;
+                let rows = stmt.query_map(params![proj, bot], |row| {
+                    Ok((
+                        RawSessionRow::from_row(row)?,
+                        row.get::<_, Option<String>>(13)?,
+                    ))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (raw, first_user_text) = row?;
+                    out.push(DirectChatRecord {
+                        record: raw.into_record()?,
+                        first_user_text,
+                    });
                 }
                 Ok(out)
             })

@@ -1672,3 +1672,95 @@ async fn plugin_kv_quota_is_enforced_on_writes() -> Result<()> {
     assert_eq!(repo.list_plugin_kv("p").await?.len(), 2);
     Ok(())
 }
+
+/// `list_direct_chats` lists only the Bot's direct chats in exactly the named Project, newest
+/// activity first, each with the text of its first user message that has text.
+#[tokio::test]
+async fn list_direct_chats_lists_a_bots_chats_newest_first() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+    let bot = BotId::new("bot_a");
+    let proj = ProjectId::new("proj_a");
+    let session =
+        |id: &str, kind: SessionKind, project: Option<&ProjectId>, bot: &str| SessionRecord {
+            session_id: SessionId::new(id),
+            project_id: project.cloned(),
+            bot_id: Some(BotId::new(bot)),
+            kind,
+            channel_key: None,
+            origin_session_id: None,
+            title: "Chat".to_owned(),
+            state: SessionState::Completed,
+            worktree_path: None,
+            worktree_branch: None,
+            trigger_provenance: None,
+            created_at_ms: 10,
+            updated_at_ms: 10,
+        };
+    let older = session("sess_older", SessionKind::Chat, Some(&proj), "bot_a");
+    let newer = SessionRecord {
+        updated_at_ms: 50,
+        ..session("sess_newer", SessionKind::Chat, Some(&proj), "bot_a")
+    };
+    let group = SessionRecord {
+        channel_key: Some("proj:proj_a:workspace".to_owned()),
+        updated_at_ms: 90,
+        ..session("sess_group", SessionKind::Chat, Some(&proj), "bot_a")
+    };
+    for rec in [
+        &older,
+        &newer,
+        &group,
+        &session("sess_task", SessionKind::Task, Some(&proj), "bot_a"),
+        &session("sess_no_project", SessionKind::Chat, None, "bot_a"),
+        &session("sess_other_bot", SessionKind::Chat, Some(&proj), "bot_b"),
+    ] {
+        db.sessions().upsert_session(rec).await?;
+    }
+    let event = |id: &SessionId, role: &str, payload: serde_json::Value| NewSessionEvent {
+        session_id: id.clone(),
+        seq: None,
+        role: role.to_owned(),
+        payload,
+        created_at_ms: 20,
+    };
+    for ev in [
+        event(
+            &older.session_id,
+            "assistant",
+            serde_json::json!({ "text": "hi" }),
+        ),
+        // A message with only an image has no text: the next one names the chat.
+        event(
+            &older.session_id,
+            "user",
+            serde_json::json!({ "text": "  ", "attachments": [] }),
+        ),
+        event(
+            &older.session_id,
+            "user",
+            serde_json::json!({ "text": "Fix the build" }),
+        ),
+        event(
+            &older.session_id,
+            "user",
+            serde_json::json!({ "text": "and the tests" }),
+        ),
+    ] {
+        db.sessions().append_session_event(&ev).await?;
+    }
+
+    let chats = db.sessions().list_direct_chats(Some(&proj), &bot).await?;
+    let ids: Vec<&str> = chats.iter().map(|c| c.record.session_id.as_str()).collect();
+    assert_eq!(ids, vec!["sess_newer", "sess_older"]);
+    assert_eq!(chats[0].first_user_text, None);
+    assert_eq!(chats[1].first_user_text.as_deref(), Some("Fix the build"));
+
+    let outside = db.sessions().list_direct_chats(None, &bot).await?;
+    let ids: Vec<&str> = outside
+        .iter()
+        .map(|c| c.record.session_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["sess_no_project"]);
+    Ok(())
+}

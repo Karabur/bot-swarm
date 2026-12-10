@@ -550,8 +550,8 @@ async fn harness_events_stream_as_world_deltas_and_resume_next_turn() -> Result<
 }
 
 /// The agent CLI session id is kept per Bot Swarm session: after `/new`, the first turn of
-/// the new session starts a fresh CLI conversation (no `--resume`), and the ended session is not
-/// resumed from the new one.
+/// the new chat starts a fresh CLI conversation (no `--resume`), and the older chat, reopened,
+/// resumes its own conversation.
 #[tokio::test]
 async fn a_session_from_new_starts_a_fresh_cli_conversation() -> Result<()> {
     let runner = streaming_runner();
@@ -586,7 +586,8 @@ async fn a_session_from_new_starts_a_fresh_cli_conversation() -> Result<()> {
         .scheduler
         .start_new_direct_chat(None, bot, "Chat".to_owned())
         .await?;
-    assert_eq!(new.ended_session_id.as_ref(), Some(&old));
+    assert!(!new.reused);
+    assert_ne!(new.session_id, old);
     let fresh = env
         .scheduler
         .run_chat_turn(&new.session_id, "fresh".to_owned())
@@ -604,6 +605,15 @@ async fn a_session_from_new_starts_a_fresh_cli_conversation() -> Result<()> {
         "no --resume after /new"
     );
     assert_eq!(requests[2].principal.session_id, new.session_id);
+
+    env.scheduler.run_chat_turn(&old, "back".to_owned()).await?;
+    let requests = runner.requests();
+    assert_eq!(requests[3].principal.session_id, old);
+    assert_eq!(
+        requests[3].external_session_id.as_deref(),
+        Some("ext_123"),
+        "the older chat resumes its own CLI conversation"
+    );
     Ok(())
 }
 

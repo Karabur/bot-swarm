@@ -34,6 +34,7 @@ import type {
   ChatCommandResult,
   ChatCommandSpec,
   ChatHistoryResult,
+  ChatListItem,
   ChatMessage,
   ChatSendResult,
   GroupChatPostResult,
@@ -124,6 +125,7 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   ],
   chat_attachment_get: [{ session_id: "sess_1", attachment_id: "att_01jz0000000000000000000000" }],
   chat_history: [{ bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", limit: 50 }],
+  chat_list: [{ bot_id: "bot_main", project_id: "proj_a" }],
   chat_commands_list: [
     { bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", context: "direct" },
   ],
@@ -470,9 +472,17 @@ const RESULT_SPECS: Record<
     spec: {
       kind: "required",
       session_id: "required",
-      ended_session_id: "optional",
       reused: "optional",
     } satisfies Spec<ChatCommandResult>,
+  },
+  chat_list: {
+    many: true,
+    spec: {
+      session_id: "required",
+      title: "required",
+      created_at_ms: "required",
+      updated_at_ms: "required",
+    } satisfies Spec<ChatListItem>,
   },
   chat_attachment_get: {
     spec: { mime: "required", data_url: "required", size: "required" } satisfies Spec<ChatAttachmentData>,

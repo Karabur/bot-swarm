@@ -175,7 +175,7 @@ struct TurnPlan {
     request: TurnRequest,
     /// Brokers that must run until the turn ends.
     guards: Vec<TurnGuard>,
-    /// Notices for the user about what the Bot can do in this sandbox.
+    /// Notices about what the Bot can do in this sandbox. Logged, not posted to the chat.
     notices: Vec<String>,
 }
 
@@ -222,8 +222,10 @@ impl Drop for RestartGuard {
     }
 }
 
-/// Shows each security notice once per Bot (or session) and app run.
-fn show_notices(shared: &RuntimeShared, ctx: &SessionTurnContext, notices: &[String]) {
+/// Writes each security notice of the sandbox to the log, once per Bot (or session) and app
+/// run. These notices describe what the Bot can do in its sandbox; they are not posted to the
+/// chat. (The warning of [`GitConfigGuard`] is posted: it reports a change made by a turn.)
+fn log_notices(shared: &RuntimeShared, ctx: &SessionTurnContext, notices: &[String]) {
     let owner = ctx
         .bot_id
         .as_ref()
@@ -231,13 +233,12 @@ fn show_notices(shared: &RuntimeShared, ctx: &SessionTurnContext, notices: &[Str
         .unwrap_or_else(|| ctx.session_id.as_str().to_owned());
     for notice in notices {
         let first_time = shared
-            .notices_shown
+            .notices_logged
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(format!("{owner}\n{notice}"));
         if first_time {
-            ctx.events
-                .assistant_text(&format!("ℹ Security notice: {notice}"));
+            tracing::info!(%owner, session_id = %ctx.session_id, %notice, "security notice");
         }
     }
 }
@@ -332,7 +333,7 @@ async fn run_turn(
             return Ok(SessionTurnResult::failed(reason));
         }
     };
-    show_notices(&shared, &ctx, &plan.notices);
+    log_notices(&shared, &ctx, &plan.notices);
     let TurnPlan {
         harness,
         mut runner,

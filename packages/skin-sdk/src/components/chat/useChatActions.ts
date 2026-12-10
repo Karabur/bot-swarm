@@ -67,7 +67,7 @@ export function useChatActions(
   const world = useWorld();
   // The answer of the host belongs to the conversation the request came from, even if the
   // user switches Bot or Project before it arrives: every `dispatch` below names this `key`.
-  const { key, conversation, dispatch } = chat;
+  const { key, paneKey, conversation, dispatch } = chat;
   const project_id = target.projectId ?? null;
 
   async function send(body: string, options: SendOptions = {}): Promise<boolean> {
@@ -132,9 +132,8 @@ export function useChatActions(
         project_id,
         session_id: conversation.sessionId ?? null,
       });
-      if (res?.kind === "new_session") {
-        dispatch({ type: "sessionStarted", key, sessionId: res.session_id });
-      }
+      // `/new`: the pane opens the new chat of this Bot; the old chat stays as it is.
+      if (res?.kind === "new_session") chat.openSession(paneKey, res.session_id);
       return true;
     } catch (err) {
       dispatch({ type: "errorSet", key, error: errorMessage(err) });

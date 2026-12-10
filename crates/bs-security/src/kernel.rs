@@ -146,7 +146,7 @@ pub struct SessionPlan {
     pub brokers: Vec<BrokerSpec>,
     /// Text for the agent about what works in this sandbox.
     pub preamble: String,
-    /// Notices for the user.
+    /// Notices about what the session can do here. Logged by the runtime, not posted to the chat.
     pub notices: Vec<UserNotice>,
     /// Which source asked for which rule.
     pub provenance: Vec<ProvenanceEntry>,

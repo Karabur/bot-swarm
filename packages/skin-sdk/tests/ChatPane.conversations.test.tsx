@@ -221,6 +221,60 @@ describe("<ChatPane> conversations", () => {
     expect(chat.messageIds()).toEqual(["ev_1", "turn_turn_new"]);
   });
 
+  it("keeps one transcript per chat of a Bot and sends to the chat that is open", async () => {
+    const sdk = createTestSdk();
+    const transcripts: Record<string, ChatMessage[]> = {
+      sess_a: [
+        // An older chat that `/new` of an older host started opens with a divider.
+        stored({
+          msg_id: "ev_div",
+          sender_kind: "system",
+          sender_id: "session_divider",
+          sender_name: "Bot Swarm",
+          body: "New session started",
+        }),
+        stored({ msg_id: "ev_a", body: "First chat" }),
+      ],
+      sess_b: [stored({ msg_id: "ev_b", body: "Second chat" })],
+    };
+    sdk.transport.onInvoke("chat_history", (args) => {
+      const id = String(args?.session_id ?? "sess_b");
+      return { session_id: id, messages: transcripts[id] ?? [] };
+    });
+    sdk.transport.onInvoke("chat_send_message", (args) => ({
+      session_id: String(args?.session_id),
+      ...QUEUED,
+    }));
+    const opened: string[] = [];
+    const onSessionChange = (id: string) => opened.push(id);
+
+    // Without a chat named, the pane shows the Bot's latest chat and reports it.
+    const chat = mountChat(sdk, { ...DM, onSessionChange });
+    await waitFor(() => expect(chat.messageIds()).toEqual(["ev_b"]));
+    expect(chat.callsOf("chat_history")[0]).toMatchObject({ bot_id: "bot_main", session_id: null });
+    expect(opened).toEqual(["sess_b"]);
+
+    // Opening the older chat shows its own transcript; a message goes to it.
+    chat.setProps({ ...DM, sessionId: "sess_a", onSessionChange });
+    await waitFor(() => expect(chat.messageIds()).toEqual(["ev_div", "ev_a"]));
+    expect(chat.container.querySelector('[data-testid="session-divider"]')?.textContent).toBe(
+      "New session started",
+    );
+    chat.send("Hello A");
+    await waitFor(() => expect(chat.callsOf("chat_send_message")).toHaveLength(1));
+    expect(chat.callsOf("chat_send_message")[0]).toMatchObject({ session_id: "sess_a" });
+
+    // Back to the newer chat: its transcript, without the message sent to the other one.
+    chat.setProps({ ...DM, sessionId: "sess_b", onSessionChange });
+    await waitFor(() => expect(chat.messageIds()).toEqual(["ev_b"]));
+    expect(chat.container.textContent).not.toContain("Hello A");
+    chat.send("Hello B");
+    await waitFor(() => expect(chat.callsOf("chat_send_message")).toHaveLength(2));
+    expect(chat.callsOf("chat_send_message")[1]).toMatchObject({ session_id: "sess_b" });
+    // A chat the skin named is not reported back.
+    expect(opened).toEqual(["sess_b"]);
+  });
+
   it("applies sessionId prop only to the initial conversation and reloads group history on matching flows", async () => {
     const sdk = createTestSdk();
     sdk.transport.onInvoke("chat_send_message", (args) => ({

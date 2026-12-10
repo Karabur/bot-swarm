@@ -65,6 +65,7 @@ Every Bot owns a persistent, user-editable workspace (`SOUL.md`, `AGENTS.md`, `b
 
 1. **`chat` Sessions (Interactive Command Bridge):**
    - Each conversation channel (1:1 User DM vs. a Project Group Chat channel) maps to a distinct `chat` session thread on that Bot, enforcing anti-loop group-chat turn routing (`@bot` addressing, `ack_no_reply`, max autonomous bot-to-bot turns per `FR-S9`).
+   - A Bot has **several direct chats** per Project, each its own `chat` session (own history, own agent CLI conversation, own FIFO of turns). The sidebar lists them under the Bot, newest activity first, named by their first message. `/new` (or the Bot's "+") starts another chat and leaves the others as they are; a task's callback goes to the chat that started it (`bs-core` `scheduler/new_chat.rs`).
    - Runs in a **dedicated interactive priority lane** separate from the background worker cap so talking to a Bot is never blocked by heavy background jobs (while turns *within* the same session execute sequentially/steerably in order).
    - Equipped with Core MCP tools (`session.spawn_task`, `session.list`, `session.steer`, `session.cancel`): when asked to work on a task separately, the Bot distills the relevant context/files from `chat` and launches a parallel **`task` session**, keeping `chat` clean and immediately available to plan and launch the next task.
 2. **`task` Sessions (Focused Goal-Driven Execution):**

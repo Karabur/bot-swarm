@@ -389,10 +389,27 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
         })?,
     );
     r.insert(
+        "chat_list",
+        wire(vec![
+            ChatListItem {
+                session_id: SessionId::new("sess_new_1"),
+                title: "New chat".to_owned(),
+                created_at_ms: 3,
+                updated_at_ms: 3,
+            },
+            ChatListItem {
+                session_id: sid(),
+                title: "Plan the release".to_owned(),
+                created_at_ms: 1,
+                updated_at_ms: 2,
+            },
+        ])?,
+    );
+    r.insert(
         "chat_commands_list",
         wire(vec![bs_desktop::chat_commands::ChatCommandSpec {
             name: "new".to_owned(),
-            description: "End this session and start a new one in this chat".to_owned(),
+            description: "Start a new chat with this Bot (this one stays in the list)".to_owned(),
             args_hint: Some("<title>".to_owned()),
             badge: Some("Bot Swarm".to_owned()),
             takes_args: false,
@@ -402,7 +419,6 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
         "chat_command_run",
         wire(bs_desktop::chat_commands::ChatCommandResult::NewSession {
             session_id: SessionId::new("sess_new_1"),
-            ended_session_id: Some(sid()),
             reused: false,
         })?,
     );

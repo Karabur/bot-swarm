@@ -66,10 +66,25 @@
   display: flex;
   align-items: center;
 }
-.bs-edit-trigger {
+/* The "+" (new chat) and pencil (edit) of a Bot row: shown on hover or keyboard focus. */
+.bs-row-actions {
   position: absolute;
   right: var(--bs-space-6);
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-4);
   opacity: 0;
+  transition: opacity var(--bs-motion);
+}
+.bs-row-wrap:hover .bs-row-actions,
+.bs-row-wrap:focus-within .bs-row-actions {
+  opacity: 1;
+}
+/* Touch screens have no hover: keep the row controls visible. */
+@media (hover: none) {
+  .bs-row-actions { opacity: 1; }
+}
+.bs-row-action {
   appearance: none;
   background: var(--bs-surface-elevated);
   color: var(--bs-text-muted);
@@ -82,20 +97,61 @@
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: opacity var(--bs-motion), color var(--bs-motion);
+  transition: color var(--bs-motion);
 }
-.bs-row-wrap:hover .bs-edit-trigger,
-.bs-row-wrap:focus-within .bs-edit-trigger,
-.bs-edit-trigger:focus-visible {
-  opacity: 1;
-}
-/* Touch screens have no hover: keep the edit control visible. */
-@media (hover: none) {
-  .bs-edit-trigger { opacity: 1; }
-}
-.bs-edit-trigger:hover {
+.bs-row-action:hover {
   color: var(--bs-text);
+}
+.bs-row-action:disabled {
+  cursor: default;
+  color: var(--bs-text-muted);
 }
 .bs-roster-empty {
   padding: var(--bs-space-4) var(--bs-space-8);
+}
+
+/* A Bot's chats, indented under the Bot row. */
+.bs-chat-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-2);
+  padding: var(--bs-space-2) 0 var(--bs-space-4);
+}
+.bs-chat-row {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  padding: var(--bs-space-4) var(--bs-space-8) var(--bs-space-4) var(--bs-space-28);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  font-family: inherit;
+  font-size: var(--bs-font-size-md);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--bs-motion), color var(--bs-motion);
+}
+.bs-chat-row:hover {
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text);
+}
+.bs-chat-row[data-selected="true"] {
+  background: var(--bs-selected);
+  color: var(--bs-text);
+}
+.bs-chat-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bs-chat-more {
+  font-size: var(--bs-font-size-sm);
+}
+.bs-chat-error {
+  margin: var(--bs-space-2) var(--bs-space-8) var(--bs-space-2) var(--bs-space-28);
+  font-size: var(--bs-font-size-sm);
+  color: var(--bs-danger);
 }

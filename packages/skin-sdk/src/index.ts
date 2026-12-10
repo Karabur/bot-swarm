@@ -18,6 +18,7 @@ export type { DrawerKind, DrawerRequest } from "./drawer/drawer-request.js";
 // Hooks and small parts.
 export { useLoad, type LoadState } from "./hooks/useLoad.js";
 export { useDismiss } from "./hooks/useDismiss.js";
+export { useBotChats, type BotChats } from "./hooks/useBotChats.js";
 export { usePrefersReducedMotion } from "./hooks/usePrefersReducedMotion.js";
 export { Icon, ProviderLogo } from "./ui/Icon.js";
 export { Markdown } from "./ui/Markdown.js";
@@ -25,7 +26,7 @@ export { StatusDot } from "./ui/StatusDot.js";
 export { ICONS, PROVIDER_LOGOS, type IconName, type IconNode } from "./utils/icons.js";
 
 // Panels.
-export { BotRoster, type BotRosterProps } from "./components/BotRoster.js";
+export { BOT_CHATS_SHOWN, BotRoster, type BotRosterProps } from "./components/BotRoster.js";
 export {
   NodeProjectSwitcher,
   type NodeProjectSwitcherProps,

@@ -216,6 +216,17 @@ pub struct ChatHistoryResponse {
     pub messages: Vec<ChatHistoryMessage>,
 }
 
+/// One direct chat of a Bot, as `chat_list` returns it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatListItem {
+    pub session_id: SessionId,
+    /// The first user message, shortened to one line; `New chat` until there is one.
+    pub title: String,
+    pub created_at_ms: i64,
+    /// Last activity (a turn started or ended).
+    pub updated_at_ms: i64,
+}
+
 /// Result of `session_spawn_task`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnTaskResponse {
@@ -819,13 +830,13 @@ fn keep_last<T>(mut items: Vec<T>, limit: usize) -> Vec<T> {
     items
 }
 
-/// `sender_id` of the system message that opens a session started by `/new`. The Skin SDK
-/// shows it as a divider ("New session started").
+/// `sender_id` of the system message that opens a session started by `/new` of an older
+/// build. The Skin SDK shows it as a divider ("New session started").
 pub const SESSION_DIVIDER_SENDER_ID: &str = "session_divider";
 
 /// Turns stored `session_events` of a chat session into transcript messages: user messages,
 /// assistant answers (failed or cancelled turns as system notes), task callbacks, and the
-/// divider of a session that `/new` started.
+/// divider of a session that an older build's `/new` started.
 fn chat_messages_from_events(
     record: &SessionRecord,
     events: Vec<bs_storage::SessionEventRecord>,
@@ -902,7 +913,7 @@ fn chat_messages_from_events(
                     });
                 }
             }
-            // `/new` started this session: the transcript shows a divider.
+            // An older build's `/new` started this session: the transcript shows a divider.
             bs_core::CHAT_SESSION_STARTED_EVENT_ROLE => out.push(ChatHistoryMessage {
                 msg_id,
                 sender_kind: "system".to_owned(),
@@ -922,11 +933,10 @@ fn chat_messages_from_events(
 
 /// Stored transcript of a Bot's direct chat (review-3 U5).
 ///
-/// With `session_id`, reads that session after the same Bot/Project check as
-/// `chat_send_message`. Without it, picks the Bot's current direct chat session in exactly
-/// that Project: the most recently used one that `/new` has not ended (group chat sessions are
-/// not direct chats), so a restarted app continues the conversation. Returns the last `limit`
-/// messages, oldest first.
+/// With `session_id`, reads that chat after the same Bot/Project check as
+/// `chat_send_message`. Without it, picks the Bot's most recently used direct chat in exactly
+/// that Project (group chat sessions are not direct chats), so a restarted app continues the
+/// conversation. Returns the last `limit` messages, oldest first.
 pub async fn chat_history_impl(
     state: &DesktopHostState,
     bot_id: Option<String>,
@@ -955,7 +965,7 @@ pub async fn chat_history_impl(
             };
             state
                 .scheduler
-                .current_direct_chat(parsed_proj.as_ref(), bot)
+                .latest_direct_chat(parsed_proj.as_ref(), bot)
                 .await?
         }
     };
@@ -986,6 +996,33 @@ pub async fn chat_history_impl(
         session_id: Some(record.session_id),
         messages: keep_last(messages, history_limit(limit)),
     })
+}
+
+/// The direct chats of `bot_id` in exactly `project_id` (`None`: outside any Project), newest
+/// activity first. The sidebar lists them under the Bot; `chat_history` and
+/// `chat_send_message` take a chat's `session_id`.
+pub async fn chat_list_impl(
+    state: &DesktopHostState,
+    bot_id: String,
+    project_id: Option<String>,
+) -> Result<Vec<ChatListItem>> {
+    let bot = bot_id.parse::<BotId>()?;
+    let project = project_id
+        .as_deref()
+        .map(str::parse::<ProjectId>)
+        .transpose()?;
+    Ok(state
+        .scheduler
+        .list_direct_chats(project.as_ref(), &bot)
+        .await?
+        .into_iter()
+        .map(|chat| ChatListItem {
+            session_id: chat.session_id,
+            title: chat.title,
+            created_at_ms: chat.created_at_ms,
+            updated_at_ms: chat.updated_at_ms,
+        })
+        .collect())
 }
 
 /// Reads an attachment of a message in `session_id`, which must be an existing direct chat
@@ -3141,6 +3178,16 @@ pub async fn chat_history(
     limit: Option<u32>,
 ) -> Result<ChatHistoryResponse> {
     chat_history_impl(state.inner(), bot_id, project_id, session_id, limit).await
+}
+
+/// The direct chats of a Bot in a Project; see [`chat_list_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn chat_list(
+    state: State<'_, DesktopHostState>,
+    bot_id: String,
+    project_id: Option<String>,
+) -> Result<Vec<ChatListItem>> {
+    chat_list_impl(state.inner(), bot_id, project_id).await
 }
 
 /// Stored messages of a group chat channel; see [`group_chat_history_impl`].

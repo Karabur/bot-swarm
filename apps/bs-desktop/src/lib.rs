@@ -265,6 +265,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::chat_send_message,
             ipc_commands::group_chat_post,
             ipc_commands::chat_history,
+            ipc_commands::chat_list,
             ipc_commands::chat_attachment_get,
             chat_commands::chat_commands_list,
             chat_commands::chat_command_run,

@@ -35,7 +35,8 @@ pub use sandbox_policy::{
     SandboxPolicyRepo, DENY_ORIGIN_SEED, DENY_ORIGIN_USER,
 };
 pub use sessions::{
-    NewSessionEvent, PendingChatTurnRecord, SessionEventRecord, SessionRecord, SessionsRepo,
+    DirectChatRecord, NewSessionEvent, PendingChatTurnRecord, SessionEventRecord, SessionRecord,
+    SessionsRepo,
 };
 pub use token_usage::{
     NewTokenUsage, TokenUsageQuery, TokenUsageRecord, TokenUsageRepo, TokenUsageTotal,

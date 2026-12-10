@@ -40,7 +40,8 @@ Each item has one owner, and the owner gives the context:
 
 | The item is about | It waits in |
 | --- | --- |
-| a Bot | the chat of that Bot |
+| a Bot | the chats of that Bot |
+| a task | the chat that started it |
 | a Project, and no Bot | every chat of that Project |
 | neither | the Packages view |
 
@@ -67,6 +68,13 @@ waits in the approval panel of its context: above the message box of the chat, o
 of the Packages view. In other places the user sees only counts: on the Bot row, on the group
 chat row, on the Packages button and in the tray menu. When the chat is not open, nothing
 shows. The approval is there when the user opens the chat.
+
+### Example: several chats of a Bot
+
+A Bot has several chats; the sidebar lists them under the Bot, newest activity first
+(`packages/skin-sdk/src/components/BotRoster.tsx`). A task reports back in the chat that
+started it, also when the user has opened another chat of the Bot since. That chat moves up
+in the list; the open chat stays open, and the pane does not switch to the other one.
 
 ### Known exception
 
