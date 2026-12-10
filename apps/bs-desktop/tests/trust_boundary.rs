@@ -12,8 +12,8 @@ use bs_desktop::ipc_commands::{
     package_graduate_override_as, package_import_git_as, package_import_zip_as,
     package_rollback_as, plugin_save_settings_as, project_save_manifest_as,
     require_main_skin_window, require_window_label, skin_activate_impl, skin_list_available_impl,
-    skin_trust_status_impl, AuditLogQueryInput, ConfigTrustDecisionInput, ConfigTrustKind,
-    IpcCaller, PackageImportOutcome, PackageImportSource, SkinTrust, WORKFLOWS_CATALOG_ID,
+    AuditLogQueryInput, ConfigTrustDecisionInput, ConfigTrustKind, IpcCaller, PackageImportOutcome,
+    PackageImportSource, WORKFLOWS_CATALOG_ID,
 };
 use bs_desktop::state::{AckTestExecutor, DesktopHostState, DEFAULT_SKIN_ID};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
@@ -92,7 +92,7 @@ fn bot_manifest_with_timer(name: &str) -> BotManifest {
 }
 
 fn third_party() -> IpcCaller {
-    IpcCaller::ThirdPartySkin {
+    IpcCaller::Skin {
         skin_id: "acme.neon".to_owned(),
     }
 }
@@ -126,78 +126,56 @@ fn window_controls_are_limited_to_the_main_skin_window() {
 }
 
 #[tokio::test]
-async fn caller_classification_uses_window_label_active_skin_layer_and_taint() -> Result<()> {
+async fn caller_classification_uses_window_label_and_every_skin_is_untrusted() -> Result<()> {
     let tmp = TempDir::new()?;
     let (state, paths) = new_state(&tmp).await?;
 
     for label in ["core-approval", "core-palette", "core-audit"] {
-        assert!(matches!(
-            classify_ipc_caller(&state, label),
-            IpcCaller::TrustedWindow { .. }
-        ));
+        let caller = classify_ipc_caller(&state, label);
+        assert!(matches!(caller, IpcCaller::TrustedWindow { .. }));
+        assert!(caller.may_auto_trust_config());
+        assert!(caller.may_manage_installed_packages());
     }
     assert!(matches!(
         classify_ipc_caller(&state, "some-popup"),
         IpcCaller::UnknownWindow { .. }
     ));
 
-    // Bundled default skin in main-skin -> first-party (auto-trust allowed).
-    let first = classify_ipc_caller(&state, "main-skin");
+    // The bundled default skin, a local override of it (what `skin.apply` writes), and a
+    // third-party skin are all the same untrusted caller: a Bot may change any of them.
+    let bundled = classify_ipc_caller(&state, "main-skin");
     assert_eq!(
-        first,
-        IpcCaller::FirstPartySkin {
+        bundled,
+        IpcCaller::Skin {
             skin_id: DEFAULT_SKIN_ID.to_owned()
         }
     );
-    assert!(first.may_auto_trust_config());
-    assert!(!first.may_install_packages_directly());
-
-    // A user-approved local override of a bundled skin stays first-party for package
-    // management, but it is classified apart and never auto-trusts configs (review-3 S-M9).
     write_skin(
         &paths.packages_local_dir().join(DEFAULT_SKIN_ID),
         DEFAULT_SKIN_ID,
         "<html>classic (local)</html>",
     )?;
-    assert!(state.is_first_party_skin(DEFAULT_SKIN_ID));
     let local = classify_ipc_caller(&state, "main-skin");
-    assert_eq!(
-        local,
-        IpcCaller::LocalSkinOverride {
-            skin_id: DEFAULT_SKIN_ID.to_owned()
-        }
-    );
-    assert!(!local.may_auto_trust_config());
-    assert!(local.may_manage_installed_packages());
-
-    // An installed package claiming a `bundled.*` id is never first-party.
-    write_skin(
-        &paths.packages_installed_dir().join("bundled.impostor"),
-        "bundled.impostor",
-        "<html>fake</html>",
-    )?;
-    assert!(!state.is_first_party_skin("bundled.impostor"));
-
-    // Third-party skin active -> untrusted.
     skin_activate_impl(&state, "acme.neon")?;
     let third = classify_ipc_caller(&state, "main-skin");
-    assert!(matches!(third, IpcCaller::ThirdPartySkin { .. }));
-    assert!(!third.may_auto_trust_config());
-
-    // Switching back to the default skin reuses the same WebView, so the session stays tainted.
-    skin_activate_impl(&state, DEFAULT_SKIN_ID)?;
-    assert!(state.main_skin_tainted());
-    assert!(matches!(
-        classify_ipc_caller(&state, "main-skin"),
-        IpcCaller::ThirdPartySkin { .. }
-    ));
+    assert_eq!(
+        third,
+        IpcCaller::Skin {
+            skin_id: "acme.neon".to_owned()
+        }
+    );
+    for caller in [bundled, local, third] {
+        assert!(!caller.may_auto_trust_config(), "{caller:?}");
+        assert!(!caller.may_install_packages_directly(), "{caller:?}");
+        assert!(!caller.may_manage_installed_packages(), "{caller:?}");
+    }
     Ok(())
 }
 
-/// review-3 U13: the picker and tray see each skin's trust and permissions, and the main
-/// window's taint is explained, also on the save that it turns into a pending one.
+/// review-3 U13: the picker and tray see each skin's layer and permissions, and a config save
+/// from a skin says why it waits.
 #[tokio::test]
-async fn skin_trust_and_taint_are_visible() -> Result<()> {
+async fn skin_layer_and_permissions_are_visible_and_skin_config_saves_wait() -> Result<()> {
     let tmp = TempDir::new()?;
     let (state, paths) = new_state(&tmp).await?;
     let neon = paths.packages_installed_dir().join("acme.neon");
@@ -207,46 +185,23 @@ async fn skin_trust_and_taint_are_visible() -> Result<()> {
          api_version = 1\nentry = \"index.html\"\n\n[permissions]\nnet = [\"api.neon.dev\"]\n",
     )?;
 
-    let status = skin_trust_status_impl(&state)?;
-    assert_eq!(status.main_window_trust, SkinTrust::FirstParty);
-    assert!(!status.config_saves_need_approval);
-    assert!(status.notice.is_none());
-
     let skins = skin_list_available_impl(&state)?;
     let classic = skins
         .iter()
         .find(|s| s.id == DEFAULT_SKIN_ID)
         .expect("classic listed");
     assert!(classic.active);
-    assert_eq!(classic.trust, SkinTrust::FirstParty);
     let neon_desc = skins
         .iter()
         .find(|s| s.id == "acme.neon")
         .expect("neon listed");
-    assert_eq!(neon_desc.trust, SkinTrust::ThirdParty);
     assert_eq!(neon_desc.permissions.net, vec!["api.neon.dev".to_owned()]);
     assert_eq!(
         bs_desktop::tray::skin_menu_label(neon_desc),
-        "Neon — third-party, asks for net"
+        "Neon — installed, asks for net"
     );
 
-    // Back on the built-in skin after a third-party one: still untrusted, and it says why.
-    skin_activate_impl(&state, "acme.neon")?;
-    skin_activate_impl(&state, DEFAULT_SKIN_ID)?;
-    let status = skin_trust_status_impl(&state)?;
-    assert!(status.tainted);
-    assert_eq!(status.active_trust, SkinTrust::FirstParty);
-    assert_eq!(status.main_window_trust, SkinTrust::ThirdParty);
-    assert!(status.config_saves_need_approval);
-    assert!(status
-        .notice
-        .as_deref()
-        .is_some_and(|n| n.contains("third-party skin ran")));
-    assert_eq!(
-        bs_desktop::tray::skin_trust_notice_label(&status),
-        Some("A third-party skin ran: config saves need approval until restart")
-    );
-
+    // Even the bundled skin's config saves wait for the user.
     let resp = bot_save_workspace_as(
         &state,
         &classify_ipc_caller(&state, "main-skin"),
@@ -261,33 +216,7 @@ async fn skin_trust_and_taint_are_visible() -> Result<()> {
     assert!(resp
         .pending_reason
         .as_deref()
-        .is_some_and(|r| r.contains("third-party skin ran")));
-    Ok(())
-}
-
-/// review-3 S-M9: a `packages/local/` override of a bundled skin never auto-pins a `bot.toml`
-/// hash, and once `main-skin` has been served override files it stays that way, even after the
-/// override is removed.
-#[tokio::test]
-async fn local_override_of_bundled_skin_never_auto_trusts_bot_config() -> Result<()> {
-    let tmp = TempDir::new()?;
-    let (state, paths) = new_state(&tmp).await?;
-    let local_dir = paths.packages_local_dir().join(DEFAULT_SKIN_ID);
-    write_skin(&local_dir, DEFAULT_SKIN_ID, "<html>classic (local)</html>")?;
-
-    let caller = classify_ipc_caller(&state, "main-skin");
-    assert!(matches!(caller, IpcCaller::LocalSkinOverride { .. }));
-    let resp = bot_save_workspace_as(
-        &state,
-        &caller,
-        "bot_helper".to_owned(),
-        None,
-        bot_manifest_with_timer("Helper"),
-        "# Soul".to_owned(),
-        "# Agents".to_owned(),
-    )
-    .await?;
-    assert!(resp.pending_config_trust);
+        .is_some_and(|r| r.contains("untrusted code")));
     let bot_toml = PathBuf::from(&resp.workspace_path).join("bot.toml");
     assert!(!ConfigTrustVerifier::verify_file(&state.db, &bot_toml)
         .await?
@@ -299,15 +228,6 @@ async fn local_override_of_bundled_skin_never_auto_trusts_bot_config() -> Result
         .await?
         .expect("bot record");
     assert_eq!(rec.trust_status, StoredTrustStatus::PendingConfigTrust);
-
-    // The skin:// handler serves the override's files to main-skin ...
-    assert_eq!(state.active_skin_dir(), local_dir);
-    // ... so removing the override later does not restore auto-trust: the old document can
-    // still be running in the same WebView.
-    fs::remove_dir_all(&local_dir)?;
-    let after = classify_ipc_caller(&state, "main-skin");
-    assert!(matches!(after, IpcCaller::LocalSkinOverride { .. }));
-    assert!(!after.may_auto_trust_config());
     Ok(())
 }
 
@@ -317,8 +237,8 @@ async fn third_party_bot_save_stays_pending_until_core_approval_confirms_exact_c
     let tmp = TempDir::new()?;
     let (state, _paths) = new_state(&tmp).await?;
 
-    // First-party skin edit auto-trusts (architecture §5.2).
-    let fp = classify_ipc_caller(&state, "main-skin");
+    // A Core trusted window's edit auto-trusts (architecture §5.2).
+    let fp = classify_ipc_caller(&state, "core-settings");
     let trusted = bot_save_workspace_as(
         &state,
         &fp,
@@ -544,7 +464,7 @@ async fn skin_package_imports_become_change_requests_and_install_only_after_appr
     let zip_bytes = bs_plugins::zip_dir_to_bytes(&src)?;
     let target = paths.packages_installed_dir().join("acme.retro");
 
-    // Even the first-party default skin cannot install directly.
+    // No skin can install directly.
     for caller in [classify_ipc_caller(&state, "main-skin"), third_party()] {
         let outcome = package_import_zip_as(
             &state,
@@ -624,10 +544,11 @@ async fn skin_package_imports_become_change_requests_and_install_only_after_appr
     Ok(())
 }
 
-/// Rollback, override retirement and plugin settings are refused for third-party skins and
-/// audited with the caller (review-3 U7).
+/// Rollback, override retirement and plugin settings of a non-skin package are refused for
+/// skins and audited with the caller (review-3 U7). A skin may manage skin packages: they are
+/// untrusted code like itself.
 #[tokio::test]
-async fn package_rollback_graduate_and_settings_are_limited_to_bot_swarm_ui() -> Result<()> {
+async fn package_rollback_graduate_and_settings_of_plugins_are_limited_to_core_ui() -> Result<()> {
     let tmp = TempDir::new()?;
     let (state, paths) = new_state(&tmp).await?;
     // A local override of the bundled default skin, with one snapshot.
@@ -635,36 +556,39 @@ async fn package_rollback_graduate_and_settings_are_limited_to_bot_swarm_ui() ->
     write_skin(&local, DEFAULT_SKIN_ID, "<html>local v1</html>")?;
     state.snapshots.create_snapshot(DEFAULT_SKIN_ID).await?;
     fs::write(local.join("index.html"), "<html>local v2</html>")?;
-    // A third-party skin that declares one setting.
-    let glow = paths.packages_installed_dir().join("acme.glow");
-    write_skin(&glow, "acme.glow", "<html>glow</html>")?;
+    // A local plugin that declares one setting, with one snapshot.
+    let tool = paths.packages_local_dir().join("acme.tool");
+    fs::create_dir_all(&tool)?;
     fs::write(
-        glow.join("manifest.toml"),
-        "id = \"acme.glow\"\nname = \"Glow\"\nkind = \"skin\"\nversion = \"1.0.0\"\napi_version = 1\nentry = \"index.html\"\n\n[settings.tint]\ntype = \"string\"\ndefault = \"#000000\"\n",
+        tool.join("manifest.toml"),
+        "id = \"acme.tool\"\nkind = \"plugin\"\nversion = \"1.0.0\"\napi_version = 1\nentry = \"plugin.ts\"\n\n[settings.tint]\ntype = \"string\"\ndefault = \"#000000\"\n",
     )?;
+    fs::write(tool.join("plugin.ts"), "export const v = 1;\n")?;
+    state.snapshots.create_snapshot("acme.tool").await?;
+    fs::write(tool.join("plugin.ts"), "export const v = 2;\n")?;
 
     let neon = third_party();
     let untrusted = |res: Result<(), DesktopError>, what: &str| {
         assert!(
             matches!(res, Err(DesktopError::UntrustedWindowCaller { .. })),
-            "{what} must be refused for a third-party skin, got {res:?}"
+            "{what} must be refused for a skin, got {res:?}"
         );
     };
     untrusted(
-        package_rollback_as(&state, &neon, DEFAULT_SKIN_ID)
+        package_rollback_as(&state, &neon, "acme.tool")
             .await
             .map(|_| ()),
-        "rollback",
+        "plugin rollback",
     );
     untrusted(
-        package_graduate_override_as(&state, &neon, DEFAULT_SKIN_ID).await,
-        "graduate",
+        package_graduate_override_as(&state, &neon, "acme.tool").await,
+        "plugin graduate",
     );
     let mut values = std::collections::BTreeMap::new();
     values.insert("tint".to_owned(), serde_json::json!("#ff0000"));
     untrusted(
-        plugin_save_settings_as(&state, &neon, "acme.glow".to_owned(), values.clone()).await,
-        "another skin's settings",
+        plugin_save_settings_as(&state, &neon, "acme.tool".to_owned(), values.clone()).await,
+        "a plugin's settings",
     );
     let unknown = IpcCaller::UnknownWindow {
         label: "popup".to_owned(),
@@ -677,15 +601,19 @@ async fn package_rollback_graduate_and_settings_are_limited_to_bot_swarm_ui() ->
     );
     // Nothing changed.
     assert_eq!(
+        fs::read_to_string(tool.join("plugin.ts"))?,
+        "export const v = 2;\n"
+    );
+    assert_eq!(
         fs::read_to_string(local.join("index.html"))?,
         "<html>local v2</html>"
     );
     let denied = state.db.audit().list_audit_logs(None, None).await?;
     let denied: Vec<_> = denied.iter().filter(|r| r.decision == "deny").collect();
     for (action, actor) in [
-        ("package.rollback", "untrusted_skin:acme.neon"),
-        ("package.graduate_override", "untrusted_skin:acme.neon"),
-        ("plugin.save_settings", "untrusted_skin:acme.neon"),
+        ("package.rollback", "skin:acme.neon"),
+        ("package.graduate_override", "skin:acme.neon"),
+        ("plugin.save_settings", "skin:acme.neon"),
         ("package.rollback", "window:popup"),
     ] {
         assert!(
@@ -696,23 +624,23 @@ async fn package_rollback_graduate_and_settings_are_limited_to_bot_swarm_ui() ->
         );
     }
 
-    // A third-party skin may save its own declared settings, and only those.
-    let glow_caller = IpcCaller::ThirdPartySkin {
-        skin_id: "acme.glow".to_owned(),
-    };
-    plugin_save_settings_as(&state, &glow_caller, "acme.glow".to_owned(), values.clone()).await?;
+    // A Core trusted window may change the plugin; only declared keys are accepted.
+    let settings = classify_ipc_caller(&state, "core-settings");
+    plugin_save_settings_as(&state, &settings, "acme.tool".to_owned(), values.clone()).await?;
     let mut bad = std::collections::BTreeMap::new();
     bad.insert("not_declared".to_owned(), serde_json::json!(1));
     assert!(matches!(
-        plugin_save_settings_as(&state, &glow_caller, "acme.glow".to_owned(), bad).await,
+        plugin_save_settings_as(&state, &settings, "acme.tool".to_owned(), bad).await,
         Err(DesktopError::InvalidArgument(_))
     ));
+    package_rollback_as(&state, &settings, "acme.tool").await?;
+    assert_eq!(
+        fs::read_to_string(tool.join("plugin.ts"))?,
+        "export const v = 1;\n"
+    );
 
-    // Bot Swarm's own skin may roll back and retire the override; both are audited.
-    let first_party = IpcCaller::FirstPartySkin {
-        skin_id: DEFAULT_SKIN_ID.to_owned(),
-    };
-    let rb = package_rollback_as(&state, &first_party, DEFAULT_SKIN_ID).await?;
+    // A skin may roll back and retire a skin override; both are audited.
+    let rb = package_rollback_as(&state, &neon, DEFAULT_SKIN_ID).await?;
     assert_eq!(rb.package_id, DEFAULT_SKIN_ID);
     assert_eq!(
         fs::read_to_string(local.join("index.html"))?,
@@ -720,7 +648,7 @@ async fn package_rollback_graduate_and_settings_are_limited_to_bot_swarm_ui() ->
     );
     // An override with the user's own changes is not retired (review-3 P6).
     assert!(matches!(
-        package_graduate_override_as(&state, &first_party, DEFAULT_SKIN_ID).await,
+        package_graduate_override_as(&state, &neon, DEFAULT_SKIN_ID).await,
         Err(DesktopError::InvalidArgument(_))
     ));
     assert!(local.join("index.html").is_file());
@@ -732,7 +660,7 @@ async fn package_rollback_graduate_and_settings_are_limited_to_bot_swarm_ui() ->
         .list_snapshots(DEFAULT_SKIN_ID)
         .await?
         .len();
-    package_graduate_override_as(&state, &first_party, DEFAULT_SKIN_ID).await?;
+    package_graduate_override_as(&state, &neon, DEFAULT_SKIN_ID).await?;
     assert!(!local.exists());
     assert_eq!(
         state
@@ -743,23 +671,17 @@ async fn package_rollback_graduate_and_settings_are_limited_to_bot_swarm_ui() ->
             .len(),
         snapshots_before + 1
     );
-    package_rollback_as(&state, &first_party, DEFAULT_SKIN_ID).await?;
+    package_rollback_as(&state, &neon, DEFAULT_SKIN_ID).await?;
     assert!(local.join("index.html").is_file());
     let allowed = state.db.audit().list_audit_logs(None, None).await?;
-    let actor = format!("skin:{DEFAULT_SKIN_ID}");
     for action in ["package.rollback", "package.graduate_override"] {
         assert!(
-            allowed
-                .iter()
-                .any(|r| r.action_kind == action && r.actor == actor && r.decision == "allow"),
+            allowed.iter().any(|r| r.action_kind == action
+                && r.actor == "skin:acme.neon"
+                && r.decision == "allow"),
             "missing allow audit {action}"
         );
     }
-    assert!(allowed
-        .iter()
-        .any(|r| r.action_kind == "plugin.save_settings"
-            && r.actor == "untrusted_skin:acme.glow"
-            && r.decision == "allow"));
     Ok(())
 }
 

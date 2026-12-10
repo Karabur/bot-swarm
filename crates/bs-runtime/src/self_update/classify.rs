@@ -155,6 +155,18 @@ pub fn classify<S: AsRef<str>>(paths: &[S]) -> Vec<Flag> {
         .collect()
 }
 
+/// Whether every path of `paths` is skin code: a bundled skin or the Skin SDK. Such a change
+/// needs no app build: the Bot applies it with `skin.apply`.
+pub fn is_skin_only<S: AsRef<str>>(paths: &[S]) -> bool {
+    !paths.is_empty()
+        && paths.iter().map(AsRef::as_ref).all(|path| {
+            path.starts_with("packages/skin-sdk/")
+                || path
+                    .strip_prefix("packages/bundled/")
+                    .is_some_and(|rest| rest.starts_with("skin-") && rest.contains('/'))
+        })
+}
+
 /// Whether `paths` change the code that the kernel sandbox tests cover.
 pub fn touches_sandbox_guard<S: AsRef<str>>(paths: &[S]) -> bool {
     paths.iter().any(|path| {
@@ -170,6 +182,22 @@ mod tests {
 
     fn kinds(paths: &[&str]) -> Vec<String> {
         classify(paths).into_iter().map(|flag| flag.kind).collect()
+    }
+
+    #[test]
+    fn skin_only_means_bundled_skins_and_the_sdk() {
+        assert!(is_skin_only(&[
+            "packages/bundled/skin-iron-hud/IronHud.tsx",
+            "packages/skin-sdk/src/components/ChatPane.tsx",
+        ]));
+        assert!(!is_skin_only(&[
+            "packages/bundled/skin-iron-hud/IronHud.tsx",
+            "apps/bs-desktop/src/lib.rs",
+        ]));
+        assert!(!is_skin_only(&[
+            "packages/bundled/plugin-workflows/plugin.ts"
+        ]));
+        assert!(!is_skin_only::<&str>(&[]));
     }
 
     #[test]

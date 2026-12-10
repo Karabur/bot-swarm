@@ -4,16 +4,17 @@
 //! session of the Bot and stays after a restart. `bot_model_options` reads the choice and the
 //! list of providers and models; `bot_set_model` changes it.
 //!
-//! A change is a `bot.toml` save, with the same trust rule as the Bot editor
-//! ([`bot_save_workspace_as`]): Bot Swarm's own UI saves at once, any other caller's save waits
-//! for the user in `core-approval`. One more rule applies here, because this command changes
-//! the file that is on disk without showing it: the file must be approved already. Without that
-//! rule, a one-click model change from Bot Swarm's own UI would approve an edit that somebody
-//! made outside Bot Swarm (new allowed secrets, a new trigger) together with the model.
+//! A change is a `bot.toml` save. The file on disk must be approved already, and Core builds
+//! the new file from it: only `harness`, `model` and `effort` change, to a provider and model
+//! that Core checked. So the save is approved at once, also when a skin asks for it (a skin is
+//! untrusted, but it gives only the choice, not the file). Without the first rule, a one-click
+//! model change would approve an edit that somebody made outside Bot Swarm (new allowed
+//! secrets, a new trigger) together with the model.
 
 use crate::error::{DesktopError, Result};
 use crate::ipc_commands::{
-    bot_read_workspace_impl, bot_save_workspace_as, classify_ipc_caller, find_bot_record, IpcCaller,
+    bot_read_workspace_impl, bot_save_workspace_trusting, classify_ipc_caller, find_bot_record,
+    IpcCaller,
 };
 use crate::state::DesktopHostState;
 use bs_harnesses::{
@@ -332,9 +333,10 @@ pub async fn bot_set_model_impl(
         return Ok(view_of(bid, pid, &next, installed));
     }
 
-    let saved = bot_save_workspace_as(
+    let saved = bot_save_workspace_trusting(
         state,
         caller,
+        true,
         bid.as_str().to_owned(),
         pid.as_ref().map(|p| p.as_str().to_owned()),
         next.clone(),

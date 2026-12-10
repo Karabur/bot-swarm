@@ -48,6 +48,7 @@ pub mod security_host;
 pub mod self_update;
 mod session_security;
 pub mod session_tmp;
+mod skin_tools;
 pub mod ssh_broker;
 mod subagents;
 pub mod trigger_host;

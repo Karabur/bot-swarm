@@ -101,8 +101,8 @@ pub fn ensure_trusted_audit_caller(window_label: &str) -> Result<()> {
 
 /// Who issued an IPC command (`SEC-U1`, `SEC-S3`).
 ///
-/// Derived only from the Tauri WebView label plus Core-owned state (active skin id, overlay
-/// layer, session taint) — never from values supplied by skin JavaScript.
+/// Derived only from the Tauri WebView label plus the Core-owned active skin id, never from
+/// values supplied by skin JavaScript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcCaller {
     /// Internal Rust Core code path (first-run bootstrap, tests); unreachable from any WebView.
@@ -110,30 +110,19 @@ pub enum IpcCaller {
     /// A compiled-in Core trusted window (`core-approval`, `core-palette`) or a page of the
     /// Settings window (`core-settings`, `core-access`, `core-audit`, …).
     TrustedWindow { label: String },
-    /// `main-skin` running a first-party bundled skin, served only from `bundled/`, and never
-    /// tainted by a third-party skin during this session.
-    FirstPartySkin { skin_id: String },
-    /// `main-skin` running a user-approved `packages/local/` override of a bundled skin (or
-    /// having run one earlier this session). It is Bot Swarm's own UI for package management,
-    /// but its config saves are not auto-trusted (review-3 S-M9).
-    LocalSkinOverride { skin_id: String },
-    /// `main-skin` running any other skin, or tainted by one earlier this session.
-    ThirdPartySkin { skin_id: String },
+    /// `main-skin`, whatever skin it runs. Every skin is untrusted code: a Bot may change a
+    /// skin or the Skin SDK with `skin.apply`, with no approval (architecture §5.3).
+    Skin { skin_id: String },
     /// Any other WebView label.
     UnknownWindow { label: String },
 }
 
 impl IpcCaller {
-    /// Edits from Bot Swarm's own UI auto-update the trusted config hash (architecture §5.2).
-    ///
-    /// Only Core, Core trusted windows and the bundled skin code qualify. A local override of a
-    /// bundled skin is user-changed code, so a `bot.toml` it saves (allowed secrets, triggers,
-    /// harness) waits for the user in `core-approval` like any other edit (review-3 S-M9).
+    /// Edits from Core and Core trusted windows auto-update the trusted config hash
+    /// (architecture §5.2). A `bot.toml` that a skin saves (allowed secrets, triggers,
+    /// harness) waits for the user in the approval panel.
     pub fn may_auto_trust_config(&self) -> bool {
-        matches!(
-            self,
-            Self::Core | Self::TrustedWindow { .. } | Self::FirstPartySkin { .. }
-        )
+        matches!(self, Self::Core | Self::TrustedWindow { .. })
     }
 
     /// Only Core code and Core trusted windows may install packages without an approval request.
@@ -142,16 +131,9 @@ impl IpcCaller {
     }
 
     /// May roll back a package, retire a local override, or save any plugin's settings
-    /// (review-3 U7): Bot Swarm's own UI only. These change packages that were already
-    /// approved, so a third-party skin or an unknown window is refused.
+    /// (review-3 U7): Core and Core trusted windows only. A skin is refused.
     pub fn may_manage_installed_packages(&self) -> bool {
-        matches!(
-            self,
-            Self::Core
-                | Self::TrustedWindow { .. }
-                | Self::FirstPartySkin { .. }
-                | Self::LocalSkinOverride { .. }
-        )
+        matches!(self, Self::Core | Self::TrustedWindow { .. })
     }
 
     /// Stable actor string recorded in `audit_logs` / `trusted_config_hashes`.
@@ -159,9 +141,7 @@ impl IpcCaller {
         match self {
             Self::Core => "core".to_owned(),
             Self::TrustedWindow { label } => format!("trusted_window:{label}"),
-            Self::FirstPartySkin { skin_id } => format!("skin:{skin_id}"),
-            Self::LocalSkinOverride { skin_id } => format!("local_skin:{skin_id}"),
-            Self::ThirdPartySkin { skin_id } => format!("untrusted_skin:{skin_id}"),
+            Self::Skin { skin_id } => format!("skin:{skin_id}"),
             Self::UnknownWindow { label } => format!("window:{label}"),
         }
     }
@@ -173,16 +153,9 @@ pub fn classify_ipc_caller(state: &DesktopHostState, window_label: &str) -> IpcC
         label if is_trusted_window_label(label) => IpcCaller::TrustedWindow {
             label: window_label.to_owned(),
         },
-        MAIN_SKIN_WINDOW_LABEL => {
-            let skin_id = state.active_skin_id();
-            if state.main_skin_tainted() || !state.is_first_party_skin(&skin_id) {
-                IpcCaller::ThirdPartySkin { skin_id }
-            } else if state.main_skin_runs_override() {
-                IpcCaller::LocalSkinOverride { skin_id }
-            } else {
-                IpcCaller::FirstPartySkin { skin_id }
-            }
-        }
+        MAIN_SKIN_WINDOW_LABEL => IpcCaller::Skin {
+            skin_id: state.active_skin_id(),
+        },
         other => IpcCaller::UnknownWindow {
             label: other.to_owned(),
         },
@@ -571,42 +544,6 @@ pub struct PluginSettingsView {
     pub values: BTreeMap<String, serde_json::Value>,
 }
 
-/// How far Bot Swarm trusts a skin's code (review-3 U13).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SkinTrust {
-    /// A bundled skin served from `bundled/`: Bot Swarm's own UI.
-    FirstParty,
-    /// A user-approved `packages/local/` override of a bundled skin. It may manage packages,
-    /// but its config saves wait for approval (review-3 S-M9).
-    LocalOverride,
-    /// Any other skin. Its config saves wait for approval, it cannot manage packages, and once
-    /// it ran, the main window stays untrusted until restart.
-    ThirdParty,
-}
-
-impl SkinTrust {
-    /// Short label for the tray and the picker.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::FirstParty => "built-in",
-            Self::LocalOverride => "local override",
-            Self::ThirdParty => "third-party",
-        }
-    }
-}
-
-/// Trust of the package `skin_id` as it resolves now (review-3 U13).
-pub fn skin_trust(state: &DesktopHostState, skin_id: &str, layer: PackageLayer) -> SkinTrust {
-    if !state.is_first_party_skin(skin_id) {
-        SkinTrust::ThirdParty
-    } else if layer == PackageLayer::Local {
-        SkinTrust::LocalOverride
-    } else {
-        SkinTrust::FirstParty
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkinDescriptor {
     pub id: String,
@@ -615,86 +552,21 @@ pub struct SkinDescriptor {
     pub layer: String,
     pub active: bool,
     pub polygon_hit_test: bool,
-    /// How far its code is trusted (review-3 U13).
-    #[serde(default = "default_skin_trust")]
-    pub trust: SkinTrust,
     /// The `[permissions]` its manifest declares (exec, net, fs, ...).
     #[serde(default)]
     pub permissions: ExtensionPermissions,
 }
 
-fn default_skin_trust() -> SkinTrust {
-    SkinTrust::ThirdParty
-}
-
-/// Result of `skin_trust_status`: what the main window may do now, and why (review-3 U13).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkinTrustStatus {
-    pub active_skin_id: String,
-    /// Trust of the active skin package itself.
-    pub active_trust: SkinTrust,
-    /// How Core treats calls from the main window now. It can be lower than `active_trust`:
-    /// once a less trusted skin ran, the window stays at that level until restart.
-    pub main_window_trust: SkinTrust,
-    /// A third-party skin ran in the main window during this session.
-    pub tainted: bool,
-    /// `bot.toml` / `project.toml` saves from the main window wait for approval.
-    pub config_saves_need_approval: bool,
-    /// Plain-language explanation when the window is not fully trusted.
-    pub notice: Option<String>,
-}
-
-/// Trust status of the main skin window (review-3 U13).
-pub fn skin_trust_status_impl(state: &DesktopHostState) -> Result<SkinTrustStatus> {
-    let active_skin_id = state.active_skin_id();
-    let active_trust = match state.overlay.resolve(&active_skin_id)? {
-        Some(pkg) => skin_trust(state, &pkg.id, pkg.layer),
-        None => SkinTrust::ThirdParty,
-    };
-    let caller = classify_ipc_caller(state, MAIN_SKIN_WINDOW_LABEL);
-    let main_window_trust = match &caller {
-        IpcCaller::FirstPartySkin { .. } => SkinTrust::FirstParty,
-        IpcCaller::LocalSkinOverride { .. } => SkinTrust::LocalOverride,
-        _ => SkinTrust::ThirdParty,
-    };
-    Ok(SkinTrustStatus {
-        tainted: state.main_skin_tainted(),
-        config_saves_need_approval: !caller.may_auto_trust_config(),
-        notice: config_save_approval_reason(state, &caller),
-        active_skin_id,
-        active_trust,
-        main_window_trust,
-    })
-}
-
 /// Why config saves from `caller` wait for approval, in words for the user (review-3 U13).
 /// `None` when the caller's saves are trusted at once.
-pub fn config_save_approval_reason(state: &DesktopHostState, caller: &IpcCaller) -> Option<String> {
+pub fn config_save_approval_reason(caller: &IpcCaller) -> Option<String> {
     match caller {
-        IpcCaller::Core | IpcCaller::TrustedWindow { .. } | IpcCaller::FirstPartySkin { .. } => {
-            None
-        }
-        IpcCaller::LocalSkinOverride { .. } => Some(
-            "The main window runs a local override of a built-in skin (now or earlier this \
-             session). Its code is changed from the built-in one, so config saves from it wait \
-             for your approval until Bot Swarm restarts."
+        IpcCaller::Core | IpcCaller::TrustedWindow { .. } => None,
+        IpcCaller::Skin { .. } => Some(
+            "Config saves from a skin wait for your approval: a skin is untrusted code, and \
+             Bots may change it."
                 .to_owned(),
         ),
-        IpcCaller::ThirdPartySkin { skin_id } => {
-            let active_is_first_party = state.is_first_party_skin(skin_id);
-            Some(if state.main_skin_tainted() && active_is_first_party {
-                "A third-party skin ran in the main window during this session and its code may \
-                 still be loaded. Until Bot Swarm restarts, config saves from the main window \
-                 wait for your approval."
-                    .to_owned()
-            } else {
-                format!(
-                    "`{skin_id}` is a third-party skin. Config saves it makes wait for your \
-                     approval, and it cannot change installed packages. After switching back to \
-                     a built-in skin this stays so until Bot Swarm restarts."
-                )
-            })
-        }
         IpcCaller::UnknownWindow { .. } => {
             Some("This window is not part of Bot Swarm's own UI.".to_owned())
         }
@@ -1752,9 +1624,10 @@ async fn audit_best_effort(
 async fn settle_config_trust(
     state: &DesktopHostState,
     caller: &IpcCaller,
+    auto_trust: bool,
     config_path: &Path,
 ) -> Result<(String, bool)> {
-    if caller.may_auto_trust_config() {
+    if auto_trust {
         // Auto-trust when saved via Bot Swarm's own UI (`SEC-S2`, architecture §5.2).
         let sha =
             ConfigTrustVerifier::trust_file(&state.db, config_path, &caller.audit_actor()).await?;
@@ -1782,12 +1655,39 @@ async fn settle_config_trust(
 
 /// Saves a Bot workspace on behalf of `caller`.
 ///
-/// Trusted callers (Core, Core windows, first-party skins) auto-trust the new `bot.toml` hash and
-/// activate it. Any other caller only writes the files: the Bot goes to `PendingConfigTrust` and
-/// its new manifest is not registered until the user confirms it in `core-approval` (`SEC-U1`).
+/// Trusted callers (Core, Core windows) auto-trust the new `bot.toml` hash and activate it. Any
+/// other caller (a skin) only writes the files: the Bot goes to `PendingConfigTrust` and its new
+/// manifest is not registered until the user confirms it in `core-approval` (`SEC-U1`).
 pub async fn bot_save_workspace_as(
     state: &DesktopHostState,
     caller: &IpcCaller,
+    bot_id: String,
+    project_id: Option<String>,
+    manifest: BotManifest,
+    soul_md: String,
+    agents_md: String,
+) -> Result<BotSaveResponse> {
+    bot_save_workspace_trusting(
+        state,
+        caller,
+        caller.may_auto_trust_config(),
+        bot_id,
+        project_id,
+        manifest,
+        soul_md,
+        agents_md,
+    )
+    .await
+}
+
+/// [`bot_save_workspace_as`] with the trust decision made by the caller of this function:
+/// `auto_trust` saves the new `bot.toml` as approved. Only Core code that built the manifest
+/// itself from an approved file passes `true` for a skin (the model selector).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn bot_save_workspace_trusting(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    auto_trust: bool,
     bot_id: String,
     project_id: Option<String>,
     manifest: BotManifest,
@@ -1823,7 +1723,8 @@ pub async fn bot_save_workspace_as(
     }
 
     let ws_paths = init_bot_workspace(&bot_dir, &normalized_manifest, &soul_md, &agents_md).await?;
-    let (sha256, trusted) = settle_config_trust(state, caller, &ws_paths.bot_toml()).await?;
+    let (sha256, trusted) =
+        settle_config_trust(state, caller, auto_trust, &ws_paths.bot_toml()).await?;
 
     let now_ms = now_ms_i64();
     state
@@ -1890,7 +1791,7 @@ pub async fn bot_save_workspace_as(
         workspace_path: ws_paths.root.to_string_lossy().into_owned(),
         pending_config_trust: pending,
         pending_reason: pending
-            .then(|| config_save_approval_reason(state, caller))
+            .then(|| config_save_approval_reason(caller))
             .flatten(),
     })
 }
@@ -1946,7 +1847,8 @@ pub async fn project_save_manifest_as(
 
     project_paths.init_project_workspace(&manifest).await?;
     let project_toml = project_paths.project_toml();
-    let (sha256, trusted) = settle_config_trust(state, caller, &project_toml).await?;
+    let (sha256, trusted) =
+        settle_config_trust(state, caller, caller.may_auto_trust_config(), &project_toml).await?;
 
     let now_ms = now_ms_i64();
     let anchor_path = project_paths.config_root().to_string_lossy().into_owned();
@@ -1988,7 +1890,7 @@ pub async fn project_save_manifest_as(
         project_toml_path: project_toml.to_string_lossy().into_owned(),
         pending_config_trust: !trusted,
         pending_reason: (!trusted)
-            .then(|| config_save_approval_reason(state, caller))
+            .then(|| config_save_approval_reason(caller))
             .flatten(),
     })
 }
@@ -2421,6 +2323,18 @@ pub async fn plugin_save_settings_impl(
 }
 
 /// Refuses `caller` with an audit row when `allowed` is false (review-3 U7).
+/// Whether `caller` may roll back, retire or configure package `package_id`. Core and Core
+/// trusted windows may change any package. A skin may change skin packages only: a skin is
+/// untrusted code, and so is every other skin.
+fn may_manage_package(state: &DesktopHostState, caller: &IpcCaller, package_id: &str) -> bool {
+    caller.may_manage_installed_packages()
+        || (matches!(caller, IpcCaller::Skin { .. })
+            && matches!(
+                state.overlay.resolve(package_id),
+                Ok(Some(pkg)) if pkg.manifest.kind == ExtensionKind::Skin
+            ))
+}
+
 async fn guard_package_change(
     state: &DesktopHostState,
     caller: &IpcCaller,
@@ -2447,8 +2361,8 @@ async fn guard_package_change(
 
 /// Saves plugin settings on behalf of `caller` (review-3 U7).
 ///
-/// Bot Swarm's own UI may save any plugin's settings; a third-party skin only its own. Only
-/// keys the package declares under `[settings]` are accepted. Every save is audited with the
+/// Core and Core trusted windows may save any package's settings; a skin only the settings of
+/// skin packages. Only keys the package declares under `[settings]` are accepted. Every save is audited with the
 /// caller.
 pub async fn plugin_save_settings_as(
     state: &DesktopHostState,
@@ -2456,12 +2370,10 @@ pub async fn plugin_save_settings_as(
     plugin_id: String,
     values: BTreeMap<String, serde_json::Value>,
 ) -> Result<()> {
-    let own_settings =
-        matches!(caller, IpcCaller::ThirdPartySkin { skin_id } if *skin_id == plugin_id);
     guard_package_change(
         state,
         caller,
-        caller.may_manage_installed_packages() || own_settings,
+        may_manage_package(state, caller, &plugin_id),
         "plugin.save_settings",
         &plugin_id,
     )
@@ -2534,7 +2446,6 @@ pub fn skin_list_available_impl(state: &DesktopHostState) -> Result<Vec<SkinDesc
                 name: p.manifest.name.unwrap_or_else(|| p.id.clone()),
                 description: p.manifest.description,
                 layer: layer_name(p.layer).to_owned(),
-                trust: skin_trust(state, &p.id, p.layer),
                 permissions: p.manifest.permissions,
                 id: p.id,
                 polygon_hit_test,
@@ -2575,7 +2486,6 @@ pub fn skin_activate_impl(state: &DesktopHostState, skin_id: &str) -> Result<Ski
     }
 
     Ok(SkinDescriptor {
-        trust: skin_trust(state, &pkg.id, pkg.layer),
         permissions: pkg.manifest.permissions,
         id: pkg.id,
         name: pkg.manifest.name.unwrap_or_else(|| skin_id.to_owned()),
@@ -2891,7 +2801,7 @@ pub async fn package_rollback_as(
     guard_package_change(
         state,
         caller,
-        caller.may_manage_installed_packages(),
+        may_manage_package(state, caller, package_id),
         "package.rollback",
         package_id,
     )
@@ -2931,7 +2841,7 @@ pub async fn package_graduate_override_as(
     guard_package_change(
         state,
         caller,
-        caller.may_manage_installed_packages(),
+        may_manage_package(state, caller, package_id),
         "package.graduate_override",
         package_id,
     )
@@ -3569,13 +3479,6 @@ pub async fn skin_window_hide(window: WebviewWindow) -> Result<()> {
     require_main_skin_window(window.label())?;
     window.hide()?;
     Ok(())
-}
-
-/// Trust of the main skin window: which skin is active, whether a third-party skin ran this
-/// session, and why config saves need approval (review-3 U13).
-#[tauri::command(rename_all = "snake_case")]
-pub async fn skin_trust_status(state: State<'_, DesktopHostState>) -> Result<SkinTrustStatus> {
-    skin_trust_status_impl(state.inner())
 }
 
 #[tauri::command(rename_all = "snake_case")]

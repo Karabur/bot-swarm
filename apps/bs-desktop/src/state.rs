@@ -7,9 +7,7 @@ use bs_core::{
     AllowAllV1PolicyGate, ApprovalGate, BoxFuture, CancellationToken, GroupChatRouter,
     SessionExecutor, SessionScheduler, SessionTurnContext, SessionTurnResult, WorldHub,
 };
-use bs_plugins::{
-    ExtensionManifest, ExtensionRegistry, OverlayResolver, PackageLayer, PackageSnapshotManager,
-};
+use bs_plugins::{ExtensionManifest, ExtensionRegistry, OverlayResolver, PackageSnapshotManager};
 use bs_proto::{NodeId, PolicyGate, WorldNode};
 use bs_runtime::{
     AgentRuntime, ApiHarnessDeps, ConfigTrustMonitor, ProjectRegistrar, ProviderAuth,
@@ -122,16 +120,8 @@ pub struct DesktopHostState {
     /// Signed webhooks and Slack Socket Mode (`T4.3`); off until the user turns them on.
     pub integrations: Arc<bs_runtime::integrations::IntegrationService>,
     pub active_skin_id: Arc<RwLock<String>>,
-    /// Set once a non-first-party skin has been active in the `main-skin` WebView during this
-    /// process lifetime. Skin switches reuse the same WebView, so the old skin's document can
-    /// outlive the switch; once tainted, `main-skin` is never treated as first-party again
-    /// until restart (`SEC-U1`).
-    pub main_skin_tainted: Arc<AtomicBool>,
-    /// Set once `main-skin` has been served skin files from a layer other than `bundled/` (a
-    /// `packages/local/` override) during this process lifetime. Such code may still manage
-    /// packages as Bot Swarm's own UI, but its config saves are never auto-trusted
-    /// (review-3 S-M9). Sticky for the same reason as [`Self::main_skin_tainted`].
-    pub main_skin_ran_override: Arc<AtomicBool>,
+    /// The Skin SDK in the app bundle (or the workspace build). A Bot's SDK build in
+    /// [`AppPaths::skin_sdk_override_dir`] wins over it; see [`Self::sdk_dir`].
     pub sdk_dist_dir: PathBuf,
     pub hit_test_state: Arc<RwLock<HitTestState>>,
     /// Logical position of the main window per skin, saved in `window-positions.json`.
@@ -427,8 +417,6 @@ impl DesktopHostState {
             triggers,
             integrations,
             active_skin_id: Arc::new(RwLock::new(DEFAULT_SKIN_ID.to_owned())),
-            main_skin_tainted: Arc::new(AtomicBool::new(false)),
-            main_skin_ran_override: Arc::new(AtomicBool::new(false)),
             sdk_dist_dir,
             hit_test_state: Arc::new(RwLock::new(HitTestState::default())),
             window_positions: Arc::new(RwLock::new(saved_positions)),
@@ -452,13 +440,7 @@ impl DesktopHostState {
     }
 
     /// Updates the active skin package ID.
-    ///
-    /// Activating any skin that is not first-party taints the `main-skin` WebView for the rest
-    /// of this process lifetime (see [`Self::main_skin_tainted`]).
     pub fn set_active_skin_id(&self, skin_id: String) {
-        if !self.is_first_party_skin(&skin_id) {
-            self.main_skin_tainted.store(true, Ordering::SeqCst);
-        }
         let mut guard = self
             .active_skin_id
             .write()
@@ -466,62 +448,26 @@ impl DesktopHostState {
         *guard = skin_id;
     }
 
-    /// Returns `true` once a non-first-party skin has been active in `main-skin` this session.
-    pub fn main_skin_tainted(&self) -> bool {
-        self.main_skin_tainted.load(Ordering::SeqCst)
-    }
-
-    /// Returns `true` if `skin_id` resolves to a first-party skin: a `bundled.*` package served
-    /// from `bundled/`, or a user-approved `packages/local/` override of such a bundled package.
-    ///
-    /// An `installed/` package can never be first-party, even if it claims a `bundled.*` id.
-    pub fn is_first_party_skin(&self, skin_id: &str) -> bool {
-        if !skin_id.starts_with(bs_core::RESERVED_BUNDLED_PREFIX) {
-            return false;
-        }
-        let Ok(Some(pkg)) = self.overlay.resolve(skin_id) else {
-            return false;
-        };
-        match pkg.layer {
-            PackageLayer::Bundled => true,
-            PackageLayer::Local => matches!(
-                self.overlay
-                    .resolve_in_layer(PackageLayer::Bundled, skin_id),
-                Ok(Some(_))
-            ),
-            PackageLayer::Installed => false,
-        }
-    }
-
     /// Resolves the filesystem directory of the active skin via 3-layer [`OverlayResolver`].
-    ///
-    /// The `skin://` handler calls this for every file it serves to `main-skin`. When the
-    /// directory is not in the `bundled/` layer, it records that `main-skin` now runs override
-    /// code (see [`Self::main_skin_ran_override`]).
     pub fn active_skin_dir(&self) -> PathBuf {
         let skin_id = self.active_skin_id();
         for id in [skin_id.as_str(), DEFAULT_SKIN_ID] {
             if let Ok(Some(pkg)) = self.overlay.resolve(id) {
-                if pkg.layer != PackageLayer::Bundled {
-                    self.main_skin_ran_override.store(true, Ordering::SeqCst);
-                }
                 return pkg.path;
             }
         }
         self.overlay.bundled_dir.join(DEFAULT_SKIN_ID)
     }
 
-    /// Returns `true` if `main-skin` may be running code that is not the bundled copy: the
-    /// active skin resolves to a non-bundled layer now, or such files were served earlier this
-    /// session (review-3 S-M9).
-    pub fn main_skin_runs_override(&self) -> bool {
-        if self.main_skin_ran_override.load(Ordering::SeqCst) {
-            return true;
+    /// The Skin SDK that `skin://sdk/` serves: a Bot's build from `skin.apply` when there is
+    /// one, else the SDK of the app.
+    pub fn sdk_dir(&self) -> PathBuf {
+        let applied = self.paths.skin_sdk_override_dir();
+        if applied.join("index.js").is_file() {
+            applied
+        } else {
+            self.sdk_dist_dir.clone()
         }
-        !matches!(
-            self.overlay.resolve(&self.active_skin_id()),
-            Ok(Some(pkg)) if pkg.layer == PackageLayer::Bundled
-        )
     }
 
     /// Looks up a skin package manifest via [`OverlayResolver`].

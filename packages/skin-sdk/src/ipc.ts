@@ -21,7 +21,6 @@ import type {
   SessionId,
   SkinInfo,
   SkinReloadEvent,
-  SkinTrustStatus,
   UpstreamPrRequest,
   UpstreamPrStatus,
   WorldDelta,
@@ -564,11 +563,6 @@ export class SkinSdkClient {
   /** Hides this skin's window. The tray's *Show Bot Swarm* and the Dock icon bring it back. */
   skin_window_hide(): Promise<void> {
     return this.transport.invoke<void>("skin_window_hide");
-  }
-
-  /** Trust of the main window: which skin is active, and why config saves need approval. */
-  skin_trust_status(): Promise<SkinTrustStatus> {
-    return this.transport.invoke<SkinTrustStatus>("skin_trust_status");
   }
 
   skin_list_available(): Promise<SkinInfo[]> {

@@ -76,14 +76,6 @@
       margin-right: 8px;
     }
     .sub { font-size: 12px; color: var(--muted); }
-    .trust-notice {
-      margin: 0 0 10px;
-      padding: 8px 10px;
-      border-radius: 7px;
-      border: 1px solid #d9a21b;
-      font-size: 12px;
-    }
-    .trust-notice[hidden] { display: none; }
     .error {
       margin: 0 0 10px;
       padding: 8px 10px;
@@ -125,7 +117,6 @@
   <div class="search-wrap">
     <input id="query" type="text" autofocus placeholder="Search workflows, skins, or bots (Cmd+K)... Esc closes" />
   </div>
-  <p id="trust-notice" class="trust-notice" role="status" hidden></p>
   <p id="error" class="error" role="alert" hidden></p>
   <ul id="results" role="listbox" aria-label="Commands"></ul>
   <form id="form" hidden></form>
@@ -197,16 +188,9 @@
       }
     }
 
-    const TRUST_LABELS = {
-      first_party: "built-in",
-      local_override: "local override",
-      third_party: "third-party",
-    };
-
-    /** "third-party · asks for net, fs" (review-3 U13). */
+    /** "Switch to local skin · asks for net, fs" (review-3 U13). */
     function skinSubtitle(skin) {
       const parts = [skin.active ? "Active skin" : `Switch to ${skin.layer} skin`];
-      parts.push(TRUST_LABELS[skin.trust] || "third-party");
       const perms = skin.permissions || {};
       const kinds = ["exec", "net", "fs", "agents", "secrets"].filter(
         (k) => Array.isArray(perms[k]) && perms[k].length > 0,
@@ -258,20 +242,11 @@
 
     async function hydrate() {
       if (!invoke) return;
-      const [catalogs, skins, snapshot, trust] = await Promise.all([
+      const [catalogs, skins, snapshot] = await Promise.all([
         invoke("catalog_list").catch(() => []),
         invoke("skin_list_available").catch(() => []),
         invoke("world_get_snapshot").catch(() => ({ bots: [], projects: [] })),
-        invoke("skin_trust_status").catch(() => null),
       ]);
-      // Why config saves from the main window now need approval (review-3 U13).
-      const notice = document.getElementById("trust-notice");
-      if (trust && trust.notice) {
-        notice.textContent = trust.notice;
-        notice.hidden = false;
-      } else {
-        notice.hidden = true;
-      }
       projects = snapshot?.projects || [];
       bots = snapshot?.bots || [];
 

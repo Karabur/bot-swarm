@@ -74,8 +74,10 @@ fn installed(names: &[&str]) -> Vec<String> {
     names.iter().map(|n| (*n).to_owned()).collect()
 }
 
+/// The skin of the main window. Every skin is untrusted, but a model choice is approved at
+/// once: Core builds the file.
 fn first_party() -> IpcCaller {
-    IpcCaller::FirstPartySkin {
+    IpcCaller::Skin {
         skin_id: DEFAULT_SKIN_ID.to_owned(),
     }
 }
@@ -383,15 +385,16 @@ async fn an_api_bot_keeps_its_provider_and_names_the_model_in_the_harness() -> R
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_third_party_skin_choice_waits_for_approval() -> Result<()> {
+async fn any_skin_choice_is_saved_at_once_but_a_pending_file_blocks_it() -> Result<()> {
     let tmp = TempDir::new()?;
     let state = new_state(&tmp).await?;
-    seed_bot(&state, "claude").await?;
+    let bot_toml = seed_bot(&state, "claude").await?;
     let clis = installed(&["claude"]);
-    let skin = IpcCaller::ThirdPartySkin {
+    let skin = IpcCaller::Skin {
         skin_id: "acme.neon".to_owned(),
     };
 
+    // A third-party skin gives only the choice; Core writes the file and approves it.
     let view = bot_set_model_impl(
         &state,
         &skin,
@@ -403,13 +406,28 @@ async fn a_third_party_skin_choice_waits_for_approval() -> Result<()> {
         &clis,
     )
     .await?;
-    assert!(view.pending_config_trust);
-    assert!(
-        bot_model_options_impl(&state, BOT, None, &clis)
-            .await?
-            .pending_config_trust
+    assert!(!view.pending_config_trust);
+    assert_eq!(
+        stored_manifest(&state).await?.model.as_deref(),
+        Some("claude-haiku-5-5")
     );
-    // While the file waits, nobody changes it again with one click.
+
+    // A Bot editor save from a skin waits; while it waits, no model change goes through.
+    let files = bot_read_workspace_impl(&state, BOT.to_owned(), None).await?;
+    let mut manifest = files.manifest.clone();
+    manifest.name = "Renamed".to_owned();
+    let saved = bot_save_workspace_as(
+        &state,
+        &skin,
+        BOT.to_owned(),
+        None,
+        manifest,
+        files.soul_md,
+        files.agents_md,
+    )
+    .await?;
+    assert!(saved.pending_config_trust);
+    let waiting = fs::read_to_string(&bot_toml)?;
     let err = bot_set_model_impl(
         &state,
         &first_party(),
@@ -423,6 +441,7 @@ async fn a_third_party_skin_choice_waits_for_approval() -> Result<()> {
     .await
     .expect_err("pending config");
     assert!(err.to_string().contains("waits for your approval"), "{err}");
+    assert_eq!(fs::read_to_string(&bot_toml)?, waiting);
     Ok(())
 }
 

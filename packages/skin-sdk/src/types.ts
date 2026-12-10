@@ -598,13 +598,6 @@ export type UpstreamPrStatus = {
   | { state: "discarded" }
 );
 
-/**
- * How far Bot Swarm trusts a skin's code (host `SkinTrust`): `first_party` is a built-in skin;
- * `local_override` a user-changed copy of one (config saves need approval); `third_party` any
- * other skin (config saves need approval, no package management).
- */
-export type SkinTrust = "first_party" | "local_override" | "third_party";
-
 /** A package's declared `[permissions]` (host `ExtensionPermissions`). */
 export interface ExtensionPermissions {
   exec: string[];
@@ -622,23 +615,8 @@ export interface SkinInfo {
   layer: PackageLayer;
   active: boolean;
   polygon_hit_test: boolean;
-  /** How far its code is trusted. */
-  trust: SkinTrust;
   /** What its manifest asks for. */
   permissions: ExtensionPermissions;
-}
-
-/** Result of `skin_trust_status`: what the main window may do now, and why. */
-export interface SkinTrustStatus {
-  active_skin_id: string;
-  active_trust: SkinTrust;
-  /** Can be lower than `active_trust`: a less trusted skin ran earlier this session. */
-  main_window_trust: SkinTrust;
-  /** A third-party skin ran in the main window this session (sticky until restart). */
-  tainted: boolean;
-  config_saves_need_approval: boolean;
-  /** Plain-language explanation when the window is not fully trusted. */
-  notice?: string | null;
 }
 
 export interface TaskCallbackEvent {

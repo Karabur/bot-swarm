@@ -48,7 +48,6 @@ import type {
   ProjectSaveResult,
   SessionSpawnTaskResult,
   SkinInfo,
-  SkinTrustStatus,
   WaitingApproval,
   WorktreeDiffResponse,
   WorktreeMergeResponse,
@@ -192,7 +191,6 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   skin_set_hit_regions: [{ polygons: [] }],
   skin_window_start_drag: [],
   skin_window_hide: [],
-  skin_trust_status: [],
   skin_list_available: [],
   skin_activate: [{ skin_id: "skin-classic-dashboard" }],
   package_list_all: [],
@@ -432,7 +430,6 @@ const SKIN_SPEC: Spec<SkinInfo> = {
   layer: "required",
   active: "required",
   polygon_hit_test: "required",
-  trust: "required",
   permissions: "required",
 };
 
@@ -641,16 +638,6 @@ const RESULT_SPECS: Record<
         } satisfies Spec<WaitingApproval>,
       },
     },
-  },
-  skin_trust_status: {
-    spec: {
-      active_skin_id: "required",
-      active_trust: "required",
-      main_window_trust: "required",
-      tainted: "required",
-      config_saves_need_approval: "required",
-      notice: "optional",
-    } satisfies Spec<SkinTrustStatus>,
   },
   package_list_all: {
     many: true,

@@ -590,7 +590,6 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
         layer: "bundled".to_owned(),
         active: true,
         polygon_hit_test: false,
-        trust: SkinTrust::FirstParty,
         permissions: bs_plugins::ExtensionPermissions {
             net: vec!["api.example.com".to_owned()],
             ..Default::default()
@@ -611,17 +610,6 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
                 slot_id: "slot_1".to_owned(),
                 height: 96.0,
             }),
-        })?,
-    );
-    r.insert(
-        "skin_trust_status",
-        wire(SkinTrustStatus {
-            active_skin_id: "bundled.skin-classic-dashboard".to_owned(),
-            active_trust: SkinTrust::FirstParty,
-            main_window_trust: SkinTrust::ThirdParty,
-            tainted: true,
-            config_saves_need_approval: true,
-            notice: Some("A third-party skin ran in the main window.".to_owned()),
         })?,
     );
     r.insert(

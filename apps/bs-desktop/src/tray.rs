@@ -1,10 +1,7 @@
 //! Native OS System Tray safe-mode menu (`T6.3`, `FR-U14`).
 
 use crate::error::Result;
-use crate::ipc_commands::{
-    skin_activate_impl, skin_list_available_impl, skin_trust_status_impl, SkinDescriptor,
-    SkinTrust, SkinTrustStatus,
-};
+use crate::ipc_commands::{skin_activate_impl, skin_list_available_impl, SkinDescriptor};
 use crate::live_update::{self, LiveUpdateState, PendingUpdate};
 use crate::state::{DesktopHostState, DEFAULT_SKIN_ID};
 use crate::trusted_ui::palette_window::open_or_focus_palette_window;
@@ -32,7 +29,6 @@ const MENU_ID_RESTART_UPDATE: &str = "tray_restart_to_update";
 const MENU_ID_RESTART_ERROR: &str = "tray_restart_error";
 const TRAY_ID: &str = "bot-swarm-tray";
 const SKIN_SWITCH_PREFIX: &str = "skin_switch:";
-const MENU_ID_SKIN_TRUST_NOTICE: &str = "tray_skin_trust_notice";
 /// How long the second *Quit* (or *Restart to Update*) click is accepted after the first one
 /// armed it.
 const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(15);
@@ -298,33 +294,19 @@ pub fn permission_summary(perms: &ExtensionPermissions) -> Option<String> {
 
 /// Tray label of one skin: its name, how far it is trusted and what it asks for (review-3 U13).
 pub fn skin_menu_label(skin: &SkinDescriptor) -> String {
-    let mut label = format!("{} — {}", skin.name, skin.trust.label());
+    let mut label = format!("{} — {}", skin.name, skin.layer);
     if let Some(perms) = permission_summary(&skin.permissions) {
         label.push_str(&format!(", {perms}"));
     }
     label
 }
 
-/// Short tray line that says why config saves need approval, if they do (review-3 U13).
-pub fn skin_trust_notice_label(status: &SkinTrustStatus) -> Option<&'static str> {
-    if !status.config_saves_need_approval {
-        return None;
-    }
-    Some(match (status.main_window_trust, status.tainted) {
-        (SkinTrust::ThirdParty, true) if status.active_trust != SkinTrust::ThirdParty => {
-            "A third-party skin ran: config saves need approval until restart"
-        }
-        (SkinTrust::ThirdParty, _) => "Third-party skin: config saves need approval",
-        _ => "Local skin override: config saves need approval until restart",
-    })
-}
-
 /// Emergency recovery action callable directly from the native OS tray even if the active
 /// skin WebView is completely broken (`FR-U14`).
 ///
 /// Finds the most recently snapshotted local package (or the active skin), rolls it back via
-/// `PackageSnapshotManager::rollback_latest`, and switches active skin back to
-/// [`DEFAULT_SKIN_ID`] (`bundled.skin-classic-dashboard`).
+/// `PackageSnapshotManager::rollback_latest`, removes a Skin SDK that a Bot applied, and
+/// switches active skin back to [`DEFAULT_SKIN_ID`] (`bundled.skin-classic-dashboard`).
 pub async fn emergency_rollback_last_local_change(
     state: &DesktopHostState,
 ) -> Result<Option<String>> {
@@ -368,6 +350,8 @@ pub async fn emergency_rollback_last_local_change(
     } else {
         None
     };
+
+    crate::skin_sdk_override::remove(&state.paths);
 
     // Always restore safe default skin if available, or set active_skin_id to DEFAULT_SKIN_ID.
     if state.overlay.resolve(DEFAULT_SKIN_ID)?.is_some() {
@@ -417,7 +401,7 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
         MenuItemBuilder::with_id(MENU_ID_PALETTE, "Command Palette (Cmd+Shift+Space)")
             .build(app)?;
 
-    // Each skin shows its trust and permissions; the active one is checked (review-3 U13).
+    // Each skin shows its layer and permissions; the active one is checked (review-3 U13).
     let mut skin_sub = SubmenuBuilder::with_id(app, "tray_switch_skin", "Switch Skin");
     let descriptors = skin_list_available_impl(state).unwrap_or_default();
     for entry in discover_available_skins(&state.overlay) {
@@ -436,16 +420,6 @@ pub fn build_tray_menu(app: &AppHandle, state: &DesktopHostState) -> Result<Menu
             .checked(active)
             .build(app)?;
         skin_sub = skin_sub.item(&item);
-    }
-    if let Some(notice) = skin_trust_status_impl(state)
-        .ok()
-        .as_ref()
-        .and_then(skin_trust_notice_label)
-    {
-        let notice_item = MenuItemBuilder::with_id(MENU_ID_SKIN_TRUST_NOTICE, notice)
-            .enabled(false)
-            .build(app)?;
-        skin_sub = skin_sub.separator().item(&notice_item);
     }
     let skin_submenu = skin_sub.build()?;
 

@@ -219,13 +219,27 @@ pub fn emit_power_throttle(
 /// Live event sent to `main-skin` after an approved skin package change (`T5.5`).
 pub const EVENT_SKIN_RELOAD: &str = "bs://skin-reload";
 
-/// Handles an approved package change: for a skin (or bundle) package, sends
-/// [`EVENT_SKIN_RELOAD`] to `main-skin`; when it is the active skin, also reloads the window so
-/// the new files are used. Running sessions are not touched.
+/// Handles a package change (approved, or from `skin.apply`): for a skin (or bundle) package,
+/// sends [`EVENT_SKIN_RELOAD`] to `main-skin`; when it is the active skin, also reloads the
+/// window so the new files are used. [`bs_core::ReloadNotification::SkinWindowReload`] always
+/// reloads the window. Running sessions are not touched.
 pub fn handle_package_reload(app: &AppHandle, notification: &bs_core::ReloadNotification) {
-    let bs_core::ReloadNotification::PackageHotReloaded {
-        package_id, kind, ..
-    } = notification;
+    let (package_id, kind) = match notification {
+        bs_core::ReloadNotification::PackageHotReloaded {
+            package_id, kind, ..
+        } => (package_id, kind),
+        bs_core::ReloadNotification::SkinWindowReload => {
+            if let Some(state) = app.try_state::<crate::state::DesktopHostState>() {
+                crate::skin_sdk_override::stamp(&state.paths);
+            }
+            if let Some(win) = app.get_webview_window(crate::ipc_commands::MAIN_SKIN_WINDOW_LABEL) {
+                if let Err(err) = win.reload() {
+                    tracing::warn!(error = %err, "could not reload the skin window");
+                }
+            }
+            return;
+        }
+    };
     if !matches!(
         kind,
         bs_plugins::ExtensionKind::Skin | bs_plugins::ExtensionKind::Bundle

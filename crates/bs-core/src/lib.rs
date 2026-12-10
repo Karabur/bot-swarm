@@ -14,6 +14,7 @@ pub mod prompt_builder;
 pub mod restart_notice;
 pub mod scheduler;
 pub mod session_events;
+pub mod skin_apply;
 pub mod triggers;
 pub mod world_hub;
 
@@ -59,6 +60,7 @@ pub use scheduler::{
     INTERRUPTED_BY_RESTART, WORKTREE_UNAVAILABLE,
 };
 pub use session_events::SessionEventSink;
+pub use skin_apply::{AppliedSkin, AppliedSkinSdk};
 #[cfg(target_os = "linux")]
 pub use triggers::spawn_linux_dbus_monitor;
 #[cfg(target_os = "macos")]

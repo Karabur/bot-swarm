@@ -374,8 +374,7 @@
           "api.example.com"
         ]
       },
-      "polygon_hit_test": false,
-      "trust": "first_party"
+      "polygon_hit_test": false
     },
     "skin_list_available": [
       {
@@ -391,18 +390,9 @@
             "api.example.com"
           ]
         },
-        "polygon_hit_test": false,
-        "trust": "first_party"
+        "polygon_hit_test": false
       }
     ],
-    "skin_trust_status": {
-      "active_skin_id": "bundled.skin-classic-dashboard",
-      "active_trust": "first_party",
-      "config_saves_need_approval": true,
-      "main_window_trust": "third_party",
-      "notice": "A third-party skin ran in the main window.",
-      "tainted": true
-    },
     "worktree_discard": {
       "commit_sha": null,
       "conflicting_files": [],

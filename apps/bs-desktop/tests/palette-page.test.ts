@@ -68,7 +68,6 @@ const BASE: Record<string, Handler> = {
   catalog_list: () => CATALOGS,
   skin_list_available: () => [],
   world_get_snapshot: () => SNAPSHOT,
-  skin_trust_status: () => null,
 };
 
 function typeQuery(text: string) {

@@ -527,6 +527,15 @@ impl SelfUpdateService {
                  install.",
             );
         }
+        let paths: Vec<&str> = request.files.iter().map(|f| f.path.as_str()).collect();
+        if classify::is_skin_only(&paths) {
+            return refuse(
+                "The commit changes only skin code (packages/bundled/skin-*, packages/skin-sdk). \
+                 That needs no app build and no approval: build the skin or the SDK in your \
+                 worktree and call `skin.apply`. Tell the user the branch holds the commit, so \
+                 they can merge it.",
+            );
+        }
         self.store
             .save(&request)
             .and_then(|()| self.store.write_text(&id, DIFF_FILE, &diff))

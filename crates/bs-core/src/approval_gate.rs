@@ -79,7 +79,8 @@ pub struct ApprovalResolution {
     pub elapsed_ms: u64,
 }
 
-/// Live hot-reload notification emitted after an approved package is swapped into `packages/local/`.
+/// Live hot-reload notification: a package was swapped into `packages/local/` (after an
+/// approval, or by `skin.apply`), or the skin window must load again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ReloadNotification {
@@ -89,6 +90,9 @@ pub enum ReloadNotification {
         version_snapshot_id: String,
         elapsed_ms: u64,
     },
+    /// The skin window loads again, whatever skin it shows: the Skin SDK changed, or a Bot
+    /// called `skin.reload`.
+    SkinWindowReload,
 }
 
 #[derive(Debug)]
@@ -203,6 +207,16 @@ impl ApprovalGate {
     /// Returns a reference to the underlying [`PackageSnapshotManager`].
     pub fn snapshot_manager(&self) -> &PackageSnapshotManager {
         &self.snapshots
+    }
+
+    /// The store of audit rows and change requests.
+    pub(crate) fn db(&self) -> &StorageDb {
+        &self.db
+    }
+
+    /// Tells the desktop to reload. Nobody listening is not an error.
+    pub(crate) fn send_reload(&self, notification: ReloadNotification) {
+        let _ = self.reload_tx.send(notification);
     }
 
     /// Stages proposed edits in an isolated temp directory, computes unified diff and
