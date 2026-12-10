@@ -81,7 +81,7 @@
 
 .bs-msg {
   position: relative;
-  padding: var(--bs-space-10) var(--bs-space-12);
+  padding: var(--bs-space-10) var(--bs-text-box-padding-x);
   border-radius: var(--bs-radius-lg);
   background: transparent;
   border: 1px solid transparent;
@@ -189,7 +189,7 @@
   display: flex;
   align-items: center;
   gap: var(--bs-space-8);
-  padding: var(--bs-space-4) var(--bs-space-12);
+  padding: var(--bs-space-4) var(--bs-text-box-padding-x);
   font-size: var(--bs-font-size-md);
   color: var(--bs-text-muted);
 }
@@ -229,7 +229,7 @@
 }
 .bs-callback-card {
   margin-top: var(--bs-space-8);
-  padding: var(--bs-space-10) var(--bs-space-12);
+  padding: var(--bs-space-10) var(--bs-text-box-padding-x);
   border-radius: var(--bs-radius-md);
   border: 1px solid var(--bs-border);
   background: var(--bs-fill-subtle);

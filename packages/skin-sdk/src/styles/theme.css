@@ -79,6 +79,9 @@
   --bs-space-20: calc(20px * var(--bs-density));
   --bs-space-24: calc(24px * var(--bs-density));
   --bs-space-28: calc(28px * var(--bs-density));
+  /* Side padding of text boxes: messages, the composer, callback cards. 30% wider than
+     --bs-space-12. The "working" row uses it too, so it lines up with the message text. */
+  --bs-text-box-padding-x: calc(var(--bs-space-12) * 1.3);
 
   /* Corners: one multiplier for every radius. 1.3 = 30% rounder. */
   --bs-radius-scale: 1.3;
