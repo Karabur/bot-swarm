@@ -1,56 +1,58 @@
 .bs-composer-dock {
   flex-shrink: 0;
-  padding: 8px 24px 18px;
+  padding: var(--bs-space-8) var(--bs-space-24) var(--bs-space-16);
 }
+/* The `/` command popup is placed against this box. */
 .bs-composer-wrap {
+  position: relative;
   width: 100%;
-  max-width: 720px;
+  max-width: var(--bs-content-width);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: var(--bs-space-6);
 }
 .bs-composer-box {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  background: var(--bs-surface, #1a1e28);
-  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.12));
-  border-radius: 12px;
-  padding: 10px 12px 8px;
-  transition: border-color 120ms ease, box-shadow 120ms ease;
+  gap: var(--bs-space-6);
+  background: var(--bs-surface);
+  border: 1px solid var(--bs-border-strong);
+  border-radius: var(--bs-radius-lg);
+  padding: var(--bs-space-10) var(--bs-space-12) var(--bs-space-8);
+  transition: border-color var(--bs-motion), box-shadow var(--bs-motion);
 }
 .bs-composer-box:focus-within {
-  border-color: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.55);
-  box-shadow: 0 0 0 3px rgba(var(--bs-accent-rgb, 94, 139, 255), 0.12);
+  border-color: var(--bs-accent-line);
+  box-shadow: var(--bs-focus-ring);
 }
 .bs-composer-input {
   width: 100%;
   background: transparent;
   border: none;
   outline: none;
-  color: var(--bs-text, #eceff4);
-  font-family: var(--bs-font-sans, sans-serif);
-  font-size: 13.5px;
-  line-height: 1.45;
+  color: var(--bs-text);
+  font-family: var(--bs-font-sans);
+  font-size: var(--bs-font-size-lg);
+  line-height: var(--bs-line-height);
   resize: none;
   min-height: 22px;
   max-height: 150px;
   padding: 0;
 }
 .bs-composer-input::placeholder {
-  color: var(--bs-text-muted, #8b95a7);
+  color: var(--bs-text-muted);
 }
 .bs-composer-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--bs-space-8);
 }
 .bs-composer-hints {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--bs-space-6);
   flex-wrap: wrap;
   min-width: 0;
 }
@@ -62,63 +64,63 @@
 }
 /* The key hint of a direct chat: smaller than other muted text. */
 .bs-composer-hints > .bs-composer-hint {
-  font-size: 11px;
+  font-size: var(--bs-font-size-sm);
 }
 .bs-mention-pill {
   appearance: none;
-  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04);
+  background: var(--bs-fill-subtle);
   border: 1px solid transparent;
-  color: var(--bs-text-muted, #8b95a7);
-  border-radius: 999px;
-  padding: 2px 7px;
-  font-size: 11px;
+  color: var(--bs-text-muted);
+  border-radius: var(--bs-radius-full);
+  padding: var(--bs-space-2) var(--bs-space-6);
+  font-size: var(--bs-font-size-sm);
   font-family: inherit;
   cursor: pointer;
 }
 .bs-mention-pill:hover {
-  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.08);
-  color: var(--bs-text, #eceff4);
+  background: var(--bs-fill);
+  color: var(--bs-text);
 }
 .bs-composer-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--bs-space-6);
   flex: none;
   max-width: 100%;
 }
 .bs-task-shortcut-btn {
   appearance: none;
   background: transparent;
-  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
-  color: var(--bs-text-muted, #8b95a7);
-  border-radius: 7px;
-  padding: 4px 9px;
-  font-size: 11.5px;
+  border: 1px solid var(--bs-border);
+  color: var(--bs-text-muted);
+  border-radius: var(--bs-radius-sm);
+  padding: var(--bs-space-4) var(--bs-space-8);
+  font-size: var(--bs-font-size-sm);
   font-family: inherit;
   white-space: nowrap;
   cursor: pointer;
-  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+  transition: color var(--bs-motion), border-color var(--bs-motion), background var(--bs-motion);
 }
 .bs-task-shortcut-btn:hover {
-  color: var(--bs-text, #eceff4);
-  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.05);
-  border-color: var(--bs-border-strong, rgba(255, 255, 255, 0.16));
+  color: var(--bs-text);
+  background: var(--bs-fill-subtle);
+  border-color: var(--bs-border-strong);
 }
 .bs-send-btn {
   appearance: none;
   flex: none;
   width: 30px;
   height: 30px;
-  border-radius: 50%;
+  border-radius: var(--bs-radius-full);
   border: none;
-  background: var(--bs-accent, #5e8bff);
-  color: #fff;
-  font-size: 16px;
+  background: var(--bs-accent);
+  color: var(--bs-on-accent);
+  font-size: var(--bs-font-size-2xl);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: opacity 120ms ease, transform 80ms ease;
+  transition: opacity var(--bs-motion);
 }
 .bs-send-btn:disabled {
   opacity: 0.35;
@@ -127,41 +129,42 @@
 .bs-autocomplete {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
-  padding: 6px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.14));
-  background: var(--bs-surface-elevated, #212633);
+  gap: var(--bs-space-6);
+  padding: var(--bs-space-6) var(--bs-space-8);
+  border-radius: var(--bs-radius-md);
+  border: 1px solid var(--bs-border-strong);
+  background: var(--bs-surface-elevated);
 }
 /* Queue / Steer choice while the Bot is working. */
 .bs-delivery-toggle {
   display: inline-flex;
-  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
-  border-radius: 999px;
-  padding: 2px;
-  gap: 2px;
+  border: 1px solid var(--bs-border);
+  border-radius: var(--bs-radius-full);
+  padding: var(--bs-space-2);
+  gap: var(--bs-space-2);
 }
 .bs-delivery-toggle button {
   appearance: none;
   border: none;
   background: transparent;
-  color: var(--bs-text-muted, #8b95a7);
-  border-radius: 999px;
-  padding: 2px 9px;
-  font-size: 11px;
+  color: var(--bs-text-muted);
+  border-radius: var(--bs-radius-full);
+  padding: var(--bs-space-2) var(--bs-space-8);
+  font-size: var(--bs-font-size-sm);
   font-family: inherit;
   cursor: pointer;
 }
 .bs-delivery-toggle button[aria-pressed="true"] {
-  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.18);
-  color: var(--bs-text, #eceff4);
+  background: var(--bs-accent-soft);
+  color: var(--bs-text);
 }
 
-/* Images pasted or dropped into the draft, above the text. */
+/* ---------- Images pasted or dropped into the draft, above the text ---------- */
+
 .bs-composer-attachments {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--bs-space-8);
 }
 .bs-composer-thumb {
   position: relative;
@@ -169,20 +172,20 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 2px;
+  gap: var(--bs-space-2);
 }
 .bs-composer-thumb img,
 .bs-composer-thumb-fallback {
   width: 64px;
   height: 64px;
   object-fit: cover;
-  border-radius: 8px;
-  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.12));
-  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04);
+  border-radius: var(--bs-radius-md);
+  border: 1px solid var(--bs-border-strong);
+  background: var(--bs-fill-subtle);
 }
 .bs-composer-thumb-label {
-  font-size: 10.5px;
-  color: var(--bs-text-muted, #8b95a7);
+  font-size: var(--bs-font-size-xs);
+  color: var(--bs-text-muted);
   white-space: nowrap;
 }
 .bs-composer-thumb-remove {
@@ -192,63 +195,60 @@
   right: -6px;
   width: 18px;
   height: 18px;
-  border-radius: 999px;
-  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.12));
-  background: var(--bs-surface, #1a1e28);
-  color: var(--bs-text, #eceff4);
-  font-size: 10px;
+  border-radius: var(--bs-radius-full);
+  border: 1px solid var(--bs-border-strong);
+  background: var(--bs-surface);
+  color: var(--bs-text);
+  font-size: var(--bs-font-size-xs);
   line-height: 1;
   padding: 0;
   cursor: pointer;
 }
 .bs-composer-thumb-remove:hover {
-  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.35);
+  background: var(--bs-accent-strong);
 }
-/* The `/` command popup: above the composer box, as wide as it; about ten rows, then it scrolls. */
-.bs-composer-wrap {
-  position: relative;
-}
+
+/* ---------- The `/` command popup: above the composer box, as wide as it; about ten rows, then it scrolls ---------- */
+
 .bs-slash-menu {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: calc(100% + 6px);
-  z-index: 20;
+  bottom: calc(100% + var(--bs-space-6));
+  z-index: var(--bs-z-popover);
   max-height: 312px;
   overflow-y: auto;
-  padding: 4px;
-  border-radius: 12px;
-  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.13));
-  background: var(--bs-surface, #1a1e28);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  padding: var(--bs-space-4);
+  border-radius: var(--bs-radius-lg);
+  border: 1px solid var(--bs-border-strong);
+  background: var(--bs-surface);
+  box-shadow: var(--bs-shadow-md);
 }
 .bs-slash-row {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--bs-space-12);
   min-height: 30px;
-  padding: 5px 10px;
-  border-radius: 8px;
-  font-size: 13px;
+  padding: var(--bs-space-4) var(--bs-space-10);
+  border-radius: var(--bs-radius-md);
+  font-size: var(--bs-font-size-base);
   cursor: pointer;
   white-space: nowrap;
 }
 .bs-slash-row[aria-selected="true"] {
-  background: rgba(var(--bs-accent-rgb, 94, 139, 255), 0.14);
+  background: var(--bs-accent-soft);
 }
-.bs-slash-name {
+.bs-slash-name,
+.bs-slash-args {
   flex-shrink: 0;
-  font-family: var(--bs-font-mono, monospace);
-  color: var(--bs-text-muted, #8b95a7);
+  font-family: var(--bs-font-mono);
+  color: var(--bs-text-muted);
 }
 .bs-slash-hit {
-  color: var(--bs-text, #eceff4);
+  color: var(--bs-text);
   font-weight: 600;
 }
 .bs-slash-args {
-  flex-shrink: 0;
-  font-family: var(--bs-font-mono, monospace);
-  color: var(--bs-text-muted, #8b95a7);
   opacity: 0.8;
 }
 .bs-slash-desc {
@@ -256,14 +256,14 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--bs-text-muted, #8b95a7);
+  color: var(--bs-text-muted);
 }
 .bs-slash-badge {
   flex-shrink: 0;
   margin-left: auto;
-  padding: 1px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--bs-border-strong, rgba(255, 255, 255, 0.13));
-  color: var(--bs-text-muted, #8b95a7);
-  font-size: 11px;
+  padding: 0 var(--bs-space-8);
+  border-radius: var(--bs-radius-full);
+  border: 1px solid var(--bs-border-strong);
+  color: var(--bs-text-muted);
+  font-size: var(--bs-font-size-sm);
 }

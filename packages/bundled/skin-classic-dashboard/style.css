@@ -1,12 +1,14 @@
+/* Classic Dashboard: every value comes from the SDK theme tokens (skin://sdk/index.css). */
+
 html,
 body {
   margin: 0;
   padding: 0;
   height: 100%;
   overflow: hidden;
-  background: var(--bs-canvas, #151820);
-  color: var(--bs-text, #eceff4);
-  font-family: var(--bs-font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif);
+  background: var(--bs-canvas);
+  color: var(--bs-text);
+  font-family: var(--bs-font-sans);
   -webkit-font-smoothing: antialiased;
   user-select: none;
 }
@@ -29,19 +31,19 @@ body {
 }
 
 .dash-sidebar {
-  background: var(--bs-bg, #111318);
-  border-right: 1px solid var(--bs-border, rgba(255, 255, 255, 0.07));
+  background: var(--bs-bg);
+  border-right: 1px solid var(--bs-divider);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   min-height: 0;
-  padding: 12px 10px 10px;
+  padding: var(--bs-space-12) var(--bs-space-10) var(--bs-space-10);
 }
 
 .dash-sidebar-scroll {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--bs-space-10);
   min-height: 0;
   overflow-y: auto;
 }
@@ -49,28 +51,28 @@ body {
 .dash-sidebar-footer {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding-top: 8px;
-  border-top: 1px solid var(--bs-border, rgba(255, 255, 255, 0.07));
+  gap: var(--bs-space-6);
+  padding-top: var(--bs-space-8);
+  border-top: 1px solid var(--bs-divider);
 }
 
 /* Icon-only utility buttons, one row. */
 .dash-tool-btn {
   appearance: none;
   background: transparent;
-  color: var(--bs-text-muted, #8b95a7);
+  color: var(--bs-text-muted);
   border: none;
-  border-radius: 6px;
+  border-radius: var(--bs-radius-sm);
   position: relative;
   width: 30px;
-  height: 28px;
+  height: var(--bs-control-height);
   padding: 0;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
-  transition: background 120ms ease, color 120ms ease;
+  transition: background var(--bs-motion), color var(--bs-motion);
 }
 
 /* A count on a tool button (approvals that wait in the Packages view). */
@@ -79,8 +81,8 @@ body {
   top: -5px;
   right: -7px;
   min-width: 15px;
-  padding: 0 4px;
-  font-size: 10px;
+  padding: 0 var(--bs-space-4);
+  font-size: var(--bs-font-size-xs);
   line-height: 15px;
   pointer-events: none;
 }
@@ -93,12 +95,12 @@ body {
 }
 
 .dash-tool-btn:hover {
-  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.055);
-  color: var(--bs-text, #eceff4);
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text);
 }
 
 .dash-tool-btn:focus-visible {
-  outline: 2px solid var(--bs-accent, #5e8bff);
+  outline: 2px solid var(--bs-accent);
   outline-offset: 1px;
 }
 
@@ -109,48 +111,48 @@ body {
   min-width: 0;
   min-height: 0;
   height: 100%;
-  background: var(--bs-canvas, #151820);
+  background: var(--bs-canvas);
   user-select: text;
 }
 
 .dash-stage-actions {
   position: absolute;
-  top: 10px;
-  right: 18px;
+  top: var(--bs-space-10);
+  right: var(--bs-space-16);
   z-index: 2;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--bs-space-6);
 }
 
 .dash-pill-btn {
   appearance: none;
-  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04);
-  color: var(--bs-text-muted, #8b95a7);
-  border: 1px solid var(--bs-border, rgba(255, 255, 255, 0.08));
-  border-radius: 7px;
-  padding: 4px 10px;
-  font-size: 11.5px;
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text-muted);
+  border: 1px solid var(--bs-border);
+  border-radius: var(--bs-radius-sm);
+  padding: var(--bs-space-4) var(--bs-space-10);
+  font-size: var(--bs-font-size-sm);
   font-family: inherit;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  gap: var(--bs-space-6);
+  transition: background var(--bs-motion), color var(--bs-motion), border-color var(--bs-motion);
 }
 
 .dash-pill-btn:hover,
 .dash-pill-btn[data-active="true"] {
-  background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.08);
-  color: var(--bs-text, #eceff4);
-  border-color: var(--bs-border-strong, rgba(255, 255, 255, 0.16));
+  background: var(--bs-fill);
+  color: var(--bs-text);
+  border-color: var(--bs-border-strong);
 }
 
 .dash-tasks-drawer {
   width: 276px;
-  background: var(--bs-bg, #111318);
-  border-left: 1px solid var(--bs-border, rgba(255, 255, 255, 0.07));
-  padding: 12px;
+  background: var(--bs-bg);
+  border-left: 1px solid var(--bs-divider);
+  padding: var(--bs-space-12);
   min-height: 0;
   overflow: hidden;
   transition: width 160ms ease, padding 160ms ease;

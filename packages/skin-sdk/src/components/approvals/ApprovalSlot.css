@@ -9,12 +9,12 @@
 .bs-approval-badge {
   flex-shrink: 0;
   min-width: 18px;
-  padding: 0 6px;
-  border-radius: 999px;
-  font-size: 11px;
+  padding: 0 var(--bs-space-6);
+  border-radius: var(--bs-radius-full);
+  font-size: var(--bs-font-size-sm);
   font-weight: 600;
   line-height: 18px;
   text-align: center;
-  color: var(--bs-warn-text, #1b1300);
-  background: var(--bs-warn, #f5a623);
+  color: var(--bs-on-warning);
+  background: var(--bs-warning);
 }

@@ -11,8 +11,7 @@
   --bs-danger: #f87171;
   --bs-font-sans: "Courier New", ui-monospace, SFMono-Regular, Menlo, monospace;
   --bs-font-mono: "Courier New", ui-monospace, SFMono-Regular, Menlo, monospace;
-  --bs-radius: 2px;
-  --bs-border-radius: 2px;
+  --bs-radius-scale: 0.25; /* square pixel corners: 1-4px */
 }
 
 html,
@@ -63,7 +62,7 @@ body {
   background: var(--bs-surface-elevated);
   color: var(--bs-text);
   border: 2px solid var(--bs-border);
-  border-radius: var(--bs-radius);
+  border-radius: var(--bs-radius-md);
   padding: 5px 10px;
   font-family: var(--bs-font-mono);
   font-size: 12px;

@@ -1,22 +1,22 @@
 .bs-tree-node {
-  padding-left: 14px;
-  border-left: 1px solid var(--bs-border, #2c3344);
-  margin-top: 6px;
+  padding-left: var(--bs-space-12);
+  border-left: 1px solid var(--bs-divider);
+  margin-top: var(--bs-space-6);
 }
 .bs-confirm {
-  border: 1px solid var(--bs-border, #2c3344);
-  border-radius: 6px;
-  padding: 8px;
-  gap: 8px;
+  border: 1px solid var(--bs-border);
+  border-radius: var(--bs-radius-sm);
+  padding: var(--bs-space-8);
+  gap: var(--bs-space-8);
 }
-.bs-action-result[data-ok="false"] { color: var(--bs-danger, #ff6b6b); }
+.bs-action-result[data-ok="false"] { color: var(--bs-danger); }
 .bs-diff-box {
-  background: var(--bs-bg, #0f1117);
-  border: 1px solid var(--bs-border, #2c3344);
-  border-radius: 6px;
-  padding: 8px;
-  font-family: var(--bs-font-mono, ui-monospace, monospace);
-  font-size: 11px;
+  background: var(--bs-bg);
+  border: 1px solid var(--bs-border);
+  border-radius: var(--bs-radius-sm);
+  padding: var(--bs-space-8);
+  font-family: var(--bs-font-mono);
+  font-size: var(--bs-font-size-sm);
   white-space: pre-wrap;
   max-height: 240px;
   overflow: auto;

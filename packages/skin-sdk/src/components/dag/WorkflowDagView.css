@@ -1,19 +1,30 @@
 .bs-dag-wrap {
   overflow-x: auto;
-  background: var(--bs-bg, #0f1117);
-  border: 1px solid var(--bs-border, #2c3344);
-  border-radius: calc(var(--bs-radius, 8px) - 2px);
-  padding: 8px;
+  background: var(--bs-bg);
+  border: 1px solid var(--bs-border);
+  border-radius: var(--bs-radius-sm);
+  padding: var(--bs-space-8);
 }
 .bs-dag-node { cursor: pointer; }
-.bs-dag-box { fill: var(--bs-surface, #171a23); }
+.bs-dag-box {
+  fill: var(--bs-surface);
+  stroke: var(--bs-text-muted);
+  stroke-width: 1.5;
+}
+.bs-dag-node[data-status="running"] .bs-dag-box { stroke: var(--bs-accent); stroke-width: 2.2; }
+.bs-dag-node[data-status="completed"] .bs-dag-box { stroke: var(--bs-success); }
+.bs-dag-node[data-status="failed"] .bs-dag-box { stroke: var(--bs-danger); }
+.bs-dag-node[data-status="skipped"] .bs-dag-box { stroke: var(--bs-border-strong); }
+.bs-dag-edge { stroke: var(--bs-text-muted); fill: none; stroke-width: 1.6; }
+.bs-dag-arrow { fill: var(--bs-text-muted); }
+.bs-dag-loop { stroke: var(--bs-warning); fill: none; stroke-width: 1.4; stroke-dasharray: 3 2; }
 .bs-dag-label {
-  fill: var(--bs-text, #eef1f7);
-  font-size: 11px;
-  font-family: var(--bs-font-sans, sans-serif);
+  fill: var(--bs-text);
+  font-size: var(--bs-font-size-sm);
+  font-family: var(--bs-font-sans);
 }
 .bs-dag-sub {
-  fill: var(--bs-text-muted, #98a2b3);
-  font-size: 10px;
-  font-family: var(--bs-font-mono, monospace);
+  fill: var(--bs-text-muted);
+  font-size: var(--bs-font-size-xs);
+  font-family: var(--bs-font-mono);
 }

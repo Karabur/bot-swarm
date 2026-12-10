@@ -17,24 +17,24 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 12px 24px;
-  border-bottom: 1px solid var(--bs-border, rgba(255, 255, 255, 0.07));
+  gap: var(--bs-space-12);
+  padding: var(--bs-space-12) var(--bs-space-24);
+  border-bottom: 1px solid var(--bs-divider);
   flex-shrink: 0;
 }
 .bs-chat-identity {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: var(--bs-space-8);
   min-width: 0;
 }
 .bs-chat-heading {
-  font-size: 14px;
+  font-size: var(--bs-font-size-xl);
   font-weight: 600;
   margin: 0;
-  color: var(--bs-text, #eceff4);
+  color: var(--bs-text);
 }
 .bs-chat-role {
-  font-size: 12px;
-  color: var(--bs-text-muted, #8b95a7);
+  font-size: var(--bs-font-size-md);
+  color: var(--bs-text-muted);
 }

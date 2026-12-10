@@ -51,8 +51,32 @@ tests/
 1. Put component-specific CSS next to the component (`import "./BotRoster.css";`), or use `styles/base.css` instead of creating tiny one-line CSS files.
 2. The root element of a component has `className="bs-root bs-<name>"`. `bs-root` sets the font, the text color and `box-sizing`.
 3. Class names start with `bs-`. They are public: a skin can restyle a component by class. Each selector must be specific to its component, because all styles are in one global stylesheet. Do not write a bare element selector (`button { ... }`).
-4. Use the `--bs-*` tokens of `styles/theme.css` for colors, fonts and radii.
-5. Use the `style` prop only for a value that is computed at run time.
+4. Take every value from the `--bs-*` tokens of `styles/theme.css`: colors, fills, lines, shadows, font sizes, spacing (`--bs-space-*`), radii (`--bs-radius-*`), motion and z-index. Do not write color literals, and do not give `var()` a fallback value. Fixed layout sizes of one component (a 64px thumbnail, a 400px menu) can stay as px.
+5. When a value is missing, add a token to `theme.css` in the right section. Do not repeat a literal in two files.
+6. Use the `style` prop only for a value that is computed at run time.
+
+## Theme
+
+`styles/theme.css` has three sections:
+
+| Section | What to edit |
+|---|---|
+| Palette | Base colors. Each one is `light-dark(<light>, <dark>)`, so both themes are on one line. |
+| Scales | Fonts, font sizes, spacing, radii, control sizes, motion. `--bs-density` multiplies all spacing (0.7 = 30% tighter). `--bs-radius-scale` multiplies all radii. |
+| Derived | Lines (`--bs-border`, `--bs-divider`), neutral fills (`--bs-fill-*`), tints (`--bs-accent-soft`, ...) and shadows, made from the palette with `color-mix()`. They follow the palette by themselves. |
+
+A skin restyles the SDK by setting tokens on `:root` in its own CSS:
+
+```css
+:root {
+  --bs-accent: light-dark(#8c2f2b, #d26b62); /* a different value for each theme */
+  --bs-on-accent: #ffffff;                   /* one value for both themes */
+  --bs-density: 0.8;
+  --bs-radius-scale: 1.3;
+}
+```
+
+Set tokens on `:root`, not on an inner element: the derived tokens are computed on `:root`. The OS appearance selects light or dark; `<html data-bs-theme="light|dark">` pins one. `light-dark()` and `color-mix()` need WebKit 17.5 or later (Safari 17.5).
 
 ## Rules for tests
 

@@ -1,6 +1,6 @@
 import { useId, type ReactNode } from "react";
 import { useWorld } from "../../sdk-context.js";
-import type { DagStepStatus, DagStepView, SessionId } from "../../types.js";
+import type { DagStepView, SessionId } from "../../types.js";
 import {
   NODE_HEIGHT,
   NODE_WIDTH,
@@ -20,16 +20,6 @@ export interface WorkflowDagViewProps {
   onSelectStep?: (step: DagStepView) => void;
 }
 
-const STATUS_COLORS: Record<DagStepStatus, string> = {
-  pending: "#475467",
-  running: "#5b8cff",
-  completed: "#3ecf8e",
-  failed: "#f05a5a",
-  skipped: "#98a2b3",
-};
-
-const EDGE_COLOR = "#667085";
-const LOOP_COLOR = "#f5a623";
 const MAX_LABEL_LENGTH = 20;
 
 /** The steps of a workflow as a graph, with the state of each step. */
@@ -78,7 +68,7 @@ function DagGraph({
     >
       <defs>
         <marker id={arrowId} markerWidth={8} markerHeight={6} refX={7} refY={3} orient="auto">
-          <path d="M0,0 L8,3 L0,6 Z" fill={EDGE_COLOR} />
+          <path className="bs-dag-arrow" d="M0,0 L8,3 L0,6 Z" />
         </marker>
       </defs>
       {steps.map((step) => (
@@ -115,10 +105,8 @@ function StepEdges({
           from && (
             <path
               key={depId}
+              className="bs-dag-edge"
               d={edgePath(from, to)}
-              fill="none"
-              stroke={EDGE_COLOR}
-              strokeWidth={1.6}
               markerEnd={`url(#${arrowId})`}
               data-edge={`${depId}->${step.step_id}`}
             />
@@ -127,11 +115,8 @@ function StepEdges({
       })}
       {step.iteration > 1 && (
         <path
+          className="bs-dag-loop"
           d={loopPath(to)}
-          fill="none"
-          stroke={LOOP_COLOR}
-          strokeWidth={1.4}
-          strokeDasharray="3 2"
           data-loop-step={step.step_id}
         />
       )}
@@ -167,8 +152,6 @@ function StepNode({
         width={NODE_WIDTH}
         height={NODE_HEIGHT}
         rx={8}
-        stroke={STATUS_COLORS[step.status] ?? STATUS_COLORS.pending}
-        strokeWidth={step.status === "running" ? 2.2 : 1.5}
       />
       <text className="bs-dag-label" x={at.x + 10} y={at.y + 22}>
         {label}

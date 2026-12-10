@@ -1,7 +1,7 @@
 /*
  * Styles that every Skin SDK component shares. Component styles are in the CSS file next to
- * each component. All of them use the --bs-* tokens of theme.css, so a skin restyles the SDK
- * by setting tokens, or by targeting the bs-* classes.
+ * each component. All values come from the --bs-* tokens of theme.css, so a skin restyles
+ * the SDK by setting tokens, or by targeting the bs-* classes.
  */
 
 /* The root element of each SDK component. */
@@ -10,10 +10,10 @@
   flex-direction: column;
   min-height: 0;
   box-sizing: border-box;
-  font-family: var(--bs-font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif);
-  color: var(--bs-text, #eceff4);
-  font-size: 13px;
-  line-height: 1.45;
+  font-family: var(--bs-font-sans);
+  color: var(--bs-text);
+  font-size: var(--bs-font-size-base);
+  line-height: var(--bs-line-height);
   -webkit-font-smoothing: antialiased;
 }
 :where(.bs-root) *,
@@ -32,153 +32,213 @@
 .bs-with-icon {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--bs-space-6);
 }
+
+/* ---------- Layout ---------- */
+
+/* A skin can change the panel frame with these component tokens. */
 .bs-panel {
-  background: var(--bs-panel-bg, var(--bs-surface, #1a1e28));
-  border: var(--bs-panel-border, 1px solid var(--bs-border, rgba(255, 255, 255, 0.07)));
-  border-radius: var(--bs-panel-radius, var(--bs-radius, 8px));
-  padding: var(--bs-panel-padding, 12px);
+  background: var(--bs-panel-bg, var(--bs-surface));
+  border: var(--bs-panel-border, 1px solid var(--bs-border));
+  border-radius: var(--bs-panel-radius, var(--bs-radius-md));
+  padding: var(--bs-panel-padding, var(--bs-space-12));
 }
 .bs-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 10px;
+  gap: var(--bs-space-8);
+  margin-bottom: var(--bs-space-10);
 }
 .bs-title {
   font-weight: 600;
-  font-size: 14px;
+  font-size: var(--bs-font-size-xl);
   margin: 0;
 }
 .bs-muted {
-  color: var(--bs-text-muted, #98a2b3);
-  font-size: 12px;
+  color: var(--bs-text-muted);
+  font-size: var(--bs-font-size-md);
 }
 .bs-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--bs-space-8);
 }
 .bs-col {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--bs-space-8);
 }
 .bs-setting-row {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--bs-space-4);
 }
+
+/* A group head in a sidebar list: "BOTS", "PROJECTS", "BACKGROUND". */
+.bs-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--bs-space-4) var(--bs-space-8);
+}
+.bs-section-label,
+.bs-rail-title {
+  margin: 0;
+  font-size: var(--bs-font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--bs-text-muted);
+}
+
+/* A selectable row of a sidebar list (a Bot, a Project). */
+.bs-nav-item,
+.bs-proj-row {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--bs-space-8);
+  width: 100%;
+  padding: var(--bs-space-6) var(--bs-space-8);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--bs-motion), color var(--bs-motion);
+}
+.bs-nav-item:hover,
+.bs-proj-row:hover {
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text);
+}
+.bs-nav-item[data-selected="true"],
+.bs-proj-row[data-active="true"] {
+  background: var(--bs-fill);
+  color: var(--bs-text);
+}
+
+/* ---------- Controls ---------- */
+
 .bs-btn {
   appearance: none;
-  background: var(--bs-surface-elevated, #1f2430);
-  color: var(--bs-text, #eef1f7);
-  border: 1px solid var(--bs-border, #2c3344);
-  border-radius: calc(var(--bs-radius, 8px) - 2px);
-  padding: 5px 10px;
-  font-size: 12px;
+  background: var(--bs-surface-elevated);
+  color: var(--bs-text);
+  border: 1px solid var(--bs-border);
+  border-radius: var(--bs-radius-sm);
+  padding: var(--bs-space-4) var(--bs-space-10);
+  font-size: var(--bs-font-size-md);
   font-family: inherit;
   cursor: pointer;
 }
 .bs-btn:hover:not(:disabled) {
-  border-color: var(--bs-accent, #5b8cff);
+  border-color: var(--bs-accent);
 }
 .bs-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 .bs-btn-primary {
-  background: var(--bs-accent, #5b8cff);
-  border-color: var(--bs-accent, #5b8cff);
-  color: #fff;
+  background: var(--bs-accent);
+  border-color: var(--bs-accent);
+  color: var(--bs-on-accent);
 }
 .bs-btn-danger {
-  background: var(--bs-danger, #f05a5a);
-  border-color: var(--bs-danger, #f05a5a);
-  color: #fff;
+  background: var(--bs-danger);
+  border-color: var(--bs-danger);
+  color: var(--bs-on-danger);
 }
 .bs-btn-success {
-  background: var(--bs-success, #3ecf8e);
-  border-color: var(--bs-success, #3ecf8e);
-  color: #091310;
+  background: var(--bs-success);
+  border-color: var(--bs-success);
+  color: var(--bs-on-success);
   font-weight: 600;
 }
 .bs-input, .bs-select, .bs-textarea {
   width: 100%;
-  background: var(--bs-bg, #0f1117);
-  color: var(--bs-text, #eef1f7);
-  border: 1px solid var(--bs-border, #2c3344);
-  border-radius: calc(var(--bs-radius, 8px) - 2px);
-  padding: 6px 8px;
-  font-size: 12px;
+  background: var(--bs-bg);
+  color: var(--bs-text);
+  border: 1px solid var(--bs-border);
+  border-radius: var(--bs-radius-sm);
+  padding: var(--bs-space-6) var(--bs-space-8);
+  font-size: var(--bs-font-size-md);
   font-family: inherit;
 }
 .bs-textarea {
-  font-family: var(--bs-font-mono, ui-monospace, monospace);
+  font-family: var(--bs-font-mono);
   min-height: 72px;
   resize: vertical;
 }
 .bs-badge {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 11px;
+  gap: var(--bs-space-4);
+  padding: var(--bs-space-2) var(--bs-space-6);
+  border-radius: var(--bs-radius-full);
+  font-size: var(--bs-font-size-sm);
   font-weight: 500;
-  background: var(--bs-surface-elevated, #1f2430);
-  border: 1px solid var(--bs-border, #2c3344);
+  background: var(--bs-surface-elevated);
+  border: 1px solid var(--bs-border);
 }
+
+/* ---------- Status ---------- */
+
 .bs-dot {
   width: 8px;
   height: 8px;
-  border-radius: 999px;
+  border-radius: var(--bs-radius-full);
   display: inline-block;
   flex-shrink: 0;
 }
-.bs-dot-idle { background: var(--bs-text-muted, #98a2b3); }
-.bs-dot-working, .bs-dot-acting, .bs-dot-thinking, .bs-dot-running { background: var(--bs-accent, #5b8cff); }
-.bs-dot-completed, .bs-dot-online { background: var(--bs-success, #3ecf8e); }
-.bs-dot-needs_input, .bs-dot-waiting_input, .bs-dot-waiting_subagents, .bs-dot-paused, .bs-dot-pending_config_trust { background: var(--bs-warning, #f5a623); }
-.bs-dot-error, .bs-dot-failed, .bs-dot-cancelled { background: var(--bs-danger, #f05a5a); }
+.bs-dot-idle { background: var(--bs-text-muted); }
+.bs-dot-working, .bs-dot-acting, .bs-dot-thinking, .bs-dot-running { background: var(--bs-accent); }
+.bs-dot-completed, .bs-dot-online { background: var(--bs-success); }
+.bs-dot-needs_input, .bs-dot-waiting_input, .bs-dot-waiting_subagents, .bs-dot-paused, .bs-dot-pending_config_trust { background: var(--bs-warning); }
+.bs-dot-error, .bs-dot-failed, .bs-dot-cancelled { background: var(--bs-danger); }
+.bs-banner,
+.bs-error {
+  padding: var(--bs-space-8) var(--bs-space-10);
+  border-radius: var(--bs-radius-sm);
+  font-size: var(--bs-font-size-md);
+}
 .bs-banner {
-  padding: 8px 10px;
-  border-radius: calc(var(--bs-radius, 8px) - 2px);
-  border: 1px solid var(--bs-warning, #f5a623);
-  background: rgba(245, 166, 35, 0.12);
-  font-size: 12px;
+  border: 1px solid var(--bs-warning);
+  background: var(--bs-warning-soft);
 }
 .bs-error {
-  padding: 8px 10px;
-  border-radius: calc(var(--bs-radius, 8px) - 2px);
-  border: 1px solid var(--bs-danger, #f05a5a);
-  background: rgba(240, 90, 90, 0.12);
-  color: var(--bs-danger, #f05a5a);
-  font-size: 12px;
+  border: 1px solid var(--bs-danger);
+  background: var(--bs-danger-soft);
+  color: var(--bs-danger);
 }
-.bs-md-p { margin: 0 0 6px 0; }
+
+/* ---------- Markdown ---------- */
+
+.bs-md-p { margin: 0 0 var(--bs-space-6) 0; }
 .bs-md-p:last-child { margin-bottom: 0; }
 .bs-md-pre {
-  background: var(--bs-bg, #0f1117);
-  border: 1px solid var(--bs-border, #2c3344);
-  border-radius: 6px;
-  padding: 8px;
+  background: var(--bs-bg);
+  border: 1px solid var(--bs-border);
+  border-radius: var(--bs-radius-sm);
+  padding: var(--bs-space-8);
   overflow-x: auto;
-  font-family: var(--bs-font-mono, ui-monospace, monospace);
-  font-size: 12px;
-  margin: 6px 0;
+  font-family: var(--bs-font-mono);
+  font-size: var(--bs-font-size-md);
+  margin: var(--bs-space-6) 0;
 }
 .bs-md-inline-code {
-  background: var(--bs-bg, #0f1117);
-  padding: 1px 4px;
-  border-radius: 4px;
-  font-family: var(--bs-font-mono, ui-monospace, monospace);
-  font-size: 11px;
+  background: var(--bs-bg);
+  padding: 0 var(--bs-space-4);
+  border-radius: var(--bs-radius-xs);
+  font-family: var(--bs-font-mono);
+  font-size: var(--bs-font-size-sm);
 }
-.bs-md-ul, .bs-md-ol { margin: 4px 0; padding-left: 18px; }
-.bs-md-h { margin: 8px 0 4px; font-weight: 600; line-height: 1.3; }
+.bs-md-ul, .bs-md-ol { margin: var(--bs-space-4) 0; padding-left: var(--bs-space-20); }
+.bs-md-h { margin: var(--bs-space-8) 0 var(--bs-space-4); font-weight: 600; line-height: 1.3; }
 h1.bs-md-h { font-size: 1.3em; }
 h2.bs-md-h { font-size: 1.18em; }
 h3.bs-md-h { font-size: 1.08em; }
@@ -186,22 +246,25 @@ h4.bs-md-h, h5.bs-md-h, h6.bs-md-h { font-size: 1em; }
 .bs-md-h:first-child { margin-top: 0; }
 .bs-md-table {
   border-collapse: collapse;
-  margin: 6px 0;
+  margin: var(--bs-space-6) 0;
   font-size: 0.95em;
   display: block;
   max-width: 100%;
   overflow-x: auto;
 }
 .bs-md-table th, .bs-md-table td {
-  border: 1px solid var(--bs-border, #2c3344);
-  padding: 4px 8px;
+  border: 1px solid var(--bs-divider);
+  padding: var(--bs-space-4) var(--bs-space-8);
   text-align: left;
   vertical-align: top;
 }
-.bs-md-table th { font-weight: 600; background: rgba(var(--bs-tint-rgb, 255, 255, 255), 0.04); }
+.bs-md-table th { font-weight: 600; background: var(--bs-fill-subtle); }
+
+/* ---------- Accessibility ---------- */
+
 /* Keyboard focus is always visible (review-3 U22). */
 :where(.bs-root) :focus-visible {
-  outline: 2px solid var(--bs-accent, #5e8bff);
+  outline: 2px solid var(--bs-accent);
   outline-offset: 2px;
 }
 /* No motion for users who ask for less (review-3 U22). */
