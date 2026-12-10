@@ -532,8 +532,8 @@ impl SelfUpdateService {
             return refuse(
                 "The commit changes only skin code (packages/bundled/skin-*, packages/skin-sdk). \
                  That needs no app build and no approval: build the skin or the SDK in your \
-                 worktree and call `skin.apply`. Tell the user the branch holds the commit, so \
-                 they can merge it.",
+                 worktree and call `skin.apply`. It puts the change live and fast-forwards the \
+                 user's branch to your commit.",
             );
         }
         self.store
