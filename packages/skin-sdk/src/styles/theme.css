@@ -111,16 +111,21 @@
   --bs-fill: color-mix(in srgb, var(--bs-text) 7%, transparent);
   --bs-fill-strong: color-mix(in srgb, var(--bs-text) 10%, transparent);
 
-  /* Tints of the status colors: selection, counts, banners. */
+  /* Selection, focus and the user's own message are neutral. The accent is only for
+     actions (send, primary buttons, progress) and small markers. */
+  --bs-selected: color-mix(in srgb, var(--bs-text) 8%, transparent);
+  --bs-focus-border: color-mix(in srgb, var(--bs-text) 24%, transparent);
+  --bs-focus-ring: 0 0 0 3px color-mix(in srgb, var(--bs-text) 6%, transparent);
+  --bs-user-message-bg: var(--bs-surface-elevated);
+
+  /* Tints of the status colors: markers, banners. */
   --bs-accent-soft: color-mix(in srgb, var(--bs-accent) 14%, transparent);
   --bs-accent-strong: color-mix(in srgb, var(--bs-accent) 28%, transparent);
-  --bs-accent-line: color-mix(in srgb, var(--bs-accent) 55%, transparent);
   --bs-success-soft: color-mix(in srgb, var(--bs-success) 16%, transparent);
   --bs-success-line: color-mix(in srgb, var(--bs-success) 35%, transparent);
   --bs-warning-soft: color-mix(in srgb, var(--bs-warning) 12%, transparent);
   --bs-danger-soft: color-mix(in srgb, var(--bs-danger) 12%, transparent);
 
-  --bs-focus-ring: 0 0 0 3px color-mix(in srgb, var(--bs-accent) 14%, transparent);
   --bs-shadow-sm: 0 1px 3px color-mix(in srgb, var(--bs-shadow-color) 60%, transparent);
   --bs-shadow-md:
     0 8px 24px var(--bs-shadow-color),

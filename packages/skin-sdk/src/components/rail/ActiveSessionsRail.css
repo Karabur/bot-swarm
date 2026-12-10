@@ -32,7 +32,7 @@
   background: var(--bs-fill-subtle);
 }
 .bs-session-card[data-selected="true"] {
-  background: var(--bs-accent-soft);
+  background: var(--bs-selected);
 }
 .bs-session-select {
   appearance: none;

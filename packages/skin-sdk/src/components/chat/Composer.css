@@ -23,7 +23,7 @@
   transition: border-color var(--bs-motion), box-shadow var(--bs-motion);
 }
 .bs-composer-box:focus-within {
-  border-color: var(--bs-accent-line);
+  border-color: var(--bs-focus-border);
   box-shadow: var(--bs-focus-ring);
 }
 .bs-composer-input {
@@ -123,7 +123,8 @@
   transition: opacity var(--bs-motion);
 }
 .bs-send-btn:disabled {
-  opacity: 0.35;
+  background: var(--bs-fill-strong);
+  color: var(--bs-text-muted);
   cursor: default;
 }
 .bs-autocomplete {
@@ -155,7 +156,7 @@
   cursor: pointer;
 }
 .bs-delivery-toggle button[aria-pressed="true"] {
-  background: var(--bs-accent-soft);
+  background: var(--bs-selected);
   color: var(--bs-text);
 }
 
@@ -205,7 +206,7 @@
   cursor: pointer;
 }
 .bs-composer-thumb-remove:hover {
-  background: var(--bs-accent-strong);
+  background: var(--bs-surface-elevated);
 }
 
 /* ---------- The `/` command popup: above the composer box, as wide as it; about ten rows, then it scrolls ---------- */
@@ -236,7 +237,7 @@
   white-space: nowrap;
 }
 .bs-slash-row[aria-selected="true"] {
-  background: var(--bs-accent-soft);
+  background: var(--bs-selected);
 }
 .bs-slash-name,
 .bs-slash-args {

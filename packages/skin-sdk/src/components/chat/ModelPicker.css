@@ -117,7 +117,7 @@
   font-size: var(--bs-font-size-md);
   outline: none;
 }
-.bs-model-search:focus { border-color: var(--bs-accent-line); }
+.bs-model-search:focus { border-color: var(--bs-focus-border); }
 .bs-model-search::placeholder { color: var(--bs-text-muted); }
 .bs-model-list {
   flex: 1;

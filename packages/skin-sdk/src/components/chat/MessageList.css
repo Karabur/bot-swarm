@@ -93,8 +93,7 @@
 .bs-msg[data-sender-kind="user"] {
   align-self: flex-end;
   max-width: 85%;
-  background: var(--bs-accent-soft);
-  border-color: var(--bs-accent-strong);
+  background: var(--bs-user-message-bg);
 }
 .bs-msg[data-failed="true"] {
   border-color: var(--bs-danger);
@@ -181,7 +180,7 @@
 }
 .bs-msg-menu-item:hover,
 .bs-msg-menu-item:focus-visible {
-  background: var(--bs-accent-soft);
+  background: var(--bs-selected);
   outline: none;
 }
 

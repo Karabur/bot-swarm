@@ -73,8 +73,8 @@
   font-size: var(--bs-font-size-md);
 }
 .bs-pc-bot:has(input:checked) {
-  border-color: var(--bs-accent-line);
-  background: var(--bs-accent-soft);
+  border-color: var(--bs-focus-border);
+  background: var(--bs-selected);
 }
 .bs-pc-bot-role {
   display: block;

@@ -55,8 +55,8 @@
   border-radius: var(--bs-radius-full);
   font-size: var(--bs-font-size-xs);
   font-weight: 600;
-  background: var(--bs-accent-soft);
-  color: var(--bs-accent);
+  background: var(--bs-fill);
+  color: var(--bs-text-muted);
 }
 .bs-count-pill[data-session-count="0"] {
   display: none;
