@@ -6,7 +6,7 @@
 //! build does not report that it is healthy.
 
 use bs_runtime::self_update::{
-    install, ApprovalView, HostInstall, SelfUpdateService, UpdateRequest,
+    install, ApprovalView, HostInstall, SelfUpdateService, UpdateRequest, UpdateStatus,
 };
 use serde::Serialize;
 use std::path::Path;
@@ -25,7 +25,8 @@ const MACOS_OPEN: &str = "/usr/bin/open";
 #[derive(Debug, Clone, Serialize)]
 pub struct SelfUpdateResolution {
     pub request_id: String,
-    /// `rejected`, or `installed` after an approval.
+    /// `rejected`, `installed` after an approval, or `closed` when the request no longer waits
+    /// for a decision (for example, the approved install failed). `closed` has no retry.
     pub status: String,
     /// Whether the app restarts now.
     pub restarting: bool,
@@ -102,11 +103,30 @@ pub async fn self_update_resolve_impl(
     service
         .get(request_id)
         .ok_or_else(|| DesktopError::NotFound(format!("self-update request `{request_id}`")))?;
+    // A refusal or failure on a request that no longer waits is the end of it: the panel shows
+    // why, with no buttons, instead of offering the same decision again.
+    let closed = |error: String| -> Result<(SelfUpdateResolution, Option<install::RestartPlan>)> {
+        if service
+            .get(request_id)
+            .is_some_and(|request| request.status == UpdateStatus::PendingApproval)
+        {
+            return Err(DesktopError::Access(error));
+        }
+        Ok((
+            SelfUpdateResolution {
+                request_id: request_id.to_owned(),
+                status: "closed".to_owned(),
+                restarting: false,
+                message: error,
+            },
+            None,
+        ))
+    };
     if !approved {
-        let request = service
-            .reject(request_id, note.as_deref())
-            .await
-            .map_err(|e| DesktopError::Access(e.to_string()))?;
+        let request = match service.reject(request_id, note.as_deref()).await {
+            Ok(request) => request,
+            Err(e) => return closed(e.to_string()),
+        };
         return Ok((
             SelfUpdateResolution {
                 request_id: request.id,
@@ -117,10 +137,10 @@ pub async fn self_update_resolve_impl(
             None,
         ));
     }
-    let plan = service
-        .approve(request_id)
-        .await
-        .map_err(|e| DesktopError::Access(e.to_string()))?;
+    let plan = match service.approve(request_id).await {
+        Ok(plan) => plan,
+        Err(e) => return closed(e.to_string()),
+    };
     Ok((
         SelfUpdateResolution {
             request_id: request_id.to_owned(),

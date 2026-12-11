@@ -315,3 +315,26 @@ async fn a_failure_wakes_the_chat_only_when_the_task_has_ended() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(quiet.executor.inputs_of(&quiet.chat).is_empty());
 }
+
+#[tokio::test]
+async fn a_decision_on_a_closed_request_says_how_it_ended() {
+    let fixture = Fixture::new(SessionState::Completed).await;
+    let mut request = fixture.request(UpdateStatus::Failed);
+    request.message = Some("sandbox tests failed.".to_owned());
+    fixture.service.store.save(&request).unwrap();
+
+    for refused in [
+        fixture.service.approve(&request.id).await.err(),
+        fixture.service.reject(&request.id, None).await.err(),
+    ] {
+        let text = refused
+            .expect("a closed request takes no decision")
+            .to_string();
+        assert!(text.contains("the install failed"), "{text}");
+        assert!(text.contains("sandbox tests failed."), "{text}");
+    }
+    assert_eq!(
+        fixture.service.get(&request.id).unwrap().status,
+        UpdateStatus::Failed
+    );
+}

@@ -660,6 +660,34 @@ impl SelfUpdateService {
             .is_ok_and(|owner| owner.trim() == id)
     }
 
+    /// Why request `id` cannot take a decision: it no longer waits for one.
+    fn no_decision(&self, id: &str) -> SelfUpdateError {
+        let Some(request) = self.get(id) else {
+            return SelfUpdateError("This self-update no longer exists.".to_owned());
+        };
+        let what = match request.status {
+            UpdateStatus::Building => "It is still building.",
+            UpdateStatus::BuildFailed => "Its build failed.",
+            UpdateStatus::PendingApproval => "Another decision on it runs now.",
+            UpdateStatus::Rejected => "It was rejected.",
+            UpdateStatus::Superseded => "A newer request replaced it.",
+            UpdateStatus::Installing | UpdateStatus::Installed => {
+                "It was approved and is installing."
+            }
+            UpdateStatus::Active => "It was approved and is live.",
+            UpdateStatus::Failed => "It was approved, but the install failed. Nothing changed.",
+            UpdateStatus::RolledBack => {
+                "It was approved, but the new build did not start. The previous build runs again."
+            }
+        };
+        let mut text = format!("This self-update no longer waits for a decision. {what}");
+        if let Some(message) = request.message.as_deref().filter(|m| !m.is_empty()) {
+            text.push(' ');
+            text.push_str(message);
+        }
+        SelfUpdateError(text)
+    }
+
     /// The user rejected request `id`.
     pub async fn reject(
         &self,
@@ -680,7 +708,7 @@ impl SelfUpdateService {
             })
             .map_err(|e| SelfUpdateError(format!("Could not store the decision: {e}")))?;
         let Some(request) = updated else {
-            return refuse("This self-update does not wait for a decision.");
+            return Err(self.no_decision(id));
         };
         if self.work_belongs_to(id) {
             let _ = pipeline::remove_tree(&self.area.work()).await;
@@ -715,7 +743,7 @@ impl SelfUpdateService {
             })
             .map_err(|e| SelfUpdateError(format!("Could not store the decision: {e}")))?;
         let Some(request) = claimed else {
-            return refuse("This self-update does not wait for a decision.");
+            return Err(self.no_decision(id));
         };
         self.changed.notify_waiters();
 

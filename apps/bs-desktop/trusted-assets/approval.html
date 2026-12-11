@@ -653,6 +653,13 @@
           }
         },
         async () => {
+          // The request no longer waits (for example, the approved install failed): the card
+          // stays with the reason and disabled buttons until the next reload.
+          if (done && done.status === "closed") {
+            statusEl.textContent = "";
+            errEl.textContent = done.message;
+            return;
+          }
           // After an approval the card stays, with the result, until the app restarts.
           if (approved && done) {
             statusEl.className = "su-status done";

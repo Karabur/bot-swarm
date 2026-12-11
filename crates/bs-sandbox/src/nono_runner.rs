@@ -1365,6 +1365,11 @@ mod tests {
 
     #[test]
     fn canonicalize_best_effort_resolves_nonexistent_children_on_macos() -> Result<()> {
+        // On macOS /tmp is a link to /private/tmp. Not TMPDIR: the self-update build sets it to
+        // a folder without a link in its path.
+        #[cfg(target_os = "macos")]
+        let tmp = tempfile::Builder::new().tempdir_in("/tmp")?;
+        #[cfg(not(target_os = "macos"))]
         let tmp = TempDir::new()?;
         let non_existent = tmp.path().join("future_dir").join("secret.txt");
         let resolved = canonicalize_best_effort(&non_existent);
@@ -1374,7 +1379,7 @@ mod tests {
         {
             assert!(
                 resolved.starts_with("/private/"),
-                "expected macOS /var -> /private/var canonicalization, got {}",
+                "expected macOS /tmp -> /private/tmp canonicalization, got {}",
                 resolved.display()
             );
         }

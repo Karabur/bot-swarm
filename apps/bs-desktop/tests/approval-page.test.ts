@@ -452,29 +452,33 @@ describe("approval panel", () => {
     expect(reject.disabled).toBe(true);
   });
 
-  it("shows a failed self-update install and lets the user review again", async () => {
-    let items: unknown[] = [SELF_UPDATE_VIEW];
+  it("shows a failed self-update install as the end, with no second decision", async () => {
+    const keys = [SELF_UPDATE_KEY];
     loadPage(
       {
-        self_update_list: () => items,
-        self_update_resolve: (args) => {
-          if (args?.approved) return Promise.reject("The install failed. Nothing changed.");
-          items = [];
-          return { status: "rejected", restarting: false, message: "Rejected." };
-        },
+        self_update_list: () => [SELF_UPDATE_VIEW],
+        self_update_resolve: () => ({
+          status: "closed",
+          restarting: false,
+          message:
+            "This self-update no longer waits for a decision. It was approved, but the install failed. Nothing changed.",
+        }),
       },
-      [SELF_UPDATE_KEY],
+      keys,
     );
     await flush();
     const [reject, approve] = buttonsOf(SELF_UPDATE_KEY);
     approve.click();
     await flush();
-    const err = row(SELF_UPDATE_KEY).querySelector(".cfg-error");
-    expect(err?.textContent).toContain("The install failed. Nothing changed.");
-    expect(approve.disabled).toBe(false);
-
-    reject.click();
+    // Core no longer lists the request, and the panel stays busy: the card stays.
+    keys.length = 0;
+    panelEvent({ payload: { moved: false } });
     await flush();
-    expect(row(SELF_UPDATE_KEY)).toBeNull();
+    const root = row(SELF_UPDATE_KEY);
+    expect(root.querySelector(".cfg-error")?.textContent).toContain("the install failed");
+    expect(root.querySelector(".review-hint")).toBeNull();
+    expect(root.querySelector(".su-status")?.textContent).toBe("");
+    expect(approve.disabled).toBe(true);
+    expect(reject.disabled).toBe(true);
   });
 });
