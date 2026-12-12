@@ -111,16 +111,15 @@ if (app) mountSkin(app, <MySkin />);
 `mountSkin` gives the skin the SDK context and a drawer, and connects the World store to Core. In the root component:
 
 ```tsx
-import { BotRoster, useDrawer, useWorld } from "@bot-swarm/skin-sdk";
+import { BotRoster, useDrawer } from "@bot-swarm/skin-sdk";
 
 export function MySkin() {
-  const world = useWorld();
   const drawer = useDrawer();
-  const projectId = world.getProjects().at(0)?.id;
   return (
     <BotRoster
-      projectId={projectId}
-      onSelectBot={(botId) => drawer.open({ kind: "bot_chat", botId, projectId })}
+      onSelectChat={(botId, sessionId, projectId) =>
+        drawer.open({ kind: "bot_chat", botId, sessionId, projectId: projectId ?? undefined })
+      }
       onEditBot={(botId) => drawer.open({ kind: "bot_editor", botId })}
     />
   );

@@ -216,6 +216,199 @@
   color: var(--bs-danger);
 }
 
+/* ---------- Project icon ---------- */
+
+/* A Project's Lucide icon, or its initial in a small square when it has none. */
+.bs-proj-glyph {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--bs-radius-xs);
+  color: inherit;
+  font-size: var(--bs-font-size-xs);
+  font-weight: 700;
+  line-height: 1;
+}
+.bs-proj-glyph[data-initial="true"] {
+  background: var(--bs-fill-strong);
+}
+.bs-proj-glyph-svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.75;
+}
+
+/* ---------- Popover ---------- */
+
+/* A popover beside a sidebar control (AnchoredPopover): search on top, a list below. */
+.bs-popover {
+  position: fixed;
+  z-index: var(--bs-z-popover);
+  width: 280px;
+  max-height: min(420px, calc(100vh - 16px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--bs-border-strong);
+  border-radius: var(--bs-radius-lg);
+  background: var(--bs-surface-elevated);
+  box-shadow: var(--bs-shadow-lg);
+  color: var(--bs-text);
+  font-family: var(--bs-font-sans);
+  font-size: var(--bs-font-size-md);
+  user-select: none;
+}
+.bs-popover-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-6);
+  padding: var(--bs-space-8) var(--bs-space-8) var(--bs-space-4);
+}
+.bs-popover-search {
+  flex: 1;
+  min-width: 0;
+  height: var(--bs-control-height);
+  padding: 0 var(--bs-space-8);
+  border: 1px solid var(--bs-border);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-bg);
+  color: var(--bs-text);
+  font-family: inherit;
+  font-size: var(--bs-font-size-md);
+  outline: none;
+}
+.bs-popover-search:focus { border-color: var(--bs-focus-border); }
+.bs-popover-link {
+  appearance: none;
+  flex: none;
+  border: none;
+  background: transparent;
+  color: var(--bs-text-muted);
+  font-family: inherit;
+  font-size: var(--bs-font-size-sm);
+  cursor: pointer;
+}
+.bs-popover-link:hover { color: var(--bs-text); }
+.bs-popover-empty,
+.bs-popover-foot {
+  padding: var(--bs-space-8) var(--bs-space-12);
+  color: var(--bs-text-muted);
+  font-size: var(--bs-font-size-sm);
+}
+.bs-popover-note {
+  flex: none;
+  margin: 0 var(--bs-space-8) var(--bs-space-8);
+  padding: var(--bs-space-6) var(--bs-space-8);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text-muted);
+  font-size: var(--bs-font-size-sm);
+  line-height: 1.4;
+}
+.bs-popover-note[data-kind="error"] { color: var(--bs-danger); }
+.bs-popover-note[data-kind="warning"] { color: var(--bs-warning); }
+
+/* The "new chat" picker: Bots of a Project, or Projects of a Bot. */
+.bs-picker-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 var(--bs-space-6) var(--bs-space-6);
+}
+.bs-picker-heading {
+  padding: var(--bs-space-8) var(--bs-space-6) var(--bs-space-4);
+  font-size: var(--bs-font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--bs-text-muted);
+}
+.bs-picker-row {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-8);
+  width: 100%;
+  min-width: 0;
+  padding: var(--bs-space-6) var(--bs-space-8);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text);
+  font-family: inherit;
+  font-size: var(--bs-font-size-md);
+  text-align: left;
+  cursor: pointer;
+}
+.bs-picker-row[data-active="true"] { background: var(--bs-fill); }
+.bs-picker-row[data-member="false"] { color: var(--bs-text-muted); }
+.bs-picker-row[data-member="false"][data-active="true"] { color: var(--bs-text); }
+.bs-picker-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bs-picker-sub {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--bs-text-muted);
+  font-size: var(--bs-font-size-sm);
+}
+.bs-picker-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-6);
+  margin: var(--bs-space-2) 0 var(--bs-space-4);
+  padding: var(--bs-space-8);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-fill-subtle);
+}
+.bs-picker-confirm-text {
+  font-size: var(--bs-font-size-sm);
+  color: var(--bs-text);
+}
+.bs-picker-confirm-actions {
+  display: flex;
+  gap: var(--bs-space-6);
+}
+
+/* The icon picker of a Project: a grid of icons. */
+.bs-icon-picker { width: 304px; }
+.bs-icon-grid {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: var(--bs-space-2);
+  padding: var(--bs-space-4) var(--bs-space-8) var(--bs-space-8);
+}
+.bs-icon-cell {
+  appearance: none;
+  aspect-ratio: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  cursor: pointer;
+}
+.bs-icon-cell svg { width: 18px; height: 18px; stroke-width: 1.75; }
+.bs-icon-cell[data-active="true"] { background: var(--bs-fill); color: var(--bs-text); }
+.bs-icon-cell[aria-selected="true"] { border-color: var(--bs-border-strong); color: var(--bs-text); }
+
 /* ---------- Markdown ---------- */
 
 .bs-md-p { margin: 0 0 var(--bs-space-6) 0; }

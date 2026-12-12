@@ -2,109 +2,105 @@ import { act, fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { BotRoster } from "../src/components/BotRoster.js";
 import type { ChatListItem } from "../src/ipc.js";
-import { callsOf, createTestSdk, renderWithSdk } from "./harness.js";
+import { callsOf, createTestSdk, need, renderWithSdk } from "./harness.js";
+import { twoProjectSnapshot } from "./projects-fixture.js";
+
+function sdkWithTwoProjects() {
+  const sdk = createTestSdk();
+  act(() => sdk.store.loadSnapshot(twoProjectSnapshot()));
+  return sdk;
+}
 
 describe("<BotRoster>", () => {
-  it("lists the Project's Bots and marks selection for Bot vs group chat", () => {
-    const sdk = createTestSdk();
-    const view = renderWithSdk(
-      <BotRoster projectId="proj_acme" selectedBotId="bot_main" />,
-      sdk,
-    );
+  it("lists every Bot, or only the focused Project's Bots, and marks the selected one", () => {
+    const sdk = sdkWithTwoProjects();
+    const view = renderWithSdk(<BotRoster selectedBotId="bot_main" />, sdk);
+    const botIds = () =>
+      Array.from(view.container.querySelectorAll("[data-bot-id]")).map((el) =>
+        el.getAttribute("data-bot-id"),
+      );
+    expect(botIds()).toEqual(["bot_main", "bot_reviewer", "bot_writer"]);
+    expect(need(view.container, '[data-bot-id="bot_main"]').getAttribute("data-selected")).toBe("true");
+    expect(need(view.container, '[data-bot-id="bot_writer"]').getAttribute("data-selected")).toBe("false");
+    // The group chat is a Project's, not the roster's.
+    expect(view.container.querySelector('[data-action="select-group-chat"]')).toBeNull();
 
-    expect(
-      view.container.querySelector('[data-bot-id="bot_main"]')?.getAttribute("data-selected"),
-    ).toBe("true");
-    expect(
-      view.container.querySelector('[data-bot-id="bot_reviewer"]')?.getAttribute("data-selected"),
-    ).toBe("false");
-
-    view.rerender(<BotRoster projectId="proj_acme" selectedBotId="bot_main" groupActive />);
-    expect(
-      view.container.querySelector('[data-action="select-group-chat"]')?.getAttribute("data-selected"),
-    ).toBe("true");
-    expect(
-      view.container.querySelector('[data-bot-id="bot_main"]')?.getAttribute("data-selected"),
-    ).toBe("false");
+    view.rerender(<BotRoster focusProjectId="proj_beta" />);
+    expect(botIds()).toEqual(["bot_writer"]);
   });
 
-  it("reports Bot, group chat and edit clicks without bubbling edit into select", () => {
+  it("reports edit clicks without opening a chat", () => {
     const sdk = createTestSdk();
-    const onSelectBot = vi.fn();
-    const onSelectGroup = vi.fn();
+    const onSelectChat = vi.fn();
     const onEditBot = vi.fn();
-    const { container, getByRole } = renderWithSdk(
-      <BotRoster
-        projectId="proj_acme"
-        onSelectBot={onSelectBot}
-        onSelectGroup={onSelectGroup}
-        onEditBot={onEditBot}
-      />,
-      sdk,
-    );
-
-    fireEvent.click(container.querySelector('[data-bot-id="bot_reviewer"]')!);
-    expect(onSelectBot).toHaveBeenCalledWith("bot_reviewer");
-
-    fireEvent.click(container.querySelector('[data-action="select-group-chat"]')!);
-    expect(onSelectGroup).toHaveBeenCalledWith("proj:proj_acme:workspace");
-
-    fireEvent.click(getByRole("button", { name: "Edit Main" }));
+    const view = renderWithSdk(<BotRoster onSelectChat={onSelectChat} onEditBot={onEditBot} />, sdk);
+    fireEvent.click(view.getByRole("button", { name: "Edit Main" }));
     expect(onEditBot).toHaveBeenCalledWith("bot_main");
-    expect(onSelectBot).toHaveBeenCalledTimes(1);
+    expect(onSelectChat).not.toHaveBeenCalled();
   });
 
-  it("lists each Bot's chats under it, newest first, and marks the open chat", async () => {
-    const sdk = createTestSdk();
+  it("lists each Bot's chats in all Projects with the Project's icon, and marks the open chat", async () => {
+    const sdk = sdkWithTwoProjects();
     sdk.transport.onInvoke("chat_list", (args) =>
-      args?.bot_id === "bot_main" ? chats(3) : [],
+      args?.bot_id === "bot_writer"
+        ? [
+            chat(1, "proj_beta"),
+            chat(2, "proj_acme"),
+            { ...chat(3, null), title: "Loose chat" },
+          ]
+        : [],
     );
-    const onSelectBot = vi.fn();
     const onSelectChat = vi.fn();
     const view = renderWithSdk(
-      <BotRoster
-        projectId="proj_acme"
-        selectedBotId="bot_main"
-        selectedSessionId="sess_2"
-        onSelectBot={onSelectBot}
-        onSelectChat={onSelectChat}
-      />,
+      <BotRoster selectedBotId="bot_writer" selectedSessionId="sess_2" onSelectChat={onSelectChat} />,
       sdk,
     );
-    await waitFor(() => expect(chatRows(view.container, "bot_main")).toHaveLength(3));
-    expect(callsOf(sdk, "chat_list")).toContainEqual({ bot_id: "bot_main", project_id: "proj_acme" });
-    expect(chatRows(view.container, "bot_main").map((r) => r.textContent)).toEqual([
-      "Chat 1",
-      "Chat 2",
-      "Chat 3",
-    ]);
-    expect(chatRows(view.container, "bot_reviewer")).toHaveLength(0);
+    await waitFor(() => expect(chatRows(view.container, "bot_writer")).toHaveLength(3));
+    expect(callsOf(sdk, "chat_list")).toContainEqual({ bot_id: "bot_writer", all_projects: true });
+    expect(titles(view.container, "bot_writer")).toEqual(["Chat 1", "Chat 2", "Loose chat"]);
 
-    // The open chat's row is selected, not the Bot row.
-    const selected = (el: Element | null | undefined) => el?.getAttribute("data-selected");
-    expect(selected(view.container.querySelector('[data-chat-session-id="sess_2"]'))).toBe("true");
-    expect(selected(view.container.querySelector('[data-chat-session-id="sess_1"]'))).toBe("false");
-    expect(selected(view.container.querySelector('[data-bot-id="bot_main"]'))).toBe("false");
+    // Each chat row starts with the icon of its Project: the Lucide icon, else the initial.
+    const icon = (id: string) => need(view.container, `[data-chat-session-id="${id}"] .bs-proj-glyph`);
+    await waitFor(() => expect(icon("sess_1").getAttribute("data-project-icon")).toBe("rocket"));
+    expect(icon("sess_1").querySelector("svg")).not.toBeNull();
+    expect(icon("sess_2").textContent).toBe("A");
+    expect(icon("sess_3").getAttribute("data-project-icon")).toBe("");
 
-    // A chat row opens that chat; the Bot row opens the Bot's most recent chat.
-    fireEvent.click(view.container.querySelector('[data-chat-session-id="sess_3"]')!);
-    expect(onSelectChat).toHaveBeenCalledWith("bot_main", "sess_3");
-    fireEvent.click(view.container.querySelector('[data-bot-id="bot_main"]')!);
-    expect(onSelectBot).toHaveBeenCalledWith("bot_main", "sess_1");
+    const selected = (sel: string) => need(view.container, sel).getAttribute("data-selected");
+    expect(selected('[data-chat-session-id="sess_2"]')).toBe("true");
+    expect(selected('[data-chat-session-id="sess_1"]')).toBe("false");
+    expect(selected('[data-bot-id="bot_writer"]')).toBe("false");
+
+    // A chat row opens that chat in its Project; the Bot row opens the most recent chat.
+    fireEvent.click(need(view.container, '[data-chat-session-id="sess_2"]'));
+    expect(onSelectChat).toHaveBeenLastCalledWith("bot_writer", "sess_2", "proj_acme");
+    fireEvent.click(need(view.container, '[data-chat-session-id="sess_3"]'));
+    expect(onSelectChat).toHaveBeenLastCalledWith("bot_writer", "sess_3", null);
+    fireEvent.click(need(view.container, '[data-bot-id="bot_writer"]'));
+    expect(onSelectChat).toHaveBeenLastCalledWith("bot_writer", "sess_1", "proj_beta");
+  });
+
+  it("asks only for the focused Project's chats in focus mode", async () => {
+    const sdk = sdkWithTwoProjects();
+    sdk.transport.onInvoke("chat_list", () => [chat(1, "proj_beta")]);
+    renderWithSdk(<BotRoster focusProjectId="proj_beta" />, sdk);
+    await waitFor(() =>
+      expect(callsOf(sdk, "chat_list")).toContainEqual({ bot_id: "bot_writer", project_id: "proj_beta" }),
+    );
+    expect(callsOf(sdk, "chat_list").map((args) => args?.bot_id)).toEqual(["bot_writer"]);
   });
 
   it("shows the five newest chats and the open one, and Show more lists all", async () => {
     const sdk = createTestSdk();
-    sdk.transport.onInvoke("chat_list", (args) => (args?.bot_id === "bot_main" ? chats(8) : []));
-    const view = renderWithSdk(
-      <BotRoster projectId="proj_acme" selectedBotId="bot_main" selectedSessionId="sess_7" />,
-      sdk,
+    sdk.transport.onInvoke("chat_list", (args) =>
+      args?.bot_id === "bot_main" ? Array.from({ length: 8 }, (_, i) => chat(i + 1, "proj_acme")) : [],
     );
+    const view = renderWithSdk(<BotRoster selectedBotId="bot_main" selectedSessionId="sess_7" />, sdk);
     const ids = () =>
       chatRows(view.container, "bot_main").map((r) => r.getAttribute("data-chat-session-id"));
     await waitFor(() => expect(ids()).toEqual(["sess_1", "sess_2", "sess_3", "sess_4", "sess_5", "sess_7"]));
 
-    const more = view.container.querySelector<HTMLButtonElement>('[data-action="toggle-more-chats"]')!;
+    const more = need<HTMLButtonElement>(view.container, '[data-action="toggle-more-chats"]');
     expect(more.textContent).toBe("Show more");
     fireEvent.click(more);
     expect(ids()).toHaveLength(8);
@@ -112,42 +108,57 @@ describe("<BotRoster>", () => {
     expect(more.getAttribute("aria-expanded")).toBe("true");
   });
 
-  it("starts a new chat from the Bot's + and opens it", async () => {
-    const sdk = createTestSdk();
-    let list = chats(1);
-    sdk.transport.onInvoke("chat_list", (args) => (args?.bot_id === "bot_main" ? list : []));
+  it("starts a new chat from the Bot's picker of Projects and opens it", async () => {
+    const sdk = sdkWithTwoProjects();
+    let list = [chat(1, "proj_beta")];
+    sdk.transport.onInvoke("chat_list", (args) => (args?.bot_id === "bot_writer" ? list : []));
     sdk.transport.onInvoke("chat_command_run", () => {
-      list = [{ ...chats(1)[0], session_id: "sess_new", title: "New chat" }, ...chats(1)];
-      return { kind: "new_session", session_id: "sess_new", reused: false };
+      list = [{ ...chat(9, "proj_beta"), title: "New chat" }, ...list];
+      return { kind: "new_session", session_id: "sess_9", reused: false };
     });
     const onSelectChat = vi.fn();
-    const view = renderWithSdk(
-      <BotRoster projectId="proj_acme" onSelectChat={onSelectChat} />,
-      sdk,
-    );
-    await waitFor(() => expect(chatRows(view.container, "bot_main")).toHaveLength(1));
+    const view = renderWithSdk(<BotRoster onSelectChat={onSelectChat} />, sdk);
+    await waitFor(() => expect(chatRows(view.container, "bot_writer")).toHaveLength(1));
 
-    fireEvent.click(view.getByRole("button", { name: "New chat with Main" }));
-    await waitFor(() => expect(onSelectChat).toHaveBeenCalledWith("bot_main", "sess_new"));
+    const button = view.getByRole("button", { name: "New chat with Writer" });
+    fireEvent.click(button);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    const picker = view.getByRole("dialog", { name: "New chat with Writer" });
+    // The Bot's own Project first, then the others.
+    expect(
+      Array.from(picker.querySelectorAll("[data-picker-project]")).map((el) =>
+        el.getAttribute("data-picker-project"),
+      ),
+    ).toEqual(["proj_beta", "proj_acme"]);
+
+    fireEvent.click(need(picker, '[data-picker-project="proj_beta"]'));
+    await waitFor(() => expect(onSelectChat).toHaveBeenCalledWith("bot_writer", "sess_9", "proj_beta"));
     expect(callsOf(sdk, "chat_command_run")).toEqual([
-      { name: "new", args: "", bot_id: "bot_main", project_id: "proj_acme", session_id: null },
+      { name: "new", args: "", bot_id: "bot_writer", project_id: "proj_beta", session_id: null },
     ]);
-    await waitFor(() =>
-      expect(chatRows(view.container, "bot_main").map((r) => r.textContent)).toEqual([
-        "New chat",
-        "Chat 1",
-      ]),
-    );
+    expect(view.queryByRole("dialog")).toBeNull();
+    await waitFor(() => expect(titles(view.container, "bot_writer")).toEqual(["New chat", "Chat 1"]));
+  });
+
+  it("opens the picker when a Bot with no chat is clicked", async () => {
+    const sdk = createTestSdk();
+    sdk.transport.onInvoke("chat_list", () => []);
+    const onSelectChat = vi.fn();
+    const view = renderWithSdk(<BotRoster onSelectChat={onSelectChat} />, sdk);
+    await waitFor(() => expect(callsOf(sdk, "chat_list").length).toBeGreaterThan(0));
+    fireEvent.click(need(view.container, '[data-bot-id="bot_reviewer"]'));
+    expect(view.getByRole("dialog", { name: "New chat with Reviewer" })).toBeTruthy();
+    expect(onSelectChat).not.toHaveBeenCalled();
   });
 
   it("loads a Bot's chats again when one of its chats changes in the World", async () => {
     const sdk = createTestSdk();
     let title = "New chat";
     sdk.transport.onInvoke("chat_list", (args) =>
-      args?.bot_id === "bot_main" ? [{ ...chats(1)[0], title }] : [],
+      args?.bot_id === "bot_main" ? [{ ...chat(1, "proj_acme"), title }] : [],
     );
-    const view = renderWithSdk(<BotRoster projectId="proj_acme" />, sdk);
-    await waitFor(() => expect(chatRows(view.container, "bot_main")[0]?.textContent).toBe("New chat"));
+    const view = renderWithSdk(<BotRoster />, sdk);
+    await waitFor(() => expect(titles(view.container, "bot_main")).toEqual(["New chat"]));
 
     // The first message starts a turn: the chat session changes, and its title arrives.
     title = "Plan the release";
@@ -169,24 +180,27 @@ describe("<BotRoster>", () => {
         },
       } as never),
     );
-    await waitFor(() =>
-      expect(chatRows(view.container, "bot_main")[0]?.textContent).toBe("Plan the release"),
-    );
+    await waitFor(() => expect(titles(view.container, "bot_main")).toEqual(["Plan the release"]));
   });
 });
 
-/** `count` chats of a Bot, newest first: `sess_1` (`Chat 1`) is the newest. */
-function chats(count: number): ChatListItem[] {
-  return Array.from({ length: count }, (_, i) => ({
-    session_id: `sess_${i + 1}`,
-    title: `Chat ${i + 1}`,
-    created_at_ms: 100 - i,
-    updated_at_ms: 100 - i,
-  }));
+/** Chat `n` of a Bot: `sess_<n>`, titled `Chat <n>`; a lower `n` is newer. */
+function chat(n: number, projectId: string | null): ChatListItem {
+  return {
+    session_id: `sess_${n}`,
+    project_id: projectId,
+    title: `Chat ${n}`,
+    created_at_ms: 100 - n,
+    updated_at_ms: 100 - n,
+  };
 }
 
 function chatRows(container: HTMLElement, botId: string): HTMLElement[] {
   return Array.from(
     container.querySelectorAll<HTMLElement>(`[data-bot-group="${botId}"] [data-chat-session-id]`),
   );
+}
+
+function titles(container: HTMLElement, botId: string): string[] {
+  return chatRows(container, botId).map((r) => r.querySelector(".bs-chat-title")?.textContent ?? "");
 }

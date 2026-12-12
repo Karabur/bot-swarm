@@ -170,6 +170,9 @@ pub struct WorldProject {
     pub anchor_path: Option<String>,
     #[serde(default)]
     pub pending_config_trust: bool,
+    /// The Lucide icon of the Project (`project.toml` `icon`); `None` shows its initial.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 /// Persistent Bot entity in the World Graph.
@@ -448,6 +451,7 @@ mod tests {
                 node_id: node_id.clone(),
                 anchor_path: Some("/Users/dev/acme".to_owned()),
                 pending_config_trust: false,
+                icon: None,
             }],
             bots: vec![WorldBot {
                 id: bot_id.clone(),

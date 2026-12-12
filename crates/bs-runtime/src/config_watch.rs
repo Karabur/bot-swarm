@@ -252,6 +252,7 @@ fn world_project(world_hub: &WorldHub, project: &ProjectRecord, pending: bool) -
         node_id: world_hub.local_node_id().clone(),
         anchor_path: Some(project.anchor_path.clone()),
         pending_config_trust: pending,
+        icon: project.manifest.icon.clone(),
     }
 }
 

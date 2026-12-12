@@ -74,6 +74,11 @@ export interface WorldProject {
   node_id: NodeId;
   anchor_path?: string | null;
   pending_config_trust: boolean;
+  /**
+   * The Lucide icon shown next to the Project's name, as a kebab-case name (`rocket`,
+   * `building-2`). Missing or `null`: the Project's initial shows instead.
+   */
+  icon?: string | null;
 }
 
 export interface WorldBot {
@@ -289,6 +294,8 @@ export type ContextMountSpec =
 export interface ProjectManifest {
   project_id: ProjectId;
   name: string;
+  /** The Lucide icon of the Project (kebab-case name). Leave it out to keep the current one. */
+  icon?: string | null;
   /**
    * Global Bots attached to the Project (each must exist on the host). Leave it out of a
    * `project_save_manifest` call to keep the Project's current Bots.

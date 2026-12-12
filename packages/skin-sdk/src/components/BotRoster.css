@@ -66,7 +66,7 @@
   display: flex;
   align-items: center;
 }
-/* The "+" (new chat) and pencil (edit) of a Bot row: shown on hover or keyboard focus. */
+/* The "new chat" and pencil (edit) of a Bot row: shown on hover or keyboard focus. */
 .bs-row-actions {
   position: absolute;
   right: var(--bs-space-6);
@@ -77,7 +77,8 @@
   transition: opacity var(--bs-motion);
 }
 .bs-row-wrap:hover .bs-row-actions,
-.bs-row-wrap:focus-within .bs-row-actions {
+.bs-row-wrap:focus-within .bs-row-actions,
+.bs-row-wrap[data-popover-open="true"] .bs-row-actions {
   opacity: 1;
 }
 /* Touch screens have no hover: keep the row controls visible. */
@@ -110,7 +111,7 @@
   padding: var(--bs-space-4) var(--bs-space-8);
 }
 
-/* A Bot's chats, indented under the Bot row. */
+/* A Bot's chats, indented under the Bot row, each with the icon of its Project. */
 .bs-chat-list {
   display: flex;
   flex-direction: column;
@@ -121,9 +122,10 @@
   appearance: none;
   display: flex;
   align-items: center;
+  gap: var(--bs-space-8);
   width: 100%;
   min-width: 0;
-  padding: var(--bs-space-4) var(--bs-space-8) var(--bs-space-4) var(--bs-space-28);
+  padding: var(--bs-space-4) var(--bs-space-8) var(--bs-space-4) var(--bs-space-24);
   border: none;
   border-radius: var(--bs-radius-sm);
   background: transparent;
@@ -149,6 +151,7 @@
 }
 .bs-chat-more {
   font-size: var(--bs-font-size-sm);
+  padding-left: calc(var(--bs-space-24) + 16px + var(--bs-space-8));
 }
 .bs-chat-error {
   margin: var(--bs-space-2) var(--bs-space-8) var(--bs-space-2) var(--bs-space-28);

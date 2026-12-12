@@ -388,6 +388,10 @@
     },
     "chat_list": {
       "args": {
+        "all_projects": {
+          "optional": true,
+          "type": "Option<bool>"
+        },
         "bot_id": {
           "optional": false,
           "type": "String"
@@ -809,6 +813,20 @@
         "repo_path": {
           "optional": true,
           "type": "Option<String>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<ProjectSaveResponse>"
+    },
+    "project_set_icon": {
+      "args": {
+        "icon": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "project_id": {
+          "optional": false,
+          "type": "String"
         }
       },
       "file": "ipc_commands.rs",

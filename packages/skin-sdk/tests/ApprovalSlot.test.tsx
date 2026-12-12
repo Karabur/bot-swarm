@@ -161,7 +161,7 @@ describe("approval badges", () => {
 
   it("marks the Bot in the roster whose chat has something waiting", async () => {
     const sdk = createTestSdk();
-    const view = renderWithSdk(<BotRoster projectId="proj_acme" />, sdk);
+    const view = renderWithSdk(<BotRoster focusProjectId="proj_acme" />, sdk);
     expect(view.container.querySelector(".bs-approval-badge")).toBeNull();
     act(() =>
       sdk.transport.emitEvent("bs://approvals", {

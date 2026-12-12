@@ -82,6 +82,7 @@ async fn boot_node(project: &ProjectId, lan: Arc<dyn LanDiscoveryBackend>) -> Re
             anchor_path: dir.path().display().to_string(),
             repo_path: None,
             manifest: ProjectManifest {
+                icon: None,
                 project_id: project.clone(),
                 name: "Acme".to_owned(),
                 bots: Vec::new(),

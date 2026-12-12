@@ -9,8 +9,8 @@ use bs_desktop::ipc_commands::{chat_history_impl, chat_list_impl, chat_send_mess
 use bs_desktop::state::{AckTestExecutor, DesktopHostState};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
 use bs_desktop::DesktopError;
-use bs_proto::SessionId;
-use bs_storage::AppPaths;
+use bs_proto::{BotId, ProjectId, SessionId, SessionKind, SessionState};
+use bs_storage::{AppPaths, SessionRecord};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -104,7 +104,7 @@ async fn wait_for_messages(
 }
 
 async fn listed(state: &DesktopHostState) -> Result<Vec<(SessionId, String)>> {
-    Ok(chat_list_impl(state, "bot_a".to_owned(), None)
+    Ok(chat_list_impl(state, "bot_a".to_owned(), None, None)
         .await?
         .into_iter()
         .map(|c| (c.session_id, c.title))
@@ -192,11 +192,83 @@ async fn new_starts_another_chat_and_keeps_the_old_one() -> Result<()> {
 async fn chat_list_needs_a_valid_bot() -> Result<()> {
     let tmp = TempDir::new()?;
     let state = host(&tmp).await?;
-    assert!(chat_list_impl(&state, String::new(), None).await.is_err());
+    assert!(chat_list_impl(&state, String::new(), None, None)
+        .await
+        .is_err());
     assert!(
-        chat_list_impl(&state, "bot_a".to_owned(), Some("  ".to_owned()))
+        chat_list_impl(&state, "bot_a".to_owned(), Some("  ".to_owned()), None)
             .await
             .is_err()
+    );
+    Ok(())
+}
+
+/// With `all_projects`, `chat_list` lists the Bot's chats of every Project and of none, newest
+/// first, each with its Project; without it, only the chats of the named Project.
+#[tokio::test]
+async fn chat_list_with_all_projects_lists_the_chats_of_every_project() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = host(&tmp).await?;
+    let chat = |id: &str, project: Option<&str>, updated_at_ms: i64| SessionRecord {
+        session_id: SessionId::new(id),
+        project_id: project.map(ProjectId::new),
+        bot_id: Some(BotId::new("bot_a")),
+        kind: SessionKind::Chat,
+        channel_key: None,
+        origin_session_id: None,
+        title: "Chat".to_owned(),
+        state: SessionState::Completed,
+        worktree_path: None,
+        worktree_branch: None,
+        trigger_provenance: None,
+        created_at_ms: 1,
+        updated_at_ms,
+    };
+    for rec in [
+        chat("sess_a", Some("proj_a"), 10),
+        chat("sess_b", Some("proj_b"), 30),
+        chat("sess_none", None, 20),
+    ] {
+        state.db.sessions().upsert_session(&rec).await?;
+    }
+
+    let all = chat_list_impl(
+        &state,
+        "bot_a".to_owned(),
+        Some("proj_a".to_owned()),
+        Some(true),
+    )
+    .await?;
+    let listed: Vec<(String, Option<String>)> = all
+        .into_iter()
+        .map(|c| {
+            (
+                c.session_id.to_string(),
+                c.project_id.map(|p| p.to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            ("sess_b".to_owned(), Some("proj_b".to_owned())),
+            ("sess_none".to_owned(), None),
+            ("sess_a".to_owned(), Some("proj_a".to_owned())),
+        ]
+    );
+
+    let one = chat_list_impl(
+        &state,
+        "bot_a".to_owned(),
+        Some("proj_a".to_owned()),
+        Some(false),
+    )
+    .await?;
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].session_id.as_str(), "sess_a");
+    assert_eq!(
+        one[0].project_id.as_ref().map(ProjectId::as_str),
+        Some("proj_a")
     );
     Ok(())
 }

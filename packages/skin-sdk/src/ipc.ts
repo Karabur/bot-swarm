@@ -236,11 +236,15 @@ export interface ChatListArgs {
   bot_id: BotId;
   /** The Project; `null` lists the Bot's chats outside any Project. */
   project_id?: ProjectId | null;
+  /** `true`: the Bot's chats in every Project and outside any; `project_id` is ignored. */
+  all_projects?: boolean | null;
 }
 
 /** One direct chat of a Bot (host `ChatListItem`). */
 export interface ChatListItem {
   session_id: SessionId;
+  /** The Project of the chat; `null` for a chat outside any Project. */
+  project_id?: ProjectId | null;
   /** The first user message, shortened to one line; `New chat` until there is one. */
   title: string;
   created_at_ms: number;
@@ -401,7 +405,7 @@ export class SkinSdkClient {
     return this.transport.invoke<ChatHistoryResult>("chat_history", { ...args });
   }
 
-  /** The direct chats of a Bot in a Project, newest activity first. */
+  /** The direct chats of a Bot in a Project (or in all of them), newest activity first. */
   chat_list(args: ChatListArgs): Promise<ChatListItem[]> {
     return this.transport.invoke<ChatListItem[]>("chat_list", { ...args });
   }
@@ -537,6 +541,14 @@ export class SkinSdkClient {
   /** Attaches a global Bot to a Project (adds it to `project.toml` `bots`). */
   project_attach_bot(args: { project_id: ProjectId; bot_id: BotId }): Promise<ProjectSaveResult> {
     return this.transport.invoke<ProjectSaveResult>("project_attach_bot", args);
+  }
+
+  /**
+   * Sets the Lucide icon of a Project (a kebab-case name such as `rocket`); `null` or `""`
+   * removes it. The change is a `project.toml` save, like `project_attach_bot`.
+   */
+  project_set_icon(args: { project_id: ProjectId; icon: string | null }): Promise<ProjectSaveResult> {
+    return this.transport.invoke<ProjectSaveResult>("project_set_icon", args);
   }
 
   /** Detaches a Bot from a Project. The Bot and its other Projects stay. */

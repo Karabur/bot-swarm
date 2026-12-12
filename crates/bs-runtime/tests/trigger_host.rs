@@ -251,6 +251,7 @@ action = { session_prompt = "Files changed in the project" }
             anchor_path: repo.join(".bot-swarm").to_string_lossy().into_owned(),
             repo_path: Some(repo.to_string_lossy().into_owned()),
             manifest: ProjectManifest {
+                icon: None,
                 project_id: project_id.clone(),
                 name: "Watch".to_owned(),
                 bots: Vec::new(),

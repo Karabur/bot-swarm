@@ -4,7 +4,8 @@
 use anyhow::Result;
 use bs_desktop::ipc_commands::{
     bot_list_all_impl, bot_save_workspace_impl, project_manifest_from_ipc,
-    project_read_manifest_impl, project_save_manifest_impl, project_set_bot_attached_as, IpcCaller,
+    project_read_manifest_impl, project_save_manifest_impl, project_set_bot_attached_as,
+    project_set_icon_as, IpcCaller,
 };
 use bs_desktop::onboarding::{bootstrap_first_run_workspace, HarnessChoice, STARTER_PROJECT_ID};
 use bs_desktop::state::{AckTestExecutor, DesktopHostState};
@@ -109,6 +110,7 @@ async fn project_bots_are_validated_attached_detached_and_listed() -> Result<()>
     let project = ProjectId::new("proj_new");
     let helper = BotId::new("bot_helper");
     let manifest = |bots: Vec<BotId>| ProjectManifest {
+        icon: None,
         project_id: project.clone(),
         name: "New".to_owned(),
         bots,
@@ -179,6 +181,100 @@ async fn project_bots_are_validated_attached_detached_and_listed() -> Result<()>
         .await?;
     let pending =
         project_set_bot_attached_as(&state, &IpcCaller::Core, &project, &helper, false).await;
+    assert!(
+        matches!(pending, Err(DesktopError::InvalidArgument(_))),
+        "{pending:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_icon_is_set_cleared_and_validated() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = new_state(&tmp).await?;
+    let project = ProjectId::new("proj_icon");
+    project_save_manifest_impl(
+        &state,
+        None,
+        ProjectManifest {
+            project_id: project.clone(),
+            name: "Icon".to_owned(),
+            icon: None,
+            bots: Vec::new(),
+            context: Vec::new(),
+        },
+    )
+    .await?;
+    let world_icon = |state: &DesktopHostState| {
+        state
+            .world_hub
+            .snapshot()
+            .projects
+            .into_iter()
+            .find(|p| p.id == project)
+            .and_then(|p| p.icon)
+    };
+
+    let saved = project_set_icon_as(
+        &state,
+        &IpcCaller::Core,
+        &project,
+        Some(" rocket ".to_owned()),
+    )
+    .await?;
+    assert!(!saved.pending_config_trust);
+    let toml = std::fs::read_to_string(&saved.project_toml_path)?;
+    assert!(toml.contains("icon = \"rocket\""), "{toml}");
+    let view = project_read_manifest_impl(&state, "proj_icon".to_owned())
+        .await?
+        .expect("saved");
+    assert_eq!(view.manifest.icon.as_deref(), Some("rocket"));
+    assert_eq!(world_icon(&state).as_deref(), Some("rocket"));
+
+    project_set_icon_as(
+        &state,
+        &IpcCaller::Core,
+        &project,
+        Some("building-2".to_owned()),
+    )
+    .await?;
+    assert_eq!(world_icon(&state).as_deref(), Some("building-2"));
+
+    // A blank name clears the icon, and the file no longer has the key.
+    let cleared =
+        project_set_icon_as(&state, &IpcCaller::Core, &project, Some("  ".to_owned())).await?;
+    assert!(!std::fs::read_to_string(&cleared.project_toml_path)?.contains("icon ="));
+    assert_eq!(world_icon(&state), None);
+
+    for bad in [
+        "Rocket",
+        "-rocket",
+        "rocket-",
+        "rock et",
+        "a/b",
+        &"a".repeat(65),
+    ] {
+        let refused =
+            project_set_icon_as(&state, &IpcCaller::Core, &project, Some(bad.to_owned())).await;
+        assert!(
+            matches!(refused, Err(DesktopError::InvalidArgument(_))),
+            "{bad}: {refused:?}"
+        );
+    }
+
+    // A project.toml that waits for approval is not changed (and not trusted) by an icon.
+    state
+        .db
+        .projects()
+        .update_trust_status(&project, StoredTrustStatus::PendingConfigTrust, 2)
+        .await?;
+    let pending = project_set_icon_as(
+        &state,
+        &IpcCaller::Core,
+        &project,
+        Some("rocket".to_owned()),
+    )
+    .await;
     assert!(
         matches!(pending, Err(DesktopError::InvalidArgument(_))),
         "{pending:?}"

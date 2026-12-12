@@ -395,6 +395,7 @@ async fn third_party_project_save_stays_pending_until_approved() -> Result<()> {
         &third_party(),
         None,
         ProjectManifest {
+            icon: None,
             project_id: ProjectId::new("proj_acme"),
             name: "Acme".to_owned(),
             bots: Vec::new(),

@@ -62,6 +62,7 @@ fn is_untrusted(err: &DesktopError) -> bool {
 
 fn project_manifest(id: &str, name: &str) -> ProjectManifest {
     ProjectManifest {
+        icon: None,
         project_id: ProjectId::new(id),
         name: name.to_owned(),
         bots: Vec::new(),

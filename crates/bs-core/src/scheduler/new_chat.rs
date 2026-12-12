@@ -25,7 +25,7 @@ use super::{
 };
 use crate::error::Result;
 use bs_proto::{BotId, ProjectId, SessionId, SessionKind};
-use bs_storage::{NewSessionEvent, SessionRecord, StorageDb};
+use bs_storage::{DirectChatScope, NewSessionEvent, SessionRecord, StorageDb};
 use std::sync::Arc;
 
 /// Session event role of the first event of a session that an older build's `/new` started.
@@ -61,6 +61,8 @@ pub struct NewDirectChat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectChatSummary {
     pub session_id: SessionId,
+    /// The Project the chat belongs to; `None` for a chat outside any Project.
+    pub project_id: Option<ProjectId>,
     /// The first user message, shortened to one line; [`NEW_CHAT_TITLE`] until there is one.
     pub title: String,
     pub created_at_ms: i64,
@@ -89,20 +91,21 @@ pub fn direct_chat_title(first_user_text: Option<&str>) -> String {
     }
 }
 
-/// The direct chats of `bot_id` in exactly `project_id`, newest activity first.
+/// The direct chats of `bot_id` in `scope`, newest activity first.
 pub(super) async fn list_direct_chats(
     db: &StorageDb,
-    project_id: Option<&ProjectId>,
+    scope: DirectChatScope<'_>,
     bot_id: &BotId,
 ) -> Result<Vec<DirectChatSummary>> {
     Ok(db
         .sessions()
-        .list_direct_chats(project_id, bot_id)
+        .list_direct_chats(scope, bot_id)
         .await?
         .into_iter()
         .map(|chat| DirectChatSummary {
             title: direct_chat_title(chat.first_user_text.as_deref()),
             session_id: chat.record.session_id,
+            project_id: chat.record.project_id,
             created_at_ms: chat.record.created_at_ms,
             updated_at_ms: chat.record.updated_at_ms,
         })
@@ -117,7 +120,7 @@ pub(super) async fn latest_direct_chat(
 ) -> Result<Option<SessionRecord>> {
     Ok(db
         .sessions()
-        .list_direct_chats(project_id, bot_id)
+        .list_direct_chats(DirectChatScope::Project(project_id), bot_id)
         .await?
         .into_iter()
         .next()
@@ -199,14 +202,14 @@ pub(super) async fn queue_callback_in(
 }
 
 impl SessionScheduler {
-    /// The direct chats of `bot_id` in exactly `project_id` (`None`: outside any Project),
+    /// The direct chats of `bot_id` in `scope` (one Project, no Project, or every Project),
     /// newest activity first, with their titles. Group chat sessions are not listed.
     pub async fn list_direct_chats(
         &self,
-        project_id: Option<&ProjectId>,
+        scope: DirectChatScope<'_>,
         bot_id: &BotId,
     ) -> Result<Vec<DirectChatSummary>> {
-        list_direct_chats(&self.db, project_id, bot_id).await
+        list_direct_chats(&self.db, scope, bot_id).await
     }
 
     /// The direct chat of `bot_id` in `project_id` that was used last: the one a chat pane
@@ -234,7 +237,7 @@ impl SessionScheduler {
         for chat in self
             .db
             .sessions()
-            .list_direct_chats(project_id.as_ref(), &bot_id)
+            .list_direct_chats(DirectChatScope::Project(project_id.as_ref()), &bot_id)
             .await?
         {
             // A chat with a user message is not blank; skip the other queries.

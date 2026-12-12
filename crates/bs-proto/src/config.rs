@@ -22,6 +22,10 @@ pub struct ProjectManifest {
     pub project_id: ProjectId,
     /// Human-readable project display name.
     pub name: String,
+    /// The Lucide icon (<https://lucide.dev>) shown next to the Project's name, as a
+    /// kebab-case name such as `rocket` or `building-2`. `None` shows the Project's initial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Global Bots attached to this Project. Bots are independent of Projects: one Bot can be
     /// attached to many Projects, and a session of a Bot in a Project needs the Bot listed
     /// here. Kept before `context` so TOML writes the plain array before `[[context]]` tables.

@@ -5,88 +5,116 @@ import {
   BotRoster,
   ChatPane,
   Icon,
-  NodeProjectSwitcher,
+  ProjectDetails,
+  ProjectList,
+  botWorksInProject,
   useDrawer,
   useSkinClient,
   useWorld,
   type BotId,
   type IconName,
-  type NodeId,
   type ProjectId,
   type SessionId,
+  type WorldBot,
+  type WorldStore,
 } from "@bot-swarm/skin-sdk";
 
-/** The chat the user opened: a direct chat session of a Bot in a Project. */
-interface OpenChat {
-  projectId?: ProjectId;
-  botId: BotId;
-  sessionId: SessionId;
+/** What the center shows: a Project's group chat, or a direct chat of a Bot in a Project. */
+type View =
+  | { kind: "group"; projectId: ProjectId }
+  | {
+      kind: "dm";
+      botId: BotId;
+      /** The chat's Project; `null` for a chat outside any Project. */
+      projectId: ProjectId | null;
+      /** The chat; without it the pane shows the Bot's most recent chat in the Project. */
+      sessionId?: SessionId;
+    };
+
+/** The first Project a Bot works in, from the ones the sidebar lists. */
+function homeProject(world: WorldStore, bot: WorldBot): ProjectId | null {
+  return world.getProjects().find((p) => botWorksInProject(bot, p.id))?.id ?? null;
+}
+
+/**
+ * The view the user picked while its Project and Bot still exist; else the first Bot (of the
+ * focused Project) in its Project, else the group chat of the focused or first Project.
+ */
+function currentView(
+  world: WorldStore,
+  picked: View | undefined,
+  focusId: ProjectId | undefined,
+): View | undefined {
+  const projectIds = new Set(world.getProjects().map((p) => p.id));
+  if (picked?.kind === "group" && projectIds.has(picked.projectId)) return picked;
+  if (
+    picked?.kind === "dm" &&
+    world.getBots().some((b) => b.id === picked.botId) &&
+    (picked.projectId === null || projectIds.has(picked.projectId))
+  ) {
+    return picked;
+  }
+  const bot = world.getBots(focusId).at(0);
+  if (bot) return { kind: "dm", botId: bot.id, projectId: focusId ?? homeProject(world, bot) };
+  const projectId = focusId ?? world.getProjects().at(0)?.id;
+  return projectId ? { kind: "group", projectId } : undefined;
 }
 
 /**
  * The default skin: a native split view built only from Skin SDK components. Left: Projects
- * and Bots. Center: the conversation. Right: the background Tasks, shown when there are any.
+ * and Bots with their chats. Center: the conversation. Right: the Project of the open chat and
+ * the background Tasks.
  */
 export function ClassicDashboard(): ReactNode {
   const world = useWorld();
   const client = useSkinClient();
   const drawer = useDrawer();
-  const [nodeId, setNodeId] = useState<NodeId>();
-  const [pickedProjectId, setPickedProjectId] = useState<ProjectId>();
-  const [pickedBotId, setPickedBotId] = useState<BotId>();
-  const [groupChat, setGroupChat] = useState(false);
-  const [openChat, setOpenChat] = useState<OpenChat>();
-  // null: the Tasks rail opens by itself when there are Tasks.
-  const [tasksPinnedOpen, setTasksPinnedOpen] = useState<boolean | null>(null);
+  const [picked, setPicked] = useState<View>();
+  const [focusPick, setFocusPick] = useState<ProjectId>();
+  // null: the side panel shows itself when there is a Project or a Task to show.
+  const [panelPinnedOpen, setPanelPinnedOpen] = useState<boolean | null>(null);
 
-  // The user's picks while they still exist in the World; otherwise the first Project and Bot.
-  const projects = world.getProjects(nodeId);
-  const projectId =
-    projects.find((project) => project.id === pickedProjectId)?.id ?? projects.at(0)?.id;
-  const bots = world.getBots(projectId);
-  const botId = bots.find((bot) => bot.id === pickedBotId)?.id ?? bots.at(0)?.id;
+  const focusId = world.getProjects().some((p) => p.id === focusPick) ? focusPick : undefined;
+  const view = currentView(world, picked, focusId);
+  const projectId = view?.projectId ?? undefined;
+  const dm = view?.kind === "dm" ? view : undefined;
 
-  // The open chat of the Bot, when the user (or the pane) named one; else the pane shows the
-  // Bot's most recent chat.
-  const sessionId =
-    openChat && openChat.botId === botId && openChat.projectId === projectId
-      ? openChat.sessionId
-      : undefined;
+  const openChat = (botId: BotId, sessionId: SessionId | undefined, chatProject: ProjectId | null): void =>
+    setPicked({ kind: "dm", botId, projectId: chatProject, sessionId });
+  const openGroup = (id: ProjectId): void => setPicked({ kind: "group", projectId: id });
 
-  /** Opens a chat of Bot `id`: `chatId`, or the one the pane shows for it. */
-  const openBotChat = (id: BotId, chatId?: SessionId): void => {
-    setPickedBotId(id);
-    setGroupChat(false);
-    setOpenChat(chatId ? { projectId, botId: id, sessionId: chatId } : undefined);
-  };
-
-  // Global shortcuts: ⌘0 opens the Project group chat, ⌘1..⌘9 open Bots by roster position.
+  // Global shortcuts: ⌘0 opens the group chat of the open Project, ⌘1..⌘9 open Bots by roster
+  // position (their most recent chat in the open or focused Project, else in their own).
   const onKeyDown = useEffectEvent((ev: KeyboardEvent): void => {
     if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
     if (ev.key === "0") {
+      const id = projectId ?? focusId ?? world.getProjects().at(0)?.id;
+      if (!id) return;
       ev.preventDefault();
-      setGroupChat(true);
+      openGroup(id);
       return;
     }
     const index = Number(ev.key) - 1;
-    const bot = index >= 0 && index < 9 ? world.getBots(projectId).at(index) : undefined;
-    if (bot) {
-      ev.preventDefault();
-      openBotChat(bot.id);
-    }
+    const bot = index >= 0 && index < 9 ? world.getBots(focusId).at(index) : undefined;
+    if (!bot) return;
+    ev.preventDefault();
+    const inProject = [focusId, projectId].find((id) => id && botWorksInProject(bot, id));
+    openChat(bot.id, undefined, inProject ?? homeProject(world, bot));
   });
   useEffect(() => {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const tasksBotId = groupChat ? undefined : botId;
+  const tasksBotId = dm?.botId;
   const taskCount = world
     .getSessions({ projectId, botId: tasksBotId })
     .filter((session) => session.kind !== "chat").length;
-  const tasksOpen = tasksPinnedOpen ?? taskCount > 0;
+  const panelOpen = panelPinnedOpen ?? (projectId !== undefined || taskCount > 0);
+  const panelLabel = panelOpen ? "Hide side panel" : "Show side panel";
   const inspectSession = (sessionId: string): void =>
     drawer.open({ kind: "session_inspector", sessionId });
+  const openContext = (id: ProjectId): void => drawer.open({ kind: "context_manager", projectId: id });
 
   const footerActions: Array<{
     label: string;
@@ -112,8 +140,7 @@ export function ClassicDashboard(): ReactNode {
       label: "Context",
       action: "open-context",
       icon: "folder-plus",
-      onClick: () =>
-        drawer.open({ kind: "context_manager", projectId: projectId ?? "proj_workspace" }),
+      onClick: () => openContext(projectId ?? "proj_workspace"),
     },
     {
       label: "Extensions",
@@ -128,23 +155,19 @@ export function ClassicDashboard(): ReactNode {
     <div className="dash-shell">
       <aside className="dash-sidebar">
         <div className="dash-sidebar-scroll">
-          <NodeProjectSwitcher
-            selectedNodeId={nodeId}
-            selectedProjectId={projectId}
-            onSelectNode={setNodeId}
-            onSelectProject={setPickedProjectId}
-            onCreateProject={() =>
-              drawer.open({ kind: "project_create", onCreated: setPickedProjectId })
-            }
+          <ProjectList
+            selectedProjectId={view?.kind === "group" ? view.projectId : undefined}
+            focusedProjectId={focusId}
+            onSelectProject={openGroup}
+            onFocusProject={setFocusPick}
+            onOpenChat={(botId, chatProject, sessionId) => openChat(botId, sessionId, chatProject)}
+            onCreateProject={() => drawer.open({ kind: "project_create", onCreated: openGroup })}
           />
           <BotRoster
-            projectId={projectId}
-            selectedBotId={botId}
-            selectedSessionId={sessionId}
-            groupActive={groupChat}
-            onSelectBot={openBotChat}
-            onSelectChat={openBotChat}
-            onSelectGroup={() => setGroupChat(true)}
+            focusProjectId={focusId}
+            selectedBotId={dm?.botId}
+            selectedSessionId={dm?.sessionId}
+            onSelectChat={openChat}
             onEditBot={(id) => drawer.open({ kind: "bot_editor", botId: id })}
           />
         </div>
@@ -171,27 +194,32 @@ export function ClassicDashboard(): ReactNode {
           <button
             type="button"
             className="dash-pill-btn"
-            data-action="toggle-tasks-rail"
-            data-active={tasksOpen}
-            onClick={() => setTasksPinnedOpen(!tasksOpen)}
+            data-action="toggle-side-panel"
+            data-active={panelOpen}
+            title={panelLabel}
+            aria-label={panelLabel}
+            aria-pressed={panelOpen}
+            onClick={() => setPanelPinnedOpen(!panelOpen)}
           >
-            {taskCount > 0 ? `Tasks · ${taskCount}` : "Tasks"}
+            <Icon name="panel-right" className="dash-pill-icon" />
+            {taskCount > 0 && <span data-task-count={taskCount}>Tasks · {taskCount}</span>}
           </button>
         </div>
         <ChatPane
-          mode={groupChat ? "group" : "dm"}
+          mode={view?.kind === "group" ? "group" : "dm"}
           projectId={projectId}
-          botId={botId}
-          sessionId={groupChat ? undefined : sessionId}
+          botId={dm?.botId}
+          sessionId={dm?.sessionId}
           onSessionChange={(id) => {
-            if (botId) setOpenChat({ projectId, botId, sessionId: id });
+            if (dm) setPicked({ ...dm, sessionId: id });
           }}
-          onTaskSpawned={() => setTasksPinnedOpen(true)}
+          onTaskSpawned={() => setPanelPinnedOpen(true)}
           onInspectSession={inspectSession}
         />
       </main>
 
-      <aside className="dash-tasks-drawer" data-collapsed={!tasksOpen}>
+      <aside className="dash-side-panel" data-collapsed={!panelOpen}>
+        <ProjectDetails projectId={projectId} onManageContext={openContext} />
         <ActiveSessionsRail
           projectId={projectId}
           botId={tasksBotId}

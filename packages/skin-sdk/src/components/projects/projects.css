@@ -1,0 +1,181 @@
+.bs-projects {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-4);
+}
+.bs-projects .bs-section-head {
+  padding-top: var(--bs-space-2);
+}
+.bs-projects .bs-icon-btn {
+  appearance: none;
+  background: transparent;
+  color: var(--bs-text-muted);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  width: var(--bs-control-height-sm);
+  height: var(--bs-control-height-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--bs-font-size-xl);
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--bs-motion), color var(--bs-motion);
+}
+.bs-projects .bs-icon-btn:hover {
+  background: var(--bs-fill);
+  color: var(--bs-text);
+}
+.bs-proj-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-2);
+}
+.bs-proj-row {
+  font-size: var(--bs-font-size-base);
+  font-weight: 500;
+  /* Room for the icon button, which sits over the row's left edge. */
+  padding-left: calc(var(--bs-space-8) + 16px + var(--bs-space-8));
+}
+.bs-proj-name {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The Project's icon: a button of its own over the left edge of the row. */
+.bs-proj-icon-btn {
+  appearance: none;
+  position: absolute;
+  left: calc(var(--bs-space-8) - 3px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  cursor: pointer;
+  transition: background var(--bs-motion), color var(--bs-motion);
+}
+.bs-proj-icon-btn:hover,
+.bs-proj-icon-btn[aria-expanded="true"] {
+  background: var(--bs-fill-strong);
+  color: var(--bs-text);
+}
+.bs-proj-item[data-active="true"] .bs-proj-icon-btn {
+  color: var(--bs-text);
+}
+
+/* Hover controls: each button shows on its own, so the focus button can stay on alone. */
+.bs-proj-item .bs-row-actions {
+  opacity: 1;
+}
+.bs-proj-item .bs-row-action {
+  opacity: 0;
+  transition: opacity var(--bs-motion), color var(--bs-motion), background var(--bs-motion);
+}
+.bs-proj-item:hover .bs-row-action,
+.bs-proj-item:focus-within .bs-row-action,
+.bs-proj-item[data-popover-open="true"] .bs-row-action,
+.bs-proj-item .bs-focus-btn[aria-pressed="true"] {
+  opacity: 1;
+}
+@media (hover: none) {
+  .bs-proj-item .bs-row-action { opacity: 1; }
+}
+.bs-focus-btn[aria-pressed="true"] {
+  background: var(--bs-fill-strong);
+  border-color: var(--bs-border-strong);
+  color: var(--bs-text);
+}
+
+.bs-projects-empty {
+  padding: var(--bs-space-4) var(--bs-space-8);
+}
+.bs-new-proj {
+  display: flex;
+  gap: var(--bs-space-6);
+  padding: var(--bs-space-4) var(--bs-space-6) var(--bs-space-2);
+}
+
+/* ProjectDetails: the Project of the open chat, in a side panel. */
+.bs-proj-details {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-4);
+}
+.bs-proj-details-head {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-8);
+  padding: var(--bs-space-4) var(--bs-space-8) var(--bs-space-6);
+  min-width: 0;
+}
+.bs-proj-details-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--bs-radius-sm);
+  font-size: var(--bs-font-size-sm);
+}
+.bs-proj-details-icon .bs-proj-glyph-svg {
+  width: 18px;
+  height: 18px;
+}
+.bs-proj-details-name {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--bs-font-size-lg);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bs-proj-context {
+  list-style: none;
+  margin: 0;
+  padding: 0 var(--bs-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-2);
+}
+.bs-proj-context-item {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--bs-space-8);
+  padding: var(--bs-space-4);
+  min-width: 0;
+}
+.bs-proj-context-icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  color: var(--bs-text-muted);
+}
+.bs-proj-context-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.bs-proj-context-kind {
+  font-size: var(--bs-font-size-md);
+  color: var(--bs-text);
+}
+.bs-proj-context-detail {
+  font-family: var(--bs-font-mono);
+  font-size: var(--bs-font-size-sm);
+  color: var(--bs-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bs-proj-context-empty {
+  padding: var(--bs-space-2) var(--bs-space-8);
+}

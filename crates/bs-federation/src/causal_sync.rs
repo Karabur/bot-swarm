@@ -1222,6 +1222,7 @@ mod tests {
                 anchor_path: "/tmp/acme".to_owned(),
                 repo_path: None,
                 manifest: bs_proto::ProjectManifest {
+                    icon: None,
                     project_id: project_id.clone(),
                     name: "Acme".to_owned(),
                     bots: Vec::new(),

@@ -7,10 +7,10 @@ use bs_proto::{
 use bs_storage::{
     append_memory_entry, init_bot_workspace, load_bot_context, search_memory, AppPaths, BotRecord,
     ChangeRequestRecord, ChangeRequestStatus, ConfigFileKind, ConfigTrustVerifier, ConfigWatcher,
-    FencedWrite, GroupMessageRecord, NewAuditLog, NewSessionEvent, PackageSnapshotRecord,
-    PeerSyncCursorRecord, PluginKvRecord, ProjectPaths, ProjectRecord, SessionRecord, StorageDb,
-    StoredTrustStatus, TimerCursorRecord, TrustStatus, WorkflowLeaseAcquire, WorkflowRunRecord,
-    WorkflowRunUpdate, WorkflowStepRecord,
+    DirectChatScope, FencedWrite, GroupMessageRecord, NewAuditLog, NewSessionEvent,
+    PackageSnapshotRecord, PeerSyncCursorRecord, PluginKvRecord, ProjectPaths, ProjectRecord,
+    SessionRecord, StorageDb, StoredTrustStatus, TimerCursorRecord, TrustStatus,
+    WorkflowLeaseAcquire, WorkflowRunRecord, WorkflowRunUpdate, WorkflowStepRecord,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -19,6 +19,7 @@ use tempfile::TempDir;
 
 fn sample_project_manifest(id: &str, name: &str) -> ProjectManifest {
     ProjectManifest {
+        icon: None,
         project_id: ProjectId::new(id),
         name: name.to_owned(),
         bots: Vec::new(),
@@ -1750,17 +1751,95 @@ async fn list_direct_chats_lists_a_bots_chats_newest_first() -> Result<()> {
         db.sessions().append_session_event(&ev).await?;
     }
 
-    let chats = db.sessions().list_direct_chats(Some(&proj), &bot).await?;
+    let chats = db
+        .sessions()
+        .list_direct_chats(DirectChatScope::Project(Some(&proj)), &bot)
+        .await?;
     let ids: Vec<&str> = chats.iter().map(|c| c.record.session_id.as_str()).collect();
     assert_eq!(ids, vec!["sess_newer", "sess_older"]);
     assert_eq!(chats[0].first_user_text, None);
     assert_eq!(chats[1].first_user_text.as_deref(), Some("Fix the build"));
 
-    let outside = db.sessions().list_direct_chats(None, &bot).await?;
+    let outside = db
+        .sessions()
+        .list_direct_chats(DirectChatScope::Project(None), &bot)
+        .await?;
     let ids: Vec<&str> = outside
         .iter()
         .map(|c| c.record.session_id.as_str())
         .collect();
     assert_eq!(ids, vec!["sess_no_project"]);
+    Ok(())
+}
+
+/// `DirectChatScope::AnyProject` lists the Bot's direct chats in every Project and outside any
+/// Project, newest activity first; group chats, tasks and other Bots' chats stay out.
+#[tokio::test]
+async fn list_direct_chats_in_any_project_lists_every_projects_chats() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+    let bot = BotId::new("bot_a");
+    let proj_a = ProjectId::new("proj_a");
+    let proj_b = ProjectId::new("proj_b");
+    let session = |id: &str,
+                   kind: SessionKind,
+                   project: Option<&ProjectId>,
+                   bot: &str,
+                   updated_at_ms: i64| SessionRecord {
+        session_id: SessionId::new(id),
+        project_id: project.cloned(),
+        bot_id: Some(BotId::new(bot)),
+        kind,
+        channel_key: None,
+        origin_session_id: None,
+        title: "Chat".to_owned(),
+        state: SessionState::Completed,
+        worktree_path: None,
+        worktree_branch: None,
+        trigger_provenance: None,
+        created_at_ms: 10,
+        updated_at_ms,
+    };
+    for rec in [
+        session("sess_a", SessionKind::Chat, Some(&proj_a), "bot_a", 30),
+        session("sess_b", SessionKind::Chat, Some(&proj_b), "bot_a", 50),
+        session("sess_none", SessionKind::Chat, None, "bot_a", 40),
+        SessionRecord {
+            channel_key: Some("proj:proj_a:workspace".to_owned()),
+            ..session("sess_group", SessionKind::Chat, Some(&proj_a), "bot_a", 90)
+        },
+        session("sess_task", SessionKind::Task, Some(&proj_b), "bot_a", 80),
+        session(
+            "sess_other_bot",
+            SessionKind::Chat,
+            Some(&proj_a),
+            "bot_b",
+            70,
+        ),
+    ] {
+        db.sessions().upsert_session(&rec).await?;
+    }
+
+    let chats = db
+        .sessions()
+        .list_direct_chats(DirectChatScope::AnyProject, &bot)
+        .await?;
+    let listed: Vec<(&str, Option<&str>)> = chats
+        .iter()
+        .map(|c| {
+            (
+                c.record.session_id.as_str(),
+                c.record.project_id.as_ref().map(ProjectId::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            ("sess_b", Some("proj_b")),
+            ("sess_none", None),
+            ("sess_a", Some("proj_a")),
+        ]
+    );
     Ok(())
 }

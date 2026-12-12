@@ -2819,6 +2819,7 @@ async fn add_cloud_project(
     let project_id = ProjectId::new(id);
     let project_paths = bs_storage::ProjectPaths::for_cloud(&paths, &project_id)?;
     let manifest = bs_proto::ProjectManifest {
+        icon: None,
         project_id: project_id.clone(),
         name: id.to_owned(),
         bots,

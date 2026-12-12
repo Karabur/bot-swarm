@@ -94,6 +94,7 @@ async fn setup() -> Result<Env> {
     let project_dir = tmp.path().join("repo").join(".bot-swarm");
     std::fs::create_dir_all(&project_dir)?;
     let manifest = ProjectManifest {
+        icon: None,
         project_id: project_id.clone(),
         name: "Watched Project".to_owned(),
         bots: Vec::new(),

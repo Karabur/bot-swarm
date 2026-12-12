@@ -125,7 +125,7 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   ],
   chat_attachment_get: [{ session_id: "sess_1", attachment_id: "att_01jz0000000000000000000000" }],
   chat_history: [{ bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", limit: 50 }],
-  chat_list: [{ bot_id: "bot_main", project_id: "proj_a" }],
+  chat_list: [{ bot_id: "bot_main", project_id: "proj_a", all_projects: true }],
   chat_commands_list: [
     { bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", context: "direct" },
   ],
@@ -186,6 +186,7 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   ],
   project_read_manifest: [{ project_id: "proj_a" }],
   project_attach_bot: [{ project_id: "proj_a", bot_id: "bot_main" }],
+  project_set_icon: [{ project_id: "proj_a", icon: "rocket" }],
   project_detach_bot: [{ project_id: "proj_a", bot_id: "bot_main" }],
   bot_list_all: [],
   plugin_get_settings: [{ plugin_id: "p" }],
@@ -479,6 +480,7 @@ const RESULT_SPECS: Record<
     many: true,
     spec: {
       session_id: "required",
+      project_id: "optional",
       title: "required",
       created_at_ms: "required",
       updated_at_ms: "required",
@@ -583,6 +585,15 @@ const RESULT_SPECS: Record<
       pending_reason: "optional",
     } satisfies Spec<ProjectSaveResult>,
   },
+  project_set_icon: {
+    spec: {
+      project_id: "required",
+      project_toml_path: "required",
+      sha256: "required",
+      pending_config_trust: "required",
+      pending_reason: "optional",
+    } satisfies Spec<ProjectSaveResult>,
+  },
   project_detach_bot: {
     spec: {
       project_id: "required",
@@ -618,6 +629,7 @@ const RESULT_SPECS: Record<
         spec: {
           project_id: "required",
           name: "required",
+          icon: "optional",
           bots: "optional",
           context: "required",
         } satisfies Spec<ProjectManifest>,

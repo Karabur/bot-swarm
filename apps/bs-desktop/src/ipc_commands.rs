@@ -35,8 +35,8 @@ use bs_runtime::{ProviderId, ProviderStatus, SignInMethod, StepSink};
 use bs_sandbox::{MergeOutcome, TaskWorktree, WorktreeSummary};
 use bs_storage::{
     init_bot_workspace, load_bot_context, AppPaths, AuditLogQuery, BotRecord, ChangeRequestStatus,
-    ConfigTrustVerifier, NewAuditLog, PluginKvRecord, ProjectPaths, ProjectRecord, SessionRecord,
-    StoredTrustStatus, TrustStatus,
+    ConfigTrustVerifier, DirectChatScope, NewAuditLog, PluginKvRecord, ProjectPaths, ProjectRecord,
+    SessionRecord, StoredTrustStatus, TrustStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -220,6 +220,8 @@ pub struct ChatHistoryResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatListItem {
     pub session_id: SessionId,
+    /// The Project the chat belongs to; `None` for a chat outside any Project.
+    pub project_id: Option<ProjectId>,
     /// The first user message, shortened to one line; `New chat` until there is one.
     pub title: String,
     pub created_at_ms: i64,
@@ -998,26 +1000,34 @@ pub async fn chat_history_impl(
     })
 }
 
-/// The direct chats of `bot_id` in exactly `project_id` (`None`: outside any Project), newest
-/// activity first. The sidebar lists them under the Bot; `chat_history` and
+/// The direct chats of `bot_id`, newest activity first: in exactly `project_id` (`None`:
+/// outside any Project), or, with `all_projects`, in every Project and outside any Project
+/// (`project_id` is ignored then). The sidebar lists them under the Bot; `chat_history` and
 /// `chat_send_message` take a chat's `session_id`.
 pub async fn chat_list_impl(
     state: &DesktopHostState,
     bot_id: String,
     project_id: Option<String>,
+    all_projects: Option<bool>,
 ) -> Result<Vec<ChatListItem>> {
     let bot = bot_id.parse::<BotId>()?;
     let project = project_id
         .as_deref()
         .map(str::parse::<ProjectId>)
         .transpose()?;
+    let scope = if all_projects.unwrap_or(false) {
+        DirectChatScope::AnyProject
+    } else {
+        DirectChatScope::Project(project.as_ref())
+    };
     Ok(state
         .scheduler
-        .list_direct_chats(project.as_ref(), &bot)
+        .list_direct_chats(scope, &bot)
         .await?
         .into_iter()
         .map(|chat| ChatListItem {
             session_id: chat.session_id,
+            project_id: chat.project_id,
             title: chat.title,
             created_at_ms: chat.created_at_ms,
             updated_at_ms: chat.updated_at_ms,
@@ -1919,6 +1929,7 @@ pub async fn project_save_manifest_as(
         node_id: state.world_hub.local_node_id().clone(),
         anchor_path: Some(anchor_path),
         pending_config_trust: !trusted,
+        icon: manifest.icon,
     });
 
     Ok(ProjectSaveResponse {
@@ -1990,6 +2001,52 @@ pub async fn project_set_bot_attached_as(
         manifest.bots.retain(|b| b != bot_id);
     }
     project_save_manifest_as(state, caller, view.repo_path, manifest).await
+}
+
+/// Sets the Lucide icon of a Project (`project.toml` `icon`) on behalf of `caller`, with the
+/// same trust rules as [`project_save_manifest_as`]. `None` or a blank name clears it, and the
+/// Project shows its initial again. A name is 1 to 64 characters of `a-z`, `0-9` and `-`, and
+/// does not start or end with `-`. Refused while the Project's `project.toml` waits for
+/// approval, so the unreviewed file is never trusted along the way.
+pub async fn project_set_icon_as(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    project_id: &ProjectId,
+    icon: Option<String>,
+) -> Result<ProjectSaveResponse> {
+    let icon = icon
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    if let Some(name) = &icon {
+        if !is_valid_icon_name(name) {
+            return Err(DesktopError::InvalidArgument(format!(
+                "invalid icon name `{name}`: use 1 to 64 characters of a-z, 0-9 and `-`, not \
+                 starting or ending with `-`"
+            )));
+        }
+    }
+    let view = project_read_manifest_impl(state, project_id.as_str().to_owned())
+        .await?
+        .ok_or_else(|| DesktopError::NotFound(format!("project `{project_id}`")))?;
+    if view.pending_config_trust {
+        return Err(DesktopError::InvalidArgument(format!(
+            "project `{project_id}` has a project.toml that waits for your approval. Approve or \
+             reject it first, then change its icon."
+        )));
+    }
+    let mut manifest = view.manifest;
+    manifest.icon = icon;
+    project_save_manifest_as(state, caller, view.repo_path, manifest).await
+}
+
+/// A Lucide icon name as `project.toml` stores it: kebab-case, `a-z`, `0-9` and `-`.
+fn is_valid_icon_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// The manifest of a `project_save_manifest` call. An editor that does not know `bots` (it
@@ -2313,6 +2370,7 @@ pub async fn config_trust_resolve_impl(
                 node_id: state.world_hub.local_node_id().clone(),
                 anchor_path: Some(rec.anchor_path),
                 pending_config_trust: false,
+                icon: manifest.icon,
             });
             Ok(ConfigTrustResolution {
                 kind: ConfigTrustKind::Project,
@@ -3180,14 +3238,15 @@ pub async fn chat_history(
     chat_history_impl(state.inner(), bot_id, project_id, session_id, limit).await
 }
 
-/// The direct chats of a Bot in a Project; see [`chat_list_impl`].
+/// The direct chats of a Bot in a Project, or in all of them; see [`chat_list_impl`].
 #[tauri::command(rename_all = "snake_case")]
 pub async fn chat_list(
     state: State<'_, DesktopHostState>,
     bot_id: String,
     project_id: Option<String>,
+    all_projects: Option<bool>,
 ) -> Result<Vec<ChatListItem>> {
-    chat_list_impl(state.inner(), bot_id, project_id).await
+    chat_list_impl(state.inner(), bot_id, project_id, all_projects).await
 }
 
 /// Stored messages of a group chat channel; see [`group_chat_history_impl`].
@@ -3428,6 +3487,24 @@ pub async fn project_detach_bot(
     bot_id: String,
 ) -> Result<ProjectSaveResponse> {
     project_set_bot_attached(window, state, project_id, bot_id, false).await
+}
+
+/// Sets or clears the Lucide icon of a Project; see [`project_set_icon_as`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn project_set_icon(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    project_id: String,
+    icon: Option<String>,
+) -> Result<ProjectSaveResponse> {
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    project_set_icon_as(
+        state.inner(),
+        &caller,
+        &project_id.parse::<ProjectId>()?,
+        icon,
+    )
+    .await
 }
 
 async fn project_set_bot_attached(

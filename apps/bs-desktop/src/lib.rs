@@ -286,6 +286,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::project_save_manifest,
             ipc_commands::project_attach_bot,
             ipc_commands::project_detach_bot,
+            ipc_commands::project_set_icon,
             ipc_commands::bot_list_all,
             ipc_commands::plugin_get_settings,
             ipc_commands::plugin_save_settings,

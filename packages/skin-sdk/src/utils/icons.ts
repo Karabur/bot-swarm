@@ -1,18 +1,27 @@
-import {
-  ArrowRight,
-  ArrowUp,
-  ArrowUpRight,
-  Blocks,
-  Brain,
-  Check,
-  FolderPlus,
-  Pencil,
-  Plug,
-  Plus,
-  Settings,
-  X,
-  Zap,
-} from "lucide";
+/// <reference path="./lucide-icon-modules.d.ts" />
+// One module per icon, not the `lucide` index: the index re-exports every icon, and the SDK
+// build would then load all of them at start (see `lucide-catalog.ts`).
+import ArrowRight from "lucide/dist/esm/icons/arrow-right.mjs";
+import ArrowUp from "lucide/dist/esm/icons/arrow-up.mjs";
+import ArrowUpRight from "lucide/dist/esm/icons/arrow-up-right.mjs";
+import Blocks from "lucide/dist/esm/icons/blocks.mjs";
+import Brain from "lucide/dist/esm/icons/brain.mjs";
+import Check from "lucide/dist/esm/icons/check.mjs";
+import Cloud from "lucide/dist/esm/icons/cloud.mjs";
+import Focus from "lucide/dist/esm/icons/focus.mjs";
+import Folder from "lucide/dist/esm/icons/folder.mjs";
+import FolderPlus from "lucide/dist/esm/icons/folder-plus.mjs";
+import HardDrive from "lucide/dist/esm/icons/hard-drive.mjs";
+import ListTodo from "lucide/dist/esm/icons/list-todo.mjs";
+import MessageSquarePlus from "lucide/dist/esm/icons/message-square-plus.mjs";
+import PanelRight from "lucide/dist/esm/icons/panel-right.mjs";
+import Pencil from "lucide/dist/esm/icons/pencil.mjs";
+import Plug from "lucide/dist/esm/icons/plug.mjs";
+import Plus from "lucide/dist/esm/icons/plus.mjs";
+import Server from "lucide/dist/esm/icons/server.mjs";
+import Settings from "lucide/dist/esm/icons/settings.mjs";
+import X from "lucide/dist/esm/icons/x.mjs";
+import Zap from "lucide/dist/esm/icons/zap.mjs";
 
 /** The children of one icon: `[tag, attributes]` pairs on a 24 px grid. */
 export type IconNode = ReadonlyArray<
@@ -21,25 +30,36 @@ export type IconNode = ReadonlyArray<
 
 /**
  * The Lucide icons (https://lucide.dev, ISC license) the SDK and the bundled skins use.
- * Only the icons listed here go into the bundle. Add an icon here before you use it.
+ * Only the icons listed here go into the bundle. Add an icon here before you use it. For an
+ * icon the user picks from the whole set, see `lucide-catalog.ts`.
  */
-export const ICONS = {
+const ICON_NODES = {
   "arrow-right": ArrowRight,
   "arrow-up": ArrowUp,
   "arrow-up-right": ArrowUpRight,
   blocks: Blocks,
   brain: Brain,
   check: Check,
+  cloud: Cloud,
+  focus: Focus,
+  folder: Folder,
   "folder-plus": FolderPlus,
+  "hard-drive": HardDrive,
+  "list-todo": ListTodo,
+  "message-square-plus": MessageSquarePlus,
+  "panel-right": PanelRight,
   pencil: Pencil,
   plug: Plug,
   plus: Plus,
+  server: Server,
   settings: Settings,
   x: X,
   zap: Zap,
-} as const satisfies Record<string, IconNode>;
+} satisfies Record<string, IconNode>;
 
-export type IconName = keyof typeof ICONS;
+export type IconName = keyof typeof ICON_NODES;
+
+export const ICONS: Readonly<Record<IconName, IconNode>> = ICON_NODES;
 
 /**
  * Provider logos, one color each (from LobeHub Icons, https://lobehub.com/icons, MIT

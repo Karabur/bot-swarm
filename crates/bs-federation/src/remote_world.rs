@@ -403,6 +403,7 @@ mod tests {
                     node_id: node_a.clone(),
                     anchor_path: None,
                     pending_config_trust: false,
+                    icon: None,
                 }],
                 bots: vec![WorldBot {
                     id: BotId::new("bot_main"),
@@ -441,6 +442,7 @@ mod tests {
                     node_id: node_b.clone(),
                     anchor_path: None,
                     pending_config_trust: false,
+                    icon: None,
                 }],
                 bots: vec![WorldBot {
                     id: BotId::new("bot_gpu"),

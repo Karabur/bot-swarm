@@ -54,6 +54,15 @@ pub struct DirectChatRecord {
     pub first_user_text: Option<String>,
 }
 
+/// Which direct chats of a Bot [`SessionsRepo::list_direct_chats`] lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectChatScope<'a> {
+    /// The chats in exactly this Project; `None`: the chats outside any Project.
+    Project(Option<&'a ProjectId>),
+    /// The chats in every Project and outside any Project.
+    AnyProject,
+}
+
 /// Persisted row in the `pending_chat_turns` table: a chat turn queued on a session's FIFO
 /// that has not finished yet.
 #[derive(Debug, Clone, PartialEq)]
@@ -200,16 +209,20 @@ impl SessionsRepo {
             .await
     }
 
-    /// The direct chats of `bot_id` in exactly `project_id` (`None`: the chats outside any
-    /// Project): `chat` sessions without a group channel key, newest activity first
-    /// (`updated_at_ms`, then `created_at_ms`, then id). Each comes with the text of its first
-    /// user message that has text, for the chat's title.
+    /// The direct chats of `bot_id` in `scope`: `chat` sessions without a group channel key,
+    /// newest activity first (`updated_at_ms`, then `created_at_ms`, then id). Each comes with
+    /// the text of its first user message that has text, for the chat's title.
     pub async fn list_direct_chats(
         &self,
-        project_id: Option<&ProjectId>,
+        scope: DirectChatScope<'_>,
         bot_id: &BotId,
     ) -> Result<Vec<DirectChatRecord>> {
-        let proj = project_id.map(|p| p.as_str().to_owned());
+        let (any_project, proj) = match scope {
+            DirectChatScope::Project(project_id) => {
+                (false, project_id.map(|p| p.as_str().to_owned()))
+            }
+            DirectChatScope::AnyProject => (true, None),
+        };
         let bot = bot_id.as_str().to_owned();
         self.db
             .read(move |conn| {
@@ -230,10 +243,10 @@ impl SessionsRepo {
                      WHERE s.kind = 'chat'
                        AND s.channel_key IS NULL
                        AND s.bot_id = ?2
-                       AND s.project_id IS ?1
+                       AND (?3 OR s.project_id IS ?1)
                      ORDER BY s.updated_at_ms DESC, s.created_at_ms DESC, s.session_id DESC",
                 )?;
-                let rows = stmt.query_map(params![proj, bot], |row| {
+                let rows = stmt.query_map(params![proj, bot, any_project], |row| {
                     Ok((
                         RawSessionRow::from_row(row)?,
                         row.get::<_, Option<String>>(13)?,

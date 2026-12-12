@@ -239,6 +239,7 @@ async fn e2e_unblocked_chat_spawns_parallel_worktree_tasks_and_merges() -> Resul
         project_id: project_id.clone(),
         name: "Acme Billing".to_owned(),
         manifest: ProjectManifest {
+            icon: None,
             project_id: project_id.clone(),
             name: "Acme Billing".to_owned(),
             bots: Vec::new(),

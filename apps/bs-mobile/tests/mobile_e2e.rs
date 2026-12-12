@@ -114,6 +114,7 @@ async fn t9_1_pairing_pin_persistence_mtls_ws_reconnect_and_rogue_rejection() ->
         node_id: node_id.clone(),
         anchor_path: Some(proj_root.display().to_string()),
         pending_config_trust: false,
+        icon: None,
     });
 
     // 1. First mobile client instance pairs and writes paired_nodes.json + admin seed.
@@ -260,6 +261,7 @@ async fn t9_1_pairing_pin_persistence_mtls_ws_reconnect_and_rogue_rejection() ->
             anchor_path: proj_root.display().to_string(),
             repo_path: None,
             manifest: bs_proto::ProjectManifest {
+                icon: None,
                 project_id: proj_id.clone(),
                 name: "Acme".to_owned(),
                 bots: Vec::new(),

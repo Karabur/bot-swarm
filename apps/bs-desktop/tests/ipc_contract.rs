@@ -393,12 +393,14 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
         wire(vec![
             ChatListItem {
                 session_id: SessionId::new("sess_new_1"),
+                project_id: None,
                 title: "New chat".to_owned(),
                 created_at_ms: 3,
                 updated_at_ms: 3,
             },
             ChatListItem {
                 session_id: sid(),
+                project_id: Some(ProjectId::new("proj_contract")),
                 title: "Plan the release".to_owned(),
                 created_at_ms: 1,
                 updated_at_ms: 2,
@@ -564,6 +566,7 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
     };
     r.insert("project_attach_bot", wire(attach_response(false))?);
     r.insert("project_detach_bot", wire(attach_response(false))?);
+    r.insert("project_set_icon", wire(attach_response(false))?);
     r.insert(
         "bot_list_all",
         wire(vec![BotListItem {

@@ -9,54 +9,67 @@ import {
   BotRoster,
   ChatPane,
   Icon,
-  NodeProjectSwitcher,
+  ProjectDetails,
+  ProjectList,
+  botWorksInProject,
   useDrawer,
   useSkinClient,
   useWorld
 } from "skin://sdk/index.js";
 import { jsx, jsxs } from "skin://sdk/jsx-runtime.js";
+function homeProject(world, bot) {
+  return world.getProjects().find((p) => botWorksInProject(bot, p.id))?.id ?? null;
+}
+function currentView(world, picked, focusId) {
+  const projectIds = new Set(world.getProjects().map((p) => p.id));
+  if (picked?.kind === "group" && projectIds.has(picked.projectId)) return picked;
+  if (picked?.kind === "dm" && world.getBots().some((b) => b.id === picked.botId) && (picked.projectId === null || projectIds.has(picked.projectId))) {
+    return picked;
+  }
+  const bot = world.getBots(focusId).at(0);
+  if (bot) return { kind: "dm", botId: bot.id, projectId: focusId ?? homeProject(world, bot) };
+  const projectId = focusId ?? world.getProjects().at(0)?.id;
+  return projectId ? { kind: "group", projectId } : void 0;
+}
 function ClassicDashboard() {
   const world = useWorld();
   const client = useSkinClient();
   const drawer = useDrawer();
-  const [nodeId, setNodeId] = useState();
-  const [pickedProjectId, setPickedProjectId] = useState();
-  const [pickedBotId, setPickedBotId] = useState();
-  const [groupChat, setGroupChat] = useState(false);
-  const [openChat, setOpenChat] = useState();
-  const [tasksPinnedOpen, setTasksPinnedOpen] = useState(null);
-  const projects = world.getProjects(nodeId);
-  const projectId = projects.find((project) => project.id === pickedProjectId)?.id ?? projects.at(0)?.id;
-  const bots = world.getBots(projectId);
-  const botId = bots.find((bot) => bot.id === pickedBotId)?.id ?? bots.at(0)?.id;
-  const sessionId = openChat && openChat.botId === botId && openChat.projectId === projectId ? openChat.sessionId : void 0;
-  const openBotChat = (id, chatId) => {
-    setPickedBotId(id);
-    setGroupChat(false);
-    setOpenChat(chatId ? { projectId, botId: id, sessionId: chatId } : void 0);
-  };
+  const [picked, setPicked] = useState();
+  const [focusPick, setFocusPick] = useState();
+  const [panelPinnedOpen, setPanelPinnedOpen] = useState(null);
+  const focusId = world.getProjects().some((p) => p.id === focusPick) ? focusPick : void 0;
+  const view = currentView(world, picked, focusId);
+  const projectId = view?.projectId ?? void 0;
+  const dm = view?.kind === "dm" ? view : void 0;
+  const openChat = (botId, sessionId, chatProject) => setPicked({ kind: "dm", botId, projectId: chatProject, sessionId });
+  const openGroup = (id) => setPicked({ kind: "group", projectId: id });
   const onKeyDown = useEffectEvent((ev) => {
     if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
     if (ev.key === "0") {
+      const id = projectId ?? focusId ?? world.getProjects().at(0)?.id;
+      if (!id) return;
       ev.preventDefault();
-      setGroupChat(true);
+      openGroup(id);
       return;
     }
     const index = Number(ev.key) - 1;
-    const bot = index >= 0 && index < 9 ? world.getBots(projectId).at(index) : void 0;
-    if (bot) {
-      ev.preventDefault();
-      openBotChat(bot.id);
-    }
+    const bot = index >= 0 && index < 9 ? world.getBots(focusId).at(index) : void 0;
+    if (!bot) return;
+    ev.preventDefault();
+    const inProject = [focusId, projectId].find((id) => id && botWorksInProject(bot, id));
+    openChat(bot.id, void 0, inProject ?? homeProject(world, bot));
   });
   useEffect(() => {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
-  const tasksBotId = groupChat ? void 0 : botId;
+  const tasksBotId = dm?.botId;
   const taskCount = world.getSessions({ projectId, botId: tasksBotId }).filter((session) => session.kind !== "chat").length;
-  const tasksOpen = tasksPinnedOpen ?? taskCount > 0;
-  const inspectSession = (sessionId2) => drawer.open({ kind: "session_inspector", sessionId: sessionId2 });
+  const panelOpen = panelPinnedOpen ?? (projectId !== void 0 || taskCount > 0);
+  const panelLabel = panelOpen ? "Hide side panel" : "Show side panel";
+  const inspectSession = (sessionId) => drawer.open({ kind: "session_inspector", sessionId });
+  const openContext = (id) => drawer.open({ kind: "context_manager", projectId: id });
   const footerActions = [
     {
       label: "Settings",
@@ -75,7 +88,7 @@ function ClassicDashboard() {
       label: "Context",
       action: "open-context",
       icon: "folder-plus",
-      onClick: () => drawer.open({ kind: "context_manager", projectId: projectId ?? "proj_workspace" })
+      onClick: () => openContext(projectId ?? "proj_workspace")
     },
     {
       label: "Extensions",
@@ -89,25 +102,23 @@ function ClassicDashboard() {
     /* @__PURE__ */ jsxs("aside", { className: "dash-sidebar", children: [
       /* @__PURE__ */ jsxs("div", { className: "dash-sidebar-scroll", children: [
         /* @__PURE__ */ jsx(
-          NodeProjectSwitcher,
+          ProjectList,
           {
-            selectedNodeId: nodeId,
-            selectedProjectId: projectId,
-            onSelectNode: setNodeId,
-            onSelectProject: setPickedProjectId,
-            onCreateProject: () => drawer.open({ kind: "project_create", onCreated: setPickedProjectId })
+            selectedProjectId: view?.kind === "group" ? view.projectId : void 0,
+            focusedProjectId: focusId,
+            onSelectProject: openGroup,
+            onFocusProject: setFocusPick,
+            onOpenChat: (botId, chatProject, sessionId) => openChat(botId, sessionId, chatProject),
+            onCreateProject: () => drawer.open({ kind: "project_create", onCreated: openGroup })
           }
         ),
         /* @__PURE__ */ jsx(
           BotRoster,
           {
-            projectId,
-            selectedBotId: botId,
-            selectedSessionId: sessionId,
-            groupActive: groupChat,
-            onSelectBot: openBotChat,
-            onSelectChat: openBotChat,
-            onSelectGroup: () => setGroupChat(true),
+            focusProjectId: focusId,
+            selectedBotId: dm?.botId,
+            selectedSessionId: dm?.sessionId,
+            onSelectChat: openChat,
             onEditBot: (id) => drawer.open({ kind: "bot_editor", botId: id })
           }
         )
@@ -130,40 +141,52 @@ function ClassicDashboard() {
       )) })
     ] }),
     /* @__PURE__ */ jsxs("main", { className: "dash-stage", children: [
-      /* @__PURE__ */ jsx("div", { className: "dash-stage-actions", children: /* @__PURE__ */ jsx(
+      /* @__PURE__ */ jsx("div", { className: "dash-stage-actions", children: /* @__PURE__ */ jsxs(
         "button",
         {
           type: "button",
           className: "dash-pill-btn",
-          "data-action": "toggle-tasks-rail",
-          "data-active": tasksOpen,
-          onClick: () => setTasksPinnedOpen(!tasksOpen),
-          children: taskCount > 0 ? `Tasks \xB7 ${taskCount}` : "Tasks"
+          "data-action": "toggle-side-panel",
+          "data-active": panelOpen,
+          title: panelLabel,
+          "aria-label": panelLabel,
+          "aria-pressed": panelOpen,
+          onClick: () => setPanelPinnedOpen(!panelOpen),
+          children: [
+            /* @__PURE__ */ jsx(Icon, { name: "panel-right", className: "dash-pill-icon" }),
+            taskCount > 0 && /* @__PURE__ */ jsxs("span", { "data-task-count": taskCount, children: [
+              "Tasks \xB7 ",
+              taskCount
+            ] })
+          ]
         }
       ) }),
       /* @__PURE__ */ jsx(
         ChatPane,
         {
-          mode: groupChat ? "group" : "dm",
+          mode: view?.kind === "group" ? "group" : "dm",
           projectId,
-          botId,
-          sessionId: groupChat ? void 0 : sessionId,
+          botId: dm?.botId,
+          sessionId: dm?.sessionId,
           onSessionChange: (id) => {
-            if (botId) setOpenChat({ projectId, botId, sessionId: id });
+            if (dm) setPicked({ ...dm, sessionId: id });
           },
-          onTaskSpawned: () => setTasksPinnedOpen(true),
+          onTaskSpawned: () => setPanelPinnedOpen(true),
           onInspectSession: inspectSession
         }
       )
     ] }),
-    /* @__PURE__ */ jsx("aside", { className: "dash-tasks-drawer", "data-collapsed": !tasksOpen, children: /* @__PURE__ */ jsx(
-      ActiveSessionsRail,
-      {
-        projectId,
-        botId: tasksBotId,
-        onSelectSession: inspectSession
-      }
-    ) })
+    /* @__PURE__ */ jsxs("aside", { className: "dash-side-panel", "data-collapsed": !panelOpen, children: [
+      /* @__PURE__ */ jsx(ProjectDetails, { projectId, onManageContext: openContext }),
+      /* @__PURE__ */ jsx(
+        ActiveSessionsRail,
+        {
+          projectId,
+          botId: tasksBotId,
+          onSelectSession: inspectSession
+        }
+      )
+    ] })
   ] });
 }
 

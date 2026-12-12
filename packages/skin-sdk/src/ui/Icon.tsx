@@ -36,6 +36,11 @@ export function Icon({ name, className = "bs-icon" }: { name: IconName; classNam
   return <Svg node={ICONS[name]} className={className} attrs={OUTLINE} />;
 }
 
+/** A Lucide outline icon from its node, for icons outside `ICONS` (see `lucide-catalog.ts`). */
+export function IconNodeSvg({ node, className = "bs-icon" }: { node: IconNode; className?: string }): ReactNode {
+  return <Svg node={node} className={className} attrs={OUTLINE} />;
+}
+
 /** `claude` for `claude`, and `api` for an `api:<name>` endpoint. */
 function providerFamily(providerId: string): string {
   return providerId.startsWith("api:") ? "api" : providerId;

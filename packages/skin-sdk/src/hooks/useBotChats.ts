@@ -18,31 +18,28 @@ export interface BotChats {
  * A stamp of the Bot's chat sessions in the World. It changes when a chat of the Bot starts,
  * starts or ends a turn, or gets its first message: then the list loads again.
  */
-function chatStamp(world: WorldStore, botId: BotId, projectId: ProjectId | null): string {
+function chatStamp(world: WorldStore, botId: BotId, projectId: ProjectId | null | undefined): string {
   return world
     .getSessions({ botId, kind: "chat" })
-    .filter((s) => (s.project_id ?? null) === projectId)
+    .filter((s) => projectId === undefined || (s.project_id ?? null) === projectId)
     .map((s) => `${s.id}:${s.updated_at_ms}:${s.state}`)
     .join("|");
 }
 
 /**
- * The direct chats of `botId` in `projectId` (`null`: outside any Project), newest activity
- * first, from the host's `chat_list`. Each chat is named by its first message. The list stays
- * current: it loads again when one of the Bot's chats changes in the World.
+ * The direct chats of `botId`, newest activity first, from the host's `chat_list`: in
+ * `projectId`, outside any Project (`null`), or in every Project and outside (`undefined`).
+ * Each chat is named by its first message and says its Project. The list stays current: it
+ * loads again when one of the Bot's chats changes in the World.
  *
- *   const { chats } = useBotChats(bot.id, projectId);
+ *   const { chats } = useBotChats(bot.id);
  *   chats?.map((chat) => <button key={chat.session_id}>{chat.title}</button>);
  */
-export function useBotChats(
-  botId: BotId | undefined,
-  projectId: ProjectId | null | undefined,
-): BotChats {
+export function useBotChats(botId: BotId | undefined, projectId?: ProjectId | null): BotChats {
   const client = useSkinClient();
   const world = useWorld();
-  const project = projectId ?? null;
-  const subject = botId ? JSON.stringify([botId, project]) : "";
-  const stamp = botId ? chatStamp(world, botId, project) : "";
+  const subject = botId ? JSON.stringify([botId, projectId === undefined ? "*" : projectId]) : "";
+  const stamp = botId ? chatStamp(world, botId, projectId) : "";
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<{
     subject: string;
@@ -53,7 +50,11 @@ export function useBotChats(
   useEffect(() => {
     if (!botId) return;
     let cancelled = false;
-    client.chat_list({ bot_id: botId, project_id: project }).then(
+    const args =
+      projectId === undefined
+        ? { bot_id: botId, all_projects: true }
+        : { bot_id: botId, project_id: projectId };
+    client.chat_list(args).then(
       (chats) => {
         if (!cancelled) setState({ subject, chats: Array.isArray(chats) ? chats : [], error: null });
       },

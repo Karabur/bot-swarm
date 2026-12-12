@@ -3322,7 +3322,7 @@ mod tests {
     use crate::policy_gate::{AllowAllV1PolicyGate, RuleMockPolicyGate};
     use anyhow::Result;
     use bs_proto::PolicyDecision;
-    use bs_storage::init_bot_workspace;
+    use bs_storage::{init_bot_workspace, DirectChatScope};
     use std::path::Path;
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
@@ -3830,6 +3830,7 @@ mod tests {
             project_id: project_id.clone(),
             name: "Billing".to_owned(),
             manifest: ProjectManifest {
+                icon: None,
                 project_id: project_id.clone(),
                 name: "Billing".to_owned(),
                 bots: Vec::new(),
@@ -4169,6 +4170,7 @@ mod tests {
             project_id: project_id.clone(),
             name: "Repo".to_owned(),
             manifest: ProjectManifest {
+                icon: None,
                 project_id: project_id.clone(),
                 name: "Repo".to_owned(),
                 bots: Vec::new(),
@@ -4299,6 +4301,7 @@ mod tests {
             project_id: project_id.clone(),
             name: "Repo".to_owned(),
             manifest: ProjectManifest {
+                icon: None,
                 project_id: project_id.clone(),
                 name: "Repo".to_owned(),
                 bots: Vec::new(),
@@ -5434,6 +5437,7 @@ mod tests {
             project_id: ProjectId::new(id),
             name: id.to_owned(),
             manifest: ProjectManifest {
+                icon: None,
                 project_id: ProjectId::new(id),
                 name: id.to_owned(),
                 bots,
@@ -5558,7 +5562,7 @@ mod tests {
 
     async fn chat_ids(scheduler: &SessionScheduler, bot: &BotId) -> Result<Vec<SessionId>> {
         Ok(scheduler
-            .list_direct_chats(None, bot)
+            .list_direct_chats(DirectChatScope::Project(None), bot)
             .await?
             .into_iter()
             .map(|c| c.session_id)
@@ -5576,7 +5580,10 @@ mod tests {
         let (scheduler, _exec) = new_chat_scheduler(&db);
         let bot = BotId::new("bot_a");
         let other_bot = BotId::new("bot_b");
-        assert!(scheduler.list_direct_chats(None, &bot).await?.is_empty());
+        assert!(scheduler
+            .list_direct_chats(DirectChatScope::Project(None), &bot)
+            .await?
+            .is_empty());
         assert_eq!(scheduler.latest_direct_chat(None, &bot).await?, None);
 
         let first = scheduler
@@ -5625,7 +5632,9 @@ mod tests {
                 .await?
                 .is_empty()
         );
-        let chats = scheduler.list_direct_chats(None, &bot).await?;
+        let chats = scheduler
+            .list_direct_chats(DirectChatScope::Project(None), &bot)
+            .await?;
         let listed: Vec<(&SessionId, &str)> = chats
             .iter()
             .map(|c| (&c.session_id, c.title.as_str()))
@@ -5645,7 +5654,10 @@ mod tests {
             Some(second.session_id.clone())
         );
         assert_eq!(
-            scheduler.list_direct_chats(None, &other_bot).await?.len(),
+            scheduler
+                .list_direct_chats(DirectChatScope::Project(None), &other_bot)
+                .await?
+                .len(),
             1
         );
 

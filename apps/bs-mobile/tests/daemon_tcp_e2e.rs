@@ -163,6 +163,7 @@ async fn shipped_daemon_listener_serves_mobile_pairing_ws_rpc_tasks_and_merges()
             anchor_path: repo_path.clone(),
             repo_path: Some(repo_path),
             manifest: ProjectManifest {
+                icon: None,
                 project_id: proj_id.clone(),
                 name: "Acme".to_owned(),
                 bots: vec![BotId::new("bot_main")],

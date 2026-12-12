@@ -20,17 +20,41 @@ export { useLoad, type LoadState } from "./hooks/useLoad.js";
 export { useDismiss } from "./hooks/useDismiss.js";
 export { useBotChats, type BotChats } from "./hooks/useBotChats.js";
 export { usePrefersReducedMotion } from "./hooks/usePrefersReducedMotion.js";
-export { Icon, ProviderLogo } from "./ui/Icon.js";
+export { Icon, IconNodeSvg, ProviderLogo } from "./ui/Icon.js";
+export { ProjectIcon } from "./ui/ProjectIcon.js";
+export { AnchoredPopover } from "./ui/AnchoredPopover.js";
 export { Markdown } from "./ui/Markdown.js";
 export { StatusDot } from "./ui/StatusDot.js";
 export { ICONS, PROVIDER_LOGOS, type IconName, type IconNode } from "./utils/icons.js";
+export {
+  loadLucideCatalog,
+  lucideKey,
+  lucideName,
+  searchLucideIcons,
+  useLucideCatalog,
+  useLucideIcon,
+  type LucideCatalog,
+  type LucideIcon,
+} from "./utils/lucide-catalog.js";
 
 // Panels.
 export { BOT_CHATS_SHOWN, BotRoster, type BotRosterProps } from "./components/BotRoster.js";
+export { ProjectList, type ProjectListProps } from "./components/projects/ProjectList.js";
 export {
-  NodeProjectSwitcher,
-  type NodeProjectSwitcherProps,
-} from "./components/switcher/NodeProjectSwitcher.js";
+  ProjectDetails,
+  contextItemView,
+  type ContextItemView,
+  type ProjectDetailsProps,
+} from "./components/projects/ProjectDetails.js";
+export {
+  ChatStartPicker,
+  chatStartOptions,
+  startProjectChat,
+  type ChatStartOption,
+  type ChatStartSubject,
+  type OpenChat,
+} from "./components/projects/ChatStartPicker.js";
+export { ProjectIconPicker } from "./components/projects/ProjectIconPicker.js";
 export {
   ProjectCreateDialog,
   type ProjectCreateDialogProps,

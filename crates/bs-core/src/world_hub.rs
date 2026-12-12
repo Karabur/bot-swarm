@@ -288,6 +288,7 @@ impl WorldHub {
                 node_id: self.local_node_id.clone(),
                 anchor_path: Some(rec.anchor_path),
                 pending_config_trust: rec.trust_status != StoredTrustStatus::Trusted,
+                icon: rec.manifest.icon,
             };
             guard.projects.insert(rec.project_id, proj);
         }
@@ -1123,6 +1124,7 @@ mod tests {
                 anchor_path: dir.path().to_string_lossy().into_owned(),
                 repo_path: None,
                 manifest: ProjectManifest {
+                    icon: None,
                     project_id: project_id.clone(),
                     name: "Acme".to_owned(),
                     bots: Vec::new(),

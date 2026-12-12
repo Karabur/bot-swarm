@@ -69,6 +69,7 @@ async fn host_with_project(tmp: &TempDir, repo: &Path) -> Result<DesktopHostStat
             anchor_path: repo.to_string_lossy().into_owned(),
             repo_path: Some(repo.to_string_lossy().into_owned()),
             manifest: ProjectManifest {
+                icon: None,
                 project_id: ProjectId::new(PROJECT),
                 name: "Worktree Project".to_owned(),
                 bots: Vec::new(),

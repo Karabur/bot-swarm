@@ -245,12 +245,14 @@
     "chat_list": [
       {
         "created_at_ms": 3,
+        "project_id": null,
         "session_id": "sess_new_1",
         "title": "New chat",
         "updated_at_ms": 3
       },
       {
         "created_at_ms": 1,
+        "project_id": "proj_contract",
         "session_id": "sess_contract_1",
         "title": "Plan the release",
         "updated_at_ms": 2
@@ -367,6 +369,13 @@
     "project_save_manifest": {
       "pending_config_trust": true,
       "pending_reason": "`acme.neon` is a third-party skin.",
+      "project_id": "proj_contract",
+      "project_toml_path": "/tmp/proj/project.toml",
+      "sha256": "0123456789abcdef0123456789abcdef"
+    },
+    "project_set_icon": {
+      "pending_config_trust": false,
+      "pending_reason": null,
       "project_id": "proj_contract",
       "project_toml_path": "/tmp/proj/project.toml",
       "sha256": "0123456789abcdef0123456789abcdef"
