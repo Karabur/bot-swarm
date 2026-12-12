@@ -23,6 +23,8 @@ import type {
 } from "./types.js";
 
 const MAX_RECENT_FLOWS = 250;
+/** Session states after which no turn of the session runs: its open turns are stale. */
+const ENDED_SESSION_STATES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
 /** Live turns retained per session for streaming chat rendering. */
 const MAX_TURNS_PER_SESSION = 50;
 
@@ -108,6 +110,9 @@ export class WorldStore {
     this.projects = new Map(snapshot.projects.map((p) => [p.id, p]));
     this.bots = new Map(snapshot.bots.map((b) => [b.id, b]));
     this.sessions = new Map(snapshot.sessions.map((s) => [s.id, s]));
+    // A snapshot replaces lost deltas, but it holds no turns: a turn whose "finished" delta
+    // was lost would show as running for ever. Its session's state says whether it still runs.
+    for (const sessionId of this.turns.keys()) this.closeStaleTurns(sessionId);
     this.subagents = new Map(snapshot.subagents.map((sub) => [sub.id, sub]));
     this.recentFlows = [...snapshot.recent_flows]
       .sort((a, b) => b.timestamp_ms - a.timestamp_ms)
@@ -180,6 +185,7 @@ export class WorldStore {
           case "session": {
             const { entity_kind: _k, ...session } = entity;
             this.sessions.set(session.id, session);
+            this.closeStaleTurns(session.id);
             break;
           }
           case "subagent": {
@@ -277,6 +283,16 @@ export class WorldStore {
       }
     }
     this.emit();
+  }
+
+  /**
+   * Marks the open turns of `sessionId` finished when the session ended or is gone. A turn
+   * that really finishes later still gets its final text from its own delta.
+   */
+  private closeStaleTurns(sessionId: SessionId): void {
+    const session = this.sessions.get(sessionId);
+    if (session && !ENDED_SESSION_STATES.has(session.state)) return;
+    for (const turn of this.turns.get(sessionId) ?? []) turn.finished = true;
   }
 
   private ensureTurn(sessionId: SessionId, turnId: string): SessionTurnView {

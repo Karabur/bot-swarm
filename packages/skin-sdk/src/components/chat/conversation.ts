@@ -193,6 +193,8 @@ export type ConversationAction = { key: string } & (
     }
   | { type: "sendFailed"; localId: string; error: string }
   | { type: "errorSet"; error: string | null }
+  /** Message `msgId` reached the Bot in another way than the pane first chose. */
+  | { type: "deliveredAsSet"; msgId: string; delivery: ChatDelivery }
 );
 
 export function conversationsReducer(
@@ -292,5 +294,11 @@ function reduceConversation(
 
     case "errorSet":
       return conv.error === action.error ? conv : { ...conv, error: action.error };
+
+    case "deliveredAsSet":
+      return {
+        ...conv,
+        deliveredAs: { ...conv.deliveredAs, [action.msgId]: action.delivery },
+      };
   }
 }

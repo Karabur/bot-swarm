@@ -37,7 +37,8 @@ describe("<ChatPane> conversations", () => {
     expect(working()).toBeTruthy();
     // The DM working row shows an animated brain and the activity, without the Bot's name.
     expect(working()?.querySelector("svg.bs-working-icon[aria-hidden='true']")).toBeTruthy();
-    expect(working()?.textContent).toMatch(/^(Thinking|Starting)…$/);
+    // The pane's own send says so; the Bot's activity shows once it works.
+    expect(working()?.textContent).toBe("Sending…");
     await waitFor(() => expect(chat.callsOf("chat_send_message").length).toBe(1));
 
     act(() =>

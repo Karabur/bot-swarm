@@ -769,6 +769,11 @@ impl WorldHub {
         state: Option<SessionState>,
     ) -> bool {
         self.modify_session(session_id, |session| {
+            // A tool event that arrives after the turn ended is stale: it must not show the
+            // session as working again. The scheduler starts each turn with its own state.
+            if session.state.is_terminal() {
+                return false;
+            }
             let next_state = state.unwrap_or(session.state);
             if session.activity == activity && session.state == next_state {
                 return false;
@@ -1675,6 +1680,25 @@ mod tests {
             hub.session(&id).and_then(|s| s.harness).as_deref(),
             Some("api:anthropic")
         );
+    }
+
+    /// A tool event that arrives after the turn ended does not show the session as working.
+    #[test]
+    fn a_late_tool_event_does_not_revive_an_ended_session() {
+        let hub = WorldHub::with_local_node_id(NodeId::new("node_local"));
+        let id = SessionId::new_ulid();
+        hub.upsert_session(test_session(
+            id.clone(),
+            None,
+            None,
+            SessionState::Completed,
+            ActivityKind::Idle,
+            1,
+        ));
+        hub.update_session_activity(&id, ActivityKind::Thinking, Some(SessionState::Thinking));
+        let session = hub.session(&id).expect("session");
+        assert_eq!(session.state, SessionState::Completed);
+        assert_eq!(session.activity, ActivityKind::Idle);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import type { BotId, WorldBot } from "../../types.js";
+import type { BotId, SessionId, WorldBot } from "../../types.js";
 import { channelDisplayName } from "../../utils/channels.js";
 import type { WorldStore } from "../../world-store.js";
 import type { ChatTarget, Conversation } from "./conversation.js";
@@ -42,13 +42,28 @@ export function chatHeading(world: WorldStore, target: ChatTarget): string {
   return activeBot(world, target)?.name ?? target.botId ?? "Main Coordinator";
 }
 
+/** Whether the Bot works on a turn of chat `sessionId` now: queued, or a turn is open. */
+export function botWorksIn(world: WorldStore, sessionId: SessionId): boolean {
+  const session = world.getSession(sessionId);
+  if (session && BUSY_STATES.has(session.state)) return true;
+  return world.getSessionTurns(sessionId).some((t) => !t.finished);
+}
+
 export interface WorkingStatus {
+  /** The Bot works, or the pane's message is on its way to the host. */
   busy: boolean;
+  /**
+   * The Bot itself works on a turn (not only the pane's own send). Only then can a message
+   * queue behind the reply or steer it.
+   */
+  botWorking: boolean;
   /** The text of the "working" row. Empty when nobody works. */
   label: string;
 }
 
-const IDLE: WorkingStatus = { busy: false, label: "" };
+const IDLE: WorkingStatus = { busy: false, botWorking: false, label: "" };
+/** The pane's message is on its way and the Bot has not started on it. */
+const SENDING: WorkingStatus = { busy: true, botWorking: false, label: "Sending…" };
 
 /**
  * Whether the Bot (DM) or any Bot of the Project (group) is working now, and what to show.
@@ -66,18 +81,17 @@ export function workingStatus(
       .map((b) => b.name);
     if (names.length === 0) return IDLE;
     const who = names.length <= 2 ? names.join(" and ") : `${names.length} Bots`;
-    return { busy: true, label: `${who} ${names.length === 1 ? "is" : "are"} working` };
+    const label = `${who} ${names.length === 1 ? "is" : "are"} working`;
+    return { busy: true, botWorking: true, label };
   }
   const { sessionId } = conversation;
   const session = sessionId ? world.getSession(sessionId) : undefined;
   const turnOpen = sessionId ? world.getSessionTurns(sessionId).some((t) => !t.finished) : false;
-  const busy =
-    turnOpen || (session ? BUSY_STATES.has(session.state) : false) || conversation.sending;
-  if (!busy) return IDLE;
+  if (!(sessionId && botWorksIn(world, sessionId))) return conversation.sending ? SENDING : IDLE;
   const activity = session?.activity ?? "thinking";
   const what =
     session?.state === "queued" && !turnOpen
       ? "Starting"
       : (ACTIVITY_LABELS[activity] ?? "Working");
-  return { busy: true, label: `${what}…` };
+  return { busy: true, botWorking: true, label: `${what}…` };
 }

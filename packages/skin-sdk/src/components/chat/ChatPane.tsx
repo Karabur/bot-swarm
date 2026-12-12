@@ -79,7 +79,7 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
   const heading = chatHeading(world, target);
   const bot = activeBot(world, target);
   const working = workingStatus(world, target, conversation);
-  const steerable = !group && !!conversation.sessionId && working.busy;
+  const steerable = !group && !!conversation.sessionId && working.botWorking;
   const dmBotId = group ? undefined : targetBotId(world, target);
   const lastMsg = conversation.messages.at(-1);
   const scrollSignal = `${conversation.messages.length}:${lastMsg?.msg_id ?? ""}:${lastMsg?.body.length ?? 0}:${working.busy}`;
@@ -133,7 +133,7 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
     const sentFrom = chat.key;
     scroll.follow();
     inputRef.current?.focus();
-    const queued = !group && working.busy;
+    const queued = !group && working.botWorking;
     const accepted = await actions.send(body, {
       delivery: how.steer ? "steer" : queued ? "queue" : undefined,
       replaces: how.retryOf,

@@ -2,7 +2,7 @@ import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { BotId, ChatMessage, SessionId } from "../../types.js";
 import { errorMessage } from "../../utils/errors.js";
 import { localAttachmentOf, uploadOf, type OutgoingImage } from "./attachments.js";
-import { targetBotId } from "./chat-status.js";
+import { botWorksIn, targetBotId } from "./chat-status.js";
 import type { ChatDelivery, ChatTarget } from "./conversation.js";
 import type { OpenConversation } from "./useConversation.js";
 
@@ -39,6 +39,31 @@ export interface ChatActions {
    * applies its result. Resolves to `false` when the host refused it; the error shows.
    */
   runCommand: (name: string, args: string) => Promise<boolean>;
+}
+
+/**
+ * How long the pane waits for the host to take a message (text only, and with images). After
+ * that the message shows as not sent, with Retry, so the composer never stays locked.
+ */
+export const SEND_TIMEOUT_MS = 30_000;
+export const SEND_WITH_IMAGES_TIMEOUT_MS = 120_000;
+
+/** `call`, or an error when the host does not answer within `ms`. */
+function withTimeout<T>(call: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () =>
+        reject(
+          new Error(
+            `Bot Swarm did not take the message within ${Math.round(ms / 1000)} seconds. ` +
+              "It may still arrive: look at the chat before you retry.",
+          ),
+        ),
+      ms,
+    );
+  });
+  return Promise.race([call, timeout]).finally(() => clearTimeout(timer));
 }
 
 /** Makes optimistic message ids unique within one millisecond. */
@@ -81,21 +106,37 @@ export function useChatActions(
       delivery: options.delivery,
       replaces: options.replaces,
     });
+    const limit = images.length > 0 ? SEND_WITH_IMAGES_TIMEOUT_MS : SEND_TIMEOUT_MS;
     try {
-      if (options.delivery === "steer" && conversation.sessionId) {
-        await client.session_steer({ session_id: conversation.sessionId, instruction: body });
-        dispatch({ type: "sendSucceeded", key, localId });
-      } else if (target.mode === "group") {
-        const res = await client.group_chat_post({ channel_id: target.channelId, project_id, body });
+      const steerInto = options.delivery === "steer" ? conversation.sessionId : undefined;
+      if (steerInto) {
+        try {
+          await withTimeout(client.session_steer({ session_id: steerInto, instruction: body }), limit);
+          dispatch({ type: "sendSucceeded", key, localId });
+          return true;
+        } catch (err) {
+          // The reply ended before the steer reached it: the message goes as a new message.
+          if (botWorksIn(world, steerInto)) throw err;
+          dispatch({ type: "deliveredAsSet", key, msgId: localId, delivery: "queue" });
+        }
+      }
+      if (target.mode === "group") {
+        const res = await withTimeout(
+          client.group_chat_post({ channel_id: target.channelId, project_id, body }),
+          limit,
+        );
         dispatch({ type: "sendSucceeded", key, localId, storedId: res?.msg_id, historyStale: true });
       } else {
-        const res = await client.chat_send_message({
-          bot_id: targetBotId(world, target) ?? "bot_main",
-          project_id,
-          session_id: conversation.sessionId ?? null,
-          body,
-          ...(images.length > 0 ? { attachments: images.map(uploadOf) } : {}),
-        });
+        const res = await withTimeout(
+          client.chat_send_message({
+            bot_id: targetBotId(world, target) ?? "bot_main",
+            project_id,
+            session_id: conversation.sessionId ?? null,
+            body,
+            ...(images.length > 0 ? { attachments: images.map(uploadOf) } : {}),
+          }),
+          limit,
+        );
         dispatch({ type: "sendSucceeded", key, localId, sessionId: res.session_id, reply: res.reply });
       }
       return true;

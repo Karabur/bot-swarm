@@ -313,4 +313,32 @@ describe("WorldStore", () => {
     expect(store.getSessions()).toEqual([]);
     store.disconnect();
   });
+  it("closes a turn whose finished delta was lost when a resync shows its session ended", async () => {
+    const transport = new MockIpcTransport();
+    const snapshot = createSampleSnapshot();
+    transport.onInvoke("world_get_snapshot", () => snapshot);
+    const store = new WorldStore(new SkinSdkClient(transport));
+    await store.connect();
+
+    transport.emitEvent("bs://world-delta", {
+      type: "session_output_delta",
+      session_id: "sess_chat_1",
+      turn_id: "turn_lost",
+      channel: "assistant",
+      text: "Half a reply",
+    });
+    expect(store.getLatestTurn("sess_chat_1")?.finished).toBe(false);
+
+    // The forwarder lagged: Core sends a snapshot instead of the lost deltas.
+    const ended = createSampleSnapshot();
+    ended.sessions = ended.sessions.map((s) =>
+      s.id === "sess_chat_1" ? { ...s, state: "completed" as const } : s,
+    );
+    transport.emitEvent("bs://world-resync", ended);
+    expect(store.getLatestTurn("sess_chat_1")).toMatchObject({
+      finished: true,
+      assistant_text: "Half a reply",
+    });
+    store.disconnect();
+  });
 });

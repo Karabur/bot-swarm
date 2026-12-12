@@ -40,7 +40,7 @@ export function MessageList(props: MessageListProps): ReactNode {
                 key={message.msg_id}
                 message={message}
                 mode={props.mode}
-                delivery={how === "queue" && !working.busy ? undefined : how}
+                delivery={how === "queue" && !working.botWorking ? undefined : how}
                 sessionId={conversation.sessionId}
                 retryDisabled={conversation.sending}
                 onRetry={props.onRetry}
