@@ -1875,6 +1875,26 @@ pub async fn project_save_manifest_as(
     repo_path: Option<String>,
     manifest: ProjectManifest,
 ) -> Result<ProjectSaveResponse> {
+    project_save_manifest_trusting(
+        state,
+        caller,
+        caller.may_auto_trust_config(),
+        repo_path,
+        manifest,
+    )
+    .await
+}
+
+/// [`project_save_manifest_as`] with the trust decision made by the caller of this function:
+/// `auto_trust` saves the new `project.toml` as approved. Only Core code that built the manifest
+/// from an approved one, with a change that cannot widen what the Project may do, passes `true`.
+async fn project_save_manifest_trusting(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    auto_trust: bool,
+    repo_path: Option<String>,
+    manifest: ProjectManifest,
+) -> Result<ProjectSaveResponse> {
     // No repo path means "keep where the Project is": an editor that does not know the repo
     // path must not move a repo-anchored Project to the cloud anchor (review-3 U6).
     let repo_path = match repo_path.filter(|r| !r.trim().is_empty()) {
@@ -1894,8 +1914,7 @@ pub async fn project_save_manifest_as(
 
     project_paths.init_project_workspace(&manifest).await?;
     let project_toml = project_paths.project_toml();
-    let (sha256, trusted) =
-        settle_config_trust(state, caller, caller.may_auto_trust_config(), &project_toml).await?;
+    let (sha256, trusted) = settle_config_trust(state, caller, auto_trust, &project_toml).await?;
 
     let now_ms = now_ms_i64();
     let anchor_path = project_paths.config_root().to_string_lossy().into_owned();
@@ -2003,11 +2022,15 @@ pub async fn project_set_bot_attached_as(
     project_save_manifest_as(state, caller, view.repo_path, manifest).await
 }
 
-/// Sets the Lucide icon of a Project (`project.toml` `icon`) on behalf of `caller`, with the
-/// same trust rules as [`project_save_manifest_as`]. `None` or a blank name clears it, and the
-/// Project shows its initial again. A name is 1 to 64 characters of `a-z`, `0-9` and `-`, and
-/// does not start or end with `-`. Refused while the Project's `project.toml` waits for
-/// approval, so the unreviewed file is never trusted along the way.
+/// Sets the Lucide icon of a Project (`project.toml` `icon`) on behalf of `caller`. `None` or a
+/// blank name clears it, and the Project shows its initial again. A name is 1 to 64 characters
+/// of `a-z`, `0-9` and `-`, and does not start or end with `-`.
+///
+/// An icon changes only how the Project looks, so the new file is approved without asking when
+/// the current `project.toml` is the approved one: the manifest is parsed from the exact bytes
+/// whose hash is trusted, and only `icon` changes. A file changed outside Bot Swarm keeps the
+/// usual rules of [`project_save_manifest_as`]. Refused while the Project's `project.toml` waits
+/// for approval, so the unreviewed file is never trusted along the way.
 pub async fn project_set_icon_as(
     state: &DesktopHostState,
     caller: &IpcCaller,
@@ -2034,9 +2057,33 @@ pub async fn project_set_icon_as(
              reject it first, then change its icon."
         )));
     }
-    let mut manifest = view.manifest;
+    let approved = approved_project_manifest(state, Path::new(&view.project_toml_path)).await?;
+    let auto_trust = caller.may_auto_trust_config() || approved.is_some();
+    let mut manifest = approved.unwrap_or(view.manifest);
     manifest.icon = icon;
-    project_save_manifest_as(state, caller, view.repo_path, manifest).await
+    project_save_manifest_trusting(state, caller, auto_trust, view.repo_path, manifest).await
+}
+
+/// The manifest in `project_toml` when its bytes are the approved ones (`SEC-S2`), read once so
+/// the hash check and the parse see the same content. `None` when the file is missing, changed
+/// since it was approved, or does not parse.
+async fn approved_project_manifest(
+    state: &DesktopHostState,
+    project_toml: &Path,
+) -> Result<Option<ProjectManifest>> {
+    let Ok(bytes) = fs::read(project_toml) else {
+        return Ok(None);
+    };
+    let Some(trusted) = ConfigTrustVerifier::get_trusted_hash(&state.db, project_toml).await?
+    else {
+        return Ok(None);
+    };
+    if ConfigTrustVerifier::sha256_canonical_hex(&bytes) != trusted.sha256_hex {
+        return Ok(None);
+    }
+    Ok(std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| toml::from_str::<ProjectManifest>(text).ok()))
 }
 
 /// A Lucide icon name as `project.toml` stores it: kebab-case, `a-z`, `0-9` and `-`.

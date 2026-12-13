@@ -545,7 +545,8 @@ export class SkinSdkClient {
 
   /**
    * Sets the Lucide icon of a Project (a kebab-case name such as `rocket`); `null` or `""`
-   * removes it. The change is a `project.toml` save, like `project_attach_bot`.
+   * removes it. The change is a `project.toml` save. When the current file is the approved
+   * one, the icon change needs no approval, from any skin.
    */
   project_set_icon(args: { project_id: ProjectId; icon: string | null }): Promise<ProjectSaveResult> {
     return this.transport.invoke<ProjectSaveResult>("project_set_icon", args);

@@ -281,3 +281,41 @@ async fn project_icon_is_set_cleared_and_validated() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_skin_changes_the_icon_of_an_approved_project_toml_without_approval() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = new_state(&tmp).await?;
+    let project = ProjectId::new("proj_skin_icon");
+    project_save_manifest_impl(
+        &state,
+        None,
+        ProjectManifest {
+            project_id: project.clone(),
+            name: "Skin Icon".to_owned(),
+            icon: None,
+            bots: Vec::new(),
+            context: Vec::new(),
+        },
+    )
+    .await?;
+    let skin = IpcCaller::Skin {
+        skin_id: "acme.neon".to_owned(),
+    };
+
+    let saved = project_set_icon_as(&state, &skin, &project, Some("rocket".to_owned())).await?;
+    assert!(!saved.pending_config_trust, "{saved:?}");
+    let view = project_read_manifest_impl(&state, "proj_skin_icon".to_owned())
+        .await?
+        .expect("saved");
+    assert!(!view.pending_config_trust);
+    assert_eq!(view.manifest.icon.as_deref(), Some("rocket"));
+
+    // A project.toml changed outside Bot Swarm is not approved along with an icon.
+    let toml_path = std::path::PathBuf::from(&saved.project_toml_path);
+    let edited = std::fs::read_to_string(&toml_path)?.replace("Skin Icon", "Renamed Outside");
+    std::fs::write(&toml_path, edited)?;
+    let pending = project_set_icon_as(&state, &skin, &project, Some("star".to_owned())).await?;
+    assert!(pending.pending_config_trust, "{pending:?}");
+    Ok(())
+}
