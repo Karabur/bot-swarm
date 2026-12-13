@@ -1,4 +1,4 @@
-//! Self-updates in the trusted approval panel: list, approve or reject, then restart.
+//! Self-updates in the approval panel of the skin: list, approve or reject, then restart.
 //!
 //! A Bot can only ask (`self_update.request`). Core built the commit in its sandbox, and the
 //! user decides here. Approve installs the build that Core made, then the app restarts into
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 use crate::error::{DesktopError, Result};
-use crate::ipc_commands::ensure_trusted_approval_caller;
+use crate::ipc_commands::ensure_approval_caller;
 use crate::live_update::InstallLayout;
 use crate::state::DesktopHostState;
 
@@ -66,12 +66,12 @@ pub fn start(app: &AppHandle) {
     });
 }
 
-/// Self-updates that wait for the user's decision. Trusted approval panel only.
+/// Self-updates that wait for the user's decision. Approval panel of the main skin only ([`ensure_approval_caller`]).
 pub fn self_update_list_impl(
     state: &DesktopHostState,
     caller_window_label: &str,
 ) -> Result<Vec<ApprovalView>> {
-    ensure_trusted_approval_caller(caller_window_label)?;
+    ensure_approval_caller(caller_window_label)?;
     let service = service(state)?;
     Ok(service
         .pending()
@@ -87,7 +87,7 @@ pub fn self_update_pending(state: &DesktopHostState) -> Vec<UpdateRequest> {
         .unwrap_or_default()
 }
 
-/// Approves or rejects a self-update. Trusted approval panel only.
+/// Approves or rejects a self-update. Approval panel of the main skin only ([`ensure_approval_caller`]).
 ///
 /// On approval the build is installed. The returned plan tells the caller to restart; the
 /// `_impl` does not restart, so tests can call it.
@@ -98,7 +98,7 @@ pub async fn self_update_resolve_impl(
     approved: bool,
     note: Option<String>,
 ) -> Result<(SelfUpdateResolution, Option<install::RestartPlan>)> {
-    ensure_trusted_approval_caller(caller_window_label)?;
+    ensure_approval_caller(caller_window_label)?;
     let service = service(state)?;
     service
         .get(request_id)

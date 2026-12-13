@@ -1,8 +1,8 @@
-//! Upstream pull requests of local overrides (`T5.6`, `FR-U12`), approved in the trusted window.
+//! Upstream pull requests of local overrides (`T5.6`, `FR-U12`), approved in the approval panel.
 //!
-//! A skin may only *queue* a PR: Core sanitizes the override (secrets, keys, e-mail addresses
+//! Queuing a PR sends nothing: Core sanitizes the override (secrets, keys, e-mail addresses
 //! and home paths removed) and keeps the request in memory. Nothing is sent and no token is
-//! read until the user presses *Submit* in the Core approval panel. Then Core uses the GitHub
+//! read until the user presses *Submit* in the approval panel. Then Core uses the GitHub
 //! token stored for all Bots (`github.token.global`), or else the user's own `gh` login, and
 //! opens the PR over HTTPS. A skin never sees a token; it sees only the request state.
 //!
@@ -18,9 +18,7 @@ use tauri::{State, WebviewWindow};
 use zeroize::Zeroizing;
 
 use crate::error::{DesktopError, Result};
-use crate::ipc_commands::{
-    ensure_trusted_approval_caller, prepare_upstream_pr, UpstreamPrSubmitInput,
-};
+use crate::ipc_commands::{ensure_approval_caller, prepare_upstream_pr, UpstreamPrSubmitInput};
 use crate::state::DesktopHostState;
 
 /// Audit action for a submitted or discarded upstream PR.
@@ -36,7 +34,7 @@ pub enum UpstreamPrState {
     Discarded,
 }
 
-/// A queued PR as the trusted approval panel shows it (sanitized content only).
+/// A queued PR as the approval panel shows it (sanitized content only).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamPrReview {
     pub request_id: String,
@@ -164,7 +162,7 @@ pub fn upstream_prs_pending_impl(
     state: &DesktopHostState,
     caller_window_label: &str,
 ) -> Result<Vec<UpstreamPrReview>> {
-    ensure_trusted_approval_caller(caller_window_label)?;
+    ensure_approval_caller(caller_window_label)?;
     Ok(state
         .upstream_prs
         .items
@@ -195,14 +193,14 @@ fn resolve_github_token(state: &DesktopHostState) -> Result<Zeroizing<String>> {
     Ok(bs_vault::read_user_gh_token(&gh)?)
 }
 
-/// Submits (`submit = true`) or discards a queued PR. Trusted approval panel only.
+/// Submits (`submit = true`) or discards a queued PR. Approval panel of the main skin only ([`ensure_approval_caller`]).
 pub async fn upstream_pr_resolve_impl(
     state: &DesktopHostState,
     caller_window_label: &str,
     request_id: &str,
     submit: bool,
 ) -> Result<UpstreamPrStatus> {
-    ensure_trusted_approval_caller(caller_window_label)?;
+    ensure_approval_caller(caller_window_label)?;
     let review = state
         .upstream_prs
         .find(request_id)

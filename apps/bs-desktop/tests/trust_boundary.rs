@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use bs_core::FixedReviewer;
-use bs_desktop::approval_inbox::{pending_approvals, SlotSubject};
+use bs_desktop::approval_inbox::{pending_approvals, ApprovalSubject};
 use bs_desktop::ipc_commands::{
     approval_list_pending_impl, audit_log_query_impl, bot_save_workspace_as, catalog_list_impl,
     classify_ipc_caller, config_trust_list_pending_impl, config_trust_resolve_impl,
@@ -147,7 +147,7 @@ async fn caller_classification_uses_window_label_and_the_active_skin_is_trusted(
     let tmp = TempDir::new()?;
     let (state, paths) = new_state(&tmp).await?;
 
-    for label in ["core-approval", "core-palette", "core-audit"] {
+    for label in ["core-palette", "core-audit"] {
         let caller = classify_ipc_caller(&state, label);
         assert!(matches!(caller, IpcCaller::TrustedWindow { .. }));
         assert!(caller.may_auto_trust_config());
@@ -155,6 +155,11 @@ async fn caller_classification_uses_window_label_and_the_active_skin_is_trusted(
     }
     let unknown = classify_ipc_caller(&state, "some-popup");
     assert!(matches!(unknown, IpcCaller::UnknownWindow { .. }));
+    // The approval window is gone: its old label is an unknown window.
+    assert!(matches!(
+        classify_ipc_caller(&state, "core-approval"),
+        IpcCaller::UnknownWindow { .. }
+    ));
     assert!(!unknown.may_auto_trust_config());
     assert!(!unknown.may_install_packages_directly());
     assert!(!unknown.may_manage_installed_packages());
@@ -346,14 +351,14 @@ async fn unknown_window_bot_save_stays_pending_until_core_approval_confirms_exac
         Some(BotState::PendingConfigTrust)
     );
 
-    // Only the core-approval panel may list / resolve pending configs.
-    for label in ["main-skin", "core-audit", "core-palette"] {
+    // Only the approval panel of the main skin may list / resolve pending configs.
+    for label in ["core-approval", "core-audit", "core-palette", "some-popup"] {
         let err = config_trust_list_pending_impl(&state, label)
             .await
-            .expect_err("non-approval panels cannot list pending configs");
+            .expect_err("other windows cannot list pending configs");
         assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
     }
-    let pending = config_trust_list_pending_impl(&state, "core-approval").await?;
+    let pending = config_trust_list_pending_impl(&state, "main-skin").await?;
     assert_eq!(pending.len(), 1);
     let item = &pending[0];
     assert_eq!(item.kind, ConfigTrustKind::Bot);
@@ -371,18 +376,15 @@ async fn unknown_window_bot_save_stays_pending_until_core_approval_confirms_exac
         note: None,
     };
 
-    let err = config_trust_resolve_impl(&state, "main-skin", decision(item.sha256.clone(), true))
+    let err = config_trust_resolve_impl(&state, "some-popup", decision(item.sha256.clone(), true))
         .await
-        .expect_err("main-skin cannot approve its own config");
+        .expect_err("another window cannot approve a config");
     assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
 
     // Reject keeps it untrusted and records the decision.
-    let rejected = config_trust_resolve_impl(
-        &state,
-        "core-approval",
-        decision(item.sha256.clone(), false),
-    )
-    .await?;
+    let rejected =
+        config_trust_resolve_impl(&state, "main-skin", decision(item.sha256.clone(), false))
+            .await?;
     assert!(!rejected.approved);
     assert!(!ConfigTrustVerifier::verify_file(&state.db, &bot_toml)
         .await?
@@ -399,7 +401,7 @@ async fn unknown_window_bot_save_stays_pending_until_core_approval_confirms_exac
     let mut tampered = fs::read_to_string(&bot_toml)?;
     tampered.push_str("\n# sneaky edit\n");
     fs::write(&bot_toml, &tampered)?;
-    let err = config_trust_resolve_impl(&state, "core-approval", decision(reviewed_sha, true))
+    let err = config_trust_resolve_impl(&state, "main-skin", decision(reviewed_sha, true))
         .await
         .expect_err("stale review must not be trusted");
     assert!(err.to_string().contains("changed after it was reviewed"));
@@ -408,10 +410,10 @@ async fn unknown_window_bot_save_stays_pending_until_core_approval_confirms_exac
         .is_trusted());
 
     // Approve the current exact content -> trusted, activated, Idle.
-    let pending = config_trust_list_pending_impl(&state, "core-approval").await?;
+    let pending = config_trust_list_pending_impl(&state, "main-skin").await?;
     let resolution = config_trust_resolve_impl(
         &state,
-        "core-approval",
+        "main-skin",
         decision(pending[0].sha256.clone(), true),
     )
     .await?;
@@ -428,7 +430,7 @@ async fn unknown_window_bot_save_stays_pending_until_core_approval_confirms_exac
         .expect("bot record");
     assert_eq!(rec.trust_status, StoredTrustStatus::Trusted);
     assert_eq!(world_bot_state(&state, "bot_main"), Some(BotState::Idle));
-    assert!(config_trust_list_pending_impl(&state, "core-approval")
+    assert!(config_trust_list_pending_impl(&state, "main-skin")
         .await?
         .is_empty());
 
@@ -478,13 +480,13 @@ async fn unknown_window_project_save_stays_pending_until_approved() -> Result<()
         .expect("project in world graph");
     assert!(proj.pending_config_trust);
 
-    let pending = config_trust_list_pending_impl(&state, "core-approval").await?;
+    let pending = config_trust_list_pending_impl(&state, "main-skin").await?;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].kind, ConfigTrustKind::Project);
 
     config_trust_resolve_impl(
         &state,
-        "core-approval",
+        "main-skin",
         ConfigTrustDecisionInput {
             kind: ConfigTrustKind::Project,
             project_id: Some("proj_acme".to_owned()),
@@ -561,7 +563,7 @@ async fn package_imports_install_only_after_a_passing_security_review() -> Resul
         }
         assert!(!target.exists(), "nothing installed after a failed review");
     }
-    assert!(approval_list_pending_impl(&state, "core-approval")
+    assert!(approval_list_pending_impl(&state, "main-skin")
         .await?
         .is_empty());
 
@@ -786,7 +788,7 @@ async fn package_export_writes_files_for_trusted_callers_only_and_round_trips() 
     assert_eq!(bytes.len() as u64, view.size_bytes);
 
     // A trusted window writes a `.zip` file.
-    let trusted = classify_ipc_caller(&state, "core-approval");
+    let trusted = classify_ipc_caller(&state, "core-settings");
     let bad_name = package_export_zip_as(
         &state,
         &trusted,
@@ -1015,7 +1017,7 @@ async fn catalog_list_returns_valid_workflows_with_per_file_load_errors() -> Res
 }
 
 /// The desktop host watches pinned configs: a trusted `bot.toml` edited outside Bot Swarm moves
-/// the Bot to `PendingConfigTrust` and into the `core-approval` list (`SEC-S2`, `T1.5`).
+/// the Bot to `PendingConfigTrust` and into the approval panel's list (`SEC-S2`, `T1.5`).
 #[tokio::test]
 async fn external_bot_toml_edit_is_noticed_and_waits_for_approval() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -1068,7 +1070,7 @@ async fn external_bot_toml_edit_is_noticed_and_waits_for_approval() -> Result<()
         world_bot_state(&state, "bot_watched"),
         Some(BotState::PendingConfigTrust)
     );
-    let pending = config_trust_list_pending_impl(&state, "core-approval").await?;
+    let pending = config_trust_list_pending_impl(&state, "main-skin").await?;
     let item = pending
         .iter()
         .find(|p| p.bot_id.as_ref() == Some(&bot_id))
@@ -1081,9 +1083,9 @@ async fn external_bot_toml_edit_is_noticed_and_waits_for_approval() -> Result<()
     assert!(waiting[0].key.starts_with("config:"), "{waiting:?}");
     assert_eq!(waiting[0].kind, "config");
     assert_eq!(waiting[0].bot_id.as_deref(), Some(bot_id.as_str()));
-    let chat_of = |bot: &str| SlotSubject {
+    let chat_of = |bot: &str| ApprovalSubject {
         bot_id: Some(bot.to_owned()),
-        ..SlotSubject::default()
+        ..ApprovalSubject::default()
     };
     assert!(waiting[0].belongs_to(&chat_of(bot_id.as_str())));
     assert!(!waiting[0].belongs_to(&chat_of("bot_other")));

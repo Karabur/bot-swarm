@@ -8,13 +8,12 @@ use bs_desktop::hit_test::Rect;
 use bs_desktop::hit_test::{point_in_polygon, should_ignore_cursor};
 use bs_desktop::ipc_commands::{
     approval_list_pending_impl, approval_resolve_impl, bot_read_workspace_impl,
-    bot_save_workspace_impl, chat_history_impl, chat_send_message_impl,
-    ensure_trusted_approval_caller, group_chat_history_impl, group_chat_post_impl,
-    package_rollback_impl, plugin_get_settings_impl, plugin_save_settings_impl,
-    prepare_upstream_pr, project_read_manifest_impl, project_save_manifest_impl,
-    session_spawn_detached_task_impl, session_spawn_task_impl, skin_activate_impl,
-    skin_list_available_impl, skin_set_hit_regions_impl, world_get_snapshot_impl,
-    UpstreamPrSubmitInput,
+    bot_save_workspace_impl, chat_history_impl, chat_send_message_impl, ensure_approval_caller,
+    group_chat_history_impl, group_chat_post_impl, package_rollback_impl, plugin_get_settings_impl,
+    plugin_save_settings_impl, prepare_upstream_pr, project_read_manifest_impl,
+    project_save_manifest_impl, session_spawn_detached_task_impl, session_spawn_task_impl,
+    skin_activate_impl, skin_list_available_impl, skin_set_hit_regions_impl,
+    world_get_snapshot_impl, UpstreamPrSubmitInput,
 };
 use bs_desktop::skin_protocol::{
     error_to_http_response, resolve_skin_request_for_window, resolve_skin_uri,
@@ -84,14 +83,16 @@ async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Resul
     )
     .await?;
 
-    // 1. Mandatory SEC-S3 security check: main-skin MUST be rejected
-    let caller_err = ensure_trusted_approval_caller("main-skin")
-        .expect_err("main-skin must fail ensure_trusted_approval_caller");
-    assert!(matches!(
-        caller_err,
-        DesktopError::UntrustedWindowCaller { .. }
-    ));
-    assert!(ensure_trusted_approval_caller("core-approval").is_ok());
+    // 1. Mandatory SEC-S3 security check: only the main skin window (trusted code) answers
+    // approvals. The old Core approval window and any other window are refused.
+    assert!(ensure_approval_caller("main-skin").is_ok());
+    for label in ["core-approval", "core-palette", "some-popup"] {
+        let caller_err = ensure_approval_caller(label).expect_err("only main-skin answers");
+        assert!(matches!(
+            caller_err,
+            DesktopError::UntrustedWindowCaller { .. }
+        ));
+    }
 
     // 2. Bots cannot change skins: a change request for a skin is refused.
     let refused = state
@@ -135,31 +136,31 @@ async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Resul
         other => anyhow::bail!("expected QueuedForApproval, got {other:?}"),
     };
 
-    // 3. The skin window cannot list or resolve approvals
-    let list_err = approval_list_pending_impl(&state, "main-skin")
+    // 3. A window that is not the skin cannot list or resolve approvals
+    let list_err = approval_list_pending_impl(&state, "some-popup")
         .await
-        .expect_err("main-skin cannot list pending approvals");
+        .expect_err("another window cannot list pending approvals");
     assert!(matches!(
         list_err,
         DesktopError::UntrustedWindowCaller { .. }
     ));
 
-    let resolve_err = approval_resolve_impl(&state, "main-skin", req_id.to_string(), true, None)
+    let resolve_err = approval_resolve_impl(&state, "some-popup", req_id.to_string(), true, None)
         .await
-        .expect_err("main-skin cannot resolve approvals");
+        .expect_err("another window cannot resolve approvals");
     assert!(matches!(
         resolve_err,
         DesktopError::UntrustedWindowCaller { .. }
     ));
 
-    // 4. Trusted "core-approval" window lists and approves the change
-    let pending = approval_list_pending_impl(&state, "core-approval").await?;
+    // 4. The approval panel of the (trusted) skin lists and approves the change
+    let pending = approval_list_pending_impl(&state, "main-skin").await?;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].req_id, req_id.to_string());
 
     let resolution = approval_resolve_impl(
         &state,
-        "core-approval",
+        "main-skin",
         req_id.to_string(),
         true,
         Some("LGTM".to_owned()),
@@ -167,6 +168,13 @@ async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Resul
     .await?;
     assert!(resolution.approved);
     assert!(resolution.snapshot_id.is_some());
+    // The audit row names the skin that showed the decision.
+    let approvals = state
+        .db
+        .audit()
+        .list_audit_logs(None, Some("approval_gate.approve"))
+        .await?;
+    assert_eq!(approvals[0].actor, format!("skin:{DEFAULT_SKIN_ID}"));
     let local_plugin = paths.packages_local_dir().join("demo-plugin/plugin.js");
     assert_eq!(
         fs::read_to_string(&local_plugin)?,
@@ -257,7 +265,8 @@ async fn biometric_denial_blocks_high_risk_exec_approval() -> Result<()> {
         other => anyhow::bail!("expected QueuedForApproval, got {other:?}"),
     };
 
-    let err = approval_resolve_impl(&state, "core-approval", req_id.to_string(), true, None)
+    // Touch ID is still Core's: a sensitive approval from the skin's panel needs it.
+    let err = approval_resolve_impl(&state, "main-skin", req_id.to_string(), true, None)
         .await
         .expect_err("biometric rejection must abort approval");
     assert!(matches!(err, DesktopError::BiometricRejected(_)));
@@ -760,7 +769,7 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
 
     // Core trusted protocol blocks "main-skin"
     let trusted_err = resolve_skin_request_for_window(
-        "skin://core-trusted/approval.html",
+        "skin://core-trusted/palette.html",
         "main-skin",
         &local_skin,
         &state.sdk_dist_dir,

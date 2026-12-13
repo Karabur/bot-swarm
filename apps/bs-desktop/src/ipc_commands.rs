@@ -1,17 +1,17 @@
 //! Typed Tauri v2 IPC commands matching `@bot-swarm/skin-sdk` and Core-only security boundaries (`T6.1`, `SEC-S3`).
 
+use crate::approval_inbox::{build_approval_queue_item, ApprovalQueueItem};
 use crate::chat_attachments::{
     read_chat_attachment, remove_stored_attachments, store_chat_attachments,
     validate_chat_attachments, ChatAttachmentData, ChatAttachmentUpload,
 };
 use crate::error::{DesktopError, Result};
 use crate::state::DesktopHostState;
-use crate::trusted_ui::approval_window::{build_approval_queue_item, ApprovalQueueItem};
 use crate::trusted_ui::providers_window::{open_or_focus_providers_window, providers_window_sink};
 use crate::trusted_ui::touchid_macos::{requires_biometric_confirmation, BiometricOutcome};
 use crate::trusted_ui::{
-    caller_label, is_trusted_window_label, TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_AUDIT,
-    TRUSTED_WINDOW_PALETTE, TRUSTED_WINDOW_PROVIDERS,
+    caller_label, is_trusted_window_label, TRUSTED_WINDOW_AUDIT, TRUSTED_WINDOW_PALETTE,
+    TRUSTED_WINDOW_PROVIDERS,
 };
 use crate::window_manager::open_or_recreate_main_skin_window;
 use base64::Engine as _;
@@ -53,10 +53,14 @@ pub(crate) fn now_ms_i64() -> i64 {
         .unwrap_or(0)
 }
 
-/// **Mandatory Security Boundary (`SEC-S3`):** Only the Core-owned `"core-approval"` WebView window
-/// may list or resolve pending self-update / trust approvals.
-pub fn ensure_trusted_approval_caller(window_label: &str) -> Result<()> {
-    if window_label == TRUSTED_WINDOW_APPROVAL {
+/// **Mandatory Security Boundary (`SEC-S3`):** only the main skin window lists or answers the
+/// items that wait for the user (self-updates, package changes, configs, workflow steps,
+/// upstream pull requests, access requests). It runs trusted code only: the built-in skin, or
+/// an installed skin whose files passed the Core security review (architecture §5.3). Any other
+/// window is refused. Core still checks every decision itself: an approval pins the exact
+/// reviewed bytes, and a sensitive one needs Touch ID.
+pub fn ensure_approval_caller(window_label: &str) -> Result<()> {
+    if window_label == MAIN_SKIN_WINDOW_LABEL {
         Ok(())
     } else {
         Err(DesktopError::UntrustedWindowCaller {
@@ -107,7 +111,7 @@ pub fn ensure_trusted_audit_caller(window_label: &str) -> Result<()> {
 pub enum IpcCaller {
     /// Internal Rust Core code path (first-run bootstrap, tests); unreachable from any WebView.
     Core,
-    /// A compiled-in Core trusted window (`core-approval`, `core-palette`) or a page of the
+    /// A compiled-in Core trusted window (`core-palette`) or a page of the
     /// Settings window (`core-settings`, `core-access`, `core-audit`, …).
     TrustedWindow { label: String },
     /// `main-skin`. It runs only trusted code: a built-in skin, or an external skin whose files
@@ -153,6 +157,12 @@ impl IpcCaller {
             Self::UnknownWindow { label } => format!("window:{label}"),
         }
     }
+}
+
+/// The audit actor of a decision made in the approval panel: the skin that showed it
+/// (`skin:<id>`).
+pub fn approval_actor(state: &DesktopHostState, window_label: &str) -> String {
+    classify_ipc_caller(state, window_label).audit_actor()
 }
 
 /// Classifies the caller of an IPC command from its WebView label (`SEC-U1`).
@@ -431,7 +441,7 @@ pub enum ConfigTrustKind {
 }
 
 /// A `bot.toml` / `project.toml` saved on disk but not trusted yet (`SEC-S2`), rendered in
-/// `core-approval` with its exact content.
+/// the approval panel with its exact content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingConfigTrustItem {
     pub kind: ConfigTrustKind,
@@ -450,7 +460,7 @@ pub struct PendingConfigTrustItem {
     pub parse_error: Option<String>,
 }
 
-/// User decision from `core-approval` for one [`PendingConfigTrustItem`].
+/// User decision from the approval panel for one [`PendingConfigTrustItem`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigTrustDecisionInput {
     pub kind: ConfigTrustKind,
@@ -1722,7 +1732,7 @@ async fn settle_config_trust(
 /// Bot Swarm's own UI (Core, Core windows, the skin) auto-trusts the new `bot.toml` hash and
 /// activates it, unless the file changed outside Bot Swarm first ([`refuse_outside_edit`]).
 /// Any other caller only writes the files: the Bot goes to `PendingConfigTrust` and its new
-/// manifest is not registered until the user confirms it in `core-approval` (`SEC-U1`).
+/// manifest is not registered until the user confirms it in the approval panel (`SEC-U1`).
 pub async fn bot_save_workspace_as(
     state: &DesktopHostState,
     caller: &IpcCaller,
@@ -2141,12 +2151,13 @@ fn read_config_for_review(path: &Path) -> Result<(Vec<u8>, String)> {
     Ok((bytes, sha))
 }
 
-/// Lists Bots and Projects whose config waits for user trust (`core-approval` only).
+/// Lists Bots and Projects whose config waits for user trust (the approval panel of the main
+/// skin only, [`ensure_approval_caller`]).
 pub async fn config_trust_list_pending_impl(
     state: &DesktopHostState,
     caller_window_label: &str,
 ) -> Result<Vec<PendingConfigTrustItem>> {
-    ensure_trusted_approval_caller(caller_window_label)?;
+    ensure_approval_caller(caller_window_label)?;
     let mut out = Vec::new();
 
     for proj in state.db.projects().list_projects().await? {
@@ -2210,7 +2221,7 @@ pub async fn config_trust_list_pending_impl(
     Ok(out)
 }
 
-/// Approves or rejects one pending config from `core-approval` (`SEC-S2`, `SEC-S3`).
+/// Approves or rejects one pending config from the approval panel (`SEC-S2`, `SEC-S3`).
 ///
 /// Approval pins exactly the reviewed hash: if the file changed after it was shown, the call
 /// fails and nothing is trusted.
@@ -2219,14 +2230,14 @@ pub async fn config_trust_resolve_impl(
     caller_window_label: &str,
     input: ConfigTrustDecisionInput,
 ) -> Result<ConfigTrustResolution> {
-    ensure_trusted_approval_caller(caller_window_label)?;
+    ensure_approval_caller(caller_window_label)?;
     let pid = input
         .project_id
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(str::parse::<ProjectId>)
         .transpose()?;
-    let actor = format!("trusted_window:{caller_window_label}");
+    let actor = approval_actor(state, caller_window_label);
 
     match input.kind {
         ConfigTrustKind::Bot => {
@@ -2956,7 +2967,7 @@ pub async fn approval_list_pending_impl(
     state: &DesktopHostState,
     caller_window_label: &str,
 ) -> Result<Vec<ApprovalQueueItem>> {
-    ensure_trusted_approval_caller(caller_window_label)?;
+    ensure_approval_caller(caller_window_label)?;
     let records = state
         .db
         .packages()
@@ -2972,7 +2983,7 @@ pub async fn approval_resolve_impl(
     approved: bool,
     note: Option<String>,
 ) -> Result<ApprovalResolution> {
-    ensure_trusted_approval_caller(caller_window_label)?;
+    ensure_approval_caller(caller_window_label)?;
     let parsed_id = req_id.parse::<ChangeReqId>()?;
 
     if approved {
@@ -2992,7 +3003,7 @@ pub async fn approval_resolve_impl(
                             .audit()
                             .insert_audit_log(&NewAuditLog {
                                 timestamp_ms: now_ms_i64(),
-                                actor: caller_window_label.to_owned(),
+                                actor: approval_actor(state, caller_window_label),
                                 action_kind: "approval.biometric_unavailable".to_owned(),
                                 target: rec.target_package_id,
                                 decision: "fallback_core_window".to_owned(),
@@ -3016,7 +3027,11 @@ pub async fn approval_resolve_impl(
 
     let resolution = state
         .approval_gate
-        .resolve_change_request(&parsed_id, decision, caller_window_label)
+        .resolve_change_request(
+            &parsed_id,
+            decision,
+            &approval_actor(state, caller_window_label),
+        )
         .await?;
     Ok(resolution)
 }

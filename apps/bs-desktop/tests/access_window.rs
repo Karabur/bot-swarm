@@ -252,15 +252,16 @@ async fn only_the_core_access_window_reads_or_changes_access_and_security() -> R
         assert!(is_untrusted(
             &access_view_impl(&state, label).await.unwrap_err()
         ));
-        // The approval panel may answer a request (and only that): see the end of this test.
-        if label != "core-approval" {
+        // The skin's approval panel may list and answer a request (and only that): see the end
+        // of this test.
+        if label != "main-skin" {
             assert!(is_untrusted(
                 &access_resolve_impl(&state, label, &request_id, true, Some(GrantScope::Global))
                     .await
                     .unwrap_err()
             ));
         }
-        if label != "core-approval" {
+        if label != "main-skin" {
             assert!(is_untrusted(
                 &access_requests_pending_impl(&state, label)
                     .await
@@ -340,20 +341,21 @@ async fn only_the_core_access_window_reads_or_changes_access_and_security() -> R
         assert!(audit_actors(&state.db, kind).await?.is_empty(), "{kind}");
     }
 
-    // The approval panel lists the request. The panel or the trusted page can answer it.
-    let waiting = access_requests_pending_impl(&state, "core-approval").await?;
+    // The approval panel of the skin lists the request. The panel or the trusted page can
+    // answer it.
+    let waiting = access_requests_pending_impl(&state, "main-skin").await?;
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].id, request_id);
     let answered = access_resolve_impl(
         &state,
-        "core-approval",
+        "main-skin",
         &request_id,
         true,
         Some(GrantScope::Bot),
     )
     .await?;
     assert_eq!(answered.status, "approved");
-    assert!(access_requests_pending_impl(&state, "core-approval")
+    assert!(access_requests_pending_impl(&state, "main-skin")
         .await?
         .is_empty());
     assert!(is_untrusted(

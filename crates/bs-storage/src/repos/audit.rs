@@ -261,7 +261,7 @@ mod tests {
         }
         repo.insert_audit_log(&entry(
             10,
-            "core-approval",
+            "skin:skin-classic-dashboard",
             "approval_gate.reject",
             "pkg_x",
             "deny",

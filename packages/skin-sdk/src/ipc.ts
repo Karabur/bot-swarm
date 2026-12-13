@@ -1,8 +1,17 @@
 import type {
-  ApprovalSlotRect,
-  ApprovalSlotSubject,
+  AccessRequestView,
   ApprovalsState,
   BotId,
+  ConfigTrustDecision,
+  ConfigTrustResolution,
+  GrantScope,
+  PackageChangeItem,
+  PackageChangeResolution,
+  PendingConfigTrustItem,
+  SelfUpdateResolution,
+  SelfUpdateView,
+  UpstreamPrReview,
+  WorkflowApprovalItem,
   BotListItem,
   BotManifest,
   BotModelOptions,
@@ -703,33 +712,94 @@ export class SkinSdkClient {
     return this.transport.invoke<void>("settings_open_window");
   }
 
-  /**
-   * Reserves the place of Core's approval panel in this window, or moves it. `subject` says
-   * what the user looks at there; Core shows the approvals that belong to it. `rect` is `null`
-   * while something of the skin covers the slot. A skin cannot read or answer an approval.
-   * Use `<ApprovalSlot>`, which makes these calls.
-   */
-  approval_slot_set(args: {
-    slot_id: string;
-    subject: ApprovalSlotSubject;
-    rect: ApprovalSlotRect | null;
-  }): Promise<void> {
-    return this.transport.invoke<void>("approval_slot_set", args);
-  }
-
-  /** Gives the approval slot back (the view with the slot closed). */
-  approval_slot_clear(args: { slot_id: string }): Promise<void> {
-    return this.transport.invoke<void>("approval_slot_clear", args);
-  }
-
-  /** What waits for the user's decision (kind and owner only), for badges. */
+  /** What waits for the user's decision (key, kind and owner), for badges and the panel. */
   approvals_state(): Promise<ApprovalsState> {
     return this.transport.invoke<ApprovalsState>("approvals_state");
   }
 
-  /** Fires when the waiting approvals or the height of the open slot change. */
+  /** Fires when the waiting approvals change. */
   onApprovals(cb: (state: ApprovalsState) => void): Promise<() => void> {
     return this.transport.listen<ApprovalsState>("bs://approvals", cb);
+  }
+
+  // The approval calls. Core accepts them only from the main skin window, which runs trusted
+  // code (a built-in or a reviewed skin). Core re-checks each decision itself: the exact
+  // reviewed bytes, a stale hash, and Touch ID for a sensitive approval. Use `<ApprovalPanel>`.
+
+  /** Self-updates that wait for the user. */
+  self_update_list(): Promise<SelfUpdateView[]> {
+    return this.transport.invoke<SelfUpdateView[]>("self_update_list");
+  }
+
+  /** Rejects a self-update, or installs it and restarts Bot Swarm. */
+  self_update_resolve(args: {
+    request_id: string;
+    approved: boolean;
+    note: string | null;
+  }): Promise<SelfUpdateResolution> {
+    return this.transport.invoke<SelfUpdateResolution>("self_update_resolve", args);
+  }
+
+  /** Package changes that wait for the user. */
+  approval_list_pending(): Promise<PackageChangeItem[]> {
+    return this.transport.invoke<PackageChangeItem[]>("approval_list_pending");
+  }
+
+  /** Approves or rejects a package change. An approval may ask for Touch ID. */
+  approval_resolve(args: {
+    req_id: string;
+    approved: boolean;
+    note: string | null;
+  }): Promise<PackageChangeResolution> {
+    return this.transport.invoke<PackageChangeResolution>("approval_resolve", args);
+  }
+
+  /** `bot.toml` and `project.toml` files that wait for trust, with their exact content. */
+  config_trust_list_pending(): Promise<PendingConfigTrustItem[]> {
+    return this.transport.invoke<PendingConfigTrustItem[]>("config_trust_list_pending");
+  }
+
+  /** Trusts the exact content with hash `decision.sha256`, or keeps it untrusted. */
+  config_trust_resolve(decision: ConfigTrustDecision): Promise<ConfigTrustResolution> {
+    return this.transport.invoke<ConfigTrustResolution>("config_trust_resolve", { decision });
+  }
+
+  /** Workflow steps that wait for the user. */
+  workflow_approvals_list(): Promise<WorkflowApprovalItem[]> {
+    return this.transport.invoke<WorkflowApprovalItem[]>("workflow_approvals_list");
+  }
+
+  /** Continues a workflow step, or stops the workflow. */
+  workflow_approval_resolve(args: {
+    session_id: string;
+    step_id: string;
+    approved: boolean;
+  }): Promise<void> {
+    return this.transport.invoke<void>("workflow_approval_resolve", args);
+  }
+
+  /** Upstream pull requests that wait for the user, with the content Core sends. */
+  upstream_prs_pending(): Promise<UpstreamPrReview[]> {
+    return this.transport.invoke<UpstreamPrReview[]>("upstream_prs_pending");
+  }
+
+  /** Submits a queued pull request on GitHub, or discards it. */
+  upstream_pr_resolve(args: { request_id: string; submit: boolean }): Promise<UpstreamPrStatus> {
+    return this.transport.invoke<UpstreamPrStatus>("upstream_pr_resolve", args);
+  }
+
+  /** Access requests that wait for the user. */
+  access_requests_pending(): Promise<AccessRequestView[]> {
+    return this.transport.invoke<AccessRequestView[]>("access_requests_pending");
+  }
+
+  /** Allows an access request for `scope`, or denies it (`scope` is `null` then). */
+  access_resolve(args: {
+    request_id: string;
+    approve: boolean;
+    scope: GrantScope | null;
+  }): Promise<AccessRequestView> {
+    return this.transport.invoke<AccessRequestView>("access_resolve", args);
   }
 
   onWorldDelta(cb: (delta: WorldDelta) => void): Promise<() => void> {

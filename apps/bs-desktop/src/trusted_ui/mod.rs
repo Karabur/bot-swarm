@@ -1,10 +1,10 @@
-//! Unspoofable Core-owned trusted UI windows (`core-approval`, `core-palette`, `core-settings`,
-//! TouchID) (`T6.4`).
+//! Unspoofable Core-owned trusted UI windows (`core-palette`, `core-settings`, TouchID)
+//! (`T6.4`). Approvals are shown by the skin (`<ApprovalPanel>` of the Skin SDK); Core checks
+//! each decision ([`crate::ipc_commands::ensure_approval_caller`]).
 //!
 //! The Settings window (`core-settings`) shows several pages; its sidebar switches between
 //! them. Each page keeps its own IPC rights: see [`SettingsSection`] and [`caller_label`].
 
-pub mod approval_window;
 pub mod palette_window;
 pub mod providers_window;
 pub mod settings_window;
@@ -14,8 +14,6 @@ use crate::error::{DesktopError, Result};
 use crate::skin_protocol::{SkinAssetResponse, TRUSTED_CORE_CSP};
 use tauri::WebviewWindow;
 
-/// Trusted window label for deterministic `SEC-U1` / `SEC-S3` approval resolution.
-pub const TRUSTED_WINDOW_APPROVAL: &str = "core-approval";
 /// Trusted window label for the Core `Cmd+K` / `Cmd+Shift+Space` Command Palette.
 pub const TRUSTED_WINDOW_PALETTE: &str = "core-palette";
 /// Label of the Core Settings window. It is also the caller label of its Sandbox page (sandbox
@@ -41,8 +39,6 @@ pub const SETTINGS_UNKNOWN_PAGE_LABEL: &str = "core-settings:unknown-page";
 /// Host of the compiled-in trusted pages: `skin://core-trusted/<page>`.
 pub const TRUSTED_ASSET_HOST: &str = "core-trusted";
 
-/// Compiled-in approval UI HTML (never overridable by `packages/local/`).
-pub const APPROVAL_HTML: &str = include_str!("../../trusted-assets/approval.html");
 /// Compiled-in command palette HTML (never overridable by `packages/local/`).
 pub const PALETTE_HTML: &str = include_str!("../../trusted-assets/palette.html");
 
@@ -211,8 +207,7 @@ pub fn caller_label(window: &WebviewWindow) -> String {
 pub fn is_trusted_window_label(label: &str) -> bool {
     matches!(
         label,
-        TRUSTED_WINDOW_APPROVAL
-            | TRUSTED_WINDOW_PALETTE
+        TRUSTED_WINDOW_PALETTE
             | TRUSTED_WINDOW_AUDIT
             | TRUSTED_WINDOW_PROVIDERS
             | TRUSTED_WINDOW_SETTINGS
@@ -233,7 +228,7 @@ fn trusted_html(body: Vec<u8>) -> SkinAssetResponse {
 /// Serves compiled-in trusted HTML assets exclusively to matching Core window labels.
 ///
 /// Never reads from `packages/local/` (`SEC-S3`). The Settings window gets every Settings page;
-/// the approval panel and the palette get only their own page.
+/// the palette gets only its own page.
 pub fn resolve_trusted_asset(rel_path: &str, window_label: &str) -> Result<SkinAssetResponse> {
     let trimmed = rel_path.trim_start_matches('/');
     let not_found = || {
@@ -242,10 +237,6 @@ pub fn resolve_trusted_asset(rel_path: &str, window_label: &str) -> Result<SkinA
         )))
     };
     match window_label {
-        TRUSTED_WINDOW_APPROVAL => match trimmed {
-            "" | "index.html" | "approval.html" => Ok(trusted_html(APPROVAL_HTML.into())),
-            _ => not_found(),
-        },
         TRUSTED_WINDOW_PALETTE => match trimmed {
             "" | "index.html" | "palette.html" => Ok(trusted_html(PALETTE_HTML.into())),
             _ => not_found(),
@@ -273,28 +264,25 @@ mod tests {
 
     #[test]
     fn trusted_assets_reject_main_skin_and_serve_core_windows() {
-        let err = resolve_trusted_asset("approval.html", "main-skin")
-            .expect_err("main-skin must not read core-approval assets");
+        let err = resolve_trusted_asset("palette.html", "main-skin")
+            .expect_err("main-skin must not read Core window assets");
         assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
-
-        let approval = resolve_trusted_asset("approval.html", TRUSTED_WINDOW_APPROVAL)
-            .expect("core-approval must load embedded approval.html");
-        assert_eq!(approval.status, 200);
-        assert!(String::from_utf8_lossy(&approval.body).contains("Waiting for your approval"));
+        // The approval window is gone: its old label loads nothing.
+        let err = resolve_trusted_asset("approval.html", "core-approval")
+            .expect_err("no core-approval window any more");
+        assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
 
         let palette = resolve_trusted_asset("palette.html", TRUSTED_WINDOW_PALETTE)
             .expect("core-palette must load embedded palette.html");
         assert_eq!(palette.status, 200);
         assert!(String::from_utf8_lossy(&palette.body).contains("Command Palette"));
 
-        // Only the Settings window loads a Settings page. The approval panel and the palette
-        // load only their own page, and no other label loads anything.
+        // Only the Settings window loads a Settings page. The palette loads only its own page,
+        // and no other label loads anything.
         for section in SettingsSection::ALL {
-            for label in [TRUSTED_WINDOW_APPROVAL, TRUSTED_WINDOW_PALETTE] {
-                let err = resolve_trusted_asset(section.page(), label)
-                    .expect_err("each trusted window only loads its own page");
-                assert!(matches!(err, DesktopError::NotFound(_)), "{label}");
-            }
+            let err = resolve_trusted_asset(section.page(), TRUSTED_WINDOW_PALETTE)
+                .expect_err("each trusted window only loads its own page");
+            assert!(matches!(err, DesktopError::NotFound(_)));
             for label in [
                 "main-skin",
                 "evil",
@@ -354,12 +342,6 @@ mod tests {
         }
         // The Bot's reason is untrusted text. The page never builds HTML from data.
         assert!(!access_html.contains("innerHTML"));
-
-        let approval_html = String::from_utf8_lossy(&approval.body);
-        assert!(approval_html.contains("config_trust_list_pending"));
-        assert!(approval_html.contains("config_trust_resolve"));
-        assert!(approval_html.contains("self_update_list"));
-        assert!(approval_html.contains("self_update_resolve"));
     }
 
     #[test]

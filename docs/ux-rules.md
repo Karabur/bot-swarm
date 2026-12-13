@@ -62,7 +62,7 @@ Before code opens, shows or focuses something, ask: *did the user ask for this, 
 
 ### Example: approvals
 
-Approvals follow this rule (`apps/bs-desktop/src/approval_panel.rs`,
+Approvals follow this rule (`packages/skin-sdk/src/components/approvals/ApprovalPanel.tsx`,
 `apps/bs-desktop/src/approval_inbox.rs`). Core never opens a window for an approval. The item
 waits in the approval panel of its context: above the message box of the chat, or at the top
 of the Packages view. In other places the user sees only counts: on the Bot row, on the group

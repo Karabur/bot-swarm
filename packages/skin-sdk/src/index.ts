@@ -89,7 +89,13 @@ export {
   type ActiveSessionsRailProps,
 } from "./components/rail/ActiveSessionsRail.js";
 export { ChatPane, type ChatPaneProps } from "./components/chat/ChatPane.js";
-export { ApprovalSlot, type ApprovalSlotProps } from "./components/approvals/ApprovalSlot.js";
+export { ApprovalPanel, type ApprovalPanelProps } from "./components/approvals/ApprovalPanel.js";
+export {
+  approvalKey,
+  useApprovalPanel,
+  type ApprovalEntry,
+  type ApprovalPanelState,
+} from "./components/approvals/use-approval-panel.js";
 export { ApprovalBadge } from "./components/approvals/ApprovalBadge.js";
 export {
   approvalBelongsTo,

@@ -63,8 +63,8 @@ Every change to the self-update code must keep these true. A test shows each one
    use the commit ID of the request. A new commit needs a new request.
 4. **The diff is against the running build.** The base is the commit of the build that runs,
    not the branch point. Commits that the update drops show as a warning.
-5. **Only the trusted approval panel approves.** `self_update_resolve` checks the caller
-   WebView. A flagged diff is marked in the panel; it needs no Touch ID (removed 2026-12-09:
+5. **Only the trusted approval panel approves.** `self_update_resolve` accepts only the
+   `main-skin` window, whose skin is trusted code (since 2026-12-13; before, the `core-approval` WebView). A flagged diff is marked in the panel; it needs no Touch ID (removed 2026-12-09:
    the panel is the gate, and the extra prompt added friction, not a boundary).
 6. **The sensitive-path rules are in the running app.** A commit cannot change the rules that
    review it.
@@ -186,7 +186,9 @@ Statuses: `building`, `build_failed`, `pending_approval`, `rejected`, `supersede
 > `tests/approval-page.test.ts`.
 >
 > **Status (2026-12-09):** The approval window is now the approval panel in the chat of the
-> Bot that asked (`approval_panel.rs`, architecture §5.3). No window opens for a request.
+> Bot that asked (`approval_inbox.rs`, architecture §5.3). No window opens for a request.
+> Since 2026-12-13 the panel is `<ApprovalPanel>` of the Skin SDK, and `self_update_resolve`
+> accepts the `main-skin` window (the active skin is trusted code).
 
 ### Task `SU.7`: Builder Template, Runbook and CHANGELOG
 

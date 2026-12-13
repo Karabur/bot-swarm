@@ -7,9 +7,10 @@ use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bs_desktop::ipc_commands::UpstreamPrSubmitInput;
+use bs_desktop::ipc_commands::MAIN_SKIN_WINDOW_LABEL;
 use bs_desktop::state::{AckTestExecutor, DesktopHostState};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
-use bs_desktop::trusted_ui::{TRUSTED_WINDOW_ACCESS, TRUSTED_WINDOW_APPROVAL};
+use bs_desktop::trusted_ui::TRUSTED_WINDOW_ACCESS;
 use bs_desktop::upstream_pr_commands::{
     upstream_pr_queue_impl, upstream_pr_resolve_impl, upstream_pr_status_impl,
     upstream_prs_pending_impl, UpstreamPrState,
@@ -155,14 +156,14 @@ async fn a_queued_pr_is_sent_only_after_approval_with_the_stored_token() -> Resu
 
     // Only the approval panel reads the content or decides.
     assert!(matches!(
-        upstream_prs_pending_impl(&state, "main-skin"),
+        upstream_prs_pending_impl(&state, "core-approval"),
         Err(DesktopError::UntrustedWindowCaller { .. })
     ));
     assert!(matches!(
         upstream_pr_resolve_impl(&state, TRUSTED_WINDOW_ACCESS, &queued.request_id, true).await,
         Err(DesktopError::UntrustedWindowCaller { .. })
     ));
-    let pending = upstream_prs_pending_impl(&state, TRUSTED_WINDOW_APPROVAL)?;
+    let pending = upstream_prs_pending_impl(&state, MAIN_SKIN_WINDOW_LABEL)?;
     assert_eq!(pending.len(), 1);
     let content = serde_json::to_string(&pending[0].request)?;
     assert!(!content.contains(TOKEN), "the secret was not removed");
@@ -173,7 +174,7 @@ async fn a_queued_pr_is_sent_only_after_approval_with_the_stored_token() -> Resu
 
     // Submit: the stored token goes to GitHub, the PR is opened.
     let done =
-        upstream_pr_resolve_impl(&state, TRUSTED_WINDOW_APPROVAL, &queued.request_id, true).await?;
+        upstream_pr_resolve_impl(&state, MAIN_SKIN_WINDOW_LABEL, &queued.request_id, true).await?;
     assert_eq!(
         done.state,
         UpstreamPrState::Submitted {
@@ -203,18 +204,17 @@ async fn a_queued_pr_is_sent_only_after_approval_with_the_stored_token() -> Resu
         done.state
     );
     assert!(
-        upstream_pr_resolve_impl(&state, TRUSTED_WINDOW_APPROVAL, &queued.request_id, true)
+        upstream_pr_resolve_impl(&state, MAIN_SKIN_WINDOW_LABEL, &queued.request_id, true)
             .await
             .is_err()
     );
-    assert!(upstream_prs_pending_impl(&state, TRUSTED_WINDOW_APPROVAL)?.is_empty());
+    assert!(upstream_prs_pending_impl(&state, MAIN_SKIN_WINDOW_LABEL)?.is_empty());
 
     // Discard sends nothing.
     let before = seen.lock().expect("lock").len();
     let second = upstream_pr_queue_impl(&state, input()).await?;
     let discarded =
-        upstream_pr_resolve_impl(&state, TRUSTED_WINDOW_APPROVAL, &second.request_id, false)
-            .await?;
+        upstream_pr_resolve_impl(&state, MAIN_SKIN_WINDOW_LABEL, &second.request_id, false).await?;
     assert_eq!(discarded.state, UpstreamPrState::Discarded);
     assert_eq!(seen.lock().expect("lock").len(), before);
     Ok(())

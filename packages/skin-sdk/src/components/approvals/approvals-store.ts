@@ -1,9 +1,9 @@
 import { useSyncExternalStore } from "react";
 import type { SkinSdkClient } from "../../ipc.js";
 import { useSkinClient } from "../../sdk-context.js";
-import type { ApprovalSlotSubject, ApprovalsState, WaitingApproval } from "../../types.js";
+import type { ApprovalSubject, ApprovalsState, WaitingApproval } from "../../types.js";
 
-const EMPTY: ApprovalsState = { waiting: [], slot: null };
+const EMPTY: ApprovalsState = { waiting: [] };
 
 /** The approvals state of one client: read once, then kept current by Core's event. */
 class ApprovalsStore {
@@ -58,8 +58,8 @@ class ApprovalsStore {
 const stores = new WeakMap<SkinSdkClient, ApprovalsStore>();
 
 /**
- * What waits for the user's decision, and the height of the open approval slot. Use it for
- * badges: a skin shows that something waits, never the item itself.
+ * What waits for the user's decision: key, kind and owner of each item. Use it for
+ * badges, and `<ApprovalPanel>` uses it to know what to show.
  */
 export function useApprovals(): ApprovalsState {
   const client = useSkinClient();
@@ -72,11 +72,11 @@ export function useApprovals(): ApprovalsState {
 }
 
 /**
- * Whether Core shows `item` in a slot with `subject`. The same rule as in Core: an item of a
+ * Whether `item` waits in the context `subject`. The same rule as in Core: an item of a
  * Bot belongs to the chat of that Bot; an item of a Project with no Bot belongs to every chat
  * of that Project; an item with neither belongs to the Packages view.
  */
-export function approvalBelongsTo(item: WaitingApproval, subject: ApprovalSlotSubject): boolean {
+export function approvalBelongsTo(item: WaitingApproval, subject: ApprovalSubject): boolean {
   if (item.bot_id) {
     return (
       subject.bot_id === item.bot_id &&
@@ -88,6 +88,6 @@ export function approvalBelongsTo(item: WaitingApproval, subject: ApprovalSlotSu
 }
 
 /** How many approvals wait in the context `subject`. */
-export function countWaitingApprovals(state: ApprovalsState, subject: ApprovalSlotSubject): number {
+export function countWaitingApprovals(state: ApprovalsState, subject: ApprovalSubject): number {
   return state.waiting.filter((item) => approvalBelongsTo(item, subject)).length;
 }

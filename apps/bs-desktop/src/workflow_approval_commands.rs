@@ -1,7 +1,7 @@
 //! Trusted answers to workflow `human_approval` steps (`T5.3`).
 //!
-//! A paused workflow waits until the user answers in the Core-owned approval panel. Only that
-//! window may list or answer the steps; a skin or an agent cannot.
+//! A paused workflow waits until the user answers in the approval panel of the skin. Only the
+//! main skin window may list or answer the steps ([`ensure_approval_caller`]); an agent cannot.
 
 use bs_proto::SessionId;
 use bs_runtime::WorkflowApprovalItem;
@@ -9,7 +9,7 @@ use bs_storage::NewAuditLog;
 use tauri::{State, WebviewWindow};
 
 use crate::error::{DesktopError, Result};
-use crate::ipc_commands::ensure_trusted_approval_caller;
+use crate::ipc_commands::ensure_approval_caller;
 use crate::state::DesktopHostState;
 
 /// Audit action for an answered workflow approval step.
@@ -19,7 +19,7 @@ pub async fn workflow_approvals_list_impl(
     state: &DesktopHostState,
     caller_window_label: &str,
 ) -> Result<Vec<WorkflowApprovalItem>> {
-    ensure_trusted_approval_caller(caller_window_label)?;
+    ensure_approval_caller(caller_window_label)?;
     Ok(bs_runtime::list_waiting_approvals(&state.db).await?)
 }
 
@@ -30,7 +30,7 @@ pub async fn workflow_approval_resolve_impl(
     step_id: &str,
     approved: bool,
 ) -> Result<()> {
-    ensure_trusted_approval_caller(caller_window_label)?;
+    ensure_approval_caller(caller_window_label)?;
     let session_id: SessionId = session_id
         .parse()
         .map_err(|_| DesktopError::Access(format!("`{session_id}` is not a session id")))?;

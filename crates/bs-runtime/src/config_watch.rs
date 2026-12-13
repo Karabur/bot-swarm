@@ -9,7 +9,7 @@
 //! - removes the Bot or Project from the [`SessionScheduler`],
 //! - writes a `config_trust.pending` audit row,
 //! - sends the usual World Graph upsert (Bot state `PendingConfigTrust`, Project
-//!   `pending_config_trust`), so `core-approval` lists it.
+//!   `pending_config_trust`), so the approval panel lists it.
 //!
 //! If the file goes back to the trusted hash, the Bot or Project is trusted and registered again.
 //!

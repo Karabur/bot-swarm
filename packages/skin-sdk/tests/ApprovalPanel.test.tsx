@@ -1,0 +1,338 @@
+// The approval panel and the badges. The panel shows the items that wait in its context and
+// answers them with the approval calls; Core checks each decision again.
+import { act, fireEvent, waitFor } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { ApprovalBadge } from "../src/components/approvals/ApprovalBadge.js";
+import { ApprovalPanel } from "../src/components/approvals/ApprovalPanel.js";
+import { approvalBelongsTo } from "../src/components/approvals/approvals-store.js";
+import { approvalKey } from "../src/components/approvals/use-approval-panel.js";
+import { BotRoster } from "../src/components/BotRoster.js";
+import type {
+  AccessRequestView,
+  ApprovalKind,
+  ApprovalsState,
+  PackageChangeItem,
+  PendingConfigTrustItem,
+  SelfUpdateView,
+  WaitingApproval,
+} from "../src/types.js";
+import { callsOf, createTestSdk, hostResult, need, renderWithSdk, type TestSdk } from "./harness.js";
+
+const waiting = (
+  key: string,
+  kind: ApprovalKind,
+  bot_id: string | null,
+  project_id: string | null,
+): WaitingApproval => ({ key, kind, bot_id, project_id });
+
+const item = (bot_id: string | null, project_id: string | null): WaitingApproval =>
+  waiting(`self-update:${bot_id ?? ""}${project_id ?? ""}`, "self_update", bot_id, project_id);
+
+function packageItem(over: Partial<PackageChangeItem> = {}): PackageChangeItem {
+  return { ...hostResult<PackageChangeItem[]>("approval_list_pending")[0]!, ...over };
+}
+
+function configItem(over: Partial<PendingConfigTrustItem> = {}): PendingConfigTrustItem {
+  return { ...hostResult<PendingConfigTrustItem[]>("config_trust_list_pending")[0]!, ...over };
+}
+
+function accessItem(over: Partial<AccessRequestView> = {}): AccessRequestView {
+  return { ...hostResult<AccessRequestView[]>("access_requests_pending")[0]!, ...over };
+}
+
+/** Core says that `items` wait. */
+function announce(sdk: TestSdk, items: WaitingApproval[]): void {
+  act(() => sdk.transport.emitEvent("bs://approvals", { waiting: items } satisfies ApprovalsState));
+}
+
+/** Opens the row of the panel with `key`. */
+function openRow(container: HTMLElement, index = 0): HTMLDetailsElement {
+  const rows = container.querySelectorAll<HTMLDetailsElement>(".bs-approval-row");
+  const row = rows[index];
+  if (!row) throw new Error(`no row ${index}`);
+  row.open = true;
+  return row;
+}
+
+function button(root: ParentNode, text: string): HTMLButtonElement {
+  const found = [...root.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent?.trim() === text,
+  );
+  if (!found) throw new Error(`no button "${text}"`);
+  return found;
+}
+
+describe("approvalBelongsTo", () => {
+  it("follows Core's rule: the Bot, then the Project, then Packages", () => {
+    const chat = { bot_id: "b1", project_id: "p1" };
+    expect(approvalBelongsTo(item("b1", "p1"), chat)).toBe(true);
+    expect(approvalBelongsTo(item("b1", null), chat)).toBe(true);
+    expect(approvalBelongsTo(item("b1", "p2"), chat)).toBe(false);
+    expect(approvalBelongsTo(item("b2", "p1"), chat)).toBe(false);
+    expect(approvalBelongsTo(item(null, "p1"), chat)).toBe(true);
+    expect(approvalBelongsTo(item(null, "p1"), { project_id: "p2" })).toBe(false);
+    expect(approvalBelongsTo(item(null, null), chat)).toBe(false);
+    expect(approvalBelongsTo(item(null, null), { packages: true })).toBe(true);
+    expect(approvalBelongsTo(item("b1", null), { packages: true })).toBe(false);
+  });
+});
+
+describe("approvalKey", () => {
+  it("makes the keys that Core makes in approval_inbox.rs", () => {
+    expect(approvalKey("package", packageItem({ req_id: "chg_9" }))).toBe("package:chg_9");
+    expect(approvalKey("config", configItem({ config_path: "/p/bot.toml", sha256: "ff" }))).toBe(
+      "config:/p/bot.toml:ff",
+    );
+    expect(approvalKey("access", accessItem({ id: "acc_2" }))).toBe("access:acc_2");
+    const view = hostResult<SelfUpdateView[]>("self_update_list")[0]!;
+    expect(approvalKey("self_update", view)).toBe(`self-update:${view.request.id}`);
+  });
+});
+
+describe("<ApprovalPanel>", () => {
+  it("shows nothing and reads nothing while nothing waits here", async () => {
+    const sdk = createTestSdk();
+    const view = renderWithSdk(<ApprovalPanel botId="bot_main" projectId="proj_a" />, sdk);
+    announce(sdk, [waiting("package:chg_x", "package", "bot_other", null)]);
+    await waitFor(() => expect(callsOf(sdk, "approvals_state")).toHaveLength(1));
+    expect(view.container.querySelector(".bs-approval-panel")).toBeNull();
+    expect(callsOf(sdk, "approval_list_pending")).toHaveLength(0);
+  });
+
+  it("lists the items of its context only, and shows the Bot's words as text", async () => {
+    const sdk = createTestSdk();
+    const mine = packageItem({
+      req_id: "chg_1",
+      rationale: '<img src=x onerror="window.pwned=1"> make it blue',
+      diff_text: "@@ -1 +1 @@\n-old\n+<b>new</b>",
+    });
+    const other = packageItem({ req_id: "chg_2", bot_id: "bot_other" });
+    sdk.transport.onInvoke("approval_list_pending", () => [mine, other]);
+    const view = renderWithSdk(<ApprovalPanel botId="bot_main" projectId="proj_a" />, sdk);
+    announce(sdk, [
+      waiting("package:chg_1", "package", "bot_main", null),
+      waiting("package:chg_2", "package", "bot_other", null),
+    ]);
+
+    await waitFor(() => expect(view.container.querySelectorAll(".bs-approval-row")).toHaveLength(1));
+    // Only the lists of the kinds that wait here are read.
+    expect(callsOf(sdk, "config_trust_list_pending")).toHaveLength(0);
+    const row = openRow(view.container);
+    expect(row.querySelector(".bs-approval-kind")?.textContent).toBe("Package change");
+    expect(row.querySelector("img")).toBeNull();
+    expect(row.querySelector("b")).toBeNull();
+    expect(need(row, ".bs-approval-quote blockquote").textContent).toBe(mine.rationale);
+    expect(need(row, ".bs-approval-quote").textContent).toContain("Bot Swarm did not check it");
+    expect(need(row, '[data-line="add"]').textContent).toBe("+<b>new</b>\n");
+    expect(need(row, '[data-line="del"]').textContent).toBe("-old\n");
+    expect(need(row, '.bs-approval-tag[data-tone="risk"]').textContent).toBe(
+      "+net: api.example.com",
+    );
+  });
+
+  it("approves with the note, keeps the buttons locked while Core decides, then lets the item go", async () => {
+    const sdk = createTestSdk();
+    let list = [packageItem({ req_id: "chg_1", requires_touchid: true })];
+    let finish: (() => void) | null = null;
+    sdk.transport.onInvoke("approval_list_pending", () => list);
+    sdk.transport.onInvoke(
+      "approval_resolve",
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({});
+        }),
+    );
+    const view = renderWithSdk(<ApprovalPanel botId="bot_main" />, sdk);
+    announce(sdk, [waiting("package:chg_1", "package", "bot_main", "proj_a")]);
+    await waitFor(() => expect(view.container.querySelector(".bs-approval-row")).not.toBeNull());
+    const row = openRow(view.container);
+
+    fireEvent.change(need(row, "textarea"), { target: { value: " looks fine " } });
+    const approve = button(row, "Approve (Touch ID)");
+    fireEvent.click(approve);
+    await waitFor(() => expect(callsOf(sdk, "approval_resolve")).toHaveLength(1));
+    expect(callsOf(sdk, "approval_resolve")[0]).toEqual({
+      req_id: "chg_1",
+      approved: true,
+      note: "looks fine",
+    });
+    expect(approve.disabled).toBe(true);
+    expect(button(row, "Reject").disabled).toBe(true);
+
+    // Core's event comes first: the card stays while the decision runs.
+    list = [];
+    announce(sdk, []);
+    await waitFor(() => expect(callsOf(sdk, "approval_list_pending").length).toBeGreaterThan(0));
+    expect(view.container.querySelector(".bs-approval-row")).not.toBeNull();
+
+    await act(async () => finish?.());
+    await waitFor(() => expect(view.container.querySelector(".bs-approval-panel")).toBeNull());
+  });
+
+  it("keeps a failed decision on the card, with the error, until the user reviews it again", async () => {
+    const sdk = createTestSdk();
+    const reviewed = configItem({ sha256: "aa" });
+    let list = [reviewed];
+    sdk.transport.onInvoke("config_trust_list_pending", () => list);
+    sdk.transport.onInvoke("config_trust_resolve", () => {
+      throw new Error("bot.toml changed after it was reviewed");
+    });
+    const view = renderWithSdk(<ApprovalPanel botId="bot_main" projectId="proj_a" />, sdk);
+    announce(sdk, [waiting("config:/p/bot.toml:aa", "config", "bot_main", "proj_a")]);
+    await waitFor(() => expect(view.container.querySelector(".bs-approval-row")).not.toBeNull());
+    const row = openRow(view.container);
+    fireEvent.click(button(row, "Trust this exact content"));
+    await waitFor(() => expect(row.querySelector('[role="alert"]')).not.toBeNull());
+    expect(callsOf(sdk, "config_trust_resolve")[0]).toEqual({
+      decision: {
+        kind: "bot",
+        project_id: "proj_a",
+        bot_id: "bot_main",
+        sha256: "aa",
+        approved: true,
+        note: null,
+      },
+    });
+    expect(need(row, '[role="alert"]').textContent).toContain("changed after it was reviewed");
+    expect(need(row, '[role="alert"]').textContent).toContain("Nothing was decided");
+    expect(button(row, "Trust this exact content").disabled).toBe(false);
+
+    // The file changed: a new hash is a new key. The old card waits for "Review again".
+    list = [configItem({ sha256: "bb" })];
+    announce(sdk, [waiting("config:/p/bot.toml:bb", "config", "bot_main", "proj_a")]);
+    await waitFor(() => expect(view.container.querySelectorAll(".bs-approval-row")).toHaveLength(2));
+    fireEvent.click(button(row, "Review again"));
+    await waitFor(() => expect(view.container.querySelectorAll(".bs-approval-row")).toHaveLength(1));
+    const fresh = openRow(view.container);
+    expect(need(fresh, ".bs-approval-tag:last-child").textContent).toContain("sha256 bb");
+  });
+
+  it("cannot trust a config that does not parse", async () => {
+    const sdk = createTestSdk();
+    sdk.transport.onInvoke("config_trust_list_pending", () => [
+      configItem({ parse_error: "expected `=`" }),
+    ]);
+    const view = renderWithSdk(<ApprovalPanel botId="bot_main" projectId="proj_a" />, sdk);
+    announce(sdk, [waiting("config:/p/bot.toml:ab12", "config", "bot_main", "proj_a")]);
+    await waitFor(() => expect(view.container.querySelector(".bs-approval-row")).not.toBeNull());
+    const row = openRow(view.container);
+    expect(button(row, "Trust this exact content").disabled).toBe(true);
+    expect(row.textContent).toContain("Cannot activate as-is: expected `=`");
+  });
+
+  it("allows an access request for the chosen scope, and only denies one with no scope", async () => {
+    const sdk = createTestSdk();
+    sdk.transport.onInvoke("access_requests_pending", () => [
+      accessItem({ id: "acc_1" }),
+      accessItem({ id: "acc_2", scopes: [], reason: "" }),
+    ]);
+    const view = renderWithSdk(<ApprovalPanel botId="bot_main" projectId="proj_a" />, sdk);
+    announce(sdk, [
+      waiting("access:acc_1", "access", "bot_main", "proj_a"),
+      waiting("access:acc_2", "access", "bot_main", "proj_a"),
+    ]);
+    await waitFor(() => expect(view.container.querySelectorAll(".bs-approval-row")).toHaveLength(2));
+    const first = openRow(view.container, 0);
+    expect(need(first, ".bs-approval-quote").textContent).toContain(
+      "Reason in the Bot's own words",
+    );
+    fireEvent.change(need(first, "select"), { target: { value: "bot" } });
+    fireEvent.click(button(first, "Allow"));
+    await waitFor(() => expect(callsOf(sdk, "access_resolve")).toHaveLength(1));
+    expect(callsOf(sdk, "access_resolve")[0]).toEqual({
+      request_id: "acc_1",
+      approve: true,
+      scope: "bot",
+    });
+
+    const second = openRow(view.container, 1);
+    expect(button(second, "Allow").disabled).toBe(true);
+    fireEvent.click(button(second, "Deny"));
+    await waitFor(() => expect(callsOf(sdk, "access_resolve")).toHaveLength(2));
+    expect(callsOf(sdk, "access_resolve")[1]).toEqual({
+      request_id: "acc_2",
+      approve: false,
+      scope: null,
+    });
+  });
+
+  it("keeps an approved self-update on the panel with the result until the app restarts", async () => {
+    const sdk = createTestSdk();
+    const view0 = hostResult<SelfUpdateView[]>("self_update_list")[0]!;
+    sdk.transport.onInvoke("self_update_list", () => [view0]);
+    sdk.transport.onInvoke("self_update_resolve", () => ({
+      request_id: view0.request.id,
+      status: "installed",
+      restarting: true,
+      message: "Installed. Bot Swarm restarts now.",
+    }));
+    const view = renderWithSdk(<ApprovalPanel botId="bot_main" projectId="proj_a" />, sdk);
+    announce(sdk, [waiting(`self-update:${view0.request.id}`, "self_update", "bot_main", "proj_a")]);
+    await waitFor(() => expect(view.container.querySelector(".bs-approval-row")).not.toBeNull());
+    const row = openRow(view.container);
+    expect(row.textContent).toContain("This update changes sensitive areas");
+    fireEvent.click(button(row, "Approve, install and restart"));
+    await waitFor(() => expect(row.querySelector('[role="status"]')).not.toBeNull());
+    expect(need(row, '[role="status"]').textContent).toContain("Bot Swarm restarts now");
+    // The request no longer waits, but the card stays with the result.
+    announce(sdk, []);
+    await act(async () => {});
+    expect(view.container.querySelector(".bs-approval-row")).not.toBeNull();
+    expect(button(row, "Approve, install and restart").disabled).toBe(true);
+  });
+
+  it("shows the items of the Packages view there", async () => {
+    const sdk = createTestSdk();
+    sdk.transport.onInvoke("approval_list_pending", () => [
+      packageItem({ req_id: "chg_core", bot_id: null }),
+    ]);
+    const view = renderWithSdk(<ApprovalPanel packages />, sdk);
+    announce(sdk, [waiting("package:chg_core", "package", null, null)]);
+    await waitFor(() => expect(view.container.querySelector(".bs-approval-row")).not.toBeNull());
+    expect(view.container.querySelector(".bs-approval-title")?.textContent).toContain(
+      "skin-classic-dashboard",
+    );
+  });
+});
+
+describe("approval badges", () => {
+  it("counts what waits in a context, and shows nothing when nothing waits", async () => {
+    const sdk = createTestSdk();
+    sdk.transport.onInvoke(
+      "approvals_state",
+      (): ApprovalsState => ({
+        waiting: [item("bot_main", "proj_acme"), item("bot_main", null), item(null, null)],
+      }),
+    );
+    const view = renderWithSdk(
+      <>
+        <span data-testid="bot">
+          <ApprovalBadge bot_id="bot_main" project_id="proj_acme" />
+        </span>
+        <span data-testid="other">
+          <ApprovalBadge bot_id="bot_reviewer" project_id="proj_acme" />
+        </span>
+        <span data-testid="packages">
+          <ApprovalBadge packages />
+        </span>
+      </>,
+      sdk,
+    );
+    await waitFor(() => expect(view.getByTestId("bot").textContent).toBe("2"));
+    expect(view.getByTestId("other").textContent).toBe("");
+    expect(view.getByTestId("packages").textContent).toBe("1");
+  });
+
+  it("marks the Bot in the roster whose chat has something waiting", async () => {
+    const sdk = createTestSdk();
+    const view = renderWithSdk(<BotRoster focusProjectId="proj_acme" />, sdk);
+    expect(view.container.querySelector(".bs-approval-badge")).toBeNull();
+    announce(sdk, [item("bot_reviewer", "proj_acme")]);
+    await waitFor(() =>
+      expect(
+        need(view.container, '[data-bot-id="bot_reviewer"] .bs-approval-badge').textContent,
+      ).toBe("1"),
+    );
+    expect(view.container.querySelector('[data-bot-id="bot_main"] .bs-approval-badge')).toBeNull();
+  });
+});

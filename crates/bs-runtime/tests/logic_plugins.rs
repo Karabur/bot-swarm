@@ -575,7 +575,7 @@ async fn approved_logic_plugin_tools_run_end_to_end_and_reload_within_a_second()
         .resolve_change_request(
             &req_id,
             UserApprovalDecision::Approve { note: None },
-            "core-approval",
+            "skin:skin-classic-dashboard",
         )
         .await?;
     loop {

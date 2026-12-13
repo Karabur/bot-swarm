@@ -66,6 +66,8 @@ const AREAS: &[Area] = &[
             Match::Prefix("apps/bs-desktop/capabilities/"),
             Match::Prefix("apps/bs-desktop/entitlements.plist"),
             Match::Prefix("apps/bs-desktop/tauri.conf.json"),
+            // The approval panel of the Skin SDK, which shows and answers approvals.
+            Match::Prefix("packages/skin-sdk/src/components/approvals/"),
         ],
     },
     Area {
@@ -187,7 +189,11 @@ mod tests {
     fn each_sensitive_area_is_flagged() {
         assert_eq!(kinds(&["crates/bs-sandbox/src/policy.rs"]), ["security"]);
         assert_eq!(
-            kinds(&["apps/bs-desktop/trusted-assets/approval.html"]),
+            kinds(&["apps/bs-desktop/trusted-assets/access.html"]),
+            ["security"]
+        );
+        assert_eq!(
+            kinds(&["packages/skin-sdk/src/components/approvals/ApprovalPanel.tsx"]),
             ["security"]
         );
         assert_eq!(

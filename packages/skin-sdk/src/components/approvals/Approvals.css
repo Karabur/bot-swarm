@@ -1,0 +1,228 @@
+/* A count of approvals that wait in another place: it informs, it never interrupts. */
+.bs-approval-badge {
+  flex-shrink: 0;
+  min-width: 18px;
+  padding: 0 var(--bs-space-6);
+  border-radius: var(--bs-radius-full);
+  font-size: var(--bs-font-size-sm);
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  color: var(--bs-on-warning);
+  background: var(--bs-warning);
+}
+
+/*
+ * The approvals of this view. Accent is only on the actions (Approve): the panel itself, the
+ * rows and the open row stay neutral (docs/ux-rules.md).
+ */
+.bs-approval-panel {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-6);
+  max-height: min(55vh, 560px);
+  min-width: 0;
+  margin: var(--bs-space-6) 0;
+  padding: var(--bs-space-8);
+  border: 1px solid var(--bs-border-strong);
+  border-radius: var(--bs-radius-md);
+  background: var(--bs-surface);
+  color: var(--bs-text);
+  font-size: var(--bs-font-size-base);
+}
+.bs-approval-panel-head {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-6);
+  font-weight: 600;
+}
+.bs-approval-panel-count {
+  min-width: 18px;
+  padding: 0 var(--bs-space-6);
+  border-radius: var(--bs-radius-full);
+  font-size: var(--bs-font-size-sm);
+  line-height: 18px;
+  text-align: center;
+  color: var(--bs-on-warning);
+  background: var(--bs-warning);
+}
+.bs-approval-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-4);
+  min-height: 0;
+  overflow: auto;
+}
+.bs-approval-row {
+  border: 1px solid var(--bs-border);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-canvas);
+}
+.bs-approval-row > summary {
+  display: flex;
+  align-items: baseline;
+  gap: var(--bs-space-8);
+  padding: var(--bs-space-6) var(--bs-space-8);
+  cursor: pointer;
+  list-style: none;
+}
+.bs-approval-row > summary::-webkit-details-marker {
+  display: none;
+}
+.bs-approval-row > summary:hover {
+  background: var(--bs-fill-subtle);
+}
+.bs-approval-row[open] > summary {
+  background: var(--bs-fill);
+}
+.bs-approval-kind {
+  flex-shrink: 0;
+  font-size: var(--bs-font-size-sm);
+  font-weight: 600;
+  color: var(--bs-text-muted);
+}
+.bs-approval-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bs-approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-8);
+  padding: var(--bs-space-8);
+}
+.bs-approval-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--bs-space-4) var(--bs-space-12);
+  margin: 0;
+  font-size: var(--bs-font-size-md);
+}
+.bs-approval-meta > div {
+  display: flex;
+  gap: var(--bs-space-4);
+  min-width: 0;
+}
+.bs-approval-meta dt {
+  font-weight: 600;
+}
+.bs-approval-meta dt::after {
+  content: ":";
+}
+.bs-approval-meta dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.bs-approval-sub {
+  font-size: var(--bs-font-size-sm);
+  color: var(--bs-text-muted);
+}
+.bs-approval-path {
+  overflow-wrap: anywhere;
+}
+.bs-approval-section {
+  font-weight: 600;
+}
+.bs-approval-quote blockquote {
+  margin: var(--bs-space-4) 0 0;
+  padding: var(--bs-space-4) var(--bs-space-8);
+  border-left: 3px solid var(--bs-border-strong);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.bs-approval-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--bs-space-4);
+}
+.bs-approval-tag {
+  padding: var(--bs-space-2) var(--bs-space-6);
+  border: 1px solid var(--bs-border);
+  border-radius: var(--bs-radius-full);
+  font-family: var(--bs-font-mono);
+  font-size: var(--bs-font-size-sm);
+  background: var(--bs-fill-subtle);
+}
+.bs-approval-tag[data-tone="risk"] {
+  background: var(--bs-danger-soft);
+  border-color: color-mix(in srgb, var(--bs-danger) 35%, transparent);
+}
+.bs-approval-tag[data-tone="safe"] {
+  background: var(--bs-success-soft);
+  border-color: var(--bs-success-line);
+}
+.bs-approval-diff,
+.bs-approval-text {
+  margin: 0;
+  max-height: 320px;
+  overflow: auto;
+  padding: var(--bs-space-6) var(--bs-space-8);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-bg);
+  font-family: var(--bs-font-mono);
+  font-size: var(--bs-font-size-md);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.bs-approval-diff [data-line="add"] {
+  background: var(--bs-success-soft);
+}
+.bs-approval-diff [data-line="del"] {
+  background: var(--bs-danger-soft);
+}
+.bs-approval-diff [data-line="hunk"] {
+  color: var(--bs-text-muted);
+}
+.bs-approval-box {
+  padding: var(--bs-space-6) var(--bs-space-8);
+  border-radius: var(--bs-radius-sm);
+  font-size: var(--bs-font-size-md);
+}
+.bs-approval-box[data-tone="risk"] {
+  background: var(--bs-danger-soft);
+}
+.bs-approval-box[data-tone="warning"] {
+  background: var(--bs-warning-soft);
+}
+.bs-approval-box ul,
+.bs-approval-more ul {
+  margin: var(--bs-space-4) 0 0;
+  padding-left: var(--bs-space-16);
+}
+.bs-approval-more > summary {
+  cursor: pointer;
+  font-size: var(--bs-font-size-md);
+}
+.bs-approval-note {
+  min-height: 48px;
+}
+.bs-approval-error {
+  padding: var(--bs-space-6) var(--bs-space-8);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-danger-soft);
+  font-size: var(--bs-font-size-md);
+  overflow-wrap: anywhere;
+}
+.bs-approval-status {
+  padding: var(--bs-space-6) var(--bs-space-8);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-success-soft);
+  font-size: var(--bs-font-size-md);
+}
+.bs-approval-hint {
+  margin-top: var(--bs-space-4);
+  color: var(--bs-text-muted);
+}
+.bs-approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--bs-space-6);
+}
+.bs-approval-scope {
+  width: auto;
+}

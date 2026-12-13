@@ -1,14 +1,60 @@
 {
   "_generated": "by apps/bs-desktop/tests/ipc_contract.rs; do not edit",
   "responses": {
+    "access_requests_pending": [
+      {
+        "bot_id": "bot_main",
+        "created_at_ms": 1,
+        "grant_scope": null,
+        "id": "acc_1",
+        "kind": "folder",
+        "project_id": "proj_a",
+        "reason": "To read the notes",
+        "resolved_at_ms": null,
+        "scopes": [
+          "once",
+          "session",
+          "bot"
+        ],
+        "session_id": "sess_1",
+        "source": "bot",
+        "status": "pending",
+        "summary": "Read ~/Documents"
+      }
+    ],
+    "approval_list_pending": [
+      {
+        "bot_id": "bot_main",
+        "created_at_ms": 1,
+        "diff_text": "+a",
+        "permission_delta": {
+          "added_agents": [],
+          "added_exec": [],
+          "added_fs": [],
+          "added_net": [
+            "api.example.com"
+          ],
+          "added_sandbox": [],
+          "added_secrets": [],
+          "removed_agents": [],
+          "removed_exec": [],
+          "removed_fs": [],
+          "removed_net": [],
+          "removed_sandbox": [],
+          "removed_secrets": []
+        },
+        "rationale": "Make the header blue",
+        "req_id": "chg_1",
+        "requires_touchid": true,
+        "session_id": "sess_1",
+        "target_package_id": "skin-classic-dashboard"
+      }
+    ],
     "approvals_state": {
-      "slot": {
-        "height": 96.0,
-        "slot_id": "slot_1"
-      },
       "waiting": [
         {
           "bot_id": "bot_main",
+          "key": "self-update:sup_1",
           "kind": "self_update",
           "project_id": "proj_a"
         }
@@ -264,6 +310,21 @@
       "session_id": "sess_contract_1",
       "summary": ""
     },
+    "config_trust_list_pending": [
+      {
+        "bot_id": "bot_main",
+        "config_path": "/p/bot.toml",
+        "content": "name = \"Main\"",
+        "context_mount_count": 0,
+        "kind": "bot",
+        "name": "Main",
+        "parse_error": null,
+        "previously_trusted": true,
+        "project_id": "proj_a",
+        "sha256": "ab12",
+        "trigger_count": 1
+      }
+    ],
     "group_chat_history": [
       {
         "attachments": [],
@@ -466,6 +527,59 @@
       "project_toml_path": "/tmp/proj/project.toml",
       "sha256": "0123456789abcdef0123456789abcdef"
     },
+    "self_update_list": [
+      {
+        "diff": "+x",
+        "diff_truncated": false,
+        "log_tail": "ok",
+        "request": {
+          "base_build_id": "b1",
+          "base_commit": "1234567890ab",
+          "bot_id": "bot_main",
+          "branch": "fix",
+          "build_id": "b2",
+          "build_seconds": 12,
+          "commit": "abcdef1234567890",
+          "commits": [
+            {
+              "sha": "abcdef1",
+              "subject": "Fix the tray"
+            }
+          ],
+          "created_at_ms": 1,
+          "files": [
+            {
+              "additions": 1,
+              "deletions": 0,
+              "path": "a.rs",
+              "status": "M"
+            }
+          ],
+          "flags": [
+            {
+              "kind": "security",
+              "paths": [
+                "a.rs"
+              ],
+              "title": "Security"
+            }
+          ],
+          "id": "sup_01",
+          "message": null,
+          "origin_session_id": null,
+          "project_id": "proj_a",
+          "repo_root": "/repo",
+          "reverts": [],
+          "session_id": "sess_1",
+          "status": "pending_approval",
+          "summary": "Fix the tray",
+          "updated_at_ms": 2,
+          "warnings": [
+            "w"
+          ]
+        }
+      }
+    ],
     "session_spawn_task": {
       "session_id": "sess_contract_1"
     },
@@ -501,6 +615,48 @@
         },
         "polygon_hit_test": false,
         "trusted": true
+      }
+    ],
+    "upstream_prs_pending": [
+      {
+        "created_at_ms": 1,
+        "package_id": "skin-x",
+        "redactions": [
+          {
+            "kind": "email_address",
+            "line": 3,
+            "placeholder": "[email]"
+          }
+        ],
+        "request": {
+          "base_branch": "main",
+          "body": "b",
+          "branch_name": "b",
+          "files": [
+            [
+              "a.css",
+              "body {}"
+            ]
+          ],
+          "title": "t",
+          "upstream_owner": "o",
+          "upstream_repo": "r"
+        },
+        "request_id": "upr_1",
+        "state": "awaiting_approval"
+      }
+    ],
+    "workflow_approvals_list": [
+      {
+        "bot_id": "bot_main",
+        "project_id": "proj_a",
+        "prompt": "Deploy?",
+        "run_id": "run_1",
+        "session_id": "sess_1",
+        "session_title": "Release",
+        "step_id": "deploy",
+        "waiting_since_ms": 1,
+        "workflow_id": "release"
       }
     ],
     "worktree_discard": {

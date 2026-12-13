@@ -620,18 +620,99 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
     r.insert("skin_activate", wire(skin)?);
     r.insert(
         "approvals_state",
-        wire(bs_desktop::approval_panel::ApprovalsState {
+        wire(bs_desktop::approval_inbox::ApprovalsState {
             waiting: vec![bs_desktop::approval_inbox::PendingApproval {
                 key: "self-update:sup_1".to_owned(),
                 kind: "self_update",
                 bot_id: Some("bot_main".to_owned()),
                 project_id: Some("proj_a".to_owned()),
             }],
-            slot: Some(bs_desktop::approval_panel::SlotHeight {
-                slot_id: "slot_1".to_owned(),
-                height: 96.0,
-            }),
         })?,
+    );
+    // The lists of the approval panel (`<ApprovalPanel>`).
+    r.insert(
+        "self_update_list",
+        wire(vec![bs_runtime::self_update::ApprovalView {
+            request: serde_json::from_value::<bs_runtime::self_update::UpdateRequest>(
+                serde_json::json!({
+                    "id": "sup_01",
+                    "created_at_ms": 1, "updated_at_ms": 2,
+                    "status": "pending_approval",
+                    "summary": "Fix the tray",
+                    "session_id": "sess_1", "origin_session_id": null,
+                    "bot_id": "bot_main", "project_id": "proj_a",
+                    "repo_root": "/repo", "branch": "fix", "commit": "abcdef1234567890",
+                    "base_build_id": "b1", "base_commit": "1234567890ab", "build_id": "b2",
+                    "commits": [{ "sha": "abcdef1", "subject": "Fix the tray" }],
+                    "reverts": [],
+                    "files": [{ "path": "a.rs", "status": "M", "additions": 1, "deletions": 0 }],
+                    "flags": [{ "kind": "security", "title": "Security", "paths": ["a.rs"] }],
+                    "warnings": ["w"],
+                    "build_seconds": 12,
+                    "message": null
+                }),
+            )?,
+            diff: "+x".to_owned(),
+            diff_truncated: false,
+            log_tail: "ok".to_owned(),
+        }])?,
+    );
+    r.insert(
+        "approval_list_pending",
+        wire(vec![bs_desktop::approval_inbox::ApprovalQueueItem {
+            req_id: "chg_1".to_owned(),
+            target_package_id: "skin-classic-dashboard".to_owned(),
+            rationale: "Make the header blue".to_owned(),
+            diff_text: "+a".to_owned(),
+            permission_delta: bs_plugins::PermissionDelta {
+                added_net: vec!["api.example.com".to_owned()],
+                ..Default::default()
+            },
+            requires_touchid: true,
+            bot_id: Some("bot_main".to_owned()),
+            session_id: Some("sess_1".to_owned()),
+            created_at_ms: 1,
+        }])?,
+    );
+    r.insert(
+        "config_trust_list_pending",
+        roundtrip::<Vec<PendingConfigTrustItem>>(serde_json::json!([{
+            "kind": "bot", "project_id": "proj_a", "bot_id": "bot_main", "name": "Main",
+            "config_path": "/p/bot.toml", "sha256": "ab12", "previously_trusted": true,
+            "content": "name = \"Main\"", "trigger_count": 1, "context_mount_count": 0,
+            "parse_error": null
+        }]))?,
+    );
+    r.insert(
+        "workflow_approvals_list",
+        roundtrip::<Vec<bs_runtime::workflows::WorkflowApprovalItem>>(serde_json::json!([{
+            "session_id": "sess_1", "run_id": "run_1", "workflow_id": "release",
+            "step_id": "deploy", "prompt": "Deploy?", "session_title": "Release",
+            "bot_id": "bot_main", "project_id": "proj_a", "waiting_since_ms": 1
+        }]))?,
+    );
+    r.insert(
+        "upstream_prs_pending",
+        roundtrip::<Vec<bs_desktop::upstream_pr_commands::UpstreamPrReview>>(serde_json::json!([{
+            "request_id": "upr_1", "package_id": "skin-x",
+            "request": {
+                "upstream_owner": "o", "upstream_repo": "r", "base_branch": "main",
+                "branch_name": "b", "title": "t", "body": "b",
+                "files": [["a.css", "body {}"]]
+            },
+            "redactions": [{ "kind": "email_address", "placeholder": "[email]", "line": 3 }],
+            "created_at_ms": 1,
+            "state": "awaiting_approval"
+        }]))?,
+    );
+    r.insert(
+        "access_requests_pending",
+        roundtrip::<Vec<bs_runtime::access::AccessRequestView>>(serde_json::json!([{
+            "id": "acc_1", "session_id": "sess_1", "bot_id": "bot_main", "project_id": "proj_a",
+            "source": "bot", "kind": "folder", "summary": "Read ~/Documents",
+            "reason": "To read the notes", "status": "pending", "grant_scope": null,
+            "scopes": ["once", "session", "bot"], "created_at_ms": 1, "resolved_at_ms": null
+        }]))?,
     );
     r.insert(
         "package_list_all",

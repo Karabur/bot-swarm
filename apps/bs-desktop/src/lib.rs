@@ -6,7 +6,6 @@
 
 pub mod access_commands;
 pub mod approval_inbox;
-pub mod approval_panel;
 pub mod chat_attachments;
 pub mod chat_commands;
 pub mod error;
@@ -31,9 +30,7 @@ pub mod workflow_approval_commands;
 pub use error::{DesktopError, Result};
 pub use state::{DesktopHostState, DEFAULT_SKIN_ID};
 
-use crate::ipc_commands::ensure_trusted_approval_caller;
 use crate::skin_protocol::{error_to_http_response, resolve_skin_request_for_window};
-use crate::trusted_ui::{resolve_trusted_asset, TRUSTED_WINDOW_APPROVAL};
 use crate::window_manager::{
     clamp_main_window_if_needed, open_or_recreate_main_skin_window, EVENT_WORLD_DELTA,
     EVENT_WORLD_RESYNC,
@@ -225,40 +222,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 responder.respond(resp);
             });
         })
-        .register_asynchronous_uri_scheme_protocol("core-approval", |ctx, request, responder| {
-            let window_label = ctx.webview_label().to_owned();
-            let rel_path = request.uri().path().to_owned();
-            let resp = match ensure_trusted_approval_caller(&window_label).and_then(|()| {
-                resolve_trusted_asset(
-                    if rel_path.is_empty() || rel_path == "/" {
-                        "approval.html"
-                    } else {
-                        &rel_path
-                    },
-                    TRUSTED_WINDOW_APPROVAL,
-                )
-            }) {
-                Ok(asset) => asset.into_http_response(),
-                Err(err) => error_to_http_response(&err),
-            };
-            responder.respond(resp);
-        })
-        // A page load in the main window ends the skin's approval slot: the new page
-        // reserves its own.
-        .on_page_load(|webview, payload| {
-            if webview.label() == ipc_commands::MAIN_SKIN_WINDOW_LABEL
-                && payload.event() == tauri::webview::PageLoadEvent::Started
-            {
-                approval_panel::clear_slots(webview.app_handle());
-            }
-        })
         .invoke_handler(tauri::generate_handler![
-            approval_panel::approval_slot_set,
-            approval_panel::approval_slot_clear,
-            approval_panel::approvals_state,
-            approval_panel::approval_panel_view,
-            approval_panel::approval_panel_set_height,
-            approval_panel::approval_panel_set_busy,
+            approval_inbox::approvals_state,
             access_commands::access_requests_pending,
             ipc_commands::world_get_snapshot,
             ipc_commands::chat_send_message,
@@ -365,10 +330,6 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                         // Keep Rust daemon & tray alive when closing the main skin window (`FR-U1`).
                         api.prevent_close();
                         let _ = window.hide();
-                        approval_panel::main_window_shown_or_hidden(window.app_handle());
-                    }
-                    WindowEvent::Focused(true) => {
-                        approval_panel::main_window_shown_or_hidden(window.app_handle());
                     }
                     WindowEvent::Moved(position) => {
                         let scale = window.scale_factor().unwrap_or(1.0);
@@ -377,18 +338,6 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                         if let Some(state) = app.try_state::<DesktopHostState>() {
                             let skin_id = state.active_skin_id();
                             state.remember_window_position(&skin_id, [logical.x, logical.y]);
-                        }
-                        approval_panel::main_window_changed(app);
-                    }
-                    WindowEvent::Resized(_) => {
-                        approval_panel::main_window_changed(window.app_handle());
-                    }
-                    // The approval panel is a part of the main window: it goes with it.
-                    WindowEvent::Destroyed => {
-                        let app = window.app_handle();
-                        approval_panel::clear_slots(app);
-                        if let Some(panel) = app.get_webview_window(TRUSTED_WINDOW_APPROVAL) {
-                            let _ = panel.destroy();
                         }
                     }
                     WindowEvent::ScaleFactorChanged { .. } => {
@@ -422,7 +371,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 .flatten();
 
             app.manage(host_state);
-            app.manage(approval_panel::ApprovalPanelState::default());
+            app.manage(approval_inbox::ApprovalInboxState::default());
 
             let app_handle = app.handle().clone();
             {
@@ -441,8 +390,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             // start is confirmed here, and the restart helper waits for that.
             self_update_commands::start(&app_handle);
             live_update::start(&app_handle);
-            // The tray, the skin and the approval panel learn what waits for a decision. No
-            // window opens for it (docs/ux-rules.md).
+            // The tray and the skin learn what waits for a decision. No window opens for it
+            // (docs/ux-rules.md).
             approval_inbox::spawn_approval_inbox_watcher(&app_handle);
 
             let _poller =

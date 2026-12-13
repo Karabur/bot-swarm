@@ -3,7 +3,7 @@ import { useLoad } from "../../hooks/useLoad.js";
 import { useSkinClient } from "../../sdk-context.js";
 import type { PackageReview } from "../../types.js";
 import { errorMessage } from "../../utils/errors.js";
-import { ApprovalSlot } from "../approvals/ApprovalSlot.js";
+import { ApprovalPanel } from "../approvals/ApprovalPanel.js";
 import { PackageCard } from "./PackageCard.js";
 import { UpstreamPrForm } from "./UpstreamPrForm.js";
 import { useUpstreamPr, type Notice } from "./useUpstreamPr.js";
@@ -111,8 +111,8 @@ export function PackageManager(): ReactNode {
           </button>
         </div>
       </div>
-      {/* Core shows the approvals that belong to no Bot and no Project here. */}
-      <ApprovalSlot packages />
+      {/* The approvals that belong to no Bot and no Project. */}
+      <ApprovalPanel packages />
       <input
         ref={fileInput}
         type="file"

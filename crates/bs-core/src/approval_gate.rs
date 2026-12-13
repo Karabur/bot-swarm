@@ -1613,12 +1613,12 @@ net = ["api.example.com", "docs.rs"]
             gate.resolve_change_request(
                 &req_id,
                 UserApprovalDecision::Approve { note: None },
-                "core-approval",
+                "skin:skin-classic-dashboard",
             ),
             gate.resolve_change_request(
                 &req_id,
                 UserApprovalDecision::Reject { note: None },
-                "core-approval",
+                "skin:skin-classic-dashboard",
             ),
         );
         assert!(
@@ -1698,14 +1698,14 @@ net = ["api.example.com", "docs.rs"]
             UserApprovalDecision::Reject {
                 note: Some("not now".to_owned()),
             },
-            "core-approval",
+            "skin:skin-classic-dashboard",
         )
         .await?;
         let approved = submit("export const v = 2;\n").await?;
         gate.resolve_change_request(
             &approved,
             UserApprovalDecision::Approve { note: None },
-            "core-approval",
+            "skin:skin-classic-dashboard",
         )
         .await?;
 

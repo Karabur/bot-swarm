@@ -8,23 +8,33 @@
 //! - an item of a Project with no Bot belongs to every chat of that Project;
 //! - an item with neither belongs to the Packages view.
 //!
-//! Nothing opens by itself. A background task reads the items every 1.5 seconds and gives them
-//! to the approval panel ([`crate::approval_panel`]), which shows an item only in a slot of its
-//! own context. The tray and the skin get counts, so they can show that something waits.
+//! Nothing opens by itself. A background task reads the items every 1.5 seconds. The tray
+//! shows the count, and the skin gets the list ([`ApprovalsState`], event [`EVENT_APPROVALS`]):
+//! its approval panel (`<ApprovalPanel>` of the Skin SDK) shows an item only in a view of the
+//! item's own context, and reads the item itself with the list commands.
 
 use std::collections::HashSet;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
+use bs_plugins::PermissionDelta;
+use bs_storage::ChangeRequestRecord;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use crate::access_commands::access_requests_pending_impl;
 use crate::error::Result;
-use crate::ipc_commands::{approval_list_pending_impl, config_trust_list_pending_impl};
+use crate::ipc_commands::{
+    approval_list_pending_impl, config_trust_list_pending_impl, ensure_approval_caller,
+    MAIN_SKIN_WINDOW_LABEL,
+};
 use crate::state::DesktopHostState;
-use crate::trusted_ui::TRUSTED_WINDOW_APPROVAL;
+use crate::trusted_ui::touchid_macos::requires_biometric_confirmation;
 use crate::upstream_pr_commands::upstream_prs_pending_impl;
 use crate::workflow_approval_commands::workflow_approvals_list_impl;
+
+/// Event for the skin: what waits changed.
+pub const EVENT_APPROVALS: &str = "bs://approvals";
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
 
@@ -33,7 +43,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1500);
 pub struct PendingApproval {
     /// Identifies the item in the approval panel. A key changes when the item changes in a way
     /// that needs a new review (the key of a config holds its content hash).
-    #[serde(skip)]
     pub key: String,
     /// `self_update`, `package`, `config`, `workflow`, `upstream_pr` or `access`.
     pub kind: &'static str,
@@ -41,18 +50,82 @@ pub struct PendingApproval {
     pub project_id: Option<String>,
 }
 
-/// What the user looks at where a skin reserved an approval slot.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SlotSubject {
+/// What the user looks at in a view: the chat of a Bot (and its Project), a Project, or the
+/// Packages view. The Skin SDK applies the same rule ([`PendingApproval::belongs_to`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalSubject {
     /// The Bot of the open chat.
-    #[serde(default)]
     pub bot_id: Option<String>,
     /// The Project of the open chat.
-    #[serde(default)]
     pub project_id: Option<String>,
     /// `true` for the Packages view.
-    #[serde(default)]
     pub packages: bool,
+}
+
+/// What the skin gets: every item that waits, with its key, kind and owner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ApprovalsState {
+    pub waiting: Vec<PendingApproval>,
+}
+
+/// The last list read, for `approvals_state` and to send the event only on a change. Managed
+/// by Tauri.
+#[derive(Debug, Default)]
+pub struct ApprovalInboxState {
+    last: Mutex<Option<ApprovalsState>>,
+}
+
+impl ApprovalInboxState {
+    /// Keeps `state`. `true` when it differs from the last one.
+    fn replace(&self, state: &ApprovalsState) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = last.as_ref() != Some(state);
+        if changed {
+            *last = Some(state.clone());
+        }
+        changed
+    }
+
+    fn current(&self) -> ApprovalsState {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default()
+    }
+}
+
+/// A package change request as the approval panel shows it (`T6.4`, `SEC-S3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalQueueItem {
+    pub req_id: String,
+    pub target_package_id: String,
+    pub rationale: String,
+    pub diff_text: String,
+    pub permission_delta: PermissionDelta,
+    /// Core asks for Touch ID when the user approves it.
+    pub requires_touchid: bool,
+    pub bot_id: Option<String>,
+    pub session_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Converts a persisted [`ChangeRequestRecord`] into an [`ApprovalQueueItem`].
+pub fn build_approval_queue_item(rec: &ChangeRequestRecord) -> ApprovalQueueItem {
+    let permission_delta: PermissionDelta =
+        serde_json::from_value(rec.permission_delta.clone()).unwrap_or_default();
+    let requires_touchid = requires_biometric_confirmation(&permission_delta, &rec.rationale);
+    ApprovalQueueItem {
+        req_id: rec.req_id.to_string(),
+        target_package_id: rec.target_package_id.clone(),
+        rationale: rec.rationale.clone(),
+        diff_text: rec.diff_text.clone(),
+        permission_delta,
+        requires_touchid,
+        bot_id: rec.bot_id.as_ref().map(ToString::to_string),
+        session_id: rec.session_id.as_ref().map(ToString::to_string),
+        created_at_ms: rec.created_at_ms,
+    }
 }
 
 impl PendingApproval {
@@ -70,8 +143,8 @@ impl PendingApproval {
         }
     }
 
-    /// Whether a slot with `subject` shows this item.
-    pub fn belongs_to(&self, subject: &SlotSubject) -> bool {
+    /// Whether a view with `subject` shows this item.
+    pub fn belongs_to(&self, subject: &ApprovalSubject) -> bool {
         match (&self.bot_id, &self.project_id) {
             (Some(bot), project) => {
                 subject.bot_id.as_ref() == Some(bot)
@@ -109,8 +182,9 @@ pub fn keep_known_owners(
 
 /// Every item that waits now, with its owner as stored (see [`keep_known_owners`]).
 pub async fn pending_approvals(state: &DesktopHostState) -> Result<Vec<PendingApproval>> {
-    // Core reads the same lists the trusted panel reads, so the counts match what it shows.
-    let label = TRUSTED_WINDOW_APPROVAL;
+    // Core reads the same lists the skin's approval panel reads, so the counts match what it
+    // shows.
+    let label = MAIN_SKIN_WINDOW_LABEL;
     let mut items = Vec::new();
     for request in crate::self_update_commands::self_update_pending(state) {
         items.push(PendingApproval::new(
@@ -171,7 +245,28 @@ pub async fn pending_approvals(state: &DesktopHostState) -> Result<Vec<PendingAp
     Ok(items)
 }
 
-/// Starts the task that reads the waiting approvals for the tray, the skin and the panel.
+/// Tells the skin what waits now, when it changed since the last time.
+fn publish(app: &AppHandle, state: ApprovalsState) {
+    let Some(inbox) = app.try_state::<ApprovalInboxState>() else {
+        return;
+    };
+    if inbox.replace(&state) {
+        let _ = app.emit_to(MAIN_SKIN_WINDOW_LABEL, EVENT_APPROVALS, &state);
+    }
+}
+
+/// What waits now: key, kind and owner of each item. The skin reads the items themselves with
+/// the list commands. Main skin window only.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn approvals_state(app: AppHandle, window: WebviewWindow) -> Result<ApprovalsState> {
+    ensure_approval_caller(window.label())?;
+    Ok(app
+        .try_state::<ApprovalInboxState>()
+        .map(|inbox| inbox.current())
+        .unwrap_or_default())
+}
+
+/// Starts the task that reads the waiting approvals for the tray and the skin.
 pub fn spawn_approval_inbox_watcher(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -190,7 +285,7 @@ pub fn spawn_approval_inbox_watcher(app: &AppHandle) {
                             tracing::warn!(error = %err, "failed to schedule tray refresh");
                         }
                     }
-                    crate::approval_panel::set_pending(&app, items);
+                    publish(&app, ApprovalsState { waiting: items });
                 }
                 Err(err) => tracing::warn!(error = %err, "could not read waiting approvals"),
             }
@@ -212,8 +307,8 @@ mod tests {
         )
     }
 
-    fn chat(bot: &str, project: Option<&str>) -> SlotSubject {
-        SlotSubject {
+    fn chat(bot: &str, project: Option<&str>) -> ApprovalSubject {
+        ApprovalSubject {
             bot_id: Some(bot.to_owned()),
             project_id: project.map(str::to_owned),
             packages: false,
@@ -230,9 +325,9 @@ mod tests {
 
         let any_project = item(Some("b1"), None);
         assert!(any_project.belongs_to(&chat("b1", Some("p2"))));
-        assert!(!any_project.belongs_to(&SlotSubject {
+        assert!(!any_project.belongs_to(&ApprovalSubject {
             packages: true,
-            ..SlotSubject::default()
+            ..ApprovalSubject::default()
         }));
     }
 
@@ -240,9 +335,9 @@ mod tests {
     fn an_item_of_a_project_shows_in_every_chat_of_that_project() {
         let project_item = item(None, Some("p1"));
         assert!(project_item.belongs_to(&chat("b1", Some("p1"))));
-        assert!(project_item.belongs_to(&SlotSubject {
+        assert!(project_item.belongs_to(&ApprovalSubject {
             project_id: Some("p1".to_owned()),
-            ..SlotSubject::default()
+            ..ApprovalSubject::default()
         }));
         assert!(!project_item.belongs_to(&chat("b1", Some("p2"))));
         assert!(!project_item.belongs_to(&chat("b1", None)));
@@ -251,12 +346,12 @@ mod tests {
     #[test]
     fn an_item_with_no_owner_shows_in_the_packages_view_only() {
         let ownerless = item(None, None);
-        assert!(ownerless.belongs_to(&SlotSubject {
+        assert!(ownerless.belongs_to(&ApprovalSubject {
             packages: true,
-            ..SlotSubject::default()
+            ..ApprovalSubject::default()
         }));
         assert!(!ownerless.belongs_to(&chat("b1", Some("p1"))));
-        assert!(!ownerless.belongs_to(&SlotSubject::default()));
+        assert!(!ownerless.belongs_to(&ApprovalSubject::default()));
     }
 
     #[test]

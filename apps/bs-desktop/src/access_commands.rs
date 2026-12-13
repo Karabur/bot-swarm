@@ -12,7 +12,7 @@
 //! - the Tauri command: reads the caller label of the window and calls `*_impl`.
 
 use crate::error::{DesktopError, Result};
-use crate::ipc_commands::{ensure_trusted_approval_caller, now_ms_i64};
+use crate::ipc_commands::{ensure_approval_caller, now_ms_i64};
 use crate::ssh_keys_commands::{blocking, known_scope_label, ssh_key_scopes};
 use crate::state::DesktopHostState;
 use crate::trusted_ui::{caller_label, TRUSTED_WINDOW_ACCESS};
@@ -773,19 +773,18 @@ pub async fn access_resolve_impl(
     access_resolve_for(&state.db, request_id, approve, scope).await
 }
 
-/// The requests that wait for an answer, oldest first. Trusted approval panel only.
+/// The requests that wait for an answer, oldest first. Approval panel of the main skin only ([`ensure_approval_caller`]).
 pub async fn access_requests_pending_impl(
     state: &DesktopHostState,
     caller_window_label: &str,
 ) -> Result<Vec<AccessRequestView>> {
-    ensure_trusted_approval_caller(caller_window_label)?;
+    ensure_approval_caller(caller_window_label)?;
     Ok(load_access_view(&state.db).await?.pending)
 }
 
 /// A request is answered on the Access & Security page or in the approval panel.
 fn ensure_request_caller(window_label: &str) -> Result<()> {
-    ensure_trusted_access_caller(window_label)
-        .or_else(|_| ensure_trusted_approval_caller(window_label))
+    ensure_trusted_access_caller(window_label).or_else(|_| ensure_approval_caller(window_label))
 }
 
 pub async fn access_grant_add_impl(

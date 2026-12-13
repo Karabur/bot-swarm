@@ -759,22 +759,14 @@ export interface PluginSettingsPayload {
 }
 
 /**
- * What the user looks at where a skin reserves an approval slot: the chat of a Bot (and its
+ * What the user looks at where a skin shows an `<ApprovalPanel>`: the chat of a Bot (and its
  * Project), a view of a Project, or the Packages view.
  */
-export interface ApprovalSlotSubject {
+export interface ApprovalSubject {
   bot_id?: BotId | null;
   project_id?: ProjectId | null;
   /** `true` for the Packages view. */
   packages?: boolean;
-}
-
-/** The place of an approval slot: CSS pixels from the top-left corner of the window. */
-export interface ApprovalSlotRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
 }
 
 export type ApprovalKind =
@@ -786,18 +778,218 @@ export type ApprovalKind =
   | "access";
 
 /**
- * Something that waits for the user's decision. A skin learns only its kind and its owner,
- * for a badge. The item itself is shown by Core, in the approval panel.
+ * Something that waits for the user's decision: its key, its kind and its owner. Core drops
+ * owners that no longer exist, so an item never waits where the user cannot go.
  */
 export interface WaitingApproval {
+  /**
+   * Names the item. A key changes when the item changes in a way that needs a new review (the
+   * key of a config holds its content hash).
+   */
+  key: string;
   kind: ApprovalKind;
   bot_id: BotId | null;
   project_id: ProjectId | null;
 }
 
-/** What waits, and the height that Core wants for the approval slot that is open now. */
+/** What waits for the user's decision (`approvals_state`, the `bs://approvals` event). */
 export interface ApprovalsState {
   waiting: WaitingApproval[];
-  /** `height` is `0` when nothing waits for the subject of slot `slot_id`. */
-  slot: { slot_id: string; height: number } | null;
+}
+
+/** How a package change widens or narrows its permissions (host `PermissionDelta`). */
+export interface PermissionDelta {
+  added_exec: string[];
+  removed_exec: string[];
+  added_net: string[];
+  removed_net: string[];
+  added_fs: string[];
+  removed_fs: string[];
+  added_sandbox?: string[];
+  removed_sandbox?: string[];
+  added_agents?: string[];
+  removed_agents?: string[];
+  added_secrets?: string[];
+  removed_secrets?: string[];
+}
+
+/** A package change that a Bot asks for (`approval_list_pending`). */
+export interface PackageChangeItem {
+  req_id: ChangeReqId;
+  target_package_id: string;
+  /** The Bot's words: show them as text only. */
+  rationale: string;
+  diff_text: string;
+  permission_delta: PermissionDelta;
+  /** Core asks for Touch ID when the user approves it. */
+  requires_touchid: boolean;
+  bot_id: BotId | null;
+  session_id: SessionId | null;
+  created_at_ms: number;
+}
+
+/** Result of `approval_resolve`. */
+export interface PackageChangeResolution {
+  req_id: ChangeReqId;
+  target_package_id: string;
+  approved: boolean;
+  snapshot_id: string | null;
+  applied_path: string | null;
+  elapsed_ms: number;
+}
+
+/** A commit of a self-update. */
+export interface SelfUpdateCommit {
+  sha: string;
+  subject: string;
+}
+
+/** A Bot's commit of Bot Swarm itself, built by Core in its sandbox (host `UpdateRequest`). */
+export interface SelfUpdateRequest {
+  id: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  status: string;
+  /** The Bot's words: show them as text only. */
+  summary: string;
+  session_id: SessionId | null;
+  origin_session_id: SessionId | null;
+  bot_id: BotId | null;
+  project_id: ProjectId | null;
+  repo_root: string;
+  branch: string | null;
+  commit: string;
+  base_build_id: string | null;
+  base_commit: string | null;
+  build_id: string | null;
+  commits: SelfUpdateCommit[];
+  reverts: SelfUpdateCommit[];
+  files: Array<{
+    path: string;
+    status: string;
+    additions: number | null;
+    deletions: number | null;
+  }>;
+  /** Sensitive areas that the diff touches. */
+  flags: Array<{ kind: string; title: string; paths: string[] }>;
+  warnings: string[];
+  build_seconds: number | null;
+  message: string | null;
+}
+
+/** A self-update as the approval panel shows it (`self_update_list`). */
+export interface SelfUpdateView {
+  request: SelfUpdateRequest;
+  /** The diff against the running build. */
+  diff: string;
+  diff_truncated: boolean;
+  /** The end of the build log. */
+  log_tail: string;
+}
+
+/** Result of `self_update_resolve`. */
+export interface SelfUpdateResolution {
+  request_id: string;
+  /** `rejected`, `installed` or `closed` (the request no longer waits). */
+  status: string;
+  /** `true` when Bot Swarm restarts now. */
+  restarting: boolean;
+  message: string;
+}
+
+/** A `bot.toml` / `project.toml` that waits for trust (`config_trust_list_pending`). */
+export interface PendingConfigTrustItem {
+  kind: "bot" | "project";
+  project_id: ProjectId | null;
+  bot_id: BotId | null;
+  name: string;
+  config_path: string;
+  /** The hash of `content`: the decision sends it back. */
+  sha256: string;
+  previously_trusted: boolean;
+  content: string;
+  trigger_count: number;
+  context_mount_count: number;
+  /** Why the content cannot be activated as it is. */
+  parse_error: string | null;
+}
+
+/** The argument of `config_trust_resolve`. */
+export interface ConfigTrustDecision {
+  kind: "bot" | "project";
+  project_id: ProjectId | null;
+  bot_id: BotId | null;
+  sha256: string;
+  approved: boolean;
+  note: string | null;
+}
+
+/** Result of `config_trust_resolve`. */
+export interface ConfigTrustResolution {
+  kind: "bot" | "project";
+  project_id: ProjectId | null;
+  bot_id: BotId | null;
+  approved: boolean;
+  sha256: string;
+}
+
+/** A workflow step that waits for the user (`workflow_approvals_list`). */
+export interface WorkflowApprovalItem {
+  session_id: SessionId;
+  run_id: string;
+  workflow_id: string;
+  step_id: string;
+  /** The question of the workflow file: show it as text only. */
+  prompt: string;
+  session_title: string | null;
+  bot_id: BotId | null;
+  project_id: ProjectId | null;
+  waiting_since_ms: number;
+}
+
+/** A queued upstream pull request with the sanitized content that Core sends. */
+export type UpstreamPrReview = {
+  request_id: string;
+  package_id: string;
+  request: {
+    upstream_owner: string;
+    upstream_repo: string;
+    base_branch: string;
+    branch_name: string;
+    title: string;
+    body: string;
+    /** `[path, content]` of each file. */
+    files: Array<[string, string]>;
+  };
+  redactions: Array<{ kind: string; placeholder: string; line: number | null }>;
+  created_at_ms: number;
+} & (
+  | { state: "awaiting_approval" }
+  | { state: "submitted"; pr_number: number; pr_url: string }
+  | { state: "failed"; error: string }
+  | { state: "discarded" }
+);
+
+/** How far an access grant reaches. */
+export type GrantScope = "once" | "session" | "bot" | "project" | "global";
+
+/** A request for a folder, a network host or an SSH host (`access_requests_pending`). */
+export interface AccessRequestView {
+  id: string;
+  session_id: SessionId;
+  bot_id: BotId | null;
+  project_id: ProjectId | null;
+  /** `bot`, `egress_proxy` or `ssh_agent`. */
+  source: string;
+  kind: string;
+  /** Written by Bot Swarm. */
+  summary: string;
+  /** The Bot's words, not checked: show them as a marked quote of text. */
+  reason: string;
+  status: string;
+  grant_scope: GrantScope | null;
+  /** The scopes the user can choose. None: the request can only be denied. */
+  scopes: GrantScope[];
+  created_at_ms: number;
+  resolved_at_ms: number | null;
 }
