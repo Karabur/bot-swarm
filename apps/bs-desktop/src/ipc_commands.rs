@@ -28,8 +28,9 @@ use bs_plugins::{
     SettingFieldSchema, UpgradeStatus, UpstreamPrRequest,
 };
 use bs_proto::{
-    BotId, BotManifest, BotState, ChangeReqId, ContextMountSpec, ProjectId, ProjectManifest,
-    SessionId, SessionKind, SessionState, TriggerProvenance, WorldBot, WorldProject, WorldSnapshot,
+    BotId, BotManifest, BotState, ChangeReqId, ContextMountSpec, ProjectConfig, ProjectId,
+    ProjectManifest, ProjectSettings, SessionId, SessionKind, SessionState, TriggerProvenance,
+    WorldBot, WorldProject, WorldSnapshot,
 };
 use bs_runtime::{ProviderId, ProviderStatus, SignInMethod, StepSink};
 use bs_sandbox::{MergeOutcome, TaskWorktree, WorktreeSummary};
@@ -393,8 +394,8 @@ pub struct BotListItem {
     /// `None` for a global Bot (`<home>/bots/<slug>`); a Project for an older or
     /// repository-backed Bot that belongs to that one Project.
     pub scope_project_id: Option<ProjectId>,
-    /// Projects the Bot works in: those whose trusted `project.toml` lists it in `bots`, or its
-    /// own Project when it is Project-scoped.
+    /// Projects the Bot works in: those whose `project.settings.toml` lists it in `bots` (with a
+    /// trusted `project.toml`), or its own Project when it is Project-scoped.
     pub project_ids: Vec<ProjectId>,
     pub workspace_path: String,
     pub pending_config_trust: bool,
@@ -1816,8 +1817,8 @@ pub(crate) async fn bot_save_workspace_trusting(
         project_ids: Vec::new(),
     });
 
-    // A global Bot saved from a Project is attached to it (`project.toml` `bots`).
-    let mut project_pending = false;
+    // A global Bot saved from a Project is attached to it (`project.settings.toml` `bots`,
+    // applied at once).
     if let (Some(project), None) = (&requested_project, &pid) {
         let attached = state
             .db
@@ -1826,12 +1827,11 @@ pub(crate) async fn bot_save_workspace_trusting(
             .await?
             .is_some_and(|p| p.manifest.has_bot(&bid));
         if !attached {
-            let saved = project_set_bot_attached_as(state, caller, project, &bid, true).await?;
-            project_pending = saved.pending_config_trust;
+            project_set_bot_attached_as(state, caller, project, &bid, true).await?;
         }
     }
 
-    let pending = !trusted || project_pending;
+    let pending = !trusted;
     Ok(BotSaveResponse {
         bot_id: bid,
         sha256,
@@ -1868,251 +1868,224 @@ fn registered_project(
     }
 }
 
-/// Saves `project.toml` on behalf of `caller` (see [`bot_save_workspace_as`] for trust rules).
+/// Saves a Project on behalf of `caller`: its protected `project.toml` (`project_id`,
+/// `[[context]]`) and its unprotected `project.settings.toml` (name, icon, Bots).
+///
+/// `project.toml` is written only when its content changes (a new Project, other context): a
+/// save of the name, icon or Bots alone never touches its trust. When it is written, the trust
+/// rules of [`bot_save_workspace_as`] apply. `project.settings.toml` is always written and
+/// needs no approval.
 pub async fn project_save_manifest_as(
     state: &DesktopHostState,
     caller: &IpcCaller,
     repo_path: Option<String>,
     manifest: ProjectManifest,
 ) -> Result<ProjectSaveResponse> {
-    project_save_manifest_trusting(
-        state,
-        caller,
-        caller.may_auto_trust_config(),
-        repo_path,
-        manifest,
-    )
-    .await
-}
-
-/// [`project_save_manifest_as`] with the trust decision made by the caller of this function:
-/// `auto_trust` saves the new `project.toml` as approved. Only Core code that built the manifest
-/// from an approved one, with a change that cannot widen what the Project may do, passes `true`.
-async fn project_save_manifest_trusting(
-    state: &DesktopHostState,
-    caller: &IpcCaller,
-    auto_trust: bool,
-    repo_path: Option<String>,
-    manifest: ProjectManifest,
-) -> Result<ProjectSaveResponse> {
+    let existing = state
+        .db
+        .projects()
+        .get_project(&manifest.project_id)
+        .await?;
     // No repo path means "keep where the Project is": an editor that does not know the repo
     // path must not move a repo-anchored Project to the cloud anchor (review-3 U6).
     let repo_path = match repo_path.filter(|r| !r.trim().is_empty()) {
         Some(repo) => Some(repo),
-        None => state
-            .db
-            .projects()
-            .get_project(&manifest.project_id)
-            .await?
-            .and_then(|p| p.repo_path),
+        None => existing.as_ref().and_then(|p| p.repo_path.clone()),
     };
     let project_paths = match &repo_path {
         Some(repo) => ProjectPaths::for_repo(repo),
         None => ProjectPaths::for_cloud(&state.paths, &manifest.project_id)?,
     };
-    let manifest = validate_project_bots(state, manifest).await?;
-
-    project_paths.init_project_workspace(&manifest).await?;
-    let project_toml = project_paths.project_toml();
-    let (sha256, trusted) = settle_config_trust(state, caller, auto_trust, &project_toml).await?;
-
-    let now_ms = now_ms_i64();
+    let settings =
+        bs_runtime::validate_project_settings(&state.db, &manifest.project_id, manifest.settings())
+            .await
+            .map_err(settings_error)?;
+    let config = manifest.config();
     let anchor_path = project_paths.config_root().to_string_lossy().into_owned();
-    state
-        .db
-        .projects()
-        .upsert_project(&ProjectRecord {
-            project_id: manifest.project_id.clone(),
-            name: manifest.name.clone(),
-            anchor_path: anchor_path.clone(),
-            repo_path: repo_path.clone(),
-            manifest: manifest.clone(),
-            trust_status: if trusted {
-                StoredTrustStatus::Trusted
-            } else {
-                StoredTrustStatus::PendingConfigTrust
-            },
-            updated_at_ms: now_ms,
-        })
-        .await?;
+
+    project_paths.init_project_dirs().await?;
+    let project_toml = project_paths.project_toml();
+    let unchanged = existing
+        .as_ref()
+        .is_some_and(|p| p.anchor_path == anchor_path)
+        && fs::read_to_string(&project_toml)
+            .ok()
+            .and_then(|text| toml::from_str::<ProjectConfig>(&text).ok())
+            .is_some_and(|on_disk| on_disk == config);
+    let (sha256, trusted) = if unchanged {
+        current_config_trust(state, &project_toml).await
+    } else {
+        project_paths.write_project_config(&config).await?;
+        settle_config_trust(state, caller, caller.may_auto_trust_config(), &project_toml).await?
+    };
+    project_paths.write_project_settings(&settings).await?;
+    let manifest = ProjectManifest::from_parts(config, settings);
+
+    let record = ProjectRecord {
+        project_id: manifest.project_id.clone(),
+        name: manifest.name.clone(),
+        anchor_path,
+        repo_path: repo_path.clone(),
+        manifest: manifest.clone(),
+        trust_status: if trusted {
+            StoredTrustStatus::Trusted
+        } else {
+            StoredTrustStatus::PendingConfigTrust
+        },
+        updated_at_ms: now_ms_i64(),
+    };
+    state.db.projects().upsert_project(&record).await?;
 
     if trusted {
         state
             .scheduler
             .register_project(registered_project(&state.paths, repo_path, &manifest));
+    } else {
+        state.scheduler.unregister_project(&manifest.project_id);
     }
-
-    state.world_hub.upsert_project(WorldProject {
-        id: manifest.project_id.clone(),
-        name: manifest.name,
-        node_id: state.world_hub.local_node_id().clone(),
-        anchor_path: Some(anchor_path),
-        pending_config_trust: !trusted,
-        icon: manifest.icon,
-    });
+    state
+        .world_hub
+        .upsert_project(world_project(state, &record));
 
     Ok(ProjectSaveResponse {
         project_id: manifest.project_id,
         sha256,
         project_toml_path: project_toml.to_string_lossy().into_owned(),
         pending_config_trust: !trusted,
-        pending_reason: (!trusted)
+        pending_reason: (!trusted && !unchanged)
             .then(|| config_save_approval_reason(caller))
             .flatten(),
     })
 }
 
-/// Checks the `bots` of a Project manifest: each one is a Bot of this node, global or belonging
-/// to this Project. Drops repeats, keeping the first.
-async fn validate_project_bots(
-    state: &DesktopHostState,
-    mut manifest: ProjectManifest,
-) -> Result<ProjectManifest> {
-    let mut seen = Vec::new();
-    for bot in std::mem::take(&mut manifest.bots) {
-        if seen.contains(&bot) {
-            continue;
+/// Hash and trust of a `project.toml` that this save does not write.
+async fn current_config_trust(state: &DesktopHostState, project_toml: &Path) -> (String, bool) {
+    match bs_runtime::check_config_file(&state.db, project_toml).await {
+        bs_runtime::ConfigFileTrust::Trusted { sha256 } => (sha256, true),
+        bs_runtime::ConfigFileTrust::New { sha256 }
+        | bs_runtime::ConfigFileTrust::Modified {
+            new_sha256: sha256, ..
+        } => (sha256, false),
+        bs_runtime::ConfigFileTrust::Missing | bs_runtime::ConfigFileTrust::Unreadable { .. } => {
+            (String::new(), false)
         }
-        let bots = state.db.bots();
-        let known = bots.get_bot(None, &bot).await?.is_some()
-            || bots
-                .get_bot(Some(&manifest.project_id), &bot)
-                .await?
-                .is_some();
-        if !known {
-            return Err(DesktopError::InvalidArgument(format!(
-                "project `{}` lists Bot `{bot}`, which does not exist on this node",
-                manifest.project_id
-            )));
-        }
-        seen.push(bot);
     }
-    manifest.bots = seen;
-    Ok(manifest)
 }
 
-/// Attaches a global Bot to a Project (`attached = true`) or detaches it, by saving the
-/// Project's `project.toml` with the changed `bots` on behalf of `caller` (same trust rules as
-/// [`project_save_manifest_as`]). Refused while the Project's `project.toml` waits for approval,
-/// so the unreviewed file is never trusted along the way.
+/// The World Graph view of a stored Project.
+fn world_project(state: &DesktopHostState, record: &ProjectRecord) -> WorldProject {
+    WorldProject {
+        id: record.project_id.clone(),
+        name: record.name.clone(),
+        node_id: state.world_hub.local_node_id().clone(),
+        anchor_path: Some(record.anchor_path.clone()),
+        pending_config_trust: record.trust_status != StoredTrustStatus::Trusted,
+        icon: record.manifest.icon.clone(),
+    }
+}
+
+fn settings_error(err: bs_runtime::ProjectSettingsError) -> DesktopError {
+    match err {
+        bs_runtime::ProjectSettingsError::Invalid(reason) => DesktopError::InvalidArgument(reason),
+        bs_runtime::ProjectSettingsError::NotFound(id) => {
+            DesktopError::NotFound(format!("project `{id}`"))
+        }
+        bs_runtime::ProjectSettingsError::Storage(err) => DesktopError::Storage(err),
+    }
+}
+
+/// Changes the unprotected settings of a Project (`project.settings.toml`: name, icon, Bots)
+/// with `change`. Applies at once, from any caller, and never touches the trust of
+/// `project.toml`, also while it waits for approval.
+async fn project_update_settings(
+    state: &DesktopHostState,
+    project_id: &ProjectId,
+    change: impl FnOnce(&mut ProjectSettings),
+) -> Result<ProjectSaveResponse> {
+    let record = state
+        .db
+        .projects()
+        .get_project(project_id)
+        .await?
+        .ok_or_else(|| DesktopError::NotFound(format!("project `{project_id}`")))?;
+    let mut settings = record.manifest.settings();
+    change(&mut settings);
+    let saved = bs_runtime::save_project_settings(
+        &state.db,
+        &state.world_hub,
+        &state.scheduler,
+        project_id,
+        settings,
+    )
+    .await
+    .map_err(settings_error)?;
+    let project_toml = Path::new(&saved.anchor_path).join(bs_proto::PROJECT_TOML);
+    let (sha256, _) = current_config_trust(state, &project_toml).await;
+    Ok(ProjectSaveResponse {
+        project_id: saved.project_id,
+        sha256,
+        project_toml_path: project_toml.to_string_lossy().into_owned(),
+        pending_config_trust: false,
+        pending_reason: None,
+    })
+}
+
+/// Attaches a global Bot to a Project (`attached = true`) or detaches it: a change of the
+/// Project's `project.settings.toml`, so it applies at once (see [`project_update_settings`]).
 pub async fn project_set_bot_attached_as(
     state: &DesktopHostState,
-    caller: &IpcCaller,
+    _caller: &IpcCaller,
     project_id: &ProjectId,
     bot_id: &BotId,
     attached: bool,
 ) -> Result<ProjectSaveResponse> {
-    let view = project_read_manifest_impl(state, project_id.as_str().to_owned())
-        .await?
-        .ok_or_else(|| DesktopError::NotFound(format!("project `{project_id}`")))?;
-    if view.pending_config_trust {
-        return Err(DesktopError::InvalidArgument(format!(
-            "project `{project_id}` has a project.toml that waits for your approval. Approve or \
-             reject it first, then change its Bots."
-        )));
-    }
-    let mut manifest = view.manifest;
-    if attached {
-        if !manifest.has_bot(bot_id) {
-            manifest.bots.push(bot_id.clone());
+    project_update_settings(state, project_id, |settings| {
+        if attached {
+            if !settings.bots.contains(bot_id) {
+                settings.bots.push(bot_id.clone());
+            }
+        } else {
+            settings.bots.retain(|b| b != bot_id);
         }
-    } else {
-        manifest.bots.retain(|b| b != bot_id);
-    }
-    project_save_manifest_as(state, caller, view.repo_path, manifest).await
+    })
+    .await
 }
 
-/// Sets the Lucide icon of a Project (`project.toml` `icon`) on behalf of `caller`. `None` or a
-/// blank name clears it, and the Project shows its initial again. A name is 1 to 64 characters
-/// of `a-z`, `0-9` and `-`, and does not start or end with `-`.
-///
-/// An icon changes only how the Project looks, so the new file is approved without asking when
-/// the current `project.toml` is the approved one: the manifest is parsed from the exact bytes
-/// whose hash is trusted, and only `icon` changes. A file changed outside Bot Swarm keeps the
-/// usual rules of [`project_save_manifest_as`]. Refused while the Project's `project.toml` waits
-/// for approval, so the unreviewed file is never trusted along the way.
+/// Sets the Lucide icon of a Project (`project.settings.toml` `icon`). `None` or a blank name
+/// clears it, and the Project shows its initial again. A name is 1 to 64 characters of `a-z`,
+/// `0-9` and `-`, and does not start or end with `-`. Applies at once (see
+/// [`project_update_settings`]).
 pub async fn project_set_icon_as(
     state: &DesktopHostState,
-    caller: &IpcCaller,
+    _caller: &IpcCaller,
     project_id: &ProjectId,
     icon: Option<String>,
 ) -> Result<ProjectSaveResponse> {
-    let icon = icon
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty());
-    if let Some(name) = &icon {
-        if !is_valid_icon_name(name) {
-            return Err(DesktopError::InvalidArgument(format!(
-                "invalid icon name `{name}`: use 1 to 64 characters of a-z, 0-9 and `-`, not \
-                 starting or ending with `-`"
-            )));
-        }
-    }
-    let view = project_read_manifest_impl(state, project_id.as_str().to_owned())
-        .await?
-        .ok_or_else(|| DesktopError::NotFound(format!("project `{project_id}`")))?;
-    if view.pending_config_trust {
-        return Err(DesktopError::InvalidArgument(format!(
-            "project `{project_id}` has a project.toml that waits for your approval. Approve or \
-             reject it first, then change its icon."
-        )));
-    }
-    let approved = approved_project_manifest(state, Path::new(&view.project_toml_path)).await?;
-    let auto_trust = caller.may_auto_trust_config() || approved.is_some();
-    let mut manifest = approved.unwrap_or(view.manifest);
-    manifest.icon = icon;
-    project_save_manifest_trusting(state, caller, auto_trust, view.repo_path, manifest).await
+    project_update_settings(state, project_id, |settings| settings.icon = icon).await
 }
 
-/// The manifest in `project_toml` when its bytes are the approved ones (`SEC-S2`), read once so
-/// the hash check and the parse see the same content. `None` when the file is missing, changed
-/// since it was approved, or does not parse.
-async fn approved_project_manifest(
-    state: &DesktopHostState,
-    project_toml: &Path,
-) -> Result<Option<ProjectManifest>> {
-    let Ok(bytes) = fs::read(project_toml) else {
-        return Ok(None);
-    };
-    let Some(trusted) = ConfigTrustVerifier::get_trusted_hash(&state.db, project_toml).await?
-    else {
-        return Ok(None);
-    };
-    if ConfigTrustVerifier::sha256_canonical_hex(&bytes) != trusted.sha256_hex {
-        return Ok(None);
-    }
-    Ok(std::str::from_utf8(&bytes)
-        .ok()
-        .and_then(|text| toml::from_str::<ProjectManifest>(text).ok()))
-}
-
-/// A Lucide icon name as `project.toml` stores it: kebab-case, `a-z`, `0-9` and `-`.
-fn is_valid_icon_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && !name.starts_with('-')
-        && !name.ends_with('-')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-/// The manifest of a `project_save_manifest` call. An editor that does not know `bots` (it
-/// sends no `bots` field) keeps the Project's current Bots instead of detaching them all.
+/// The manifest of a `project_save_manifest` call. An editor that does not know `bots` or
+/// `icon` (it sends no such field) keeps the Project's current Bots and icon instead of
+/// clearing them.
 pub async fn project_manifest_from_ipc(
     state: &DesktopHostState,
     raw: serde_json::Value,
 ) -> Result<ProjectManifest> {
     let has_bots = raw.get("bots").is_some_and(|b| !b.is_null());
+    let has_icon = raw.get("icon").is_some();
     let mut manifest: ProjectManifest = serde_json::from_value(raw)
         .map_err(|e| DesktopError::InvalidArgument(format!("invalid project manifest: {e}")))?;
-    if !has_bots {
-        if let Some(existing) = state
-            .db
-            .projects()
-            .get_project(&manifest.project_id)
-            .await?
-        {
+    if let Some(existing) = state
+        .db
+        .projects()
+        .get_project(&manifest.project_id)
+        .await?
+    {
+        if !has_bots {
             manifest.bots = existing.manifest.bots;
+        }
+        if !has_icon {
+            manifest.icon = existing.manifest.icon;
         }
     }
     Ok(manifest)
@@ -2141,8 +2114,9 @@ pub async fn bot_list_all_impl(state: &DesktopHostState) -> Result<Vec<BotListIt
     Ok(out)
 }
 
-/// Reads a Project's `project.toml` (falling back to the manifest stored in SQLite when the
-/// file is missing or does not parse). `None` for a Project this node does not know.
+/// Reads a Project: the context of its `project.toml` on disk (falling back to the stored
+/// manifest when the file is missing or does not parse) and its stored name, icon and Bots
+/// (kept in step with `project.settings.toml`). `None` for a Project this node does not know.
 pub async fn project_read_manifest_impl(
     state: &DesktopHostState,
     project_id: String,
@@ -2151,11 +2125,13 @@ pub async fn project_read_manifest_impl(
     let Some(record) = state.db.projects().get_project(&pid).await? else {
         return Ok(None);
     };
-    let path = PathBuf::from(&record.anchor_path).join("project.toml");
-    let manifest = fs::read_to_string(&path)
+    let path = PathBuf::from(&record.anchor_path).join(bs_proto::PROJECT_TOML);
+    let config = fs::read_to_string(&path)
         .ok()
-        .and_then(|text| toml::from_str::<ProjectManifest>(&text).ok())
-        .unwrap_or(record.manifest);
+        .and_then(|text| toml::from_str::<ProjectConfig>(&text).ok())
+        .filter(|config| config.project_id == record.project_id)
+        .unwrap_or_else(|| record.manifest.config());
+    let manifest = ProjectManifest::from_parts(config, record.manifest.settings());
     Ok(Some(ProjectManifestView {
         project_id: record.project_id,
         repo_path: record.repo_path,
@@ -2188,7 +2164,7 @@ pub async fn config_trust_list_pending_impl(
             continue;
         };
         let content = String::from_utf8_lossy(&bytes).into_owned();
-        let parsed = toml::from_str::<ProjectManifest>(&content);
+        let parsed = toml::from_str::<ProjectConfig>(&content);
         let previously_trusted = ConfigTrustVerifier::get_trusted_hash(&state.db, &path)
             .await?
             .is_some();
@@ -2384,8 +2360,10 @@ pub async fn config_trust_resolve_impl(
                         .to_owned(),
                 ));
             }
-            let manifest: ProjectManifest = toml::from_str(&String::from_utf8_lossy(&bytes))
+            let config: ProjectConfig = toml::from_str(&String::from_utf8_lossy(&bytes))
                 .map_err(|e| DesktopError::InvalidArgument(format!("invalid project.toml: {e}")))?;
+            // Name, icon and Bots come from `project.settings.toml`, kept as stored.
+            let manifest = ProjectManifest::from_parts(config, rec.manifest.settings());
             if manifest.project_id != proj_id {
                 return Err(DesktopError::InvalidArgument(format!(
                     "project.toml project_id `{}` does not match `{proj_id}`",
@@ -2393,32 +2371,24 @@ pub async fn config_trust_resolve_impl(
                 )));
             }
             ConfigTrustVerifier::trust_reviewed_hash(&state.db, &path, &sha256, &actor).await?;
-            state
-                .db
-                .projects()
-                .upsert_project(&ProjectRecord {
-                    project_id: proj_id.clone(),
-                    name: manifest.name.clone(),
-                    anchor_path: rec.anchor_path.clone(),
-                    repo_path: rec.repo_path.clone(),
-                    manifest: manifest.clone(),
-                    trust_status: StoredTrustStatus::Trusted,
-                    updated_at_ms: now_ms_i64(),
-                })
-                .await?;
+            let approved = ProjectRecord {
+                project_id: proj_id.clone(),
+                name: manifest.name.clone(),
+                anchor_path: rec.anchor_path.clone(),
+                repo_path: rec.repo_path.clone(),
+                manifest: manifest.clone(),
+                trust_status: StoredTrustStatus::Trusted,
+                updated_at_ms: now_ms_i64(),
+            };
+            state.db.projects().upsert_project(&approved).await?;
             state.scheduler.register_project(registered_project(
                 &state.paths,
                 rec.repo_path.clone(),
                 &manifest,
             ));
-            state.world_hub.upsert_project(WorldProject {
-                id: proj_id.clone(),
-                name: manifest.name,
-                node_id: state.world_hub.local_node_id().clone(),
-                anchor_path: Some(rec.anchor_path),
-                pending_config_trust: false,
-                icon: manifest.icon,
-            });
+            state
+                .world_hub
+                .upsert_project(world_project(state, &approved));
             Ok(ConfigTrustResolution {
                 kind: ConfigTrustKind::Project,
                 project_id: Some(proj_id),
@@ -3498,8 +3468,9 @@ pub async fn project_read_manifest(
     project_read_manifest_impl(state.inner(), project_id).await
 }
 
-/// Saves a Project's `project.toml`, including `bots` (the global Bots attached to it; each must
-/// exist). A manifest without a `bots` field keeps the Project's current Bots.
+/// Saves a Project (see [`project_save_manifest_as`]): the context to `project.toml`, the
+/// name, icon and `bots` (the global Bots attached to it; each must exist) to
+/// `project.settings.toml`. A manifest without a `bots` or `icon` field keeps the current ones.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn project_save_manifest(
     window: WebviewWindow,
@@ -3513,7 +3484,7 @@ pub async fn project_save_manifest(
     Ok(resp)
 }
 
-/// Attaches a global Bot to a Project (adds it to `project.toml` `bots`).
+/// Attaches a global Bot to a Project (adds it to `project.settings.toml` `bots`).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn project_attach_bot(
     window: WebviewWindow,

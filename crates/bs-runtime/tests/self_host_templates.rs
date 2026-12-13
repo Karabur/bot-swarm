@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use bs_proto::{BotManifest, ContextMountSpec, ProjectManifest};
+use bs_proto::{BotManifest, ContextMountSpec, ProjectConfig, ProjectSettings};
 
 fn self_host_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/self-host")
@@ -17,8 +17,12 @@ fn read(relative: &str) -> String {
 
 #[test]
 fn project_and_bots_parse() {
-    let project: ProjectManifest = toml::from_str(&read("project.toml")).expect("project.toml");
+    let project: ProjectConfig = toml::from_str(&read("project.toml")).expect("project.toml");
     assert_eq!(project.project_id.as_str(), "proj_bot_swarm");
+    let settings: ProjectSettings =
+        toml::from_str(&read("project.settings.toml")).expect("project.settings.toml");
+    let settings = settings.normalized().expect("valid settings");
+    assert_eq!(settings.name, "Bot Swarm");
     let local_dirs: Vec<&PathBuf> = project
         .context
         .iter()

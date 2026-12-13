@@ -104,7 +104,8 @@ struct WorldState {
     /// Terminal sessions in the graph, oldest first; capped at
     /// [`MAX_RECENT_TERMINAL_SESSIONS`].
     recent_terminal: VecDeque<SessionId>,
-    /// Global Bots attached to each local Project (its trusted `project.toml` `bots`).
+    /// Global Bots attached to each local Project with a trusted `project.toml` (its
+    /// `project.settings.toml` `bots`).
     attachments: BTreeMap<ProjectId, BTreeSet<BotId>>,
 }
 
@@ -445,7 +446,7 @@ impl WorldHub {
         });
     }
 
-    /// Sets the global Bots attached to a local Project (its trusted `project.toml` `bots`; empty
+    /// Sets the global Bots attached to a local Project (its `project.settings.toml` `bots`; empty
     /// when the Project is not trusted or is gone) and broadcasts every Bot whose
     /// `project_ids` changed.
     pub fn set_project_bots(&self, project_id: &ProjectId, bots: &[BotId]) {

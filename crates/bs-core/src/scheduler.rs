@@ -10,8 +10,8 @@ use crate::session_events::SessionEventSink;
 use crate::world_hub::WorldHub;
 use bs_proto::{
     ActivityKind, BotId, BotManifest, ChatAttachment, ContextMountSpec, FlowEdge, FlowKind, NodeId,
-    PolicyAction, PolicyCheckContext, PolicyGate, ProjectId, ProjectManifest, SessionId,
-    SessionKind, SessionState, TriggerProvenance, WorldBot, WorldSession,
+    PolicyAction, PolicyCheckContext, PolicyGate, ProjectId, ProjectManifest, ProjectSettings,
+    SessionId, SessionKind, SessionState, TriggerProvenance, WorldBot, WorldSession,
     DEFAULT_MAX_CONCURRENT_SESSIONS,
 };
 use bs_sandbox::{TaskWorktree, WorktreeManager};
@@ -709,8 +709,31 @@ impl SessionScheduler {
         guard.insert(project.project_id.clone(), project);
     }
 
+    /// Replaces the name, icon and Bots of a registered Project (its `project.settings.toml`).
+    /// Returns `false` and changes nothing when the Project is not registered (its
+    /// `project.toml` waits for approval): it is registered with its settings once trusted.
+    pub fn update_project_settings(
+        &self,
+        project_id: &ProjectId,
+        settings: &ProjectSettings,
+    ) -> bool {
+        let mut guard = self
+            .projects
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(project) = guard.get_mut(project_id) else {
+            return false;
+        };
+        project.name = settings.name.clone();
+        project.manifest = project.manifest.clone().with_settings(settings.clone());
+        drop(guard);
+        self.world_hub.set_project_bots(project_id, &settings.bots);
+        true
+    }
+
     /// `true` when `bot_id` may work in `project_id`: a global Bot listed in the Project's
-    /// trusted `project.toml` `bots`, or a Bot scoped to that Project.
+    /// `project.settings.toml` `bots` (once its `project.toml` is trusted), or a Bot scoped to
+    /// that Project.
     pub fn bot_attached_to_project(&self, project_id: &ProjectId, bot_id: &BotId) -> bool {
         self.prompts.bot_in_project(project_id, bot_id)
     }
@@ -5400,7 +5423,7 @@ mod tests {
         Ok(())
     }
 
-    /// A global Bot works only in the Projects that list it (`project.toml` `bots`).
+    /// A global Bot works only in the Projects that list it (`project.settings.toml` `bots`).
     #[tokio::test]
     async fn a_global_bot_runs_only_in_projects_that_attach_it() -> Result<()> {
         let dir = TempDir::new()?;

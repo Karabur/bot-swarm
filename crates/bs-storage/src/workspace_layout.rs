@@ -3,7 +3,10 @@
 
 use crate::bot_memory::{load_recent_memory_entries_sync, MemoryEntry};
 use crate::error::{Result, StorageError};
-use bs_proto::{BotManifest, ProjectId, ProjectManifest, SessionId};
+use bs_proto::{
+    BotManifest, ProjectConfig, ProjectId, ProjectManifest, ProjectSettings, SessionId,
+    PROJECT_SETTINGS_TOML, PROJECT_TOML,
+};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -251,8 +254,14 @@ impl ProjectPaths {
         }
     }
 
+    /// The protected `project.toml` (`project_id`, `[[context]]`; hash-pinned).
     pub fn project_toml(&self) -> PathBuf {
-        self.config_root.join("project.toml")
+        self.config_root.join(PROJECT_TOML)
+    }
+
+    /// The unprotected `project.settings.toml` (`name`, `icon`, `bots`; not pinned).
+    pub fn project_settings_toml(&self) -> PathBuf {
+        self.config_root.join(PROJECT_SETTINGS_TOML)
     }
 
     pub fn context_dir(&self) -> PathBuf {
@@ -280,38 +289,82 @@ impl ProjectPaths {
         Ok(BotWorkspacePaths::new(self.bots_dir().join(bot_slug)))
     }
 
-    /// Initializes the on-disk project workspace directory structure and writes `project.toml`.
+    /// Creates the project workspace directories (no config files).
+    pub async fn init_project_dirs(&self) -> Result<()> {
+        let paths = self.clone();
+        tokio::task::spawn_blocking(move || paths.init_project_dirs_sync()).await?
+    }
+
+    fn init_project_dirs_sync(&self) -> Result<()> {
+        fs::create_dir_all(&self.config_root)?;
+        fs::create_dir_all(self.context_dir())?;
+        if self.is_repo_backed() {
+            fs::create_dir_all(self.workflows_dir())?;
+            fs::create_dir_all(self.bots_dir())?;
+        } else {
+            fs::create_dir_all(self.context_cache_dir())?;
+            fs::create_dir_all(self.worktrees_dir())?;
+        }
+        Ok(())
+    }
+
+    /// Creates the project workspace directories and writes both config files.
     pub async fn init_project_workspace(&self, manifest: &ProjectManifest) -> Result<()> {
         let paths = self.clone();
-        let manifest_toml = toml::to_string_pretty(manifest)?;
-
+        let config_toml = toml::to_string_pretty(&manifest.config())?;
+        let settings_toml = toml::to_string_pretty(&manifest.settings())?;
         tokio::task::spawn_blocking(move || -> Result<()> {
-            fs::create_dir_all(&paths.config_root)?;
-            fs::create_dir_all(paths.context_dir())?;
-
-            if paths.is_repo_backed() {
-                fs::create_dir_all(paths.workflows_dir())?;
-                fs::create_dir_all(paths.bots_dir())?;
-            } else {
-                fs::create_dir_all(paths.context_cache_dir())?;
-                fs::create_dir_all(paths.worktrees_dir())?;
-            }
-
-            atomic_write_file_sync(&paths.project_toml(), manifest_toml.as_bytes())?;
+            paths.init_project_dirs_sync()?;
+            atomic_write_file_sync(&paths.project_settings_toml(), settings_toml.as_bytes())?;
+            atomic_write_file_sync(&paths.project_toml(), config_toml.as_bytes())?;
             Ok(())
         })
         .await?
     }
 
-    /// Reads and parses `project.toml` from this project workspace.
+    /// Writes the protected `project.toml` (the caller settles its trust).
+    pub async fn write_project_config(&self, config: &ProjectConfig) -> Result<()> {
+        let path = self.project_toml();
+        let raw = toml::to_string_pretty(config)?;
+        tokio::task::spawn_blocking(move || atomic_write_file_sync(&path, raw.as_bytes())).await?
+    }
+
+    /// Writes the unprotected `project.settings.toml`.
+    pub async fn write_project_settings(&self, settings: &ProjectSettings) -> Result<()> {
+        write_project_settings_file(&self.project_settings_toml(), settings).await
+    }
+
+    /// Reads both config files of this project workspace. Without a `project.settings.toml`
+    /// the project ID is the name.
     pub async fn load_project_manifest(&self) -> Result<ProjectManifest> {
         let path = self.project_toml();
-        tokio::task::spawn_blocking(move || -> Result<ProjectManifest> {
-            let raw = fs::read_to_string(&path)?;
-            Ok(toml::from_str(&raw)?)
-        })
-        .await?
+        let raw = tokio::fs::read_to_string(&path).await?;
+        let config: ProjectConfig = toml::from_str(&raw)?;
+        let settings = read_project_settings_file(&self.project_settings_toml())
+            .await?
+            .unwrap_or_else(|| ProjectSettings {
+                name: config.project_id.as_str().to_owned(),
+                ..ProjectSettings::default()
+            });
+        Ok(ProjectManifest::from_parts(config, settings))
     }
+}
+
+/// Reads and parses a `project.settings.toml` (not normalized; see
+/// [`ProjectSettings::normalized`]). `None` when the file does not exist.
+pub async fn read_project_settings_file(path: &Path) -> Result<Option<ProjectSettings>> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(raw) => Ok(Some(toml::from_str(&raw)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Writes a `project.settings.toml` atomically (temp file and rename in the same folder).
+pub async fn write_project_settings_file(path: &Path, settings: &ProjectSettings) -> Result<()> {
+    let path = path.to_path_buf();
+    let raw = toml::to_string_pretty(settings)?;
+    tokio::task::spawn_blocking(move || atomic_write_file_sync(&path, raw.as_bytes())).await?
 }
 
 /// Loaded system context for a Bot workspace (`bot.toml` + `SOUL.md` + `AGENTS.md` + recent memory).

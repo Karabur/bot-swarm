@@ -50,7 +50,8 @@ cargo build -p bs-headless
 ```
 
 This writes `.bot-swarm/project.toml` (the Project `proj_bot_swarm`, which mounts the
-repository) and `.bot-swarm/bots/builder/` (the Builder Bot: `bot.toml`, `SOUL.md`,
+repository), `.bot-swarm/project.settings.toml` (its name; needs no approval) and
+`.bot-swarm/bots/builder/` (the Builder Bot: `bot.toml`, `SOUL.md`,
 `AGENTS.md`). The command refuses to overwrite an existing `project.toml`. Add `--force` to
 write the files again. The Builder uses the `claude` harness. If you signed in to another
 provider, change `harness` in `bot.toml`.

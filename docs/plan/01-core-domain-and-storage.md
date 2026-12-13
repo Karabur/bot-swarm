@@ -39,7 +39,7 @@
   1. **`ids.rs`:** Implement all newtypes from `00-workspace-and-conventions.md` Section 2 (`NodeId`, `ProjectId`, `BotId`, `SessionId`, `SubagentId`, `WorkflowRunId`, `ChangeReqId`, `SecretLeaseId`), with `Display`, `FromStr`, `Serialize`, `Deserialize`, and constructors (`SessionId::new_ulid()`, etc.).
   2. **`hlc.rs`:** Implement Hybrid Logical Clock (`HlcClock` + `HlcTimestamp { wall_ms: u64, logical: u16, node_id: NodeId }`) with `Ord` (lexicographical `(wall_ms, logical, node_id)`), `tick(&mut self, now_ms: u64) -> HlcTimestamp`, and `observe(&mut self, now_ms: u64, remote: &HlcTimestamp) -> Result<HlcTimestamp, ClockDriftError>` (rejecting drift > 60_000 ms).
   3. **`config.rs`:** Exact `serde` structs for TOML files:
-     - `ProjectManifest` (`project.toml`): `project_id: ProjectId`, `name: String`, `context: Vec<ContextMountSpec>`.
+     - `ProjectManifest`: `project_id: ProjectId`, `name: String`, `icon`, `bots`, `context: Vec<ContextMountSpec>`. On disk it is two files: `ProjectConfig` (`project.toml`: `project_id`, `context`; hash-pinned) and `ProjectSettings` (`project.settings.toml`: `name`, `icon`, `bots`; not pinned).
      - `ContextMountSpec` (`#[serde(tag = "kind", rename_all = "snake_case")]`):
        - `LocalDir { path: PathBuf, label: Option<String> }`
        - `SshDir { host: String, port: Option<u16>, user: Option<String>, path: String, credential: String }`
@@ -104,9 +104,9 @@
 - **Implementation Details:**
   1. **`AppPaths` (`workspace_layout.rs`):** Parameterized by root `home_dir: PathBuf` (defaults to `~/.bot-swarm` in prod, `TempDir` in tests):
      - `bots/<bot-slug>/{bot.toml, SOUL.md, AGENTS.md, memory/entries/}` for Global Bots.
-       *(Status: every Bot is global now. A Project attaches Bots with `bots = [...]` in `project.toml`. Bot Swarm does not move Bots of older layouts: a Bot still in `projects/<id>/bots/` stays Project-scoped until it is moved by hand.)*
-     - `projects/<project-id>/{project.toml, context/, context-cache/, worktrees/}` for non-local/cloud Projects (`FR-U9`).
-     - `<repo>/.bot-swarm/{project.toml, context/, workflows/, bots/<bot-slug>/{bot.toml, SOUL.md, AGENTS.md, memory/entries/}}` for repo-backed Projects (`FR-U9`).
+       *(Status: every Bot is global now. A Project attaches Bots with `bots = [...]` in `project.settings.toml`. Bot Swarm does not move Bots of older layouts: a Bot still in `projects/<id>/bots/` stays Project-scoped until it is moved by hand.)*
+     - `projects/<project-id>/{project.toml, project.settings.toml, context/, context-cache/, worktrees/}` for non-local/cloud Projects (`FR-U9`).
+     - `<repo>/.bot-swarm/{project.toml, project.settings.toml, context/, workflows/, bots/<bot-slug>/{bot.toml, SOUL.md, AGENTS.md, memory/entries/}}` for repo-backed Projects (`FR-U9`).
   2. **Bot Scaffolding Helper:** `init_bot_workspace(dir, manifest, soul_md, agents_md)` creates `bot.toml`, `SOUL.md`, `AGENTS.md`, and `memory/entries/`. Reading a Bot's system context concatenates `SOUL.md` + `AGENTS.md` + latest `N` entries from `memory/` (without holding file locks).
   3. **Conflict-Free Concurrent Memory Writer (`bot_memory.rs` — `FR-S3`):**
      - `append_memory_entry(bot_dir, session_id, title, markdown_body) -> Result<PathBuf>`: writes atomically (write `.tmp` + `fs::rename`) to `memory/entries/<unix_ms>-<session_id_short>-<slug>.md` so 10 concurrent sessions on the same Bot never overwrite each other.
@@ -120,7 +120,7 @@
 
 ## Task `T1.5`: `direnv`-Style Config Hash-Pinning & File Watcher (`crates/bs-storage`)
 
-> **Status (2026-12-02).** Wired in both apps by `ConfigTrustMonitor` (`crates/bs-runtime/src/config_watch.rs`). It checks every Bot and Project at startup and watches their directories (not recursively). A changed `bot.toml` or `project.toml` moves the Bot or Project to `PendingConfigTrust` and unregisters it; the trusted hash restores it. The executor also checks `bot.toml` on disk before each turn. `SOUL.md` and `AGENTS.md` are not hash-pinned. `T1.6`: secret leases now call the policy gate (`SecretLeaseRequest`).
+> **Status (2026-12-02).** Wired in both apps by `ConfigTrustMonitor` (`crates/bs-runtime/src/config_watch.rs`). It checks every Bot and Project at startup and watches their directories (not recursively). A changed `bot.toml` or `project.toml` moves the Bot or Project to `PendingConfigTrust` and unregisters it; the trusted hash restores it. The executor also checks `bot.toml` on disk before each turn. `SOUL.md` and `AGENTS.md` are not hash-pinned. *(2026-12-13)* `project.settings.toml` (name, icon, Bots) is not pinned either: the monitor applies a valid change at once (also at startup) and ignores an invalid one with a `project.settings_invalid` audit row. `T1.6`: secret leases now call the policy gate (`SecretLeaseRequest`).
 
 - **Depends On:** `T1.4`
 - **Files to Create:**

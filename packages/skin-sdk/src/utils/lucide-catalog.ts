@@ -12,7 +12,7 @@ import { ICONS, type IconNode } from "./icons.js";
 
 /** One icon of the catalog. */
 export interface LucideIcon {
-  /** The kebab-case name that `project.toml` stores. */
+  /** The kebab-case name that `project.settings.toml` stores. */
   name: string;
   node: IconNode;
   /** The lowercase words of the name and its aliases, for search. */

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import { pendingConfigTrustNotice, type SkinSdkClient } from "../../ipc.js";
+import type { SkinSdkClient } from "../../ipc.js";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { BotId, ProjectId, SessionId, WorldBot, WorldProject } from "../../types.js";
 import { AnchoredPopover } from "../../ui/AnchoredPopover.js";
@@ -73,8 +73,8 @@ export function chatStartOptions(
 
 /**
  * Starts a new chat of `botId` in `projectId` (as `/new` does: the Bot's blank chat there is
- * reused) and returns its session. With `attach`, the Bot joins the Project first. Throws the
- * approval notice when the Project's `project.toml` now waits for the user.
+ * reused) and returns its session. With `attach`, the Bot joins the Project first (a change of
+ * `project.settings.toml`, which applies at once).
  */
 export async function startProjectChat(
   client: SkinSdkClient,
@@ -83,8 +83,7 @@ export async function startProjectChat(
   attach: boolean,
 ): Promise<SessionId> {
   if (attach) {
-    const res = await client.project_attach_bot({ project_id: projectId, bot_id: botId });
-    if (res.pending_config_trust) throw new Error(pendingConfigTrustNotice(res));
+    await client.project_attach_bot({ project_id: projectId, bot_id: botId });
   }
   const res = await client.chat_command_run({
     name: "new",

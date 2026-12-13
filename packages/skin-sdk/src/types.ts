@@ -95,8 +95,8 @@ export interface WorldBot {
   activity: ActivityKind;
   paused: boolean;
   /**
-   * Projects the Bot works in: the Projects whose `project.toml` `bots` attach it (or its own
-   * Project). Missing from older hosts; use `project_id` there.
+   * Projects the Bot works in: the Projects whose `project.settings.toml` `bots` attach it (or
+   * its own Project). Missing from older hosts; use `project_id` there.
    */
   project_ids?: ProjectId[];
 }

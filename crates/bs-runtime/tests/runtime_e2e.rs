@@ -2897,6 +2897,14 @@ async fn a_bot_in_a_project_reaches_its_context_and_no_other_project() -> Result
         "context is writable: {:?}",
         request.extra_writable_paths
     );
+    assert!(
+        has(
+            &request.extra_writable_paths,
+            &mine.join("project.settings.toml")
+        ),
+        "the unprotected settings file is writable: {:?}",
+        request.extra_writable_paths
+    );
     for read_only in [mine.join("workflows"), mine.join("project.toml")] {
         assert!(
             has(&request.extra_readable_paths, &read_only),
@@ -2941,6 +2949,91 @@ async fn a_bot_in_a_project_reaches_its_context_and_no_other_project() -> Result
         result.output_text
     );
     assert_eq!(runner.requests().len(), 1, "no turn ran outside proj_mine");
+    Ok(())
+}
+
+/// In a repository-backed Project the session writes in the repository, but never the
+/// protected `.bot-swarm/project.toml`; `.bot-swarm/project.settings.toml` stays writable.
+#[tokio::test]
+async fn a_bot_in_a_repo_project_cannot_write_its_project_toml() -> Result<()> {
+    let runner = streaming_runner();
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let bot = BotId::new(BOT);
+    let repo = env.tmp.path().join("repo");
+    let project_id = ProjectId::new("proj_repo");
+    let project_paths = bs_storage::ProjectPaths::for_repo(&repo);
+    let manifest = bs_proto::ProjectManifest {
+        icon: None,
+        project_id: project_id.clone(),
+        name: "Repo".to_owned(),
+        bots: vec![bot.clone()],
+        context: Vec::new(),
+    };
+    project_paths.init_project_workspace(&manifest).await?;
+    ConfigTrustVerifier::trust_file(&env.db, &project_paths.project_toml(), "user").await?;
+    env.db
+        .projects()
+        .upsert_project(&bs_storage::ProjectRecord {
+            project_id: project_id.clone(),
+            name: "Repo".to_owned(),
+            anchor_path: project_paths.config_root().to_string_lossy().into_owned(),
+            repo_path: Some(repo.to_string_lossy().into_owned()),
+            manifest: manifest.clone(),
+            trust_status: StoredTrustStatus::Trusted,
+            updated_at_ms: 1,
+        })
+        .await?;
+    env.scheduler.register_project(bs_core::RegisteredProject {
+        project_id: project_id.clone(),
+        name: "Repo".to_owned(),
+        manifest,
+        repo_root: Some(repo.clone()),
+        worktrees_base_dir: None,
+    });
+
+    let session = env
+        .scheduler
+        .start_chat_session(
+            Some(project_id),
+            Some(bot),
+            None,
+            "Chat".to_owned(),
+            Some(TriggerProvenance::UserInteractive),
+        )
+        .await?;
+    let result = env
+        .scheduler
+        .run_chat_turn(&session, "hi".to_owned())
+        .await?;
+    assert_eq!(
+        result.final_state,
+        SessionState::Completed,
+        "{}",
+        result.output_text
+    );
+    let request = runner.requests().remove(0);
+    let canon = bs_sandbox::canonicalize_best_effort;
+    let write_denied = |p: &Path| {
+        request
+            .write_denied_paths
+            .iter()
+            .any(|d| canon(p).starts_with(canon(d)))
+    };
+    assert!(
+        write_denied(&project_paths.project_toml()),
+        "project.toml is read-only: {:?}",
+        request.write_denied_paths
+    );
+    assert!(
+        !write_denied(&project_paths.project_settings_toml()),
+        "project.settings.toml stays writable: {:?}",
+        request.write_denied_paths
+    );
+    assert!(!write_denied(&repo.join("src")));
     Ok(())
 }
 

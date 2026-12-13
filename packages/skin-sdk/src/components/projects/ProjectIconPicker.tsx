@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import { pendingConfigTrustNotice } from "../../ipc.js";
 import { useSkinClient } from "../../sdk-context.js";
 import type { WorldProject } from "../../types.js";
 import { AnchoredPopover } from "../../ui/AnchoredPopover.js";
@@ -15,7 +14,7 @@ export const ICON_GRID_LIMIT = 320;
 /**
  * The icon picker of a Project: a search box over every Lucide icon and a grid of the matches.
  * The current icon comes first. A click (or Enter on the highlighted icon) saves the icon in
- * `project.toml` and closes the popover. "Use initial" removes the icon.
+ * `project.settings.toml` and closes the popover. "Use initial" removes the icon.
  */
 export function ProjectIconPicker(props: {
   project: WorldProject;
@@ -29,7 +28,7 @@ export function ProjectIconPicker(props: {
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<{ kind: "error" | "warning"; text: string } | null>(null);
+  const [note, setNote] = useState<{ kind: "error"; text: string } | null>(null);
 
   useEffect(() => searchRef.current?.focus(), []);
 
@@ -45,11 +44,7 @@ export function ProjectIconPicker(props: {
     setBusy(true);
     setNote(null);
     try {
-      const res = await client.project_set_icon({ project_id: project.id, icon });
-      if (res.pending_config_trust) {
-        setNote({ kind: "warning", text: pendingConfigTrustNotice(res) });
-        return;
-      }
+      await client.project_set_icon({ project_id: project.id, icon });
       onClose();
     } catch (err) {
       setNote({ kind: "error", text: errorMessage(err) });

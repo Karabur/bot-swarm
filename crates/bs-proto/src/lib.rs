@@ -15,8 +15,9 @@ pub use attachments::{
     ChatAttachment, CHAT_ATTACHMENT_TYPES, MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_BYTES,
 };
 pub use config::{
-    BotManifest, CatchUpPolicy, CliMode, ContextMountSpec, EnvEventKind, ProjectManifest,
-    ReasoningEffort, TriggerAction, TriggerSpec, DEFAULT_MAX_CONCURRENT_SESSIONS,
+    is_valid_icon_name, BotManifest, CatchUpPolicy, CliMode, ContextMountSpec, EnvEventKind,
+    ProjectConfig, ProjectManifest, ProjectSettings, ReasoningEffort, TriggerAction, TriggerSpec,
+    DEFAULT_MAX_CONCURRENT_SESSIONS, MAX_PROJECT_NAME_LEN, PROJECT_SETTINGS_TOML, PROJECT_TOML,
 };
 pub use hlc::{ClockDriftError, HlcClock, HlcParseError, HlcTimestamp, MAX_CLOCK_DRIFT_MS};
 pub use ids::{

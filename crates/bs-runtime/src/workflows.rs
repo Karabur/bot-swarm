@@ -1061,10 +1061,19 @@ async fn step_sandbox(
     }
 
     // The Project's own folder in the Bot Swarm home, as for CLI turns.
-    let project_grants = principal
-        .project_id
+    let project = match &principal.project_id {
+        Some(project_id) => shared
+            .db
+            .projects()
+            .get_project(project_id)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let project_grants = project
         .as_ref()
-        .map(|project_id| crate::config::project_home_grants(config, project_id))
+        .map(|project| crate::config::project_home_grants(config, project))
         .unwrap_or_default();
 
     // The Bot Swarm home is denied except the step's own paths (as for CLI turns).
@@ -1090,6 +1099,7 @@ async fn step_sandbox(
         writable: std::iter::once(session_tmp)
             .chain(project_grants.writable)
             .collect(),
+        write_denied: project_grants.write_denied,
         env,
         search_path,
         user_home: config.user_home.clone(),
@@ -1107,6 +1117,7 @@ struct StepSandbox {
     denied: Vec<PathBuf>,
     readable: Vec<PathBuf>,
     writable: Vec<PathBuf>,
+    write_denied: Vec<PathBuf>,
     env: HashMap<String, String>,
     search_path: Vec<PathBuf>,
     user_home: Option<PathBuf>,
@@ -1194,6 +1205,8 @@ impl SandboxRunner for StepSandbox {
             full.readable_paths = dedup_paths(std::mem::take(&mut full.readable_paths));
             full.writable_paths.extend(self.writable.iter().cloned());
             full.writable_paths = dedup_paths(std::mem::take(&mut full.writable_paths));
+            full.write_denied_paths
+                .extend(self.write_denied.iter().cloned());
             for (key, value) in &self.env {
                 full.env.entry(key.clone()).or_insert_with(|| value.clone());
             }

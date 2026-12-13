@@ -170,7 +170,8 @@ pub struct WorldProject {
     pub anchor_path: Option<String>,
     #[serde(default)]
     pub pending_config_trust: bool,
-    /// The Lucide icon of the Project (`project.toml` `icon`); `None` shows its initial.
+    /// The Lucide icon of the Project (`project.settings.toml` `icon`); `None` shows its
+    /// initial.
     #[serde(default)]
     pub icon: Option<String>,
 }
@@ -190,8 +191,9 @@ pub struct WorldBot {
     pub activity: ActivityKind,
     #[serde(default)]
     pub paused: bool,
-    /// Projects this Bot is attached to (a global Bot listed in their `project.toml` `bots`,
-    /// or the one Project of a Project-scoped Bot). Empty from older nodes: use `project_id`.
+    /// Projects this Bot is attached to (a global Bot listed in their `project.settings.toml`
+    /// `bots`, or the one Project of a Project-scoped Bot). Empty from older nodes: use
+    /// `project_id`.
     #[serde(default)]
     pub project_ids: Vec<ProjectId>,
 }

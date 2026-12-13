@@ -62,7 +62,7 @@ export function ProjectDetails({ projectId, onManageContext }: ProjectDetailsPro
     error?: string;
   }>();
 
-  // Read again when the Project changes in the World (a save of its `project.toml`).
+  // Read again when the Project changes in the World (a save of its config or settings).
   useEffect(() => {
     if (!project) return;
     let cancelled = false;

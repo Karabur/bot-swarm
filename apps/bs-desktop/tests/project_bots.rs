@@ -4,15 +4,15 @@
 use anyhow::Result;
 use bs_desktop::ipc_commands::{
     bot_list_all_impl, bot_save_workspace_impl, project_manifest_from_ipc,
-    project_read_manifest_impl, project_save_manifest_impl, project_set_bot_attached_as,
-    project_set_icon_as, IpcCaller,
+    project_read_manifest_impl, project_save_manifest_as, project_save_manifest_impl,
+    project_set_bot_attached_as, project_set_icon_as, IpcCaller,
 };
 use bs_desktop::onboarding::{bootstrap_first_run_workspace, HarnessChoice, STARTER_PROJECT_ID};
 use bs_desktop::state::{AckTestExecutor, DesktopHostState};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
 use bs_desktop::DesktopError;
-use bs_proto::{BotId, BotManifest, ProjectId, ProjectManifest};
-use bs_storage::{AppPaths, StoredTrustStatus};
+use bs_proto::{BotId, BotManifest, ContextMountSpec, ProjectId, ProjectManifest};
+use bs_storage::{AppPaths, ConfigTrustVerifier, StoredTrustStatus};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -173,18 +173,42 @@ async fn project_bots_are_validated_attached_detached_and_listed() -> Result<()>
     project_set_bot_attached_as(&state, &IpcCaller::Core, &project, &helper, true).await?;
     assert!(state.scheduler.bot_attached_to_project(&project, &helper));
 
-    // A project.toml that waits for approval is not changed (and not trusted) by an attach.
+    // The Bots live in project.settings.toml: an attach never writes project.toml.
+    let project_toml = state.paths.project_dir(&project)?.join("project.toml");
+    let settings_toml = state
+        .paths
+        .project_dir(&project)?
+        .join("project.settings.toml");
+    assert!(!std::fs::read_to_string(&project_toml)?.contains("bot_helper"));
+    assert!(std::fs::read_to_string(&settings_toml)?.contains("bot_helper"));
+
+    // A project.toml that waits for approval does not block a change of the Bots, and the
+    // change does not approve it.
     state
         .db
         .projects()
         .update_trust_status(&project, StoredTrustStatus::PendingConfigTrust, 2)
         .await?;
-    let pending =
-        project_set_bot_attached_as(&state, &IpcCaller::Core, &project, &helper, false).await;
+    let before = std::fs::read(&project_toml)?;
+    let saved =
+        project_set_bot_attached_as(&state, &IpcCaller::Core, &project, &helper, false).await?;
     assert!(
-        matches!(pending, Err(DesktopError::InvalidArgument(_))),
-        "{pending:?}"
+        !saved.pending_config_trust,
+        "a settings save waits for nothing"
     );
+    assert_eq!(
+        std::fs::read(&project_toml)?,
+        before,
+        "project.toml untouched"
+    );
+    let record = state
+        .db
+        .projects()
+        .get_project(&project)
+        .await?
+        .expect("project");
+    assert_eq!(record.trust_status, StoredTrustStatus::PendingConfigTrust);
+    assert!(record.manifest.bots.is_empty());
     Ok(())
 }
 
@@ -223,8 +247,11 @@ async fn project_icon_is_set_cleared_and_validated() -> Result<()> {
     )
     .await?;
     assert!(!saved.pending_config_trust);
-    let toml = std::fs::read_to_string(&saved.project_toml_path)?;
+    let settings_toml =
+        std::path::Path::new(&saved.project_toml_path).with_file_name("project.settings.toml");
+    let toml = std::fs::read_to_string(&settings_toml)?;
     assert!(toml.contains("icon = \"rocket\""), "{toml}");
+    assert!(!std::fs::read_to_string(&saved.project_toml_path)?.contains("icon ="));
     let view = project_read_manifest_impl(&state, "proj_icon".to_owned())
         .await?
         .expect("saved");
@@ -241,9 +268,8 @@ async fn project_icon_is_set_cleared_and_validated() -> Result<()> {
     assert_eq!(world_icon(&state).as_deref(), Some("building-2"));
 
     // A blank name clears the icon, and the file no longer has the key.
-    let cleared =
-        project_set_icon_as(&state, &IpcCaller::Core, &project, Some("  ".to_owned())).await?;
-    assert!(!std::fs::read_to_string(&cleared.project_toml_path)?.contains("icon ="));
+    project_set_icon_as(&state, &IpcCaller::Core, &project, Some("  ".to_owned())).await?;
+    assert!(!std::fs::read_to_string(&settings_toml)?.contains("icon ="));
     assert_eq!(world_icon(&state), None);
 
     for bad in [
@@ -262,60 +288,119 @@ async fn project_icon_is_set_cleared_and_validated() -> Result<()> {
         );
     }
 
-    // A project.toml that waits for approval is not changed (and not trusted) by an icon.
+    // A project.toml that waits for approval does not block an icon, and stays pending.
     state
         .db
         .projects()
         .update_trust_status(&project, StoredTrustStatus::PendingConfigTrust, 2)
         .await?;
-    let pending = project_set_icon_as(
+    project_set_icon_as(
         &state,
         &IpcCaller::Core,
         &project,
         Some("rocket".to_owned()),
     )
-    .await;
-    assert!(
-        matches!(pending, Err(DesktopError::InvalidArgument(_))),
-        "{pending:?}"
-    );
+    .await?;
+    assert_eq!(world_icon(&state).as_deref(), Some("rocket"));
+    let record = state
+        .db
+        .projects()
+        .get_project(&project)
+        .await?
+        .expect("project");
+    assert_eq!(record.trust_status, StoredTrustStatus::PendingConfigTrust);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_skin_changes_the_icon_of_an_approved_project_toml_without_approval() -> Result<()> {
+async fn settings_saves_never_change_the_trust_of_project_toml() -> Result<()> {
     let tmp = TempDir::new()?;
     let state = new_state(&tmp).await?;
-    let project = ProjectId::new("proj_skin_icon");
-    project_save_manifest_impl(
-        &state,
-        None,
-        ProjectManifest {
-            project_id: project.clone(),
-            name: "Skin Icon".to_owned(),
-            icon: None,
-            bots: Vec::new(),
-            context: Vec::new(),
-        },
-    )
-    .await?;
+    let project = ProjectId::new("proj_settings");
+    let manifest = ProjectManifest {
+        project_id: project.clone(),
+        name: "Settings".to_owned(),
+        icon: None,
+        bots: Vec::new(),
+        context: Vec::new(),
+    };
+    project_save_manifest_impl(&state, None, manifest.clone()).await?;
     let skin = IpcCaller::Skin {
         skin_id: "acme.neon".to_owned(),
     };
+    let project_toml = state.paths.project_dir(&project)?.join("project.toml");
+    let approved = std::fs::read(&project_toml)?;
 
-    let saved = project_set_icon_as(&state, &skin, &project, Some("rocket".to_owned())).await?;
+    // A skin renames the Project and sets an icon: applied at once, project.toml untouched.
+    let renamed = ProjectManifest {
+        name: "Renamed".to_owned(),
+        icon: Some("rocket".to_owned()),
+        ..manifest.clone()
+    };
+    let saved = project_save_manifest_as(&state, &skin, None, renamed).await?;
     assert!(!saved.pending_config_trust, "{saved:?}");
-    let view = project_read_manifest_impl(&state, "proj_skin_icon".to_owned())
+    assert!(saved.pending_reason.is_none());
+    assert_eq!(std::fs::read(&project_toml)?, approved);
+    let view = project_read_manifest_impl(&state, "proj_settings".to_owned())
         .await?
         .expect("saved");
-    assert!(!view.pending_config_trust);
+    assert_eq!(view.manifest.name, "Renamed");
     assert_eq!(view.manifest.icon.as_deref(), Some("rocket"));
+    assert!(!view.pending_config_trust);
+    assert!(state.scheduler.is_project_registered(&project));
+    let world = state
+        .world_hub
+        .snapshot()
+        .projects
+        .into_iter()
+        .find(|p| p.id == project)
+        .expect("world project");
+    assert_eq!(world.name, "Renamed");
 
-    // A project.toml changed outside Bot Swarm is not approved along with an icon.
-    let toml_path = std::path::PathBuf::from(&saved.project_toml_path);
-    let edited = std::fs::read_to_string(&toml_path)?.replace("Skin Icon", "Renamed Outside");
-    std::fs::write(&toml_path, edited)?;
-    let pending = project_set_icon_as(&state, &skin, &project, Some("star".to_owned())).await?;
-    assert!(pending.pending_config_trust, "{pending:?}");
+    // An invalid name is refused and nothing changes.
+    let blank = ProjectManifest {
+        name: "  ".to_owned(),
+        ..manifest.clone()
+    };
+    let refused = project_save_manifest_as(&state, &skin, None, blank).await;
+    assert!(
+        matches!(refused, Err(DesktopError::InvalidArgument(_))),
+        "{refused:?}"
+    );
+
+    // An outside edit of project.toml is not approved along with an icon.
+    std::fs::write(
+        &project_toml,
+        "project_id = \"proj_settings\"\n\n[[context]]\nkind = \"local_dir\"\npath = \"/\"\n",
+    )?;
+    state
+        .db
+        .projects()
+        .update_trust_status(&project, StoredTrustStatus::PendingConfigTrust, 3)
+        .await?;
+    project_set_icon_as(&state, &skin, &project, Some("star".to_owned())).await?;
+    let record = state
+        .db
+        .projects()
+        .get_project(&project)
+        .await?
+        .expect("project");
+    assert_eq!(record.trust_status, StoredTrustStatus::PendingConfigTrust);
+    assert!(
+        !ConfigTrustVerifier::verify_file(&state.db, &project_toml)
+            .await?
+            .is_trusted(),
+        "the outside edit stays unapproved"
+    );
+
+    // New context from a skin is a project.toml change: it waits for approval.
+    let mut with_context = record.manifest.clone();
+    with_context.context = vec![ContextMountSpec::LocalDir {
+        path: std::path::PathBuf::from("."),
+        label: None,
+    }];
+    let pending = project_save_manifest_as(&state, &skin, None, with_context).await?;
+    assert!(pending.pending_config_trust);
+    assert!(pending.pending_reason.is_some());
     Ok(())
 }

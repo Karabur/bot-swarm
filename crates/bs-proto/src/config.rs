@@ -1,4 +1,4 @@
-//! TOML/JSON manifest schemas for `project.toml` and `bot.toml`.
+//! TOML/JSON manifest schemas for `project.toml`, `project.settings.toml` and `bot.toml`.
 
 use crate::ids::{BotId, ProjectId};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,21 @@ fn default_empty_toml_table() -> toml::Value {
     toml::Value::Table(toml::map::Map::new())
 }
 
-/// Canonical manifest stored in `<repo>/.bot-swarm/project.toml` or `~/.bot-swarm/projects/<id>/project.toml`.
+/// File name of a Project's protected config: `project_id` and `[[context]]` (hash-pinned,
+/// `SEC-S2`; Bots may read it but never write it).
+pub const PROJECT_TOML: &str = "project.toml";
+
+/// File name of a Project's unprotected settings: `name`, `icon` and `bots`. Not hash-pinned:
+/// a change applies at once, from the app or from a Bot of the Project.
+pub const PROJECT_SETTINGS_TOML: &str = "project.settings.toml";
+
+/// Longest Project name that `project.settings.toml` may hold, in characters.
+pub const MAX_PROJECT_NAME_LEN: usize = 200;
+
+/// A Project as Core keeps it: [`ProjectConfig`] (`project.toml`) and [`ProjectSettings`]
+/// (`project.settings.toml`) together. Stored as JSON in `state.db` and sent over IPC. On disk
+/// it is always two files, split with [`Self::config`] / [`Self::settings`] and joined with
+/// [`Self::from_parts`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectManifest {
     /// Logical project identifier shared across federated nodes.
@@ -28,7 +42,7 @@ pub struct ProjectManifest {
     pub icon: Option<String>,
     /// Global Bots attached to this Project. Bots are independent of Projects: one Bot can be
     /// attached to many Projects, and a session of a Bot in a Project needs the Bot listed
-    /// here. Kept before `context` so TOML writes the plain array before `[[context]]` tables.
+    /// here.
     #[serde(default)]
     pub bots: Vec<BotId>,
     /// Composable local, SSH, cloud, and plugin context mounts.
@@ -41,6 +55,119 @@ impl ProjectManifest {
     pub fn has_bot(&self, bot_id: &BotId) -> bool {
         self.bots.iter().any(|b| b == bot_id)
     }
+
+    /// Joins the two files of a Project.
+    pub fn from_parts(config: ProjectConfig, settings: ProjectSettings) -> Self {
+        Self {
+            project_id: config.project_id,
+            name: settings.name,
+            icon: settings.icon,
+            bots: settings.bots,
+            context: config.context,
+        }
+    }
+
+    /// The protected part (`project.toml`).
+    pub fn config(&self) -> ProjectConfig {
+        ProjectConfig {
+            project_id: self.project_id.clone(),
+            context: self.context.clone(),
+        }
+    }
+
+    /// The unprotected part (`project.settings.toml`).
+    pub fn settings(&self) -> ProjectSettings {
+        ProjectSettings {
+            name: self.name.clone(),
+            icon: self.icon.clone(),
+            bots: self.bots.clone(),
+        }
+    }
+
+    /// This Project with `settings` in place of its name, icon and Bots.
+    pub fn with_settings(self, settings: ProjectSettings) -> Self {
+        Self::from_parts(self.config(), settings)
+    }
+}
+
+/// The protected `project.toml` of a Project: what the Bots of the Project may reach through
+/// it. Hash-pinned (`SEC-S2`): a change waits for the user unless Bot Swarm's own UI made it.
+/// Other keys (the `name` and `bots` that older versions kept here) are ignored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectConfig {
+    /// Logical project identifier shared across federated nodes.
+    pub project_id: ProjectId,
+    /// Composable local, SSH, cloud, and plugin context mounts.
+    #[serde(default)]
+    pub context: Vec<ContextMountSpec>,
+}
+
+/// The unprotected `project.settings.toml` of a Project. Not hash-pinned: a change applies at
+/// once, and the Bots of the Project may edit the file. Check it with [`Self::normalized`]
+/// before use.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProjectSettings {
+    /// Human-readable project display name.
+    #[serde(default)]
+    pub name: String,
+    /// Lucide icon name; see [`ProjectManifest::icon`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Global Bots attached to this Project; see [`ProjectManifest::bots`].
+    #[serde(default)]
+    pub bots: Vec<BotId>,
+}
+
+impl ProjectSettings {
+    /// Trims the name and the icon, clears a blank icon, and drops repeated Bots (keeping the
+    /// first). Then checks the name (1 to [`MAX_PROJECT_NAME_LEN`] characters, no control
+    /// characters) and the icon ([`is_valid_icon_name`]). Core checks the Bots against the Bots
+    /// of the node.
+    pub fn normalized(mut self) -> Result<Self, String> {
+        self.name = self.name.trim().to_owned();
+        if self.name.is_empty() {
+            return Err("the Project name is empty".to_owned());
+        }
+        if self.name.chars().count() > MAX_PROJECT_NAME_LEN {
+            return Err(format!(
+                "the Project name is longer than {MAX_PROJECT_NAME_LEN} characters"
+            ));
+        }
+        if self.name.chars().any(char::is_control) {
+            return Err("the Project name has control characters".to_owned());
+        }
+        self.icon = self
+            .icon
+            .map(|icon| icon.trim().to_owned())
+            .filter(|icon| !icon.is_empty());
+        if let Some(icon) = &self.icon {
+            if !is_valid_icon_name(icon) {
+                return Err(format!(
+                    "invalid icon name `{icon}`: use 1 to 64 characters of a-z, 0-9 and `-`, \
+                     not starting or ending with `-`"
+                ));
+            }
+        }
+        let mut bots = Vec::with_capacity(self.bots.len());
+        for bot in std::mem::take(&mut self.bots) {
+            if !bots.contains(&bot) {
+                bots.push(bot);
+            }
+        }
+        self.bots = bots;
+        Ok(self)
+    }
+}
+
+/// A Lucide icon name as `project.settings.toml` stores it: 1 to 64 characters of `a-z`, `0-9`
+/// and `-`, not starting or ending with `-`.
+pub fn is_valid_icon_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Context mount source declared in a project's `[[context]]` table.
@@ -391,7 +518,7 @@ action = { workflow = "post-merge-verify" }
     fn parse_exact_architecture_project_toml() -> Result<()> {
         let raw = r#"
 project_id = "proj_acme_billing"     # Shared across federated nodes participating in this project
-name = "Acme Billing"
+name = "Acme Billing"                # An older key: ignored here, it lives in project.settings.toml
 
 [[context]]
 kind = "local_dir"
@@ -414,9 +541,8 @@ team = "ACME"
 credential = "{{BS_SECRET:linear_token}}"
 "#;
 
-        let manifest: ProjectManifest = toml::from_str(raw)?;
+        let manifest: ProjectConfig = toml::from_str(raw)?;
         assert_eq!(manifest.project_id, ProjectId::new("proj_acme_billing"));
-        assert_eq!(manifest.name, "Acme Billing");
         assert_eq!(manifest.context.len(), 4);
 
         assert_eq!(
@@ -455,8 +581,62 @@ credential = "{{BS_SECRET:linear_token}}"
         );
 
         let serialized = toml::to_string(&manifest)?;
-        let reparsed: ProjectManifest = toml::from_str(&serialized)?;
+        assert!(!serialized.contains("name"), "{serialized}");
+        let reparsed: ProjectConfig = toml::from_str(&serialized)?;
         assert_eq!(reparsed, manifest);
+        Ok(())
+    }
+
+    #[test]
+    fn project_settings_parse_normalize_and_join_the_config() -> Result<()> {
+        let raw = r#"
+name = "  Acme Billing "
+icon = " rocket "
+bots = ["bot_main", "bot_reviewer", "bot_main"]
+"#;
+        let settings: ProjectSettings = toml::from_str(raw)?;
+        let settings = settings.normalized().map_err(anyhow::Error::msg)?;
+        assert_eq!(settings.name, "Acme Billing");
+        assert_eq!(settings.icon.as_deref(), Some("rocket"));
+        assert_eq!(
+            settings.bots,
+            vec![BotId::new("bot_main"), BotId::new("bot_reviewer")]
+        );
+
+        let config = ProjectConfig {
+            project_id: ProjectId::new("proj_acme"),
+            context: Vec::new(),
+        };
+        let manifest = ProjectManifest::from_parts(config.clone(), settings.clone());
+        assert_eq!(manifest.config(), config);
+        assert_eq!(manifest.settings(), settings);
+        assert!(manifest.has_bot(&BotId::new("bot_reviewer")));
+
+        let blank_icon = ProjectSettings {
+            icon: Some("  ".to_owned()),
+            ..settings.clone()
+        };
+        assert_eq!(
+            blank_icon.normalized().map_err(anyhow::Error::msg)?.icon,
+            None
+        );
+        for bad in [
+            ProjectSettings::default(),
+            ProjectSettings {
+                name: "a\nb".to_owned(),
+                ..settings.clone()
+            },
+            ProjectSettings {
+                name: "x".repeat(MAX_PROJECT_NAME_LEN + 1),
+                ..settings.clone()
+            },
+            ProjectSettings {
+                icon: Some("Rocket".to_owned()),
+                ..settings.clone()
+            },
+        ] {
+            assert!(bad.clone().normalized().is_err(), "{bad:?}");
+        }
         Ok(())
     }
 
@@ -517,7 +697,6 @@ action = { workflow = "boot-check", params = { strict = true, retries = 2 } }
     fn plugin_context_mount_parses_with_default_or_custom_config() -> Result<()> {
         let raw = r#"
 project_id = "proj_custom"
-name = "Custom"
 
 [[context]]
 kind = "plugin"
@@ -529,7 +708,7 @@ connector_id = "jira"
 credential = "{{BS_SECRET:jira_token}}"
 config = { base_url = "https://jira.example.com", max_pages = 10 }
 "#;
-        let manifest: ProjectManifest = toml::from_str(raw)?;
+        let manifest: ProjectConfig = toml::from_str(raw)?;
         assert_eq!(manifest.context.len(), 2);
         match &manifest.context[0] {
             ContextMountSpec::Plugin {

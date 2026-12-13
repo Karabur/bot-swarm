@@ -201,6 +201,7 @@ pub(crate) async fn apply_security_layer(
         writable: std::mem::take(&mut request.extra_writable_paths),
         denied: dedup_paths(std::mem::take(&mut request.denied_paths)),
         deny_roots: dedup_paths(std::mem::take(&mut request.deny_roots)),
+        write_denied: dedup_paths(std::mem::take(&mut request.write_denied_paths)),
         env: std::mem::take(&mut request.extra_env).into_iter().collect(),
         session_tmp,
         core_sockets: config.mcp_socket_path.iter().cloned().collect(),

@@ -16,18 +16,26 @@
 //! `SOUL.md` and `AGENTS.md` are not pinned: Bots may edit their own workspaces. Events for them
 //! never change trust.
 //!
+//! `project.settings.toml` (a Project's name, icon and Bots) is not pinned either: a valid
+//! change applies at once ([`crate::project_settings`]); an invalid one is ignored with an
+//! audit row, and the last good settings stay.
+//!
 //! A missing or unreadable config file does not change the stored status (the approval panel
 //! can only show a file it can read), but the executor still refuses to run the Bot
 //! ([`check_config_file`] is not `Trusted`).
 
+use crate::project_settings::{
+    apply_project_settings, project_settings_path, validate_project_settings, world_project,
+};
 use bs_core::{BoxFuture, RegisteredProject, SessionScheduler, WorldHub};
 use bs_proto::{
-    ActivityKind, BotId, BotManifest, BotState, ProjectId, ProjectManifest, WorldBot, WorldDelta,
-    WorldEntity, WorldProject,
+    ActivityKind, BotId, BotManifest, BotState, ProjectConfig, ProjectId, ProjectManifest,
+    WorldBot, WorldDelta, WorldEntity,
 };
 use bs_storage::{
-    BotRecord, ConfigChangedEvent, ConfigFileKind, ConfigTrustVerifier, ConfigWatcher, NewAuditLog,
-    ProjectRecord, StorageDb, StorageError, StoredTrustStatus, TrustStatus,
+    read_project_settings_file, BotRecord, ConfigChangedEvent, ConfigFileKind, ConfigTrustVerifier,
+    ConfigWatcher, NewAuditLog, ProjectRecord, StorageDb, StorageError, StoredTrustStatus,
+    TrustStatus,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -185,6 +193,8 @@ pub enum ConfigTrustChange {
     MarkedPending,
     /// The file is back at its trusted hash: the Bot or Project runs again.
     Restored,
+    /// A changed `project.settings.toml` was applied (no trust involved).
+    SettingsApplied,
 }
 
 /// Builds the scheduler registration of a trusted Project (the apps keep task worktrees in
@@ -245,17 +255,6 @@ fn world_bot(
     }
 }
 
-fn world_project(world_hub: &WorldHub, project: &ProjectRecord, pending: bool) -> WorldProject {
-    WorldProject {
-        id: project.project_id.clone(),
-        name: project.name.clone(),
-        node_id: world_hub.local_node_id().clone(),
-        anchor_path: Some(project.anchor_path.clone()),
-        pending_config_trust: pending,
-        icon: project.manifest.icon.clone(),
-    }
-}
-
 /// Moves a Bot to `PendingConfigTrust` because its `bot.toml` on disk is `trust`: stores the
 /// status, removes the Bot from `scheduler`, writes an audit row, and tells the UI.
 pub async fn mark_bot_pending(
@@ -313,7 +312,11 @@ pub async fn mark_project_pending(
     let mut details = trust.audit_details();
     details["project_id"] = serde_json::json!(project.project_id.as_str());
     audit(db, "config_trust.pending", &path, "pending", details).await;
-    world_hub.upsert_project(world_project(world_hub, project, true));
+    let pending = ProjectRecord {
+        trust_status: StoredTrustStatus::PendingConfigTrust,
+        ..project.clone()
+    };
+    world_hub.upsert_project(world_project(world_hub, &pending));
     info!(project_id = %project.project_id, path = %path.display(), reason = %trust.describe(), "project.toml is not trusted any more; Project waits for approval");
     Ok(())
 }
@@ -603,7 +606,11 @@ impl Inner {
             state.watch(&dir);
             state
                 .project_files
-                .insert(dir.join("project.toml"), project_id.clone());
+                .insert(dir.join(bs_proto::PROJECT_TOML), project_id.clone());
+            state.project_files.insert(
+                dir.join(bs_proto::PROJECT_SETTINGS_TOML),
+                project_id.clone(),
+            );
             state.known_projects.insert(project_id);
         }
         Ok(())
@@ -620,6 +627,11 @@ impl Inner {
                         Err(err) => {
                             warn!(project_id = %project.project_id, error = %err, "could not check project.toml trust")
                         }
+                    }
+                    // The settings file can change while the app is not running.
+                    match self.apply_settings_file(&project.project_id).await {
+                        ConfigTrustChange::Unchanged => {}
+                        change => changes.push(change),
                     }
                 }
             }
@@ -669,6 +681,19 @@ impl Inner {
                         warn!(bot_id = %bot_id, error = %err, "could not check bot.toml trust");
                         ConfigTrustChange::Unchanged
                     })
+            }
+            ConfigFileKind::ProjectSettingsToml => {
+                let path = canonical_file_path(&event.path).await;
+                let mut target = self.lookup_project(&path, &event.path);
+                if target.is_none() {
+                    self.sync_watches_logged().await;
+                    target = self.lookup_project(&path, &event.path);
+                }
+                let Some(project_id) = target else {
+                    debug!(path = %event.path.display(), "project.settings.toml of no registered Project changed");
+                    return ConfigTrustChange::Unchanged;
+                };
+                self.apply_settings_file(&project_id).await
             }
             ConfigFileKind::ProjectToml => {
                 let path = canonical_file_path(&event.path).await;
@@ -847,13 +872,15 @@ impl Inner {
         let Some(text) = read_if_hash(&path, sha256).await else {
             return Ok(ConfigTrustChange::Unchanged);
         };
-        let manifest: ProjectManifest = match toml::from_str(&text) {
+        let config: ProjectConfig = match toml::from_str(&text) {
             Ok(m) => m,
             Err(err) => {
                 warn!(path = %path.display(), error = %err, "trusted project.toml does not parse; Project stays pending");
                 return Ok(ConfigTrustChange::Unchanged);
             }
         };
+        // Name, icon and Bots come from `project.settings.toml` and are kept as stored.
+        let manifest = ProjectManifest::from_parts(config, project.manifest.settings());
         if manifest.project_id != project.project_id {
             warn!(path = %path.display(), project_id = %project.project_id, "project.toml project_id does not match; Project stays pending");
             return Ok(ConfigTrustChange::Unchanged);
@@ -880,8 +907,79 @@ impl Inner {
         )
         .await;
         self.world_hub
-            .upsert_project(world_project(&self.world_hub, &restored, false));
+            .upsert_project(world_project(&self.world_hub, &restored));
         info!(project_id = %project.project_id, "project.toml is back at its approved content; Project runs again");
         Ok(ConfigTrustChange::Restored)
+    }
+
+    /// Applies the Project's `project.settings.toml` when it differs from the stored settings.
+    /// A missing file changes nothing. A file that does not parse or pass the checks is
+    /// ignored with a log line and an audit row; the last good settings stay.
+    async fn apply_settings_file(&self, project_id: &ProjectId) -> ConfigTrustChange {
+        let project = match self.db.projects().get_project(project_id).await {
+            Ok(Some(project)) => project,
+            Ok(None) => return ConfigTrustChange::Unchanged,
+            Err(err) => {
+                warn!(project_id = %project_id, error = %err, "could not read the project to apply its settings");
+                return ConfigTrustChange::Unchanged;
+            }
+        };
+        let path = project_settings_path(&project);
+        let parsed = match read_project_settings_file(&path).await {
+            Ok(Some(settings)) => validate_project_settings(&self.db, project_id, settings)
+                .await
+                .map_err(|err| err.to_string()),
+            Ok(None) => return ConfigTrustChange::Unchanged,
+            Err(err) => Err(err.to_string()),
+        };
+        let settings = match parsed {
+            Ok(settings) => settings,
+            Err(error) => {
+                warn!(project_id = %project_id, path = %path.display(), %error, "project.settings.toml is not valid; the last good settings stay");
+                audit(
+                    &self.db,
+                    "project.settings_invalid",
+                    &path,
+                    "deny",
+                    serde_json::json!({ "project_id": project_id.as_str(), "error": error }),
+                )
+                .await;
+                return ConfigTrustChange::Unchanged;
+            }
+        };
+        if settings == project.manifest.settings() {
+            return ConfigTrustChange::Unchanged;
+        }
+        match apply_project_settings(
+            &self.db,
+            &self.world_hub,
+            &self.scheduler,
+            project_id,
+            &settings,
+        )
+        .await
+        {
+            Ok(_) => {
+                audit(
+                    &self.db,
+                    "project.settings_changed",
+                    &path,
+                    "allow",
+                    serde_json::json!({
+                        "project_id": project_id.as_str(),
+                        "name": settings.name,
+                        "icon": settings.icon,
+                        "bots": settings.bots,
+                    }),
+                )
+                .await;
+                info!(project_id = %project_id, "project.settings.toml changed on disk; applied");
+                ConfigTrustChange::SettingsApplied
+            }
+            Err(err) => {
+                warn!(project_id = %project_id, error = %err, "could not apply project.settings.toml");
+                ConfigTrustChange::Unchanged
+            }
+        }
     }
 }

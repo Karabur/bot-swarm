@@ -17,8 +17,8 @@ function sdkWithTwoProjects(): TestSdk {
   return sdk;
 }
 
-function saved(pending = false): ProjectSaveResult {
-  return { ...hostResult<ProjectSaveResult>("project_attach_bot"), pending_config_trust: pending };
+function saved(): ProjectSaveResult {
+  return { ...hostResult<ProjectSaveResult>("project_attach_bot"), pending_config_trust: false };
 }
 
 function acceptSaves(sdk: TestSdk): void {
@@ -128,18 +128,6 @@ describe("<ProjectList>", () => {
     );
   });
 
-  it("keeps the icon picker open with the notice when the save waits for approval", async () => {
-    const sdk = sdkWithTwoProjects();
-    sdk.transport.onInvoke("project_set_icon", () => saved(true));
-    const view = renderWithSdk(<ProjectList />, sdk);
-    fireEvent.click(view.getByRole("button", { name: "Change the icon of Acme Billing" }));
-    const picker = view.getByRole("dialog", { name: "Icon of Acme Billing" });
-    await waitFor(() => expect(picker.querySelector('[data-icon-name="anchor"]')).not.toBeNull());
-    fireEvent.click(need(picker, '[data-icon-name="anchor"]'));
-    await waitFor(() => expect(picker.textContent).toContain("waits for your approval"));
-    expect(view.getByRole("dialog", { name: "Icon of Acme Billing" })).toBe(picker);
-  });
-
   it("delegates Project creation to onCreateProject when provided", () => {
     const sdk = createTestSdk();
     const onCreateProject = vi.fn();
@@ -239,20 +227,6 @@ describe("<ChatStartPicker>", () => {
     expect(callsOf(sdk, "chat_command_run")).toEqual([
       { name: "new", args: "", bot_id: "bot_writer", project_id: "proj_acme", session_id: null },
     ]);
-  });
-
-  it("starts no chat when adding the Bot waits for approval", async () => {
-    const sdk = sdkWithTwoProjects();
-    sdk.transport.onInvoke("project_attach_bot", () => saved(true));
-    const onOpenChat = vi.fn();
-    const view = renderWithSdk(<ProjectList onOpenChat={onOpenChat} />, sdk);
-    fireEvent.click(view.getByRole("button", { name: "New chat in Acme Billing" }));
-    const picker = view.getByRole("dialog", { name: "New chat with Acme Billing" });
-    fireEvent.click(need(picker, '[data-picker-bot="bot_writer"]'));
-    fireEvent.click(need(picker, '[data-action="confirm-add-bot"]'));
-    await waitFor(() => expect(picker.textContent).toContain("waits for your approval"));
-    expect(callsOf(sdk, "chat_command_run")).toEqual([]);
-    expect(onOpenChat).not.toHaveBeenCalled();
   });
 
   it("closes on Escape and moves the highlight with the arrow keys", () => {

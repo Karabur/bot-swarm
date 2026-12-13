@@ -4,14 +4,17 @@
 //! The templates are the files in `examples/self-host/`, embedded at build time. The command
 //! only writes files. The app still asks the user to trust `project.toml` and `bot.toml`
 //! before the Builder can run, so nothing here bypasses the approval panel.
+//! (`project.settings.toml`, the Project's name and Bots, needs no approval.)
 
 use anyhow::{bail, Context, Result};
-use bs_proto::{BotManifest, ProjectManifest};
+use bs_proto::{BotManifest, ProjectConfig, ProjectManifest, ProjectSettings};
 use bs_storage::{init_bot_workspace, ProjectPaths};
 use clap::{Args, Subcommand};
 use std::path::{Path, PathBuf};
 
 const PROJECT_TOML: &str = include_str!("../../../examples/self-host/project.toml");
+const PROJECT_SETTINGS_TOML: &str =
+    include_str!("../../../examples/self-host/project.settings.toml");
 const BUILDER_BOT_TOML: &str = include_str!("../../../examples/self-host/bots/builder/bot.toml");
 const BUILDER_SOUL_MD: &str = include_str!("../../../examples/self-host/bots/builder/SOUL.md");
 const BUILDER_AGENTS_MD: &str = include_str!("../../../examples/self-host/bots/builder/AGENTS.md");
@@ -80,10 +83,12 @@ pub async fn install(repo: &Path, force: bool) -> Result<PathBuf> {
         );
     }
 
-    let project: ProjectManifest =
+    let config: ProjectConfig =
         toml::from_str(PROJECT_TOML).context("the embedded project.toml does not parse")?;
+    let settings: ProjectSettings = toml::from_str(PROJECT_SETTINGS_TOML)
+        .context("the embedded project.settings.toml does not parse")?;
     paths
-        .init_project_workspace(&project)
+        .init_project_workspace(&ProjectManifest::from_parts(config, settings))
         .await
         .context("could not write project.toml")?;
 
@@ -119,10 +124,15 @@ mod tests {
         install(repo.path(), false).await.expect("install");
         let root = repo.path().join(".bot-swarm");
 
-        let project: ProjectManifest =
+        let project: ProjectConfig =
             toml::from_str(&std::fs::read_to_string(root.join("project.toml")).expect("read"))
                 .expect("project.toml");
         assert_eq!(project.project_id.as_str(), "proj_bot_swarm");
+        let settings: ProjectSettings = toml::from_str(
+            &std::fs::read_to_string(root.join("project.settings.toml")).expect("read"),
+        )
+        .expect("project.settings.toml");
+        assert_eq!(settings.name, "Bot Swarm");
 
         let builder = root.join("bots/builder");
         let bot: BotManifest =

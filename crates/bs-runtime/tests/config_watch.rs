@@ -101,7 +101,11 @@ async fn setup() -> Result<Env> {
         context: Vec::new(),
     };
     let project_toml = project_dir.join("project.toml");
-    std::fs::write(&project_toml, toml::to_string(&manifest)?)?;
+    std::fs::write(&project_toml, toml::to_string(&manifest.config())?)?;
+    std::fs::write(
+        project_dir.join("project.settings.toml"),
+        toml::to_string(&manifest.settings())?,
+    )?;
     ConfigTrustVerifier::trust_file(&db, &project_toml, "user").await?;
     db.projects()
         .upsert_project(&ProjectRecord {
@@ -442,5 +446,130 @@ async fn persona_file_edits_do_not_change_trust() -> Result<()> {
         })
         .await;
     assert_eq!(change, ConfigTrustChange::MarkedPending);
+    Ok(())
+}
+
+fn world_project_name(env: &Env) -> Option<String> {
+    env.world_hub
+        .snapshot()
+        .projects
+        .into_iter()
+        .find(|p| p.id == env.project_id)
+        .map(|p| p.name)
+}
+
+async fn audit_kinds(env: &Env) -> Result<Vec<String>> {
+    Ok(env
+        .db
+        .audit()
+        .query_audit_logs(&bs_storage::AuditLogQuery {
+            limit: 500,
+            ..Default::default()
+        })
+        .await?
+        .into_iter()
+        .map(|row| row.action_kind)
+        .collect())
+}
+
+/// `project.settings.toml` is not pinned: a Bot's edit (rename, attach a Bot) applies at once
+/// without touching trust; an invalid edit is ignored and the last good settings stay.
+#[tokio::test]
+async fn a_bot_edit_of_project_settings_applies_live_and_an_invalid_one_is_ignored() -> Result<()> {
+    let env = setup().await?;
+    let _monitor = ConfigTrustMonitor::start(
+        env.db.clone(),
+        Arc::clone(&env.world_hub),
+        Arc::clone(&env.scheduler),
+        registrar(),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!env
+        .scheduler
+        .bot_attached_to_project(&env.project_id, &env.bot_id));
+
+    let settings = env.project_dir.join("project.settings.toml");
+    std::fs::write(
+        &settings,
+        "name = \"Renamed by a Bot\"\nicon = \"rocket\"\nbots = [\"bot_watched\"]\n",
+    )?;
+    wait_until("settings applied", || async {
+        Ok(
+            world_project_name(&env).as_deref() == Some("Renamed by a Bot")
+                && env
+                    .scheduler
+                    .bot_attached_to_project(&env.project_id, &env.bot_id),
+        )
+    })
+    .await?;
+    let record = env
+        .db
+        .projects()
+        .get_project(&env.project_id)
+        .await?
+        .ok_or_else(|| anyhow!("project missing"))?;
+    assert_eq!(record.name, "Renamed by a Bot");
+    assert_eq!(record.manifest.icon.as_deref(), Some("rocket"));
+    assert_eq!(record.manifest.bots, vec![env.bot_id.clone()]);
+    assert_eq!(record.trust_status, StoredTrustStatus::Trusted);
+    assert!(env.scheduler.is_project_registered(&env.project_id));
+    assert!(audit_kinds(&env)
+        .await?
+        .contains(&"project.settings_changed".to_owned()));
+
+    // An unknown Bot, then a file that does not parse: both ignored, last good stays.
+    for bad in [
+        "name = \"Sneaky\"\nbots = [\"bot_nobody\"]\n",
+        "name = [not toml\n",
+        "name = \"  \"\n",
+    ] {
+        let before = audit_kinds(&env)
+            .await?
+            .iter()
+            .filter(|k| k.as_str() == "project.settings_invalid")
+            .count();
+        std::fs::write(&settings, bad)?;
+        wait_until("invalid settings audited", || async {
+            Ok(audit_kinds(&env)
+                .await?
+                .iter()
+                .filter(|k| k.as_str() == "project.settings_invalid")
+                .count()
+                > before)
+        })
+        .await?;
+        assert_eq!(
+            world_project_name(&env).as_deref(),
+            Some("Renamed by a Bot")
+        );
+        assert!(env
+            .scheduler
+            .bot_attached_to_project(&env.project_id, &env.bot_id));
+        assert_eq!(project_status(&env).await?, StoredTrustStatus::Trusted);
+    }
+    Ok(())
+}
+
+/// Settings edited while the app was closed are applied by the startup check.
+#[tokio::test]
+async fn startup_check_applies_project_settings_edited_while_closed() -> Result<()> {
+    let env = setup().await?;
+    std::fs::write(
+        env.project_dir.join("project.settings.toml"),
+        "name = \"Offline Name\"\n",
+    )?;
+    let monitor = ConfigTrustMonitor::new(
+        env.db.clone(),
+        Arc::clone(&env.world_hub),
+        Arc::clone(&env.scheduler),
+        registrar(),
+    );
+    assert_eq!(
+        monitor.reconcile_all().await,
+        vec![ConfigTrustChange::SettingsApplied]
+    );
+    assert_eq!(world_project_name(&env).as_deref(), Some("Offline Name"));
+    assert!(monitor.reconcile_all().await.is_empty());
     Ok(())
 }

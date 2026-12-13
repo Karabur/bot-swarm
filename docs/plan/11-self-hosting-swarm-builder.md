@@ -208,7 +208,7 @@ Milestone exit criteria:
 
 - **Depends On:** `S1.1` (the workflow names the toolchain extension).
 - **Files to Create:**
-  - `examples/self-host/project.toml`
+  - `examples/self-host/project.toml` (and `project.settings.toml`, the name, since the 2026-12-13 config split)
   - `examples/self-host/bots/builder/bot.toml`
   - `examples/self-host/bots/builder/SOUL.md`
   - `examples/self-host/bots/builder/AGENTS.md`

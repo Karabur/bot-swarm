@@ -65,10 +65,11 @@ pub enum CoreError {
         bot_id: BotId,
     },
 
-    /// A Bot was asked to work in a Project that does not list it in `project.toml` `bots`.
+    /// A Bot was asked to work in a Project that does not list it in `project.settings.toml`
+    /// `bots`.
     #[error(
         "Bot `{bot_id}` is not attached to project `{project_id}`. Add it to the project's Bots \
-         first (project.toml `bots`)."
+         first (project.settings.toml `bots`)."
     )]
     BotNotAttached {
         bot_id: BotId,

@@ -1,8 +1,8 @@
 //! Runtime configuration: filesystem locations, CLI binary discovery, and sandbox path policy.
 
-use bs_proto::ProjectId;
+use bs_proto::{PROJECT_SETTINGS_TOML, PROJECT_TOML};
 use bs_sandbox::{canonicalize_best_effort, SandboxSpec};
-use bs_storage::AppPaths;
+use bs_storage::{AppPaths, ProjectRecord};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -221,24 +221,39 @@ pub(crate) fn bot_swarm_home_denies(config: &RuntimeConfig, keep: &[PathBuf]) ->
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ProjectHomeGrants {
     /// `context/`: shared Project knowledge, read and written by the Project's Bots.
+    /// `project.settings.toml`: the Project's name, icon and Bots, which its Bots may change.
     pub writable: Vec<PathBuf>,
     /// `workflows/` and `project.toml`: config. Changes go through Core (`workflow_define`, the
     /// config trust flow), so the session may only read them.
     pub readable: Vec<PathBuf>,
+    /// A repository-backed Project's protected `project.toml`: the session may write in the
+    /// repository, but never this file.
+    pub write_denied: Vec<PathBuf>,
 }
 
-/// What a session in `project_id` gets of `<home>/projects/<project_id>/`, the folder of a
+/// What a session in `project` gets of `<home>/projects/<project_id>/`, the folder of a
 /// cloud-anchored Project. Everything else there (`context-cache/`, `worktrees/`, `bots/`) and
 /// every other Project stays denied with the rest of the home ([`bot_swarm_home_denies`]).
 ///
 /// The caller decides that the session may work in the Project (for a global Bot: the Project
 /// attaches it). Nothing is granted for a repository-backed Project: its config lives in the
-/// repository, which the session reaches as its workspace.
+/// repository, which the session reaches as its workspace. Its protected `project.toml` is
+/// write-denied there; its `project.settings.toml` stays writable.
+///
+/// A missing `project.settings.toml` is written from the stored settings first, so the single
+/// file grant has a file to grant.
 pub(crate) fn project_home_grants(
     config: &RuntimeConfig,
-    project_id: &ProjectId,
+    project: &ProjectRecord,
 ) -> ProjectHomeGrants {
-    let Ok(dir) = AppPaths::new(&config.bot_swarm_home).project_dir(project_id) else {
+    if project.repo_path.is_some() {
+        let project_toml = Path::new(&project.anchor_path).join(PROJECT_TOML);
+        return ProjectHomeGrants {
+            write_denied: vec![project_toml],
+            ..ProjectHomeGrants::default()
+        };
+    }
+    let Ok(dir) = AppPaths::new(&config.bot_swarm_home).project_dir(&project.project_id) else {
         return ProjectHomeGrants::default();
     };
     if !dir.is_dir() {
@@ -256,9 +271,21 @@ pub(crate) fn project_home_grants(
     if workflows.is_dir() {
         grants.readable.push(workflows);
     }
-    let project_toml = dir.join("project.toml");
+    let project_toml = dir.join(PROJECT_TOML);
     if project_toml.is_file() {
         grants.readable.push(project_toml);
+    }
+    let settings = dir.join(PROJECT_SETTINGS_TOML);
+    if !settings.exists() {
+        let written = toml::to_string_pretty(&project.manifest.settings())
+            .map_err(|err| err.to_string())
+            .and_then(|raw| std::fs::write(&settings, raw).map_err(|err| err.to_string()));
+        if let Err(err) = written {
+            tracing::warn!(path = %settings.display(), error = %err, "could not write the project settings file");
+        }
+    }
+    if settings.is_file() {
+        grants.writable.push(settings);
     }
     grants
 }
@@ -427,9 +454,28 @@ mod tests {
         assert!(carve_deny(&c(&bs), &[c(&bs)]).is_empty());
     }
 
-    /// A session in a Project reaches that Project's `context/` (read-write), `workflows/` and
-    /// `project.toml` (read-only) inside the denied Bot Swarm home, and nothing else there:
-    /// not other Projects, not its own `context-cache/`, `worktrees/` or old Bot folders.
+    fn project_record(id: &str, repo_path: Option<&str>) -> ProjectRecord {
+        ProjectRecord {
+            project_id: bs_proto::ProjectId::new(id),
+            name: "Mine".to_owned(),
+            anchor_path: String::new(),
+            repo_path: repo_path.map(str::to_owned),
+            manifest: bs_proto::ProjectManifest {
+                project_id: bs_proto::ProjectId::new(id),
+                name: "Mine".to_owned(),
+                icon: None,
+                bots: vec![bs_proto::BotId::new("bot_main")],
+                context: Vec::new(),
+            },
+            trust_status: bs_storage::StoredTrustStatus::Trusted,
+            updated_at_ms: 0,
+        }
+    }
+
+    /// A session in a Project reaches that Project's `context/` and `project.settings.toml`
+    /// (read-write), `workflows/` and `project.toml` (read-only) inside the denied Bot Swarm
+    /// home, and nothing else there: not other Projects, not its own `context-cache/`,
+    /// `worktrees/` or old Bot folders.
     #[test]
     fn a_session_reaches_only_its_own_projects_context_and_workflows() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -463,12 +509,18 @@ mod tests {
             session_tmp_root: tmp.path().join("sess"),
         };
 
-        let grants = project_home_grants(&config, &ProjectId::new("proj_mine"));
+        let grants = project_home_grants(&config, &project_record("proj_mine", None));
         assert_eq!(
             grants.writable,
-            vec![mine.join("context")],
-            "context is made and writable"
+            vec![mine.join("context"), mine.join("project.settings.toml")],
+            "context and the settings file are made and writable"
         );
+        let settings: bs_proto::ProjectSettings = toml::from_str(
+            &std::fs::read_to_string(mine.join("project.settings.toml")).expect("settings"),
+        )
+        .expect("parse");
+        assert_eq!(settings.name, "Mine", "the stored settings are written");
+        assert_eq!(settings.bots, vec![bs_proto::BotId::new("bot_main")]);
         assert_eq!(
             grants.readable,
             vec![mine.join("workflows"), mine.join("project.toml")],
@@ -484,6 +536,7 @@ mod tests {
         let is_denied = |p: &Path| denied.iter().any(|d| c(p).starts_with(d));
         for reachable in [
             mine.join("context"),
+            mine.join("project.settings.toml"),
             mine.join("workflows"),
             mine.join("project.toml"),
             own_bot.clone(),
@@ -510,13 +563,27 @@ mod tests {
         }
 
         // No grant at all for an unknown, a repository-backed or an invalid Project.
+        for project in [
+            project_record("proj_missing", None),
+            project_record("..", None),
+        ] {
+            assert_eq!(
+                project_home_grants(&config, &project),
+                ProjectHomeGrants::default()
+            );
+        }
+        // A repository-backed Project: nothing in the home, and its protected `project.toml`
+        // (in the writable repository) is write-denied. The settings file next to it is not.
+        let repo_project = ProjectRecord {
+            anchor_path: "/repo/.bot-swarm".to_owned(),
+            ..project_record("proj_repo", Some("/repo"))
+        };
         assert_eq!(
-            project_home_grants(&config, &ProjectId::new("proj_missing")),
-            ProjectHomeGrants::default()
-        );
-        assert_eq!(
-            project_home_grants(&config, &ProjectId::new("..")),
-            ProjectHomeGrants::default()
+            project_home_grants(&config, &repo_project),
+            ProjectHomeGrants {
+                write_denied: vec![PathBuf::from("/repo/.bot-swarm/project.toml")],
+                ..ProjectHomeGrants::default()
+            }
         );
         // The denial of other Projects holds with nothing of a Project kept.
         let none = bot_swarm_home_denies(&config, std::slice::from_ref(&own_bot));

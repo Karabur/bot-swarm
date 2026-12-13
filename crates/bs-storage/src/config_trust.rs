@@ -215,6 +215,8 @@ impl ConfigTrustVerifier {
 pub enum ConfigFileKind {
     BotToml,
     ProjectToml,
+    /// `project.settings.toml`: not pinned; a change applies at once.
+    ProjectSettingsToml,
     SoulMd,
     AgentsMd,
 }
@@ -226,6 +228,7 @@ impl ConfigFileKind {
         match name {
             "bot.toml" => Some(Self::BotToml),
             "project.toml" => Some(Self::ProjectToml),
+            "project.settings.toml" => Some(Self::ProjectSettingsToml),
             "SOUL.md" => Some(Self::SoulMd),
             "AGENTS.md" => Some(Self::AgentsMd),
             _ => None,
@@ -242,7 +245,7 @@ pub struct ConfigChangedEvent {
 }
 
 /// Debounced `notify` directory watcher emitting [`ConfigChangedEvent`]s for
-/// `bot.toml`, `project.toml`, `SOUL.md`, and `AGENTS.md`.
+/// `bot.toml`, `project.toml`, `project.settings.toml`, `SOUL.md`, and `AGENTS.md`.
 pub struct ConfigWatcher {
     watcher: RecommendedWatcher,
 }

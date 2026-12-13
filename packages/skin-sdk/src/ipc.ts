@@ -306,7 +306,7 @@ export interface CatalogLaunchResult {
   workflow_id?: string | null;
 }
 
-/** Fields shared by the results of saving `bot.toml` / `project.toml`. */
+/** Fields shared by the results of saving `bot.toml` / a Project. */
 export interface ConfigSaveResult {
   /** Canonical SHA-256 of the saved file. */
   sha256: string;
@@ -522,14 +522,19 @@ export class SkinSdkClient {
     return this.transport.invoke<BotModelOptions>("bot_set_model", args);
   }
 
-  /** The stored `project.toml` and repo path of a Project, for editors to start from. */
+  /**
+   * A Project as stored (context from `project.toml`; name, icon and Bots from
+   * `project.settings.toml`) and its repo path, for editors to start from.
+   */
   project_read_manifest(args: { project_id: ProjectId }): Promise<ProjectManifestView | null> {
     return this.transport.invoke<ProjectManifestView | null>("project_read_manifest", args);
   }
 
   /**
-   * Saves `project.toml`. Without `repo_path` the host keeps the Project where it is (a
-   * repo-anchored Project stays in its repo).
+   * Saves a Project. The name, icon and Bots go to `project.settings.toml` and apply at once.
+   * The context goes to the protected `project.toml`, which is written (and may wait for
+   * approval) only when the context changes. Without `repo_path` the host keeps the Project
+   * where it is (a repo-anchored Project stays in its repo).
    */
   project_save_manifest(args: {
     manifest: ProjectManifest;
@@ -538,21 +543,26 @@ export class SkinSdkClient {
     return this.transport.invoke<ProjectSaveResult>("project_save_manifest", args);
   }
 
-  /** Attaches a global Bot to a Project (adds it to `project.toml` `bots`). */
+  /**
+   * Attaches a global Bot to a Project (adds it to `project.settings.toml` `bots`). Applies at
+   * once, with no approval.
+   */
   project_attach_bot(args: { project_id: ProjectId; bot_id: BotId }): Promise<ProjectSaveResult> {
     return this.transport.invoke<ProjectSaveResult>("project_attach_bot", args);
   }
 
   /**
    * Sets the Lucide icon of a Project (a kebab-case name such as `rocket`); `null` or `""`
-   * removes it. The change is a `project.toml` save. When the current file is the approved
-   * one, the icon change needs no approval, from any skin.
+   * removes it. Saved in `project.settings.toml`; applies at once, with no approval.
    */
   project_set_icon(args: { project_id: ProjectId; icon: string | null }): Promise<ProjectSaveResult> {
     return this.transport.invoke<ProjectSaveResult>("project_set_icon", args);
   }
 
-  /** Detaches a Bot from a Project. The Bot and its other Projects stay. */
+  /**
+   * Detaches a Bot from a Project (`project.settings.toml`; applies at once). The Bot and its
+   * other Projects stay.
+   */
   project_detach_bot(args: { project_id: ProjectId; bot_id: BotId }): Promise<ProjectSaveResult> {
     return this.transport.invoke<ProjectSaveResult>("project_detach_bot", args);
   }

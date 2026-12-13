@@ -39,6 +39,7 @@ pub mod integrations;
 pub mod logic_plugins;
 pub mod mcp_backend;
 pub mod project_context;
+pub mod project_settings;
 pub mod providers;
 pub mod runtime;
 pub mod sandbox_policy;
@@ -66,6 +67,10 @@ pub use logic_plugins::{LogicPluginHost, LogicPluginInfo, LogicPluginState, MAX_
 pub use mcp_backend::CoreRuntimeMcpBackend;
 pub use project_context::{
     ContextHit, ContextMountsView, ContextReadOutcome, ContextSearchOutcome, ProjectContext,
+};
+pub use project_settings::{
+    apply_project_settings, project_settings_path, save_project_settings,
+    validate_project_settings, ProjectSettingsError,
 };
 pub use providers::{
     CliCredential, ProviderAuth, ProviderAuthConfig, ProviderError, ProviderId, ProviderStatus,

@@ -84,6 +84,9 @@ pub struct BaseGrants {
     /// A grant inside or around one of them is never applied, so a grant cannot open a part
     /// that `denied` does not list (another session's sockets, a file created later).
     pub deny_roots: Vec<PathBuf>,
+    /// Paths the session may read but never write, even inside a writable path (for example
+    /// the protected `project.toml` of a Project in the repository the session works in).
+    pub write_denied: Vec<PathBuf>,
     /// Environment set by the runtime (`PATH`, `HOME`, `TMPDIR`, provider settings).
     pub env: BTreeMap<String, String>,
     /// The session's private temp directory (writable).
@@ -361,6 +364,14 @@ impl SecurityKernel {
         create_private_dir(&ctx.session_dir)?;
         plan.readable.push(ctx.session_dir.clone());
         plan.write_denied.push(ctx.session_dir.clone());
+        for path in &base.write_denied {
+            plan.write_denied.push(path.clone());
+            note(
+                &mut plan,
+                PROVENANCE_BASE,
+                format!("read only: {}", path.display()),
+            );
+        }
         plan.host_services = HostServices::default();
 
         // --- Proxy mode: the gateway is the only way out ---------------------------------

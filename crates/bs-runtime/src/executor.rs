@@ -752,7 +752,8 @@ pub(crate) async fn load_bot(
             "Bot `{bot_id}` is not registered on this node"
         )));
     };
-    // A global Bot works only in the Projects whose trusted `project.toml` lists it.
+    // A global Bot works only in the Projects that list it (`project.settings.toml` `bots`)
+    // and whose `project.toml` is trusted.
     if let (Some(project_id), None) = (project_id, &bot.scope_project_id) {
         ensure_bot_attached(shared, project_id, bot_id).await?;
     }
@@ -770,8 +771,8 @@ pub(crate) async fn load_bot(
     Ok(bot)
 }
 
-/// Refuses a turn of a global Bot in a Project that does not attach it. Only the stored,
-/// trusted `project.toml` counts: an edit that adds the Bot waits for the user's approval.
+/// Refuses a turn of a global Bot in a Project that does not attach it (the stored
+/// `project.settings.toml` `bots`), or whose `project.toml` waits for the user's approval.
 async fn ensure_bot_attached(
     shared: &RuntimeShared,
     project_id: &ProjectId,
@@ -793,7 +794,7 @@ async fn ensure_bot_attached(
         ))),
         Some(p) if !p.manifest.has_bot(bot_id) => Err(Blocked(format!(
             "Bot `{bot_id}` is not attached to project `{project_id}`. Add it to the \
-             project's Bots first (project.toml `bots`)."
+             project's Bots first (project.settings.toml `bots`)."
         ))),
         Some(_) => Ok(()),
     }
@@ -967,15 +968,27 @@ async fn plan_cli(
     if let Some(ws) = bot_workspace {
         readable.push(ws.to_path_buf());
     }
-    // The Project's own folder in the Bot Swarm home: `context/` read-write, `workflows/` and
-    // `project.toml` read-only. A global Bot reaches this point only when the Project attaches
-    // it (`load_bot`).
-    let project_grants = request
-        .principal
-        .project_id
+    // The Project's own folder in the Bot Swarm home: `context/` and `project.settings.toml`
+    // read-write, `workflows/` and `project.toml` read-only. A global Bot reaches this point
+    // only when the Project attaches it (`load_bot`). In a repository-backed Project the
+    // protected `project.toml` sits in the repository: it stays read-only there too.
+    let project = match &request.principal.project_id {
+        Some(project_id) => shared
+            .db
+            .projects()
+            .get_project(project_id)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let project_grants = project
         .as_ref()
-        .map(|project_id| crate::config::project_home_grants(config, project_id))
+        .map(|project| crate::config::project_home_grants(config, project))
         .unwrap_or_default();
+    request
+        .write_denied_paths
+        .extend(project_grants.write_denied.iter().cloned());
     readable.extend(project_grants.readable);
     if let Some(dir) = config.bot_swarm_bin.parent() {
         readable.push(dir.to_path_buf());

@@ -82,7 +82,7 @@ Rust Core provides tool and telemetry parity across both execution backends:
 - **Native API Agent Backend:** Built-in Rust agent loop talking directly to configured LLM APIs (Anthropic, OpenAI, Gemini, Ollama/local) with native file/search, `nono`-sandboxed `exec`, recursive subagent spawning, and Core MCP tools.
 - **External CLI Harness Backend:** Wraps installed CLI agents (`claude`, `codex`, `agy`) inside `nono` in structured non-interactive `stream-json` mode (bridging permission prompts to Core UI so background runs never hang on TTY) and injects the **Local Core MCP Server** (Group Chat, `session.spawn_task`, Project Context Connectors, Workflows, `ChangeRequest`).
 
-### 2.3 Event Trigger Bus (`bot.toml`) & Composable Project Context (`project.toml`) (`FR-U4`, `FR-U6`, `FR-S4`, `FR-S5`)
+### 2.3 Event Trigger Bus (`bot.toml`) & Composable Project Context (`project.toml`, `project.settings.toml`) (`FR-U4`, `FR-U6`, `FR-S4`, `FR-S5`)
 
 Example **`bot.toml`** (inside a Bot's workspace):
 ```toml
@@ -111,11 +111,14 @@ event = "pull_request.merged"        # Outbound socket (Slack), HMAC webhook (Ta
 action = { workflow = "post-merge-verify" }
 ```
 
+A Project has two config files:
+
+- **`project.toml` is protected.** It holds the Project ID and the `[[context]]` sources: what the Project's Bots can reach. It is hash-pinned (§5.2), and the sandbox lets Bots read it but never write it.
+- **`project.settings.toml` is not protected.** It holds the name, the icon and the attached Bots. A change applies at once, with no approval, from the app or from a Bot of the Project. Core checks it first: the name is not empty, the icon is a Lucide name, and each Bot exists on this node and may join the Project. An invalid file is ignored (log line and `project.settings_invalid` audit row); the last good settings stay. A Project whose `project.toml` waits for approval still runs no session.
+
 Example **`project.toml`** (combining local, SSH, and cloud context sources):
 ```toml
 project_id = "proj_acme_billing"     # Shared across federated nodes participating in this project
-name = "Acme Billing"
-bots = ["bot_main", "bot_reviewer"]  # Global Bots attached to this Project (they can run sessions here)
 
 [[context]]
 kind = "local_dir"
@@ -138,11 +141,19 @@ team = "ACME"
 credential = "{{BS_SECRET:linear_token}}"
 ```
 
+Example **`project.settings.toml`**:
+```toml
+name = "Acme Billing"
+icon = "receipt"                     # Lucide icon name; leave it out to show the name's initial
+bots = ["bot_main", "bot_reviewer"]  # Global Bots attached to this Project (they can run sessions here)
+```
+
 ### 2.4 Disk Layout (`FR-U2`, `FR-U9`)
 ```text
 <local-project-folder>/              # Projects with a primary local repo/folder
 └── .bot-swarm/
-    ├── project.toml                 # Shared Project ID + [[context]] mounts (hash-pinned in state.db)
+    ├── project.toml                 # Shared Project ID + [[context]] mounts (hash-pinned in state.db; Bots read only)
+    ├── project.settings.toml        # Name, icon, attached Bots (not pinned; Bots may edit it)
     ├── context/                     # Shared project-level notes/state written by Project Bots & users
     ├── workflows/                   # Git-versionable deterministic Workflow pipelines (*.yaml / *.toml)
     └── bots/<bot-slug>/             # Older repo-committed Project Bot workspaces (still loaded; new Bots are global):
@@ -152,7 +163,7 @@ credential = "{{BS_SECRET:linear_token}}"
         └── memory/                  #   Append-safe episodic notes & state (user-editable)
 
 ~/.bot-swarm/
-├── bots/<bot-slug>/                 # Global Bot workspaces; a Project lists the Bots it uses in project.toml `bots`
+├── bots/<bot-slug>/                 # Global Bot workspaces; a Project lists the Bots it uses in project.settings.toml `bots`
 ├── projects/<project-id>/           # Local anchor for purely remote/cloud projects + worktrees/ + context-cache/
 ├── state.db                         # Typed session logs, timers, workflow checkpoints, trusted config hashes
 ├── vault/                           # Encrypted vault on headless Linux (macOS uses OS Keychain)
@@ -233,13 +244,14 @@ Every sensitive action passes through a synchronous **`PolicyGate` trait** in Ru
   - The default mode is a node setting (`full_access` | `cli_default`) in Settings; a Bot can override it with `cli_mode = "cli_default"` in its hash-pinned `bot.toml`.
 - **Deny list (implemented):** paths that no Bot can read or write, even inside a granted folder.
   - **Core entries** are compiled in and always enforced: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.bot-swarm/{packages,vault,state.db*,node.json}`, every sibling Bot workspace, and the per-run sandbox profile directory.
-  - **Project folders (`~/.bot-swarm/projects/`):** a session in Project P, by a Bot that P attaches, can read and write `projects/P/context/` and read `projects/P/workflows/` and `projects/P/project.toml`. Other Projects, `worktrees/` and `context-cache/` stay denied. A global Bot runs in a Project only when the trusted `project.toml` lists it in `bots`; otherwise the session is refused (`BotNotAttached`) or the turn is blocked.
+  - **Project folders (`~/.bot-swarm/projects/`):** a session in Project P, by a Bot that P attaches, can read and write `projects/P/context/` and `projects/P/project.settings.toml`, and read `projects/P/workflows/` and `projects/P/project.toml`. Other Projects, `worktrees/` and `context-cache/` stay denied. A global Bot runs in a Project only when `project.settings.toml` lists it in `bots` and `project.toml` is trusted; otherwise the session is refused (`BotNotAttached`) or the turn is blocked.
+  - **Repository-backed Projects:** the session may write in the repository, but `<repo>/.bot-swarm/project.toml` is write-denied (it stays readable). `project.settings.toml` next to it stays writable. Workflow `exec` steps get the same rule.
   - **User entries** live in `state.db` (`sandbox_deny_paths`, migration 003). `state.db` is itself on the core list, so no agent can edit the list. It is seeded once with personal-data defaults (cloud and registry credentials, shell history, keychains, browser profiles, Mail/Messages, and on macOS `~/Documents`, `~/Desktop`, `~/Downloads`; Linux equivalents on Linux). Removed seed entries stay removed.
   - The runtime reads both lists for every CLI turn, so changes apply to the next turn without a restart. A user entry that contains the session's own workspace or project is not applied to that session (a project inside `~/Documents` still runs; its siblings stay denied). If the list cannot be read, the turn is blocked.
   - **Enforcement:** `nono run` flags can only grant access, so each run gets a generated nono profile (mode `0600`, in a `0700` directory under `~/.bot-swarm/sandbox/` that is itself denied) that extends nono's `default` profile and lists the deny paths under `filesystem.deny`; it is passed with `--profile` and deleted after the run. On macOS nono turns it into Seatbelt deny rules that win over every grant. The built-in Seatbelt fallback emits the same deny rules after all allow rules. On Linux, nono refuses to start when a deny path overlaps a grant (fail closed), and the Landlock ruleset rejects writable grants that overlap a deny path. Every backend refuses a turn that needs a rule it cannot enforce (fail closed, on Linux too). On Linux `bwrap` is preferred: it binds write-denied paths (`.git/hooks`, the kernel session directory) read-only over the writable binds and binds only the listed Unix sockets, so the private SSH agent socket and other sockets stay outside the mount namespace. Landlock through nono cannot do either, so turns on it are refused; proxy network mode is refused on Linux until a backend can limit IP traffic to the gateway.
   - **Review and edit:** desktop tray → **Settings…** → **Sandbox**, a page of the Core-owned `core-settings` window (`skin://core-trusted/settings.html`; skins can only open the window with `settings_open_window`). It shows the core entries with reasons (read-only), the user list (add, remove, edit note), **Test a path** ("is this path readable by Bots?"), and the default CLI mode. Headless: `bot-swarm-daemon sandbox list | deny <path> [--note] | allow <path> | check <path> | mode [<mode>]`. Every change writes an `audit_logs` row (`sandbox.deny_add`, `sandbox.deny_note`, `sandbox.deny_remove`, `sandbox.cli_mode_set`).
   - Safe access to user-level secrets (SSH keys, API tokens) from inside the sandbox is out of scope here (separate research step).
-- **Config Hash-Pinning (`direnv allow`-Style):** Because `.bot-swarm/` can live inside a Git-tracked project folder (and Linux Landlock rules are strictly additive on parent paths), Rust Core stores cryptographic hashes of user-trusted `project.toml` and `bot.toml` configs in `state.db`. Edits made through Bot Swarm's UI auto-update the trusted hash; external modifications on disk (e.g., from `git pull` or a rogue script inside the repo) cannot silently activate new `[[triggers]]`, mounts, or permissions until confirmed by the user.
+- **Config Hash-Pinning (`direnv allow`-Style):** Because `.bot-swarm/` can live inside a Git-tracked project folder (and Linux Landlock rules are strictly additive on parent paths), Rust Core stores cryptographic hashes of user-trusted `project.toml` and `bot.toml` configs in `state.db` (`project.settings.toml` is not pinned; see §2.3). Edits made through Bot Swarm's UI auto-update the trusted hash; external modifications on disk (e.g., from `git pull` or a rogue script inside the repo) cannot silently activate new `[[triggers]]`, mounts, or permissions until confirmed by the user.
 
 ### 5.3 Deterministic Out-of-AI Approval Gate (`FR-U10`, `SEC-U1`, `SEC-S3`)
 ```mermaid
@@ -269,7 +281,7 @@ sequenceDiagram
 
 - **`skin.apply`** (Bot MCP tool, every session). `skin_path` is a built skin package folder; Core copies it (symbolic links skipped), checks the manifest (`kind = "skin"`, no new permission, no other package kind under that ID), takes a snapshot of the earlier version, writes `packages/local/<id>/`, writes an audit row (`skin.apply`) and reloads the window. `sdk_path` is a built Skin SDK; it goes to `<home>/skin-sdk/`, and `skin://sdk/` serves it instead of the SDK of the app (audit row `skin.apply_sdk`). The SDK build lives only as long as the app build that ran when it was applied: a different app build removes it at start-up. The folders must be in the session's worktree, project repository, Bot workspace or session temp folder. A new permission still goes through `app.request_change`. When a folder is in the session's task worktree of the Project repository, the change also lands in the user's checkout: before it applies anything, Core checks that the worktree has no uncommitted changes, that the task branch changes skin files only, and that it is a fast-forward of the branch checked out in the user's checkout (else the Bot rebases, builds again and calls again). After the apply Core runs `git merge --ff-only` there, so the next app build ships the change and the user merges nothing.
 - **`skin.reload`** reloads the skin window.
-- **What stays with the user.** Config saves from a skin (the Bot editor, `project.toml`) wait in the approval panel. The model selector is the one exception: Core builds the new `bot.toml` from the approved file and changes only `harness`, `model` and `effort`, so it saves at once. A skin may roll back, retire or configure skin packages only. *Emergency: Rollback Last Local Change* in the tray also removes an applied SDK.
+- **What stays with the user.** Config saves from a skin (the Bot editor, a context change in `project.toml`) wait in the approval panel. A change of a Project's name, icon or Bots goes to `project.settings.toml` and applies at once. The model selector is the one exception: Core builds the new `bot.toml` from the approved file and changes only `harness`, `model` and `effort`, so it saves at once. A skin may roll back, retire or configure skin packages only. *Emergency: Rollback Last Local Change* in the tray also removes an applied SDK.
 - **Self-update.** A self-update whose diff changes only `packages/bundled/skin-*` and `packages/skin-sdk/` is refused, with a pointer to `skin.apply`. `skin.apply` lands the commit on the user's branch; the next app build ships it.
 
 ### 5.4 Host-Level Secret Placeholders & Vault Unlock (`SEC-U3`, `SEC-S1`)

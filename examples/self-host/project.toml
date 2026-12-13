@@ -1,5 +1,4 @@
 project_id = "proj_bot_swarm"
-name = "Bot Swarm"
 
 [[context]]
 kind = "local_dir"

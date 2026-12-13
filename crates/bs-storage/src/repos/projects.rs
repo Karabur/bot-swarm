@@ -3,7 +3,7 @@
 use crate::db::StorageDb;
 use crate::error::Result;
 use crate::repos::StoredTrustStatus;
-use bs_proto::{ProjectId, ProjectManifest};
+use bs_proto::{ProjectId, ProjectManifest, ProjectSettings};
 use rusqlite::{params, OptionalExtension, Row};
 use std::str::FromStr;
 
@@ -125,6 +125,53 @@ impl ProjectsRepo {
                     params![id, status, updated_at_ms],
                 )?;
                 Ok(changed > 0)
+            })
+            .await
+    }
+
+    /// Replaces the name, icon and Bots of a stored project (its `project.settings.toml`) and
+    /// leaves its context and trust status as they are. Returns the updated record, or `None`
+    /// when there is no such project. One write transaction, so a concurrent trust change is
+    /// never overwritten.
+    pub async fn update_settings(
+        &self,
+        project_id: &ProjectId,
+        settings: &ProjectSettings,
+        updated_at_ms: i64,
+    ) -> Result<Option<ProjectRecord>> {
+        let id = project_id.as_str().to_owned();
+        let settings = settings.clone();
+        self.db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let row = tx
+                    .query_row(
+                        "SELECT project_id, name, anchor_path, repo_path, manifest_json, trust_status, updated_at_ms
+                         FROM projects
+                         WHERE project_id = ?1",
+                        params![id],
+                        |r| Ok(RawProjectRow::from_row(r)),
+                    )
+                    .optional()?;
+                let Some(raw) = row else {
+                    return Ok(None);
+                };
+                let mut record = raw?.into_record()?;
+                record.name = settings.name.clone();
+                record.manifest = record.manifest.with_settings(settings);
+                record.updated_at_ms = updated_at_ms;
+                tx.execute(
+                    "UPDATE projects SET name = ?2, manifest_json = ?3, updated_at_ms = ?4
+                     WHERE project_id = ?1",
+                    params![
+                        id,
+                        record.name,
+                        serde_json::to_string(&record.manifest)?,
+                        updated_at_ms
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(Some(record))
             })
             .await
     }
