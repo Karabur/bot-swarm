@@ -1209,7 +1209,7 @@ async fn e2e_ai_remix_deterministic_approval_hot_reload_and_rollback() -> Result
         );
     }
 
-    // 2. Copy skin-iron-hud into isolated TempDir overlay and remix `eye_idle_color` via ApprovalGate.
+    // 2. Copy the bundled packages into an isolated TempDir overlay.
     let tmp = TempDir::new()?;
     let db = StorageDb::open_and_migrate(tmp.path().join("state.db")).await?;
     let hub = Arc::new(WorldHub::with_local_node_id(NodeId::new("node_e2e")));
@@ -1218,21 +1218,54 @@ async fn e2e_ai_remix_deterministic_approval_hot_reload_and_rollback() -> Result
         tmp.path().join("installed"),
         tmp.path().join("bundled"),
     );
-
-    let src_iron = bundled_root.join("skin-iron-hud");
     // Installed packages live in `<layer>/<manifest id>/`.
-    let dst_iron = overlay.bundled_dir.join("bundled.skin-iron-hud");
-    copy_dir_recursive(&src_iron, &dst_iron)?;
-
-    let orig_manifest_raw = std::fs::read_to_string(dst_iron.join("manifest.toml"))?;
-    assert!(orig_manifest_raw.contains("default = \"#38bdf8\""));
-    let remixed_manifest_raw =
-        orig_manifest_raw.replacen("default = \"#38bdf8\"", "default = \"#22c55e\"", 1);
-    assert_ne!(orig_manifest_raw, remixed_manifest_raw);
+    copy_dir_recursive(
+        &bundled_root.join("skin-iron-hud"),
+        &overlay.bundled_dir.join("bundled.skin-iron-hud"),
+    )?;
+    let dst_plugin = overlay.bundled_dir.join("plugin-workflows");
+    copy_dir_recursive(&bundled_root.join("plugin-workflows"), &dst_plugin)?;
 
     let approval_gate = ApprovalGate::new(db.clone(), Arc::clone(&hub), overlay.clone());
     let mut reload_rx = approval_gate.subscribe_reloads();
-    let pkg_id = "bundled.skin-iron-hud";
+
+    // Bots cannot change skins: a remix of the Iron HUD is refused and nothing is staged.
+    let skin_manifest = std::fs::read_to_string(
+        overlay
+            .bundled_dir
+            .join("bundled.skin-iron-hud/manifest.toml"),
+    )?;
+    let refused = approval_gate
+        .submit_change_request(
+            Some(&SessionId::new_ulid()),
+            Some(&BotId::new("bot_main")),
+            "bundled.skin-iron-hud",
+            &[ProposedFileChange {
+                rel_path: "manifest.toml".to_owned(),
+                new_content: Some(skin_manifest.replacen(
+                    "default = \"#38bdf8\"",
+                    "default = \"#22c55e\"",
+                    1,
+                )),
+            }],
+            "Switch idle eye glow to emerald green",
+        )
+        .await?;
+    assert!(
+        matches!(refused, ChangeSubmissionOutcome::ValidationFailed { .. }),
+        "{refused:?}"
+    );
+    assert!(!overlay.local_dir.join("bundled.skin-iron-hud").exists());
+
+    // 3. Remix the workflows plugin's description via ApprovalGate.
+    let pkg_id = "plugin-workflows";
+    let orig_manifest_raw = std::fs::read_to_string(dst_plugin.join("manifest.toml"))?;
+    let orig_description =
+        "Provides the built-in Workflows catalog and deterministic step validation helpers.";
+    assert!(orig_manifest_raw.contains(orig_description));
+    let remixed_manifest_raw =
+        orig_manifest_raw.replacen(orig_description, "Workflows catalog, remixed.", 1);
+    assert_ne!(orig_manifest_raw, remixed_manifest_raw);
 
     let submission = approval_gate
         .submit_change_request(
@@ -1243,7 +1276,7 @@ async fn e2e_ai_remix_deterministic_approval_hot_reload_and_rollback() -> Result
                 rel_path: "manifest.toml".to_owned(),
                 new_content: Some(remixed_manifest_raw),
             }],
-            "Switch idle eye glow to emerald green",
+            "Shorten the description",
         )
         .await?;
 
@@ -1283,34 +1316,31 @@ async fn e2e_ai_remix_deterministic_approval_hot_reload_and_rollback() -> Result
         reload_evt,
         ReloadNotification::PackageHotReloaded {
             ref package_id,
-            kind: ExtensionKind::Skin,
+            kind: ExtensionKind::Plugin,
             elapsed_ms,
             ..
         } if package_id == pkg_id && elapsed_ms < 1_000
     ));
 
-    let resolved = overlay.resolve(pkg_id)?.context("resolved iron hud")?;
+    let resolved = overlay
+        .resolve(pkg_id)?
+        .context("resolved workflows plugin")?;
     assert_eq!(resolved.layer, PackageLayer::Local);
-    let eye_default = resolved
-        .manifest
-        .settings
-        .get("eye_idle_color")
-        .and_then(|s| s.default.as_ref())
-        .and_then(|v| v.as_str());
-    assert_eq!(eye_default, Some("#22c55e"));
+    assert_eq!(
+        resolved.manifest.description.as_deref(),
+        Some("Workflows catalog, remixed.")
+    );
 
-    // 1-click rollback restores exact original `#38bdf8`!
+    // 1-click rollback restores the exact original description.
     approval_gate
         .snapshot_manager()
         .rollback_latest(pkg_id)
         .await?;
     let restored_manifest =
         ExtensionManifest::from_file(&overlay.local_dir.join(pkg_id).join("manifest.toml"))?;
-    let restored_default = restored_manifest
-        .settings
-        .get("eye_idle_color")
-        .and_then(|s| s.default.as_ref())
-        .and_then(|v| v.as_str());
-    assert_eq!(restored_default, Some("#38bdf8"));
+    assert_eq!(
+        restored_manifest.description.as_deref(),
+        Some(orig_description)
+    );
     Ok(())
 }

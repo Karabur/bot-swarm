@@ -1,6 +1,7 @@
 import { useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { useLoad } from "../../hooks/useLoad.js";
 import { useSkinClient } from "../../sdk-context.js";
+import type { PackageReview } from "../../types.js";
 import { errorMessage } from "../../utils/errors.js";
 import { ApprovalSlot } from "../approvals/ApprovalSlot.js";
 import { PackageCard } from "./PackageCard.js";
@@ -9,7 +10,8 @@ import { useUpstreamPr, type Notice } from "./useUpstreamPr.js";
 import "./PackageManager.css";
 
 /**
- * The packages of the three overlay layers (local, installed, bundled). It imports a `.zip`,
+ * The packages of the three overlay layers (local, installed, bundled). It imports a `.zip`
+ * (installed only after the Core security review passes), reviews an installed package again,
  * rolls a local package back, graduates a local override, and queues an upstream pull request.
  */
 export function PackageManager(): ReactNode {
@@ -42,9 +44,22 @@ export function PackageManager(): ReactNode {
       if (res.outcome === "validation_failed") {
         throw new Error(`Import rejected: ${res.errors.join("; ")}`);
       }
-      return res.outcome === "queued_for_approval"
-        ? `Import of ${res.package_id} waits for your approval at the top of this view.`
-        : `Imported ${res.package_id} (${res.version})`;
+      if (res.outcome === "review_failed") {
+        throw new Error(
+          `Not installed: the security review of ${res.package_id} failed. ${reviewText(res.review)}`,
+        );
+      }
+      return `Imported ${res.package_id} (${res.version}): the security review passed.`;
+    });
+
+  /** Runs the security review of `packageId` again. */
+  const review = (packageId: string): Promise<void> =>
+    run(async () => {
+      const res = await client.package_review({ package_id: packageId });
+      if (res.verdict !== "pass") {
+        throw new Error(`The security review of ${packageId} failed. ${reviewText(res)}`);
+      }
+      return `The security review of ${packageId} passed.`;
     });
 
   /** Restores the latest snapshot of `packageId`. */
@@ -113,6 +128,7 @@ export function PackageManager(): ReactNode {
           key={pkg.id}
           pkg={pkg}
           onActivateSkin={() => activateSkin(pkg.id)}
+          onReview={() => void review(pkg.id)}
           onRollback={() => void rollback(pkg.id)}
           onGraduate={() => void graduate(pkg.id)}
           onOpenPrForm={() => pr.open(pkg)}
@@ -134,6 +150,12 @@ export function PackageManager(): ReactNode {
       )}
     </div>
   );
+}
+
+/** The summary and the findings of a review, as one line. */
+function reviewText(review: PackageReview): string {
+  const findings = review.findings.map((f) => `${f.severity}${f.file ? ` ${f.file}` : ""}: ${f.issue}`);
+  return [review.summary, ...findings].filter(Boolean).join(" · ");
 }
 
 /** The content of `file` as base64: the part of its data URL after the comma. */

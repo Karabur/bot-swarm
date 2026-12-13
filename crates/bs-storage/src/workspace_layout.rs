@@ -133,12 +133,6 @@ impl AppPaths {
         self.packages_dir().join("bundled")
     }
 
-    /// A Skin SDK build that a Bot applied with `skin.apply` (`<home>/skin-sdk/`). When it
-    /// holds `index.js`, the desktop serves it as `skin://sdk/` instead of the SDK in the app.
-    pub fn skin_sdk_override_dir(&self) -> PathBuf {
-        self.home_dir.join("skin-sdk")
-    }
-
     /// Ensures the base application directory hierarchy exists on disk, owner-only.
     pub async fn ensure_base_dirs(&self) -> Result<()> {
         let dirs = [

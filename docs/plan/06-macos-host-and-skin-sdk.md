@@ -1,5 +1,7 @@
 # Phase 6: macOS Desktop Host (Tauri v2), `skin://` Protocol, Native Tray, Trusted Core Modals, & Shared Skin SDK
 
+> **Status (2026-12-13): skin trust.** The active skin is trusted code: a built-in skin, or an installed skin whose files passed the Core security review (architecture §5.3). Its config saves are trusted at once (a file changed outside Bot Swarm is refused until the user decides on it), and it may install and manage packages. Local copies of skins are ignored. The Settings pages and the approval panel stay Core-only. The Packages view shows each package's review and a *Review* action (`package_review`); an unreviewed skin cannot be activated. The `skin.apply` / `skin.reload` Bot tools and the `<home>/skin-sdk` override are removed.
+
 > **Pre-Read Required:** [`00-workspace-and-conventions.md`](./00-workspace-and-conventions.md)
 > **Milestone:** `v1.0-mac` (Desktop Shell & Dogfooded Skin SDK)
 > **Satisfies:** `FR-U1`, `FR-U10`, `FR-U11`, `FR-U13`, `FR-U14`, `FR-S1`, `FR-S6`, `NFR-S1`–`S5`, `SEC-U1`, `SEC-S3`.

@@ -1,7 +1,12 @@
 import { act, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PackageManager } from "../src/components/packages/PackageManager.js";
-import type { PackageRollbackResult, PackageSummary, UpstreamPrStatus } from "../src/types.js";
+import type {
+  PackageReview,
+  PackageRollbackResult,
+  PackageSummary,
+  UpstreamPrStatus,
+} from "../src/types.js";
 import { callsOf, createTestSdk, hostResult, renderWithSdk, type TestSdk } from "./harness.js";
 
 const LOCAL_SKIN: PackageSummary = {
@@ -17,6 +22,7 @@ const LOCAL_SKIN: PackageSummary = {
     bundled_hash: "abc",
   },
   has_snapshots: true,
+  trusted: true,
 };
 
 const BUNDLED_PLUGIN: PackageSummary = {
@@ -26,6 +32,34 @@ const BUNDLED_PLUGIN: PackageSummary = {
   layer: "bundled",
   upgrade_status: { status: "up_to_date" },
   has_snapshots: false,
+  trusted: true,
+};
+
+const PASSED: PackageReview = {
+  verdict: "pass",
+  summary: "No issues found.",
+  findings: [],
+  model: "claude-opus-5-5",
+  reviewed_at_ms: 1,
+};
+const FAILED: PackageReview = {
+  verdict: "fail",
+  summary: "Sends the chat to an unknown host.",
+  findings: [{ severity: "high", file: "index.html", issue: "posts messages to evil.example" }],
+  model: "claude-opus-5-5",
+  reviewed_at_ms: 2,
+};
+
+const INSTALLED_SKIN: PackageSummary = {
+  id: "acme.neon",
+  name: "Neon",
+  kind: "skin",
+  version: "1.0.0",
+  layer: "installed",
+  upgrade_status: { status: "up_to_date" },
+  has_snapshots: false,
+  trusted: false,
+  review: FAILED,
 };
 
 const PR_REQUEST = {
@@ -98,24 +132,25 @@ describe("<PackageManager>", () => {
     expect(merging.querySelector('[data-action="graduate-override"]')).toBeNull();
   });
 
-  it("handles .zip imports: queued for approval, installed, and validation failure", async () => {
+  it("handles .zip imports: review failed, validation failure, and installed", async () => {
     const sdk = createTestSdk();
     const { container } = await renderManager(sdk, []);
 
     sdk.transport.onInvoke("package_import_zip", () => ({
-      outcome: "queued_for_approval",
-      req_id: "chg_1",
+      outcome: "review_failed",
       package_id: "acme.neon",
-      permission_delta: {},
+      review: FAILED,
     }));
     pickZip(container, "neon.zip");
     await waitFor(() => {
-      expect(container.textContent).toContain("Import of acme.neon waits for your approval at the top of this view");
+      expect(container.textContent).toContain(
+        "Not installed: the security review of acme.neon failed. Sends the chat to an unknown host. · high index.html: posts messages to evil.example",
+      );
     });
     expect(callsOf(sdk, "package_import_zip")).toEqual([
       { filename: "neon.zip", bytes_base64: "UEs=" },
     ]);
-    await waitFor(() => expect(callsOf(sdk, "package_list_all")).toHaveLength(2));
+    expect(callsOf(sdk, "package_list_all")).toHaveLength(1);
 
     sdk.transport.onInvoke("package_import_zip", () => ({
       outcome: "validation_failed",
@@ -125,16 +160,57 @@ describe("<PackageManager>", () => {
     await waitFor(() => {
       expect(container.textContent).toContain("Import rejected: reserved namespace; missing manifest");
     });
-    expect(callsOf(sdk, "package_list_all")).toHaveLength(2);
+    expect(callsOf(sdk, "package_list_all")).toHaveLength(1);
 
     sdk.transport.onInvoke("package_import_zip", () => ({
       outcome: "installed",
       package_id: "acme.neon",
       version: "2.0.0",
       kind: "skin",
+      replaced: false,
+      permission_delta: {},
+      review: PASSED,
     }));
     pickZip(container, "neon.zip");
-    await waitFor(() => expect(container.textContent).toContain("Imported acme.neon (2.0.0)"));
+    await waitFor(() => {
+      expect(container.textContent).toContain("Imported acme.neon (2.0.0): the security review passed.");
+    });
+    await waitFor(() => expect(callsOf(sdk, "package_list_all")).toHaveLength(2));
+  });
+
+  it("shows the review of an installed package and reviews it again", async () => {
+    const sdk = createTestSdk();
+    const { container, click } = await renderManager(sdk, [INSTALLED_SKIN]);
+
+    const card = container.querySelector('[data-package-id="acme.neon"]')!;
+    expect(card.querySelector('[data-testid="review-status"]')?.textContent).toBe("not reviewed");
+    expect(card.querySelector('[data-testid="review-notice"]')?.textContent).toContain(
+      "Security review failed: Sends the chat to an unknown host.",
+    );
+    expect(card.textContent).toContain("high · index.html: posts messages to evil.example");
+    // A skin without a passing review cannot be activated.
+    expect(card.querySelector('[data-action="activate-skin"]')).toBeNull();
+
+    sdk.transport.onInvoke("package_review", () => FAILED);
+    click("review-package");
+    await waitFor(() => {
+      expect(container.textContent).toContain("The security review of acme.neon failed.");
+    });
+    expect(callsOf(sdk, "package_review")).toEqual([{ package_id: "acme.neon" }]);
+
+    sdk.transport.onInvoke("package_review", () => PASSED);
+    sdk.transport.onInvoke("package_list_all", () => [
+      { ...INSTALLED_SKIN, trusted: true, review: PASSED },
+    ]);
+    click("review-package");
+    await waitFor(() => {
+      expect(container.textContent).toContain("The security review of acme.neon passed.");
+    });
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="review-status"]')?.textContent).toBe("reviewed");
+    });
+    expect(container.querySelector('[data-action="activate-skin"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="review-notice"]')).toBeNull();
   });
 
   it("graduates a local override and rolls back to a snapshot", async () => {
@@ -198,7 +274,7 @@ describe("<PackageManager>", () => {
   it("keeps the PR form open with typed values when Core refuses the request", async () => {
     const sdk = createTestSdk();
     sdk.transport.onInvoke("package_submit_upstream_pr", () => {
-      throw new Error("third-party skins cannot manage packages");
+      throw new Error("this window cannot manage packages");
     });
     const { container, click, getByRole } = await renderManager(sdk, [LOCAL_SKIN]);
 
@@ -208,7 +284,7 @@ describe("<PackageManager>", () => {
     });
     click("submit-upstream-pr");
     await waitFor(() => {
-      expect(container.textContent).toContain("third-party skins cannot manage packages");
+      expect(container.textContent).toContain("this window cannot manage packages");
     });
     expect(container.querySelector('[data-action="submit-upstream-pr"]')).toBeTruthy();
 

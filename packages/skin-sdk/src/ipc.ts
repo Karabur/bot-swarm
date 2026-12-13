@@ -16,6 +16,7 @@ import type {
   ProjectManifest,
   PackageExportResult,
   PackageImportOutcome,
+  PackageReview,
   PackageRollbackResult,
   PackageSummary,
   SessionId,
@@ -315,10 +316,7 @@ export interface ConfigSaveResult {
    * Core's approval panel before its triggers / context mounts activate (`SEC-S2`).
    */
   pending_config_trust: boolean;
-  /**
-   * Why the save waits for approval when Bot Swarm's own UI would have trusted it: the main
-   * window runs, or ran this session, a skin that is not built-in.
-   */
+  /** Why the save waits for approval: the caller is not part of Bot Swarm's own UI. */
   pending_reason?: string | null;
 }
 
@@ -509,8 +507,8 @@ export class SkinSdkClient {
 
   /**
    * Sets the provider, model and reasoning level of a Bot. `model: null` and `effort: null`
-   * mean the provider's own default. The change is a `bot.toml` save: from a skin that is not
-   * built-in it waits for the user's approval (`pending_config_trust` in the result).
+   * mean the provider's own default. The change is a `bot.toml` save. It is refused while the
+   * file waits for the user's approval.
    */
   bot_set_model(args: {
     bot_id: BotId;
@@ -581,7 +579,7 @@ export class SkinSdkClient {
     );
   }
 
-  /** Saves plugin settings. A third-party skin may save only its own declared settings. */
+  /** Saves plugin settings. Only keys the package declares are accepted. */
   plugin_save_settings(args: {
     plugin_id: string;
     values: Record<string, unknown>;
@@ -620,7 +618,10 @@ export class SkinSdkClient {
     return this.transport.invoke<PackageSummary[]>("package_list_all");
   }
 
-  /** Submits a `.zip` package. From a skin this queues a Core approval request (`SEC-U1`). */
+  /**
+   * Imports a `.zip` package. Core verifies it and runs the security review; the package is
+   * installed only when the review passes.
+   */
   package_import_zip(args: {
     filename: string;
     bytes_base64: string;
@@ -629,11 +630,19 @@ export class SkinSdkClient {
   }
 
   /**
-   * Fetches a package from a Git repository at `git_ref` (tag, branch or commit). Every
-   * caller gets a Core approval request; nothing is installed before the user approves.
+   * Fetches a package from a Git repository at `git_ref` (tag, branch or commit), then
+   * verifies and reviews it like `package_import_zip`.
    */
   package_import_git(args: { url: string; git_ref: string }): Promise<PackageImportOutcome> {
     return this.transport.invoke<PackageImportOutcome>("package_import_git", args);
+  }
+
+  /**
+   * Runs the Core security review of an installed package again, for its current files. A
+   * passing review lets the package run; a failed one stops it.
+   */
+  package_review(args: { package_id: string }): Promise<PackageReview> {
+    return this.transport.invoke<PackageReview>("package_review", args);
   }
 
   /** Exports a package as `.zip`. A skin gets the archive as base64 (no `out_path`). */
@@ -643,13 +652,13 @@ export class SkinSdkClient {
 
   /**
    * Restores the package's latest snapshot. Fails when it has none (`has_snapshots`). Only
-   * Bot Swarm's own UI may call it; a third-party skin is refused.
+   * Bot Swarm's own UI (Core windows and the active skin) may call it.
    */
   package_rollback(args: { package_id: string }): Promise<PackageRollbackResult> {
     return this.transport.invoke<PackageRollbackResult>("package_rollback", args);
   }
 
-  /** Removes a local override (Bot Swarm's own UI only; a third-party skin is refused). */
+  /** Removes a local override (Bot Swarm's own UI only). */
   package_graduate_override(args: { package_id: string }): Promise<void> {
     return this.transport.invoke<void>("package_graduate_override", args);
   }

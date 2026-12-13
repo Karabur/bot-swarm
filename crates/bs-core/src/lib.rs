@@ -8,20 +8,25 @@ pub mod context;
 pub mod error;
 pub mod group_chat;
 pub mod node_clock;
+pub mod package_review;
 pub mod panic_hook;
 pub mod policy_gate;
 pub mod prompt_builder;
 pub mod restart_notice;
 pub mod scheduler;
 pub mod session_events;
-pub mod skin_apply;
 pub mod triggers;
 pub mod world_hub;
 
 pub use approval_gate::{
-    ApprovalGate, ApprovalResolution, ChangeSubmissionOutcome, ProposedFileChange,
-    ReloadNotification, UserApprovalDecision, CHANGE_RESOLVED_SESSION_EVENT,
-    DEFAULT_VERIFICATION_TIMEOUT_MS, PACKAGE_IMPORT_RATIONALE_PREFIX, RESERVED_BUNDLED_PREFIX,
+    ApprovalGate, ApprovalResolution, ChangeSubmissionOutcome, PackageImportOutcome,
+    ProposedFileChange, ReloadNotification, UserApprovalDecision, CHANGE_RESOLVED_SESSION_EVENT,
+    DEFAULT_VERIFICATION_TIMEOUT_MS, RESERVED_BUNDLED_PREFIX,
+};
+pub use package_review::{
+    FixedReviewer, PackageReview, PackageReviewRequest, PackageReviewer, PackageReviews,
+    PackageTrust, ReviewFinding, ReviewFuture, ReviewVerdict, MAX_REVIEW_BYTES, MAX_REVIEW_FILES,
+    REVIEW_MODEL, REVIEW_SYSTEM_PROMPT,
 };
 
 pub use context::{
@@ -60,7 +65,6 @@ pub use scheduler::{
     INTERRUPTED_BY_RESTART, WORKTREE_UNAVAILABLE,
 };
 pub use session_events::SessionEventSink;
-pub use skin_apply::{AppliedSkin, AppliedSkinSdk};
 #[cfg(target_os = "linux")]
 pub use triggers::spawn_linux_dbus_monitor;
 #[cfg(target_os = "macos")]

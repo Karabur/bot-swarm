@@ -1,4 +1,5 @@
-//! Repository for `plugin_kv`, `package_snapshots`, and `change_requests` tables.
+//! Repository for `plugin_kv`, `package_snapshots`, `change_requests` and `package_reviews`
+//! tables.
 
 use crate::db::StorageDb;
 use crate::error::{Result, StorageError};
@@ -152,7 +153,101 @@ pub struct PackagesRepo {
     db: StorageDb,
 }
 
+/// One stored security review of a package's file tree (`package_reviews`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageReviewRecord {
+    pub package_id: String,
+    /// SHA-256 over the package file tree that was reviewed (`compute_dir_tree_hash`).
+    pub content_sha256: String,
+    /// `pass` or `fail`.
+    pub verdict: String,
+    pub model: String,
+    /// The full review (summary and findings) as JSON.
+    pub report_json: String,
+    pub reviewed_at_ms: i64,
+}
+
+fn package_review_from_row(row: &Row<'_>) -> rusqlite::Result<PackageReviewRecord> {
+    Ok(PackageReviewRecord {
+        package_id: row.get(0)?,
+        content_sha256: row.get(1)?,
+        verdict: row.get(2)?,
+        model: row.get(3)?,
+        report_json: row.get(4)?,
+        reviewed_at_ms: row.get(5)?,
+    })
+}
+
 impl PackagesRepo {
+    /// Stores the review of one package file tree. A new review of the same tree replaces the
+    /// older one.
+    pub async fn upsert_package_review(&self, record: &PackageReviewRecord) -> Result<()> {
+        let r = record.clone();
+        self.db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO package_reviews (
+                        package_id, content_sha256, verdict, model, report_json, reviewed_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(package_id, content_sha256) DO UPDATE SET
+                        verdict = excluded.verdict,
+                        model = excluded.model,
+                        report_json = excluded.report_json,
+                        reviewed_at_ms = excluded.reviewed_at_ms",
+                    params![
+                        r.package_id,
+                        r.content_sha256,
+                        r.verdict,
+                        r.model,
+                        r.report_json,
+                        r.reviewed_at_ms
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// The review of exactly this file tree of `package_id`, if there is one.
+    pub async fn get_package_review(
+        &self,
+        package_id: &str,
+        content_sha256: &str,
+    ) -> Result<Option<PackageReviewRecord>> {
+        let package_id = package_id.to_owned();
+        let sha = content_sha256.to_owned();
+        self.db
+            .read(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT package_id, content_sha256, verdict, model, report_json,
+                                reviewed_at_ms
+                         FROM package_reviews WHERE package_id = ?1 AND content_sha256 = ?2",
+                        params![package_id, sha],
+                        package_review_from_row,
+                    )
+                    .optional()?)
+            })
+            .await
+    }
+
+    /// Every stored review with a `pass` verdict (any package, any tree).
+    pub async fn list_passed_package_reviews(&self) -> Result<Vec<PackageReviewRecord>> {
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT package_id, content_sha256, verdict, model, report_json,
+                            reviewed_at_ms
+                     FROM package_reviews WHERE verdict = 'pass'",
+                )?;
+                let rows = stmt
+                    .query_map([], package_review_from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
     pub fn new(db: StorageDb) -> Self {
         Self { db }
     }

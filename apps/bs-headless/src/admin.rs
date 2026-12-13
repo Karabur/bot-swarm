@@ -148,10 +148,15 @@ pub enum AdminRequest {
         step_id: String,
         approved: bool,
     },
-    /// Fetches a package from a Git repository and queues it for approval.
+    /// Fetches a package from a Git repository, runs the security review, and installs it
+    /// when the review passes.
     PackageImportGit {
         url: String,
         git_ref: String,
+    },
+    /// Runs the security review of an installed package again.
+    PackageReview {
+        package_id: String,
     },
     /// Status of the logic plugins.
     LogicPlugins,
@@ -203,15 +208,13 @@ pub enum AdminResponse {
         items: Vec<bs_runtime::WorkflowApprovalItem>,
     },
     WorkflowApprovalResolved,
-    /// A package import waits for approval from a paired device.
-    PackageImportQueued {
-        req_id: String,
-        package_id: String,
-        permission_delta: bs_plugins::PermissionDelta,
+    /// What a package import did: installed after a passing review, or refused.
+    PackageImport {
+        outcome: bs_core::PackageImportOutcome,
     },
-    /// The package failed validation; nothing was queued.
-    PackageImportRejected {
-        errors: Vec<String>,
+    /// The result of a package security review.
+    PackageReview {
+        review: bs_core::PackageReview,
     },
     LogicPlugins {
         plugins: Vec<bs_runtime::LogicPluginInfo>,
@@ -527,32 +530,22 @@ pub async fn dispatch_admin_request(
         AdminRequest::PackageImportGit { url, git_ref } => {
             match runtime
                 .approval_gate()
-                .submit_git_import(&url, &git_ref, HEADLESS_CLI_ACTOR)
+                .import_package_git(&url, &git_ref, HEADLESS_CLI_ACTOR)
                 .await
             {
-                Ok(bs_core::ChangeSubmissionOutcome::ValidationFailed { errors }) => {
-                    AdminResponse::PackageImportRejected { errors }
-                }
-                Ok(bs_core::ChangeSubmissionOutcome::QueuedForApproval {
-                    req_id,
-                    permission_delta,
-                    ..
-                }) => {
-                    let package_id = runtime
-                        .db()
-                        .packages()
-                        .get_change_request(&req_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|r| r.target_package_id)
-                        .unwrap_or_default();
-                    AdminResponse::PackageImportQueued {
-                        req_id: req_id.to_string(),
-                        package_id,
-                        permission_delta,
-                    }
-                }
+                Ok(outcome) => AdminResponse::PackageImport { outcome },
+                Err(err) => AdminResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        AdminRequest::PackageReview { package_id } => {
+            match runtime
+                .approval_gate()
+                .review_installed_package(&package_id, HEADLESS_CLI_ACTOR)
+                .await
+            {
+                Ok(review) => AdminResponse::PackageReview { review },
                 Err(err) => AdminResponse::Error {
                     message: err.to_string(),
                 },

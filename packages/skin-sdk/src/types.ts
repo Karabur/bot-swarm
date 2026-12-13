@@ -500,15 +500,40 @@ export interface CatalogListEntry {
   load_errors?: CatalogLoadError[];
 }
 
-/** Result of `package_import_zip`: skins never install directly (`SEC-U1`). */
+/** One problem the Core security review found in a package. */
+export interface ReviewFinding {
+  /** `low`, `medium`, `high` or `critical`. */
+  severity: string;
+  file: string;
+  issue: string;
+}
+
+/** The Core LLM security review of a package's files (host `PackageReview`). */
+export interface PackageReview {
+  verdict: "pass" | "fail";
+  summary: string;
+  findings: ReviewFinding[];
+  /** The model that reviewed, or `none` when the review could not run. */
+  model: string;
+  reviewed_at_ms: number;
+}
+
+/**
+ * Result of `package_import_zip` / `package_import_git`. The package is installed only when
+ * the Core security review passed; a failed review installs nothing and has no override.
+ */
 export type PackageImportOutcome =
-  | { outcome: "installed"; package_id: string; version: string; kind: ExtensionKind }
   | {
-      outcome: "queued_for_approval";
-      req_id: string;
+      outcome: "installed";
       package_id: string;
-      permission_delta?: Record<string, unknown>;
+      version: string;
+      kind: ExtensionKind;
+      /** An earlier installed version was replaced. */
+      replaced: boolean;
+      permission_delta: Record<string, unknown>;
+      review: PackageReview;
     }
+  | { outcome: "review_failed"; package_id: string; review: PackageReview }
   | { outcome: "validation_failed"; errors: string[] };
 
 /** Result of `package_export_zip`. */
@@ -569,6 +594,13 @@ export interface PackageSummary {
   upgrade_status: UpgradeStatus;
   /** `true` when `package_rollback` has a snapshot to restore. */
   has_snapshots: boolean;
+  /**
+   * The package runs: built-in, a change the user approved, or an installed package whose
+   * current files passed the Core security review.
+   */
+  trusted: boolean;
+  /** The security review of the current files (installed packages only). */
+  review?: PackageReview | null;
 }
 
 /** Result of `package_rollback`: the latest snapshot was restored. */
@@ -624,6 +656,8 @@ export interface SkinInfo {
   polygon_hit_test: boolean;
   /** What its manifest asks for. */
   permissions: ExtensionPermissions;
+  /** The skin can be activated: built-in, or installed with a passing security review. */
+  trusted: boolean;
 }
 
 export interface TaskCallbackEvent {

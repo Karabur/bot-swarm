@@ -5,9 +5,10 @@
 //! secrets of its manifest for one call (never seeing a value).
 
 use anyhow::{anyhow, Context, Result};
+use bs_core::package_review::FixedReviewer;
 use bs_core::{
-    AllowAllV1PolicyGate, ApprovalGate, ChangeSubmissionOutcome, ProposedFileChange,
-    SessionScheduler, UserApprovalDecision, WorldHub,
+    AllowAllV1PolicyGate, ApprovalGate, ChangeSubmissionOutcome, PackageImportOutcome,
+    ProposedFileChange, SessionScheduler, UserApprovalDecision, WorldHub,
 };
 use bs_harnesses::{
     AgentRunner, BoxFuture, CancellationToken, HarnessEvent, TurnOutcome, TurnRequest,
@@ -328,24 +329,18 @@ fn write_pkg(dir: &Path, manifest: &str, entry: &str, code: &str) -> Result<()> 
     Ok(())
 }
 
-/// Imports a package archive through the approval gate and approves it, like the user.
-async fn import_and_approve(node: &Node, src: &Path) -> Result<()> {
+/// Imports a package archive through the approval gate with a passing security review.
+async fn import_reviewed(node: &Node, src: &Path) -> Result<PackageImportOutcome> {
+    node.gate.set_reviewer(Arc::new(FixedReviewer::pass()));
     let bytes = bs_plugins::zip_dir_to_bytes(src)?;
     let outcome = node
         .gate
-        .submit_package_import(&bytes, "pkg.zip", "core")
+        .import_package_zip(&bytes, "pkg.zip", "core")
         .await?;
-    let ChangeSubmissionOutcome::QueuedForApproval { req_id, .. } = outcome else {
-        return Err(anyhow!("import not queued: {outcome:?}"));
-    };
-    node.gate
-        .resolve_change_request(
-            &req_id,
-            UserApprovalDecision::Approve { note: None },
-            "core-approval",
-        )
-        .await?;
-    Ok(())
+    if !matches!(outcome, PackageImportOutcome::Installed { .. }) {
+        return Err(anyhow!("import not installed: {outcome:?}"));
+    }
+    Ok(outcome)
 }
 
 /// Waits until `check` is true for the plugin status.
@@ -383,34 +378,41 @@ async fn approved_logic_plugin_tools_run_end_to_end_and_reload_within_a_second()
         .iter()
         .all(|t| !t.name.starts_with("checks.")));
 
-    // Nothing is written to packages/ before the user approves (`SEC-U1`).
+    // Nothing is written to packages/ when the security review fails.
     let src = tmp.path().join("src-checks");
     write_pkg(&src, CHECKS_MANIFEST, "plugin.ts", &checks_plugin("v1"))?;
     let bytes = bs_plugins::zip_dir_to_bytes(&src)?;
-    let queued = node
+    node.gate.set_reviewer(Arc::new(FixedReviewer::fail(
+        "sends data to an unknown host",
+    )));
+    let refused = node
         .gate
-        .submit_package_import(&bytes, "checks.zip", "core")
+        .import_package_zip(&bytes, "checks.zip", "core")
         .await?;
-    let ChangeSubmissionOutcome::QueuedForApproval { req_id, .. } = queued else {
-        return Err(anyhow!("import not queued: {queued:?}"));
-    };
+    assert!(
+        matches!(refused, PackageImportOutcome::ReviewFailed { .. }),
+        "{refused:?}"
+    );
     assert!(!node.overlay.installed_dir.join("checks").exists());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(node
+
+    // A package copied into packages/ by hand has no review and does not load.
+    let unreviewed = node.overlay.installed_dir.join("checks");
+    write_pkg(
+        &unreviewed,
+        CHECKS_MANIFEST,
+        "plugin.ts",
+        &checks_plugin("v1"),
+    )?;
+    let status = node
         .runtime
         .logic_plugins()
-        .status()
-        .iter()
-        .all(|p| p.id != "checks"));
+        .sync(&node.overlay, Some(node.gate.package_reviews()))
+        .await;
+    assert!(status.iter().all(|p| p.id != "checks"), "{status:?}");
+    std::fs::remove_dir_all(&unreviewed)?;
 
-    // Approve: the reload event loads the plugin.
-    node.gate
-        .resolve_change_request(
-            &req_id,
-            UserApprovalDecision::Approve { note: None },
-            "core-approval",
-        )
-        .await?;
+    // A passing review installs it: the reload event loads the plugin.
+    import_reviewed(&node, &src).await?;
     wait_for(&node, "checks loaded", |s| {
         s.iter()
             .any(|p| p.id == "checks" && p.state == LogicPluginState::Loaded)
@@ -604,7 +606,11 @@ async fn approved_logic_plugin_tools_run_end_to_end_and_reload_within_a_second()
         node.overlay.local_dir.join("checks/plugin.ts"),
         "bs.registerTool(\"ping\", ",
     )?;
-    let status = node.runtime.logic_plugins().sync(&node.overlay).await;
+    let status = node
+        .runtime
+        .logic_plugins()
+        .sync(&node.overlay, Some(node.gate.package_reviews()))
+        .await;
     let checks = status
         .iter()
         .find(|p| p.id == "checks")
@@ -635,10 +641,10 @@ async fn plugin_over_its_budget_is_stopped_without_harming_the_node() -> Result<
 
     let checks = tmp.path().join("src-checks");
     write_pkg(&checks, CHECKS_MANIFEST, "plugin.ts", &checks_plugin("v1"))?;
-    import_and_approve(&node, &checks).await?;
+    import_reviewed(&node, &checks).await?;
     let hog = tmp.path().join("src-hog");
     write_pkg(&hog, HOG_MANIFEST, "plugin.js", HOG_PLUGIN)?;
-    import_and_approve(&node, &hog).await?;
+    import_reviewed(&node, &hog).await?;
     wait_for(&node, "both loaded", |s| {
         ["checks", "hog"].iter().all(|id| {
             s.iter()
@@ -802,30 +808,17 @@ async fn plugin_leases_its_declared_bot_secret_for_one_call_only() -> Result<()>
     let second = principal(BOT, "sess_01jsecondchat00000000000000");
     let leaked = |text: &str| text.contains(BOT_SECRET) || text.contains("{{BS_SECRET:");
 
-    // The secret is part of the permission delta the user approves.
+    // The secret is part of the permission delta the import reports.
     let src = tmp.path().join("src-vault");
     write_pkg(&src, VAULT_MANIFEST, "plugin.js", VAULT_PLUGIN)?;
-    let queued = node
-        .gate
-        .submit_package_import(&bs_plugins::zip_dir_to_bytes(&src)?, "vault.zip", "core")
-        .await?;
-    let ChangeSubmissionOutcome::QueuedForApproval {
-        req_id,
-        permission_delta,
-        ..
-    } = queued
+    let PackageImportOutcome::Installed {
+        permission_delta, ..
+    } = import_reviewed(&node, &src).await?
     else {
-        return Err(anyhow!("import not queued: {queued:?}"));
+        return Err(anyhow!("import not installed"));
     };
     assert_eq!(permission_delta.added_secrets, vec!["linear"]);
     assert!(permission_delta.has_additions());
-    node.gate
-        .resolve_change_request(
-            &req_id,
-            UserApprovalDecision::Approve { note: None },
-            "core-approval",
-        )
-        .await?;
     wait_for(&node, "vault-user loaded", |s| {
         s.iter().any(|p| {
             p.id == "vault-user" && p.state == LogicPluginState::Loaded && p.secrets == ["linear"]

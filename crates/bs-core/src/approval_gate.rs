@@ -1,6 +1,7 @@
 //! Verification Sandbox, Deterministic Out-of-AI `ApprovalGate`, and `<1s` Hot-Reload (`T5.5`, `FR-U10`, `NFR-S2`, `SEC-U1`, `SEC-S3`).
 
 use crate::error::{CoreError, Result};
+use crate::package_review::{PackageReview, PackageReviewRequest, PackageReviewer, PackageReviews};
 use crate::world_hub::WorldHub;
 use bs_plugins::overlay::{collect_relative_files, compute_dir_tree_hash, copy_dir_recursive};
 use bs_plugins::{
@@ -24,14 +25,16 @@ pub const DEFAULT_VERIFICATION_TIMEOUT_MS: u64 = 2_000;
 
 const RELOAD_CHANNEL_CAPACITY: usize = 256;
 
+/// Why `app.request_change` refuses a skin package.
+pub const SKIN_CHANGE_REFUSED: &str = "Bots cannot change skins for now. A skin is trusted code, \
+     and only built-in skins and reviewed external skins run; Bot changes to skins come back \
+     with their own security review. Change a built-in skin through the app self-update.";
+
 /// Package-id namespace reserved for first-party packages shipped in `bundled/`.
 ///
 /// Imported packages may never claim it, so an import cannot shadow (or impersonate) a
 /// first-party skin or plugin through the higher-priority `installed/` layer.
 pub const RESERVED_BUNDLED_PREFIX: &str = "bundled.";
-
-/// Rationale prefix used for package-import change requests (rendered in `core-approval`).
-pub const PACKAGE_IMPORT_RATIONALE_PREFIX: &str = "Install imported package";
 
 /// Single file mutation proposed by an agent via `app.request_change`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +61,31 @@ pub enum ChangeSubmissionOutcome {
     },
 }
 
+/// Result of [`ApprovalGate::import_package_zip`] and [`ApprovalGate::import_package_git`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PackageImportOutcome {
+    /// The package is not a valid package (archive, manifest, syntax or tests). Nothing was
+    /// installed and no review ran.
+    ValidationFailed { errors: Vec<String> },
+    /// The security review failed. Nothing was installed.
+    ReviewFailed {
+        package_id: String,
+        review: PackageReview,
+    },
+    /// The review passed and the package is installed in `packages/installed/<id>/`.
+    Installed {
+        package_id: String,
+        version: String,
+        kind: ExtensionKind,
+        /// The package replaced an installed copy.
+        replaced: bool,
+        /// Boxed: the largest field, kept off the stack of the small variants.
+        permission_delta: Box<PermissionDelta>,
+        review: PackageReview,
+    },
+}
+
 /// Deterministic user decision passed to [`ApprovalGate::resolve_change_request`].
 ///
 /// Unreachable from MCP tools or plugin APIs (`SEC-U1`).
@@ -79,8 +107,7 @@ pub struct ApprovalResolution {
     pub elapsed_ms: u64,
 }
 
-/// Live hot-reload notification: a package was swapped into `packages/local/` (after an
-/// approval, or by `skin.apply`), or the skin window must load again.
+/// Live hot-reload notification: a package was swapped into place after an approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ReloadNotification {
@@ -90,9 +117,6 @@ pub enum ReloadNotification {
         version_snapshot_id: String,
         elapsed_ms: u64,
     },
-    /// The skin window loads again, whatever skin it shows: the Skin SDK changed, or a Bot
-    /// called `skin.reload`.
-    SkinWindowReload,
 }
 
 #[derive(Debug)]
@@ -121,15 +145,6 @@ impl Drop for StagingDir {
     }
 }
 
-/// Where an approved staged package is applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StagedApply {
-    /// Agent/self-update edit swapped into `packages/local/<id>/` (with snapshot).
-    LocalOverride,
-    /// `.zip` import installed into `packages/installed/<id>/`.
-    InstallImport,
-}
-
 #[derive(Debug)]
 struct StagedChangePackage {
     target_package_id: String,
@@ -139,7 +154,6 @@ struct StagedChangePackage {
     /// Directory holding the package files to apply (inside `staging_dir`).
     content_dir: PathBuf,
     kind: ExtensionKind,
-    apply: StagedApply,
 }
 
 /// Core-owned deterministic `SEC-U1` self-update verification sandbox, approval queue,
@@ -152,6 +166,8 @@ pub struct ApprovalGate {
     verification_timeout: Duration,
     staged: Mutex<HashMap<ChangeReqId, StagedChangePackage>>,
     reload_tx: broadcast::Sender<ReloadNotification>,
+    reviews: Arc<PackageReviews>,
+    reviewer: std::sync::RwLock<Option<Arc<dyn PackageReviewer>>>,
 }
 
 impl std::fmt::Debug for ApprovalGate {
@@ -184,6 +200,8 @@ impl ApprovalGate {
         let snapshots = PackageSnapshotManager::new(db.clone(), &overlay.local_dir);
         let (reload_tx, _) = broadcast::channel(RELOAD_CHANNEL_CAPACITY);
         Self {
+            reviews: Arc::new(PackageReviews::new(db.clone())),
+            reviewer: std::sync::RwLock::new(None),
             db,
             world_hub,
             overlay,
@@ -209,14 +227,15 @@ impl ApprovalGate {
         &self.snapshots
     }
 
-    /// The store of audit rows and change requests.
-    pub(crate) fn db(&self) -> &StorageDb {
-        &self.db
+    /// The security reviews of external packages, and which packages may run.
+    pub fn package_reviews(&self) -> Arc<PackageReviews> {
+        Arc::clone(&self.reviews)
     }
 
-    /// Tells the desktop to reload. Nobody listening is not an error.
-    pub(crate) fn send_reload(&self, notification: ReloadNotification) {
-        let _ = self.reload_tx.send(notification);
+    /// Sets the LLM security reviewer (the runtime provides it). Without one every review
+    /// fails, so no external package can be installed.
+    pub fn set_reviewer(&self, reviewer: Arc<dyn PackageReviewer>) {
+        *self.reviewer.write().unwrap_or_else(|p| p.into_inner()) = Some(reviewer);
     }
 
     /// Stages proposed edits in an isolated temp directory, computes unified diff and
@@ -251,6 +270,11 @@ impl ApprovalGate {
         let base = self.overlay.resolve(target_package_id)?.ok_or_else(|| {
             bs_plugins::PluginError::PackageNotFound(target_package_id.to_owned())
         })?;
+        if base.manifest.kind == ExtensionKind::Skin {
+            return Ok(ChangeSubmissionOutcome::ValidationFailed {
+                errors: vec![SKIN_CHANGE_REFUSED.to_owned()],
+            });
+        }
 
         let staging_dir = StagingDir::new("bs-verify")?;
         copy_dir_recursive(&base.path, staging_dir.path())?;
@@ -284,6 +308,11 @@ impl ApprovalGate {
                 }
             };
 
+        if verification.manifest.kind == ExtensionKind::Skin {
+            return Ok(ChangeSubmissionOutcome::ValidationFailed {
+                errors: vec![SKIN_CHANGE_REFUSED.to_owned()],
+            });
+        }
         if verification.manifest.id != target_package_id {
             return Ok(ChangeSubmissionOutcome::ValidationFailed {
                 errors: vec![format!(
@@ -337,7 +366,6 @@ impl ApprovalGate {
                     content_dir: staging_dir.path().to_path_buf(),
                     _staging_dir: staging_dir,
                     kind: verification.manifest.kind,
-                    apply: StagedApply::LocalOverride,
                 },
             );
         }
@@ -357,20 +385,18 @@ impl ApprovalGate {
         })
     }
 
-    /// Stages a `.zip` package import (`FR-S11`) as a [`ChangeRequestRecord`] instead of installing it.
-    ///
-    /// The archive is extracted with zip-slip protection into an isolated temp directory, run
-    /// through the same verification sandbox as agent edits, and queued for deterministic user
-    /// approval in the Core-owned UI (`SEC-U1`). Nothing is written to `packages/` until
-    /// [`Self::resolve_change_request`] approves it, which installs into `packages/installed/<id>/`.
-    pub async fn submit_package_import(
+    /// Imports a `.zip` package (`FR-S11`): extracts it with zip-slip protection into an
+    /// isolated temp directory, verifies it, runs the LLM security review, and installs it into
+    /// `packages/installed/<id>/` only when the review passes. The caller is the user (a trusted
+    /// UI or the headless admin CLI); no Bot can call it.
+    pub async fn import_package_zip(
         &self,
         zip_bytes: &[u8],
         source_label: &str,
         requested_by: &str,
-    ) -> Result<ChangeSubmissionOutcome> {
+    ) -> Result<PackageImportOutcome> {
         if zip_bytes.len() > bs_plugins::MAX_ZIP_ARCHIVE_BYTES {
-            return Ok(ChangeSubmissionOutcome::ValidationFailed {
+            return Ok(PackageImportOutcome::ValidationFailed {
                 errors: vec![format!(
                     "package archive exceeds {} bytes",
                     bs_plugins::MAX_ZIP_ARCHIVE_BYTES
@@ -379,49 +405,49 @@ impl ApprovalGate {
         }
         let staging_dir = StagingDir::new("bs-import")?;
         if let Err(err) = extract_zip_bytes_safely(zip_bytes, staging_dir.path()) {
-            return Ok(ChangeSubmissionOutcome::ValidationFailed {
+            return Ok(PackageImportOutcome::ValidationFailed {
                 errors: vec![format!("invalid package archive: {err}")],
             });
         }
-        self.queue_package_import(staging_dir, source_label, requested_by)
+        self.install_import(staging_dir, source_label, requested_by)
             .await
     }
 
-    /// Stages a package from a Git repository (`FR-S11`): fetches `git_ref` (tag, branch or
+    /// Imports a package from a Git repository (`FR-S11`): fetches `git_ref` (tag, branch or
     /// commit) of `url` into an isolated temp directory with hardened host `git`
     /// ([`bs_plugins::clone_git_package`]: no hooks, no `core.fsmonitor`, no command
-    /// transports, no submodules), then runs the same verification and approval queue as a
-    /// `.zip` import. Nothing is written to `packages/` until the user approves it.
-    pub async fn submit_git_import(
+    /// transports, no submodules), then verifies, reviews and installs it like
+    /// [`Self::import_package_zip`].
+    pub async fn import_package_git(
         &self,
         url: &str,
         git_ref: &str,
         requested_by: &str,
-    ) -> Result<ChangeSubmissionOutcome> {
+    ) -> Result<PackageImportOutcome> {
         let staging_dir = StagingDir::new("bs-import-git")?;
         let commit = match bs_plugins::clone_git_package(url, git_ref, staging_dir.path()).await {
             Ok(commit) => commit,
             Err(err) => {
-                return Ok(ChangeSubmissionOutcome::ValidationFailed {
+                return Ok(PackageImportOutcome::ValidationFailed {
                     errors: vec![err.to_string()],
                 });
             }
         };
         let short: String = commit.chars().take(12).collect();
         let label = format!("{} @ {git_ref} ({short})", url.trim());
-        self.queue_package_import(staging_dir, &label, requested_by)
-            .await
+        self.install_import(staging_dir, &label, requested_by).await
     }
 
-    /// Verifies the package extracted in `staging_dir` and queues it for approval.
-    async fn queue_package_import(
+    /// Verifies and reviews the package extracted in `staging_dir`, and installs it when the
+    /// review passes.
+    async fn install_import(
         &self,
         staging_dir: StagingDir,
         source_label: &str,
         requested_by: &str,
-    ) -> Result<ChangeSubmissionOutcome> {
+    ) -> Result<PackageImportOutcome> {
         let Some(content_dir) = locate_package_root(staging_dir.path())? else {
-            return Ok(ChangeSubmissionOutcome::ValidationFailed {
+            return Ok(PackageImportOutcome::ValidationFailed {
                 errors: vec!["package archive is missing `manifest.toml` at its root".to_owned()],
             });
         };
@@ -430,19 +456,19 @@ impl ApprovalGate {
             match run_package_verification(&content_dir, self.verification_timeout).await {
                 Ok(res) => res,
                 Err(err) => {
-                    return Ok(ChangeSubmissionOutcome::ValidationFailed {
+                    return Ok(PackageImportOutcome::ValidationFailed {
                         errors: vec![err.to_string()],
                     });
                 }
             };
         let manifest = verification.manifest;
         if let Err(err) = validate_package_id(&manifest.id) {
-            return Ok(ChangeSubmissionOutcome::ValidationFailed {
+            return Ok(PackageImportOutcome::ValidationFailed {
                 errors: vec![err.to_string()],
             });
         }
         if manifest.id.starts_with(RESERVED_BUNDLED_PREFIX) {
-            return Ok(ChangeSubmissionOutcome::ValidationFailed {
+            return Ok(PackageImportOutcome::ValidationFailed {
                 errors: vec![format!(
                     "package id `{}` uses the reserved `{RESERVED_BUNDLED_PREFIX}` namespace",
                     manifest.id
@@ -450,16 +476,9 @@ impl ApprovalGate {
             });
         }
 
-        // Diff and permission delta against the currently installed copy (if any).
         let existing_installed = self
             .overlay
             .resolve_in_layer(PackageLayer::Installed, &manifest.id)?;
-        let empty_dir = StagingDir::new("bs-import-base")?;
-        let base_path = match &existing_installed {
-            Some(pkg) => pkg.path.clone(),
-            None => empty_dir.path().to_path_buf(),
-        };
-        let diff_text = compute_unified_dir_diff(&base_path, &content_dir)?;
         // Permissions, and for a sandbox extension also its ceiling. For a new package the
         // whole ceiling is new.
         let permission_delta = PermissionDelta::between(
@@ -467,58 +486,147 @@ impl ApprovalGate {
             &manifest,
         );
 
-        let action = if existing_installed.is_some() {
-            "replaces the installed copy"
-        } else {
-            "new package"
-        };
-        let rationale = format!(
-            "{PACKAGE_IMPORT_RATIONALE_PREFIX} `{}` v{} ({:?}) from `{source_label}` ({action}); requested by {requested_by}",
-            manifest.id, manifest.version, manifest.kind
-        );
-
-        let req_id = ChangeReqId::new_ulid();
-        let record = ChangeRequestRecord {
-            req_id: req_id.clone(),
-            session_id: None,
-            bot_id: None,
-            target_package_id: manifest.id.clone(),
-            rationale: rationale.clone(),
-            diff_text: diff_text.clone(),
-            permission_delta: serde_json::to_value(&permission_delta)?,
-            status: ChangeRequestStatus::Pending,
-            reviewer_note: None,
-            created_at_ms: Utc::now().timestamp_millis(),
-            resolved_at_ms: None,
-        };
-        self.db.packages().insert_change_request(&record).await?;
-
-        {
-            let mut guard = self
-                .staged
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.insert(
-                req_id.clone(),
-                StagedChangePackage {
-                    target_package_id: manifest.id.clone(),
-                    base_layer: PackageLayer::Installed,
-                    _staging_dir: staging_dir,
-                    content_dir,
-                    kind: manifest.kind,
-                    apply: StagedApply::InstallImport,
-                },
-            );
+        let review = self
+            .review_dir(&content_dir, &manifest, requested_by, source_label)
+            .await?;
+        if !review.passed() {
+            return Ok(PackageImportOutcome::ReviewFailed {
+                package_id: manifest.id,
+                review,
+            });
         }
 
-        self.world_hub
-            .emit_approval_requested(req_id.clone(), manifest.id, rationale, None, None);
-
-        Ok(ChangeSubmissionOutcome::QueuedForApproval {
-            req_id,
-            permission_delta,
-            diff_text,
+        let started = Instant::now();
+        swap_dir_into(&content_dir, &self.overlay.installed_dir, &manifest.id)?;
+        self.audit(
+            requested_by,
+            "package.import",
+            &manifest.id,
+            "allow",
+            serde_json::json!({
+                "source": source_label,
+                "version": manifest.version.to_string(),
+                "replaced": existing_installed.is_some(),
+                "permission_delta": permission_delta,
+            }),
+        )
+        .await?;
+        let _ = self.reload_tx.send(ReloadNotification::PackageHotReloaded {
+            package_id: manifest.id.clone(),
+            kind: manifest.kind,
+            version_snapshot_id: String::new(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+        Ok(PackageImportOutcome::Installed {
+            package_id: manifest.id,
+            version: manifest.version.to_string(),
+            kind: manifest.kind,
+            replaced: existing_installed.is_some(),
+            permission_delta: Box::new(permission_delta),
+            review,
         })
+    }
+
+    /// Reviews the installed package `package_id` again, as it is on disk now, and stores the
+    /// result. A pass makes it run (a skin can be chosen, a plugin loads); a fail stops it.
+    pub async fn review_installed_package(
+        &self,
+        package_id: &str,
+        requested_by: &str,
+    ) -> Result<PackageReview> {
+        validate_package_id(package_id)?;
+        let pkg = self
+            .overlay
+            .resolve_in_layer(PackageLayer::Installed, package_id)?
+            .ok_or_else(|| {
+                CoreError::InvalidOperation(format!(
+                    "`{package_id}` is not an installed package; only packages from a `.zip` or \
+                     Git are reviewed"
+                ))
+            })?;
+        let review = self
+            .review_dir(&pkg.path, &pkg.manifest, requested_by, "installed copy")
+            .await?;
+        let _ = self.reload_tx.send(ReloadNotification::PackageHotReloaded {
+            package_id: pkg.id,
+            kind: pkg.manifest.kind,
+            version_snapshot_id: String::new(),
+            elapsed_ms: 0,
+        });
+        Ok(review)
+    }
+
+    /// Runs the security review of the package in `dir`, stores it under the hash of the
+    /// tree, and writes a `package.review` audit row. A review that cannot run is a fail.
+    async fn review_dir(
+        &self,
+        dir: &Path,
+        manifest: &bs_plugins::ExtensionManifest,
+        requested_by: &str,
+        source_label: &str,
+    ) -> Result<PackageReview> {
+        let content_sha256 = compute_dir_tree_hash(dir)?;
+        let reviewer = self
+            .reviewer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let review = match (PackageReviewRequest::from_dir(dir, manifest), reviewer) {
+            (Err(reason), _) => PackageReview::failed(reason, "none"),
+            (Ok(_), None) => PackageReview::failed(
+                "No security reviewer is set up on this node, so external packages cannot be \
+                 reviewed.",
+                "none",
+            ),
+            (Ok(request), Some(reviewer)) => match reviewer.review(&request).await {
+                Ok(review) => review,
+                Err(reason) => PackageReview::failed(
+                    format!("The security review could not run: {reason}"),
+                    "none",
+                ),
+            },
+        };
+        self.reviews
+            .record(&manifest.id, &content_sha256, &review)
+            .await?;
+        self.audit(
+            requested_by,
+            "package.review",
+            &manifest.id,
+            if review.passed() { "allow" } else { "deny" },
+            serde_json::json!({
+                "source": source_label,
+                "content_sha256": content_sha256,
+                "model": review.model,
+                "verdict": review.verdict.as_str(),
+                "summary": review.summary,
+                "findings": review.findings.len(),
+            }),
+        )
+        .await?;
+        Ok(review)
+    }
+
+    async fn audit(
+        &self,
+        actor: &str,
+        action_kind: &str,
+        target: &str,
+        decision: &str,
+        details: serde_json::Value,
+    ) -> Result<()> {
+        self.db
+            .audit()
+            .insert_audit_log(&NewAuditLog {
+                timestamp_ms: Utc::now().timestamp_millis(),
+                actor: actor.to_owned(),
+                action_kind: action_kind.to_owned(),
+                target: target.to_owned(),
+                decision: decision.to_owned(),
+                details,
+            })
+            .await?;
+        Ok(())
     }
 
     /// Deterministic Core-only resolution (`Approve` or `Reject`) invoked exclusively by
@@ -652,11 +760,7 @@ impl ApprovalGate {
                     .insert_audit_log(&NewAuditLog {
                         timestamp_ms: now_ms,
                         actor: approved_by.to_owned(),
-                        action_kind: match staged_pkg.apply {
-                            StagedApply::LocalOverride => "approval_gate.approve",
-                            StagedApply::InstallImport => "approval_gate.approve_import",
-                        }
-                        .to_owned(),
+                        action_kind: "approval_gate.approve".to_owned(),
                         target: pkg_id.clone(),
                         decision: "allow".to_owned(),
                         details: serde_json::json!({
@@ -720,33 +824,24 @@ impl ApprovalGate {
         }
     }
 
-    /// Swaps the staged files into their layer. Returns the snapshot taken first (local
-    /// overrides only) and the path the package now lives at.
+    /// Swaps the staged files into `packages/local/<id>/`. Returns the snapshot taken first
+    /// and the path the package now lives at.
     async fn apply_staged(
         &self,
         staged_pkg: &StagedChangePackage,
     ) -> Result<(Option<String>, PathBuf)> {
         let pkg_id = &staged_pkg.target_package_id;
-        match staged_pkg.apply {
-            StagedApply::LocalOverride => {
-                let local_target = self.overlay.local_dir.join(pkg_id);
+        let local_target = self.overlay.local_dir.join(pkg_id);
 
-                // Ensure `packages/local/<id>/` holds the pre-change baseline before snapshotting.
-                if staged_pkg.base_layer != PackageLayer::Local && !local_target.exists() {
-                    self.overlay.fork_to_local(pkg_id)?;
-                }
-                let snapshot = self.snapshots.create_snapshot(pkg_id).await?;
-
-                // Atomically swap staged files into `packages/local/<id>/`.
-                swap_dir_into(&staged_pkg.content_dir, &self.overlay.local_dir, pkg_id)?;
-                Ok((Some(snapshot.snapshot_id), local_target))
-            }
-            StagedApply::InstallImport => {
-                let installed_target = self.overlay.installed_dir.join(pkg_id);
-                swap_dir_into(&staged_pkg.content_dir, &self.overlay.installed_dir, pkg_id)?;
-                Ok((None, installed_target))
-            }
+        // Ensure `packages/local/<id>/` holds the pre-change baseline before snapshotting.
+        if staged_pkg.base_layer != PackageLayer::Local && !local_target.exists() {
+            self.overlay.fork_to_local(pkg_id)?;
         }
+        let snapshot = self.snapshots.create_snapshot(pkg_id).await?;
+
+        // Atomically swap staged files into `packages/local/<id>/`.
+        swap_dir_into(&staged_pkg.content_dir, &self.overlay.local_dir, pkg_id)?;
+        Ok((Some(snapshot.snapshot_id), local_target))
     }
 }
 
@@ -905,6 +1000,7 @@ fn compute_unified_dir_diff(old_dir: &Path, new_dir: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::package_review::FixedReviewer;
     use anyhow::Result;
     use bs_proto::{NodeId, WorldDelta};
     use tempfile::TempDir;
@@ -1165,121 +1261,173 @@ net = ["api.example.com", "docs.rs"]
         Ok(())
     }
 
+    fn zip_of(dir: &Path) -> Result<Vec<u8>> {
+        Ok(bs_plugins::zip_dir_to_bytes(dir)?)
+    }
+
     #[tokio::test]
-    async fn package_import_is_queued_and_installs_only_after_approval() -> Result<()> {
+    async fn package_import_installs_only_after_a_passing_security_review() -> Result<()> {
         let tmp = TempDir::new()?;
         let db = StorageDb::open_and_migrate(tmp.path().join("state.db")).await?;
         let hub = Arc::new(WorldHub::with_local_node_id(NodeId::new("node_local")));
         let overlay = setup_bundled_plugin(tmp.path(), "sample-plugin")?;
         let gate = ApprovalGate::new(db.clone(), Arc::clone(&hub), overlay.clone());
-        let mut world_rx = hub.subscribe();
+        let mut reloads = gate.subscribe_reloads();
 
-        // Garbage bytes -> ValidationFailed, nothing queued.
+        // Garbage bytes -> ValidationFailed, no review.
         let garbage = gate
-            .submit_package_import(b"not a zip", "garbage.zip", "main-skin")
+            .import_package_zip(b"not a zip", "garbage.zip", "skin:main")
             .await?;
         assert!(matches!(
             garbage,
-            ChangeSubmissionOutcome::ValidationFailed { .. }
+            PackageImportOutcome::ValidationFailed { .. }
         ));
 
         // Reserved `bundled.` namespace -> ValidationFailed.
         let src = tmp.path().join("src-reserved");
         write_skin_pkg(&src, "bundled.skin-classic-dashboard", "<html>fake</html>")?;
-        let reserved = gate
-            .submit_package_import(
-                &bs_plugins::zip_dir_to_bytes(&src)?,
-                "fake.zip",
-                "main-skin",
-            )
-            .await?;
-        match reserved {
-            ChangeSubmissionOutcome::ValidationFailed { errors } => {
+        match gate
+            .import_package_zip(&zip_of(&src)?, "fake.zip", "skin:main")
+            .await?
+        {
+            PackageImportOutcome::ValidationFailed { errors } => {
                 assert!(errors[0].contains("reserved"), "{errors:?}");
             }
             other => anyhow::bail!("expected ValidationFailed, got {other:?}"),
         }
-        assert!(db.packages().list_change_requests(None).await?.is_empty());
 
-        // Valid skin -> queued; installed/ untouched until approval.
         let src = tmp.path().join("src-skin");
         write_skin_pkg(&src, "acme.neon-skin", "<html>neon</html>")?;
-        let queued = gate
-            .submit_package_import(
-                &bs_plugins::zip_dir_to_bytes(&src)?,
-                "neon.zip",
-                "main-skin",
-            )
-            .await?;
-        let (req_id, delta, diff_text) = match queued {
-            ChangeSubmissionOutcome::QueuedForApproval {
-                req_id,
-                permission_delta,
-                diff_text,
-            } => (req_id, permission_delta, diff_text),
-            other => anyhow::bail!("expected QueuedForApproval, got {other:?}"),
-        };
-        assert_eq!(delta.added_net, vec!["cdn.example.com"]);
-        assert!(diff_text.contains("+<html>neon</html>"));
-        assert!(!overlay.installed_dir.join("acme.neon-skin").exists());
-        let rec = db
-            .packages()
-            .get_change_request(&req_id)
-            .await?
-            .expect("change request persisted");
-        assert_eq!(rec.status, ChangeRequestStatus::Pending);
-        assert!(rec.rationale.starts_with(PACKAGE_IMPORT_RATIONALE_PREFIX));
-        let mut saw_requested = false;
-        while let Ok(d) = world_rx.try_recv() {
-            if matches!(d, WorldDelta::ApprovalRequested { ref change_req_id, .. } if *change_req_id == req_id)
-            {
-                saw_requested = true;
+        let installed = overlay.installed_dir.join("acme.neon-skin");
+
+        // No reviewer, a failed review, an unreadable answer: nothing is installed.
+        for reviewer in [
+            None,
+            Some(FixedReviewer::fail("reads document.cookie")),
+            Some(FixedReviewer::answer("Sure, looks fine to me.")),
+            Some(FixedReviewer::error("the provider timed out")),
+        ] {
+            if let Some(reviewer) = reviewer {
+                gate.set_reviewer(Arc::new(reviewer));
             }
+            match gate
+                .import_package_zip(&zip_of(&src)?, "neon.zip", "skin:main")
+                .await?
+            {
+                PackageImportOutcome::ReviewFailed { package_id, review } => {
+                    assert_eq!(package_id, "acme.neon-skin");
+                    assert!(!review.passed());
+                    assert!(!review.summary.is_empty());
+                }
+                other => anyhow::bail!("expected ReviewFailed, got {other:?}"),
+            }
+            assert!(!installed.exists());
         }
-        assert!(saw_requested);
-
-        let res = gate
-            .resolve_change_request(
-                &req_id,
-                UserApprovalDecision::Approve { note: None },
-                "core-approval",
-            )
-            .await?;
-        assert!(res.approved);
-        assert_eq!(res.snapshot_id, None);
-        assert_eq!(
-            fs::read_to_string(overlay.installed_dir.join("acme.neon-skin/index.html"))?,
-            "<html>neon</html>"
-        );
-        assert!(!overlay.local_dir.join("acme.neon-skin").exists());
-        let audit = db
+        let denied = db
             .audit()
-            .list_audit_logs(None, Some("approval_gate.approve_import"))
+            .list_audit_logs(None, Some("package.review"))
             .await?;
-        assert_eq!(audit.len(), 1);
+        assert_eq!(denied.len(), 4);
+        assert!(denied.iter().all(|row| row.decision == "deny"));
 
-        // Re-import rejected -> installed copy unchanged.
-        write_skin_pkg(&src, "acme.neon-skin", "<html>neon v2</html>")?;
-        let again = gate
-            .submit_package_import(
-                &bs_plugins::zip_dir_to_bytes(&src)?,
-                "neon.zip",
-                "main-skin",
-            )
+        // A pass installs it, records the review and reloads.
+        gate.set_reviewer(Arc::new(FixedReviewer::pass()));
+        let outcome = gate
+            .import_package_zip(&zip_of(&src)?, "neon.zip", "skin:main")
             .await?;
-        let ChangeSubmissionOutcome::QueuedForApproval { req_id: req2, .. } = again else {
-            anyhow::bail!("expected QueuedForApproval for re-import");
+        let PackageImportOutcome::Installed {
+            permission_delta,
+            review,
+            replaced,
+            ..
+        } = outcome
+        else {
+            anyhow::bail!("expected Installed, got {outcome:?}");
         };
-        gate.resolve_change_request(
-            &req2,
-            UserApprovalDecision::Reject { note: None },
-            "core-approval",
-        )
-        .await?;
+        assert!(review.passed());
+        assert!(!replaced);
+        assert_eq!(permission_delta.added_net, vec!["cdn.example.com"]);
         assert_eq!(
-            fs::read_to_string(overlay.installed_dir.join("acme.neon-skin/index.html"))?,
+            fs::read_to_string(installed.join("index.html"))?,
             "<html>neon</html>"
         );
+        assert!(matches!(
+            reloads.try_recv()?,
+            ReloadNotification::PackageHotReloaded { ref package_id, .. } if package_id == "acme.neon-skin"
+        ));
+        let pkg = overlay
+            .resolve_in_layer(PackageLayer::Installed, "acme.neon-skin")?
+            .ok_or_else(|| anyhow::anyhow!("installed skin missing"))?;
+        let reviews = gate.package_reviews();
+        assert!(reviews.allows(&pkg));
+        assert_eq!(
+            db.audit()
+                .list_audit_logs(None, Some("package.import"))
+                .await?
+                .len(),
+            1
+        );
+
+        // A new store sees the stored review after `load`.
+        let fresh = PackageReviews::new(db.clone());
+        assert!(!fresh.allows(&pkg));
+        fresh.load().await?;
+        assert!(fresh.allows(&pkg));
+
+        // Files changed on disk no longer match the review: the package stops running until a
+        // new review passes.
+        fs::write(installed.join("index.html"), "<html>changed</html>")?;
+        assert!(!reviews.allows(&pkg));
+        gate.set_reviewer(Arc::new(FixedReviewer::fail("changed after review")));
+        assert!(!gate
+            .review_installed_package("acme.neon-skin", "core")
+            .await?
+            .passed());
+        assert!(!reviews.allows(&pkg));
+        gate.set_reviewer(Arc::new(FixedReviewer::pass()));
+        assert!(gate
+            .review_installed_package("acme.neon-skin", "core")
+            .await?
+            .passed());
+        assert!(reviews.allows(&pkg));
+        assert!(gate
+            .review_installed_package("sample-plugin", "core")
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_change_request_for_a_skin_is_refused() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(tmp.path().join("state.db")).await?;
+        let hub = Arc::new(WorldHub::with_local_node_id(NodeId::new("node_local")));
+        let overlay = setup_bundled_plugin(tmp.path(), "sample-plugin")?;
+        write_skin_pkg(
+            &overlay.bundled_dir.join("bundled.skin-x"),
+            "bundled.skin-x",
+            "<html>x</html>",
+        )?;
+        let gate = ApprovalGate::new(db.clone(), Arc::clone(&hub), overlay.clone());
+        let outcome = gate
+            .submit_change_request(
+                None,
+                None,
+                "bundled.skin-x",
+                &[ProposedFileChange {
+                    rel_path: "index.html".to_owned(),
+                    new_content: Some("<html>y</html>".to_owned()),
+                }],
+                "restyle",
+            )
+            .await?;
+        match outcome {
+            ChangeSubmissionOutcome::ValidationFailed { errors } => {
+                assert_eq!(errors, vec![SKIN_CHANGE_REFUSED.to_owned()]);
+            }
+            other => anyhow::bail!("expected ValidationFailed, got {other:?}"),
+        }
+        assert!(db.packages().list_change_requests(None).await?.is_empty());
         Ok(())
     }
 
@@ -1335,12 +1483,13 @@ net = ["api.example.com", "docs.rs"]
     }
 
     #[tokio::test]
-    async fn git_import_at_a_tag_is_queued_and_installs_only_after_approval() -> Result<()> {
+    async fn git_import_at_a_tag_installs_after_a_passing_review() -> Result<()> {
         let tmp = TempDir::new()?;
         let db = StorageDb::open_and_migrate(tmp.path().join("state.db")).await?;
         let hub = Arc::new(WorldHub::with_local_node_id(NodeId::new("node_local")));
         let overlay = setup_bundled_plugin(tmp.path(), "sample-plugin")?;
         let gate = ApprovalGate::new(db.clone(), Arc::clone(&hub), overlay.clone());
+        gate.set_reviewer(Arc::new(FixedReviewer::pass()));
         let bare = bare_repo_with_tag(tmp.path())?;
         let url = bare.to_string_lossy().into_owned();
 
@@ -1350,46 +1499,27 @@ net = ["api.example.com", "docs.rs"]
             ("--upload-pack=evil", "v1.0.0"),
             (url.as_str(), "--output=/tmp/x"),
         ] {
-            let outcome = gate.submit_git_import(bad_url, bad_ref, "core").await?;
+            let outcome = gate.import_package_git(bad_url, bad_ref, "core").await?;
             assert!(
-                matches!(outcome, ChangeSubmissionOutcome::ValidationFailed { .. }),
+                matches!(outcome, PackageImportOutcome::ValidationFailed { .. }),
                 "{bad_url} {bad_ref}: {outcome:?}"
             );
         }
         // A ref that does not exist fails cleanly.
-        let missing = gate.submit_git_import(&url, "v9.9.9", "core").await?;
+        let missing = gate.import_package_git(&url, "v9.9.9", "core").await?;
         assert!(matches!(
             missing,
-            ChangeSubmissionOutcome::ValidationFailed { .. }
+            PackageImportOutcome::ValidationFailed { .. }
         ));
-        assert!(db.packages().list_change_requests(None).await?.is_empty());
 
-        let queued = gate.submit_git_import(&url, "v1.0.0", "core").await?;
-        let ChangeSubmissionOutcome::QueuedForApproval {
-            req_id,
-            permission_delta,
-            diff_text,
-        } = queued
+        let outcome = gate.import_package_git(&url, "v1.0.0", "core").await?;
+        let PackageImportOutcome::Installed {
+            permission_delta, ..
+        } = outcome
         else {
-            anyhow::bail!("expected QueuedForApproval, got {queued:?}");
+            anyhow::bail!("expected Installed, got {outcome:?}");
         };
         assert_eq!(permission_delta.added_net, vec!["cdn.example.com"]);
-        assert!(diff_text.contains("+<html>v1</html>"), "{diff_text}");
-        assert!(!diff_text.contains("v2"));
-        let rec = db
-            .packages()
-            .get_change_request(&req_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("change request missing"))?;
-        assert!(rec.rationale.contains("@ v1.0.0"), "{}", rec.rationale);
-        assert!(!overlay.installed_dir.join("acme.git-skin").exists());
-
-        gate.resolve_change_request(
-            &req_id,
-            UserApprovalDecision::Approve { note: None },
-            "core-approval",
-        )
-        .await?;
         let installed = overlay.installed_dir.join("acme.git-skin");
         assert_eq!(
             fs::read_to_string(installed.join("index.html"))?,
@@ -1399,6 +1529,13 @@ net = ["api.example.com", "docs.rs"]
         // No hook ran anywhere.
         assert!(!installed.join("HOOK_RAN").exists());
         assert!(!tmp.path().join("work/HOOK_RAN").exists());
+        let review_rows = db
+            .audit()
+            .list_audit_logs(None, Some("package.review"))
+            .await?;
+        assert!(review_rows[0].details["source"]
+            .as_str()
+            .is_some_and(|s| s.contains("@ v1.0.0")));
         Ok(())
     }
 
@@ -1425,19 +1562,14 @@ net = ["api.example.com", "docs.rs"]
         );
         let other_db = StorageDb::open_and_migrate(other.join("state.db")).await?;
         let other_gate = ApprovalGate::new(other_db, Arc::clone(&hub), other_overlay.clone());
-        let queued = other_gate
-            .submit_package_import(&fs::read(&archive)?, "sample-plugin.zip", "core")
+        other_gate.set_reviewer(Arc::new(FixedReviewer::pass()));
+        let outcome = other_gate
+            .import_package_zip(&fs::read(&archive)?, "sample-plugin.zip", "core")
             .await?;
-        let ChangeSubmissionOutcome::QueuedForApproval { req_id, .. } = queued else {
-            anyhow::bail!("expected QueuedForApproval, got {queued:?}");
-        };
-        other_gate
-            .resolve_change_request(
-                &req_id,
-                UserApprovalDecision::Approve { note: None },
-                "core-approval",
-            )
-            .await?;
+        anyhow::ensure!(
+            matches!(outcome, PackageImportOutcome::Installed { .. }),
+            "expected Installed, got {outcome:?}"
+        );
         let imported = other_overlay
             .resolve("sample-plugin")?
             .ok_or_else(|| anyhow::anyhow!("imported plugin missing"))?;

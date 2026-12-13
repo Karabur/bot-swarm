@@ -94,7 +94,7 @@ pub struct CatalogSpec {
 pub enum CatalogPrincipal {
     /// The user, through Bot Swarm's own UI or a paired admin device: lists every catalog.
     User,
-    /// Code that is not the user (a third-party skin, an unknown window): only catalogs open
+    /// Code that is not the user (a window outside Bot Swarm's own UI): only catalogs open
     /// to every agent (`*`) and built-in catalogs.
     Untrusted,
     /// A launch that runs for this Bot and Project: `permissions.agents` must allow them.
@@ -692,7 +692,7 @@ mod tests {
             reg.list_catalog_items("custom_checks", &user).await?.len(),
             1
         );
-        // `permissions.agents` (review-3 P8): only `bot_main` may launch; a third-party skin
+        // `permissions.agents` (review-3 P8): only `bot_main` may launch; an untrusted window
         // neither sees the catalog nor runs its code.
         let main = CatalogPrincipal::Agent {
             bot_id: Some("bot_main".to_owned()),

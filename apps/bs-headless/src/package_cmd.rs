@@ -28,8 +28,9 @@ pub enum PackageCommand {
         /// Output file (must end in `.zip`).
         out: PathBuf,
     },
-    /// Fetch a package from a Git repository at a tag, branch or commit and queue it for
-    /// approval. Approve it from a paired device; nothing is installed before that.
+    /// Fetch a package from a Git repository at a tag, branch or commit, run the Core
+    /// security review, and install it when the review passes. A failed review installs
+    /// nothing and prints the findings.
     ImportGit {
         /// Repository: https://, ssh://, git://, file://, user@host:path, or an absolute path
         /// (plain http:// is refused).
@@ -38,6 +39,9 @@ pub enum PackageCommand {
         #[arg(long = "ref", default_value = "main")]
         git_ref: String,
     },
+    /// Run the security review of an installed package again. A pass lets it run; a fail
+    /// stops it.
+    Review { package_id: String },
     /// Show the logic plugins of the running daemon and their tools.
     Plugins {
         /// Print as JSON.
@@ -56,25 +60,49 @@ pub async fn run_package_command(home: &Path, command: PackageCommand) -> Result
         }
         PackageCommand::ImportGit { url, git_ref } => {
             match admin(home, &AdminRequest::PackageImportGit { url, git_ref }).await? {
-                AdminResponse::PackageImportQueued {
-                    req_id,
-                    package_id,
-                    permission_delta,
-                } => {
-                    println!(
-                        "Package `{package_id}` waits for approval ({req_id}). Approve it from a \
-                         paired device."
-                    );
-                    if permission_delta.has_additions() {
+                AdminResponse::PackageImport { outcome } => match outcome {
+                    bs_core::PackageImportOutcome::Installed {
+                        package_id,
+                        version,
+                        permission_delta,
+                        review,
+                        ..
+                    } => {
                         println!(
-                            "It asks for new permissions: {}",
-                            serde_json::to_string(&permission_delta)?
+                            "Installed `{package_id}` v{version}. Security review passed: {}",
+                            review.summary
                         );
+                        if permission_delta.has_additions() {
+                            println!(
+                                "It asks for new permissions: {}",
+                                serde_json::to_string(&permission_delta)?
+                            );
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-                AdminResponse::PackageImportRejected { errors } => {
-                    bail!("the package was not queued:\n{}", errors.join("\n"))
+                    bs_core::PackageImportOutcome::ReviewFailed { package_id, review } => {
+                        bail!(
+                            "`{package_id}` was not installed: the security review failed.\n{}",
+                            review_text(&review)
+                        )
+                    }
+                    bs_core::PackageImportOutcome::ValidationFailed { errors } => {
+                        bail!("the package was not installed:\n{}", errors.join("\n"))
+                    }
+                },
+                AdminResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected admin response: {other:?}"),
+            }
+        }
+        PackageCommand::Review { package_id } => {
+            match admin(home, &AdminRequest::PackageReview { package_id }).await? {
+                AdminResponse::PackageReview { review } => {
+                    println!("{}", review_text(&review));
+                    if review.passed() {
+                        Ok(())
+                    } else {
+                        bail!("the security review failed; the package does not run")
+                    }
                 }
                 AdminResponse::Error { message } => bail!("{message}"),
                 other => bail!("unexpected admin response: {other:?}"),
@@ -160,6 +188,23 @@ pub fn export_package(home: &Path, package_id: &str, out: &Path) -> Result<Strin
         pkg.manifest.version,
         out.display()
     ))
+}
+
+/// A review as lines for the terminal: verdict, summary, findings.
+fn review_text(review: &bs_core::PackageReview) -> String {
+    let mut out = format!(
+        "Verdict: {} ({})\n{}",
+        review.verdict.as_str(),
+        review.model,
+        review.summary
+    );
+    for finding in &review.findings {
+        out.push_str(&format!(
+            "\n- [{}] {}: {}",
+            finding.severity, finding.file, finding.issue
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

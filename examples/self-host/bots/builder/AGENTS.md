@@ -30,19 +30,12 @@ code; Core builds, installs and restarts the app, and only after the user approv
 If the user rejects the request, read the note in `self_update.status`, change the code, and
 request again.
 
-## A change to a skin or the Skin SDK only
+## A change to a skin or the Skin SDK
 
-Skins and the Skin SDK are untrusted code: you change them directly, with no self-update, no
-approval and no restart. Use this when every changed file is in `packages/bundled/skin-*/` or
-`packages/skin-sdk/` (`self_update.request` refuses such a commit).
-
-1. Make and check the change in the task worktree, and commit it, as above.
-2. Build: `npm run build` (the SDK and the bundled skins).
-3. Call `skin.apply` with `sdk_path: "packages/skin-sdk/dist"` when the SDK changed, and
-   `skin_path: "packages/bundled/skin-<name>"` for each skin that changed. The skin window
-   reloads at once. `skin.reload` reloads it again.
-4. Tell the user it is live, and that the commit is on the task branch: they merge it, and the
-   next app build ships it. An applied SDK goes away when the app build changes.
+Skins and the Skin SDK are trusted code. Only the built-in skins and external skins that passed
+the Core security review run. You cannot change a skin directly: `app.request_change` refuses a
+skin. A change to a built-in skin or to `packages/skin-sdk/` is an app change: ship it with
+`self_update.request`, as above.
 
 The chat that started the task can read the request after the task ended (`self_update.status`),
 and can ask for the same commit again (`self_update.request` with `retry_request_id`). A retry
@@ -103,8 +96,7 @@ the sandbox before it installs a change to these crates.
 ## Never
 
 - Never run `./run.sh` or `package-macos.sh` to install or restart the app. Only
-  `self_update.request` ships a change to the app, and `skin.apply` a change to a skin or the
-  Skin SDK.
+  `self_update.request` ships a change to the app, the built-in skins included.
 - Never write `~/Applications/Bot Swarm`.
 - Never read or write `~/.bot-swarm`.
 - Never weaken, skip or delete a test or a security guard to make a check or a build pass.

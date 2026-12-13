@@ -4,15 +4,16 @@
 //! All tests run headlessly in `TempDir`; no OS windows or real `~/.bot-swarm`.
 
 use anyhow::Result;
+use bs_core::FixedReviewer;
 use bs_desktop::approval_inbox::{pending_approvals, SlotSubject};
 use bs_desktop::ipc_commands::{
-    approval_list_pending_impl, approval_resolve_impl, audit_log_query_impl, bot_save_workspace_as,
-    catalog_list_impl, classify_ipc_caller, config_trust_list_pending_impl,
-    config_trust_resolve_impl, desktop_workflow_dirs, package_export_zip_as,
-    package_graduate_override_as, package_import_git_as, package_import_zip_as,
-    package_rollback_as, plugin_save_settings_as, project_save_manifest_as,
-    require_main_skin_window, require_window_label, skin_activate_impl, skin_list_available_impl,
-    AuditLogQueryInput, ConfigTrustDecisionInput, ConfigTrustKind, IpcCaller, PackageImportOutcome,
+    approval_list_pending_impl, audit_log_query_impl, bot_save_workspace_as, catalog_list_impl,
+    classify_ipc_caller, config_trust_list_pending_impl, config_trust_resolve_impl,
+    desktop_workflow_dirs, package_export_zip_as, package_graduate_override_as,
+    package_import_git_as, package_import_zip_as, package_review_as, package_rollback_as,
+    plugin_save_settings_as, project_save_manifest_as, require_main_skin_window,
+    require_window_label, skin_activate_impl, skin_list_available_impl, AuditLogQueryInput,
+    ConfigTrustDecisionInput, ConfigTrustKind, IpcCaller, PackageImportOutcome,
     PackageImportSource, WORKFLOWS_CATALOG_ID,
 };
 use bs_desktop::state::{AckTestExecutor, DesktopHostState, DEFAULT_SKIN_ID};
@@ -64,6 +65,14 @@ async fn new_state(tmp: &TempDir) -> Result<(DesktopHostState, AppPaths)> {
         Arc::new(MockBiometricVerifier::allow()),
     )
     .await?;
+    // No test calls a real LLM: the security review answers from a fixed verdict.
+    state
+        .approval_gate
+        .set_reviewer(Arc::new(FixedReviewer::pass()));
+    state
+        .approval_gate
+        .review_installed_package("acme.neon", "test")
+        .await?;
     Ok((state, paths))
 }
 
@@ -91,9 +100,17 @@ fn bot_manifest_with_timer(name: &str) -> BotManifest {
     }
 }
 
+/// A reviewed installed skin: trusted like the bundled one.
 fn third_party() -> IpcCaller {
     IpcCaller::Skin {
         skin_id: "acme.neon".to_owned(),
+    }
+}
+
+/// A window that is not part of Bot Swarm's own UI: its saves wait for the user.
+fn unknown_window() -> IpcCaller {
+    IpcCaller::UnknownWindow {
+        label: "popup".to_owned(),
     }
 }
 
@@ -126,7 +143,7 @@ fn window_controls_are_limited_to_the_main_skin_window() {
 }
 
 #[tokio::test]
-async fn caller_classification_uses_window_label_and_every_skin_is_untrusted() -> Result<()> {
+async fn caller_classification_uses_window_label_and_the_active_skin_is_trusted() -> Result<()> {
     let tmp = TempDir::new()?;
     let (state, paths) = new_state(&tmp).await?;
 
@@ -136,13 +153,13 @@ async fn caller_classification_uses_window_label_and_every_skin_is_untrusted() -
         assert!(caller.may_auto_trust_config());
         assert!(caller.may_manage_installed_packages());
     }
-    assert!(matches!(
-        classify_ipc_caller(&state, "some-popup"),
-        IpcCaller::UnknownWindow { .. }
-    ));
+    let unknown = classify_ipc_caller(&state, "some-popup");
+    assert!(matches!(unknown, IpcCaller::UnknownWindow { .. }));
+    assert!(!unknown.may_auto_trust_config());
+    assert!(!unknown.may_install_packages_directly());
+    assert!(!unknown.may_manage_installed_packages());
 
-    // The bundled default skin, a local override of it (what `skin.apply` writes), and a
-    // third-party skin are all the same untrusted caller: a Bot may change any of them.
+    // The bundled skin and a reviewed installed skin are trusted code.
     let bundled = classify_ipc_caller(&state, "main-skin");
     assert_eq!(
         bundled,
@@ -150,32 +167,57 @@ async fn caller_classification_uses_window_label_and_every_skin_is_untrusted() -
             skin_id: DEFAULT_SKIN_ID.to_owned()
         }
     );
+    skin_activate_impl(&state, "acme.neon")?;
+    let third = classify_ipc_caller(&state, "main-skin");
+    assert_eq!(third, third_party());
+    for caller in [bundled, third] {
+        assert!(caller.may_auto_trust_config(), "{caller:?}");
+        assert!(caller.may_install_packages_directly(), "{caller:?}");
+        assert!(caller.may_manage_installed_packages(), "{caller:?}");
+    }
+
+    // A local override of a skin is ignored: the bundled files are served.
+    skin_activate_impl(&state, DEFAULT_SKIN_ID)?;
     write_skin(
         &paths.packages_local_dir().join(DEFAULT_SKIN_ID),
         DEFAULT_SKIN_ID,
         "<html>classic (local)</html>",
     )?;
-    let local = classify_ipc_caller(&state, "main-skin");
-    skin_activate_impl(&state, "acme.neon")?;
-    let third = classify_ipc_caller(&state, "main-skin");
     assert_eq!(
-        third,
-        IpcCaller::Skin {
-            skin_id: "acme.neon".to_owned()
-        }
+        state.active_skin_dir(),
+        paths.packages_bundled_dir().join(DEFAULT_SKIN_ID)
     );
-    for caller in [bundled, local, third] {
-        assert!(!caller.may_auto_trust_config(), "{caller:?}");
-        assert!(!caller.may_install_packages_directly(), "{caller:?}");
-        assert!(!caller.may_manage_installed_packages(), "{caller:?}");
-    }
+
+    // An installed skin without a passing review does not activate.
+    write_skin(
+        &paths.packages_installed_dir().join("acme.raw"),
+        "acme.raw",
+        "<html>raw</html>",
+    )?;
+    let err = skin_activate_impl(&state, "acme.raw").expect_err("unreviewed skin");
+    assert!(err.to_string().contains("security review"), "{err}");
+    let raw = skin_list_available_impl(&state)?
+        .into_iter()
+        .find(|s| s.id == "acme.raw")
+        .expect("raw listed");
+    assert!(!raw.trusted);
+    // Files changed after the review: the skin falls back to the bundled default.
+    skin_activate_impl(&state, "acme.neon")?;
+    fs::write(
+        paths.packages_installed_dir().join("acme.neon/index.html"),
+        "<html>changed</html>",
+    )?;
+    assert_eq!(
+        state.active_skin_dir(),
+        paths.packages_bundled_dir().join(DEFAULT_SKIN_ID)
+    );
     Ok(())
 }
 
-/// review-3 U13: the picker and tray see each skin's layer and permissions, and a config save
-/// from a skin says why it waits.
+/// review-3 U13: the picker and tray see each skin's layer and permissions; a config save
+/// from the skin is trusted.
 #[tokio::test]
-async fn skin_layer_and_permissions_are_visible_and_skin_config_saves_wait() -> Result<()> {
+async fn skin_layer_and_permissions_are_visible_and_skin_config_saves_are_trusted() -> Result<()> {
     let tmp = TempDir::new()?;
     let (state, paths) = new_state(&tmp).await?;
     let neon = paths.packages_installed_dir().join("acme.neon");
@@ -201,7 +243,7 @@ async fn skin_layer_and_permissions_are_visible_and_skin_config_saves_wait() -> 
         "Neon — installed, asks for net"
     );
 
-    // Even the bundled skin's config saves wait for the user.
+    // The skin is Bot Swarm's own UI: its config saves are trusted at once.
     let resp = bot_save_workspace_as(
         &state,
         &classify_ipc_caller(&state, "main-skin"),
@@ -212,13 +254,10 @@ async fn skin_layer_and_permissions_are_visible_and_skin_config_saves_wait() -> 
         "# Agents".to_owned(),
     )
     .await?;
-    assert!(resp.pending_config_trust);
-    assert!(resp
-        .pending_reason
-        .as_deref()
-        .is_some_and(|r| r.contains("untrusted code")));
+    assert!(!resp.pending_config_trust);
+    assert!(resp.pending_reason.is_none());
     let bot_toml = PathBuf::from(&resp.workspace_path).join("bot.toml");
-    assert!(!ConfigTrustVerifier::verify_file(&state.db, &bot_toml)
+    assert!(ConfigTrustVerifier::verify_file(&state.db, &bot_toml)
         .await?
         .is_trusted());
     let rec = state
@@ -227,12 +266,35 @@ async fn skin_layer_and_permissions_are_visible_and_skin_config_saves_wait() -> 
         .get_bot(None, &BotId::new("bot_helper"))
         .await?
         .expect("bot record");
-    assert_eq!(rec.trust_status, StoredTrustStatus::PendingConfigTrust);
+    assert_eq!(rec.trust_status, StoredTrustStatus::Trusted);
+
+    // A file changed outside Bot Swarm is not approved by a save from the skin.
+    let mut text = fs::read_to_string(&bot_toml)?;
+    text.push_str("\n# edited by hand\n");
+    fs::write(&bot_toml, text)?;
+    let err = bot_save_workspace_as(
+        &state,
+        &classify_ipc_caller(&state, "main-skin"),
+        "bot_helper".to_owned(),
+        None,
+        bot_manifest_with_timer("Helper"),
+        "# Soul".to_owned(),
+        "# Agents".to_owned(),
+    )
+    .await
+    .expect_err("outside edit must wait for approval");
+    assert!(
+        err.to_string().contains("changed outside Bot Swarm"),
+        "{err}"
+    );
+    assert!(!ConfigTrustVerifier::verify_file(&state.db, &bot_toml)
+        .await?
+        .is_trusted());
     Ok(())
 }
 
 #[tokio::test]
-async fn third_party_bot_save_stays_pending_until_core_approval_confirms_exact_content(
+async fn unknown_window_bot_save_stays_pending_until_core_approval_confirms_exact_content(
 ) -> Result<()> {
     let tmp = TempDir::new()?;
     let (state, _paths) = new_state(&tmp).await?;
@@ -255,10 +317,10 @@ async fn third_party_bot_save_stays_pending_until_core_approval_confirms_exact_c
         .await?
         .is_trusted());
 
-    // Third-party skin edit: written to disk, but untrusted and not activated.
+    // An unknown window's edit: written to disk, but untrusted and not activated.
     let resp = bot_save_workspace_as(
         &state,
-        &third_party(),
+        &unknown_window(),
         "bot_main".to_owned(),
         None,
         bot_manifest_with_timer("Main"),
@@ -370,10 +432,10 @@ async fn third_party_bot_save_stays_pending_until_core_approval_confirms_exact_c
         .await?
         .is_empty());
 
-    // Re-saving identical, already-trusted content from a third-party skin stays trusted.
+    // Re-saving identical, already-trusted content from an unknown window stays trusted.
     let same = bot_save_workspace_as(
         &state,
-        &third_party(),
+        &unknown_window(),
         "bot_helper".to_owned(),
         None,
         bot_manifest_with_timer("Helper"),
@@ -386,13 +448,13 @@ async fn third_party_bot_save_stays_pending_until_core_approval_confirms_exact_c
 }
 
 #[tokio::test]
-async fn third_party_project_save_stays_pending_until_approved() -> Result<()> {
+async fn unknown_window_project_save_stays_pending_until_approved() -> Result<()> {
     let tmp = TempDir::new()?;
     let (state, _paths) = new_state(&tmp).await?;
 
     let resp = project_save_manifest_as(
         &state,
-        &third_party(),
+        &unknown_window(),
         None,
         ProjectManifest {
             icon: None,
@@ -456,66 +518,83 @@ async fn third_party_project_save_stays_pending_until_approved() -> Result<()> {
 }
 
 #[tokio::test]
-async fn skin_package_imports_become_change_requests_and_install_only_after_approval() -> Result<()>
-{
+async fn package_imports_install_only_after_a_passing_security_review() -> Result<()> {
     let tmp = TempDir::new()?;
     let (state, paths) = new_state(&tmp).await?;
     let src = tmp.path().join("src-pkg");
     write_skin(&src, "acme.retro", "<html>retro</html>")?;
     let zip_bytes = bs_plugins::zip_dir_to_bytes(&src)?;
     let target = paths.packages_installed_dir().join("acme.retro");
-
-    // No skin can install directly.
-    for caller in [classify_ipc_caller(&state, "main-skin"), third_party()] {
-        let outcome = package_import_zip_as(
-            &state,
-            &caller,
-            PackageImportSource::Bytes {
-                filename: "retro.zip".to_owned(),
-                bytes: zip_bytes.clone(),
-            },
-        )
-        .await?;
-        assert!(
-            matches!(outcome, PackageImportOutcome::QueuedForApproval { ref package_id, .. } if package_id == "acme.retro"),
-            "{outcome:?}"
-        );
-        assert!(!target.exists(), "nothing installed before approval");
-    }
-
-    let pending = approval_list_pending_impl(&state, "core-approval").await?;
-    assert_eq!(pending.len(), 2);
-    assert!(pending.iter().all(|p| p.target_package_id == "acme.retro"));
-
-    // A skin can't approve; core-approval can.
-    let req_id = pending[0].req_id.clone();
-    assert!(
-        approval_resolve_impl(&state, "main-skin", req_id.clone(), true, None)
+    let import = |caller: IpcCaller| {
+        let state = &state;
+        let bytes = zip_bytes.clone();
+        async move {
+            package_import_zip_as(
+                state,
+                &caller,
+                PackageImportSource::Bytes {
+                    filename: "retro.zip".to_owned(),
+                    bytes,
+                },
+            )
             .await
-            .is_err()
+        }
+    };
+
+    // A window outside Bot Swarm's own UI cannot import at all.
+    assert!(matches!(
+        import(unknown_window()).await,
+        Err(DesktopError::UntrustedWindowCaller { .. })
+    ));
+
+    // A failed review blocks the install, for every caller.
+    state
+        .approval_gate
+        .set_reviewer(Arc::new(FixedReviewer::fail("reads the vault")));
+    for caller in [classify_ipc_caller(&state, "main-skin"), IpcCaller::Core] {
+        let outcome = import(caller).await?;
+        match outcome {
+            PackageImportOutcome::ReviewFailed { ref review, .. } => {
+                assert_eq!(review.findings[0].issue, "reads the vault");
+            }
+            other => anyhow::bail!("expected ReviewFailed, got {other:?}"),
+        }
+        assert!(!target.exists(), "nothing installed after a failed review");
+    }
+    assert!(approval_list_pending_impl(&state, "core-approval")
+        .await?
+        .is_empty());
+
+    // A passing review installs it and marks it trusted.
+    state
+        .approval_gate
+        .set_reviewer(Arc::new(FixedReviewer::pass()));
+    let outcome = import(classify_ipc_caller(&state, "main-skin")).await?;
+    assert!(
+        matches!(outcome, PackageImportOutcome::Installed { ref package_id, .. } if package_id == "acme.retro"),
+        "{outcome:?}"
     );
-    let res = approval_resolve_impl(&state, "core-approval", req_id, true, None).await?;
-    assert!(res.approved);
     assert_eq!(
         fs::read_to_string(target.join("index.html"))?,
         "<html>retro</html>"
     );
+    let retro = skin_list_available_impl(&state)?
+        .into_iter()
+        .find(|s| s.id == "acme.retro")
+        .expect("retro listed");
+    assert!(retro.trusted);
+    skin_activate_impl(&state, "acme.retro")?;
 
-    // Core (non-JS) imports install directly; the reserved namespace is refused everywhere.
-    let core_src = tmp.path().join("core-pkg");
-    write_skin(&core_src, "acme.core", "<html>core</html>")?;
-    let installed = package_import_zip_as(
-        &state,
-        &IpcCaller::Core,
-        PackageImportSource::Bytes {
-            filename: "core.zip".to_owned(),
-            bytes: bs_plugins::zip_dir_to_bytes(&core_src)?,
-        },
-    )
-    .await?;
-    assert!(matches!(installed, PackageImportOutcome::Installed { .. }));
-    assert!(paths.packages_installed_dir().join("acme.core").is_dir());
+    // A review can run again on demand; an unknown window may not ask for one.
+    assert!(package_review_as(&state, &IpcCaller::Core, "acme.retro")
+        .await?
+        .passed());
+    assert!(matches!(
+        package_review_as(&state, &unknown_window(), "acme.retro").await,
+        Err(DesktopError::UntrustedWindowCaller { .. })
+    ));
 
+    // The reserved namespace is refused everywhere.
     let fake_src = tmp.path().join("fake-pkg");
     write_skin(
         &fake_src,
@@ -545,11 +624,11 @@ async fn skin_package_imports_become_change_requests_and_install_only_after_appr
     Ok(())
 }
 
-/// Rollback, override retirement and plugin settings of a non-skin package are refused for
-/// skins and audited with the caller (review-3 U7). A skin may manage skin packages: they are
-/// untrusted code like itself.
+/// Rollback, override retirement and plugin settings are refused for windows outside Bot
+/// Swarm's own UI and audited with the caller (review-3 U7). The skin is trusted UI and may
+/// manage every package.
 #[tokio::test]
-async fn package_rollback_graduate_and_settings_of_plugins_are_limited_to_core_ui() -> Result<()> {
+async fn package_rollback_graduate_and_settings_are_limited_to_own_ui() -> Result<()> {
     let tmp = TempDir::new()?;
     let (state, paths) = new_state(&tmp).await?;
     // A local override of the bundled default skin, with one snapshot.
@@ -569,36 +648,34 @@ async fn package_rollback_graduate_and_settings_of_plugins_are_limited_to_core_u
     fs::write(tool.join("plugin.ts"), "export const v = 2;\n")?;
 
     let neon = third_party();
+    let unknown = unknown_window();
     let untrusted = |res: Result<(), DesktopError>, what: &str| {
         assert!(
             matches!(res, Err(DesktopError::UntrustedWindowCaller { .. })),
-            "{what} must be refused for a skin, got {res:?}"
+            "{what} must be refused for an unknown window, got {res:?}"
         );
     };
     untrusted(
-        package_rollback_as(&state, &neon, "acme.tool")
+        package_rollback_as(&state, &unknown, "acme.tool")
             .await
             .map(|_| ()),
         "plugin rollback",
     );
     untrusted(
-        package_graduate_override_as(&state, &neon, "acme.tool").await,
+        package_graduate_override_as(&state, &unknown, "acme.tool").await,
         "plugin graduate",
     );
     let mut values = std::collections::BTreeMap::new();
     values.insert("tint".to_owned(), serde_json::json!("#ff0000"));
     untrusted(
-        plugin_save_settings_as(&state, &neon, "acme.tool".to_owned(), values.clone()).await,
+        plugin_save_settings_as(&state, &unknown, "acme.tool".to_owned(), values.clone()).await,
         "a plugin's settings",
     );
-    let unknown = IpcCaller::UnknownWindow {
-        label: "popup".to_owned(),
-    };
     untrusted(
         package_rollback_as(&state, &unknown, DEFAULT_SKIN_ID)
             .await
             .map(|_| ()),
-        "rollback from an unknown window",
+        "skin rollback",
     );
     // Nothing changed.
     assert_eq!(
@@ -611,19 +688,21 @@ async fn package_rollback_graduate_and_settings_of_plugins_are_limited_to_core_u
     );
     let denied = state.db.audit().list_audit_logs(None, None).await?;
     let denied: Vec<_> = denied.iter().filter(|r| r.decision == "deny").collect();
-    for (action, actor) in [
-        ("package.rollback", "skin:acme.neon"),
-        ("package.graduate_override", "skin:acme.neon"),
-        ("plugin.save_settings", "skin:acme.neon"),
-        ("package.rollback", "window:popup"),
+    for action in [
+        "package.rollback",
+        "package.graduate_override",
+        "plugin.save_settings",
     ] {
         assert!(
             denied
                 .iter()
-                .any(|r| r.action_kind == action && r.actor == actor),
-            "missing deny audit {action} by {actor}: {denied:?}"
+                .any(|r| r.action_kind == action && r.actor == "window:popup"),
+            "missing deny audit {action}: {denied:?}"
         );
     }
+
+    // The skin may save a plugin's settings.
+    plugin_save_settings_as(&state, &neon, "acme.tool".to_owned(), values.clone()).await?;
 
     // A Core trusted window may change the plugin; only declared keys are accepted.
     let settings = classify_ipc_caller(&state, "core-settings");
@@ -640,7 +719,7 @@ async fn package_rollback_graduate_and_settings_of_plugins_are_limited_to_core_u
         "export const v = 1;\n"
     );
 
-    // A skin may roll back and retire a skin override; both are audited.
+    // The skin may roll back and retire a skin override; both are audited.
     let rb = package_rollback_as(&state, &neon, DEFAULT_SKIN_ID).await?;
     assert_eq!(rb.package_id, DEFAULT_SKIN_ID);
     assert_eq!(
@@ -692,15 +771,15 @@ async fn package_export_writes_files_for_trusted_callers_only_and_round_trips() 
     let tmp = TempDir::new()?;
     let (state, paths) = new_state(&tmp).await?;
 
-    // A skin gets the archive back; it cannot choose where to write it.
+    // An unknown window gets the archive back; it cannot choose where to write it.
     let out = tmp.path().join("exports/acme.neon.zip");
-    let denied = package_export_zip_as(&state, &third_party(), "acme.neon", Some(&out)).await;
+    let denied = package_export_zip_as(&state, &unknown_window(), "acme.neon", Some(&out)).await;
     assert!(
         matches!(denied, Err(DesktopError::UntrustedWindowCaller { .. })),
         "{denied:?}"
     );
     assert!(!out.exists());
-    let view = package_export_zip_as(&state, &third_party(), "acme.neon", None).await?;
+    let view = package_export_zip_as(&state, &unknown_window(), "acme.neon", None).await?;
     assert_eq!(view.layer, "installed");
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(view.bytes_base64.as_deref().unwrap_or_default())?;
@@ -723,7 +802,7 @@ async fn package_export_writes_files_for_trusted_callers_only_and_round_trips() 
     );
     assert_eq!(fs::read(&out)?, bytes);
 
-    // The export imports back through the approval panel to the same files.
+    // The export imports back through the security review to the same files.
     fs::remove_dir_all(paths.packages_installed_dir().join("acme.neon"))?;
     let outcome = package_import_zip_as(
         &state,
@@ -731,16 +810,16 @@ async fn package_export_writes_files_for_trusted_callers_only_and_round_trips() 
         PackageImportSource::Path(out.clone()),
     )
     .await?;
-    let PackageImportOutcome::QueuedForApproval { req_id, .. } = outcome else {
-        anyhow::bail!("expected QueuedForApproval, got {outcome:?}");
-    };
-    approval_resolve_impl(&state, "core-approval", req_id.to_string(), true, None).await?;
+    assert!(
+        matches!(outcome, PackageImportOutcome::Installed { .. }),
+        "{outcome:?}"
+    );
     assert_eq!(
         fs::read_to_string(paths.packages_installed_dir().join("acme.neon/index.html"))?,
         "<html>neon</html>"
     );
 
-    // Git import is queued for every caller, Core included; a bad URL is refused.
+    // A bad Git URL is refused before git runs.
     let refused =
         package_import_git_as(&state, &IpcCaller::Core, "ext::sh -c id", "v1.0.0").await?;
     assert!(
@@ -823,7 +902,8 @@ async fn audit_query_is_trusted_only_paged_filtered_and_scrubbed() -> Result<()>
     .await?;
     assert!(page2.entries.iter().all(|e| e.id < cursor));
     assert!(page2.next_before_id.is_none());
-    assert_eq!(page1.entries.len() + page2.entries.len(), 8);
+    // Seven sessions, the reject, and the security review of `acme.neon` in `new_state`.
+    assert_eq!(page1.entries.len() + page2.entries.len(), 9);
 
     let denied = audit_log_query_impl(
         &state,

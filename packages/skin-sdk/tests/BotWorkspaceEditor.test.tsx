@@ -94,13 +94,13 @@ describe("<BotWorkspaceEditor>", () => {
       sha256: "abc",
       workspace_path: "/tmp/bot",
       pending_config_trust: true,
-      pending_reason: "A third-party skin ran in the main window during this session.",
+      pending_reason: "This window is not part of Bot Swarm's own UI.",
     }));
     const { container } = await mountEditor(sdk, { botId: "bot_main" });
 
     click(container, '[data-action="save-workspace"]');
     await waitFor(() => expect(container.textContent).toContain("waits for your approval"));
-    expect(container.textContent).toContain("A third-party skin ran");
+    expect(container.textContent).toContain("not part of Bot Swarm's own UI");
   });
 
   it("removes a trigger from bot.toml, adds an integration trigger, and tracks dirty state", async () => {

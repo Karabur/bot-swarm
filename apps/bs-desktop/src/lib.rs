@@ -20,7 +20,6 @@ pub mod onboarding;
 pub mod self_update_commands;
 pub mod settings_commands;
 pub mod skin_protocol;
-pub mod skin_sdk_override;
 pub mod ssh_keys_commands;
 pub mod state;
 pub mod tray;
@@ -213,7 +212,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             tauri::async_runtime::spawn(async move {
                 let state = app.state::<DesktopHostState>();
                 let active_dir = state.active_skin_dir();
-                let sdk_dir = state.sdk_dir();
+                let sdk_dir = state.sdk_dist_dir.clone();
                 let resp = match resolve_skin_request_for_window(
                     &uri,
                     &window_label,
@@ -297,6 +296,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::skin_activate,
             ipc_commands::package_list_all,
             ipc_commands::package_import_zip,
+            ipc_commands::package_review,
             ipc_commands::package_import_git,
             ipc_commands::package_export_zip,
             ipc_commands::package_rollback,
@@ -404,7 +404,6 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             if let Some(src_bundled) = resolve_default_bundled_dir() {
                 sync_bundled_packages(&src_bundled, &paths.packages_bundled_dir());
             }
-            skin_sdk_override::drop_if_stale(&paths);
             let host_state = tauri::async_runtime::block_on(async {
                 let state = DesktopHostState::init(paths.clone(), sdk_dist_dir.clone()).await?;
                 let choices = onboarding::harness_choices(&state).await;

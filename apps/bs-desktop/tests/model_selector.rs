@@ -74,8 +74,7 @@ fn installed(names: &[&str]) -> Vec<String> {
     names.iter().map(|n| (*n).to_owned()).collect()
 }
 
-/// The skin of the main window. Every skin is untrusted, but a model choice is approved at
-/// once: Core builds the file.
+/// The skin of the main window: trusted UI. Core builds the file from the model choice.
 fn first_party() -> IpcCaller {
     IpcCaller::Skin {
         skin_id: DEFAULT_SKIN_ID.to_owned(),
@@ -385,7 +384,7 @@ async fn an_api_bot_keeps_its_provider_and_names_the_model_in_the_harness() -> R
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn any_skin_choice_is_saved_at_once_but_a_pending_file_blocks_it() -> Result<()> {
+async fn a_skin_choice_is_saved_at_once_but_a_pending_file_blocks_it() -> Result<()> {
     let tmp = TempDir::new()?;
     let state = new_state(&tmp).await?;
     let bot_toml = seed_bot(&state, "claude").await?;
@@ -394,7 +393,7 @@ async fn any_skin_choice_is_saved_at_once_but_a_pending_file_blocks_it() -> Resu
         skin_id: "acme.neon".to_owned(),
     };
 
-    // A third-party skin gives only the choice; Core writes the file and approves it.
+    // The skin is trusted UI: Core builds the file from the choice and approves it.
     let view = bot_set_model_impl(
         &state,
         &skin,
@@ -412,13 +411,16 @@ async fn any_skin_choice_is_saved_at_once_but_a_pending_file_blocks_it() -> Resu
         Some("claude-haiku-5-5")
     );
 
-    // A Bot editor save from a skin waits; while it waits, no model change goes through.
+    // A Bot editor save from a window outside Bot Swarm's UI waits; while it waits, no model
+    // change goes through.
     let files = bot_read_workspace_impl(&state, BOT.to_owned(), None).await?;
     let mut manifest = files.manifest.clone();
     manifest.name = "Renamed".to_owned();
     let saved = bot_save_workspace_as(
         &state,
-        &skin,
+        &IpcCaller::UnknownWindow {
+            label: "popup".to_owned(),
+        },
         BOT.to_owned(),
         None,
         manifest,

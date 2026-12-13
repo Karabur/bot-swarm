@@ -435,6 +435,8 @@ impl HeadlessNodeRuntime {
             Arc::clone(&world_hub),
             overlay,
         ));
+        // Before anything loads packages: an installed package runs only with a passing review.
+        approval_gate.package_reviews().load().await?;
         agent_runtime.attach_approval_gate(Arc::clone(&approval_gate));
         let project_context = agent_runtime.project_context();
         let approval_verifier = Arc::new(SignedApprovalVerifier::new(node_id.clone(), db.clone()));

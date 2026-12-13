@@ -16,16 +16,15 @@ use crate::trusted_ui::{
 use crate::window_manager::open_or_recreate_main_skin_window;
 use base64::Engine as _;
 use bs_core::{
-    ApprovalResolution, BackgroundSessionRequest, ChangeSubmissionOutcome, GroupChatPost,
-    GroupChatRouteOutcome, RegisteredProject, SenderKind, TaskCallbackEvent, UserApprovalDecision,
-    RESERVED_BUNDLED_PREFIX,
+    ApprovalResolution, BackgroundSessionRequest, GroupChatPost, GroupChatRouteOutcome,
+    RegisteredProject, SenderKind, TaskCallbackEvent, UserApprovalDecision,
 };
 use bs_plugins::overlay::collect_relative_files;
 use bs_plugins::{
-    check_upgrade_status, import_zip, retire_local_override, scan_workflows_in_dirs,
-    CatalogDescriptor, CatalogItem, CatalogPrincipal, DiffSanitizer, ExtensionKind,
-    ExtensionManifest, ExtensionPermissions, PackageLayer, PermissionDelta, RedactionFinding,
-    SettingFieldSchema, UpgradeStatus, UpstreamPrRequest,
+    check_upgrade_status, retire_local_override, scan_workflows_in_dirs, CatalogDescriptor,
+    CatalogItem, CatalogPrincipal, DiffSanitizer, ExtensionKind, ExtensionPermissions,
+    PackageLayer, PermissionDelta, RedactionFinding, SettingFieldSchema, UpgradeStatus,
+    UpstreamPrRequest,
 };
 use bs_proto::{
     BotId, BotManifest, BotState, ChangeReqId, ContextMountSpec, ProjectConfig, ProjectId,
@@ -111,30 +110,38 @@ pub enum IpcCaller {
     /// A compiled-in Core trusted window (`core-approval`, `core-palette`) or a page of the
     /// Settings window (`core-settings`, `core-access`, `core-audit`, …).
     TrustedWindow { label: String },
-    /// `main-skin`, whatever skin it runs. Every skin is untrusted code: a Bot may change a
-    /// skin or the Skin SDK with `skin.apply`, with no approval (architecture §5.3).
+    /// `main-skin`. It runs only trusted code: a built-in skin, or an external skin whose files
+    /// passed the Core security review (architecture §5.3). So it acts as Bot Swarm's own UI.
     Skin { skin_id: String },
     /// Any other WebView label.
     UnknownWindow { label: String },
 }
 
 impl IpcCaller {
-    /// Edits from Core and Core trusted windows auto-update the trusted config hash
-    /// (architecture §5.2). A `bot.toml` that a skin saves (allowed secrets, triggers,
-    /// harness) waits for the user in the approval panel.
+    /// Core, Core windows and the skin: Bot Swarm's own UI. Any other window is not.
+    fn is_own_ui(&self) -> bool {
+        matches!(
+            self,
+            Self::Core | Self::TrustedWindow { .. } | Self::Skin { .. }
+        )
+    }
+
+    /// Edits from Bot Swarm's own UI auto-update the trusted config hash (architecture §5.2),
+    /// unless the file changed outside Bot Swarm first ([`refuse_outside_edit`]).
     pub fn may_auto_trust_config(&self) -> bool {
-        matches!(self, Self::Core | Self::TrustedWindow { .. })
+        self.is_own_ui()
     }
 
-    /// Only Core code and Core trusted windows may install packages without an approval request.
+    /// Bot Swarm's own UI imports packages: each one installs after the Core security review
+    /// passes.
     pub fn may_install_packages_directly(&self) -> bool {
-        matches!(self, Self::Core | Self::TrustedWindow { .. })
+        self.is_own_ui()
     }
 
-    /// May roll back a package, retire a local override, or save any plugin's settings
-    /// (review-3 U7): Core and Core trusted windows only. A skin is refused.
+    /// May roll back a package, retire a local override, review a package, or save any plugin's
+    /// settings (review-3 U7): Bot Swarm's own UI.
     pub fn may_manage_installed_packages(&self) -> bool {
-        matches!(self, Self::Core | Self::TrustedWindow { .. })
+        self.is_own_ui()
     }
 
     /// Stable actor string recorded in `audit_logs` / `trusted_config_hashes`.
@@ -474,27 +481,9 @@ pub enum PackageImportSource {
     Bytes { filename: String, bytes: Vec<u8> },
 }
 
-/// Result of `package_import_zip`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-// One value per import; boxing the larger variant would only complicate callers.
-#[allow(clippy::large_enum_variant)]
-pub enum PackageImportOutcome {
-    /// Installed immediately (Core / trusted windows only).
-    Installed {
-        package_id: String,
-        version: String,
-        kind: ExtensionKind,
-    },
-    /// Staged as a change request; the user must approve it in `core-approval`.
-    QueuedForApproval {
-        req_id: ChangeReqId,
-        package_id: String,
-        permission_delta: PermissionDelta,
-    },
-    /// The archive failed validation; nothing was installed or queued.
-    ValidationFailed { errors: Vec<String> },
-}
+/// Result of `package_import_zip` and `package_import_git`: installed after a passing security
+/// review, or refused (invalid package, failed review).
+pub use bs_core::PackageImportOutcome;
 
 /// Result of `package_export_zip`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -569,21 +558,42 @@ pub struct SkinDescriptor {
     /// The `[permissions]` its manifest declares (exec, net, fs, ...).
     #[serde(default)]
     pub permissions: ExtensionPermissions,
+    /// The skin can be chosen: built-in, or external with a passing security review.
+    pub trusted: bool,
 }
 
 /// Why config saves from `caller` wait for approval, in words for the user (review-3 U13).
 /// `None` when the caller's saves are trusted at once.
 pub fn config_save_approval_reason(caller: &IpcCaller) -> Option<String> {
     match caller {
-        IpcCaller::Core | IpcCaller::TrustedWindow { .. } => None,
-        IpcCaller::Skin { .. } => Some(
-            "Config saves from a skin wait for your approval: a skin is untrusted code, and \
-             Bots may change it."
-                .to_owned(),
-        ),
+        IpcCaller::Core | IpcCaller::TrustedWindow { .. } | IpcCaller::Skin { .. } => None,
         IpcCaller::UnknownWindow { .. } => {
             Some("This window is not part of Bot Swarm's own UI.".to_owned())
         }
+    }
+}
+
+/// A save from the UI writes the whole file and approves it. When the file on disk changed
+/// outside Bot Swarm (a Bot, `git pull`), that change waits for the user in the approval panel:
+/// the save is refused, so the change is never approved together with an unrelated edit.
+pub(crate) async fn refuse_outside_edit(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    auto_trust: bool,
+    path: &Path,
+) -> Result<()> {
+    if !auto_trust || matches!(caller, IpcCaller::Core) || !path.is_file() {
+        return Ok(());
+    }
+    match ConfigTrustVerifier::verify_file(&state.db, path).await? {
+        TrustStatus::Trusted { .. } => Ok(()),
+        _ => Err(DesktopError::InvalidArgument(format!(
+            "{} changed outside Bot Swarm and waits for your approval. Approve or reject it in \
+             the approval panel first, then save again.",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "The config".to_owned())
+        ))),
     }
 }
 
@@ -596,6 +606,12 @@ pub struct PackageInfoView {
     pub layer: String,
     pub upgrade_status: UpgradeStatus,
     pub has_snapshots: bool,
+    /// The package runs: built-in, a change the user approved, or an external package whose
+    /// current files passed the Core security review.
+    pub trusted: bool,
+    /// The security review of the current files (external packages only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<bs_core::PackageReview>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1392,7 +1408,7 @@ async fn detach_session_worktree(
 }
 
 /// The catalog principal of an IPC caller: Bot Swarm's own UI is the user; any other window
-/// (a third-party skin) sees only catalogs open to every agent (review-3 P8).
+/// sees only catalogs open to every agent (review-3 P8).
 pub fn catalog_principal_for(caller: &IpcCaller) -> CatalogPrincipal {
     if caller.may_manage_installed_packages() {
         CatalogPrincipal::User
@@ -1703,39 +1719,13 @@ async fn settle_config_trust(
 
 /// Saves a Bot workspace on behalf of `caller`.
 ///
-/// Trusted callers (Core, Core windows) auto-trust the new `bot.toml` hash and activate it. Any
-/// other caller (a skin) only writes the files: the Bot goes to `PendingConfigTrust` and its new
+/// Bot Swarm's own UI (Core, Core windows, the skin) auto-trusts the new `bot.toml` hash and
+/// activates it, unless the file changed outside Bot Swarm first ([`refuse_outside_edit`]).
+/// Any other caller only writes the files: the Bot goes to `PendingConfigTrust` and its new
 /// manifest is not registered until the user confirms it in `core-approval` (`SEC-U1`).
 pub async fn bot_save_workspace_as(
     state: &DesktopHostState,
     caller: &IpcCaller,
-    bot_id: String,
-    project_id: Option<String>,
-    manifest: BotManifest,
-    soul_md: String,
-    agents_md: String,
-) -> Result<BotSaveResponse> {
-    bot_save_workspace_trusting(
-        state,
-        caller,
-        caller.may_auto_trust_config(),
-        bot_id,
-        project_id,
-        manifest,
-        soul_md,
-        agents_md,
-    )
-    .await
-}
-
-/// [`bot_save_workspace_as`] with the trust decision made by the caller of this function:
-/// `auto_trust` saves the new `bot.toml` as approved. Only Core code that built the manifest
-/// itself from an approved file passes `true` for a skin (the model selector).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn bot_save_workspace_trusting(
-    state: &DesktopHostState,
-    caller: &IpcCaller,
-    auto_trust: bool,
     bot_id: String,
     project_id: Option<String>,
     manifest: BotManifest,
@@ -1770,6 +1760,8 @@ pub(crate) async fn bot_save_workspace_trusting(
         normalized_manifest.id = Some(bid.clone());
     }
 
+    let auto_trust = caller.may_auto_trust_config();
+    refuse_outside_edit(state, caller, auto_trust, &bot_dir.join("bot.toml")).await?;
     let ws_paths = init_bot_workspace(&bot_dir, &normalized_manifest, &soul_md, &agents_md).await?;
     let (sha256, trusted) =
         settle_config_trust(state, caller, auto_trust, &ws_paths.bot_toml()).await?;
@@ -1915,8 +1907,10 @@ pub async fn project_save_manifest_as(
     let (sha256, trusted) = if unchanged {
         current_config_trust(state, &project_toml).await
     } else {
+        let auto_trust = caller.may_auto_trust_config();
+        refuse_outside_edit(state, caller, auto_trust, &project_toml).await?;
         project_paths.write_project_config(&config).await?;
-        settle_config_trust(state, caller, caller.may_auto_trust_config(), &project_toml).await?
+        settle_config_trust(state, caller, auto_trust, &project_toml).await?
     };
     project_paths.write_project_settings(&settings).await?;
     let manifest = ProjectManifest::from_parts(config, settings);
@@ -2435,18 +2429,6 @@ pub async fn plugin_save_settings_impl(
 }
 
 /// Refuses `caller` with an audit row when `allowed` is false (review-3 U7).
-/// Whether `caller` may roll back, retire or configure package `package_id`. Core and Core
-/// trusted windows may change any package. A skin may change skin packages only: a skin is
-/// untrusted code, and so is every other skin.
-fn may_manage_package(state: &DesktopHostState, caller: &IpcCaller, package_id: &str) -> bool {
-    caller.may_manage_installed_packages()
-        || (matches!(caller, IpcCaller::Skin { .. })
-            && matches!(
-                state.overlay.resolve(package_id),
-                Ok(Some(pkg)) if pkg.manifest.kind == ExtensionKind::Skin
-            ))
-}
-
 async fn guard_package_change(
     state: &DesktopHostState,
     caller: &IpcCaller,
@@ -2473,9 +2455,9 @@ async fn guard_package_change(
 
 /// Saves plugin settings on behalf of `caller` (review-3 U7).
 ///
-/// Core and Core trusted windows may save any package's settings; a skin only the settings of
-/// skin packages. Only keys the package declares under `[settings]` are accepted. Every save is audited with the
-/// caller.
+/// Bot Swarm's own UI (Core, Core windows, the active skin) may save any package's settings; another
+/// window is refused. Only keys the package declares under `[settings]` are accepted. Every save
+/// is audited with the caller.
 pub async fn plugin_save_settings_as(
     state: &DesktopHostState,
     caller: &IpcCaller,
@@ -2485,7 +2467,7 @@ pub async fn plugin_save_settings_as(
     guard_package_change(
         state,
         caller,
-        may_manage_package(state, caller, &plugin_id),
+        caller.may_manage_installed_packages(),
         "plugin.save_settings",
         &plugin_id,
     )
@@ -2544,39 +2526,59 @@ pub fn skin_set_hit_regions_impl(
 pub fn skin_list_available_impl(state: &DesktopHostState) -> Result<Vec<SkinDescriptor>> {
     let active_id = state.active_skin_id();
     let pkgs = state.overlay.resolve_all()?;
-    let out = pkgs
+    let mut out = Vec::new();
+    for listed in pkgs
         .into_iter()
         .filter(|p| p.manifest.kind == ExtensionKind::Skin)
-        .map(|p| {
-            let polygon_hit_test = p
-                .manifest
-                .window
-                .as_ref()
-                .is_some_and(|w| w.polygon_hit_test);
-            SkinDescriptor {
-                active: p.id == active_id,
-                name: p.manifest.name.unwrap_or_else(|| p.id.clone()),
-                description: p.manifest.description,
-                layer: layer_name(p.layer).to_owned(),
-                permissions: p.manifest.permissions,
-                id: p.id,
-                polygon_hit_test,
-            }
-        })
-        .collect();
+    {
+        // The copy that runs when it is chosen; else the listed one, shown as not trusted.
+        let (pkg, trusted) = match state.resolve_trusted_skin(&listed.id)? {
+            Some(pkg) => (pkg, true),
+            None => (listed, false),
+        };
+        let active = pkg.id == active_id;
+        out.push(skin_descriptor(pkg, active, trusted));
+    }
     Ok(out)
 }
 
-pub fn skin_activate_impl(state: &DesktopHostState, skin_id: &str) -> Result<SkinDescriptor> {
-    let pkg = state
-        .overlay
-        .resolve(skin_id)?
-        .ok_or_else(|| DesktopError::NotFound(format!("skin `{skin_id}`")))?;
-    if pkg.manifest.kind != ExtensionKind::Skin {
-        return Err(DesktopError::InvalidArgument(format!(
-            "package `{skin_id}` is not a skin"
-        )));
+fn skin_descriptor(
+    pkg: bs_plugins::ResolvedPackage,
+    active: bool,
+    trusted: bool,
+) -> SkinDescriptor {
+    let polygon_hit_test = pkg
+        .manifest
+        .window
+        .as_ref()
+        .is_some_and(|w| w.polygon_hit_test);
+    SkinDescriptor {
+        active,
+        name: pkg.manifest.name.unwrap_or_else(|| pkg.id.clone()),
+        description: pkg.manifest.description,
+        layer: layer_name(pkg.layer).to_owned(),
+        permissions: pkg.manifest.permissions,
+        id: pkg.id,
+        polygon_hit_test,
+        trusted,
     }
+}
+
+/// Makes `skin_id` the skin of the main window. Only a trusted skin can be chosen: a built-in
+/// one, or an external one whose files passed the Core security review.
+pub fn skin_activate_impl(state: &DesktopHostState, skin_id: &str) -> Result<SkinDescriptor> {
+    let Some(pkg) = state.resolve_trusted_skin(skin_id)? else {
+        return Err(match state.overlay.resolve(skin_id)? {
+            Some(pkg) if pkg.manifest.kind != ExtensionKind::Skin => {
+                DesktopError::InvalidArgument(format!("package `{skin_id}` is not a skin"))
+            }
+            Some(_) => DesktopError::InvalidArgument(format!(
+                "skin `{skin_id}` has not passed the security review. Review it in Packages \
+                 first."
+            )),
+            None => DesktopError::NotFound(format!("skin `{skin_id}`")),
+        });
+    };
 
     state.set_active_skin_id(pkg.id.clone());
     let polygon_hit_test = pkg
@@ -2597,21 +2599,15 @@ pub fn skin_activate_impl(state: &DesktopHostState, skin_id: &str) -> Result<Ski
         }
     }
 
-    Ok(SkinDescriptor {
-        permissions: pkg.manifest.permissions,
-        id: pkg.id,
-        name: pkg.manifest.name.unwrap_or_else(|| skin_id.to_owned()),
-        description: pkg.manifest.description,
-        layer: layer_name(pkg.layer).to_owned(),
-        active: true,
-        polygon_hit_test,
-    })
+    Ok(skin_descriptor(pkg, true, true))
 }
 
 pub async fn package_list_all_impl(state: &DesktopHostState) -> Result<Vec<PackageInfoView>> {
     let pkgs = state.overlay.resolve_all()?;
+    let reviews = state.approval_gate.package_reviews();
     let mut out = Vec::with_capacity(pkgs.len());
     for pkg in pkgs {
+        let trust = reviews.trust_of(&pkg).await?;
         let upgrade_status = check_upgrade_status(&state.overlay, &pkg.id, &[])?;
         let has_snapshots = !state
             .db
@@ -2627,6 +2623,8 @@ pub async fn package_list_all_impl(state: &DesktopHostState) -> Result<Vec<Packa
             layer: layer_name(pkg.layer).to_owned(),
             upgrade_status,
             has_snapshots,
+            trusted: trust.trusted,
+            review: trust.review,
         });
     }
     Ok(out)
@@ -2645,24 +2643,24 @@ pub async fn package_import_zip_impl(
     .await
 }
 
-fn installed_outcome(manifest: &ExtensionManifest) -> PackageImportOutcome {
-    PackageImportOutcome::Installed {
-        package_id: manifest.id.clone(),
-        version: manifest.version.to_string(),
-        kind: manifest.kind,
-    }
-}
-
 /// Imports a `.zip` package on behalf of `caller` (`FR-S11`, `SEC-U1`).
 ///
-/// Core and Core trusted windows install directly. Every other caller (any skin) gets a
-/// `ChangeRequest` through [`bs_core::ApprovalGate`], rendered in `core-approval`; nothing is
-/// installed until the user approves it.
+/// Bot Swarm's own UI only. The package is verified and reviewed by the Core LLM security
+/// review ([`bs_core::ApprovalGate::import_package_zip`]); it is installed only when the review
+/// passes. A failed review installs nothing and returns the findings.
 pub async fn package_import_zip_as(
     state: &DesktopHostState,
     caller: &IpcCaller,
     source: PackageImportSource,
 ) -> Result<PackageImportOutcome> {
+    guard_package_change(
+        state,
+        caller,
+        caller.may_install_packages_directly(),
+        "package.import",
+        "zip",
+    )
+    .await?;
     let (label, bytes) = match source {
         PackageImportSource::Path(path) => {
             let label = path
@@ -2678,9 +2676,6 @@ pub async fn package_import_zip_as(
         }
         PackageImportSource::Bytes { filename, bytes } => (filename, bytes),
     };
-    if caller.may_install_packages_directly() {
-        return package_import_direct(state, caller, &bytes).await;
-    }
     if bytes.len() > MAX_PACKAGE_IMPORT_BYTES {
         return Ok(PackageImportOutcome::ValidationFailed {
             errors: vec![format!(
@@ -2688,135 +2683,54 @@ pub async fn package_import_zip_as(
             )],
         });
     }
-
-    let outcome = state
+    Ok(state
         .approval_gate
-        .submit_package_import(&bytes, &label, &caller.audit_actor())
-        .await?;
-    match outcome {
-        ChangeSubmissionOutcome::ValidationFailed { errors } => {
-            Ok(PackageImportOutcome::ValidationFailed { errors })
-        }
-        ChangeSubmissionOutcome::QueuedForApproval {
-            req_id,
-            permission_delta,
-            ..
-        } => {
-            let package_id = state
-                .db
-                .packages()
-                .get_change_request(&req_id)
-                .await?
-                .map(|r| r.target_package_id)
-                .unwrap_or_default();
-            Ok(PackageImportOutcome::QueuedForApproval {
-                req_id,
-                package_id,
-                permission_delta,
-            })
-        }
-    }
-}
-
-async fn package_import_direct(
-    state: &DesktopHostState,
-    caller: &IpcCaller,
-    bytes: &[u8],
-) -> Result<PackageImportOutcome> {
-    if bytes.len() > MAX_PACKAGE_IMPORT_BYTES {
-        return Ok(PackageImportOutcome::ValidationFailed {
-            errors: vec![format!(
-                "package archive exceeds {MAX_PACKAGE_IMPORT_BYTES} bytes"
-            )],
-        });
-    }
-    let tmp_zip = std::env::temp_dir().join(format!(
-        "bs-direct-import-{}.zip",
-        ulid::Ulid::new().to_string().to_lowercase()
-    ));
-    fs::write(&tmp_zip, bytes)?;
-    let staging_installed = std::env::temp_dir().join(format!(
-        "bs-direct-import-{}",
-        ulid::Ulid::new().to_string().to_lowercase()
-    ));
-    let result = import_zip(&tmp_zip, &staging_installed);
-    let _ = fs::remove_file(&tmp_zip);
-    let manifest = match result {
-        Ok(m) => m,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&staging_installed);
-            return Ok(PackageImportOutcome::ValidationFailed {
-                errors: vec![err.to_string()],
-            });
-        }
-    };
-    if manifest.id.starts_with(RESERVED_BUNDLED_PREFIX) {
-        let _ = fs::remove_dir_all(&staging_installed);
-        return Ok(PackageImportOutcome::ValidationFailed {
-            errors: vec![format!(
-                "package id `{}` uses the reserved `{RESERVED_BUNDLED_PREFIX}` namespace",
-                manifest.id
-            )],
-        });
-    }
-    let staged_pkg = staging_installed.join(&manifest.id);
-    // Copied next to the target and renamed into place: never a partial install.
-    let swapped = bs_plugins::overlay::replace_dir_with_copy(
-        &staged_pkg,
-        &state.overlay.installed_dir,
-        &manifest.id,
-    );
-    let _ = fs::remove_dir_all(&staging_installed);
-    swapped?;
-    audit_best_effort(
-        state,
-        caller.audit_actor(),
-        "package.import_direct",
-        manifest.id.clone(),
-        "allow",
-        serde_json::json!({ "version": manifest.version.to_string() }),
-    )
-    .await;
-    Ok(installed_outcome(&manifest))
+        .import_package_zip(&bytes, &label, &caller.audit_actor())
+        .await?)
 }
 
 /// Imports a package from a Git repository (`FR-S11`): `git_ref` (tag, branch or commit) of
-/// `url` is fetched with hardened host `git` into a temp directory and queued as a
-/// `ChangeRequest` through [`bs_core::ApprovalGate::submit_git_import`]. Every caller, Core
-/// included, goes through the approval panel: nothing is installed until the user approves.
+/// `url` is fetched with hardened host `git` into a temp directory, verified and reviewed
+/// ([`bs_core::ApprovalGate::import_package_git`]), and installed only when the review passes.
 pub async fn package_import_git_as(
     state: &DesktopHostState,
     caller: &IpcCaller,
     url: &str,
     git_ref: &str,
 ) -> Result<PackageImportOutcome> {
-    let outcome = state
+    guard_package_change(
+        state,
+        caller,
+        caller.may_install_packages_directly(),
+        "package.import",
+        url,
+    )
+    .await?;
+    Ok(state
         .approval_gate
-        .submit_git_import(url, git_ref, &caller.audit_actor())
-        .await?;
-    match outcome {
-        ChangeSubmissionOutcome::ValidationFailed { errors } => {
-            Ok(PackageImportOutcome::ValidationFailed { errors })
-        }
-        ChangeSubmissionOutcome::QueuedForApproval {
-            req_id,
-            permission_delta,
-            ..
-        } => {
-            let package_id = state
-                .db
-                .packages()
-                .get_change_request(&req_id)
-                .await?
-                .map(|r| r.target_package_id)
-                .unwrap_or_default();
-            Ok(PackageImportOutcome::QueuedForApproval {
-                req_id,
-                package_id,
-                permission_delta,
-            })
-        }
-    }
+        .import_package_git(url, git_ref, &caller.audit_actor())
+        .await?)
+}
+
+/// Runs the Core security review of the installed package `package_id` again, on behalf of
+/// `caller` (Bot Swarm's own UI). A pass lets it run; a fail stops it.
+pub async fn package_review_as(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    package_id: &str,
+) -> Result<bs_core::PackageReview> {
+    guard_package_change(
+        state,
+        caller,
+        caller.may_manage_installed_packages(),
+        "package.review",
+        package_id,
+    )
+    .await?;
+    Ok(state
+        .approval_gate
+        .review_installed_package(package_id, &caller.audit_actor())
+        .await?)
 }
 
 /// Exports the active copy of `package_id` (highest overlay layer) as a `.zip` that
@@ -2913,7 +2827,7 @@ pub async fn package_rollback_as(
     guard_package_change(
         state,
         caller,
-        may_manage_package(state, caller, package_id),
+        caller.may_manage_installed_packages(),
         "package.rollback",
         package_id,
     )
@@ -2953,7 +2867,7 @@ pub async fn package_graduate_override_as(
     guard_package_change(
         state,
         caller,
-        may_manage_package(state, caller, package_id),
+        caller.may_manage_installed_packages(),
         "package.graduate_override",
         package_id,
     )
@@ -3559,7 +3473,7 @@ pub async fn plugin_get_settings(
     plugin_get_settings_impl(state.inner(), plugin_id).await
 }
 
-/// Saves plugin settings; a third-party skin may save only its own (review-3 U7).
+/// Saves plugin settings from Bot Swarm's own UI (review-3 U7).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn plugin_save_settings(
     window: WebviewWindow,
@@ -3702,6 +3616,17 @@ pub async fn package_import_git(
 ) -> Result<PackageImportOutcome> {
     let caller = classify_ipc_caller(state.inner(), window.label());
     package_import_git_as(state.inner(), &caller, &url, &git_ref).await
+}
+
+/// Runs the Core security review of an installed package again (Bot Swarm's own UI only).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn package_review(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    package_id: String,
+) -> Result<bs_core::PackageReview> {
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    package_review_as(state.inner(), &caller, &package_id).await
 }
 
 /// Exports a package as `.zip` (to `out_path` for trusted windows, else as base64).

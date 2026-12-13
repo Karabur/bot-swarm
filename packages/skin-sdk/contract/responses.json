@@ -106,7 +106,7 @@
       "effort": "high",
       "model": "claude-fable-5-2",
       "pending_config_trust": true,
-      "pending_reason": "`acme.neon` is a third-party skin.",
+      "pending_reason": "This window is not part of Bot Swarm's own UI.",
       "project_id": "proj_contract",
       "provider": "claude",
       "providers": [
@@ -298,6 +298,59 @@
       "size_bytes": 2,
       "version": "0.1.0"
     },
+    "package_import_zip": [
+      {
+        "errors": [
+          "manifest.toml is missing"
+        ],
+        "outcome": "validation_failed"
+      },
+      {
+        "outcome": "review_failed",
+        "package_id": "acme.neon",
+        "review": {
+          "findings": [
+            {
+              "file": "index.html",
+              "issue": "Reads document.cookie.",
+              "severity": "high"
+            }
+          ],
+          "model": "claude-opus-5-5",
+          "reviewed_at_ms": 1,
+          "summary": "Reads document.cookie.",
+          "verdict": "fail"
+        }
+      },
+      {
+        "kind": "skin",
+        "outcome": "installed",
+        "package_id": "acme.neon",
+        "permission_delta": {
+          "added_agents": [],
+          "added_exec": [],
+          "added_fs": [],
+          "added_net": [],
+          "added_sandbox": [],
+          "added_secrets": [],
+          "removed_agents": [],
+          "removed_exec": [],
+          "removed_fs": [],
+          "removed_net": [],
+          "removed_sandbox": [],
+          "removed_secrets": []
+        },
+        "replaced": false,
+        "review": {
+          "findings": [],
+          "model": "claude-opus-5-5",
+          "reviewed_at_ms": 1,
+          "summary": "No issues found.",
+          "verdict": "pass"
+        },
+        "version": "1.0.0"
+      }
+    ],
     "package_list_all": [
       {
         "has_snapshots": true,
@@ -305,12 +358,45 @@
         "kind": "skin",
         "layer": "local",
         "name": "Classic Dashboard",
+        "trusted": true,
         "upgrade_status": {
           "status": "up_to_date"
         },
         "version": "0.1.0"
+      },
+      {
+        "has_snapshots": false,
+        "id": "acme.neon",
+        "kind": "skin",
+        "layer": "installed",
+        "name": "Neon",
+        "review": {
+          "findings": [
+            {
+              "file": "index.html",
+              "issue": "Reads document.cookie.",
+              "severity": "high"
+            }
+          ],
+          "model": "claude-opus-5-5",
+          "reviewed_at_ms": 1,
+          "summary": "Reads document.cookie.",
+          "verdict": "fail"
+        },
+        "trusted": false,
+        "upgrade_status": {
+          "status": "up_to_date"
+        },
+        "version": "1.0.0"
       }
     ],
+    "package_review": {
+      "findings": [],
+      "model": "claude-opus-5-5",
+      "reviewed_at_ms": 1,
+      "summary": "No issues found.",
+      "verdict": "pass"
+    },
     "package_rollback": {
       "package_id": "skin-classic-dashboard",
       "restored_at_ms": 1,
@@ -368,7 +454,7 @@
     },
     "project_save_manifest": {
       "pending_config_trust": true,
-      "pending_reason": "`acme.neon` is a third-party skin.",
+      "pending_reason": "This window is not part of Bot Swarm's own UI.",
       "project_id": "proj_contract",
       "project_toml_path": "/tmp/proj/project.toml",
       "sha256": "0123456789abcdef0123456789abcdef"
@@ -396,7 +482,8 @@
           "api.example.com"
         ]
       },
-      "polygon_hit_test": false
+      "polygon_hit_test": false,
+      "trusted": true
     },
     "skin_list_available": [
       {
@@ -412,7 +499,8 @@
             "api.example.com"
           ]
         },
-        "polygon_hit_test": false
+        "polygon_hit_test": false,
+        "trusted": true
       }
     ],
     "worktree_discard": {

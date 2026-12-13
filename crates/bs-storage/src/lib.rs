@@ -37,11 +37,11 @@ pub use repos::{
     default_user_deny_seed, normalize_deny_path, AuditLogQuery, AuditLogRecord, AuditRepo,
     BotRecord, BotsRepo, ChangeRequestRecord, ChangeRequestStatus, DefaultDenyEntry, DenyUpsert,
     DirectChatRecord, DirectChatScope, GroupChatRepo, GroupMessageRecord, NewAuditLog,
-    NewSessionEvent, PackageSnapshotRecord, PackagesRepo, PeerSyncCursorRecord,
-    PendingChatTurnRecord, PluginKvQuota, PluginKvRecord, ProjectRecord, ProjectsRepo,
-    SandboxDenyRecord, SandboxPolicyRepo, SessionEventRecord, SessionRecord, SessionsRepo,
-    StoredTrustStatus, TimerCursorRecord, WorkflowRunRecord, WorkflowStepRecord, WorkflowsRepo,
-    DENY_ORIGIN_SEED, DENY_ORIGIN_USER, MAX_AUDIT_PAGE_SIZE,
+    NewSessionEvent, PackageReviewRecord, PackageSnapshotRecord, PackagesRepo,
+    PeerSyncCursorRecord, PendingChatTurnRecord, PluginKvQuota, PluginKvRecord, ProjectRecord,
+    ProjectsRepo, SandboxDenyRecord, SandboxPolicyRepo, SessionEventRecord, SessionRecord,
+    SessionsRepo, StoredTrustStatus, TimerCursorRecord, WorkflowRunRecord, WorkflowStepRecord,
+    WorkflowsRepo, DENY_ORIGIN_SEED, DENY_ORIGIN_USER, MAX_AUDIT_PAGE_SIZE,
 };
 pub use repos::{
     AccessGrantRecord, AccessRepo, AccessRequestRecord, NewAccessGrant, NewAccessRequest,

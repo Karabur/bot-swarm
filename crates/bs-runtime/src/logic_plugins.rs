@@ -1,8 +1,8 @@
 //! Logic plugins in the production runtime (`T5.1`, `T5.2`, `T5.5`).
 //!
-//! Every package of kind `plugin` (or `bundle`) that the 3-layer overlay resolves has passed
-//! the [`bs_core::ApprovalGate`] (installed and local packages) or ships with the app
-//! (bundled). [`LogicPluginHost`] runs the entry file of each one in its own QuickJS sandbox
+//! A package of kind `plugin` (or `bundle`) loads only when Core trusts it: it ships with the
+//! app (bundled), is a change the user approved (local), or its files passed the Core security
+//! review (installed, [`bs_core::PackageReviews`]). [`LogicPluginHost`] runs the entry file of each one in its own QuickJS sandbox
 //! ([`bs_plugins::PluginRuntime`]: 32 MB heap, 5 s per call, `bs.kv` scoped to the plugin,
 //! `bs.fetch` limited to `permissions.net` and sent through the vault HTTP client,
 //! `bs.secrets.lease` limited to `permissions.secrets`, real timers inside the budget).
@@ -16,6 +16,7 @@
 //! compares a hash of each package tree): new calls run the new code at once; a call that is
 //! running finishes with the old code.
 
+use bs_core::PackageReviews;
 use bs_mcp::{CallToolResult, McpSessionPrincipal, McpToolDefinition};
 use bs_plugins::{
     compute_dir_tree_hash, plugin_entry_file, ExtensionKind, ExtensionManifest, ExtensionRegistry,
@@ -177,11 +178,20 @@ impl LogicPluginHost {
     /// Brings the loaded plugins in line with the packages of `overlay`: loads new ones,
     /// loads changed ones again, and removes the tools of packages that are gone. Returns the
     /// status afterwards.
-    pub async fn sync(&self, overlay: &OverlayResolver) -> Vec<LogicPluginInfo> {
+    ///
+    /// Installed packages load only with a passing review in `reviews`.
+    pub async fn sync(
+        &self,
+        overlay: &OverlayResolver,
+        reviews: Option<Arc<PackageReviews>>,
+    ) -> Vec<LogicPluginInfo> {
         let _guard = self.sync_lock.lock().await;
         let overlay = overlay.clone();
         // Reading package files is blocking work.
-        let sources = match tokio::task::spawn_blocking(move || read_logic_packages(&overlay)).await
+        let sources = match tokio::task::spawn_blocking(move || {
+            read_logic_packages(&overlay, reviews.as_deref())
+        })
+        .await
         {
             Ok((sources, errors)) => {
                 for err in &errors {
@@ -417,11 +427,16 @@ impl LogicPluginHost {
 /// Package directories that did not load are returned as errors; they do not stop the others.
 fn read_logic_packages(
     overlay: &OverlayResolver,
+    reviews: Option<&PackageReviews>,
 ) -> (BTreeMap<String, PackageSource>, Vec<PackageScanError>) {
     let mut out = BTreeMap::new();
     let scan = overlay.scan();
     for pkg in scan.packages {
         if !is_logic_kind(pkg.manifest.kind) {
+            continue;
+        }
+        if !PackageReviews::may_run(reviews, &pkg) {
+            tracing::warn!(plugin = %pkg.id, "plugin package is not reviewed; it is not loaded");
             continue;
         }
         let tree_hash = match compute_dir_tree_hash(&pkg.path) {

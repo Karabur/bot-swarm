@@ -1144,9 +1144,6 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
     fn extra_tools_for(&self, principal: &McpSessionPrincipal) -> Vec<McpToolDefinition> {
         let mut tools = access_tool_definitions();
         if let Some(shared) = self.shared.upgrade() {
-            if shared.approval_gate().is_some() {
-                tools.extend(crate::skin_tools::tool_definitions());
-            }
             // Only where the self-dev extension is active for the session's turn.
             if shared.self_update.session_enabled(&principal.session_id) {
                 tools.extend(crate::self_update::tools::tool_definitions());
@@ -1169,16 +1166,6 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                 TOOL_ACCESS_REQUEST_LIST => {
                     done(self.access_request_list(principal, arguments).await)
                 }
-                crate::skin_tools::TOOL_SKIN_APPLY => match self.shared() {
-                    Ok(shared) => {
-                        done(crate::skin_tools::apply(&shared, principal, arguments).await)
-                    }
-                    Err(err) => Ok(err),
-                },
-                crate::skin_tools::TOOL_SKIN_RELOAD => match self.shared() {
-                    Ok(shared) => done(crate::skin_tools::reload(&shared)),
-                    Err(err) => Ok(err),
-                },
                 crate::self_update::TOOL_SELF_UPDATE_REQUEST => match self.shared() {
                     Ok(shared) => done(
                         crate::self_update::tools::request(&shared, principal, arguments).await,

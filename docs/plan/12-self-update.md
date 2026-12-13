@@ -42,10 +42,9 @@ fix, commit, request
 
 Everything is local. Nothing in the flow pushes.
 
-A commit that changes only skin code (`packages/bundled/skin-*`, `packages/skin-sdk/`) does not
-use this flow: `self_update.request` refuses it, and the Bot applies the build with `skin.apply`
-(architecture §5.3), which also fast-forwards the user's branch to the commit. Skins are
-untrusted, so no approval, no restart and no manual merge is needed.
+A commit that changes only skin code (`packages/bundled/skin-*`, `packages/skin-sdk/`) uses
+this flow too. Skins are trusted code (architecture §5.3), and Bots cannot change a skin in any
+other way for now.
 
 ---
 

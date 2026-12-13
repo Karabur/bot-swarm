@@ -368,6 +368,18 @@ async fn settings_saves_never_change_the_trust_of_project_toml() -> Result<()> {
         "{refused:?}"
     );
 
+    // New context from the (trusted) skin is approved at once.
+    let mut clean_context = view.manifest.clone();
+    clean_context.context = vec![ContextMountSpec::LocalDir {
+        path: std::path::PathBuf::from("."),
+        label: None,
+    }];
+    let saved_context = project_save_manifest_as(&state, &skin, None, clean_context).await?;
+    assert!(!saved_context.pending_config_trust, "{saved_context:?}");
+    assert!(ConfigTrustVerifier::verify_file(&state.db, &project_toml)
+        .await?
+        .is_trusted());
+
     // An outside edit of project.toml is not approved along with an icon.
     std::fs::write(
         &project_toml,
@@ -393,14 +405,19 @@ async fn settings_saves_never_change_the_trust_of_project_toml() -> Result<()> {
         "the outside edit stays unapproved"
     );
 
-    // New context from a skin is a project.toml change: it waits for approval.
+    // While the outside edit waits, a context save from the skin is refused: the UI never
+    // approves an outside edit along with its own change.
     let mut with_context = record.manifest.clone();
     with_context.context = vec![ContextMountSpec::LocalDir {
         path: std::path::PathBuf::from("."),
         label: None,
     }];
-    let pending = project_save_manifest_as(&state, &skin, None, with_context).await?;
-    assert!(pending.pending_config_trust);
-    assert!(pending.pending_reason.is_some());
+    let refused = project_save_manifest_as(&state, &skin, None, with_context).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|err| err.to_string().contains("changed outside Bot Swarm")),
+        "{refused:?}"
+    );
     Ok(())
 }

@@ -68,6 +68,13 @@ async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Resul
         "Iron HUD",
         "<html><body>Original HUD</body></html>",
     )?;
+    let plugin_dir = paths.packages_bundled_dir().join("demo-plugin");
+    fs::create_dir_all(&plugin_dir)?;
+    fs::write(
+        plugin_dir.join("manifest.toml"),
+        "id = \"demo-plugin\"\nkind = \"plugin\"\nversion = \"1.0.0\"\napi_version = 1\nentry = \"plugin.js\"\n",
+    )?;
+    fs::write(plugin_dir.join("plugin.js"), "export function init() {}")?;
 
     let state = DesktopHostState::init_with_deps(
         paths.clone(),
@@ -86,8 +93,8 @@ async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Resul
     ));
     assert!(ensure_trusted_approval_caller("core-approval").is_ok());
 
-    // 2. Submit a staged self-update change request via ApprovalGate
-    let submission = state
+    // 2. Bots cannot change skins: a change request for a skin is refused.
+    let refused = state
         .approval_gate
         .submit_change_request(
             None,
@@ -100,13 +107,35 @@ async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Resul
             "Improve Iron HUD status header",
         )
         .await?;
+    match refused {
+        ChangeSubmissionOutcome::ValidationFailed { errors } => {
+            assert!(errors[0].contains("Bots cannot change skins"), "{errors:?}");
+        }
+        other => anyhow::bail!("expected ValidationFailed, got {other:?}"),
+    }
+    assert!(!paths.packages_local_dir().join("skin-iron-hud").exists());
+
+    // A plugin change is staged for approval.
+    let submission = state
+        .approval_gate
+        .submit_change_request(
+            None,
+            None,
+            "demo-plugin",
+            &[ProposedFileChange {
+                rel_path: "plugin.js".to_owned(),
+                new_content: Some("export function init() { return 2; }".to_owned()),
+            }],
+            "Return the new version",
+        )
+        .await?;
 
     let req_id = match submission {
         ChangeSubmissionOutcome::QueuedForApproval { req_id, .. } => req_id,
         other => anyhow::bail!("expected QueuedForApproval, got {other:?}"),
     };
 
-    // 3. Untrusted window caller ("main-skin") cannot list or resolve approvals
+    // 3. The skin window cannot list or resolve approvals
     let list_err = approval_list_pending_impl(&state, "main-skin")
         .await
         .expect_err("main-skin cannot list pending approvals");
@@ -138,59 +167,46 @@ async fn approval_security_boundary_and_end_to_end_apply_and_rollback() -> Resul
     .await?;
     assert!(resolution.approved);
     assert!(resolution.snapshot_id.is_some());
+    let local_plugin = paths.packages_local_dir().join("demo-plugin/plugin.js");
+    assert_eq!(
+        fs::read_to_string(&local_plugin)?,
+        "export function init() { return 2; }"
+    );
 
-    // Activate skin-iron-hud and verify skin://active/index.html serves updated local overlay
+    // A bundled skin activates and serves its bundled files; a local copy of it is ignored.
+    write_minimal_skin(
+        &paths.packages_local_dir().join("skin-iron-hud"),
+        "skin-iron-hud",
+        "Iron HUD",
+        "<html><body>Local HUD</body></html>",
+    )?;
     skin_activate_impl(&state, "skin-iron-hud")?;
     let active_resp = resolve_skin_uri(
         "skin://active/index.html",
         &state.active_skin_dir(),
         &state.sdk_dist_dir,
     )?;
+    assert_eq!(active_resp.body, b"<html><body>Original HUD</body></html>");
+    fs::remove_dir_all(paths.packages_local_dir().join("skin-iron-hud"))?;
+
+    // 5. Simulate a broken plugin + emergency tray rollback -> restores it & default dashboard
+    fs::write(&local_plugin, "<<<SYNTAX GARBAGE>>>")?;
+    let rolled_back = emergency_rollback_last_local_change(&state).await?;
+    assert_eq!(rolled_back.as_deref(), Some("demo-plugin"));
+    assert_eq!(state.active_skin_id(), DEFAULT_SKIN_ID);
     assert_eq!(
-        active_resp.body,
-        b"<html><body>Updated HUD v2</body></html>"
+        fs::read_to_string(&local_plugin)?,
+        "export function init() {}"
     );
 
-    // 5. Simulate breaking local skin + emergency tray rollback -> restores working skin & default dashboard
-    fs::write(
-        paths
-            .packages_local_dir()
-            .join("skin-iron-hud")
-            .join("index.html"),
-        "<<<SYNTAX GARBAGE>>>",
-    )?;
-    let rolled_back = emergency_rollback_last_local_change(&state).await?;
-    assert_eq!(rolled_back.as_deref(), Some("skin-iron-hud"));
-    assert_eq!(state.active_skin_id(), DEFAULT_SKIN_ID);
-
-    // Also verify the rolled-back local iron-hud file was restored to its pre-edit baseline
-    let restored_hud = fs::read_to_string(
-        paths
-            .packages_local_dir()
-            .join("skin-iron-hud")
-            .join("index.html"),
-    )?;
-    assert_eq!(restored_hud, "<html><body>Original HUD</body></html>");
-
     // 6. Test explicit package_rollback after another snapshot
-    state.snapshots.create_snapshot("skin-iron-hud").await?;
-    fs::write(
-        paths
-            .packages_local_dir()
-            .join("skin-iron-hud")
-            .join("index.html"),
-        "BROKEN AGAIN",
-    )?;
-    let rb = package_rollback_impl(&state, "skin-iron-hud").await?;
-    assert_eq!(rb.package_id, "skin-iron-hud");
+    state.snapshots.create_snapshot("demo-plugin").await?;
+    fs::write(&local_plugin, "BROKEN AGAIN")?;
+    let rb = package_rollback_impl(&state, "demo-plugin").await?;
+    assert_eq!(rb.package_id, "demo-plugin");
     assert_eq!(
-        fs::read_to_string(
-            paths
-                .packages_local_dir()
-                .join("skin-iron-hud")
-                .join("index.html"),
-        )?,
-        "<html><body>Original HUD</body></html>"
+        fs::read_to_string(&local_plugin)?,
+        "export function init() {}"
     );
 
     Ok(())

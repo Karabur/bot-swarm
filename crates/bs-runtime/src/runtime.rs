@@ -528,6 +528,7 @@ impl AgentRuntime {
             }
         }
         if let Some(gate) = &approval_gate {
+            gate.set_reviewer(crate::package_reviewer::reviewer_for(&self.shared));
             self.follow_package_extensions(gate);
         }
 
@@ -578,6 +579,7 @@ impl AgentRuntime {
     /// Attaches the [`ApprovalGate`] used by `app.request_change` (if it is created after
     /// [`AgentRuntime::start`]).
     pub fn attach_approval_gate(&self, approval_gate: Arc<ApprovalGate>) {
+        approval_gate.set_reviewer(crate::package_reviewer::reviewer_for(&self.shared));
         self.follow_package_extensions(&approval_gate);
         let mut services = self
             .shared
@@ -611,7 +613,10 @@ impl AgentRuntime {
         let Some(gate) = self.shared.approval_gate() else {
             return Vec::new();
         };
-        self.shared.logic_plugins.sync(gate.overlay()).await
+        self.shared
+            .logic_plugins
+            .sync(gate.overlay(), Some(gate.package_reviews()))
+            .await
     }
 
     /// Loads the package sandbox extensions and logic plugins now, and again after every
@@ -626,10 +631,14 @@ impl AgentRuntime {
         };
         let mut reloads = gate.subscribe_reloads();
         let overlay = gate.overlay().clone();
+        let reviews = gate.package_reviews();
         let shared = Arc::downgrade(&self.shared);
         runtime.spawn(async move {
             if let Some(shared) = shared.upgrade() {
-                shared.logic_plugins.sync(&overlay).await;
+                shared
+                    .logic_plugins
+                    .sync(&overlay, Some(Arc::clone(&reviews)))
+                    .await;
             }
             loop {
                 match reloads.recv().await {
@@ -640,7 +649,10 @@ impl AgentRuntime {
                     break;
                 };
                 // Logic plugins first: an approved plugin change answers within a second.
-                shared.logic_plugins.sync(&overlay).await;
+                shared
+                    .logic_plugins
+                    .sync(&overlay, Some(Arc::clone(&reviews)))
+                    .await;
                 let overlay = overlay.clone();
                 // Loading reads package files: keep it off the async workers.
                 let _ = tokio::task::spawn_blocking(move || {
@@ -675,7 +687,11 @@ fn sync_package_extensions(
     overlay: &bs_plugins::OverlayResolver,
 ) -> Vec<String> {
     use bs_security::SandboxExtension;
-    let loaded = bs_plugins::load_sandbox_extensions(overlay);
+    // Installed packages load only with a passing security review.
+    let reviews = shared.approval_gate().map(|gate| gate.package_reviews());
+    let loaded = bs_plugins::load_sandbox_extensions(overlay, &|pkg| {
+        bs_core::PackageReviews::may_run(reviews.as_deref(), pkg)
+    });
     let mut known = shared
         .package_extensions
         .lock()

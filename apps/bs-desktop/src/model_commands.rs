@@ -6,15 +6,13 @@
 //!
 //! A change is a `bot.toml` save. The file on disk must be approved already, and Core builds
 //! the new file from it: only `harness`, `model` and `effort` change, to a provider and model
-//! that Core checked. So the save is approved at once, also when a skin asks for it (a skin is
-//! untrusted, but it gives only the choice, not the file). Without the first rule, a one-click
-//! model change would approve an edit that somebody made outside Bot Swarm (new allowed
-//! secrets, a new trigger) together with the model.
+//! that Core checked. Without the first rule, a one-click model change would approve an edit
+//! that somebody made outside Bot Swarm (new allowed secrets, a new trigger) together with the
+//! model.
 
 use crate::error::{DesktopError, Result};
 use crate::ipc_commands::{
-    bot_read_workspace_impl, bot_save_workspace_trusting, classify_ipc_caller, find_bot_record,
-    IpcCaller,
+    bot_read_workspace_impl, bot_save_workspace_as, classify_ipc_caller, find_bot_record, IpcCaller,
 };
 use crate::state::DesktopHostState;
 use bs_harnesses::{
@@ -333,10 +331,9 @@ pub async fn bot_set_model_impl(
         return Ok(view_of(bid, pid, &next, installed));
     }
 
-    let saved = bot_save_workspace_trusting(
+    let saved = bot_save_workspace_as(
         state,
         caller,
-        true,
         bid.as_str().to_owned(),
         pid.as_ref().map(|p| p.as_str().to_owned()),
         next.clone(),

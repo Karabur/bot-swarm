@@ -492,7 +492,12 @@ impl SandboxExtension for PackageSandboxExtension {
 
 /// Loads every installed package of kind `sandbox-extension`. A package that does not load is
 /// skipped with a warning: one broken package must not stop the others.
-pub fn load_sandbox_extensions(overlay: &OverlayResolver) -> Vec<Arc<PackageSandboxExtension>> {
+/// Only packages for which `may_run` holds are loaded (Core passes its trust rule: bundled, or
+/// installed and security-reviewed).
+pub fn load_sandbox_extensions(
+    overlay: &OverlayResolver,
+    may_run: &dyn Fn(&crate::overlay::ResolvedPackage) -> bool,
+) -> Vec<Arc<PackageSandboxExtension>> {
     let packages = match overlay.resolve_all() {
         Ok(packages) => packages,
         Err(err) => {
@@ -503,6 +508,13 @@ pub fn load_sandbox_extensions(overlay: &OverlayResolver) -> Vec<Arc<PackageSand
     packages
         .into_iter()
         .filter(|package| package.manifest.kind == ExtensionKind::SandboxExtension)
+        .filter(|package| {
+            let runs = may_run(package);
+            if !runs {
+                tracing::warn!(package = %package.id, "sandbox extension is not reviewed; it is not loaded");
+            }
+            runs
+        })
         .filter_map(|package| match PackageSandboxExtension::from_dir(&package.path) {
             Ok(extension) => Some(Arc::new(extension)),
             Err(err) => {

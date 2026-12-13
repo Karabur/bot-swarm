@@ -531,7 +531,8 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             model: Some("claude-fable-5-2".to_owned()),
             effort: Some(ReasoningEffort::High),
             pending_config_trust: pending,
-            pending_reason: pending.then(|| "`acme.neon` is a third-party skin.".to_owned()),
+            pending_reason: pending
+                .then(|| "This window is not part of Bot Swarm's own UI.".to_owned()),
             providers: vec![ModelProviderView {
                 id: "claude".to_owned(),
                 label: "Claude".to_owned(),
@@ -554,7 +555,7 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             sha256: "0123456789abcdef0123456789abcdef".to_owned(),
             project_toml_path: "/tmp/proj/project.toml".to_owned(),
             pending_config_trust: true,
-            pending_reason: Some("`acme.neon` is a third-party skin.".to_owned()),
+            pending_reason: Some("This window is not part of Bot Swarm's own UI.".to_owned()),
         })?,
     );
     let attach_response = |pending: bool| ProjectSaveResponse {
@@ -613,6 +614,7 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             net: vec!["api.example.com".to_owned()],
             ..Default::default()
         },
+        trusted: true,
     };
     r.insert("skin_list_available", wire(vec![skin.clone()])?);
     r.insert("skin_activate", wire(skin)?);
@@ -641,7 +643,61 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             "layer": "local",
             "upgrade_status": { "status": "up_to_date" },
             "has_snapshots": true,
+            "trusted": true,
+        }, {
+            "id": "acme.neon",
+            "name": "Neon",
+            "kind": "skin",
+            "version": "1.0.0",
+            "layer": "installed",
+            "upgrade_status": { "status": "up_to_date" },
+            "has_snapshots": false,
+            "trusted": false,
+            "review": {
+                "verdict": "fail",
+                "summary": "Reads document.cookie.",
+                "findings": [{ "severity": "high", "file": "index.html", "issue": "Reads document.cookie." }],
+                "model": "claude-opus-5-5",
+                "reviewed_at_ms": 1,
+            },
         }]))?,
+    );
+    let review = serde_json::json!({
+        "verdict": "pass",
+        "summary": "No issues found.",
+        "findings": [],
+        "model": "claude-opus-5-5",
+        "reviewed_at_ms": 1,
+    });
+    r.insert(
+        "package_review",
+        roundtrip::<bs_core::PackageReview>(review.clone())?,
+    );
+    r.insert(
+        "package_import_zip",
+        roundtrip::<Vec<bs_core::PackageImportOutcome>>(serde_json::json!([
+            { "outcome": "validation_failed", "errors": ["manifest.toml is missing"] },
+            {
+                "outcome": "review_failed",
+                "package_id": "acme.neon",
+                "review": {
+                    "verdict": "fail",
+                    "summary": "Reads document.cookie.",
+                    "findings": [{ "severity": "high", "file": "index.html", "issue": "Reads document.cookie." }],
+                    "model": "claude-opus-5-5",
+                    "reviewed_at_ms": 1,
+                },
+            },
+            {
+                "outcome": "installed",
+                "package_id": "acme.neon",
+                "version": "1.0.0",
+                "kind": "skin",
+                "replaced": false,
+                "permission_delta": bs_plugins::PermissionDelta::default(),
+                "review": review,
+            },
+        ]))?,
     );
     r.insert(
         "package_rollback",

@@ -120,8 +120,7 @@ pub struct DesktopHostState {
     /// Signed webhooks and Slack Socket Mode (`T4.3`); off until the user turns them on.
     pub integrations: Arc<bs_runtime::integrations::IntegrationService>,
     pub active_skin_id: Arc<RwLock<String>>,
-    /// The Skin SDK in the app bundle (or the workspace build). A Bot's SDK build in
-    /// [`AppPaths::skin_sdk_override_dir`] wins over it; see [`Self::sdk_dir`].
+    /// The Skin SDK in the app bundle (or the workspace build), served as `skin://sdk/`.
     pub sdk_dist_dir: PathBuf,
     pub hit_test_state: Arc<RwLock<HitTestState>>,
     /// Logical position of the main window per skin, saved in `window-positions.json`.
@@ -350,6 +349,8 @@ impl DesktopHostState {
             Arc::clone(&world_hub),
             overlay.clone(),
         ));
+        // Before anything loads packages: an installed package runs only with a passing review.
+        approval_gate.package_reviews().load().await?;
         // The runtime's registry also holds the tools and catalogs of logic plugins.
         let registry = Arc::new(
             agent_runtime
@@ -448,26 +449,37 @@ impl DesktopHostState {
         *guard = skin_id;
     }
 
-    /// Resolves the filesystem directory of the active skin via 3-layer [`OverlayResolver`].
+    /// The directory of the active skin: its trusted copy ([`Self::resolve_trusted_skin`]),
+    /// else the built-in default skin.
     pub fn active_skin_dir(&self) -> PathBuf {
         let skin_id = self.active_skin_id();
         for id in [skin_id.as_str(), DEFAULT_SKIN_ID] {
-            if let Ok(Some(pkg)) = self.overlay.resolve(id) {
+            if let Ok(Some(pkg)) = self.resolve_trusted_skin(id) {
                 return pkg.path;
             }
         }
         self.overlay.bundled_dir.join(DEFAULT_SKIN_ID)
     }
 
-    /// The Skin SDK that `skin://sdk/` serves: a Bot's build from `skin.apply` when there is
-    /// one, else the SDK of the app.
-    pub fn sdk_dir(&self) -> PathBuf {
-        let applied = self.paths.skin_sdk_override_dir();
-        if applied.join("index.js").is_file() {
-            applied
-        } else {
-            self.sdk_dist_dir.clone()
+    /// The copy of skin `skin_id` that may run as trusted code: the installed copy when its
+    /// files passed the Core security review, else the built-in one. A local copy (from an
+    /// older Bot change) never runs. `None` when no trusted copy exists.
+    pub fn resolve_trusted_skin(
+        &self,
+        skin_id: &str,
+    ) -> Result<Option<bs_plugins::ResolvedPackage>> {
+        let reviews = self.approval_gate.package_reviews();
+        for layer in [
+            bs_plugins::PackageLayer::Installed,
+            bs_plugins::PackageLayer::Bundled,
+        ] {
+            if let Some(pkg) = self.overlay.resolve_in_layer(layer, skin_id)? {
+                if pkg.manifest.kind == bs_plugins::ExtensionKind::Skin && reviews.allows(&pkg) {
+                    return Ok(Some(pkg));
+                }
+            }
         }
+        Ok(None)
     }
 
     /// Looks up a skin package manifest via [`OverlayResolver`].

@@ -305,8 +305,8 @@ pub fn skin_menu_label(skin: &SkinDescriptor) -> String {
 /// skin WebView is completely broken (`FR-U14`).
 ///
 /// Finds the most recently snapshotted local package (or the active skin), rolls it back via
-/// `PackageSnapshotManager::rollback_latest`, removes a Skin SDK that a Bot applied, and
-/// switches active skin back to [`DEFAULT_SKIN_ID`] (`bundled.skin-classic-dashboard`).
+/// `PackageSnapshotManager::rollback_latest`, and switches active skin back to
+/// [`DEFAULT_SKIN_ID`] (`bundled.skin-classic-dashboard`).
 pub async fn emergency_rollback_last_local_change(
     state: &DesktopHostState,
 ) -> Result<Option<String>> {
@@ -350,8 +350,6 @@ pub async fn emergency_rollback_last_local_change(
     } else {
         None
     };
-
-    crate::skin_sdk_override::remove(&state.paths);
 
     // Always restore safe default skin if available, or set active_skin_id to DEFAULT_SKIN_ID.
     if state.overlay.resolve(DEFAULT_SKIN_ID)?.is_some() {

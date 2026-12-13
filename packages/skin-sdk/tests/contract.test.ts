@@ -41,6 +41,7 @@ import type {
   MemoryEntrySummary,
   ModelProvider,
   PackageExportResult,
+  PackageReview,
   PackageRollbackResult,
   PackageSummary,
   PluginSettingsPayload,
@@ -199,6 +200,7 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   package_list_all: [],
   package_import_zip: [{ filename: "a.zip", bytes_base64: "UEs=" }],
   package_import_git: [{ url: "https://example.com/a.git", git_ref: "main" }],
+  package_review: [{ package_id: "p" }],
   package_export_zip: [{ package_id: "p" }],
   package_rollback: [{ package_id: "p" }],
   package_graduate_override: [{ package_id: "p" }],
@@ -434,6 +436,14 @@ const SKIN_SPEC: Spec<SkinInfo> = {
   active: "required",
   polygon_hit_test: "required",
   permissions: "required",
+  trusted: "required",
+};
+const REVIEW_SPEC: Spec<PackageReview> = {
+  verdict: "required",
+  summary: "required",
+  findings: "required",
+  model: "required",
+  reviewed_at_ms: "required",
 };
 
 /**
@@ -671,7 +681,24 @@ const RESULT_SPECS: Record<
       layer: "required",
       upgrade_status: "required",
       has_snapshots: "required",
+      trusted: "required",
+      review: "optional",
     } satisfies Spec<PackageSummary>,
+  },
+  package_review: { spec: REVIEW_SPEC },
+  // A union: every variant's fields, `outcome` in each.
+  package_import_zip: {
+    many: true,
+    spec: {
+      outcome: "required",
+      errors: "optional",
+      package_id: "optional",
+      version: "optional",
+      kind: "optional",
+      replaced: "optional",
+      permission_delta: "optional",
+      review: "optional",
+    },
   },
   package_rollback: {
     spec: {

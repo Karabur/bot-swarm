@@ -37,7 +37,8 @@ with a short summary. Core then builds that exact commit in its own sandbox and 
 approve the diff against the running build. Poll `self_update.status` until the build ends. If \
 the build fails, fix it, commit, and request again. After the request waits for approval, end \
 your turn and tell the user. Never weaken a test or a security guard to make a build pass. \
-Changes to a skin or a plugin package do not need a self-update: use `app.request_change`.";
+A change to a plugin package does not need a self-update: use `app.request_change`. A change to \
+a built-in skin or the Skin SDK ships only through a self-update.";
 
 /// The built-in self-dev extension.
 #[derive(Debug, Clone)]
