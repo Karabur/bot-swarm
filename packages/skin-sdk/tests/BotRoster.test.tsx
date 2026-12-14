@@ -189,6 +189,45 @@ describe("<BotRoster>", () => {
     expect(onSelectChat).toHaveBeenLastCalledWith("bot_main", "sess_2", "proj_acme");
   });
 
+  it("turns Finish off while the chat works or waits", async () => {
+    const sdk = createTestSdk();
+    sdk.transport.onInvoke("chat_list", (args) => (args?.bot_id === "bot_main" ? [chat(1, "proj_acme")] : []));
+    const view = renderWithSdk(<BotRoster />, sdk);
+    const finish = () => need<HTMLButtonElement>(view.container, '[data-finish-chat="sess_1"]');
+    await waitFor(() => expect(finish().disabled).toBe(false));
+    const setState = (state: string, updated: number) =>
+      act(() =>
+        sdk.store.applyDelta({
+          type: "entity_upserted",
+          entity: {
+            entity_kind: "session",
+            id: "sess_1",
+            kind: "chat",
+            node_id: "node_local",
+            project_id: "proj_acme",
+            bot_id: "bot_main",
+            title: "Chat",
+            state,
+            activity: "idle",
+            created_at_ms: 1,
+            updated_at_ms: updated,
+          },
+        } as never),
+      );
+
+    for (const [i, busy] of ["thinking", "waiting_input", "queued"].entries()) {
+      setState(busy, 10 + i);
+      await waitFor(() => expect(finish().disabled).toBe(true));
+      expect(finish().title).toBe("Stop the work in this chat to finish it");
+      fireEvent.click(finish());
+    }
+    expect(callsOf(sdk, "chat_finish")).toEqual([]);
+
+    setState("completed", 20);
+    await waitFor(() => expect(finish().disabled).toBe(false));
+    expect(finish().title).toBe("Finish chat");
+  });
+
   it("shows the open finished chat under the collapsed Completed group", async () => {
     const sdk = createTestSdk();
     sdk.transport.onInvoke("chat_list", (args) =>

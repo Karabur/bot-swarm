@@ -5824,6 +5824,41 @@ mod tests {
         Ok(())
     }
 
+    /// A chat with a running turn cannot be finished; once the turn ends, it can.
+    #[tokio::test]
+    async fn a_working_chat_cannot_be_finished() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let (scheduler, exec) = new_chat_scheduler(&db);
+        let bot = BotId::new("bot_a");
+        let chat = scheduler
+            .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
+            .await?
+            .session_id;
+        let running = scheduler
+            .submit_chat_turn(&chat, "hold_chat".to_owned())
+            .await?;
+        wait_for_running_turn(&scheduler).await;
+
+        let err = scheduler
+            .finish_direct_chat(&chat)
+            .await
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("still working or waiting"), "{err}");
+        assert!(scheduler
+            .list_direct_chats(DirectChatScope::Project(None), &bot)
+            .await?
+            .iter()
+            .all(|c| c.finished_at_ms.is_none()));
+
+        exec.task_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), running).await???;
+        scheduler.finish_direct_chat(&chat).await?;
+        Ok(())
+    }
+
     /// `/new` while the current chat is working starts a new chat and leaves the old one as it
     /// is: its running turn is not cancelled and finishes in the old chat.
     #[tokio::test]

@@ -9,9 +9,10 @@
 //! The user can **finish** a chat ([`SessionScheduler::finish_direct_chat`]) when its work is
 //! done: the sidebar moves it to the Bot's "Completed" group, and the chat takes no user
 //! message until the user resumes it ([`SessionScheduler::resume_direct_chat`]). Its history
-//! stays readable. Finishing stops nothing: a running turn goes on, and the callback of a task
-//! that the chat started is still delivered to it. A finished chat is never the Bot's "latest"
-//! chat, and `/new` does not reuse it.
+//! stays readable. The callback of a task that the chat started is still delivered to it. A
+//! chat that works or waits (a turn runs, waits for input or is queued) cannot be finished:
+//! the user stops it first. A finished chat is never the Bot's "latest" chat, and `/new` does
+//! not reuse it.
 //!
 //! [`SessionScheduler::start_new_direct_chat`] (`/new`, and the "+" of a Bot in the sidebar)
 //! starts a new chat for the Bot. The other chats are not touched: a running turn goes on, and
@@ -279,7 +280,8 @@ impl SessionScheduler {
     }
 
     /// Finishes the direct chat `session_id`: it moves to the Bot's "Completed" group and takes
-    /// no user message until [`Self::resume_direct_chat`]. A running turn goes on.
+    /// no user message until [`Self::resume_direct_chat`]. Refused while the chat works or
+    /// waits (a turn runs, waits for input or is queued): the user stops it first.
     pub async fn finish_direct_chat(&self, session_id: &SessionId) -> Result<()> {
         self.set_direct_chat_finished(session_id, true).await
     }
@@ -298,9 +300,17 @@ impl SessionScheduler {
             .set_direct_chat_finished(session_id, finished.then_some(now), now)
             .await?
         {
-            return Err(CoreError::InvalidOperation(format!(
-                "session `{session_id}` is not a direct chat"
-            )));
+            let record = self.db.sessions().get_session(session_id).await?;
+            let direct = record
+                .as_ref()
+                .is_some_and(|r| r.kind == SessionKind::Chat && r.channel_key.is_none());
+            return Err(CoreError::InvalidOperation(if direct {
+                format!(
+                    "chat `{session_id}` is still working or waiting; stop it before you finish it"
+                )
+            } else {
+                format!("session `{session_id}` is not a direct chat")
+            }));
         }
         // The new `updated_at_ms` tells the skins that list the chats to load them again. A
         // chat from before the last restart is not in the World yet: it goes in, idle.

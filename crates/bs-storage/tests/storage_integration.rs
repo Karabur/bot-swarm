@@ -1850,6 +1850,58 @@ async fn direct_chat_finishes_and_resumes() -> Result<()> {
     Ok(())
 }
 
+/// A direct chat that works or waits (state not terminal) or has a queued turn cannot be
+/// finished; resuming is never refused.
+#[tokio::test]
+async fn a_busy_direct_chat_cannot_be_finished() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+    let repo = db.sessions();
+    let chat = SessionRecord {
+        session_id: SessionId::new("sess_chat"),
+        project_id: None,
+        bot_id: Some(BotId::new("bot_a")),
+        kind: SessionKind::Chat,
+        channel_key: None,
+        origin_session_id: None,
+        title: "Chat".to_owned(),
+        state: SessionState::Completed,
+        worktree_path: None,
+        worktree_branch: None,
+        trigger_provenance: None,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+    };
+    repo.upsert_session(&chat).await?;
+    let id = &chat.session_id;
+
+    for busy in [
+        SessionState::Queued,
+        SessionState::Thinking,
+        SessionState::Acting,
+        SessionState::WaitingInput,
+    ] {
+        repo.update_session_state(id, busy, 20).await?;
+        assert!(
+            !repo.set_direct_chat_finished(id, Some(30), 30).await?,
+            "{busy}"
+        );
+        assert!(repo.set_direct_chat_finished(id, None, 30).await?, "{busy}");
+    }
+    assert_eq!(repo.session_finished_at(id).await?, None);
+
+    repo.update_session_state(id, SessionState::Completed, 40)
+        .await?;
+    let queued = repo
+        .insert_pending_chat_turn(id, "next", "user", None, 40)
+        .await?;
+    assert!(!repo.set_direct_chat_finished(id, Some(50), 50).await?);
+    repo.delete_pending_chat_turn(queued).await?;
+    assert!(repo.set_direct_chat_finished(id, Some(50), 50).await?);
+    assert_eq!(repo.session_finished_at(id).await?, Some(50));
+    Ok(())
+}
+
 /// `DirectChatScope::AnyProject` lists the Bot's direct chats in every Project and outside any
 /// Project, newest activity first; group chats, tasks and other Bots' chats stay out.
 #[tokio::test]

@@ -11,6 +11,9 @@ import { ApprovalBadge } from "./approvals/ApprovalBadge.js";
 import { ChatStartPicker } from "./projects/ChatStartPicker.js";
 import "./BotRoster.css";
 
+/** A chat in one of these states works or waits: it cannot be finished until it stops. */
+const BUSY_STATES = new Set(["queued", "thinking", "acting", "waiting_input", "waiting_subagents"]);
+
 /** Chats listed under a Bot before "Show more". */
 export const BOT_CHATS_SHOWN = 5;
 
@@ -37,7 +40,8 @@ export interface BotRosterProps {
  * Project). A click on a chat opens it; a click on the Bot opens its most recent active chat.
  * The Bot's "new chat" button opens a picker of Projects; a Bot with no active chat opens it
  * too. A chat's "Finish" button (on hover or focus) moves it to the Bot's "Completed" group,
- * the last item under the Bot, collapsed until the user opens it.
+ * the last item under the Bot, collapsed until the user opens it. The button is off while the
+ * chat works or waits: the user stops it first.
  */
 export function BotRoster(props: BotRosterProps): ReactNode {
   const world = useWorld();
@@ -126,6 +130,7 @@ function BotRow(props: {
   function chatRow(chat: ChatListItem, finished: boolean): ReactNode {
     const project = projects.find((p) => p.id === chat.project_id);
     const open = chat.session_id === openSessionId;
+    const busy = BUSY_STATES.has(world.getSession(chat.session_id)?.state ?? "");
     return (
       <div key={chat.session_id} className="bs-chat-row-wrap">
         <button
@@ -147,7 +152,8 @@ function BotRow(props: {
             type="button"
             className="bs-row-action bs-chat-row-action"
             data-finish-chat={chat.session_id}
-            title="Finish chat"
+            disabled={busy}
+            title={busy ? "Stop the work in this chat to finish it" : "Finish chat"}
             aria-label={`Finish chat: ${chat.title}`}
             onClick={() => finish(chat)}
           >

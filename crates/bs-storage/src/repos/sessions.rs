@@ -272,7 +272,9 @@ impl SessionsRepo {
 
     /// Finishes (`finished_at_ms` is `Some`) or resumes (`None`) the direct chat `session_id`
     /// and sets its `updated_at_ms`. Returns `false` when `session_id` is not a direct chat
-    /// (a `chat` session without a group channel key).
+    /// (a `chat` session without a group channel key), or, to finish, when the chat is busy:
+    /// its state is not terminal (a turn runs or waits) or a turn is queued for it. The check
+    /// and the write are one statement, so a turn that starts at the same time cannot slip in.
     pub async fn set_direct_chat_finished(
         &self,
         session_id: &SessionId,
@@ -284,7 +286,11 @@ impl SessionsRepo {
             .write(move |conn| {
                 let changed = conn.execute(
                     "UPDATE sessions SET finished_at_ms = ?2, updated_at_ms = ?3
-                     WHERE session_id = ?1 AND kind = 'chat' AND channel_key IS NULL",
+                     WHERE session_id = ?1 AND kind = 'chat' AND channel_key IS NULL
+                       AND (?2 IS NULL
+                            OR (state IN ('completed', 'failed', 'cancelled')
+                                AND NOT EXISTS (SELECT 1 FROM pending_chat_turns p
+                                                 WHERE p.session_id = sessions.session_id)))",
                     params![id, finished_at_ms, updated_at_ms],
                 )?;
                 Ok(changed > 0)
