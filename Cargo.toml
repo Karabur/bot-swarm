@@ -114,7 +114,7 @@ url = "2"
 urlencoding = "2"
 walkdir = "2"
 zeroize = { version = "1", features = ["derive"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Keep `target/` small: each worktree has its own, and a full debug build with every test
 # binary reached 40 GB (2026-12-02). Incremental caches were a third of that, and full debug
