@@ -123,6 +123,48 @@
   color: var(--bs-text);
 }
 
+/* A row indented under a sidebar row: a chat of a Bot, a channel of a Project. */
+.bs-chat-row {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-8);
+  width: 100%;
+  min-width: 0;
+  padding: var(--bs-space-4) var(--bs-space-8) var(--bs-space-4) var(--bs-space-24);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  font-family: inherit;
+  font-size: var(--bs-font-size-md);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--bs-motion), color var(--bs-motion);
+}
+.bs-chat-row:hover {
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text);
+}
+.bs-chat-row[data-selected="true"] {
+  background: var(--bs-selected);
+  color: var(--bs-text);
+}
+.bs-chat-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The `#` before a channel name. */
+.bs-hash {
+  width: var(--bs-icon-size);
+  text-align: center;
+  font-weight: 600;
+  font-size: var(--bs-font-size-base);
+  color: var(--bs-text-muted);
+  flex-shrink: 0;
+}
+
 /* ---------- Controls ---------- */
 
 .bs-btn {

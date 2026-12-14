@@ -77,9 +77,10 @@ describe("skin-classic-dashboard", () => {
     await waitFor(() => expect(chatSelected("sess_bot_reviewer")).toBe("true"));
     expect(chatSelected("sess_bot_main")).toBe("false");
 
-    // A click on a Project opens its group chat.
+    // A click on a Project opens its group chat; its #workspace row is selected.
     view.click('[data-project-id="proj_acme"] [data-action="select-project"]');
     expect(need(view.container, '[data-project-id="proj_acme"]').getAttribute("data-active")).toBe("true");
+    expect(selected('[data-project-group="proj_acme"] [data-action="open-channel"]')).toBe("true");
     expect(chatSelected("sess_bot_reviewer")).toBe("false");
 
     fireEvent.keyDown(window, { key: "1", ctrlKey: true });

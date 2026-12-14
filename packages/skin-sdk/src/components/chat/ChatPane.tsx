@@ -24,6 +24,7 @@ import { MessageList } from "./MessageList.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { parseSlashCommand } from "./slash-commands.js";
 import { ApprovalPanel } from "../approvals/ApprovalPanel.js";
+import { MentionScopeProvider, type OpenBotChat } from "./BotMention.js";
 import { useChatActions } from "./useChatActions.js";
 import { useChatCommands } from "./useChatCommands.js";
 import { useConversation } from "./useConversation.js";
@@ -57,6 +58,11 @@ export interface ChatPaneProps {
   onTaskSpawned?: (sessionId: SessionId) => void;
   /** The user asked to see the Task of a "Task Completed" card. */
   onInspectSession?: (sessionId: SessionId) => void;
+  /**
+   * The user chose "Chat with <Bot>" on a Bot's `@mention` in a message: open the Bot's chat
+   * in `projectId`, this chat's Project. Without it a mention is plain text.
+   */
+  onOpenBotChat?: OpenBotChat;
 }
 
 /**
@@ -64,7 +70,8 @@ export interface ChatPaneProps {
  * Enter sends the draft; ⌘Enter runs it as a background Task. A draft whose first word is a
  * slash command of the host (`/new`) runs that command instead of being sent; `/` opens a
  * popup of the commands. A finished direct chat shows its history with a Resume button in
- * place of the composer.
+ * place of the composer. A Bot's `@mention` in a message opens a popover with "Chat with
+ * <Bot>" (with `onOpenBotChat`).
  */
 export function ChatPane(props: ChatPaneProps): ReactNode {
   const { mode = "dm", botId } = props;
@@ -283,24 +290,26 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
             {headerRole && <span className="bs-chat-role">{headerRole}</span>}
           </div>
         </header>
-        <MessageList
-          mode={mode}
-          conversation={conversation}
-          working={working}
-          scroll={scroll}
-          containerRef={paneRef}
-          emptyStage={
-            <EmptyStage
-              name={heading}
-              title={group ? `Collaborate in #${channelLabel(target)}` : `Ask ${heading} anything`}
-              onSend={(text) => submit(text, false)}
-              onSpawnTask={spawnTask}
-            />
-          }
-          onRetry={retry}
-          onSpinOff={spinOffTask}
-          onInspectSession={props.onInspectSession}
-        />
+        <MentionScopeProvider projectId={projectId ?? null} onOpenBotChat={props.onOpenBotChat}>
+          <MessageList
+            mode={mode}
+            conversation={conversation}
+            working={working}
+            scroll={scroll}
+            containerRef={paneRef}
+            emptyStage={
+              <EmptyStage
+                name={heading}
+                title={group ? `Collaborate in #${channelLabel(target)}` : `Ask ${heading} anything`}
+                onSend={(text) => submit(text, false)}
+                onSpawnTask={spawnTask}
+              />
+            }
+            onRetry={retry}
+            onSpinOff={spinOffTask}
+            onInspectSession={props.onInspectSession}
+          />
+        </MentionScopeProvider>
         {/* The approvals that wait in this chat. */}
         <ApprovalPanel botId={dmBotId} projectId={projectId} />
         {finished ? (

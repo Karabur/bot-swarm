@@ -295,3 +295,58 @@
   font-size: var(--bs-font-size-md);
   color: var(--bs-on-scrim);
 }
+
+/* A Bot's `@mention` in a message: a click opens its card (BotMention). */
+.bs-mention {
+  appearance: none;
+  display: inline;
+  padding: 0 var(--bs-space-2);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--bs-motion);
+}
+.bs-mention:hover,
+.bs-mention[aria-expanded="true"] {
+  background: var(--bs-fill-strong);
+}
+.bs-mention-card {
+  width: 240px;
+}
+.bs-mention-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-8);
+  min-width: 0;
+  padding: var(--bs-space-12) var(--bs-space-12) var(--bs-space-8);
+}
+.bs-mention-card-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.bs-mention-card-role {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--bs-text-muted);
+  font-size: var(--bs-font-size-sm);
+}
+.bs-mention-card-actions {
+  display: flex;
+  padding: 0 var(--bs-space-12) var(--bs-space-12);
+}
+.bs-mention-card-actions .bs-btn {
+  flex: 1;
+}
+.bs-mention-card .bs-popover-note {
+  margin: 0 var(--bs-space-12) var(--bs-space-8);
+}

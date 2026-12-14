@@ -172,7 +172,8 @@ function ClassicDashboard() {
             if (dm) setPicked({ ...dm, sessionId: id });
           },
           onTaskSpawned: () => setPanelPinnedOpen(true),
-          onInspectSession: inspectSession
+          onInspectSession: inspectSession,
+          onOpenBotChat: (botId, chatProject) => openChat(botId, void 0, chatProject)
         }
       )
     ] }),

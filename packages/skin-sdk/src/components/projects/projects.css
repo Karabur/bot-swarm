@@ -96,6 +96,14 @@
   color: var(--bs-text);
 }
 
+/* The Project's channels, indented under its row: its group chat, `# workspace`. */
+.bs-proj-channels {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-2);
+  padding: var(--bs-space-2) 0 var(--bs-space-4);
+}
+
 .bs-projects-empty {
   padding: var(--bs-space-4) var(--bs-space-8);
 }

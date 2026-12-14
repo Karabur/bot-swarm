@@ -3,7 +3,11 @@ import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { ProjectId, WorldProject } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import { ProjectIcon } from "../../ui/ProjectIcon.js";
-import { PROJECT_WORKSPACE_TOPIC, canonicalChannelId } from "../../utils/channels.js";
+import {
+  PROJECT_WORKSPACE_TOPIC,
+  canonicalChannelId,
+  channelDisplayName,
+} from "../../utils/channels.js";
 import { errorMessage } from "../../utils/errors.js";
 import { projectIdFromName } from "../../utils/project-id.js";
 import { ApprovalBadge } from "../approvals/ApprovalBadge.js";
@@ -12,7 +16,7 @@ import { ProjectIconPicker } from "./ProjectIconPicker.js";
 import "./projects.css";
 
 export interface ProjectListProps {
-  /** The Project whose group chat is open. Its row is selected. */
+  /** The Project whose group chat is open. Its `#workspace` row is selected. */
   selectedProjectId?: ProjectId;
   /** The Project the sidebar is focused on. Its focus button stays on and shows it. */
   focusedProjectId?: ProjectId;
@@ -31,8 +35,9 @@ export interface ProjectListProps {
 
 /**
  * The Projects of this node. Each row shows the Project's icon (a click picks another), its
- * name, and on hover a focus button and a "new chat" button. A click on the row opens the
- * Project's group chat.
+ * name, and on hover a focus button and a "new chat" button. Under the row is the Project's
+ * group chat channel, `# workspace`. A click on the channel or on the Project row opens the
+ * group chat.
  */
 export function ProjectList(props: ProjectListProps): ReactNode {
   const client = useSkinClient();
@@ -102,12 +107,7 @@ export function ProjectList(props: ProjectListProps): ReactNode {
             project={project}
             active={project.id === props.selectedProjectId}
             focused={project.id === props.focusedProjectId}
-            onSelect={() =>
-              props.onSelectProject?.(
-                project.id,
-                canonicalChannelId(PROJECT_WORKSPACE_TOPIC, project.id),
-              )
-            }
+            onSelect={(channelId) => props.onSelectProject?.(project.id, channelId)}
             onToggleFocus={() =>
               props.onFocusProject?.(project.id === props.focusedProjectId ? undefined : project.id)
             }
@@ -149,11 +149,14 @@ function ProjectRow(props: {
   project: WorldProject;
   active: boolean;
   focused: boolean;
-  onSelect: () => void;
+  /** Opens the group chat channel `channelId` of the Project. */
+  onSelect: (channelId: string) => void;
   onToggleFocus: () => void;
   onOpenChat?: OpenChat;
 }): ReactNode {
   const { project } = props;
+  const channelId = canonicalChannelId(PROJECT_WORKSPACE_TOPIC, project.id);
+  const channelName = channelDisplayName(channelId);
   const iconRef = useRef<HTMLButtonElement>(null);
   const newChatRef = useRef<HTMLButtonElement>(null);
   const [popover, setPopover] = useState<"icon" | "chat" | null>(null);
@@ -161,78 +164,95 @@ function ProjectRow(props: {
   const focusLabel = props.focused ? `Show all Projects` : `Focus on ${project.name}`;
 
   return (
-    <div
-      className="bs-row-wrap bs-proj-item"
-      data-project-id={project.id}
-      data-active={props.active}
-      data-focused={props.focused}
-      data-popover-open={popover !== null}
-    >
-      <button
-        type="button"
-        className="bs-proj-row"
-        data-action="select-project"
+    <div className="bs-proj-group" data-project-group={project.id}>
+      <div
+        className="bs-row-wrap bs-proj-item"
+        data-project-id={project.id}
         data-active={props.active}
-        aria-current={props.active ? "true" : undefined}
-        title={`${project.name}: group chat`}
-        onClick={props.onSelect}
+        data-focused={props.focused}
+        data-popover-open={popover !== null}
       >
-        <span className="bs-proj-name">{project.name}</span>
-        <span className="bs-nav-right">
-          {project.pending_config_trust && <span className="bs-badge">review</span>}
-          <ApprovalBadge project_id={project.id} />
-        </span>
-      </button>
-      <button
-        ref={iconRef}
-        type="button"
-        className="bs-proj-icon-btn"
-        data-action="pick-project-icon"
-        title={`Change the icon of ${project.name}`}
-        aria-label={`Change the icon of ${project.name}`}
-        aria-haspopup="dialog"
-        aria-expanded={popover === "icon"}
-        onClick={() => toggle("icon")}
-      >
-        <ProjectIcon project={project} />
-      </button>
-      <div className="bs-row-actions">
         <button
           type="button"
-          className="bs-row-action bs-focus-btn"
-          data-action="focus-project"
-          aria-pressed={props.focused}
-          title={focusLabel}
-          aria-label={focusLabel}
-          onClick={props.onToggleFocus}
+          className="bs-proj-row"
+          data-action="select-project"
+          title={`${project.name}: open #${channelName}`}
+          onClick={() => props.onSelect(channelId)}
         >
-          <Icon name="focus" />
+          <span className="bs-proj-name">{project.name}</span>
+          <span className="bs-nav-right">
+            {project.pending_config_trust && <span className="bs-badge">review</span>}
+            <ApprovalBadge project_id={project.id} />
+          </span>
         </button>
         <button
-          ref={newChatRef}
+          ref={iconRef}
           type="button"
-          className="bs-row-action"
-          data-new-chat-project={project.id}
-          title={`New chat in ${project.name}`}
-          aria-label={`New chat in ${project.name}`}
+          className="bs-proj-icon-btn"
+          data-action="pick-project-icon"
+          title={`Change the icon of ${project.name}`}
+          aria-label={`Change the icon of ${project.name}`}
           aria-haspopup="dialog"
-          aria-expanded={popover === "chat"}
-          onClick={() => toggle("chat")}
+          aria-expanded={popover === "icon"}
+          onClick={() => toggle("icon")}
         >
-          <Icon name="message-square-plus" />
+          <ProjectIcon project={project} />
+        </button>
+        <div className="bs-row-actions">
+          <button
+            type="button"
+            className="bs-row-action bs-focus-btn"
+            data-action="focus-project"
+            aria-pressed={props.focused}
+            title={focusLabel}
+            aria-label={focusLabel}
+            onClick={props.onToggleFocus}
+          >
+            <Icon name="focus" />
+          </button>
+          <button
+            ref={newChatRef}
+            type="button"
+            className="bs-row-action"
+            data-new-chat-project={project.id}
+            title={`New chat in ${project.name}`}
+            aria-label={`New chat in ${project.name}`}
+            aria-haspopup="dialog"
+            aria-expanded={popover === "chat"}
+            onClick={() => toggle("chat")}
+          >
+            <Icon name="message-square-plus" />
+          </button>
+        </div>
+        {popover === "icon" && (
+          <ProjectIconPicker project={project} anchorRef={iconRef} onClose={() => setPopover(null)} />
+        )}
+        {popover === "chat" && (
+          <ChatStartPicker
+            subject={{ projectId: project.id }}
+            anchorRef={newChatRef}
+            onOpenChat={(...args) => props.onOpenChat?.(...args)}
+            onClose={() => setPopover(null)}
+          />
+        )}
+      </div>
+      <div className="bs-proj-channels" role="group" aria-label={`Channels of ${project.name}`}>
+        <button
+          type="button"
+          className="bs-chat-row bs-channel-row"
+          data-action="open-channel"
+          data-channel-id={channelId}
+          data-selected={props.active}
+          aria-current={props.active ? "true" : undefined}
+          title={`${project.name}: group chat`}
+          onClick={() => props.onSelect(channelId)}
+        >
+          <span className="bs-hash" aria-hidden="true">
+            #
+          </span>
+          <span className="bs-chat-title">{channelName}</span>
         </button>
       </div>
-      {popover === "icon" && (
-        <ProjectIconPicker project={project} anchorRef={iconRef} onClose={() => setPopover(null)} />
-      )}
-      {popover === "chat" && (
-        <ChatStartPicker
-          subject={{ projectId: project.id }}
-          anchorRef={newChatRef}
-          onOpenChat={(...args) => props.onOpenChat?.(...args)}
-          onClose={() => setPopover(null)}
-        />
-      )}
     </div>
   );
 }

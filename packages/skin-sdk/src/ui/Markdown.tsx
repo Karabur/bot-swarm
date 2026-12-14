@@ -8,10 +8,29 @@ import { createElement, type CSSProperties, type ReactNode } from "react";
  * Supported: fenced code blocks (```lang), ATX headings (`#` to `######`), inline `code`,
  * **bold**, *italic*, bullet lists (`- ` / `* `), numbered lists (`1. ` / `1) `), pipe tables
  * (a header row, a `---` separator row, then body rows) and `http(s)://` links.
+ *
+ * With `renderMention`, each `@name` in plain text (not in code) becomes what it returns.
  */
-export function Markdown({ text }: { text: string }): ReactNode {
-  return parseBlocks(text).map((block, index) => <Block key={index} block={block} />);
+export function Markdown({
+  text,
+  renderMention,
+}: {
+  text: string;
+  renderMention?: RenderMention;
+}): ReactNode {
+  return parseBlocks(text).map((block, index) => (
+    <Block key={index} block={block} mention={renderMention} />
+  ));
 }
+
+/** Renders the mention `@name` (without the `@`); `key` is its React key. */
+export type RenderMention = (name: string, key: string) => ReactNode;
+
+/**
+ * `@name` after the start of the text, a space or an opening mark: the same rule as the
+ * mention parser of Core, so an email address is no mention.
+ */
+const MENTION = /(^|[\s(\[{"',;:])@([A-Za-z0-9_-]+)/g;
 
 type CellAlign = "left" | "center" | "right" | null;
 
@@ -150,12 +169,12 @@ function cellAlign(separator: string): CellAlign {
   return null;
 }
 
-function Block({ block }: { block: MdBlock }): ReactNode {
+function Block({ block, mention }: { block: MdBlock; mention?: RenderMention }): ReactNode {
   switch (block.type) {
     case "paragraph":
-      return <p className="bs-md-p">{inline(block.text)}</p>;
+      return <p className="bs-md-p">{inline(block.text, mention)}</p>;
     case "heading":
-      return createElement(`h${block.level}`, { className: "bs-md-h" }, inline(block.text));
+      return createElement(`h${block.level}`, { className: "bs-md-h" }, inline(block.text, mention));
     case "code":
       return (
         <pre className="bs-md-pre" data-lang={block.lang || undefined}>
@@ -165,7 +184,7 @@ function Block({ block }: { block: MdBlock }): ReactNode {
         </pre>
       );
     case "list": {
-      const items = block.items.map((item, index) => <li key={index}>{inline(item)}</li>);
+      const items = block.items.map((item, index) => <li key={index}>{inline(item, mention)}</li>);
       return block.ordered ? (
         <ol className="bs-md-ol" start={block.start !== 1 ? block.start : undefined}>
           {items}
@@ -175,11 +194,16 @@ function Block({ block }: { block: MdBlock }): ReactNode {
       );
     }
     case "table":
-      return <Table {...block} />;
+      return <Table {...block} mention={mention} />;
   }
 }
 
-function Table(props: { header: string[]; aligns: CellAlign[]; rows: string[][] }): ReactNode {
+function Table(props: {
+  header: string[];
+  aligns: CellAlign[];
+  rows: string[][];
+  mention?: RenderMention;
+}): ReactNode {
   const style = (column: number): CSSProperties | undefined => {
     const align = props.aligns[column];
     return align ? { textAlign: align } : undefined;
@@ -190,7 +214,7 @@ function Table(props: { header: string[]; aligns: CellAlign[]; rows: string[][] 
         <tr>
           {props.header.map((cell, column) => (
             <th key={column} style={style(column)}>
-              {inline(cell)}
+              {inline(cell, props.mention)}
             </th>
           ))}
         </tr>
@@ -200,7 +224,7 @@ function Table(props: { header: string[]; aligns: CellAlign[]; rows: string[][] 
           <tr key={row}>
             {props.header.map((_, column) => (
               <td key={column} style={style(column)}>
-                {inline(cells[column] ?? "")}
+                {inline(cells[column] ?? "", props.mention)}
               </td>
             ))}
           </tr>
@@ -221,11 +245,28 @@ function isSafeHttpUrl(url: string): boolean {
 
 const INLINE_TOKEN = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\([^)]+\))/g;
 
-/** Inline `code`, **bold**, *italic* and [links](https://…); everything else is plain text. */
-function inline(text: string): ReactNode[] {
-  return text.split(INLINE_TOKEN).map((token, index) => {
+/** Plain text, with each `@name` replaced by `mention` (when given). */
+function plain(text: string, keyBase: string, mention?: RenderMention): ReactNode[] {
+  if (!mention) return [text];
+  const out: ReactNode[] = [];
+  let last = 0;
+  for (const match of text.matchAll(MENTION)) {
+    const at = match.index + match[1].length;
+    out.push(text.slice(last, at), mention(match[2], `${keyBase}@${at}`));
+    last = at + 1 + match[2].length;
+  }
+  out.push(text.slice(last));
+  return out;
+}
+
+/**
+ * Inline `code`, **bold**, *italic*, [links](https://…) and `@mentions` (with `mention`);
+ * everything else is plain text.
+ */
+function inline(text: string, mention?: RenderMention): ReactNode[] {
+  return text.split(INLINE_TOKEN).flatMap((token, index): ReactNode | ReactNode[] => {
     // `split` with one capture group puts the tokens at the odd indexes.
-    if (index % 2 === 0) return token;
+    if (index % 2 === 0) return plain(token, String(index), mention);
     if (token.startsWith("`")) {
       return (
         <code key={index} className="bs-md-inline-code">
@@ -233,8 +274,12 @@ function inline(text: string): ReactNode[] {
         </code>
       );
     }
-    if (token.startsWith("**")) return <strong key={index}>{token.slice(2, -2)}</strong>;
-    if (token.startsWith("*")) return <em key={index}>{token.slice(1, -1)}</em>;
+    if (token.startsWith("**")) {
+      return <strong key={index}>{plain(token.slice(2, -2), `${index}`, mention)}</strong>;
+    }
+    if (token.startsWith("*")) {
+      return <em key={index}>{plain(token.slice(1, -1), `${index}`, mention)}</em>;
+    }
     const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
     if (link && isSafeHttpUrl(link[2])) {
       return (

@@ -20,9 +20,20 @@ function placeBeside(anchor: DOMRect, width: number, height: number): Place {
   return { left: Math.round(left), top: Math.round(top) };
 }
 
+/** Below the anchor (above it when there is no room), left-aligned, kept in the window. */
+function placeBelow(anchor: DOMRect, width: number, height: number): Place {
+  const viewW = window.innerWidth;
+  const viewH = window.innerHeight;
+  const left = Math.max(MARGIN, Math.min(anchor.left, viewW - width - MARGIN));
+  let top = anchor.bottom + GAP;
+  if (top + height > viewH - MARGIN) top = Math.max(MARGIN, anchor.top - GAP - height);
+  return { left: Math.round(left), top: Math.round(top) };
+}
+
 /**
- * A popover next to a control in the sidebar: a dialog in `document.body`, placed right of
- * `anchorRef` (or left of it, near the window's right edge). A press outside it and Escape
+ * A popover next to a control: a dialog in `document.body`. By default it is placed right of
+ * `anchorRef` (or left of it, near the window's right edge), for a control in the sidebar;
+ * with `placement="below"` it is under the anchor (or above it), for a word in a text. A press outside it and Escape
  * call `onClose`; then the anchor gets the focus back. A press on the anchor is left to the
  * anchor, which toggles the popover.
  */
@@ -30,10 +41,13 @@ export function AnchoredPopover(props: {
   anchorRef: RefObject<HTMLElement | null>;
   label: string;
   className?: string;
+  /** Where the popover goes: `beside` the anchor (default) or `below` it. */
+  placement?: "beside" | "below";
   onClose: () => void;
   children: ReactNode;
 }): ReactNode {
   const { anchorRef, onClose } = props;
+  const placeAt = props.placement === "below" ? placeBelow : placeBeside;
   const ref = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState<Place>();
 
@@ -52,7 +66,7 @@ export function AnchoredPopover(props: {
     const box = ref.current;
     if (!anchor || !box) return;
     const update = (): void => {
-      const next = placeBeside(anchor.getBoundingClientRect(), box.offsetWidth, box.offsetHeight);
+      const next = placeAt(anchor.getBoundingClientRect(), box.offsetWidth, box.offsetHeight);
       setPlace((prev) => (prev?.left === next.left && prev.top === next.top ? prev : next));
     };
     update();
@@ -64,7 +78,7 @@ export function AnchoredPopover(props: {
       observer.disconnect();
       window.removeEventListener("resize", update);
     };
-  }, [anchorRef]);
+  }, [anchorRef, placeAt]);
 
   return createPortal(
     <div

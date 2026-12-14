@@ -23,7 +23,7 @@ export { usePrefersReducedMotion } from "./hooks/usePrefersReducedMotion.js";
 export { Icon, IconNodeSvg, ProviderLogo } from "./ui/Icon.js";
 export { ProjectIcon } from "./ui/ProjectIcon.js";
 export { AnchoredPopover } from "./ui/AnchoredPopover.js";
-export { Markdown } from "./ui/Markdown.js";
+export { Markdown, type RenderMention } from "./ui/Markdown.js";
 export { StatusDot } from "./ui/StatusDot.js";
 export { ICONS, PROVIDER_LOGOS, type IconName, type IconNode } from "./utils/icons.js";
 export {
@@ -89,6 +89,7 @@ export {
   type ActiveSessionsRailProps,
 } from "./components/rail/ActiveSessionsRail.js";
 export { ChatPane, type ChatPaneProps } from "./components/chat/ChatPane.js";
+export { botForMention, type OpenBotChat } from "./components/chat/BotMention.js";
 export { ApprovalPanel, type ApprovalPanelProps } from "./components/approvals/ApprovalPanel.js";
 export {
   approvalKey,

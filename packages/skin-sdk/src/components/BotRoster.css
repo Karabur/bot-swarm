@@ -16,14 +16,6 @@
   min-width: 0;
   flex: 1;
 }
-.bs-hash {
-  width: var(--bs-icon-size);
-  text-align: center;
-  font-weight: 600;
-  font-size: var(--bs-font-size-base);
-  color: var(--bs-text-muted);
-  flex-shrink: 0;
-}
 .bs-bot-meta {
   display: flex;
   flex-direction: column;
@@ -117,37 +109,6 @@
   flex-direction: column;
   gap: var(--bs-space-2);
   padding: var(--bs-space-2) 0 var(--bs-space-4);
-}
-.bs-chat-row {
-  appearance: none;
-  display: flex;
-  align-items: center;
-  gap: var(--bs-space-8);
-  width: 100%;
-  min-width: 0;
-  padding: var(--bs-space-4) var(--bs-space-8) var(--bs-space-4) var(--bs-space-24);
-  border: none;
-  border-radius: var(--bs-radius-sm);
-  background: transparent;
-  color: var(--bs-text-muted);
-  font-family: inherit;
-  font-size: var(--bs-font-size-md);
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--bs-motion), color var(--bs-motion);
-}
-.bs-chat-row:hover {
-  background: var(--bs-fill-subtle);
-  color: var(--bs-text);
-}
-.bs-chat-row[data-selected="true"] {
-  background: var(--bs-selected);
-  color: var(--bs-text);
-}
-.bs-chat-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .bs-chat-more {
   font-size: var(--bs-font-size-sm);

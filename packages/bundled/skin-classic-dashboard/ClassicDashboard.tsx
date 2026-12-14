@@ -215,6 +215,7 @@ export function ClassicDashboard(): ReactNode {
           }}
           onTaskSpawned={() => setPanelPinnedOpen(true)}
           onInspectSession={inspectSession}
+          onOpenBotChat={(botId, chatProject) => openChat(botId, undefined, chatProject)}
         />
       </main>
 

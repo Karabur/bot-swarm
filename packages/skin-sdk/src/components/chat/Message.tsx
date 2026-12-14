@@ -3,6 +3,7 @@ import type { ChatMessage, SessionId, TaskCallbackEvent } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import { Markdown } from "../../ui/Markdown.js";
 import { StatusDot } from "../../ui/StatusDot.js";
+import { renderBotMention } from "./BotMention.js";
 import { isSessionDivider, type ChatDelivery, type ChatMode } from "./conversation.js";
 import { MessageAttachments } from "./MessageAttachments.js";
 
@@ -21,12 +22,15 @@ export interface MessageProps {
 const MessageBody = memo(function MessageBody({ text }: { text: string }): ReactNode {
   return (
     <div className="bs-msg-body">
-      <Markdown text={text} />
+      <Markdown text={text} renderMention={renderBotMention} />
     </div>
   );
 });
 
-/** One message of the transcript. Its right-click menu has "Spin off as Task" and "Copy text". */
+/**
+ * One message of the transcript. Its right-click menu has "Spin off as Task" and "Copy text".
+ * A Bot's `@mention` in it opens a popover with "Chat with <Bot>" (see `BotMention`).
+ */
 export function Message(props: MessageProps): ReactNode {
   const { message, delivery } = props;
   if (isSessionDivider(message)) {

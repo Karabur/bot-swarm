@@ -37,11 +37,26 @@ describe("<ProjectList>", () => {
     const glyph = (id: string) => need(view.container, `[data-project-id="${id}"] .bs-proj-glyph`);
     expect(glyph("proj_acme").textContent).toBe("A");
     await waitFor(() => expect(glyph("proj_beta").querySelector("svg")).not.toBeNull());
-    expect(
-      need(view.container, '[data-project-id="proj_beta"] [data-action="select-project"]').getAttribute(
-        "data-active",
-      ),
-    ).toBe("true");
+    expect(need(view.container, '[data-project-id="proj_beta"]').getAttribute("data-active")).toBe("true");
+  });
+
+  it("lists the group chat channel under each Project, selected while it is open", () => {
+    const sdk = sdkWithTwoProjects();
+    const onSelectProject = vi.fn();
+    const view = renderWithSdk(
+      <ProjectList selectedProjectId="proj_beta" onSelectProject={onSelectProject} />,
+      sdk,
+    );
+    const channel = (id: string) =>
+      need<HTMLButtonElement>(view.container, `[data-project-group="${id}"] [data-action="open-channel"]`);
+    expect(channel("proj_acme").textContent).toBe("#workspace");
+    expect(channel("proj_acme").getAttribute("data-channel-id")).toBe("proj:proj_acme:workspace");
+    expect(channel("proj_acme").getAttribute("data-selected")).toBe("false");
+    expect(channel("proj_beta").getAttribute("data-selected")).toBe("true");
+    expect(channel("proj_beta").getAttribute("aria-current")).toBe("true");
+
+    fireEvent.click(channel("proj_acme"));
+    expect(onSelectProject).toHaveBeenCalledWith("proj_acme", "proj:proj_acme:workspace");
   });
 
   it("opens the group chat on a click and toggles focus with the focus button", () => {
