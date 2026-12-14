@@ -5,7 +5,9 @@ use anyhow::Result;
 use bs_desktop::chat_commands::{
     chat_command_run_impl, chat_commands_list_impl, ChatCommandResult,
 };
-use bs_desktop::ipc_commands::{chat_history_impl, chat_list_impl, chat_send_message_impl};
+use bs_desktop::ipc_commands::{
+    chat_history_impl, chat_list_impl, chat_send_message_impl, chat_set_finished_impl,
+};
 use bs_desktop::state::{AckTestExecutor, DesktopHostState};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
 use bs_desktop::DesktopError;
@@ -185,6 +187,54 @@ async fn new_starts_another_chat_and_keeps_the_old_one() -> Result<()> {
     let (third, reused) = new_session(run_new(&state, Some(&first)).await?);
     assert_eq!(third, second);
     assert!(reused);
+    Ok(())
+}
+
+/// A finished chat is listed with `finished_at_ms`, keeps its history, refuses a message and is
+/// not the Bot's latest chat; resumed, it takes messages again.
+#[tokio::test]
+async fn a_finished_chat_is_read_only_until_resumed() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = host(&tmp).await?;
+    let (chat, _) = new_session(run_new(&state, None).await?);
+    chat_send_message_impl(&state, bot(), None, Some(chat.to_string()), "hi".to_owned()).await?;
+    wait_for_messages(&state, &chat, 2).await?;
+
+    chat_set_finished_impl(&state, chat.to_string(), true).await?;
+    let list = chat_list_impl(&state, "bot_a".to_owned(), None, None).await?;
+    assert!(list[0].finished_at_ms.is_some());
+    let history = chat_history_impl(&state, bot(), None, Some(chat.to_string()), None).await?;
+    assert_eq!(history.messages.len(), 2);
+    let latest = chat_history_impl(&state, bot(), None, None, None).await?;
+    assert_eq!(latest.session_id, None);
+    assert!(chat_send_message_impl(
+        &state,
+        bot(),
+        None,
+        Some(chat.to_string()),
+        "more".to_owned()
+    )
+    .await
+    .is_err());
+
+    chat_set_finished_impl(&state, chat.to_string(), false).await?;
+    let list = chat_list_impl(&state, "bot_a".to_owned(), None, None).await?;
+    assert_eq!(list[0].finished_at_ms, None);
+    chat_send_message_impl(
+        &state,
+        bot(),
+        None,
+        Some(chat.to_string()),
+        "more".to_owned(),
+    )
+    .await?;
+    wait_for_messages(&state, &chat, 4).await?;
+
+    assert!(
+        chat_set_finished_impl(&state, "not a session".to_owned(), true)
+            .await
+            .is_err()
+    );
     Ok(())
 }
 

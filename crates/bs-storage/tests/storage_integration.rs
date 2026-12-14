@@ -92,7 +92,7 @@ async fn migrations_are_idempotent_and_configure_wal_and_foreign_keys() -> Resul
     assert_eq!(foreign_keys, 1);
     assert_eq!(
         migration_versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     );
 
     for expected in [
@@ -191,7 +191,7 @@ async fn legacy_ensure_table_database_migrates_to_version_2() -> Result<()> {
 
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     );
     assert_eq!(peers, 1, "existing paired peer must survive the upgrade");
     assert_eq!(approvals, 1, "existing consumed approval must survive");
@@ -224,7 +224,7 @@ async fn ensure_migrated_creates_federation_tables_on_unmigrated_handle() -> Res
         .await?;
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     );
     Ok(())
 }
@@ -1769,6 +1769,84 @@ async fn list_direct_chats_lists_a_bots_chats_newest_first() -> Result<()> {
         .map(|c| c.record.session_id.as_str())
         .collect();
     assert_eq!(ids, vec!["sess_no_project"]);
+    Ok(())
+}
+
+/// A direct chat can be finished and resumed; the list says when it was finished, and a later
+/// upsert of the session (a turn) keeps the mark. Group chats and tasks cannot be finished.
+#[tokio::test]
+async fn direct_chat_finishes_and_resumes() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+    let bot = BotId::new("bot_a");
+    let session = |id: &str, kind: SessionKind, channel_key: Option<&str>| SessionRecord {
+        session_id: SessionId::new(id),
+        project_id: None,
+        bot_id: Some(bot.clone()),
+        kind,
+        channel_key: channel_key.map(str::to_owned),
+        origin_session_id: None,
+        title: "Chat".to_owned(),
+        state: SessionState::Completed,
+        worktree_path: None,
+        worktree_branch: None,
+        trigger_provenance: None,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+    };
+    let chat = session("sess_chat", SessionKind::Chat, None);
+    let group = session("sess_group", SessionKind::Chat, Some("proj:p:workspace"));
+    let task = session("sess_task", SessionKind::Task, None);
+    for rec in [&chat, &group, &task] {
+        db.sessions().upsert_session(rec).await?;
+    }
+    let repo = db.sessions();
+
+    assert!(
+        repo.set_direct_chat_finished(&chat.session_id, Some(40), 40)
+            .await?
+    );
+    assert_eq!(repo.session_finished_at(&chat.session_id).await?, Some(40));
+    // A turn upserts the session: the chat stays finished.
+    repo.upsert_session(&SessionRecord {
+        updated_at_ms: 50,
+        ..chat.clone()
+    })
+    .await?;
+    let listed = repo
+        .list_direct_chats(DirectChatScope::Project(None), &bot)
+        .await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].finished_at_ms, Some(40));
+    assert_eq!(listed[0].record.updated_at_ms, 50);
+
+    assert!(
+        repo.set_direct_chat_finished(&chat.session_id, None, 60)
+            .await?
+    );
+    assert_eq!(repo.session_finished_at(&chat.session_id).await?, None);
+    let listed = repo
+        .list_direct_chats(DirectChatScope::Project(None), &bot)
+        .await?;
+    assert_eq!(listed[0].finished_at_ms, None);
+    assert_eq!(listed[0].record.updated_at_ms, 60);
+
+    assert!(
+        !repo
+            .set_direct_chat_finished(&group.session_id, Some(70), 70)
+            .await?
+    );
+    assert!(
+        !repo
+            .set_direct_chat_finished(&task.session_id, Some(70), 70)
+            .await?
+    );
+    assert!(
+        !repo
+            .set_direct_chat_finished(&SessionId::new("sess_missing"), Some(70), 70)
+            .await?
+    );
+    assert_eq!(repo.session_finished_at(&group.session_id).await?, None);
     Ok(())
 }
 

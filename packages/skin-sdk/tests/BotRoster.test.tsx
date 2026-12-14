@@ -151,6 +151,59 @@ describe("<BotRoster>", () => {
     expect(onSelectChat).not.toHaveBeenCalled();
   });
 
+  it("finishes a chat from its row; finished chats sit in a collapsed Completed group, last", async () => {
+    const sdk = createTestSdk();
+    let list: ChatListItem[] = [chat(1, "proj_acme"), chat(2, "proj_acme"), { ...chat(3, null), finished_at_ms: 90 }];
+    sdk.transport.onInvoke("chat_list", (args) => (args?.bot_id === "bot_main" ? list : []));
+    sdk.transport.onInvoke("chat_finish", (args) => {
+      list = list.map((c) => (c.session_id === args?.session_id ? { ...c, finished_at_ms: 99 } : c));
+      return null;
+    });
+    const onSelectChat = vi.fn();
+    const view = renderWithSdk(<BotRoster onSelectChat={onSelectChat} />, sdk);
+    const ids = () =>
+      chatRows(view.container, "bot_main").map((r) => r.getAttribute("data-chat-session-id"));
+    await waitFor(() => expect(ids()).toEqual(["sess_1", "sess_2"]));
+
+    // The Completed group is the Bot's last item, collapsed, with its count.
+    const group = need(view.container, '[data-bot-group="bot_main"] .bs-chat-list');
+    const toggle = need<HTMLButtonElement>(view.container, '[data-action="toggle-completed-chats"]');
+    expect(group.lastElementChild).toBe(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toBe("Completed1");
+    fireEvent.click(toggle);
+    expect(ids()).toEqual(["sess_1", "sess_2", "sess_3"]);
+    // A finished chat has no Finish button.
+    expect(view.container.querySelector('[data-finish-chat="sess_3"]')).toBeNull();
+    fireEvent.click(toggle);
+    expect(ids()).toEqual(["sess_1", "sess_2"]);
+
+    fireEvent.click(need(view.container, '[data-finish-chat="sess_1"]'));
+    expect(callsOf(sdk, "chat_finish")).toEqual([{ session_id: "sess_1" }]);
+    await waitFor(() => expect(ids()).toEqual(["sess_2"]));
+    expect(need(view.container, '[data-action="toggle-completed-chats"]').textContent).toBe("Completed2");
+    expect(onSelectChat).not.toHaveBeenCalled();
+
+    // The Bot row opens the newest active chat, not a finished one.
+    fireEvent.click(need(view.container, '[data-bot-id="bot_main"]'));
+    expect(onSelectChat).toHaveBeenLastCalledWith("bot_main", "sess_2", "proj_acme");
+  });
+
+  it("shows the open finished chat under the collapsed Completed group", async () => {
+    const sdk = createTestSdk();
+    sdk.transport.onInvoke("chat_list", (args) =>
+      args?.bot_id === "bot_main"
+        ? [chat(1, "proj_acme"), { ...chat(2, null), finished_at_ms: 9 }, { ...chat(3, null), finished_at_ms: 8 }]
+        : [],
+    );
+    const view = renderWithSdk(<BotRoster selectedBotId="bot_main" selectedSessionId="sess_3" />, sdk);
+    const ids = () =>
+      chatRows(view.container, "bot_main").map((r) => r.getAttribute("data-chat-session-id"));
+    await waitFor(() => expect(ids()).toEqual(["sess_1", "sess_3"]));
+    expect(need(view.container, '[data-chat-session-id="sess_3"]').getAttribute("data-selected")).toBe("true");
+    expect(need(view.container, '[data-bot-id="bot_main"]').getAttribute("data-selected")).toBe("false");
+  });
+
   it("loads a Bot's chats again when one of its chats changes in the World", async () => {
     const sdk = createTestSdk();
     let title = "New chat";

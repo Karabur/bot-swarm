@@ -107,6 +107,7 @@ Status of each task on 2026-12-03. A phase file holds the details in its **Statu
 | `T6.8` | Images attached to direct chat messages | Built, differs | Paste only (no drag and drop). Direct chat only: not group chat, Steer, Tasks, mobile or federation. |
 | `T6.9` | Slash commands in the chat composer, `/new` | Built | Direct chat only; `/new` is the only command. Since `T6.10`, `/new` keeps the old chat. |
 | `T6.10` | Several chats per Bot, listed under the Bot | Built | No delete or rename. Only `skin-classic-dashboard` lists the chats. |
+| `T6.12` | Finish and resume a chat; "Completed" group under the Bot | Built | Not tried in the running app yet. A task callback into a finished chat runs there; the chat stays finished. |
 | `T7.1` | `skin-classic-dashboard` | Built | |
 | `T7.2` | `skin-iron-hud` | Built | |
 | `T7.3` | `skin-rpg-islands` | Built | |

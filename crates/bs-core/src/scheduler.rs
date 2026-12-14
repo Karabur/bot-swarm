@@ -990,6 +990,9 @@ impl SessionScheduler {
     ) -> Result<oneshot::Receiver<Result<SessionTurnResult>>> {
         self.ensure_not_paused()?;
         let record = self.chat_record(session_id).await?;
+        if matches!(origin, ChatTurnOrigin::User { .. }) {
+            self.ensure_chat_not_finished(session_id).await?;
+        }
 
         let now = now_ms_i64();
         let attachments = match &origin {
@@ -5699,6 +5702,81 @@ mod tests {
             .await?;
         assert!(third.reused);
         assert_eq!(third.session_id, second.session_id);
+        Ok(())
+    }
+
+    /// A finished chat takes no user message until it is resumed, is never the Bot's latest
+    /// chat, and `/new` does not reuse it even when it is blank. Resuming makes it the newest
+    /// chat. Only a direct chat can be finished.
+    #[tokio::test]
+    async fn a_finished_chat_takes_no_message_until_resumed() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let (scheduler, _exec) = new_chat_scheduler(&db);
+        let bot = BotId::new("bot_a");
+        let done = scheduler
+            .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
+            .await?
+            .session_id;
+        scheduler.run_chat_turn(&done, "hello".to_owned()).await?;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let blank = scheduler
+            .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
+            .await?
+            .session_id;
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        scheduler.finish_direct_chat(&done).await?;
+        scheduler.finish_direct_chat(&blank).await?;
+        let chats = scheduler
+            .list_direct_chats(DirectChatScope::Project(None), &bot)
+            .await?;
+        assert!(chats.iter().all(|c| c.finished_at_ms.is_some()));
+        assert_eq!(scheduler.latest_direct_chat(None, &bot).await?, None);
+        let err = scheduler
+            .submit_chat_turn(&done, "more".to_owned())
+            .await
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("is finished"), "{err}");
+        let fresh = scheduler
+            .start_new_direct_chat(None, bot.clone(), "Chat".to_owned())
+            .await?;
+        assert!(!fresh.reused, "a finished blank chat is not reused");
+        assert_ne!(fresh.session_id, blank);
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        scheduler.resume_direct_chat(&done).await?;
+        let chats = scheduler
+            .list_direct_chats(DirectChatScope::Project(None), &bot)
+            .await?;
+        assert_eq!(chats[0].session_id, done);
+        assert_eq!(chats[0].finished_at_ms, None);
+        assert_eq!(
+            scheduler
+                .latest_direct_chat(None, &bot)
+                .await?
+                .map(|r| r.session_id),
+            Some(done.clone())
+        );
+        let reply = scheduler.run_chat_turn(&done, "more".to_owned()).await?;
+        assert_eq!(reply.output_text, "chat-reply: more");
+
+        let group = scheduler
+            .start_chat_session(
+                None,
+                Some(bot.clone()),
+                Some("proj:none:workspace".to_owned()),
+                "Group".to_owned(),
+                None,
+            )
+            .await?;
+        assert!(scheduler.finish_direct_chat(&group).await.is_err());
+        assert!(scheduler
+            .finish_direct_chat(&SessionId::new("sess_missing"))
+            .await
+            .is_err());
         Ok(())
     }
 

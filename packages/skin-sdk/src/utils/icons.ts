@@ -7,6 +7,8 @@ import ArrowUpRight from "lucide/dist/esm/icons/arrow-up-right.mjs";
 import Blocks from "lucide/dist/esm/icons/blocks.mjs";
 import Brain from "lucide/dist/esm/icons/brain.mjs";
 import Check from "lucide/dist/esm/icons/check.mjs";
+import ChevronRight from "lucide/dist/esm/icons/chevron-right.mjs";
+import CircleCheck from "lucide/dist/esm/icons/circle-check.mjs";
 import Cloud from "lucide/dist/esm/icons/cloud.mjs";
 import Focus from "lucide/dist/esm/icons/focus.mjs";
 import Folder from "lucide/dist/esm/icons/folder.mjs";
@@ -18,6 +20,7 @@ import PanelRight from "lucide/dist/esm/icons/panel-right.mjs";
 import Pencil from "lucide/dist/esm/icons/pencil.mjs";
 import Plug from "lucide/dist/esm/icons/plug.mjs";
 import Plus from "lucide/dist/esm/icons/plus.mjs";
+import RotateCcw from "lucide/dist/esm/icons/rotate-ccw.mjs";
 import Server from "lucide/dist/esm/icons/server.mjs";
 import Settings from "lucide/dist/esm/icons/settings.mjs";
 import X from "lucide/dist/esm/icons/x.mjs";
@@ -40,6 +43,8 @@ const ICON_NODES = {
   blocks: Blocks,
   brain: Brain,
   check: Check,
+  "chevron-right": ChevronRight,
+  "circle-check": CircleCheck,
   cloud: Cloud,
   focus: Focus,
   folder: Folder,
@@ -51,6 +56,7 @@ const ICON_NODES = {
   pencil: Pencil,
   plug: Plug,
   plus: Plus,
+  "rotate-ccw": RotateCcw,
   server: Server,
   settings: Settings,
   x: X,

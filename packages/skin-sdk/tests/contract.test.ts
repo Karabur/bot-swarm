@@ -135,6 +135,8 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   chat_attachment_get: [{ session_id: "sess_1", attachment_id: "att_01jz0000000000000000000000" }],
   chat_history: [{ bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", limit: 50 }],
   chat_list: [{ bot_id: "bot_main", project_id: "proj_a", all_projects: true }],
+  chat_finish: [{ session_id: "sess_1" }],
+  chat_resume: [{ session_id: "sess_1" }],
   chat_commands_list: [
     { bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", context: "direct" },
   ],
@@ -508,6 +510,7 @@ const RESULT_SPECS: Record<
       title: "required",
       created_at_ms: "required",
       updated_at_ms: "required",
+      finished_at_ms: "optional",
     } satisfies Spec<ChatListItem>,
   },
   chat_attachment_get: {

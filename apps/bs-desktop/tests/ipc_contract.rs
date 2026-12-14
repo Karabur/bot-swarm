@@ -397,6 +397,7 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
                 title: "New chat".to_owned(),
                 created_at_ms: 3,
                 updated_at_ms: 3,
+                finished_at_ms: None,
             },
             ChatListItem {
                 session_id: sid(),
@@ -404,6 +405,7 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
                 title: "Plan the release".to_owned(),
                 created_at_ms: 1,
                 updated_at_ms: 2,
+                finished_at_ms: Some(2),
             },
         ])?,
     );

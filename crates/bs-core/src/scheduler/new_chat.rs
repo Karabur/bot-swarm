@@ -4,7 +4,14 @@
 //! channel key. A Bot can have several; the sidebar lists them under the Bot, newest activity
 //! first ([`SessionScheduler::list_direct_chats`]). Each chat keeps its own session: its own
 //! history, its own agent CLI conversation (the resume id is stored per session) and its own
-//! FIFO of turns. A chat never ends: the user can reopen any of them and keep talking.
+//! FIFO of turns.
+//!
+//! The user can **finish** a chat ([`SessionScheduler::finish_direct_chat`]) when its work is
+//! done: the sidebar moves it to the Bot's "Completed" group, and the chat takes no user
+//! message until the user resumes it ([`SessionScheduler::resume_direct_chat`]). Its history
+//! stays readable. Finishing stops nothing: a running turn goes on, and the callback of a task
+//! that the chat started is still delivered to it. A finished chat is never the Bot's "latest"
+//! chat, and `/new` does not reuse it.
 //!
 //! [`SessionScheduler::start_new_direct_chat`] (`/new`, and the "+" of a Bot in the sidebar)
 //! starts a new chat for the Bot. The other chats are not touched: a running turn goes on, and
@@ -20,11 +27,11 @@
 //! event. It is ignored now: they are listed and can be reopened like any other chat.
 
 use super::{
-    task_callback_prompt, ChatLane, ChatTurn, ChatTurnOrigin, SessionScheduler, TaskCallbackEvent,
-    TASK_CALLBACK_EVENT_ROLE,
+    now_ms_i64, session_record_to_world, task_callback_prompt, ChatLane, ChatTurn, ChatTurnOrigin,
+    SessionScheduler, TaskCallbackEvent, TASK_CALLBACK_EVENT_ROLE,
 };
-use crate::error::Result;
-use bs_proto::{BotId, ProjectId, SessionId, SessionKind};
+use crate::error::{CoreError, Result};
+use bs_proto::{ActivityKind, BotId, ProjectId, SessionId, SessionKind};
 use bs_storage::{DirectChatScope, NewSessionEvent, SessionRecord, StorageDb};
 use std::sync::Arc;
 
@@ -66,8 +73,10 @@ pub struct DirectChatSummary {
     /// The first user message, shortened to one line; [`NEW_CHAT_TITLE`] until there is one.
     pub title: String,
     pub created_at_ms: i64,
-    /// Last activity (a turn started or ended).
+    /// Last activity (a turn started or ended, the chat was finished or resumed).
     pub updated_at_ms: i64,
+    /// When the user finished the chat; `None` while it is active.
+    pub finished_at_ms: Option<i64>,
 }
 
 /// The title of a direct chat whose first user message with text is `first_user_text`: its
@@ -108,11 +117,12 @@ pub(super) async fn list_direct_chats(
             project_id: chat.record.project_id,
             created_at_ms: chat.record.created_at_ms,
             updated_at_ms: chat.record.updated_at_ms,
+            finished_at_ms: chat.finished_at_ms,
         })
         .collect())
 }
 
-/// The most recently used direct chat of `bot_id` in `project_id`.
+/// The most recently used direct chat of `bot_id` in `project_id` that is not finished.
 pub(super) async fn latest_direct_chat(
     db: &StorageDb,
     project_id: Option<&ProjectId>,
@@ -123,7 +133,7 @@ pub(super) async fn latest_direct_chat(
         .list_direct_chats(DirectChatScope::Project(project_id), bot_id)
         .await?
         .into_iter()
-        .next()
+        .find(|chat| chat.finished_at_ms.is_none())
         .map(|chat| chat.record))
 }
 
@@ -212,8 +222,8 @@ impl SessionScheduler {
         list_direct_chats(&self.db, scope, bot_id).await
     }
 
-    /// The direct chat of `bot_id` in `project_id` that was used last: the one a chat pane
-    /// opens for the Bot when it names no chat. `None` when the Bot has no chat yet.
+    /// The active direct chat of `bot_id` in `project_id` that was used last: the one a chat
+    /// pane opens for the Bot when it names no chat. `None` when the Bot has no active chat.
     pub async fn latest_direct_chat(
         &self,
         project_id: Option<&ProjectId>,
@@ -224,7 +234,8 @@ impl SessionScheduler {
 
     /// `/new`: starts a new direct chat of `bot_id` in `project_id` with `title` (the session
     /// title; the sidebar names the chat by its first message). The Bot's other chats go on
-    /// as they are. When the Bot has a blank chat, that chat is returned instead (`reused`).
+    /// as they are. When the Bot has an active blank chat, that chat is returned instead
+    /// (`reused`).
     pub async fn start_new_direct_chat(
         &self,
         project_id: Option<ProjectId>,
@@ -241,7 +252,10 @@ impl SessionScheduler {
             .await?
         {
             // A chat with a user message is not blank; skip the other queries.
-            if chat.first_user_text.is_none() && chat_is_blank(&self.db, &chat.record).await? {
+            if chat.finished_at_ms.is_none()
+                && chat.first_user_text.is_none()
+                && chat_is_blank(&self.db, &chat.record).await?
+            {
                 return Ok(NewDirectChat {
                     session_id: chat.record.session_id,
                     reused: true,
@@ -262,6 +276,64 @@ impl SessionScheduler {
             session_id,
             reused: false,
         })
+    }
+
+    /// Finishes the direct chat `session_id`: it moves to the Bot's "Completed" group and takes
+    /// no user message until [`Self::resume_direct_chat`]. A running turn goes on.
+    pub async fn finish_direct_chat(&self, session_id: &SessionId) -> Result<()> {
+        self.set_direct_chat_finished(session_id, true).await
+    }
+
+    /// Resumes the finished direct chat `session_id`: it is active again, and the most recently
+    /// used chat of its Bot.
+    pub async fn resume_direct_chat(&self, session_id: &SessionId) -> Result<()> {
+        self.set_direct_chat_finished(session_id, false).await
+    }
+
+    async fn set_direct_chat_finished(&self, session_id: &SessionId, finished: bool) -> Result<()> {
+        let now = now_ms_i64();
+        if !self
+            .db
+            .sessions()
+            .set_direct_chat_finished(session_id, finished.then_some(now), now)
+            .await?
+        {
+            return Err(CoreError::InvalidOperation(format!(
+                "session `{session_id}` is not a direct chat"
+            )));
+        }
+        // The new `updated_at_ms` tells the skins that list the chats to load them again. A
+        // chat from before the last restart is not in the World yet: it goes in, idle.
+        let known = self.world_hub.modify_session(session_id, |session| {
+            session.updated_at_ms = now.max(0) as u64;
+            true
+        });
+        if !known {
+            if let Some(record) = self.db.sessions().get_session(session_id).await? {
+                self.world_hub.upsert_session(session_record_to_world(
+                    &self.node_id,
+                    &record,
+                    ActivityKind::Idle,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a user message in the finished direct chat `session_id`.
+    pub(super) async fn ensure_chat_not_finished(&self, session_id: &SessionId) -> Result<()> {
+        if self
+            .db
+            .sessions()
+            .session_finished_at(session_id)
+            .await?
+            .is_some()
+        {
+            return Err(CoreError::InvalidOperation(format!(
+                "chat `{session_id}` is finished; resume it to write in it"
+            )));
+        }
+        Ok(())
     }
 }
 

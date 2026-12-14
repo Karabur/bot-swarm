@@ -258,8 +258,13 @@ export interface ChatListItem {
   /** The first user message, shortened to one line; `New chat` until there is one. */
   title: string;
   created_at_ms: number;
-  /** Last activity (a turn started or ended). */
+  /** Last activity (a turn started or ended, the chat was finished or resumed). */
   updated_at_ms: number;
+  /**
+   * When the user finished the chat (`chat_finish`); `null` while it is active. A finished
+   * chat keeps its history but takes no message until `chat_resume`.
+   */
+  finished_at_ms?: number | null;
 }
 
 export interface GroupChatHistoryArgs {
@@ -415,6 +420,19 @@ export class SkinSdkClient {
   /** The direct chats of a Bot in a Project (or in all of them), newest activity first. */
   chat_list(args: ChatListArgs): Promise<ChatListItem[]> {
     return this.transport.invoke<ChatListItem[]>("chat_list", { ...args });
+  }
+
+  /**
+   * Finishes a direct chat: it is listed as finished and takes no message until
+   * `chat_resume`. A running reply goes on.
+   */
+  chat_finish(args: { session_id: SessionId }): Promise<void> {
+    return this.transport.invoke<void>("chat_finish", { ...args });
+  }
+
+  /** Resumes a finished direct chat: it takes messages again and becomes the Bot's newest. */
+  chat_resume(args: { session_id: SessionId }): Promise<void> {
+    return this.transport.invoke<void>("chat_resume", { ...args });
   }
 
   /** An image attached to a message of a direct chat session, as a `data:` URL. */

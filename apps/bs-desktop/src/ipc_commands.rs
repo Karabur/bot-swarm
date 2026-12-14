@@ -243,8 +243,10 @@ pub struct ChatListItem {
     /// The first user message, shortened to one line; `New chat` until there is one.
     pub title: String,
     pub created_at_ms: i64,
-    /// Last activity (a turn started or ended).
+    /// Last activity (a turn started or ended, the chat was finished or resumed).
     pub updated_at_ms: i64,
+    /// When the user finished the chat (`chat_finish`); `None` while it is active.
+    pub finished_at_ms: Option<i64>,
 }
 
 /// Result of `session_spawn_task`.
@@ -1058,8 +1060,26 @@ pub async fn chat_list_impl(
             title: chat.title,
             created_at_ms: chat.created_at_ms,
             updated_at_ms: chat.updated_at_ms,
+            finished_at_ms: chat.finished_at_ms,
         })
         .collect())
+}
+
+/// Finishes (`finished`) or resumes the direct chat `session_id`. A finished chat is listed
+/// with its `finished_at_ms` and takes no message until it is resumed; its history stays
+/// readable.
+pub async fn chat_set_finished_impl(
+    state: &DesktopHostState,
+    session_id: String,
+    finished: bool,
+) -> Result<()> {
+    let id = session_id.parse::<SessionId>()?;
+    if finished {
+        state.scheduler.finish_direct_chat(&id).await?;
+    } else {
+        state.scheduler.resume_direct_chat(&id).await?;
+    }
+    Ok(())
 }
 
 /// Reads an attachment of a message in `session_id`, which must be an existing direct chat
@@ -3193,6 +3213,18 @@ pub async fn chat_list(
     all_projects: Option<bool>,
 ) -> Result<Vec<ChatListItem>> {
     chat_list_impl(state.inner(), bot_id, project_id, all_projects).await
+}
+
+/// Finishes a direct chat; see [`chat_set_finished_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn chat_finish(state: State<'_, DesktopHostState>, session_id: String) -> Result<()> {
+    chat_set_finished_impl(state.inner(), session_id, true).await
+}
+
+/// Resumes a finished direct chat; see [`chat_set_finished_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn chat_resume(state: State<'_, DesktopHostState>, session_id: String) -> Result<()> {
+    chat_set_finished_impl(state.inner(), session_id, false).await
 }
 
 /// Stored messages of a group chat channel; see [`group_chat_history_impl`].

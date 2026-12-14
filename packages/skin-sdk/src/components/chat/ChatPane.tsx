@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { useWorld } from "../../sdk-context.js";
+import { useBotChats } from "../../hooks/useBotChats.js";
+import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { BotId, ChatMessage, ProjectId, SessionId } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import { StatusDot } from "../../ui/StatusDot.js";
@@ -62,7 +63,8 @@ export interface ChatPaneProps {
  * A full-height conversation with a Bot, or with all Bots of a Project in a group chat.
  * Enter sends the draft; ⌘Enter runs it as a background Task. A draft whose first word is a
  * slash command of the host (`/new`) runs that command instead of being sent; `/` opens a
- * popup of the commands.
+ * popup of the commands. A finished direct chat shows its history with a Resume button in
+ * place of the composer.
  */
 export function ChatPane(props: ChatPaneProps): ReactNode {
   const { mode = "dm", botId } = props;
@@ -97,8 +99,17 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const commands = useChatCommands(mode, dmBotId, projectId, conversation.sessionId);
   const commandRunning = useRef(false);
+  const client = useSkinClient();
+  const { chats, reload: reloadChats } = useBotChats(group ? undefined : dmBotId);
+  const finished =
+    !group &&
+    !!conversation.sessionId &&
+    chats?.find((c) => c.session_id === conversation.sessionId)?.finished_at_ms != null;
+  const [resumeError, setResumeError] = useState<string | null>(null);
+  const resuming = useRef(false);
 
-  useEffect(() => inputRef.current?.focus(), [chat.viewKey]);
+  useEffect(() => inputRef.current?.focus(), [chat.viewKey, finished]);
+  useEffect(() => setResumeError(null), [chat.viewKey]);
   // The thumbnails' object URLs go with the pane.
   useEffect(() => () => imagesRef.current.forEach((image) => revokeObjectUrl(image.url)), []);
 
@@ -240,6 +251,23 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
     void actions.spawnTask(message.body, { botId: botId ?? null, fallbackTitle: "Follow-up task" });
   }
 
+  function resume(): void {
+    const sessionId = conversation.sessionId;
+    if (!sessionId || resuming.current) return;
+    resuming.current = true;
+    setResumeError(null);
+    client.chat_resume({ session_id: sessionId }).then(
+      () => {
+        resuming.current = false;
+        reloadChats();
+      },
+      (err: unknown) => {
+        resuming.current = false;
+        setResumeError(`Cannot resume the chat: ${errorMessage(err)}`);
+      },
+    );
+  }
+
   const botCount = world.getBots(projectId).length;
   const headerRole = group
     ? `${botCount} ${botCount === 1 ? "Bot" : "Bots"} listening`
@@ -275,29 +303,60 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
         />
         {/* The approvals that wait in this chat. */}
         <ApprovalPanel botId={dmBotId} projectId={projectId} />
-        <Composer
-          mode={mode}
-          projectId={projectId}
-          recipient={group ? channelLabel(target) : heading}
-          draft={draft}
-          onDraftChange={setDraft}
-          inputRef={inputRef}
-          steerable={steerable}
-          delivery={delivery}
-          onDeliveryChange={setDelivery}
-          sending={conversation.sending}
-          onSend={() => submit(draft.trim())}
-          onSpawnTask={spawnDraftAsTask}
-          images={group ? undefined : images}
-          onAddImages={group ? undefined : addImages}
-          onRemoveImage={removeImage}
-          imageError={imageError}
-          commands={commands}
-          onRunCommand={runCommand}
-          error={conversation.error}
-          historyError={conversation.historyError}
-          modelPicker={<ModelPicker botId={dmBotId} projectId={projectId} containerRef={paneRef} />}
-        />
+        {finished ? (
+          <ResumeBar error={resumeError} onResume={resume} />
+        ) : (
+          <Composer
+            mode={mode}
+            projectId={projectId}
+            recipient={group ? channelLabel(target) : heading}
+            draft={draft}
+            onDraftChange={setDraft}
+            inputRef={inputRef}
+            steerable={steerable}
+            delivery={delivery}
+            onDeliveryChange={setDelivery}
+            sending={conversation.sending}
+            onSend={() => submit(draft.trim())}
+            onSpawnTask={spawnDraftAsTask}
+            images={group ? undefined : images}
+            onAddImages={group ? undefined : addImages}
+            onRemoveImage={removeImage}
+            imageError={imageError}
+            commands={commands}
+            onRunCommand={runCommand}
+            error={conversation.error}
+            historyError={conversation.historyError}
+            modelPicker={<ModelPicker botId={dmBotId} projectId={projectId} containerRef={paneRef} />}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Takes the composer's place in a finished chat: its history stays readable above. */
+function ResumeBar({ error, onResume }: { error: string | null; onResume: () => void }): ReactNode {
+  return (
+    <div className="bs-composer-dock">
+      <div className="bs-composer-wrap bs-resume-bar" data-chat-finished="true">
+        <div className="bs-resume-row">
+          <span className="bs-muted">This chat is finished.</span>
+          <button
+            type="button"
+            className="bs-btn bs-btn-primary bs-with-icon"
+            data-action="resume-chat"
+            onClick={onResume}
+          >
+            <Icon name="rotate-ccw" />
+            Resume
+          </button>
+        </div>
+        {error && (
+          <div className="bs-resume-error" role="alert">
+            {error}
+          </div>
+        )}
       </div>
     </div>
   );

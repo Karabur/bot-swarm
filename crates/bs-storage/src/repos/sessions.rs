@@ -52,6 +52,8 @@ pub struct SessionEventRecord {
 pub struct DirectChatRecord {
     pub record: SessionRecord,
     pub first_user_text: Option<String>,
+    /// When the user finished the chat; `None` while it is active.
+    pub finished_at_ms: Option<i64>,
 }
 
 /// Which direct chats of a Bot [`SessionsRepo::list_direct_chats`] lists.
@@ -238,7 +240,8 @@ impl SessionsRepo {
                                 AND trim(COALESCE(json_extract(e.payload_json, '$.text'), ''))
                                     != ''
                               ORDER BY e.seq ASC
-                              LIMIT 1) AS first_user_text
+                              LIMIT 1) AS first_user_text,
+                            s.finished_at_ms
                      FROM sessions s
                      WHERE s.kind = 'chat'
                        AND s.channel_key IS NULL
@@ -250,17 +253,59 @@ impl SessionsRepo {
                     Ok((
                         RawSessionRow::from_row(row)?,
                         row.get::<_, Option<String>>(13)?,
+                        row.get::<_, Option<i64>>(14)?,
                     ))
                 })?;
                 let mut out = Vec::new();
                 for row in rows {
-                    let (raw, first_user_text) = row?;
+                    let (raw, first_user_text, finished_at_ms) = row?;
                     out.push(DirectChatRecord {
                         record: raw.into_record()?,
                         first_user_text,
+                        finished_at_ms,
                     });
                 }
                 Ok(out)
+            })
+            .await
+    }
+
+    /// Finishes (`finished_at_ms` is `Some`) or resumes (`None`) the direct chat `session_id`
+    /// and sets its `updated_at_ms`. Returns `false` when `session_id` is not a direct chat
+    /// (a `chat` session without a group channel key).
+    pub async fn set_direct_chat_finished(
+        &self,
+        session_id: &SessionId,
+        finished_at_ms: Option<i64>,
+        updated_at_ms: i64,
+    ) -> Result<bool> {
+        let id = session_id.as_str().to_owned();
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE sessions SET finished_at_ms = ?2, updated_at_ms = ?3
+                     WHERE session_id = ?1 AND kind = 'chat' AND channel_key IS NULL",
+                    params![id, finished_at_ms, updated_at_ms],
+                )?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
+    /// When the user finished session `session_id`; `None` while it is active or when there is
+    /// no such session.
+    pub async fn session_finished_at(&self, session_id: &SessionId) -> Result<Option<i64>> {
+        let id = session_id.as_str().to_owned();
+        self.db
+            .read(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT finished_at_ms FROM sessions WHERE session_id = ?1",
+                        params![id],
+                        |row| row.get::<_, Option<i64>>(0),
+                    )
+                    .optional()?
+                    .flatten())
             })
             .await
     }

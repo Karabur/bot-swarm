@@ -276,6 +276,41 @@ describe("<ChatPane> conversations", () => {
     expect(opened).toEqual(["sess_b"]);
   });
 
+  it("shows a finished chat's history with Resume in place of the composer", async () => {
+    const sdk = createTestSdk();
+    let finishedAt: number | null = 50;
+    sdk.transport.onInvoke("chat_history", () => ({
+      session_id: "sess_done",
+      messages: [stored({ msg_id: "ev_done", body: "All done" })],
+    }));
+    sdk.transport.onInvoke("chat_list", () => [
+      {
+        session_id: "sess_done",
+        project_id: "proj_acme",
+        title: "All done",
+        created_at_ms: 1,
+        updated_at_ms: 50,
+        finished_at_ms: finishedAt,
+      },
+    ]);
+    sdk.transport.onInvoke("chat_resume", () => {
+      finishedAt = null;
+      return null;
+    });
+    const chat = mountChat(sdk, { ...DM, sessionId: "sess_done" });
+    const { container } = chat;
+    const resume = () => container.querySelector<HTMLButtonElement>('[data-action="resume-chat"]');
+    await waitFor(() => expect(resume()).toBeTruthy());
+    expect(chat.messageIds()).toEqual(["ev_done"]);
+    expect(container.querySelector("textarea")).toBeNull();
+    expect(container.textContent).toContain("This chat is finished.");
+
+    fireEvent.click(resume() as HTMLButtonElement);
+    expect(chat.callsOf("chat_resume")).toEqual([{ session_id: "sess_done" }]);
+    await waitFor(() => expect(container.querySelector("textarea")).toBeTruthy());
+    expect(resume()).toBeNull();
+  });
+
   it("applies sessionId prop only to the initial conversation and reloads group history on matching flows", async () => {
     const sdk = createTestSdk();
     sdk.transport.onInvoke("chat_send_message", (args) => ({

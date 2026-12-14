@@ -158,3 +158,46 @@
   font-size: var(--bs-font-size-sm);
   color: var(--bs-danger);
 }
+
+/* A chat row with its "Finish" button, shown on hover or keyboard focus. */
+.bs-chat-row-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.bs-chat-row-action {
+  position: absolute;
+  right: var(--bs-space-6);
+  opacity: 0;
+  transition: opacity var(--bs-motion), color var(--bs-motion);
+}
+.bs-chat-row-wrap:hover .bs-chat-row-action,
+.bs-chat-row-wrap:focus-within .bs-chat-row-action {
+  opacity: 1;
+}
+@media (hover: none) {
+  .bs-chat-row-action { opacity: 1; }
+}
+/* The title stops before the button. */
+.bs-chat-row-wrap:hover .bs-chat-row:has(+ .bs-chat-row-action),
+.bs-chat-row-wrap:focus-within .bs-chat-row:has(+ .bs-chat-row-action) {
+  padding-right: calc(var(--bs-control-height-sm) + var(--bs-space-12));
+}
+
+/* The "Completed" group: the last item under a Bot, collapsed until the user opens it. */
+.bs-chat-completed-toggle {
+  padding-left: var(--bs-space-24);
+}
+.bs-chat-completed-chevron {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  transition: transform var(--bs-motion);
+}
+.bs-chat-completed-toggle[aria-expanded="true"] .bs-chat-completed-chevron {
+  transform: rotate(90deg);
+}
+.bs-chat-completed-count {
+  margin-left: auto;
+  color: var(--bs-text-muted);
+}

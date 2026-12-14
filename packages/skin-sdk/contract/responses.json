@@ -291,6 +291,7 @@
     "chat_list": [
       {
         "created_at_ms": 3,
+        "finished_at_ms": null,
         "project_id": null,
         "session_id": "sess_new_1",
         "title": "New chat",
@@ -298,6 +299,7 @@
       },
       {
         "created_at_ms": 1,
+        "finished_at_ms": 2,
         "project_id": "proj_contract",
         "session_id": "sess_contract_1",
         "title": "Plan the release",

@@ -76,6 +76,10 @@ A Bot has several chats; the sidebar lists them under the Bot, newest activity f
 started it, also when the user has opened another chat of the Bot since. That chat moves up
 in the list; the open chat stays open, and the pane does not switch to the other one.
 
+When the user finishes a chat, it moves to the Bot's "Completed" group. If that chat is open,
+it stays open: the pane shows its history and a Resume button, and its row stays visible
+under the collapsed group. Nothing opens another chat in its place.
+
 ### Known exception
 
 On the first start, when no provider is set up, the app opens Settings on **Providers &
