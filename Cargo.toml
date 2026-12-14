@@ -70,7 +70,7 @@ base64 = "0.22"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive"] }
 croner = "2"
-diffy = "0.4"
+diffy = "0.5"
 ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
 futures-util = "0.3"
 globset = "0.4"
