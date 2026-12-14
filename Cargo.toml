@@ -42,7 +42,7 @@ bs-federation = { path = "crates/bs-federation" }
 # Serialization & config
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1.2"
 # Maintained fork of the deprecated serde_yaml 0.9: same API and licence.
 serde_norway = "0.9"
 
