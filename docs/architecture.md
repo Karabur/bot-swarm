@@ -65,6 +65,7 @@ Every Bot owns a persistent, user-editable workspace (`SOUL.md`, `AGENTS.md`, `b
 
 1. **`chat` Sessions (Interactive Command Bridge):**
    - Each conversation channel (1:1 User DM vs. a Project Group Chat channel) maps to a distinct `chat` session thread on that Bot, enforcing anti-loop group-chat turn routing (`@bot` addressing, `ack_no_reply`, max autonomous bot-to-bot turns per `FR-S9`).
+   - **No-Project mode:** a direct chat does not need a Project. The Bot's "new chat" picker lists "No Project" first. Such a chat (and the tasks it starts) runs in the default working folder `~/.bot-swarm/workdir/`, which exists from the first start. Every Bot can work there, a Project-scoped Bot too (`BotsRepo::find_bot`: the global Bot with that id, else the one Project Bot with it). The side panel shows the folder.
    - A Bot has **several direct chats** per Project, each its own `chat` session (own history, own agent CLI conversation, own FIFO of turns). The sidebar lists them under the Bot, newest activity first, named by their first message. `/new` (or the Bot's "+") starts another chat and leaves the others as they are; a task's callback goes to the chat that started it (`bs-core` `scheduler/new_chat.rs`).
    - Runs in a **dedicated interactive priority lane** separate from the background worker cap so talking to a Bot is never blocked by heavy background jobs (while turns *within* the same session execute sequentially/steerably in order).
    - Equipped with Core MCP tools (`session.spawn_task`, `session.list`, `session.steer`, `session.cancel`): when asked to work on a task separately, the Bot distills the relevant context/files from `chat` and launches a parallel **`task` session**, keeping `chat` clean and immediately available to plan and launch the next task.
@@ -165,6 +166,7 @@ bots = ["bot_main", "bot_reviewer"]  # Global Bots attached to this Project (the
 ~/.bot-swarm/
 ├── bots/<bot-slug>/                 # Global Bot workspaces; a Project lists the Bots it uses in project.settings.toml `bots`
 ├── projects/<project-id>/           # Local anchor for purely remote/cloud projects + worktrees/ + context-cache/
+├── workdir/                         # Default working folder: chats and tasks without a Project run here (every Bot shares it)
 ├── state.db                         # Typed session logs, timers, workflow checkpoints, trusted config hashes
 ├── vault/                           # Encrypted vault on headless Linux (macOS uses OS Keychain)
 └── packages/                        # 3-layer extension overlay: local/ > installed/ (.zip/git) > bundled/

@@ -674,6 +674,50 @@ async fn crud_round_trips_for_all_repositories() -> Result<()> {
 }
 
 #[tokio::test]
+async fn find_bot_resolves_a_bot_for_a_session_with_or_without_a_project() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+    let bot = |scope: Option<&str>, id: &str| BotRecord {
+        scope_project_id: scope.map(ProjectId::new),
+        bot_id: BotId::new(id),
+        workspace_path: format!("/tmp/{}/{id}", scope.unwrap_or("global")),
+        manifest: sample_bot_manifest(id),
+        trust_status: StoredTrustStatus::Trusted,
+        paused: false,
+        updated_at_ms: 1,
+    };
+    let acme = ProjectId::new("proj_acme");
+    let global_main = bot(None, "bot_main");
+    let acme_main = bot(Some("proj_acme"), "bot_main");
+    let acme_only = bot(Some("proj_acme"), "bot_acme");
+    let twin_a = bot(Some("proj_acme"), "bot_twin");
+    let twin_b = bot(Some("proj_beta"), "bot_twin");
+    for b in [&global_main, &acme_main, &acme_only, &twin_a, &twin_b] {
+        db.bots().upsert_bot(b).await?;
+    }
+    let find = |project: Option<&ProjectId>, id: &str| {
+        let bots = db.bots();
+        let project = project.cloned();
+        let id = BotId::new(id);
+        async move { bots.find_bot(project.as_ref(), &id).await }
+    };
+
+    // In a Project: the Project's own Bot first, then the global Bot.
+    assert_eq!(find(Some(&acme), "bot_main").await?, Some(acme_main));
+    assert_eq!(
+        find(Some(&ProjectId::new("proj_beta")), "bot_main").await?,
+        Some(global_main.clone())
+    );
+    // Without a Project: the global Bot, else the one Project Bot with this id.
+    assert_eq!(find(None, "bot_main").await?, Some(global_main));
+    assert_eq!(find(None, "bot_acme").await?, Some(acme_only));
+    // Two Projects have `bot_twin` and no global Bot has it: there is no single answer.
+    assert_eq!(find(None, "bot_twin").await?, None);
+    assert_eq!(find(None, "bot_none").await?, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn eight_way_concurrent_reads_and_writes_succeed_without_sqlite_busy() -> Result<()> {
     let dir = TempDir::new()?;
     let db = StorageDb::open_and_migrate(dir.path().join("concurrent.db")).await?;

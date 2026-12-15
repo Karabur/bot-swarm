@@ -94,6 +94,43 @@ impl BotsRepo {
             .await
     }
 
+    /// The Bot `bot_id` of a session in `project_id`: the Project's own Bot, else the global
+    /// Bot. A session without a Project takes the global Bot, else the one Project Bot with this
+    /// id (any Bot can work without a Project). `None` when there is no such Bot, or when
+    /// several Projects have a Bot with this id and no global Bot has it.
+    ///
+    /// It does not check that a global Bot may work in `project_id`; the caller does.
+    pub async fn find_bot(
+        &self,
+        project_id: Option<&ProjectId>,
+        bot_id: &BotId,
+    ) -> Result<Option<BotRecord>> {
+        if let Some(bot) = self.get_bot(project_id, bot_id).await? {
+            return Ok(Some(bot));
+        }
+        if project_id.is_some() {
+            return self.get_bot(None, bot_id).await;
+        }
+        let bot = bot_id.as_str().to_owned();
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT scope_project_id, bot_id, workspace_path, manifest_json, trust_status, paused, updated_at_ms
+                     FROM bots
+                     WHERE bot_id = ?1
+                     LIMIT 2",
+                )?;
+                let rows = stmt
+                    .query_map(params![bot], RawBotRow::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                match <[RawBotRow; 1]>::try_from(rows) {
+                    Ok([only]) => Ok(Some(only.into_record()?)),
+                    Err(_) => Ok(None),
+                }
+            })
+            .await
+    }
+
     /// Lists all Bots across global and project scopes.
     pub async fn list_all_bots(&self) -> Result<Vec<BotRecord>> {
         self.db

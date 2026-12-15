@@ -5,6 +5,7 @@ import {
   BotRoster,
   ChatPane,
   Icon,
+  NoProjectDetails,
   ProjectDetails,
   ProjectList,
   botWorksInProject,
@@ -62,8 +63,8 @@ function currentView(
 
 /**
  * The default skin: a native split view built only from Skin SDK components. Left: Projects
- * and Bots with their chats. Center: the conversation. Right: the Project of the open chat and
- * the background Tasks.
+ * and Bots with their chats. Center: the conversation. Right: the Project of the open chat (or,
+ * for a chat without a Project, the default folder it runs in) and the background Tasks.
  */
 export function ClassicDashboard(): ReactNode {
   const world = useWorld();
@@ -220,7 +221,11 @@ export function ClassicDashboard(): ReactNode {
       </main>
 
       <aside className="dash-side-panel" data-collapsed={!panelOpen}>
-        <ProjectDetails projectId={projectId} onManageContext={openContext} />
+        {dm?.projectId === null ? (
+          <NoProjectDetails />
+        ) : (
+          <ProjectDetails projectId={projectId} onManageContext={openContext} />
+        )}
         <ActiveSessionsRail
           projectId={projectId}
           botId={tasksBotId}

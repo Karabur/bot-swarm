@@ -21,7 +21,7 @@ export { useDismiss } from "./hooks/useDismiss.js";
 export { useBotChats, type BotChats } from "./hooks/useBotChats.js";
 export { usePrefersReducedMotion } from "./hooks/usePrefersReducedMotion.js";
 export { Icon, IconNodeSvg, ProviderLogo } from "./ui/Icon.js";
-export { ProjectIcon } from "./ui/ProjectIcon.js";
+export { NoProjectIcon, ProjectIcon } from "./ui/ProjectIcon.js";
 export { AnchoredPopover } from "./ui/AnchoredPopover.js";
 export { Markdown, type RenderMention } from "./ui/Markdown.js";
 export { StatusDot } from "./ui/StatusDot.js";
@@ -41,6 +41,7 @@ export {
 export { BOT_CHATS_SHOWN, BotRoster, type BotRosterProps } from "./components/BotRoster.js";
 export { ProjectList, type ProjectListProps } from "./components/projects/ProjectList.js";
 export {
+  NoProjectDetails,
   ProjectDetails,
   contextItemView,
   type ContextItemView,
@@ -48,6 +49,7 @@ export {
 } from "./components/projects/ProjectDetails.js";
 export {
   ChatStartPicker,
+  NO_PROJECT_LABEL,
   chatStartOptions,
   startProjectChat,
   type ChatStartOption,

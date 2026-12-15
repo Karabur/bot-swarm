@@ -435,6 +435,11 @@ export class SkinSdkClient {
     return this.transport.invoke<void>("chat_resume", { ...args });
   }
 
+  /** The default working folder, where a chat without a Project runs: its absolute path. */
+  default_workdir(): Promise<string> {
+    return this.transport.invoke<string>("default_workdir");
+  }
+
   /** An image attached to a message of a direct chat session, as a `data:` URL. */
   chat_attachment_get(args: ChatAttachmentGetArgs): Promise<ChatAttachmentData> {
     return this.transport.invoke<ChatAttachmentData>("chat_attachment_get", { ...args });

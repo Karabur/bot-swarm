@@ -9,6 +9,7 @@ import {
   BotRoster,
   ChatPane,
   Icon,
+  NoProjectDetails,
   ProjectDetails,
   ProjectList,
   botWorksInProject,
@@ -178,7 +179,7 @@ function ClassicDashboard() {
       )
     ] }),
     /* @__PURE__ */ jsxs("aside", { className: "dash-side-panel", "data-collapsed": !panelOpen, children: [
-      /* @__PURE__ */ jsx(ProjectDetails, { projectId, onManageContext: openContext }),
+      dm?.projectId === null ? /* @__PURE__ */ jsx(NoProjectDetails, {}) : /* @__PURE__ */ jsx(ProjectDetails, { projectId, onManageContext: openContext }),
       /* @__PURE__ */ jsx(
         ActiveSessionsRail,
         {

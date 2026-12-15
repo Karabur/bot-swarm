@@ -3,7 +3,7 @@ import type { SkinSdkClient } from "../../ipc.js";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { BotId, ProjectId, SessionId, WorldBot, WorldProject } from "../../types.js";
 import { AnchoredPopover } from "../../ui/AnchoredPopover.js";
-import { ProjectIcon } from "../../ui/ProjectIcon.js";
+import { NoProjectIcon, ProjectIcon } from "../../ui/ProjectIcon.js";
 import { StatusDot } from "../../ui/StatusDot.js";
 import { errorMessage } from "../../utils/errors.js";
 import { botWorksInProject, type WorldStore } from "../../world-store.js";
@@ -11,25 +11,32 @@ import { botWorksInProject, type WorldStore } from "../../world-store.js";
 /** What the picker starts a chat from: a Project (it lists Bots) or a Bot (it lists Projects). */
 export type ChatStartSubject = { projectId: ProjectId } | { botId: BotId };
 
-/** Opens a chat: `sessionId` of `botId` in `projectId`. */
-export type OpenChat = (botId: BotId, projectId: ProjectId, sessionId: SessionId) => void;
+/** Opens a chat: `sessionId` of `botId` in `projectId` (`null`: no Project). */
+export type OpenChat = (botId: BotId, projectId: ProjectId | null, sessionId: SessionId) => void;
 
-/** One row of the picker: a Bot and a Project, and whether the Bot is in the Project. */
+/** The label of the picker row that starts a chat without a Project. */
+export const NO_PROJECT_LABEL = "No Project";
+
+/**
+ * One row of the picker: a Bot and a Project, and whether the Bot is in the Project. A
+ * `projectId` of `null` is "No Project": the chat runs in the default working folder.
+ */
 export interface ChatStartOption {
   botId: BotId;
-  projectId: ProjectId;
+  projectId: ProjectId | null;
   /** The row shows this Bot (Project picker) or this Project (Bot picker). */
   bot?: WorldBot;
   project?: WorldProject;
   label: string;
-  /** The Bot is already in the Project: a click starts the chat at once. */
+  /** The Bot is already in the Project (always, for "No Project"): a click starts the chat. */
   member: boolean;
 }
 
 /**
- * The rows of the picker: first the Bots already in the Project (or the Projects the Bot is
- * in), then the others that can join. A Bot that belongs to one Project (a Project-scoped Bot)
- * joins no other. Rows whose label does not contain `query` are left out.
+ * The rows of the picker: first the Bots already in the Project (or, for a Bot, "No Project"
+ * and the Projects the Bot is in), then the others that can join. Every Bot can work without a
+ * Project. A Bot that belongs to one Project (a Project-scoped Bot) joins no other. Rows whose
+ * label does not contain `query` are left out.
  */
 export function chatStartOptions(
   world: WorldStore,
@@ -56,33 +63,43 @@ export function chatStartOptions(
   } else {
     const bot = world.getBots().find((b) => b.id === subject.botId);
     if (!bot) return [];
-    options = world
-      .getProjects()
-      .filter((project) => botWorksInProject(bot, project.id) || !bot.project_id)
-      .filter((project) => matches(project.name))
-      .map((project) => ({
-        botId: bot.id,
-        projectId: project.id,
-        project,
-        label: project.name,
-        member: botWorksInProject(bot, project.id),
-      }));
+    const noProject: ChatStartOption = {
+      botId: bot.id,
+      projectId: null,
+      label: NO_PROJECT_LABEL,
+      member: true,
+    };
+    options = [
+      ...(matches(NO_PROJECT_LABEL) ? [noProject] : []),
+      ...world
+        .getProjects()
+        .filter((project) => botWorksInProject(bot, project.id) || !bot.project_id)
+        .filter((project) => matches(project.name))
+        .map((project) => ({
+          botId: bot.id,
+          projectId: project.id,
+          project,
+          label: project.name,
+          member: botWorksInProject(bot, project.id),
+        })),
+    ];
   }
   return [...options.filter((o) => o.member), ...options.filter((o) => !o.member)];
 }
 
 /**
  * Starts a new chat of `botId` in `projectId` (as `/new` does: the Bot's blank chat there is
- * reused) and returns its session. With `attach`, the Bot joins the Project first (a change of
+ * reused) and returns its session. A `projectId` of `null` starts a chat without a Project, in
+ * the default working folder. With `attach`, the Bot joins the Project first (a change of
  * `project.settings.toml`, which applies at once).
  */
 export async function startProjectChat(
   client: SkinSdkClient,
   botId: BotId,
-  projectId: ProjectId,
+  projectId: ProjectId | null,
   attach: boolean,
 ): Promise<SessionId> {
-  if (attach) {
+  if (attach && projectId) {
     await client.project_attach_bot({ project_id: projectId, bot_id: botId });
   }
   const res = await client.chat_command_run({
@@ -122,6 +139,8 @@ export function ChatStartPicker(props: {
   const byProject = "projectId" in subject;
   const options = chatStartOptions(world, subject, query);
   const activeIndex = Math.max(0, Math.min(active, options.length - 1));
+  // Section headings: above the first Project row of each group ("No Project" has none).
+  const firstMember = options.findIndex((o) => o.member && o.projectId !== null);
   const firstOther = options.findIndex((o) => !o.member);
   const subjectName = byProject
     ? (world.getProjects().find((p) => p.id === subject.projectId)?.name ?? subject.projectId)
@@ -207,7 +226,11 @@ export function ChatStartPicker(props: {
           <PickerRow
             key={keyOf(option)}
             option={option}
-            heading={index === 0 || index === firstOther ? sectionLabel(option.member) : undefined}
+            heading={
+              (byProject ? index === 0 : index === firstMember) || index === firstOther
+                ? sectionLabel(option.member)
+                : undefined
+            }
             active={index === activeIndex}
             confirming={confirming === keyOf(option)}
             busy={busy}
@@ -233,7 +256,7 @@ export function ChatStartPicker(props: {
 }
 
 function keyOf(option: ChatStartOption): string {
-  return `${option.botId}|${option.projectId}`;
+  return `${option.botId}|${option.projectId ?? ""}`;
 }
 
 function PickerRow(props: {
@@ -264,7 +287,7 @@ function PickerRow(props: {
         role="option"
         className="bs-picker-row"
         data-picker-bot={option.botId}
-        data-picker-project={option.projectId}
+        data-picker-project={option.projectId ?? ""}
         data-member={option.member}
         data-active={props.active}
         aria-selected={props.active}
@@ -272,12 +295,19 @@ function PickerRow(props: {
         onMouseEnter={props.onHover}
         onClick={props.onPick}
       >
-        {option.bot ? <StatusDot state={state ?? "idle"} /> : <ProjectIcon project={option.project} />}
+        {option.bot ? (
+          <StatusDot state={state ?? "idle"} />
+        ) : option.projectId === null ? (
+          <NoProjectIcon />
+        ) : (
+          <ProjectIcon project={option.project} />
+        )}
         <span className="bs-picker-label">{option.label}</span>
         {option.bot?.role && <span className="bs-picker-sub">{option.bot.role}</span>}
+        {option.projectId === null && <span className="bs-picker-sub">Default folder</span>}
       </button>
       {props.confirming && (
-        <div className="bs-picker-confirm" data-confirm-for={`${option.botId}|${option.projectId}`}>
+        <div className="bs-picker-confirm" data-confirm-for={keyOf(option)}>
           <span className="bs-picker-confirm-text">
             Add {props.botName} to {props.projectName}?
           </span>

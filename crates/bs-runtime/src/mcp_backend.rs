@@ -293,14 +293,12 @@ impl CoreRuntimeMcpBackend {
         let Some(bot_id) = &principal.bot_id else {
             return Err(fail("this session is not bound to a Bot"));
         };
-        let bots = shared.db.bots();
-        let mut found = bots
-            .get_bot(principal.project_id.as_ref(), bot_id)
+        let found = shared
+            .db
+            .bots()
+            .find_bot(principal.project_id.as_ref(), bot_id)
             .await
             .map_err(fail)?;
-        if found.is_none() && principal.project_id.is_some() {
-            found = bots.get_bot(None, bot_id).await.map_err(fail)?;
-        }
         found.ok_or_else(|| fail(format!("Bot `{bot_id}` is not registered on this node")))
     }
 

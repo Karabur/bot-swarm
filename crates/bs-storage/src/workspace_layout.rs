@@ -92,6 +92,12 @@ impl AppPaths {
         self.worktrees_dir().join(project_id.as_str())
     }
 
+    /// The default working folder (`<home>/workdir/`): a chat or task without a Project runs
+    /// here. Every Bot shares it.
+    pub fn default_workdir(&self) -> PathBuf {
+        self.home_dir.join("workdir")
+    }
+
     /// Directory of the app's own log files (`<home>/logs/`).
     pub fn logs_dir(&self) -> PathBuf {
         self.home_dir.join("logs")
@@ -143,6 +149,7 @@ impl AppPaths {
             self.packages_local_dir(),
             self.packages_installed_dir(),
             self.packages_bundled_dir(),
+            self.default_workdir(),
         ];
 
         // Owner-only (`0700`): the home holds state.db, the vault and Bot workspaces.

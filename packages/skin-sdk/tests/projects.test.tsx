@@ -2,7 +2,7 @@
 import { act, fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { chatStartOptions } from "../src/components/projects/ChatStartPicker.js";
-import { ProjectDetails } from "../src/components/projects/ProjectDetails.js";
+import { NoProjectDetails, ProjectDetails } from "../src/components/projects/ProjectDetails.js";
 import { ProjectList } from "../src/components/projects/ProjectList.js";
 import type { ProjectManifestView, ProjectSaveResult } from "../src/ipc.js";
 import { callsOf, createTestSdk, hostResult, need, renderWithSdk, type TestSdk } from "./harness.js";
@@ -205,12 +205,21 @@ describe("<ChatStartPicker>", () => {
 
     const projects = (botId: string) =>
       chatStartOptions(sdk.store, { botId }).map((o) => [o.projectId, o.member]);
+    // "No Project" first: every Bot can work without a Project.
     expect(projects("bot_writer")).toEqual([
+      [null, true],
       ["proj_beta", true],
       ["proj_acme", false],
     ]);
     // A Project-scoped Bot joins no other Project.
-    expect(projects("bot_main")).toEqual([["proj_acme", true]]);
+    expect(projects("bot_main")).toEqual([
+      [null, true],
+      ["proj_acme", true],
+    ]);
+    const labels = (botId: string, query: string) =>
+      chatStartOptions(sdk.store, { botId }, query).map((o) => o.label);
+    expect(labels("bot_writer", "no proj")).toEqual(["No Project"]);
+    expect(labels("bot_writer", "beta")).toEqual(["Beta Launch"]);
   });
 
   it("asks inline before it adds a Bot to a Project, then opens the new chat", async () => {
@@ -317,5 +326,20 @@ describe("<ProjectDetails>", () => {
 
     view.rerender(<ProjectDetails projectId={null} />);
     expect(view.container.querySelector(".bs-proj-details")).toBeNull();
+  });
+});
+
+describe("<NoProjectDetails>", () => {
+  it("shows the default folder a chat without a Project runs in", async () => {
+    const sdk = createTestSdk();
+    sdk.transport.onInvoke("default_workdir", () => "/Users/dev/.bot-swarm/workdir");
+    const view = renderWithSdk(<NoProjectDetails />, sdk);
+    expect(need(view.container, ".bs-proj-details-name").textContent).toBe("No Project");
+    await waitFor(() =>
+      expect(need(view.container, ".bs-proj-context-detail").textContent).toBe(
+        "/Users/dev/.bot-swarm/workdir",
+      ),
+    );
+    expect(need(view.container, ".bs-proj-context-kind").textContent).toBe("Default folder");
   });
 });

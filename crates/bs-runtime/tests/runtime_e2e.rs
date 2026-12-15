@@ -524,9 +524,13 @@ async fn harness_events_stream_as_world_deltas_and_resume_next_turn() -> Result<
     assert_eq!(result.final_state, SessionState::Completed);
 
     // The request carried the bot preamble context, workspace, sandbox policy, and MCP token.
+    // A chat without a Project runs in the default working folder.
     let first = runner.requests().remove(0);
     assert_eq!(first.harness, "cli:claude");
-    assert_eq!(first.workspace_root, env.bot_workspace);
+    assert_eq!(
+        first.workspace_root,
+        AppPaths::new(env.tmp.path().join("bshome")).default_workdir()
+    );
     assert!(first.allow_network_in_sandbox);
     assert!(first.mcp_token.is_some(), "per-turn MCP token issued");
     assert_eq!(first.mcp_sock_path, env.runtime.mcp_socket_path());
@@ -1853,6 +1857,50 @@ async fn group_chat_read_pages_from_the_cursor_without_skipping() -> Result<()> 
     Ok(())
 }
 
+/// Any Bot can work without a Project: a Bot that belongs to one Project runs a chat without a
+/// Project in the default working folder.
+#[tokio::test]
+async fn project_bot_chats_without_a_project_in_the_default_folder() -> Result<()> {
+    let runner = streaming_runner();
+    let tmp = tempfile::tempdir()?;
+    let (paths, db, bot_workspace) = setup_db(tmp.path(), "cli:claude").await?;
+    let bot_id = BotId::new(BOT);
+    let mut bot = db
+        .bots()
+        .get_bot(None, &bot_id)
+        .await?
+        .ok_or_else(|| anyhow!("no bot"))?;
+    db.bots().delete_bot(None, &bot_id).await?;
+    bot.scope_project_id = Some(ProjectId::new("proj_acme"));
+    db.bots().upsert_bot(&bot).await?;
+    let workdir = paths.default_workdir();
+    let env = start_env_with_db(
+        tmp,
+        paths,
+        db,
+        bot_workspace,
+        EnvOptions {
+            runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+            ..EnvOptions::default()
+        },
+    )
+    .await?;
+    env.runtime.start(&env.scheduler, None, None).await?;
+
+    let chat = new_chat(&env).await?;
+    let result = env.scheduler.run_chat_turn(&chat, "hi".to_owned()).await?;
+    assert_eq!(
+        result.final_state,
+        SessionState::Completed,
+        "{}",
+        result.output_text
+    );
+    let request = runner.requests().remove(0);
+    assert_eq!(request.workspace_root, workdir);
+    assert!(workdir.is_dir(), "the default working folder exists");
+    Ok(())
+}
+
 /// Runs the fake CLI under the real OS kernel sandbox. Skips (with a message) when the
 /// sandbox cannot be applied in this environment, e.g. when the test itself already runs
 /// inside a Seatbelt sandbox (nested `sandbox_apply` is forbidden).
@@ -1862,15 +1910,6 @@ async fn run_real_sandbox_probe(sandbox: SandboxChoice, label: &str) -> Result<(
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bs-runtime-sandbox");
     std::fs::create_dir_all(&root)?;
     let tmp_bin = tempfile::tempdir_in(&root)?;
-    write_fake_claude(
-        tmp_bin.path(),
-        r#"set -eu
-cat SOUL.md >/dev/null
-echo "sandboxed" > "$TMPDIR/probe.txt"
-if cat "$HOME/.ssh/id_test" >/dev/null 2>&1; then LEAK="ssh-readable"; else LEAK="ssh-denied"; fi
-printf '{"type":"result","subtype":"success","is_error":false,"session_id":"s1","result":"%s"}\n' "$LEAK"
-"#,
-    )?;
     let env = start_env(EnvOptions {
         sandbox,
         search_path: vec![tmp_bin.path().to_path_buf()],
@@ -1883,6 +1922,21 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"s1",
         return Ok(());
     }
     std::fs::write(env.bot_workspace.join("SOUL.md"), "# Soul")?;
+    // The chat has no Project: it runs (and writes) in the default working folder and still
+    // reads its Bot's workspace.
+    write_fake_claude(
+        tmp_bin.path(),
+        &format!(
+            r#"set -eu
+cat '{soul}' >/dev/null
+echo "worked here" > probe-workdir.txt
+echo "sandboxed" > "$TMPDIR/probe.txt"
+if cat "$HOME/.ssh/id_test" >/dev/null 2>&1; then LEAK="ssh-readable"; else LEAK="ssh-denied"; fi
+printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"s1","result":"%s"}}\n' "$LEAK"
+"#,
+            soul = env.bot_workspace.join("SOUL.md").display()
+        ),
+    )?;
     let ssh_dir = env.tmp.path().join("home").join(".ssh");
     std::fs::create_dir_all(&ssh_dir)?;
     std::fs::write(ssh_dir.join("id_test"), "PRIVATE")?;
@@ -1907,6 +1961,11 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"s1",
         result.output_text
     );
     assert_eq!(result.output_text, "ssh-denied", "[{label}]");
+    let workdir = AppPaths::new(env.tmp.path().join("bshome")).default_workdir();
+    assert!(
+        workdir.join("probe-workdir.txt").is_file(),
+        "[{label}] the chat ran in the default working folder"
+    );
     Ok(())
 }
 

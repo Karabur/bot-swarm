@@ -416,6 +416,11 @@
       "file": "ipc_commands.rs",
       "returns": "Result<ConfigTrustResolution>"
     },
+    "default_workdir": {
+      "args": {},
+      "file": "ipc_commands.rs",
+      "returns": "String"
+    },
     "extension_secret_delete": {
       "args": {
         "name": {

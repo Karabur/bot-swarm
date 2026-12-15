@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { WorldProject } from "../types.js";
 import { useLucideIcon } from "../utils/lucide-catalog.js";
-import { IconNodeSvg } from "./Icon.js";
+import { Icon, IconNodeSvg } from "./Icon.js";
 
 /**
  * The icon of a Project: its Lucide icon (`project.icon`), or its initial in a small square
@@ -28,6 +28,15 @@ export function ProjectIcon({
   return (
     <span className={className} data-project-icon="" data-initial="true" aria-hidden="true">
       {initial}
+    </span>
+  );
+}
+
+/** The icon of "No Project": a chat that runs in the default working folder. */
+export function NoProjectIcon({ className = "bs-proj-glyph" }: { className?: string }): ReactNode {
+  return (
+    <span className={className} data-project-icon="none" aria-hidden="true">
+      <Icon name="folder" className="bs-proj-glyph-svg" />
     </span>
   );
 }

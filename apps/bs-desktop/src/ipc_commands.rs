@@ -3215,6 +3215,17 @@ pub async fn chat_list(
     chat_list_impl(state.inner(), bot_id, project_id, all_projects).await
 }
 
+/// The default working folder, where a chat without a Project runs: its absolute path.
+pub fn default_workdir_impl(state: &DesktopHostState) -> String {
+    state.paths.default_workdir().display().to_string()
+}
+
+/// See [`default_workdir_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub fn default_workdir(state: State<'_, DesktopHostState>) -> String {
+    default_workdir_impl(state.inner())
+}
+
 /// Finishes a direct chat; see [`chat_set_finished_impl`].
 #[tauri::command(rename_all = "snake_case")]
 pub async fn chat_finish(state: State<'_, DesktopHostState>, session_id: String) -> Result<()> {

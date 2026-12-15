@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { ContextMountSpec, ProjectId } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
-import { ProjectIcon } from "../../ui/ProjectIcon.js";
+import { NoProjectIcon, ProjectIcon } from "../../ui/ProjectIcon.js";
 import { errorMessage } from "../../utils/errors.js";
 import type { IconName } from "../../utils/icons.js";
 import "./projects.css";
@@ -123,6 +123,56 @@ export function ProjectDetails({ projectId, onManageContext }: ProjectDetailsPro
               </li>
             );
           })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/**
+ * The side panel of a chat without a Project: "No Project" and the default working folder,
+ * where the chat runs. Every Bot shares that folder.
+ */
+export function NoProjectDetails(): ReactNode {
+  const client = useSkinClient();
+  const [workdir, setWorkdir] = useState<{ path?: string; error?: string }>();
+
+  useEffect(() => {
+    let cancelled = false;
+    client.default_workdir().then(
+      (path) => {
+        if (!cancelled) setWorkdir({ path });
+      },
+      (err: unknown) => {
+        if (!cancelled) setWorkdir({ error: errorMessage(err) });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
+
+  return (
+    <section className="bs-root bs-proj-details" data-project-id="" aria-label="Project">
+      <header className="bs-proj-details-head">
+        <NoProjectIcon className="bs-proj-glyph bs-proj-details-icon" />
+        <span className="bs-proj-details-name">No Project</span>
+      </header>
+      <div className="bs-section-head">
+        <span className="bs-section-label">Context</span>
+      </div>
+      {workdir?.error && <div className="bs-error">{workdir.error}</div>}
+      {workdir?.path && (
+        <ul className="bs-proj-context">
+          <li className="bs-proj-context-item" data-context-kind="default_workdir">
+            <Icon name="folder" className="bs-proj-context-icon" />
+            <span className="bs-proj-context-text">
+              <span className="bs-proj-context-kind">Default folder</span>
+              <span className="bs-proj-context-detail" title={workdir.path}>
+                {workdir.path}
+              </span>
+            </span>
+          </li>
         </ul>
       )}
     </section>

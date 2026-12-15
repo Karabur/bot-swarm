@@ -91,7 +91,11 @@ impl PromptBuilder {
                 .unwrap_or_else(|| proj_id.as_str());
             env_lines.push(format!("- Project Scope: `{proj_label}` (`{proj_id}`)"));
         } else {
-            env_lines.push("- Scope: `global`".to_owned());
+            env_lines.push(
+                "- Scope: no Project. You work in the default working folder, which every Bot \
+                 shares."
+                    .to_owned(),
+            );
         }
         sections.push(env_lines.join("\n"));
 
@@ -248,7 +252,7 @@ mod tests {
         };
 
         let preamble = builder.build_system_preamble(&ctx);
-        assert!(preamble.contains("Scope: `global`"));
+        assert!(preamble.contains("Scope: no Project"));
         assert!(!preamble.contains(PROJECT_STATE_HYGIENE_RULE));
         // Every Bot keeps its memory in Bot Swarm, also without a Project or saved entries.
         assert!(preamble.contains(BOT_MEMORY_RULE));

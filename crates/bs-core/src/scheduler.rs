@@ -389,6 +389,35 @@ struct ChatSessionWorker {
 }
 
 type BotRegistry = Arc<RwLock<HashMap<(Option<ProjectId>, BotId), RegisteredBot>>>;
+
+/// The registered Bot `bot_id` of a session in `project_id`, with its scope. The same rule as
+/// [`bs_storage::BotsRepo::find_bot`]: the Project's own Bot, else the global Bot; without a
+/// Project, the global Bot, else the one Project Bot with this id.
+fn registered_bot<'a>(
+    bots: &'a HashMap<(Option<ProjectId>, BotId), RegisteredBot>,
+    project_id: Option<&ProjectId>,
+    bot_id: &BotId,
+) -> Option<(Option<&'a ProjectId>, &'a RegisteredBot)> {
+    let in_scope = |scope: Option<&ProjectId>| {
+        bots.get_key_value(&(scope.cloned(), bot_id.clone()))
+            .map(|((scope, _), bot)| (scope.as_ref(), bot))
+    };
+    if let Some(found) = in_scope(project_id).or_else(|| in_scope(None)) {
+        return Some(found);
+    }
+    if project_id.is_some() {
+        return None;
+    }
+    let mut scoped = bots
+        .iter()
+        .filter(|((_, id), _)| id == bot_id)
+        .map(|((scope, _), bot)| (scope.as_ref(), bot));
+    match (scoped.next(), scoped.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
 type ProjectRegistry = Arc<RwLock<HashMap<ProjectId, RegisteredProject>>>;
 
 /// What the system preamble is built from. Shared by the scheduler and the chat workers, which
@@ -2212,13 +2241,8 @@ impl SessionScheduler {
                 .bots
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(bot) = guard.get(&(project_id.cloned(), bot_id.clone())) {
-                Some((project_id.cloned(), bot.manifest.max_concurrent_sessions))
-            } else {
-                guard
-                    .get(&(None, bot_id.clone()))
-                    .map(|bot| (None, bot.manifest.max_concurrent_sessions))
-            }
+            registered_bot(&guard, project_id, bot_id)
+                .map(|(scope, bot)| (scope.cloned(), bot.manifest.max_concurrent_sessions))
         };
         let (scope, max_conc) = match registered {
             Some((scope, max)) => (scope, Some(max)),
@@ -2237,25 +2261,20 @@ impl SessionScheduler {
         lane.queue_tx.clone()
     }
 
-    /// Scope and cap of a Bot that is not registered (yet), from its persisted record: the
-    /// Project's own Bot first, then a global Bot of that id.
+    /// Scope and cap of a Bot that is not registered (yet), from its persisted record
+    /// ([`bs_storage::BotsRepo::find_bot`]).
     async fn persisted_bot_cap(
         &self,
         project_id: Option<&ProjectId>,
         bot_id: &BotId,
     ) -> (Option<ProjectId>, Option<usize>) {
-        if let Ok(Some(rec)) = self.db.bots().get_bot(project_id, bot_id).await {
-            return (
-                project_id.cloned(),
+        match self.db.bots().find_bot(project_id, bot_id).await {
+            Ok(Some(rec)) => (
+                rec.scope_project_id,
                 Some(rec.manifest.max_concurrent_sessions),
-            );
+            ),
+            _ => (project_id.cloned(), None),
         }
-        if project_id.is_some() {
-            if let Ok(Some(rec)) = self.db.bots().get_bot(None, bot_id).await {
-                return (None, Some(rec.manifest.max_concurrent_sessions));
-            }
-        }
-        (project_id.cloned(), None)
     }
 
     fn spawn_background_lane(&self, max_concurrent_sessions: usize) -> BotBackgroundLane {
@@ -2777,10 +2796,7 @@ impl PromptSources {
                 .bots
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard
-                .get(&(project_id.cloned(), bot_id.clone()))
-                .or_else(|| guard.get(&(None, bot_id.clone())))
-                .cloned()
+            registered_bot(&guard, project_id, bot_id).map(|(_, bot)| bot.clone())
         };
         let bot_ctx = match registered.as_ref().and_then(|b| b.workspace_dir.clone()) {
             Some(dir) => match load_bot_context(&dir, 8).await {

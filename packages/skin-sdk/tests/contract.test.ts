@@ -137,6 +137,7 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   chat_list: [{ bot_id: "bot_main", project_id: "proj_a", all_projects: true }],
   chat_finish: [{ session_id: "sess_1" }],
   chat_resume: [{ session_id: "sess_1" }],
+  default_workdir: [],
   chat_commands_list: [
     { bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", context: "direct" },
   ],

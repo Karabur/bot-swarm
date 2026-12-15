@@ -230,6 +230,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::group_chat_post,
             ipc_commands::chat_history,
             ipc_commands::chat_list,
+            ipc_commands::default_workdir,
             ipc_commands::chat_finish,
             ipc_commands::chat_resume,
             ipc_commands::chat_attachment_get,

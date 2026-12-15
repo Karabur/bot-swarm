@@ -124,12 +124,16 @@ describe("<BotRoster>", () => {
     fireEvent.click(button);
     expect(button.getAttribute("aria-expanded")).toBe("true");
     const picker = view.getByRole("dialog", { name: "New chat with Writer" });
-    // The Bot's own Project first, then the others.
+    // "No Project" (empty id), the Bot's own Project, then the others.
     expect(
       Array.from(picker.querySelectorAll("[data-picker-project]")).map((el) =>
         el.getAttribute("data-picker-project"),
       ),
-    ).toEqual(["proj_beta", "proj_acme"]);
+    ).toEqual(["", "proj_beta", "proj_acme"]);
+    expect(Array.from(picker.querySelectorAll(".bs-picker-heading")).map((h) => h.textContent)).toEqual([
+      "Writer's Projects",
+      "Other Projects",
+    ]);
 
     fireEvent.click(need(picker, '[data-picker-project="proj_beta"]'));
     await waitFor(() => expect(onSelectChat).toHaveBeenCalledWith("bot_writer", "sess_9", "proj_beta"));
@@ -138,6 +142,31 @@ describe("<BotRoster>", () => {
     ]);
     expect(view.queryByRole("dialog")).toBeNull();
     await waitFor(() => expect(titles(view.container, "bot_writer")).toEqual(["New chat", "Chat 1"]));
+  });
+
+  it("starts a chat without a Project from the Bot's picker", async () => {
+    const sdk = sdkWithTwoProjects();
+    sdk.transport.onInvoke("chat_list", () => []);
+    sdk.transport.onInvoke("chat_command_run", () => ({
+      kind: "new_session",
+      session_id: "sess_free",
+      reused: false,
+    }));
+    const onSelectChat = vi.fn();
+    const view = renderWithSdk(<BotRoster onSelectChat={onSelectChat} />, sdk);
+    // A Project-scoped Bot can work without a Project too.
+    fireEvent.click(view.getByRole("button", { name: "New chat with Main" }));
+    const picker = view.getByRole("dialog", { name: "New chat with Main" });
+    const noProject = need(picker, '[data-picker-project=""]');
+    expect(noProject.textContent).toContain("No Project");
+    expect(noProject.getAttribute("data-member")).toBe("true");
+
+    fireEvent.click(noProject);
+    await waitFor(() => expect(onSelectChat).toHaveBeenCalledWith("bot_main", "sess_free", null));
+    expect(callsOf(sdk, "chat_command_run")).toEqual([
+      { name: "new", args: "", bot_id: "bot_main", project_id: null, session_id: null },
+    ]);
+    expect(callsOf(sdk, "project_attach_bot")).toEqual([]);
   });
 
   it("opens the picker when a Bot with no chat is clicked", async () => {

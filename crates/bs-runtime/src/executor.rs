@@ -19,7 +19,7 @@ use bs_proto::{
     ActivityKind, BotId, ContextMountSpec, ProjectId, SessionId, SessionKind, TokenUsage,
     TriggerProvenance,
 };
-use bs_storage::{BotRecord, NewSessionEvent, NewTokenUsage, StoredTrustStatus};
+use bs_storage::{AppPaths, BotRecord, NewSessionEvent, NewTokenUsage, StoredTrustStatus};
 use bs_vault::{SecretScrubber, SecretSinkPolicy};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -736,17 +736,12 @@ pub(crate) async fn load_bot(
     project_id: Option<&ProjectId>,
     bot_id: &BotId,
 ) -> std::result::Result<BotRecord, Blocked> {
-    let bots = shared.db.bots();
-    let mut found = bots
-        .get_bot(project_id, bot_id)
+    let found = shared
+        .db
+        .bots()
+        .find_bot(project_id, bot_id)
         .await
         .map_err(|e| Blocked(format!("Could not load Bot `{bot_id}`: {e}")))?;
-    if found.is_none() && project_id.is_some() {
-        found = bots
-            .get_bot(None, bot_id)
-            .await
-            .map_err(|e| Blocked(format!("Could not load Bot `{bot_id}`: {e}")))?;
-    }
     let Some(bot) = found else {
         return Err(Blocked(format!(
             "Bot `{bot_id}` is not registered on this node"
@@ -883,7 +878,7 @@ pub(crate) async fn project_repo_root(
     repo.filter(|p| p.is_dir())
 }
 
-/// Task worktree > project repo root > Bot workspace.
+/// Task worktree > project repo root > the default working folder (no Project) > Bot workspace.
 pub(crate) async fn resolve_workspace_root(
     shared: &RuntimeShared,
     ctx: &SessionTurnContext,
@@ -906,9 +901,23 @@ pub(crate) async fn resolve_workspace_root(
         }
         (None, None) => {}
     }
-    if let Some(project_id) = &ctx.project_id {
-        if let Some(repo) = project_repo_root(shared, project_id).await {
-            return Ok(repo);
+    match &ctx.project_id {
+        Some(project_id) => {
+            if let Some(repo) = project_repo_root(shared, project_id).await {
+                return Ok(repo);
+            }
+        }
+        // A session without a Project works in the default working folder, which every Bot
+        // shares.
+        None => {
+            let workdir = AppPaths::new(&shared.config.bot_swarm_home).default_workdir();
+            bs_storage::fs_perms::create_private_dir_all(&workdir).map_err(|e| {
+                Blocked(format!(
+                    "Could not create the default working folder `{}`: {e}",
+                    workdir.display()
+                ))
+            })?;
+            return Ok(workdir);
         }
     }
     if let Some(ws) = bot_workspace {
