@@ -39,6 +39,15 @@ function homeProject(world: WorldStore, bot: WorldBot): ProjectId | null {
 }
 
 /**
+ * The Bots in sidebar order: the coordinator (Crewmate, shown at the top whatever the focus),
+ * then the Bots of the focused Project, or all of them.
+ */
+function sidebarBots(world: WorldStore, focusId: ProjectId | undefined): WorldBot[] {
+  const coordinators = world.getBots().filter((b) => b.coordinator === true);
+  return [...coordinators, ...world.getBots(focusId).filter((b) => b.coordinator !== true)];
+}
+
+/**
  * The view the user picked while its Project and Bot still exist; else the first Bot (of the
  * focused Project) in its Project, else the group chat of the focused or first Project.
  */
@@ -64,7 +73,8 @@ function currentView(
 
 /**
  * The default skin: a native split view built only from Skin SDK components. Left: a "new
- * chat" button and a search box, then Projects and Bots with their chats. Center: the conversation. Right: the Project of the open chat (or,
+ * chat" button and a search box, the coordinator Bot (Crewmate), then Projects and the other
+ * Bots with their chats. Center: the conversation. Right: the Project of the open chat (or,
  * for a chat without a Project, the default folder it runs in) and the background Tasks.
  */
 export function ClassicDashboard(): ReactNode {
@@ -85,7 +95,7 @@ export function ClassicDashboard(): ReactNode {
     setPicked({ kind: "dm", botId, projectId: chatProject, sessionId });
   const openGroup = (id: ProjectId): void => setPicked({ kind: "group", projectId: id });
 
-  // Global shortcuts: ⌘0 opens the group chat of the open Project, ⌘1..⌘9 open Bots by roster
+  // Global shortcuts: ⌘0 opens the group chat of the open Project, ⌘1..⌘9 open Bots by sidebar
   // position (their most recent chat in the open or focused Project, else in their own).
   const onKeyDown = useEffectEvent((ev: KeyboardEvent): void => {
     if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
@@ -97,7 +107,7 @@ export function ClassicDashboard(): ReactNode {
       return;
     }
     const index = Number(ev.key) - 1;
-    const bot = index >= 0 && index < 9 ? world.getBots(focusId).at(index) : undefined;
+    const bot = index >= 0 && index < 9 ? sidebarBots(world, focusId).at(index) : undefined;
     if (!bot) return;
     ev.preventDefault();
     const inProject = [focusId, projectId].find((id) => id && botWorksInProject(bot, id));
@@ -158,6 +168,13 @@ export function ClassicDashboard(): ReactNode {
       <aside className="dash-sidebar">
         <div className="dash-sidebar-scroll">
           <NewChatBar onOpenChat={(botId, chatProject, sessionId) => openChat(botId, sessionId, chatProject)} />
+          <BotRoster
+            coordinator="only"
+            selectedBotId={dm?.botId}
+            selectedSessionId={dm?.sessionId}
+            onSelectChat={openChat}
+            onEditBot={(id) => drawer.open({ kind: "bot_editor", botId: id })}
+          />
           <ProjectList
             selectedProjectId={view?.kind === "group" ? view.projectId : undefined}
             focusedProjectId={focusId}
@@ -167,6 +184,7 @@ export function ClassicDashboard(): ReactNode {
             onCreateProject={() => drawer.open({ kind: "project_create", onCreated: openGroup })}
           />
           <BotRoster
+            coordinator="omit"
             focusProjectId={focusId}
             selectedBotId={dm?.botId}
             selectedSessionId={dm?.sessionId}

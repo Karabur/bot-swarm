@@ -33,6 +33,12 @@ export interface BotRosterProps {
    */
   onSelectChat?: (botId: BotId, sessionId: SessionId, projectId: ProjectId | null) => void;
   onEditBot?: (botId: BotId) => void;
+  /**
+   * The coordinator Bot (Crewmate): `"only"` lists just the coordinator, without the "Bots"
+   * heading, so a skin can put it at the top of the sidebar; `"omit"` lists the other Bots.
+   * Default: every Bot, the coordinator first.
+   */
+  coordinator?: "only" | "omit";
 }
 
 /**
@@ -45,8 +51,26 @@ export interface BotRosterProps {
  */
 export function BotRoster(props: BotRosterProps): ReactNode {
   const world = useWorld();
-  const bots = world.getBots(props.focusProjectId);
+  const only = props.coordinator === "only";
+  const bots = world
+    .getBots(props.focusProjectId)
+    .filter((bot) => props.coordinator === undefined || (bot.coordinator === true) === only);
+  const rows = bots.map((bot) => (
+    <BotRow
+      key={bot.id}
+      bot={bot}
+      focusProjectId={props.focusProjectId}
+      selected={bot.id === props.selectedBotId}
+      selectedSessionId={props.selectedSessionId}
+      onSelectChat={(sessionId, projectId) => props.onSelectChat?.(bot.id, sessionId, projectId)}
+      onEdit={() => props.onEditBot?.(bot.id)}
+    />
+  ));
 
+  if (only) {
+    if (bots.length === 0) return null;
+    return <div className="bs-root bs-panel bs-roster bs-roster-coordinator">{rows}</div>;
+  }
   return (
     <div className="bs-root bs-panel bs-roster">
       <div className="bs-section-head">
@@ -57,17 +81,7 @@ export function BotRoster(props: BotRosterProps): ReactNode {
           {props.focusProjectId ? "No Bots in this Project yet." : "No Bots yet."}
         </div>
       )}
-      {bots.map((bot) => (
-        <BotRow
-          key={bot.id}
-          bot={bot}
-          focusProjectId={props.focusProjectId}
-          selected={bot.id === props.selectedBotId}
-          selectedSessionId={props.selectedSessionId}
-          onSelectChat={(sessionId, projectId) => props.onSelectChat?.(bot.id, sessionId, projectId)}
-          onEdit={() => props.onEditBot?.(bot.id)}
-        />
-      ))}
+      {rows}
     </div>
   );
 }

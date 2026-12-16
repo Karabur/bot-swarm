@@ -29,6 +29,34 @@ describe("<BotRoster>", () => {
     expect(botIds()).toEqual(["bot_writer"]);
   });
 
+  it("lists the coordinator on its own, or the other Bots without it", () => {
+    const sdk = createTestSdk();
+    const snapshot = twoProjectSnapshot();
+    snapshot.bots.push({
+      ...snapshot.bots[0],
+      id: "bot_crewmate",
+      name: "Crewmate",
+      project_ids: [],
+      coordinator: true,
+    });
+    act(() => sdk.store.loadSnapshot(snapshot));
+    const botIds = (root: HTMLElement) =>
+      Array.from(root.querySelectorAll("[data-bot-id]")).map((el) => el.getAttribute("data-bot-id"));
+
+    const top = renderWithSdk(<BotRoster coordinator="only" />, sdk);
+    expect(botIds(top.container)).toEqual(["bot_crewmate"]);
+    expect(top.queryByText("Bots")).toBeNull();
+    top.unmount();
+
+    const rest = renderWithSdk(<BotRoster coordinator="omit" />, sdk);
+    expect(botIds(rest.container)).toEqual(["bot_main", "bot_reviewer", "bot_writer"]);
+    rest.unmount();
+
+    // No coordinator: nothing to show.
+    act(() => sdk.store.loadSnapshot(twoProjectSnapshot()));
+    expect(renderWithSdk(<BotRoster coordinator="only" />, sdk).container.innerHTML).toBe("");
+  });
+
   it("reports edit clicks without opening a chat", () => {
     const sdk = createTestSdk();
     const onSelectChat = vi.fn();

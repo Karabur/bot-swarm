@@ -22,6 +22,10 @@ import { jsx, jsxs } from "skin://sdk/jsx-runtime.js";
 function homeProject(world, bot) {
   return world.getProjects().find((p) => botWorksInProject(bot, p.id))?.id ?? null;
 }
+function sidebarBots(world, focusId) {
+  const coordinators = world.getBots().filter((b) => b.coordinator === true);
+  return [...coordinators, ...world.getBots(focusId).filter((b) => b.coordinator !== true)];
+}
 function currentView(world, picked, focusId) {
   const projectIds = new Set(world.getProjects().map((p) => p.id));
   if (picked?.kind === "group" && projectIds.has(picked.projectId)) return picked;
@@ -56,7 +60,7 @@ function ClassicDashboard() {
       return;
     }
     const index = Number(ev.key) - 1;
-    const bot = index >= 0 && index < 9 ? world.getBots(focusId).at(index) : void 0;
+    const bot = index >= 0 && index < 9 ? sidebarBots(world, focusId).at(index) : void 0;
     if (!bot) return;
     ev.preventDefault();
     const inProject = [focusId, projectId].find((id) => id && botWorksInProject(bot, id));
@@ -105,6 +109,16 @@ function ClassicDashboard() {
       /* @__PURE__ */ jsxs("div", { className: "dash-sidebar-scroll", children: [
         /* @__PURE__ */ jsx(NewChatBar, { onOpenChat: (botId, chatProject, sessionId) => openChat(botId, sessionId, chatProject) }),
         /* @__PURE__ */ jsx(
+          BotRoster,
+          {
+            coordinator: "only",
+            selectedBotId: dm?.botId,
+            selectedSessionId: dm?.sessionId,
+            onSelectChat: openChat,
+            onEditBot: (id) => drawer.open({ kind: "bot_editor", botId: id })
+          }
+        ),
+        /* @__PURE__ */ jsx(
           ProjectList,
           {
             selectedProjectId: view?.kind === "group" ? view.projectId : void 0,
@@ -118,6 +132,7 @@ function ClassicDashboard() {
         /* @__PURE__ */ jsx(
           BotRoster,
           {
+            coordinator: "omit",
             focusProjectId: focusId,
             selectedBotId: dm?.botId,
             selectedSessionId: dm?.sessionId,
