@@ -324,6 +324,25 @@
   outline: none;
 }
 .bs-popover-search:focus { border-color: var(--bs-focus-border); }
+/* The back button of a picker step ("new chat": Bots, back to Projects). */
+.bs-picker-back {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--bs-control-height);
+  height: var(--bs-control-height);
+  padding: 0;
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  cursor: pointer;
+  transition: background var(--bs-motion), color var(--bs-motion);
+}
+.bs-picker-back:hover { background: var(--bs-fill); color: var(--bs-text); }
+.bs-picker-back .bs-icon { width: 16px; height: 16px; }
 .bs-popover-link {
   appearance: none;
   flex: none;

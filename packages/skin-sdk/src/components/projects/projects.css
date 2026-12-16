@@ -187,3 +187,83 @@
 .bs-proj-context-empty {
   padding: var(--bs-space-2) var(--bs-space-8);
 }
+
+/* NewChatBar: the top of the sidebar, a "new chat" button and a search box. */
+.bs-new-chat-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-6);
+}
+.bs-new-chat-btn {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--bs-control-height);
+  height: var(--bs-control-height);
+  padding: 0;
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  cursor: pointer;
+  transition: background var(--bs-motion), color var(--bs-motion);
+}
+.bs-new-chat-btn:hover,
+.bs-new-chat-btn[aria-expanded="true"] {
+  background: var(--bs-fill);
+  color: var(--bs-text);
+}
+.bs-new-chat-btn .bs-icon {
+  width: 16px;
+  height: 16px;
+}
+.bs-sidebar-search {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-6);
+  height: var(--bs-control-height);
+  padding: 0 var(--bs-space-8);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text-muted);
+  cursor: text;
+}
+.bs-sidebar-search:focus-within {
+  background: var(--bs-fill);
+}
+.bs-sidebar-search .bs-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.bs-sidebar-search-input {
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--bs-text);
+  font-family: inherit;
+  font-size: var(--bs-font-size-md);
+  outline: none;
+}
+.bs-sidebar-search-input::placeholder {
+  color: var(--bs-text-muted);
+}
+.bs-sidebar-search-input::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+/* A row that leads to the next picker step. */
+.bs-picker-row .bs-picker-next {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--bs-text-muted);
+}

@@ -3,13 +3,17 @@ import type { SkinSdkClient } from "../../ipc.js";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { BotId, ProjectId, SessionId, WorldBot, WorldProject } from "../../types.js";
 import { AnchoredPopover } from "../../ui/AnchoredPopover.js";
+import { Icon } from "../../ui/Icon.js";
 import { NoProjectIcon, ProjectIcon } from "../../ui/ProjectIcon.js";
 import { StatusDot } from "../../ui/StatusDot.js";
 import { errorMessage } from "../../utils/errors.js";
 import { botWorksInProject, type WorldStore } from "../../world-store.js";
 
-/** What the picker starts a chat from: a Project (it lists Bots) or a Bot (it lists Projects). */
-export type ChatStartSubject = { projectId: ProjectId } | { botId: BotId };
+/**
+ * What the picker starts a chat from: a Project (it lists Bots; `null` is "No Project", where
+ * every Bot can work) or a Bot (it lists Projects).
+ */
+export type ChatStartSubject = { projectId: ProjectId | null } | { botId: BotId };
 
 /** Opens a chat: `sessionId` of `botId` in `projectId` (`null`: no Project). */
 export type OpenChat = (botId: BotId, projectId: ProjectId | null, sessionId: SessionId) => void;
@@ -49,16 +53,17 @@ export function chatStartOptions(
   let options: ChatStartOption[];
   if ("projectId" in subject) {
     const { projectId } = subject;
+    const member = (bot: WorldBot): boolean => projectId === null || botWorksInProject(bot, projectId);
     options = world
       .getBots()
-      .filter((bot) => botWorksInProject(bot, projectId) || !bot.project_id)
+      .filter((bot) => member(bot) || !bot.project_id)
       .filter((bot) => matches(bot.name, bot.role))
       .map((bot) => ({
         botId: bot.id,
         projectId,
         bot,
         label: bot.name,
-        member: botWorksInProject(bot, projectId),
+        member: member(bot),
       }));
   } else {
     const bot = world.getBots().find((b) => b.id === subject.botId);
@@ -116,13 +121,14 @@ export async function startProjectChat(
  * The popover of a "new chat" button. On a Project it lists Bots, on a Bot it lists Projects:
  * those already together first, then the rest, with a search box. A click on a pair that is
  * together opens a new chat; on another pair it asks first, inline, to add the Bot to the
- * Project.
+ * Project. With `onBack`, a back button before the search box goes to the previous step.
  */
 export function ChatStartPicker(props: {
   subject: ChatStartSubject;
   anchorRef: RefObject<HTMLElement | null>;
   onOpenChat: OpenChat;
   onClose: () => void;
+  onBack?: () => void;
 }): ReactNode {
   const { subject, onClose } = props;
   const world = useWorld();
@@ -143,8 +149,11 @@ export function ChatStartPicker(props: {
   const firstMember = options.findIndex((o) => o.member && o.projectId !== null);
   const firstOther = options.findIndex((o) => !o.member);
   const subjectName = byProject
-    ? (world.getProjects().find((p) => p.id === subject.projectId)?.name ?? subject.projectId)
+    ? subject.projectId === null
+      ? NO_PROJECT_LABEL
+      : (world.getProjects().find((p) => p.id === subject.projectId)?.name ?? subject.projectId)
     : (world.getBots().find((b) => b.id === subject.botId)?.name ?? subject.botId);
+  const noProject = byProject && subject.projectId === null;
 
   async function start(option: ChatStartOption, attach: boolean): Promise<void> {
     if (busy) return;
@@ -186,7 +195,9 @@ export function ChatStartPicker(props: {
   const sectionLabel = (member: boolean): string =>
     byProject
       ? member
-        ? `In ${subjectName}`
+        ? noProject
+          ? "Bots"
+          : `In ${subjectName}`
         : "Other Bots"
       : member
         ? `${subjectName}'s Projects`
@@ -195,11 +206,23 @@ export function ChatStartPicker(props: {
   return (
     <AnchoredPopover
       anchorRef={props.anchorRef}
-      label={`New chat with ${subjectName}`}
+      label={noProject ? "New chat without a Project" : `New chat with ${subjectName}`}
       className="bs-chat-picker"
       onClose={onClose}
     >
       <div className="bs-popover-head">
+        {props.onBack && (
+          <button
+            type="button"
+            className="bs-picker-back"
+            data-action="picker-back"
+            title="Back"
+            aria-label="Back"
+            onClick={props.onBack}
+          >
+            <Icon name="chevron-left" />
+          </button>
+        )}
         <input
           ref={searchRef}
           type="text"

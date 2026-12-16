@@ -9,6 +9,7 @@ import {
   BotRoster,
   ChatPane,
   Icon,
+  NewChatBar,
   NoProjectDetails,
   ProjectDetails,
   ProjectList,
@@ -102,6 +103,7 @@ function ClassicDashboard() {
   return /* @__PURE__ */ jsxs("div", { className: "dash-shell", children: [
     /* @__PURE__ */ jsxs("aside", { className: "dash-sidebar", children: [
       /* @__PURE__ */ jsxs("div", { className: "dash-sidebar-scroll", children: [
+        /* @__PURE__ */ jsx(NewChatBar, { onOpenChat: (botId, chatProject, sessionId) => openChat(botId, sessionId, chatProject) }),
         /* @__PURE__ */ jsx(
           ProjectList,
           {

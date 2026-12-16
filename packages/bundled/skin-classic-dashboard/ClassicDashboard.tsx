@@ -5,6 +5,7 @@ import {
   BotRoster,
   ChatPane,
   Icon,
+  NewChatBar,
   NoProjectDetails,
   ProjectDetails,
   ProjectList,
@@ -62,8 +63,8 @@ function currentView(
 }
 
 /**
- * The default skin: a native split view built only from Skin SDK components. Left: Projects
- * and Bots with their chats. Center: the conversation. Right: the Project of the open chat (or,
+ * The default skin: a native split view built only from Skin SDK components. Left: a "new
+ * chat" button and a search box, then Projects and Bots with their chats. Center: the conversation. Right: the Project of the open chat (or,
  * for a chat without a Project, the default folder it runs in) and the background Tasks.
  */
 export function ClassicDashboard(): ReactNode {
@@ -156,6 +157,7 @@ export function ClassicDashboard(): ReactNode {
     <div className="dash-shell">
       <aside className="dash-sidebar">
         <div className="dash-sidebar-scroll">
+          <NewChatBar onOpenChat={(botId, chatProject, sessionId) => openChat(botId, sessionId, chatProject)} />
           <ProjectList
             selectedProjectId={view?.kind === "group" ? view.projectId : undefined}
             focusedProjectId={focusId}

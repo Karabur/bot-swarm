@@ -40,6 +40,7 @@ export {
 // Panels.
 export { BOT_CHATS_SHOWN, BotRoster, type BotRosterProps } from "./components/BotRoster.js";
 export { ProjectList, type ProjectListProps } from "./components/projects/ProjectList.js";
+export { NewChatBar, type NewChatBarProps } from "./components/projects/NewChatBar.js";
 export {
   NoProjectDetails,
   ProjectDetails,
