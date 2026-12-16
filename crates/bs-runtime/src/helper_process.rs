@@ -4,7 +4,11 @@
 //! such a child runs, macOS keeps the app's Dock tile, grayed out, with "background tasks
 //! running". A click on that tile starts the old build again, next to the new one. So the app
 //! hands the helper to launchd as a one-shot job in the user's GUI domain. The helper is then
-//! not a child of the app, and the old tile goes away when the app exits.
+//! not a child of the app.
+//!
+//! macOS also counts a launchd job that the app loaded as part of the app, while the job is
+//! loaded, even after it has run. So the job unloads itself when its script ends. Without that,
+//! the old tile stays after the restart.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -69,7 +73,11 @@ fn spawn_launchd_job(
     label: &str,
     plist_dir: &Path,
 ) -> std::io::Result<()> {
-    let mut program = vec!["/bin/sh", "-c", script, name];
+    // SAFETY: `getuid` has no preconditions and cannot fail.
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+    let target = format!("{domain}/{label}");
+    let script = self_unloading(script, &target);
+    let mut program = vec!["/bin/sh", "-c", script.as_str(), name];
     for arg in args {
         program.push(arg.to_str().ok_or_else(|| {
             std::io::Error::other(format!("an argument of the helper `{name}` is not UTF-8"))
@@ -79,13 +87,11 @@ fn spawn_launchd_job(
     let plist = plist_dir.join(format!("{label}.plist"));
     std::fs::write(&plist, job_plist(label, &program))?;
 
-    // SAFETY: `getuid` has no preconditions and cannot fail.
-    let domain = format!("gui/{}", unsafe { libc::getuid() });
-    // A job of an earlier helper with this label is still loaded (it ran once and ended), or
-    // still runs. Either way the new helper replaces it.
+    // A job of an earlier helper with this label still runs, or stayed loaded because it was
+    // started by a build without the self-unload. Either way the new helper replaces it.
     let _ = Command::new(LAUNCHCTL)
         .arg("bootout")
-        .arg(format!("{domain}/{label}"))
+        .arg(&target)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -104,6 +110,15 @@ fn spawn_launchd_job(
             String::from_utf8_lossy(&output.stderr).trim()
         )))
     }
+}
+
+/// `script` in a subshell, then `launchctl bootout <target>`, so the job unloads itself however
+/// the script ends (`exit` or `exec` included). The subshell keeps `$0` and the arguments.
+fn self_unloading(script: &str, target: &str) -> String {
+    format!(
+        "(\n{script}\n)\nexec {LAUNCHCTL} bootout '{}'\n",
+        target.replace('\'', "'\\''")
+    )
 }
 
 /// The property list of a job that runs `program` once, when it is loaded.
@@ -157,6 +172,31 @@ mod tests {
         assert!(plist.contains("<string>/x/Bot Swarm.app</string>"));
         assert!(plist.contains("<key>KeepAlive</key>\n  <false/>"));
         assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"));
+    }
+
+    #[test]
+    fn the_job_unloads_itself_after_the_script() {
+        let script = self_unloading("exec \"$1\" -n \"$2\"", "gui/501/dev.botswarm.test");
+        assert_eq!(
+            script,
+            "(\nexec \"$1\" -n \"$2\"\n)\nexec /bin/launchctl bootout 'gui/501/dev.botswarm.test'\n"
+        );
+    }
+
+    #[test]
+    fn the_script_keeps_its_arguments_and_the_unload_runs_after_exit() {
+        let script = self_unloading(r#"printf '%s|%s|' "$0" "$1"; exit 3"#, "x");
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script.replace(LAUNCHCTL, "echo"))
+            .arg("probe")
+            .arg("hello world")
+            .output()
+            .expect("sh");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "probe|hello world|bootout x\n"
+        );
     }
 
     #[cfg(target_os = "macos")]
