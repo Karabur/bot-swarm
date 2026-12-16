@@ -43,6 +43,9 @@ pub const HARNESS_SESSION_EVENT_ROLE: &str = bs_storage::retention::HARNESS_SESS
 /// Time a cancelled, steered or restarted harness gets to stop before its task is aborted.
 /// Aborting drops the harness future, and with it the agent's process group.
 const HARNESS_STOP_GRACE: Duration = Duration::from_secs(5);
+/// Time the agent gets after a granted folder to stop on its own (it is told to), so that its
+/// conversation records the tool's answer. After it, the harness is stopped.
+const REGRANT_GRACE: Duration = Duration::from_millis(1500);
 /// Upper bound for the event forwarder to drain after the harness ended.
 const FORWARDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -422,11 +425,21 @@ async fn run_turn(
                     }
                 }
                 Some(note) = restart_rx.recv() => {
-                    harness_cancel.cancel();
-                    stop_harness(&mut run_handle, &ctx.session_id).await;
+                    if tokio::time::timeout(REGRANT_GRACE, &mut run_handle.0).await.is_err() {
+                        harness_cancel.cancel();
+                        stop_harness(&mut run_handle, &ctx.session_id).await;
+                    }
                     break Step::Regranted(note);
                 }
             }
+        };
+        // The agent can stop before the restart note is read. The grant still restarts it.
+        let step = match step {
+            Step::Finished(result) if !cancel.is_cancelled() => match restart_rx.try_recv() {
+                Ok(note) => Step::Regranted(note),
+                Err(_) => Step::Finished(result),
+            },
+            other => other,
         };
 
         drop(active_turn);

@@ -1994,10 +1994,20 @@ async fn fake_claude_runs_under_builtin_macos_seatbelt() -> Result<()> {
 /// A runner that blocks its first call until it is cancelled, and answers on its second call.
 /// It reports each request it gets on `seen`.
 fn blocking_then_answering_runner(seen: mpsc::UnboundedSender<TurnRequest>) -> Arc<ScriptedRunner> {
+    first_run_then_answering_runner(seen, None)
+}
+
+/// Like [`blocking_then_answering_runner`], but with `stop`, the first call ends on its own
+/// when `stop` is notified, as an agent does that was told to wait for a restart.
+fn first_run_then_answering_runner(
+    seen: mpsc::UnboundedSender<TurnRequest>,
+    stop: Option<Arc<tokio::sync::Notify>>,
+) -> Arc<ScriptedRunner> {
     let calls = Arc::new(Mutex::new(0usize));
     ScriptedRunner::new(Box::new(move |req, _tx, cancel| {
         let calls = Arc::clone(&calls);
         let seen = seen.clone();
+        let stop = stop.clone();
         Box::pin(async move {
             let n = {
                 let mut g = calls.lock().unwrap_or_else(|p| p.into_inner());
@@ -2006,8 +2016,17 @@ fn blocking_then_answering_runner(seen: mpsc::UnboundedSender<TurnRequest>) -> A
             };
             let _ = seen.send(req.clone());
             if n == 1 {
-                cancel.cancelled().await;
-                return Err(HarnessError::Cancelled);
+                let Some(stop) = stop else {
+                    cancel.cancelled().await;
+                    return Err(HarnessError::Cancelled);
+                };
+                stop.notified().await;
+                return Ok(TurnOutcome {
+                    final_message: "I am waiting for the sandbox to restart.".to_owned(),
+                    external_session_id: None,
+                    tool_calls_executed: 1,
+                    cancelled: false,
+                });
             }
             Ok(TurnOutcome {
                 final_message: format!("second run: {}", req.prompt),
@@ -2031,6 +2050,100 @@ async fn wait_for_pending(db: &StorageDb) -> Result<bs_runtime::access::AccessRe
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// The Bot is told to stop after a granted folder, and its turn ends before the restart. The
+/// turn still restarts with the folder; it does not stay idle with "waiting for the restart".
+#[tokio::test]
+async fn a_granted_folder_restarts_a_turn_that_stopped_on_its_own() -> Result<()> {
+    use bs_runtime::access::resolve_request;
+    use bs_security::GrantScope;
+
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let runner = first_run_then_answering_runner(seen_tx, Some(Arc::clone(&stop)));
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        with_mcp: true,
+        ..EnvOptions::default()
+    })
+    .await?;
+    let data = std::fs::canonicalize(env.tmp.path())?.join("shared-data");
+    std::fs::create_dir_all(&data)?;
+    let mut rx = env.world_hub.subscribe();
+    let task = env
+        .scheduler
+        .start_background_session(BackgroundSessionRequest {
+            project_id: None,
+            bot_id: Some(BotId::new(BOT)),
+            kind: SessionKind::Task,
+            title: "needs a folder".to_owned(),
+            prompt: "read the shared data".to_owned(),
+            distilled_brief: None,
+            context_refs: Vec::new(),
+            workflow_id: None,
+            isolate_worktree: false,
+            trigger_provenance: None,
+        })
+        .await?;
+    tokio::time::timeout(WAIT, seen_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow!("the runner did not start"))?;
+
+    let backend = env.runtime.mcp_backend();
+    let principal = McpSessionPrincipal {
+        node_id: NodeId::new("node_test"),
+        project_id: None,
+        bot_id: Some(BotId::new(BOT)),
+        session_id: task.clone(),
+        session_kind: SessionKind::Task,
+        trigger_provenance: TriggerProvenance::UserInteractive,
+        subagent_id: None,
+        coordinator: false,
+    };
+    let call = {
+        let (backend, principal, data) = (Arc::clone(&backend), principal.clone(), data.clone());
+        let policy = AllowAllV1PolicyGate::new(env.db.clone());
+        tokio::spawn(async move {
+            dispatch_tool_call(
+                backend.as_ref(),
+                &policy,
+                &principal,
+                CallToolParams {
+                    name: "access.request".to_owned(),
+                    arguments: serde_json::json!({
+                        "kind": "folder",
+                        "path": data,
+                        "reason": "the task needs the shared data set",
+                    }),
+                    meta: None,
+                },
+            )
+            .await
+        })
+    };
+    let pending = wait_for_pending(&env.db).await?;
+    resolve_request(&env.db, &pending.id, true, GrantScope::Session, "user")
+        .await
+        .map_err(|e| anyhow!(e))?;
+    let result = tokio::time::timeout(WAIT, call).await???;
+    assert!(!result.is_error, "{result:?}");
+    // The agent obeys "stop here and wait" at once.
+    stop.notify_one();
+
+    let second = tokio::time::timeout(WAIT, seen_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow!("the turn did not restart"))?;
+    assert!(
+        second.extra_readable_paths.contains(&data) || second.extra_writable_paths.contains(&data),
+        "the granted folder is in the sandbox: {:?} {:?}",
+        second.extra_readable_paths,
+        second.extra_writable_paths
+    );
+    let (_, state, output) = collect_turn(&mut rx, &task).await?;
+    assert_eq!(state, SessionState::Completed);
+    assert!(output.contains("second run"), "{output}");
+    Ok(())
 }
 
 /// A Bot asks for a folder with `access.request`. The user allows it. The running turn is

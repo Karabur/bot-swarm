@@ -46,9 +46,6 @@ const MAX_ACCESS_REQUEST_LIST: usize = 200;
 const MAX_SESSION_OUTPUT_CHARS: usize = 20_000;
 /// How long `access.request` waits for the user before it answers "pending".
 const ACCESS_REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(100);
-/// Pause between the tool's answer and the restart of the CLI, so that the agent's
-/// conversation still records the answer.
-const RESTART_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Arguments of `access.request`.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -1668,20 +1665,16 @@ impl CoreRuntimeMcpBackend {
                         if *write { "read and write" } else { "read" },
                         path.display()
                     );
-                    let restarts = Arc::clone(&shared);
-                    let session_id = principal.session_id.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(RESTART_DELAY).await;
-                        let sender = restarts
-                            .turn_restarts
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(&session_id)
-                            .cloned();
-                        if let Some(sender) = sender {
-                            let _ = sender.send(note);
-                        }
-                    });
+                    // Sent now, while the turn surely runs. The executor lets the agent
+                    // record this answer before it restarts the turn.
+                    if let Some(sender) = shared
+                        .turn_restarts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&principal.session_id)
+                    {
+                        let _ = sender.send(note);
+                    }
                     "Granted. Your sandbox restarts in a moment with the new access, and your \
                      conversation continues. Stop here and wait for the restart."
                         .to_owned()
