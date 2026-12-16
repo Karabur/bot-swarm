@@ -48,6 +48,9 @@ tests/
 
 ## Rules for styles
 
+Follow the [UX rules and review checklist](../../docs/ux-rules.md). Keep the default desktop
+palette and layout overrides in the [Classic Dashboard stylesheet](../bundled/skin-classic-dashboard/style.css).
+
 1. Put component-specific CSS next to the component (`import "./BotRoster.css";`), or use `styles/base.css` instead of creating tiny one-line CSS files.
 2. The root element of a component has `className="bs-root bs-<name>"`. `bs-root` sets the font, the text color and `box-sizing`.
 3. Class names start with `bs-`. They are public: a skin can restyle a component by class. Each selector must be specific to its component, because all styles are in one global stylesheet. Do not write a bare element selector (`button { ... }`).

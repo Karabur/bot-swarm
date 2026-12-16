@@ -1,4 +1,34 @@
-/* Classic Dashboard: every value comes from the SDK theme tokens (skin://sdk/index.css). */
+/* Set tokens at the root so SDK tints and controls in dialogs inherit the same palette. */
+:root {
+  --bs-bg: light-dark(#f1f3f5, #191c20);
+  --bs-canvas: light-dark(#fdfdfd, #212429);
+  --bs-surface: light-dark(#ffffff, #292d33);
+  --bs-surface-elevated: light-dark(#e9edf1, #333840);
+  --bs-text: light-dark(#232931, #e6e9ed);
+  --bs-text-muted: light-dark(#565f6b, #adb6c2);
+  --bs-accent: light-dark(#405f81, #a4bfdd);
+  --bs-success: light-dark(#386358, #98c1b3);
+  --bs-danger: light-dark(#8c414c, #e1a2ac);
+  --bs-warning: light-dark(#795721, #dcc08c);
+  --bs-on-accent: light-dark(white, #162331);
+  --bs-on-warning: light-dark(white, #251f16);
+  --bs-success-soft: color-mix(in srgb, var(--bs-success) 9%, transparent);
+  --bs-danger-soft: color-mix(in srgb, var(--bs-danger) 8%, transparent);
+  --bs-selected: color-mix(in srgb, var(--bs-accent) 13%, transparent);
+  --bs-user-message-bg: light-dark(#eef1f5, #303640);
+  --bs-focus-border: color-mix(in srgb, var(--bs-accent) 74%, var(--bs-surface));
+  --bs-focus-ring: none;
+  --bs-radius-scale: 1;
+  --bs-density: 0.85;
+  --bs-font-size-sm: 12px;
+  --bs-font-size-md: 13px;
+  --bs-font-size-lg: 14px;
+
+  --bs-panel-bg: transparent;
+  --bs-panel-border: none;
+  --bs-panel-radius: 0;
+  --bs-panel-padding: 0;
+}
 
 html,
 body {
@@ -17,14 +47,9 @@ body {
   height: 100%;
 }
 
-/* Strip outer card chrome so SDK components fuse into a clean native split-view */
 .dash-shell {
-  --bs-panel-bg: transparent;
-  --bs-panel-border: none;
-  --bs-panel-radius: 0px;
-  --bs-panel-padding: 0px;
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr) auto;
+  grid-template-columns: clamp(180px, 21vw, 232px) minmax(0, 1fr) auto;
   height: 100vh;
   width: 100vw;
   overflow: hidden;
@@ -32,7 +57,6 @@ body {
 
 .dash-sidebar {
   background: var(--bs-bg);
-  border-right: 1px solid var(--bs-divider);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -43,7 +67,7 @@ body {
 .dash-sidebar-scroll {
   display: flex;
   flex-direction: column;
-  gap: var(--bs-space-10);
+  gap: var(--bs-space-20);
   min-height: 0;
   overflow-y: auto;
 }
@@ -53,7 +77,6 @@ body {
   align-items: center;
   gap: var(--bs-space-6);
   padding-top: var(--bs-space-8);
-  border-top: 1px solid var(--bs-divider);
 }
 
 /* Icon-only utility buttons, one row. */
@@ -99,7 +122,8 @@ body {
   color: var(--bs-text);
 }
 
-.dash-tool-btn:focus-visible {
+.dash-tool-btn:focus-visible,
+.dash-pill-btn:focus-visible {
   outline: 2px solid var(--bs-accent);
   outline-offset: 1px;
 }
@@ -127,9 +151,10 @@ body {
 
 .dash-pill-btn {
   appearance: none;
-  background: var(--bs-fill-subtle);
+  background: transparent;
   color: var(--bs-text-muted);
-  border: 1px solid var(--bs-border);
+  border: none;
+  min-height: var(--bs-control-height);
   border-radius: var(--bs-radius-sm);
   padding: var(--bs-space-4) var(--bs-space-10);
   font-size: var(--bs-font-size-sm);
@@ -138,7 +163,7 @@ body {
   display: inline-flex;
   align-items: center;
   gap: var(--bs-space-6);
-  transition: background var(--bs-motion), color var(--bs-motion), border-color var(--bs-motion);
+  transition: background var(--bs-motion), color var(--bs-motion);
 }
 
 .dash-pill-icon {
@@ -147,24 +172,26 @@ body {
   stroke-width: 1.75;
 }
 
-.dash-pill-btn:hover,
 .dash-pill-btn[data-active="true"] {
+  color: var(--bs-text);
+}
+
+.dash-pill-btn:hover {
   background: var(--bs-fill);
   color: var(--bs-text);
-  border-color: var(--bs-border-strong);
 }
 
 /* The right side panel: the Project of the open chat, then the background Tasks. */
 .dash-side-panel {
-  width: 276px;
+  box-sizing: border-box;
+  width: clamp(220px, 25vw, 284px);
   background: var(--bs-bg);
-  border-left: 1px solid var(--bs-divider);
   padding: var(--bs-space-12);
   min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: var(--bs-space-16);
+  gap: var(--bs-space-24);
   transition: width 160ms ease, padding 160ms ease;
 }
 
@@ -172,8 +199,6 @@ body {
   flex: none;
   max-height: 45%;
   overflow-y: auto;
-  padding-bottom: var(--bs-space-12);
-  border-bottom: 1px solid var(--bs-divider);
 }
 
 .dash-side-panel > .bs-rail {
@@ -184,7 +209,180 @@ body {
   width: 0;
   padding-left: 0;
   padding-right: 0;
-  border-left: none;
+}
+
+/* Let the section spacing and the selected row carry the navigation hierarchy. */
+.bs-bot-name,
+.bs-proj-name {
+  color: var(--bs-text);
+}
+
+.bs-bot-card[data-selected="true"],
+.bs-chat-row[data-selected="true"],
+.bs-proj-row[data-active="true"],
+.bs-tab[data-active="true"],
+.bs-item-btn[data-active="true"] {
+  color: var(--bs-text);
+  background: var(--bs-selected);
+  font-weight: 600;
+}
+
+.bs-count-pill,
+.bs-rail-head .bs-badge {
+  background: transparent;
+  color: var(--bs-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bs-rail-head,
+.bs-rail-empty,
+.bs-rail-done-toggle,
+.bs-session-card {
+  padding-inline: var(--bs-space-8);
+}
+
+.bs-session-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.bs-rail-done .bs-progress-track {
+  display: none;
+}
+
+/* Keep the chat heading clear of the side panel toggle. */
+.bs-chat-topbar {
+  border: 0;
+  min-height: calc(var(--bs-control-height) + 2 * var(--bs-space-10));
+  padding-block: var(--bs-space-10);
+  padding-right: 120px;
+}
+
+.bs-chat-heading,
+.bs-chat-role {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bs-chat-role {
+  flex-shrink: 4;
+}
+
+/* Give the conversation a stable reading surface as the pointer moves over it. */
+.bs-msg:not([data-sender-kind="user"]):hover {
+  background: transparent;
+}
+
+.bs-md-table th,
+.bs-md-table td {
+  border: 0;
+  padding: var(--bs-space-6) var(--bs-space-16) var(--bs-space-6) 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.bs-md-table th {
+  background: transparent;
+  border-bottom: 1px solid var(--bs-border-strong);
+}
+
+.bs-md-table tr + tr td {
+  border-top: 1px solid var(--bs-divider);
+}
+
+.bs-md-pre {
+  padding: var(--bs-space-12);
+}
+
+/* Secondary actions use a change of fill on hover. Keep field and focus outlines. */
+.bs-badge,
+.bs-mount-card,
+.bs-trigger-row,
+.bs-memory-item,
+.bs-pc-bot,
+.bs-item-btn,
+.bs-row-action,
+.bs-inline-btn,
+.bs-empty-monogram,
+.bs-starter-chip,
+.bs-task-shortcut-btn,
+.bs-delivery-toggle,
+.bs-ghost-action,
+.bs-callback-card,
+.bs-md-pre,
+.bs-diff-box,
+.bs-dag-wrap,
+.bs-pkg-card,
+.bs-approval-panel,
+.bs-approval-row,
+.bs-approval-tag,
+.bs-banner,
+.bs-error,
+.bs-btn {
+  border: 0;
+}
+
+.bs-ghost-action {
+  box-shadow: none;
+}
+
+.bs-inline-btn,
+.bs-ghost-action {
+  color: var(--bs-accent);
+  background: transparent;
+  min-height: var(--bs-control-height-sm);
+  font-size: var(--bs-font-size-sm);
+}
+
+.bs-item-btn:hover:not([data-active="true"]),
+.bs-inline-btn:hover:not(:disabled),
+.bs-ghost-action:hover,
+.bs-btn:hover:not(:disabled, .bs-btn-primary) {
+  background: var(--bs-fill-strong);
+}
+
+.bs-btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--bs-accent) 85%, var(--bs-text));
+}
+
+.bs-btn-danger,
+.bs-inline-btn[data-confirming="true"] {
+  color: var(--bs-danger);
+  background: var(--bs-danger-soft);
+}
+
+.bs-btn-success,
+.bs-inline-merge[data-confirming="true"] {
+  color: var(--bs-success);
+  background: var(--bs-success-soft);
+}
+
+/* Align pending decisions with the message box, including in a wide window. */
+.bs-chat-shell > .bs-approval-panel {
+  width: calc(100% - 2 * var(--bs-space-24));
+  max-width: var(--bs-content-width);
+  margin-inline: auto;
+  padding: 0;
+  background: transparent;
+}
+
+.bs-approval-row,
+.bs-mount-card,
+.bs-trigger-row,
+.bs-pkg-card {
+  background: var(--bs-fill-subtle);
+}
+
+.bs-bot-editor .bs-tabs,
+.bs-drawer > .bs-header {
+  border-bottom: 0;
+}
+
+.bs-drawer-content > .bs-panel {
+  gap: var(--bs-space-16);
 }
 
 /* No motion for users who ask for less (review-3 U22). */

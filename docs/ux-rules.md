@@ -85,3 +85,65 @@ under the collapsed group. Nothing opens another chat in its place.
 On the first start, when no provider is set up, the app opens Settings on **Providers &
 Sign-in**. The user started the app and no other context can work yet, so nothing is
 interrupted.
+
+## 2. Make the current task easy to finish
+
+Start with what the user came to do. What do they need to read, decide and act on?
+Give that work the most space and the clearest contrast. Keep common actions within
+reach. Put occasional details behind a disclosure or in the inspector.
+
+In a chat, the conversation and composer come first. The sidebar identifies the open
+chat. The task list answers “What is running?” and “Does anything need me?” A user
+can open a task for its full history. Keep the target, scope and consequences of an
+approval or destructive action visible where the user decides.
+
+### Group with space before drawing a line
+
+- Align related labels, values and controls. Use a smaller gap within a group and a
+  larger gap between groups. Use a subtle change in background for adjacent panes.
+- Add a line only when it helps someone follow a row, find a field or see a boundary.
+  Avoid stacking a framed panel, framed rows and outlined buttons inside one another.
+  Reserve shadows for surfaces that overlap content, such as menus and dialogs.
+- Give names and values more weight than roles, timestamps and counts. Keep secondary
+  text readable. Use plain counts for routine totals and badges for pending decisions.
+- In tables, align comparable values, use tabular digits and separate rows with light
+  horizontal rules when useful. Let long names wrap before cutting them off.
+
+### Use color to communicate state
+
+The [Classic Dashboard stylesheet](../packages/bundled/skin-classic-dashboard/style.css)
+defines the default appearance in light and dark mode. Other skins can have their own
+palettes. Keep the meaning of each state consistent.
+
+| Purpose | Classic Dashboard treatment |
+| --- | --- |
+| Primary action or active progress | Muted blue. Show progress bars only while work is active. |
+| Secondary action | Text or a familiar icon with a clear label and hover feedback. |
+| Current selection | Subtle fill and stronger text. Keep keyboard focus visible separately. |
+| Waiting for a decision | Small amber marker with a count or explanation in the owning context. |
+| Success or failure | Muted teal or rose alongside a label, icon or result. Reserve red for problems and destructive actions. |
+
+Keep status understandable without color. Soften large fills before reducing text
+contrast. Preserve visible keyboard focus, accessible names and usable hit areas when
+removing button frames. Keep content still as the pointer moves and respect reduced motion.
+
+### Implement and review
+
+Use the [Skin SDK style rules](../packages/skin-sdk/README.md#rules-for-styles) for shared
+components. Set Classic Dashboard tokens on `:root` in its own stylesheet so derived
+colors and dialogs use the same palette. Keep skin-specific choices out of shared SDK
+defaults.
+
+For a visual change, check the affected screens with representative data.
+
+- [ ] Can someone identify the current context, the next action and anything waiting
+  for a decision at a glance?
+- [ ] In light and dark mode, can they distinguish selected, focused, disabled,
+  waiting and failed states? Can they complete the task with the keyboard?
+- [ ] At normal and narrow widths, do long names, dense lists and empty states leave
+  the main action accessible? Check that controls do not overlap or shift on hover.
+- [ ] Does background activity leave the user's selection, focus and draft intact?
+
+Further reading includes [Refactoring UI](https://refactoringui.com/) on spacing and
+visual hierarchy and [IBM Carbon's dashboard guide](https://v10.carbondesignsystem.com/data-visualization/dashboards/)
+on prioritizing information.
