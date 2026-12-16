@@ -1,12 +1,44 @@
-# Bot Swarm — Project Documentation
+# Bot Swarm
+
+Bot Swarm turns local CLI agents (`claude`, `codex`, `agy`) into a team that you talk to. You don't manage sessions, folders and agents. You talk to Bots, the same way you talk to teammates.
+
+It is a native desktop app for macOS and a headless server for Linux. Both run on your own machines.
+
+## Why Bot Swarm
+
+Local CLI agents are strong, but each one runs a single session in a single folder. The first wave of tools wraps them in a project view: select a repo, start a thread, select the agent, watch it work. That helps, but you are still the dispatcher. You remember which project has which thread, which agent knows what, what waits for your answer and what to start next. With five projects, this bookkeeping becomes your job.
+
+Bot Swarm is the next step after these project wrappers. It hides the CLI agents, sessions and worktrees behind Bots, and it takes the work of managing many projects on itself:
+
+- **Bots are teammates, not sessions.** A Bot has a name, a character (`SOUL.md`), working rules (`AGENTS.md`), memory, and its own identity (git author, keys, tokens). It remembers last week's work.
+- **One chat for everything.** You tell Crewmate, the coordinator Bot, what you need. Crewmate knows every Bot, every Project and every running task. It gives work to the right Bot and tells you when something is done or needs you.
+- **Work runs in parallel, and the conversation stays free.** A Bot starts a focused `task` from your chat and keeps talking with you. Automations wake Bots on a schedule or on an event, such as a merged pull request or a Slack message.
+- **Projects keep their own context.** A Project can combine local folders, repos, SSH hosts, documents and trackers. Bots in a Project keep shared knowledge there, not in private memory.
+- **A team that grows itself.** A Bot can create helper Bots when the work needs them, but never with more access than its own.
+- **No interruptions.** Work that needs you waits in its own chat, with a badge. Nothing jumps in front of what you are doing.
+- **Safe by default.** Every agent turn runs in an OS kernel sandbox. Bots get placeholders instead of real secrets, and they act under their own identity, not yours. See [Highlights](./docs/highlights.md).
+
+## Where it is going
+
+The goal: you work with Bot Swarm as you work with a small team. You say what you need. The team splits the work, does it across your Projects and machines, and comes back with results and questions. You review and decide; you don't dispatch.
+
+The next steps on the way there:
+
+- **One swarm on many machines.** Your laptop, a home server and a cloud VM join over LAN or Tailscale, with no central server.
+- **Your team in your pocket.** A mobile app to follow the work and answer questions.
+- **Any look you like.** Skins can change the whole interface, from a classic dashboard to a pixel-art world.
+- **An app that improves itself.** Bots change the app and its skins, and nothing applies without your approval.
+- **Later:** voice, a marketplace, cost controls and Windows.
+
+**Status:** no release yet. The macOS app builds and runs from source, and the headless server and federation between servers work. See the [rollout roadmap](#rollout-roadmap-user-specified) for details.
+
+## Documentation
 
 > **Attribution Convention**
 > Throughout these documents, every item is explicitly split between:
 > - **User-Specified** — Goals, domain model, requirements, security mandates, rollout phases, and decisions directly stated by you.
 > - **AI-Suggested** — Technical protocols, crates, and safety guardrails proposed to satisfy those requirements (open for review or revision).
 > - **Postponed / Open Research** — Deferred features (Marketplace, Voice I/O, Cost Controls, Mobile Skins & Push Notifications, Windows) and active spikes (`nono` sandbox evaluation, prompt-injection policies, mobile custom-logic UI).
-
-## Documents
 
 1. **[Vision & Desired Outcomes](./docs/vision-and-outcomes.md)**
    Core product vision: persistent user-editable Bots (`SOUL.md`, `AGENTS.md`, `memory`) running concurrent typed sessions (**`chat`**, **`task`**, and event-driven **`automation`**) plus recursive ad-hoc Subagents; composable multi-source Project Context (local folders, SSH, Google Drive/Docs, Linear); leaderless LAN/Tailscale node federation; Winamp-level desktop skins built on a shared Skin SDK; built-in deterministic workflows; phased platform rollout; and measurable success criteria.
