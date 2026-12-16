@@ -1997,6 +1997,7 @@ bs_register_tool(
             session_kind: bs_proto::SessionKind::Chat,
             trigger_provenance: bs_proto::TriggerProvenance::UserInteractive,
             subagent_id: None,
+            coordinator: false,
         };
         let call_res = reg
             .call_extra_tool(
@@ -2109,6 +2110,7 @@ bs.registerTool("mod.ping", "Ping", { type: "object", properties: {} },
             session_kind: bs_proto::SessionKind::Chat,
             trigger_provenance: bs_proto::TriggerProvenance::UserInteractive,
             subagent_id: None,
+            coordinator: false,
         };
         let tool = reg
             .extra_tools()
@@ -2156,6 +2158,7 @@ bs.registerTool("old", "only in v1", { type: "object" }, () => ({}));
             session_kind: bs_proto::SessionKind::Chat,
             trigger_provenance: bs_proto::TriggerProvenance::UserInteractive,
             subagent_id: None,
+            coordinator: false,
         };
         let text_of = |res: &CallToolResult| match &res.content[0] {
             bs_mcp::McpContent::Text { text } => text.clone(),
@@ -2273,6 +2276,7 @@ bs.registerTool("extra.ping", "", {}, () => 2);"#,
             session_kind: bs_proto::SessionKind::Chat,
             trigger_provenance: bs_proto::TriggerProvenance::UserInteractive,
             subagent_id: None,
+            coordinator: false,
         }
     }
 

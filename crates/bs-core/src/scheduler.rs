@@ -140,6 +140,10 @@ pub struct TaskCallbackEvent {
     pub summary: String,
     #[serde(default)]
     pub worktree_branch: Option<String>,
+    /// The Bot that ran the task, when it is not the Bot of the chat that started it (a task
+    /// the coordinator gave with `bot.delegate_task`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_to: Option<BotId>,
 }
 
 /// Failure text recorded for sessions whose turn was cut off by a host restart.
@@ -230,6 +234,8 @@ pub struct RegisteredBotInfo {
     pub bot_id: BotId,
     pub name: String,
     pub role: Option<String>,
+    /// `bot.toml` `coordinator = true` (Crewmate).
+    pub coordinator: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -723,6 +729,7 @@ impl SessionScheduler {
                 activity: ActivityKind::Idle,
                 paused: false,
                 project_ids: Vec::new(),
+                coordinator: manifest.coordinator,
             });
         }
     }
@@ -1314,27 +1321,12 @@ impl SessionScheduler {
         isolate_worktree: bool,
         workflow_id: Option<String>,
     ) -> Result<SessionId> {
-        self.ensure_not_paused()?;
-        let origin = self
-            .db
-            .sessions()
-            .get_session(origin_session_id)
-            .await?
-            .ok_or_else(|| CoreError::SessionNotFound(origin_session_id.clone()))?;
-
-        if origin.kind != SessionKind::Chat {
-            return Err(CoreError::InvalidOperation(format!(
-                "spawn_task_from_chat requires a `chat` origin session, got `{}`",
-                origin.kind
-            )));
-        }
-
-        let task_session_id = SessionId::new_ulid();
+        let origin = self.chat_origin(origin_session_id).await?;
         let req = BackgroundSessionRequest {
             project_id: origin.project_id.clone(),
             bot_id: origin.bot_id.clone(),
             kind: SessionKind::Task,
-            title: title.clone(),
+            title,
             prompt: distilled_brief.clone(),
             distilled_brief: Some(distilled_brief),
             context_refs,
@@ -1342,10 +1334,82 @@ impl SessionScheduler {
             isolate_worktree,
             trigger_provenance: origin.trigger_provenance.clone(),
         };
+        self.start_task_for_chat(&origin, req).await
+    }
 
+    /// Starts a `task` session of another Bot, `bot_id` in `project_id` (`None`: no Project),
+    /// for the coordinator's chat `origin_session_id` (`bot.delegate_task`). The task's
+    /// callback goes to that chat. The Bot must be registered (trusted) and, in a Project,
+    /// attached to it.
+    pub async fn delegate_task_from_chat(
+        &self,
+        origin_session_id: &SessionId,
+        project_id: Option<ProjectId>,
+        bot_id: BotId,
+        title: String,
+        brief: String,
+        isolate_worktree: bool,
+    ) -> Result<SessionId> {
+        let origin = self.chat_origin(origin_session_id).await?;
+        let registered = self.is_bot_registered(None, &bot_id)
+            || project_id
+                .as_ref()
+                .is_some_and(|p| self.is_bot_registered(Some(p), &bot_id));
+        if !registered {
+            return Err(CoreError::InvalidOperation(format!(
+                "Bot `{bot_id}` is not ready on this node (unknown, or its bot.toml waits for \
+                 the user's approval)"
+            )));
+        }
+        if origin.bot_id.as_ref() == Some(&bot_id) && origin.project_id == project_id {
+            return Err(CoreError::InvalidOperation(
+                "this is your own Bot: use session.spawn_task for your own work".to_owned(),
+            ));
+        }
+        let req = BackgroundSessionRequest {
+            project_id,
+            bot_id: Some(bot_id),
+            kind: SessionKind::Task,
+            title,
+            prompt: brief.clone(),
+            distilled_brief: Some(brief),
+            context_refs: Vec::new(),
+            workflow_id: None,
+            isolate_worktree,
+            trigger_provenance: origin.trigger_provenance.clone(),
+        };
+        self.start_task_for_chat(&origin, req).await
+    }
+
+    /// The `chat` session that starts a task.
+    async fn chat_origin(&self, origin_session_id: &SessionId) -> Result<SessionRecord> {
+        self.ensure_not_paused()?;
+        let origin = self
+            .db
+            .sessions()
+            .get_session(origin_session_id)
+            .await?
+            .ok_or_else(|| CoreError::SessionNotFound(origin_session_id.clone()))?;
+        if origin.kind != SessionKind::Chat {
+            return Err(CoreError::InvalidOperation(format!(
+                "a task needs a `chat` origin session, got `{}`",
+                origin.kind
+            )));
+        }
+        Ok(origin)
+    }
+
+    /// Queues the task `req` with `origin` as the chat that gets its callback.
+    async fn start_task_for_chat(
+        &self,
+        origin: &SessionRecord,
+        req: BackgroundSessionRequest,
+    ) -> Result<SessionId> {
+        let task_session_id = SessionId::new_ulid();
+        let title = req.title.clone();
         self.enqueue_background_session(
             task_session_id.clone(),
-            Some(origin_session_id.clone()),
+            Some(origin.session_id.clone()),
             req,
         )
         .await?;
@@ -1353,7 +1417,7 @@ impl SessionScheduler {
         self.world_hub.emit_flow(FlowEdge {
             id: format!("flow_{}", ulid::Ulid::new().to_string().to_lowercase()),
             timestamp_ms: now_ms_u64(),
-            from_id: origin_session_id.to_string(),
+            from_id: origin.session_id.to_string(),
             to_id: task_session_id.to_string(),
             kind: FlowKind::TaskSpawned,
             summary: title,
@@ -2769,6 +2833,7 @@ impl PromptSources {
                 bot_id: bot_id.clone(),
                 name: bot.manifest.name.clone(),
                 role: bot.manifest.role.clone(),
+                coordinator: bot.manifest.coordinator,
             })
             .collect();
         out.sort_by(|a, b| {
@@ -3191,17 +3256,21 @@ async fn deliver_task_callback(
     let Some(origin_id) = record.origin_session_id.clone() else {
         return;
     };
-    let callback = TaskCallbackEvent {
+    let mut callback = TaskCallbackEvent {
         task_session_id: record.session_id.clone(),
         title: record.title.clone(),
         status: final_state,
         summary: summary.clone(),
         worktree_branch: record.worktree_branch.clone(),
+        delegated_to: None,
     };
     // The callback goes to the chat that started the task, even when the user has opened
     // another chat of the Bot since: each chat keeps its own tasks.
     match chat.db.sessions().get_session(&origin_id).await {
         Ok(Some(origin)) => {
+            if origin.bot_id != record.bot_id {
+                callback.delegated_to = record.bot_id.clone();
+            }
             if let Err(err) = new_chat::queue_callback_in(chat, &origin, &callback, now).await {
                 tracing::warn!(origin = %origin_id, task = %record.session_id, error = %err, "cannot queue the task callback turn");
             }
@@ -3270,10 +3339,18 @@ pub fn task_callback_prompt(callback: &TaskCallbackEvent) -> String {
         SessionState::WaitingInput => "is waiting for input",
         _ => "changed state",
     };
-    let mut lines = vec![format!(
-        "[Task callback] Your task `{}` (session `{}`) {outcome}.",
-        callback.title, callback.task_session_id
-    )];
+    let mut lines = vec![match &callback.delegated_to {
+        Some(bot) => format!(
+            "[Task callback] The task `{}` that you gave to @{} (session `{}`) {outcome}.",
+            callback.title,
+            crate::group_chat::slug_from_bot_id(bot),
+            callback.task_session_id
+        ),
+        None => format!(
+            "[Task callback] Your task `{}` (session `{}`) {outcome}.",
+            callback.title, callback.task_session_id
+        ),
+    }];
     if !callback.summary.trim().is_empty() {
         lines.push(format!("Summary: {}", callback.summary.trim()));
     }
@@ -3621,6 +3698,7 @@ mod tests {
                 cli_mode: None,
                 model: None,
                 effort: None,
+                coordinator: false,
             },
             None,
         );
@@ -3703,6 +3781,7 @@ mod tests {
                 cli_mode: None,
                 model: None,
                 effort: None,
+                coordinator: false,
             },
             None,
         );
@@ -3859,6 +3938,7 @@ mod tests {
             cli_mode: None,
             model: None,
             effort: None,
+            coordinator: false,
         };
         init_bot_workspace(
             &bot_dir,
@@ -4511,6 +4591,7 @@ mod tests {
                 cli_mode: None,
                 model: None,
                 effort: None,
+                coordinator: false,
             },
             None,
         );
@@ -4595,6 +4676,7 @@ mod tests {
                 cli_mode: None,
                 model: None,
                 effort: None,
+                coordinator: false,
             },
             None,
         );
@@ -5253,6 +5335,7 @@ mod tests {
             cli_mode: None,
             model: None,
             effort: None,
+            coordinator: false,
         };
         scheduler.register_bot(None, bot_id.clone(), manifest(1), None);
         let start = |project: &str| {
@@ -5472,6 +5555,7 @@ mod tests {
                 cli_mode: None,
                 model: None,
                 effort: None,
+                coordinator: false,
             },
             None,
         );
@@ -5996,6 +6080,74 @@ mod tests {
             .await?
             .is_empty());
         assert_eq!(wait_for_replies(&db, &other, 1).await?.len(), 1);
+        Ok(())
+    }
+
+    /// The coordinator gives a task to another Bot: the task runs as that Bot, and its callback
+    /// comes back to the coordinator's chat, naming the Bot.
+    #[tokio::test]
+    async fn a_delegated_task_runs_as_the_other_bot_and_reports_to_the_coordinator() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let (scheduler, exec) = new_chat_scheduler(&db);
+        let mut callbacks = scheduler.subscribe_task_callbacks();
+        let coordinator = BotId::new("bot_crewmate");
+        let worker = BotId::new("bot_docs");
+        let origin = scheduler
+            .start_new_direct_chat(None, coordinator.clone(), "Chat".to_owned())
+            .await?
+            .session_id;
+        scheduler.run_chat_turn(&origin, "hello".to_owned()).await?;
+        let delegate = |bot: &BotId| {
+            scheduler.delegate_task_from_chat(
+                &origin,
+                None,
+                bot.clone(),
+                "Write docs".to_owned(),
+                "hold no_edit".to_owned(),
+                false,
+            )
+        };
+
+        let unknown = delegate(&worker)
+            .await
+            .expect_err("bot_docs is not registered");
+        assert!(unknown.to_string().contains("not ready"), "{unknown}");
+        let manifest = BotManifest {
+            id: None,
+            name: "Docs".to_owned(),
+            role: None,
+            harness: "claude".to_owned(),
+            max_concurrent_sessions: 1,
+            triggers: Vec::new(),
+            allowed_secrets: Vec::new(),
+            cli_mode: None,
+            model: None,
+            effort: None,
+            coordinator: false,
+        };
+        scheduler.register_bot(None, worker.clone(), manifest.clone(), None);
+        scheduler.register_bot(None, coordinator.clone(), manifest, None);
+        let own = delegate(&coordinator).await.expect_err("own Bot");
+        assert!(own.to_string().contains("spawn_task"), "{own}");
+
+        let task = delegate(&worker).await?;
+        let record = db
+            .sessions()
+            .get_session(&task)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing task"))?;
+        assert_eq!(record.bot_id.as_ref(), Some(&worker));
+        assert_eq!(record.kind, SessionKind::Task);
+        assert_eq!(record.origin_session_id.as_ref(), Some(&origin));
+
+        exec.task_release.notify_one();
+        let (to, callback) =
+            tokio::time::timeout(Duration::from_secs(5), callbacks.recv()).await??;
+        assert_eq!(to, origin);
+        assert_eq!(callback.delegated_to.as_ref(), Some(&worker));
+        let replies = wait_for_replies(&db, &origin, 2).await?;
+        assert!(replies[1].contains("that you gave to @docs"), "{replies:?}");
         Ok(())
     }
 

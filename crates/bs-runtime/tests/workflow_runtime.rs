@@ -116,6 +116,7 @@ async fn setup_node(root: &Path) -> Result<()> {
         cli_mode: None,
         model: None,
         effort: None,
+        coordinator: false,
     };
     let bot_toml = bot_workspace.join("bot.toml");
     std::fs::write(&bot_toml, toml::to_string(&manifest)?)?;
@@ -549,6 +550,7 @@ async fn mcp_workflow_list_and_run() -> Result<()> {
         session_kind: SessionKind::Chat,
         trigger_provenance: TriggerProvenance::UserInteractive,
         subagent_id: None,
+        coordinator: false,
     };
     let call = |name: &str, args: serde_json::Value| CallToolParams {
         name: name.to_owned(),

@@ -61,7 +61,7 @@ flowchart LR
 ```
 
 ### 2.1 Typed Concurrent Sessions (`chat` | `task` | `automation`) & Subagents (`FR-U2`, `FR-U3`, `FR-S2`, `FR-S3`)
-Every Bot owns a persistent, user-editable workspace (`SOUL.md`, `AGENTS.md`, `bot.toml`, `memory/`). **Bots cannot create or start new Bots**, but a single Bot runs **multiple concurrent Agent Sessions**, typed by purpose:
+Every Bot owns a persistent, user-editable workspace (`SOUL.md`, `AGENTS.md`, `bot.toml`, `memory/`). A Bot can create Bots within its own limits (§2.1.1), and a single Bot runs **multiple concurrent Agent Sessions**, typed by purpose:
 
 1. **`chat` Sessions (Interactive Command Bridge):**
    - Each conversation channel (1:1 User DM vs. a Project Group Chat channel) maps to a distinct `chat` session thread on that Bot, enforcing anti-loop group-chat turn routing (`@bot` addressing, `ack_no_reply`, max autonomous bot-to-bot turns per `FR-S9`).
@@ -77,6 +77,27 @@ Every Bot owns a persistent, user-editable workspace (`SOUL.md`, `AGENTS.md`, `b
    - Spawned automatically by the **Event Trigger Bus** (`timer`, `environment`, or `integration` events) to run an autonomous prompt or deterministic **Workflow** (`FR-U4`, `FR-U8`), sharing the Bot's bounded `max_concurrent_sessions` background pool with `task` sessions.
 
 - **Conflict-Free Memory & Project-State Hygiene (`FR-U5`, `FR-S3`):** Concurrent sessions write Bot `memory/` via append-only entry files (`memory/entries/<ts>-<session_id>.md`) or Core-serialized atomic writes, while system context guides Project-bound Bots to store shared project knowledge inside the **Project's context**.
+
+#### 2.1.1 Bots that create Bots, and the coordinator (Crewmate)
+
+All of this goes through Core MCP tools. A Bot never writes another Bot's files.
+
+- **`bot.create`** (every session of a Bot). Core makes a global Bot and attaches it to Projects (`project.settings.toml` `bots`). The new Bot never gets more than its creator (`bs-core` `bot_creation.rs`):
+  - Projects: only Projects the creator is attached to (default: the creator's current Project). A Bot outside every Project cannot create Bots.
+  - The same `harness` and `cli_mode` as the creator.
+  - `allowed_secrets`: a subset of the creator's.
+  - `max_concurrent_sessions`: at most the creator's.
+  - No `triggers`, and never `coordinator`.
+  - `model` and `effort` are settings, not privileges: the creator may pick them (default: its own).
+  - Core writes the workspace and pins the `bot.toml` that it wrote, so the new Bot is ready at once (audit row `bot.create`, actor `bot:<creator>`). The user can change the new Bot in the app like any other Bot.
+  - A node with 50 Bots refuses `bot.create`. This stops a loop of Bots that create Bots. The user can still add Bots in the app.
+- **The coordinator** is the Bot with `coordinator = true` in its hash-pinned `bot.toml`. Only the user can set this flag; `bot.create` never sets it. On start, Core creates **Crewmate** (`bot_crewmate`, a global Bot) when no Bot is the coordinator (`bs-runtime` `bots.rs`). On a fresh install Crewmate is a starter Bot of the starter Project; on an older install it starts without a Project, and the user attaches it. A deleted Crewmate comes back on the next start; to keep Crewmate without the role, set `coordinator = false` in its `bot.toml`. The skin lists the coordinator first.
+  - The user talks to Crewmate in one chat about everything that goes on.
+  - `swarm.list_bots` gives the coordinator every Bot of the node, its Projects and its running sessions. `session.list` (with `bot_id`) and `session.get` read the sessions of every Bot.
+  - **`bot.delegate_task`** (coordinator chat sessions only) starts a `task` session of another Bot, in a Project that the Bot is attached to or without a Project. The brief is the task's prompt; the Bot does not see the coordinator's chat. The task's callback comes back to the coordinator's chat ("The task … that you gave to @bot …"; `TaskCallbackEvent.delegated_to`).
+  - Any Bot may steer or cancel the tasks that its own chats gave to other Bots. Reading a session does not give control of it.
+  - On a Project channel, a user message without a mention goes to `bot_main`, else to the coordinator when the Project attaches it.
+- **`bot.*` is Core's namespace.** Plugins cannot register a tool there, and an extra tool with such a name is never listed or called.
 
 ### 2.2 Dual-Backend Harness Runner (`FR-U2`, `FR-S7`)
 Rust Core provides tool and telemetry parity across both execution backends:

@@ -319,6 +319,7 @@ mod tests {
             session_kind: bs_proto::SessionKind::Chat,
             trigger_provenance: bs_proto::TriggerProvenance::UserInteractive,
             subagent_id: None,
+            coordinator: false,
         };
         let mut req = crate::TurnRequest::new(principal, "cli:claude", "/tmp/ws", "hello");
         req.model = model.map(ToOwned::to_owned);

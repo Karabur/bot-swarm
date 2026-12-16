@@ -266,6 +266,7 @@ async fn e2e_unblocked_chat_spawns_parallel_worktree_tasks_and_merges() -> Resul
             cli_mode: None,
             model: None,
             effort: None,
+            coordinator: false,
         },
         None,
     );
@@ -507,6 +508,7 @@ async fn e2e_webhook_triggers_durable_looping_workflow_and_resumes_after_crash()
             cli_mode: None,
             model: None,
             effort: None,
+            coordinator: false,
         },
     );
 
@@ -612,6 +614,7 @@ steps:
             verified_signature: true,
         },
         subagent_id: None,
+        coordinator: false,
     };
 
     let paused_run_id = {
@@ -809,7 +812,7 @@ async fn e2e_zero_secret_leak_across_gateway_scrubber_and_upstream_pr_diff() -> 
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: Config Hash-Pinning, Seatbelt Rules, & No-Bot-Spawning MCP Invariant
+// Test 4: Config Hash-Pinning, Seatbelt Rules, & the `bot.*` MCP Namespace Invariant
 // ---------------------------------------------------------------------------
 
 struct DummyMcpBackend {
@@ -1094,7 +1097,8 @@ action = { session_prompt = "check" }
         .push(fake_bs_home.join("packages/local"));
     assert!(generate_seatbelt_profile(&evil_spec).is_err());
 
-    // (c) bs-mcp stdio_bridge <-> serve_mcp_stream exposes ZERO bot.spawn/bot.create tools even if injected.
+    // (c) bs-mcp stdio_bridge <-> serve_mcp_stream: `bot.*` is Core's namespace (FR-U2). Injected
+    // extra tools there are never listed or called; Core's own `bot.create` is listed once.
     struct AllowGate;
     impl PolicyGate for AllowGate {
         fn check(&self, _ctx: &PolicyCheckContext, _action: &PolicyAction) -> PolicyDecision {
@@ -1125,6 +1129,7 @@ action = { session_prompt = "check" }
         session_kind: SessionKind::Chat,
         trigger_provenance: TriggerProvenance::UserInteractive,
         subagent_id: None,
+        coordinator: false,
     });
 
     let (client_to_bridge, bridge_stdin) = tokio::io::duplex(32 * 1024);
@@ -1152,12 +1157,20 @@ action = { session_prompt = "check" }
     let list_resp: bs_mcp::JsonRpcResponse = serde_json::from_str(resp_line.trim())?;
     let list_res: ToolsListResult =
         serde_json::from_value(list_resp.result.context("missing tools/list result")?)?;
-    assert!(
-        !list_res
-            .tools
-            .iter()
-            .any(|t| t.name == "bot.spawn" || t.name == "bot.create" || t.name.starts_with("bot.")),
-        "FR-U2 violated: forbidden bot.* tool exposed in tools/list"
+    let bot_tools: Vec<&McpToolDefinition> = list_res
+        .tools
+        .iter()
+        .filter(|t| t.name.starts_with("bot."))
+        .collect();
+    assert_eq!(
+        bot_tools.len(),
+        1,
+        "FR-U2 violated: only Core's bot.create may be listed for a non-coordinator Bot"
+    );
+    assert_eq!(bot_tools[0].name, "bot.create");
+    assert_ne!(
+        bot_tools[0].description, "Forbidden attempt",
+        "an injected tool must not replace Core's bot.create"
     );
 
     let call_forbidden = serde_json::to_string(&json!({

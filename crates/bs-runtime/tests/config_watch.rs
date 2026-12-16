@@ -56,6 +56,7 @@ fn bot_manifest(id: &BotId) -> BotManifest {
         cli_mode: None,
         model: None,
         effort: None,
+        coordinator: false,
     }
 }
 

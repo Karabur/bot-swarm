@@ -51,6 +51,7 @@ fn manifest(harness: &str) -> BotManifest {
         cli_mode: None,
         model: None,
         effort: None,
+        coordinator: false,
     }
 }
 

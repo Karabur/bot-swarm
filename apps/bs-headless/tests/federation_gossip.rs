@@ -181,6 +181,7 @@ async fn paired_nodes_gossip_group_chat_and_remote_mention_wakes_bot() -> Result
             cli_mode: None,
             model: None,
             effort: None,
+            coordinator: false,
         },
         None,
     );

@@ -196,6 +196,9 @@ pub struct WorldBot {
     /// `project_id`.
     #[serde(default)]
     pub project_ids: Vec<ProjectId>,
+    /// The swarm's coordinator (`bot.toml` `coordinator = true`): the UI lists it first.
+    #[serde(default)]
+    pub coordinator: bool,
 }
 
 /// Typed session entity (`chat`, `task`, or `automation`).
@@ -465,6 +468,7 @@ mod tests {
                 activity: ActivityKind::Editing,
                 paused: false,
                 project_ids: Vec::new(),
+                coordinator: false,
             }],
             sessions: vec![WorldSession {
                 id: task_id.clone(),

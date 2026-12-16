@@ -300,6 +300,23 @@ describe("WorldStore", () => {
     expect(store.getBots().map((b) => b.id)).toContain("bot_idle");
   });
 
+  it("lists the coordinator (Crewmate) first", async () => {
+    const transport = new MockIpcTransport();
+    const snapshot = createSampleSnapshot();
+    const base = snapshot.bots[0];
+    snapshot.bots = [
+      { ...base, id: "bot_a", project_id: null, project_ids: ["proj_acme"] },
+      { ...base, id: "bot_crewmate", project_id: null, project_ids: [], coordinator: true },
+      { ...base, id: "bot_b", project_id: null, project_ids: ["proj_acme"] },
+    ];
+    transport.onInvoke("world_get_snapshot", () => snapshot);
+    const store = new WorldStore(new SkinSdkClient(transport));
+    await store.connect();
+
+    expect(store.getBots().map((b) => b.id)).toEqual(["bot_crewmate", "bot_a", "bot_b"]);
+    expect(store.getBots("proj_acme").map((b) => b.id)).toEqual(["bot_a", "bot_b"]);
+  });
+
   it("replaces the World on a bs://world-resync snapshot (review-3 R21)", async () => {
     const transport = new MockIpcTransport();
     transport.onInvoke("world_get_snapshot", () => createSampleSnapshot());

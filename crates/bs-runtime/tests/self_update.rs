@@ -870,6 +870,7 @@ fn principal(session: &str, kind: SessionKind) -> McpSessionPrincipal {
         session_kind: kind,
         trigger_provenance: TriggerProvenance::UserInteractive,
         subagent_id: None,
+        coordinator: false,
     }
 }
 

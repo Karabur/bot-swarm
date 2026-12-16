@@ -237,6 +237,7 @@ fn world_bot(
         Some(mut b) => {
             b.name = manifest.name.clone();
             b.role = manifest.role.clone();
+            b.coordinator = manifest.coordinator;
             b.state = state;
             b.paused = bot.paused;
             b
@@ -251,6 +252,7 @@ fn world_bot(
             activity: ActivityKind::Idle,
             paused: bot.paused,
             project_ids: Vec::new(),
+            coordinator: manifest.coordinator,
         },
     }
 }

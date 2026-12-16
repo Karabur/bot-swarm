@@ -644,6 +644,7 @@ async fn plan_turn(
         session_kind: ctx.kind,
         trigger_provenance: provenance,
         subagent_id: None,
+        coordinator: bot.as_ref().is_some_and(|b| b.manifest.coordinator),
     };
 
     let mut request = TurnRequest::new(

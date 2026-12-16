@@ -494,6 +494,7 @@ mod tests {
             cli_mode: None,
             model: None,
             effort: None,
+            coordinator: false,
         };
         engine.register_trusted_manifest(Some(proj_id.clone()), bot_id, &manifest);
 

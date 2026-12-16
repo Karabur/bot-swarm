@@ -352,8 +352,11 @@ export class WorldStore {
     return all.filter((p) => p.node_id === nodeId);
   }
 
+  /** The Bots, the coordinator (Crewmate) first, the others in the order they arrived. */
   getBots(projectId?: ProjectId | null): WorldBot[] {
-    const all = Array.from(this.bots.values());
+    const all = Array.from(this.bots.values()).sort(
+      (a, b) => Number(b.coordinator === true) - Number(a.coordinator === true),
+    );
     if (projectId === undefined) {
       return all;
     }

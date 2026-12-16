@@ -413,6 +413,7 @@ const MANIFEST_SPEC: Spec<BotManifest> = {
   allowed_secrets: "required",
   model: "optional",
   effort: "optional",
+  coordinator: "optional",
 };
 const MODEL_OPTIONS_SPEC: Spec<BotModelOptions> = {
   bot_id: "required",

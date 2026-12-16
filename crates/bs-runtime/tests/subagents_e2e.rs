@@ -117,6 +117,7 @@ async fn start_env(harness: &str, opts: EnvOptions) -> Result<Env> {
         cli_mode: None,
         model: None,
         effort: None,
+        coordinator: false,
     };
     let bot_toml = bot_workspace.join("bot.toml");
     std::fs::write(&bot_toml, toml::to_string(&manifest)?)?;

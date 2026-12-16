@@ -606,6 +606,7 @@ async fn workspace_save_auto_trusts_configs_and_upstream_pr_sanitizes_secrets() 
             cli_mode: None,
             model: None,
             effort: None,
+            coordinator: false,
         },
         "# Soul".to_owned(),
         "# Agents".to_owned(),

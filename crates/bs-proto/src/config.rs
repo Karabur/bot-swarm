@@ -249,6 +249,11 @@ pub struct BotManifest {
     /// Reasoning effort of the CLI harness. `None` uses the CLI's own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<ReasoningEffort>,
+    /// The swarm's coordinator (Crewmate): it may give tasks to every Bot of the node and read
+    /// their sessions (`bot.delegate_task`). Only the user sets it: `bot.toml` is hash-pinned,
+    /// and `bot.create` never makes a coordinator.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coordinator: bool,
 }
 
 /// How much a CLI harness reasons before it answers (`claude --effort`, codex

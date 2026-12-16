@@ -41,6 +41,7 @@ fn bot_manifest(name: &str) -> BotManifest {
         cli_mode: None,
         model: None,
         effort: None,
+        coordinator: false,
     }
 }
 
@@ -71,7 +72,7 @@ async fn first_run_seeds_global_bots_attached_to_the_starter_project() -> Result
     assert!(record.errors.is_empty(), "{:?}", record.errors);
 
     let starter = ProjectId::new(STARTER_PROJECT_ID);
-    for (bot, slug) in [("bot_main", "main"), ("bot_reviewer", "reviewer")] {
+    for (bot, slug) in [("bot_crewmate", "crewmate"), ("bot_reviewer", "reviewer")] {
         let rec = state
             .db
             .bots()
@@ -97,7 +98,7 @@ async fn first_run_seeds_global_bots_attached_to_the_starter_project() -> Result
         .expect("starter project");
     assert_eq!(
         project.manifest.bots,
-        vec![BotId::new("bot_main"), BotId::new("bot_reviewer")]
+        vec![BotId::new("bot_crewmate"), BotId::new("bot_reviewer")]
     );
     assert!(!project.pending_config_trust);
     Ok(())

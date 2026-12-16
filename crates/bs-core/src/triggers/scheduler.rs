@@ -774,6 +774,7 @@ action = { session_prompt = "Run 15m check" }
             cli_mode: None,
             model: None,
             effort: None,
+            coordinator: false,
         };
         trig_sched
             .register_trusted_manifest(None, BotId::new("bot_skip"), &manifest)
@@ -841,6 +842,7 @@ action = { session_prompt = "Run 15m check" }
             cli_mode: None,
             model: None,
             effort: None,
+            coordinator: false,
         };
         trig_sched
             .register_trusted_manifest(None, BotId::new("bot_retry"), &manifest)

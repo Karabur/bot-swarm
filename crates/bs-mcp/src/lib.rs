@@ -23,24 +23,25 @@ pub use stdio_bridge::{
     bridge_stdio_with_stream, run_stdio_to_uds_bridge, run_stdio_to_uds_bridge_from_env,
 };
 pub use tools::{
-    canonical_tool_definitions, dispatch_tool_call, is_forbidden_tool_name,
-    list_tools_for_principal, AppRequestChangeParams, BoxFuture, ContextDeleteParams,
-    ContextListMountsParams, ContextListParams, ContextReadParams, ContextSearchParams,
-    CoreMcpBackend, GroupChatAckParams, GroupChatListChannelsParams, GroupChatPostParams,
-    GroupChatReadParams, ListBotsParams, McpSessionPrincipal, MemoryAppendParams,
-    MemoryDeleteParams, MemorySearchParams, PackageListParams, SessionCancelParams,
-    SessionGetParams, SessionListParams, SessionSteerParams, SpawnTaskParams, SubagentCancelParams,
-    SubagentSpawnParams, SubagentStatusParams, WorkflowDefineParams, WorkflowDeleteParams,
-    WorkflowGetParams, WorkflowListParams, WorkflowRunParams, WorkflowRunStatusParams,
-    WriteProjectNoteParams, CANONICAL_CORE_TOOL_NAMES, TOOL_APP_REQUEST_CHANGE,
-    TOOL_CONTEXT_DELETE, TOOL_CONTEXT_LIST, TOOL_CONTEXT_LIST_MOUNTS, TOOL_CONTEXT_READ,
-    TOOL_CONTEXT_SEARCH, TOOL_CONTEXT_WRITE_PROJECT_NOTE, TOOL_GROUP_CHAT_ACK_NO_REPLY,
-    TOOL_GROUP_CHAT_LIST_CHANNELS, TOOL_GROUP_CHAT_POST, TOOL_GROUP_CHAT_READ, TOOL_MEMORY_APPEND,
-    TOOL_MEMORY_DELETE, TOOL_MEMORY_SEARCH, TOOL_PACKAGE_LIST, TOOL_SESSION_CANCEL,
-    TOOL_SESSION_GET, TOOL_SESSION_LIST, TOOL_SESSION_SPAWN_TASK, TOOL_SESSION_STEER,
-    TOOL_SUBAGENT_CANCEL, TOOL_SUBAGENT_SPAWN, TOOL_SUBAGENT_STATUS, TOOL_SWARM_ENVIRONMENT_INFO,
-    TOOL_SWARM_LIST_BOTS, TOOL_WORKFLOW_DEFINE, TOOL_WORKFLOW_DELETE, TOOL_WORKFLOW_GET,
-    TOOL_WORKFLOW_LIST, TOOL_WORKFLOW_RUN, TOOL_WORKFLOW_RUN_STATUS,
+    canonical_tool_definitions, dispatch_tool_call, is_reserved_tool_name,
+    list_tools_for_principal, AppRequestChangeParams, BotCreateParams, BotDelegateTaskParams,
+    BoxFuture, ContextDeleteParams, ContextListMountsParams, ContextListParams, ContextReadParams,
+    ContextSearchParams, CoreMcpBackend, GroupChatAckParams, GroupChatListChannelsParams,
+    GroupChatPostParams, GroupChatReadParams, ListBotsParams, McpSessionPrincipal,
+    MemoryAppendParams, MemoryDeleteParams, MemorySearchParams, PackageListParams,
+    SessionCancelParams, SessionGetParams, SessionListParams, SessionSteerParams, SpawnTaskParams,
+    SubagentCancelParams, SubagentSpawnParams, SubagentStatusParams, WorkflowDefineParams,
+    WorkflowDeleteParams, WorkflowGetParams, WorkflowListParams, WorkflowRunParams,
+    WorkflowRunStatusParams, WriteProjectNoteParams, CANONICAL_CORE_TOOL_NAMES,
+    TOOL_APP_REQUEST_CHANGE, TOOL_BOT_CREATE, TOOL_BOT_DELEGATE_TASK, TOOL_CONTEXT_DELETE,
+    TOOL_CONTEXT_LIST, TOOL_CONTEXT_LIST_MOUNTS, TOOL_CONTEXT_READ, TOOL_CONTEXT_SEARCH,
+    TOOL_CONTEXT_WRITE_PROJECT_NOTE, TOOL_GROUP_CHAT_ACK_NO_REPLY, TOOL_GROUP_CHAT_LIST_CHANNELS,
+    TOOL_GROUP_CHAT_POST, TOOL_GROUP_CHAT_READ, TOOL_MEMORY_APPEND, TOOL_MEMORY_DELETE,
+    TOOL_MEMORY_SEARCH, TOOL_PACKAGE_LIST, TOOL_SESSION_CANCEL, TOOL_SESSION_GET,
+    TOOL_SESSION_LIST, TOOL_SESSION_SPAWN_TASK, TOOL_SESSION_STEER, TOOL_SUBAGENT_CANCEL,
+    TOOL_SUBAGENT_SPAWN, TOOL_SUBAGENT_STATUS, TOOL_SWARM_ENVIRONMENT_INFO, TOOL_SWARM_LIST_BOTS,
+    TOOL_WORKFLOW_DEFINE, TOOL_WORKFLOW_DELETE, TOOL_WORKFLOW_GET, TOOL_WORKFLOW_LIST,
+    TOOL_WORKFLOW_RUN, TOOL_WORKFLOW_RUN_STATUS,
 };
 pub use uds_server::{serve_mcp_stream, McpServer, UdsMcpServer, ENV_MCP_SOCK, ENV_MCP_TOKEN};
 
@@ -90,6 +91,36 @@ mod tests {
     }
 
     impl CoreMcpBackend for MockBackend {
+        fn bot_create<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: BotCreateParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(
+                    TOOL_BOT_CREATE,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
+                CallToolResult::json(&json!({ "bot_id": "bot_helper" }))
+            })
+        }
+
+        fn bot_delegate_task<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: BotDelegateTaskParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(
+                    TOOL_BOT_DELEGATE_TASK,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
+                CallToolResult::json(&json!({ "task_session_id": "sess_task" }))
+            })
+        }
+
         fn environment_info<'a>(
             &'a self,
             principal: &'a McpSessionPrincipal,
@@ -501,6 +532,7 @@ mod tests {
             session_kind: kind,
             trigger_provenance: TriggerProvenance::UserInteractive,
             subagent_id: None,
+            coordinator: false,
         }
     }
 
@@ -520,7 +552,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stdio_bridge_full_mcp_flow_and_no_bot_spawn_invariant() -> Result<()> {
+    async fn stdio_bridge_full_mcp_flow_and_bot_namespace() -> Result<()> {
         let backend = Arc::new(MockBackend::new(vec![]));
         let gate = Arc::new(ConfigurablePolicyGate::allow_all());
         let server = Arc::new(McpServer::new(backend.clone(), gate.clone()));
@@ -578,7 +610,7 @@ mod tests {
         assert_eq!(ping_resp.id, json!(2));
         assert_eq!(ping_resp.result, Some(json!({})));
 
-        // 3. tools/list -> assert all canonical tools present & ZERO bot.spawn / bot.create (FR-U2)
+        // 3. tools/list -> every canonical tool but the coordinator's, and no other `bot.*` (FR-U2)
         send_req(
             &mut client_w,
             &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
@@ -588,15 +620,26 @@ mod tests {
         let list_result: ToolsListResult =
             serde_json::from_value(list_resp.result.ok_or_else(|| anyhow::anyhow!("missing"))?)?;
         let tool_names: Vec<&str> = list_result.tools.iter().map(|t| t.name.as_str()).collect();
-        for canonical in CANONICAL_CORE_TOOL_NAMES {
+        for canonical in CANONICAL_CORE_TOOL_NAMES
+            .iter()
+            .filter(|name| **name != TOOL_BOT_DELEGATE_TASK)
+        {
             assert!(
                 tool_names.contains(canonical),
                 "missing canonical tool {canonical}"
             );
         }
-        assert!(!tool_names.contains(&"bot.spawn"));
-        assert!(!tool_names.contains(&"bot.create"));
-        assert!(!tool_names.iter().any(|n| n.starts_with("bot.")));
+        assert!(
+            !tool_names.contains(&TOOL_BOT_DELEGATE_TASK),
+            "only the coordinator delegates"
+        );
+        assert_eq!(
+            tool_names
+                .iter()
+                .filter(|n| n.starts_with("bot."))
+                .collect::<Vec<_>>(),
+            vec![&TOOL_BOT_CREATE]
+        );
 
         // 4. Call group_chat.post, memory.append, session.spawn_task, app.request_change
         send_req(
@@ -917,6 +960,111 @@ mod tests {
             Some(MCP_ERR_UNAUTHORIZED)
         );
 
+        Ok(())
+    }
+
+    /// `bot.create` is for sessions of a Bot; `bot.delegate_task` only for chats of the
+    /// coordinator. The dispatcher refuses the others before the backend sees the call.
+    #[tokio::test]
+    async fn bot_tools_follow_the_principal() -> Result<()> {
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let gate = Arc::new(ConfigurablePolicyGate::allow_all());
+        let server = Arc::new(McpServer::new(backend.clone(), gate));
+
+        async fn names_and_call(
+            server: &McpServer,
+            principal: McpSessionPrincipal,
+            tool: &str,
+            arguments: serde_json::Value,
+        ) -> Result<(Vec<String>, Option<i64>)> {
+            let mut tok = Some(server.register_session_token(principal));
+            let list = server
+                .handle_request(
+                    &mut tok,
+                    JsonRpcRequest {
+                        jsonrpc: "2.0".to_owned(),
+                        id: Some(json!(1)),
+                        method: METHOD_TOOLS_LIST.to_owned(),
+                        params: None,
+                    },
+                )
+                .await
+                .ok_or_else(|| anyhow::anyhow!("missing response"))?;
+            let list: ToolsListResult =
+                serde_json::from_value(list.result.ok_or_else(|| anyhow::anyhow!("missing"))?)?;
+            let call = server
+                .handle_request(
+                    &mut tok,
+                    JsonRpcRequest {
+                        jsonrpc: "2.0".to_owned(),
+                        id: Some(json!(2)),
+                        method: METHOD_TOOLS_CALL.to_owned(),
+                        params: Some(json!({ "name": tool, "arguments": arguments })),
+                    },
+                )
+                .await
+                .ok_or_else(|| anyhow::anyhow!("missing response"))?;
+            Ok((
+                list.tools.into_iter().map(|t| t.name).collect(),
+                call.error.map(|e| e.code),
+            ))
+        }
+        let delegate = json!({ "bot_id": "bot_docs", "title": "t", "brief": "b" });
+
+        // A Bot's task session may create Bots but not delegate.
+        let task = make_principal(SessionKind::Task, Some("bot_main"));
+        let (names, err) = names_and_call(
+            &server,
+            task.clone(),
+            TOOL_BOT_CREATE,
+            json!({ "name": "Helper" }),
+        )
+        .await?;
+        assert!(names.iter().any(|n| n == TOOL_BOT_CREATE));
+        assert!(!names.iter().any(|n| n == TOOL_BOT_DELEGATE_TASK));
+        assert_eq!(err, None);
+        let (_, err) =
+            names_and_call(&server, task, TOOL_BOT_DELEGATE_TASK, delegate.clone()).await?;
+        assert!(err.is_some(), "a non-coordinator cannot delegate");
+
+        // A session without a Bot gets neither.
+        let (names, err) = names_and_call(
+            &server,
+            make_principal(SessionKind::Task, None),
+            TOOL_BOT_CREATE,
+            json!({ "name": "Helper" }),
+        )
+        .await?;
+        assert!(!names.iter().any(|n| n.starts_with("bot.")));
+        assert!(err.is_some());
+
+        // The coordinator's task session cannot delegate (callbacks need a chat) ...
+        let coordinator_task = McpSessionPrincipal {
+            coordinator: true,
+            ..make_principal(SessionKind::Task, Some("bot_crewmate"))
+        };
+        let (names, err) = names_and_call(
+            &server,
+            coordinator_task,
+            TOOL_BOT_DELEGATE_TASK,
+            delegate.clone(),
+        )
+        .await?;
+        assert!(!names.iter().any(|n| n == TOOL_BOT_DELEGATE_TASK));
+        assert!(err.is_some());
+
+        // ... its chat can.
+        let coordinator_chat = McpSessionPrincipal {
+            coordinator: true,
+            ..make_principal(SessionKind::Chat, Some("bot_crewmate"))
+        };
+        let (names, err) =
+            names_and_call(&server, coordinator_chat, TOOL_BOT_DELEGATE_TASK, delegate).await?;
+        assert!(names.iter().any(|n| n == TOOL_BOT_DELEGATE_TASK));
+        assert_eq!(err, None);
+
+        let calls: Vec<String> = backend.recorded_calls().into_iter().map(|c| c.0).collect();
+        assert_eq!(calls, vec![TOOL_BOT_CREATE, TOOL_BOT_DELEGATE_TASK]);
         Ok(())
     }
 

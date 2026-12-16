@@ -908,14 +908,24 @@ impl GroupChatRouter {
             return explicitly_woken;
         }
 
-        // On a Project channel, unmentioned user messages route to the Project's Main Bot (`FR-U2`).
+        // On a Project channel, unmentioned user messages route to the Project's Main Bot, else to
+        // the coordinator (Crewmate) when the Project attaches it (`FR-U2`).
         if project_id.is_some() {
             if let Some(main) = scoped
                 .iter()
                 .find(|p| p.is_main)
-                .or_else(|| scoped.iter().find(|p| p.bot_id.as_str() == "bot_main"))
+                .or_else(|| scoped.iter().find(|p| p.bot_id.as_str() == MAIN_BOT_ID))
             {
                 return vec![main.bot_id.clone()];
+            }
+            if let Some((_, scheduler)) = self.scheduler() {
+                if let Some(coordinator) = scheduler
+                    .project_bots(project_id)
+                    .into_iter()
+                    .find(|b| b.coordinator)
+                {
+                    return vec![coordinator.bot_id];
+                }
             }
         }
 
@@ -1729,6 +1739,7 @@ mod tests {
             cli_mode: None,
             model: None,
             effort: None,
+            coordinator: false,
         }
     }
 

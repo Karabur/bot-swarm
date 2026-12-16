@@ -382,6 +382,7 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
                         status: bs_proto::SessionState::Completed,
                         summary: "Done".to_owned(),
                         worktree_branch: Some("bs/main/fix".to_owned()),
+                        delegated_to: None,
                     }),
                     ..history_msg("system", "Done")
                 },

@@ -1678,6 +1678,7 @@ mod tests {
             session_kind: SessionKind::Task,
             trigger_provenance: TriggerProvenance::UserInteractive,
             subagent_id: None,
+            coordinator: false,
         }
     }
 

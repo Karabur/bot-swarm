@@ -143,6 +143,7 @@ async fn setup_db(tmp: &Path, harness: &str) -> Result<(AppPaths, StorageDb, Pat
         cli_mode: None,
         model: None,
         effort: None,
+        coordinator: false,
     };
     // The executor checks the pinned `bot.toml` on disk before every turn (`SEC-S2`).
     let bot_toml = bot_workspace.join("bot.toml");
@@ -1543,6 +1544,7 @@ async fn core_mcp_backend_maps_tools_onto_core_services() -> Result<()> {
         session_kind: SessionKind::Chat,
         trigger_provenance: TriggerProvenance::UserInteractive,
         subagent_id: None,
+        coordinator: false,
     };
     let call = |name: &str, args: serde_json::Value| CallToolParams {
         name: name.to_owned(),
@@ -1766,6 +1768,7 @@ async fn group_chat_read_pages_from_the_cursor_without_skipping() -> Result<()> 
         session_kind: SessionKind::Chat,
         trigger_provenance: TriggerProvenance::UserInteractive,
         subagent_id: None,
+        coordinator: false,
     };
     const CHANNEL: &str = "global:paging";
     for wall in 1..=7u64 {
@@ -2083,6 +2086,7 @@ async fn a_granted_folder_restarts_the_turn_with_the_new_access() -> Result<()> 
         session_kind: SessionKind::Task,
         trigger_provenance: TriggerProvenance::UserInteractive,
         subagent_id: None,
+        coordinator: false,
     };
     let tools = bs_mcp::list_tools_for_principal(backend.as_ref(), &principal);
     assert!(tools.iter().any(|t| t.name == "access.request"));

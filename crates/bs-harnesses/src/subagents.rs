@@ -544,6 +544,7 @@ mod tests {
             session_kind: SessionKind::Chat,
             trigger_provenance: TriggerProvenance::UserInteractive,
             subagent_id: None,
+            coordinator: false,
         }
     }
 

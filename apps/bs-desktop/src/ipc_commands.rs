@@ -1837,6 +1837,7 @@ pub async fn bot_save_workspace_as(
         activity: bs_proto::ActivityKind::Idle,
         paused: false,
         project_ids: Vec::new(),
+        coordinator: normalized_manifest.coordinator,
     });
 
     // A global Bot saved from a Project is attached to it (`project.settings.toml` `bots`,
@@ -2339,6 +2340,7 @@ pub async fn config_trust_resolve_impl(
                 activity: bs_proto::ActivityKind::Idle,
                 paused: rec.paused,
                 project_ids: Vec::new(),
+                coordinator: manifest.coordinator,
             });
             Ok(ConfigTrustResolution {
                 kind: ConfigTrustKind::Bot,

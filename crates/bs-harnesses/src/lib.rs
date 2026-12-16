@@ -95,6 +95,7 @@ pub(crate) mod tests {
             session_kind: kind,
             trigger_provenance: TriggerProvenance::UserInteractive,
             subagent_id: None,
+            coordinator: false,
         }
     }
 

@@ -97,6 +97,7 @@ fn bot_manifest_with_timer(name: &str) -> BotManifest {
         cli_mode: None,
         model: None,
         effort: None,
+        coordinator: false,
     }
 }
 

@@ -4,7 +4,7 @@ use crate::error::{McpError, Result};
 use crate::protocol::{CallToolParams, CallToolResult, McpToolDefinition};
 use bs_proto::{
     BotId, NodeId, PolicyAction, PolicyCheckContext, PolicyDecision, PolicyGate, ProjectId,
-    SessionId, SessionKind, SubagentId, TriggerProvenance,
+    ReasoningEffort, SessionId, SessionKind, SubagentId, TriggerProvenance,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,8 @@ pub const TOOL_WORKFLOW_GET: &str = "workflow.get";
 pub const TOOL_WORKFLOW_DELETE: &str = "workflow.delete";
 pub const TOOL_WORKFLOW_RUN_STATUS: &str = "workflow.run_status";
 pub const TOOL_PACKAGE_LIST: &str = "package.list";
+pub const TOOL_BOT_CREATE: &str = "bot.create";
+pub const TOOL_BOT_DELEGATE_TASK: &str = "bot.delegate_task";
 
 /// Exhaustive list of the canonical Core MCP tool names (`FR-U2`, `FR-S7`). Plugins cannot
 /// register a tool with one of these names.
@@ -82,6 +84,8 @@ pub const CANONICAL_CORE_TOOL_NAMES: &[&str] = &[
     TOOL_WORKFLOW_DELETE,
     TOOL_WORKFLOW_RUN_STATUS,
     TOOL_PACKAGE_LIST,
+    TOOL_BOT_CREATE,
+    TOOL_BOT_DELEGATE_TASK,
 ];
 
 /// Authenticated session principal bound to each `BS_MCP_TOKEN`.
@@ -99,6 +103,10 @@ pub struct McpSessionPrincipal {
     /// such a caller nest under it, so the depth limit cannot be bypassed by the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_id: Option<SubagentId>,
+    /// The session's Bot is the swarm's coordinator (`bot.toml` `coordinator = true`). Core
+    /// sets it from the Bot's trusted manifest when the turn starts.
+    #[serde(default)]
+    pub coordinator: bool,
 }
 
 impl McpSessionPrincipal {
@@ -117,6 +125,17 @@ impl McpSessionPrincipal {
     /// Returns `true` only when `session.spawn_task` is allowed (`Chat` session bound to a `BotId`).
     pub fn can_spawn_task(&self) -> bool {
         self.session_kind == SessionKind::Chat && self.bot_id.is_some()
+    }
+
+    /// Returns `true` only when `bot.create` is allowed: the session is bound to a `BotId`.
+    pub fn can_create_bot(&self) -> bool {
+        self.bot_id.is_some()
+    }
+
+    /// Returns `true` only when `bot.delegate_task` is allowed: a `chat` session of the
+    /// coordinator Bot (the tasks report back to that chat).
+    pub fn can_delegate_task(&self) -> bool {
+        self.coordinator && self.can_spawn_task()
     }
 }
 
@@ -229,6 +248,56 @@ pub struct SpawnTaskParams {
     pub isolate_worktree: bool,
     #[serde(default)]
     pub workflow_id: Option<String>,
+}
+
+/// Parameters for `bot.create`. Core derives the rest of the new Bot's `bot.toml` from the
+/// calling Bot, so the new Bot never has more than its creator (see `bs_core::bot_creation`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotCreateParams {
+    /// Display name. The Bot ID (`bot_<slug>`) is made from it.
+    pub name: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Persona (`SOUL.md`).
+    #[serde(default)]
+    pub soul_md: Option<String>,
+    /// Operating instructions (`AGENTS.md`).
+    #[serde(default)]
+    pub agents_md: Option<String>,
+    /// Projects to attach the new Bot to. Each must be a Project the caller works in. Empty:
+    /// the caller's current Project.
+    #[serde(default)]
+    pub project_ids: Vec<ProjectId>,
+    /// Vault secrets the new Bot may lease: a subset of the caller's `allowed_secrets`.
+    #[serde(default)]
+    pub allowed_secrets: Vec<String>,
+    /// Background session cap, at most the caller's. Default: the caller's.
+    #[serde(default)]
+    pub max_concurrent_sessions: Option<usize>,
+    /// Model of the (inherited) harness. Default: the caller's.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Reasoning effort. Default: the caller's.
+    #[serde(default)]
+    pub effort: Option<ReasoningEffort>,
+}
+
+/// Parameters for `bot.delegate_task`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotDelegateTaskParams {
+    /// The Bot that runs the task.
+    pub bot_id: BotId,
+    /// The Project the task runs in: one the Bot is attached to. Empty: no Project (the
+    /// default working folder).
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    pub title: String,
+    /// Everything the Bot needs to know: it does not see your chat.
+    pub brief: String,
+    #[serde(default)]
+    pub isolate_worktree: bool,
 }
 
 /// Parameters for `session.list`.
@@ -605,6 +674,25 @@ pub trait CoreMcpBackend: Send + Sync {
         not_supported(TOOL_WORKFLOW_RUN_STATUS)
     }
 
+    /// Creates a Bot with at most the caller's privileges, in the caller's Projects.
+    fn bot_create<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: BotCreateParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_BOT_CREATE)
+    }
+
+    /// Starts a `task` session on another Bot for the coordinator; its callback goes to the
+    /// coordinator's chat.
+    fn bot_delegate_task<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: BotDelegateTaskParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_BOT_DELEGATE_TASK)
+    }
+
     /// Lists the installed packages (targets of `app.request_change`).
     fn package_list<'a>(
         &'a self,
@@ -645,9 +733,11 @@ fn not_supported<'a>(tool: &'static str) -> BoxFuture<'a, Result<CallToolResult>
     })
 }
 
-/// Returns `true` if `name` is forbidden by the `FR-U2` No-Bot-Spawning-Bot invariant.
-pub fn is_forbidden_tool_name(name: &str) -> bool {
-    name == "bot.spawn" || name == "bot.create" || name.starts_with("bot.")
+/// Returns `true` if `name` is in Core's reserved `bot.*` namespace (`FR-U2`). Only Core's own
+/// tools (`bot.create`, `bot.delegate_task`) live there: a plugin or backend extra tool with
+/// such a name is never listed or called.
+pub fn is_reserved_tool_name(name: &str) -> bool {
+    name.starts_with("bot.")
 }
 
 /// How a channel id may be written (`group_chat.*`).
@@ -700,7 +790,8 @@ fn tool_def(name: &str, description: &str, input_schema: serde_json::Value) -> M
 /// Builds the canonical Core MCP tool definitions visible to `principal`.
 ///
 /// `session.spawn_task` is included **only** when `principal.can_spawn_task()`
-/// (`SessionKind::Chat` and `bot_id.is_some()`). Never includes `bot.spawn` or `bot.create` (`FR-U2`).
+/// (`SessionKind::Chat` and `bot_id.is_some()`), `bot.create` only for a session of a Bot, and
+/// `bot.delegate_task` only for a chat of the coordinator Bot (`FR-U2`).
 pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToolDefinition> {
     let mut tools = vec![
         tool_def(
@@ -716,7 +807,9 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_SWARM_LIST_BOTS,
-            "List existing Bots and their handles/roles in the active Project or Global scope.",
+            "List existing Bots and their handles/roles in the active Project or Global scope. \
+             For the coordinator: every Bot of the node, with its Projects and its running \
+             sessions.",
             json!({
                 "type": "object",
                 "properties": {
@@ -798,10 +891,66 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ));
     }
 
+    if principal.can_create_bot() {
+        tools.push(tool_def(
+            TOOL_BOT_CREATE,
+            "Create a new Bot. It is a global Bot attached to Projects you work in (`project_ids`; \
+             default: your current Project), and it never gets more than you have: it runs on \
+             your harness with your CLI mode, may lease only secrets from your own \
+             `allowed_secrets`, has at most your `max_concurrent_sessions`, has no triggers, and \
+             is never a coordinator. Core writes and pins its `bot.toml`; the Bot is ready at \
+             once and the user sees it in the app. Give it a clear role, a persona (`soul_md`) \
+             and instructions (`agents_md`). Returns its `bot_id` and `@handle`. Talk to it with \
+             an @mention in your Project's group chat.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Display name; the Bot ID is made from it." },
+                    "role": { "type": "string", "description": "One-line role, shown in the app." },
+                    "soul_md": { "type": "string", "description": "Persona and style (SOUL.md)." },
+                    "agents_md": { "type": "string", "description": "Operating instructions (AGENTS.md)." },
+                    "project_ids": { "type": "array", "items": { "type": "string" }, "description": "Projects to attach it to; each must be one of yours. Default: your current Project." },
+                    "allowed_secrets": { "type": "array", "items": { "type": "string" }, "description": "Vault secret names it may lease; each must be in your own allowed_secrets." },
+                    "max_concurrent_sessions": { "type": "integer", "minimum": 1, "description": "Background session cap; at most yours. Default: yours." },
+                    "model": { "type": "string", "description": "Model of your harness. Default: yours." },
+                    "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "Reasoning effort. Default: yours." }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        ));
+    }
+
+    if principal.can_delegate_task() {
+        tools.push(tool_def(
+            TOOL_BOT_DELEGATE_TASK,
+            "Coordinator only. Give a task or a request to another Bot: Core starts a `task` \
+             session of that Bot (in `project_id`, a Project it is attached to, or without a \
+             Project) with your `brief` as its prompt. The Bot does not see this chat, so put \
+             everything it needs in the brief. When the task finishes, fails or waits for \
+             input, its outcome comes back to this chat as a `[Task callback]` message. Read \
+             its full output with `session.get`; steer or cancel it with `session.steer` / \
+             `session.cancel`. See every Bot and what it is doing with `swarm.list_bots`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "bot_id": { "type": "string", "description": "The Bot that does the task (see `swarm.list_bots`)." },
+                    "project_id": { "type": "string", "description": "A Project the Bot is attached to. Leave out for no Project." },
+                    "title": { "type": "string" },
+                    "brief": { "type": "string", "description": "The full task: goal, context, constraints, and what to report back." },
+                    "isolate_worktree": { "type": "boolean", "default": false, "description": "Run in its own git worktree of the Project's repository." }
+                },
+                "required": ["bot_id", "title", "brief"],
+                "additionalProperties": false
+            }),
+        ));
+    }
+
     tools.extend([
         tool_def(
             TOOL_SESSION_LIST,
-            "List active and recent sessions.",
+            "List active and recent sessions of your own Bot in this Project. The coordinator \
+             may name another Bot in `bot_id` (all its Projects, or `project_id`).",
             json!({
                 "type": "object",
                 "properties": {
@@ -814,7 +963,8 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_SESSION_STEER,
-            "Send high-priority steering guidance to an active session.",
+            "Send high-priority steering guidance to an active session of your own Bot, or to a \
+             task you gave to another Bot.",
             json!({
                 "type": "object",
                 "properties": {
@@ -826,7 +976,8 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_SESSION_CANCEL,
-            "Cancel an active or queued session of your own Bot. Returns `cancelled: true` when \
+            "Cancel an active or queued session of your own Bot, or a task you gave to another \
+             Bot. Returns `cancelled: true` when \
              the session was stopped, or `cancelled: false` with its `state` when it had \
              already ended (completed, failed or cancelled).",
             json!({
@@ -840,9 +991,10 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_SESSION_GET,
-            "Read one session of your own Bot (for example a task you spawned): its state, \
-             title, kind, and, once a turn has ended, the final output text and summary. \
-             Sessions of other Bots are refused.",
+            "Read one session of your own Bot (for example a task you spawned or gave to \
+             another Bot): its state, title, kind, and, once a turn has ended, the final output \
+             text and summary. Other sessions of other Bots are refused, except for the \
+             coordinator, which may read every session.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1145,8 +1297,8 @@ pub fn list_tools_for_principal(
         .collect();
 
     for extra in backend.extra_tools_for(principal) {
-        if is_forbidden_tool_name(&extra.name) {
-            tracing::warn!(tool = %extra.name, "filtered forbidden bot-spawning plugin tool");
+        if is_reserved_tool_name(&extra.name) {
+            tracing::warn!(tool = %extra.name, "filtered an extra tool in Core's `bot.*` namespace");
             continue;
         }
         if seen.insert(extra.name.clone()) {
@@ -1187,14 +1339,6 @@ pub async fn dispatch_tool_call(
                 "user approval required: {prompt}"
             )));
         }
-    }
-
-    // FR-U2: Never allow bot-spawning tools.
-    if is_forbidden_tool_name(&params.name) {
-        return Err(McpError::MethodNotFound(format!(
-            "tool `{}` is forbidden (FR-U2)",
-            params.name
-        )));
     }
 
     match params.name.as_str() {
@@ -1329,7 +1473,29 @@ pub async fn dispatch_tool_call(
             let args: PackageListParams = parse_tool_args(params.arguments)?;
             backend.package_list(principal, args).await
         }
+        TOOL_BOT_CREATE => {
+            if !principal.can_create_bot() {
+                return Err(McpError::InvalidSessionKind(
+                    "bot.create requires a session bound to a Bot".to_owned(),
+                ));
+            }
+            let args: BotCreateParams = parse_tool_args(params.arguments)?;
+            backend.bot_create(principal, args).await
+        }
+        TOOL_BOT_DELEGATE_TASK => {
+            if !principal.can_delegate_task() {
+                return Err(McpError::InvalidSessionKind(
+                    "bot.delegate_task requires a chat session of the coordinator Bot".to_owned(),
+                ));
+            }
+            let args: BotDelegateTaskParams = parse_tool_args(params.arguments)?;
+            backend.bot_delegate_task(principal, args).await
+        }
         other => {
+            // `bot.*` belongs to Core (`FR-U2`): no extra tool answers there.
+            if is_reserved_tool_name(other) {
+                return Err(McpError::MethodNotFound(format!("unknown tool `{other}`")));
+            }
             let registered = backend
                 .extra_tools_for(principal)
                 .into_iter()

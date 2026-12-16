@@ -1,7 +1,9 @@
 //! First run and the welcome view (review-3 U21).
 //!
 //! On a fresh install Core seeds a starter Project and, when an agent CLI is installed, two
-//! starter Bots that use it. Nothing is seeded silently anymore: every write error is kept in
+//! starter Bots that use it: Crewmate, the coordinator, and a reviewer. An older install without
+//! a coordinator gets Crewmate on the next start (not attached to any Project). Nothing is
+//! seeded silently anymore: every write error is kept in
 //! `~/.bot-swarm/onboarding.json`, and the trusted Providers window shows a welcome view that
 //! explains Projects, Bots and Sessions, shows which agent CLIs are installed and signed in, and
 //! lets the user pick the harness of the starter Bots. A Bot is never seeded with a harness that
@@ -16,6 +18,9 @@ use crate::state::DesktopHostState;
 use crate::trusted_ui::{caller_label, TRUSTED_WINDOW_PROVIDERS};
 use crate::LEGACY_INVALID_SAMPLE_WORKFLOW_YAML;
 use crate::{FIRST_RUN_SAMPLE_WORKFLOW_FILE, FIRST_RUN_SAMPLE_WORKFLOW_YAML};
+use bs_core::{
+    CREWMATE_AGENTS_MD, CREWMATE_BOT_ID, CREWMATE_NAME, CREWMATE_ROLE, CREWMATE_SOUL_MD,
+};
 use bs_plugins::register_workflows_catalog;
 use bs_proto::{BotManifest, ProjectId, ProjectManifest};
 use bs_runtime::{ProviderId, ProviderStatus};
@@ -26,24 +31,37 @@ use tauri::{State, WebviewWindow};
 
 /// The starter Project every fresh install gets.
 pub const STARTER_PROJECT_ID: &str = "proj_workspace";
-/// The starter Bots (`bot_id`, name, role, `SOUL.md`, `AGENTS.md`, concurrent sessions).
-const STARTER_BOTS: [(&str, &str, &str, &str, &str, usize); 2] = [
-    (
-        "bot_main",
-        "Main Coordinator",
-        "Lead Orchestrator",
-        "# Main Coordinator\n\nKeep interactive chat responsive and spin off focused parallel tasks when needed.\n",
-        "# Operating Guidelines\n\n1. Distill crisp task briefs.\n2. Keep project state in the project workspace.\n",
-        4,
-    ),
-    (
-        "bot_reviewer",
-        "Code Reviewer",
-        "Verification & Security",
-        "# Code Reviewer\n\nVerify invariants, sandboxing, and test coverage.\n",
-        "# Operating Guidelines\n\nCheck diffs carefully before recommending merge.\n",
-        2,
-    ),
+/// A starter Bot.
+struct StarterBot {
+    bot_id: &'static str,
+    name: &'static str,
+    role: &'static str,
+    soul_md: &'static str,
+    agents_md: &'static str,
+    max_concurrent_sessions: usize,
+    coordinator: bool,
+}
+
+/// The starter Bots: Crewmate, the coordinator, and a reviewer.
+const STARTER_BOTS: [StarterBot; 2] = [
+    StarterBot {
+        bot_id: CREWMATE_BOT_ID,
+        name: CREWMATE_NAME,
+        role: CREWMATE_ROLE,
+        soul_md: CREWMATE_SOUL_MD,
+        agents_md: CREWMATE_AGENTS_MD,
+        max_concurrent_sessions: bs_proto::DEFAULT_MAX_CONCURRENT_SESSIONS,
+        coordinator: true,
+    },
+    StarterBot {
+        bot_id: "bot_reviewer",
+        name: "Code Reviewer",
+        role: "Verification & Security",
+        soul_md: "# Code Reviewer\n\nVerify invariants, sandboxing, and test coverage.\n",
+        agents_md: "# Operating Guidelines\n\nCheck diffs carefully before recommending merge.\n",
+        max_concurrent_sessions: 2,
+        coordinator: false,
+    },
 ];
 
 /// Agent CLIs the welcome view offers, in order of preference.
@@ -179,6 +197,12 @@ pub async fn bootstrap_first_run_workspace(
         .map(|b| !b.is_empty())
         .unwrap_or(true);
     if has_projects || has_bots {
+        // Every node has a coordinator: an install from before Crewmate gets it now.
+        if let Some(harness) = default_harness(choices) {
+            if let Err(err) = ensure_crewmate(state, &harness).await {
+                errors.push(format!("Could not create Crewmate: {err}"));
+            }
+        }
         for err in &errors {
             tracing::warn!(error = %err, "start-up seeding step failed");
         }
@@ -222,7 +246,16 @@ pub async fn bootstrap_first_run_workspace(
 /// Bots (`<home>/bots/<slug>`) attached to the starter Project.
 async fn seed_starter_bots(state: &DesktopHostState, harness: &str, record: &mut OnboardingRecord) {
     record.seeded_bots.clear();
-    for (bot_id, name, role, soul, agents, max) in STARTER_BOTS {
+    for StarterBot {
+        bot_id,
+        name,
+        role,
+        soul_md: soul,
+        agents_md: agents,
+        max_concurrent_sessions: max,
+        coordinator,
+    } in STARTER_BOTS
+    {
         // Keep the user's SOUL.md / AGENTS.md / triggers when the Bot exists already.
         let existing = bot_read_workspace_impl(
             state,
@@ -252,6 +285,7 @@ async fn seed_starter_bots(state: &DesktopHostState, harness: &str, record: &mut
                     cli_mode: None,
                     model: None,
                     effort: None,
+                    coordinator,
                 },
                 soul.to_owned(),
                 agents.to_owned(),
@@ -274,6 +308,24 @@ async fn seed_starter_bots(state: &DesktopHostState, harness: &str, record: &mut
         }
     }
     record.seeded_harness = Some(harness.to_owned());
+}
+
+/// Creates Crewmate with `harness` when this node has no coordinator (see
+/// [`bs_runtime::ensure_coordinator`]).
+async fn ensure_crewmate(state: &DesktopHostState, harness: &str) -> Result<()> {
+    let host = bs_runtime::BotHost {
+        db: &state.db,
+        scheduler: &state.scheduler,
+        world_hub: &state.world_hub,
+        paths: &state.paths,
+    };
+    if let Some(bot_id) = bs_runtime::ensure_coordinator(host, harness, None)
+        .await
+        .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?
+    {
+        tracing::info!(%bot_id, harness, "created Crewmate, the coordinator");
+    }
+    Ok(())
 }
 
 /// What the welcome view shows.

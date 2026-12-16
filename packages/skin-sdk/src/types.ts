@@ -99,6 +99,8 @@ export interface WorldBot {
    * its own Project). Missing from older hosts; use `project_id` there.
    */
   project_ids?: ProjectId[];
+  /** The swarm's coordinator (Crewmate): lists first. Missing from older hosts. */
+  coordinator?: boolean;
 }
 
 export interface WorldSession {
@@ -379,6 +381,8 @@ export interface BotManifest {
   model?: string | null;
   /** Reasoning level of a CLI harness. Absent: the CLI's own default. */
   effort?: ReasoningEffort | null;
+  /** The swarm's coordinator: it may give tasks to every Bot. Only the user sets it. */
+  coordinator?: boolean;
 }
 
 /** How much a CLI harness reasons before it answers, lowest first. */
@@ -666,6 +670,8 @@ export interface TaskCallbackEvent {
   status: SessionState;
   summary: string;
   worktree_branch?: string | null;
+  /** The Bot that ran the task when the coordinator gave it to another Bot. */
+  delegated_to?: BotId | null;
 }
 
 /**

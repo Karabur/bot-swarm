@@ -3,7 +3,8 @@
 //!
 //! `PolicyGate::check(ToolCall)` and the `FR-U2` / `spawn_task` guards run in
 //! [`bs_mcp::dispatch_tool_call`] before any method here is reached. Every session-control tool
-//! is restricted to sessions of the caller's own Bot.
+//! is restricted to sessions of the caller's own Bot and the tasks it gave to other Bots
+//! (`bot.delegate_task`). The coordinator may read every session.
 
 use crate::runtime::RuntimeShared;
 use bs_core::{
@@ -11,17 +12,17 @@ use bs_core::{
     slug_from_bot_id, GroupChatPost, PostOptions, ProposedFileChange, SenderKind, SessionScheduler,
 };
 use bs_mcp::{
-    AppRequestChangeParams, BoxFuture, CallToolResult, ContextDeleteParams,
-    ContextListMountsParams, ContextListParams, ContextReadParams, ContextSearchParams,
-    CoreMcpBackend, GroupChatAckParams, GroupChatListChannelsParams, GroupChatPostParams,
-    GroupChatReadParams, ListBotsParams, McpError, McpSessionPrincipal, McpToolDefinition,
-    MemoryAppendParams, MemoryDeleteParams, MemorySearchParams, PackageListParams, Result,
-    SessionCancelParams, SessionGetParams, SessionListParams, SessionSteerParams, SpawnTaskParams,
-    SubagentCancelParams, SubagentSpawnParams, SubagentStatusParams, WorkflowDefineParams,
-    WorkflowDeleteParams, WorkflowGetParams, WorkflowListParams, WorkflowRunParams,
-    WorkflowRunStatusParams, WriteProjectNoteParams,
+    AppRequestChangeParams, BotCreateParams, BotDelegateTaskParams, BoxFuture, CallToolResult,
+    ContextDeleteParams, ContextListMountsParams, ContextListParams, ContextReadParams,
+    ContextSearchParams, CoreMcpBackend, GroupChatAckParams, GroupChatListChannelsParams,
+    GroupChatPostParams, GroupChatReadParams, ListBotsParams, McpError, McpSessionPrincipal,
+    McpToolDefinition, MemoryAppendParams, MemoryDeleteParams, MemorySearchParams,
+    PackageListParams, Result, SessionCancelParams, SessionGetParams, SessionListParams,
+    SessionSteerParams, SpawnTaskParams, SubagentCancelParams, SubagentSpawnParams,
+    SubagentStatusParams, WorkflowDefineParams, WorkflowDeleteParams, WorkflowGetParams,
+    WorkflowListParams, WorkflowRunParams, WorkflowRunStatusParams, WriteProjectNoteParams,
 };
-use bs_proto::{HlcTimestamp, ProjectId, SessionState};
+use bs_proto::{BotId, HlcTimestamp, ProjectId, SessionState};
 use bs_storage::{
     append_memory_entry, delete_memory_entry, search_memory, BotRecord, SessionRecord,
 };
@@ -268,6 +269,8 @@ fn resolve_channel_id(raw: &str, project: Option<&ProjectId>) -> String {
 fn session_json(rec: &SessionRecord) -> Value {
     json!({
         "session_id": rec.session_id,
+        "bot_id": rec.bot_id,
+        "project_id": rec.project_id,
         "kind": rec.kind,
         "title": rec.title,
         "state": rec.state,
@@ -302,12 +305,15 @@ impl CoreRuntimeMcpBackend {
         found.ok_or_else(|| fail(format!("Bot `{bot_id}` is not registered on this node")))
     }
 
-    /// Loads `session_id` and checks it belongs to the caller's own Bot (or is the caller's
-    /// own session for bot-less sessions).
+    /// Loads `session_id` and checks that the caller may use it: a session of the caller's own
+    /// Bot in this Project (or the caller's own session for bot-less sessions), or a task that
+    /// a session of the caller's Bot gave to another Bot. With [`SessionAccess::Read`], the
+    /// coordinator may load every session.
     async fn owned_session(
         &self,
         principal: &McpSessionPrincipal,
         session_id: &bs_proto::SessionId,
+        access: SessionAccess,
     ) -> std::result::Result<SessionRecord, CallToolResult> {
         let shared = self.shared()?;
         let rec = shared
@@ -318,7 +324,11 @@ impl CoreRuntimeMcpBackend {
             .map_err(fail)?
             .ok_or_else(|| fail(format!("session `{session_id}` not found")))?;
         let owned = match &principal.bot_id {
-            Some(bot) => rec.bot_id.as_ref() == Some(bot) && rec.project_id == principal.project_id,
+            Some(bot) => {
+                (rec.bot_id.as_ref() == Some(bot) && rec.project_id == principal.project_id)
+                    || (access == SessionAccess::Read && principal.coordinator)
+                    || self.delegated_by(bot, &rec).await?
+            }
             None => rec.session_id == principal.session_id,
         };
         if !owned {
@@ -327,6 +337,28 @@ impl CoreRuntimeMcpBackend {
             )));
         }
         Ok(rec)
+    }
+
+    /// `true` when `rec` is a task of another Bot that a session of `bot` started.
+    async fn delegated_by(
+        &self,
+        bot: &BotId,
+        rec: &SessionRecord,
+    ) -> std::result::Result<bool, CallToolResult> {
+        let Some(origin) = &rec.origin_session_id else {
+            return Ok(false);
+        };
+        if rec.bot_id.as_ref() == Some(bot) {
+            return Ok(false);
+        }
+        let origin = self
+            .shared()?
+            .db
+            .sessions()
+            .get_session(origin)
+            .await
+            .map_err(fail)?;
+        Ok(origin.is_some_and(|o| o.bot_id.as_ref() == Some(bot)))
     }
 
     /// Checks that the caller's session is a member of `channel_id` and returns the channel's
@@ -398,6 +430,9 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
             done(
                 async {
                     let shared = self.shared()?;
+                    if principal.coordinator {
+                        return self.list_all_bots().await;
+                    }
                     let bots_repo = shared.db.bots();
                     let mut bots = bots_repo.list_bots_in_scope(None).await.map_err(fail)?;
                     if let Some(pid) = &principal.project_id {
@@ -671,7 +706,24 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
             done(
                 async {
                     let shared = self.shared()?;
+                    let other_bot = params
+                        .bot_id
+                        .as_ref()
+                        .filter(|b| principal.bot_id.as_ref() != Some(*b));
+                    if let Some(other) = other_bot {
+                        if !principal.coordinator {
+                            return Err(fail(format!(
+                                "only the coordinator may list the sessions of Bot `{other}`"
+                            )));
+                        }
+                    }
                     let records = match &principal.bot_id {
+                        Some(_) if other_bot.is_some() => shared
+                            .db
+                            .sessions()
+                            .list_sessions(params.project_id.as_ref(), other_bot)
+                            .await
+                            .map_err(fail)?,
                         Some(bot) => shared
                             .db
                             .sessions()
@@ -714,7 +766,8 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
                     if params.session_id == principal.session_id {
                         return Err(fail("a session cannot steer itself"));
                     }
-                    self.owned_session(principal, &params.session_id).await?;
+                    self.owned_session(principal, &params.session_id, SessionAccess::Control)
+                        .await?;
                     self.scheduler()?
                         .steer_session(&params.session_id, params.instruction)
                         .await
@@ -734,7 +787,9 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         Box::pin(async move {
             done(
                 async {
-                    let rec = self.owned_session(principal, &params.session_id).await?;
+                    let rec = self
+                        .owned_session(principal, &params.session_id, SessionAccess::Control)
+                        .await?;
                     // A session that already ended is not cancelled again (F1).
                     if is_finished(rec.state) {
                         return json_result(&json!({
@@ -1135,6 +1190,22 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         Box::pin(async move { done(self.list_packages().await) })
     }
 
+    fn bot_create<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: BotCreateParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { done(self.create_bot(principal, params).await) })
+    }
+
+    fn bot_delegate_task<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: BotDelegateTaskParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { done(self.delegate_task(principal, params).await) })
+    }
+
     fn extra_tools(&self) -> Vec<McpToolDefinition> {
         access_tool_definitions()
     }
@@ -1199,7 +1270,161 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
     }
 }
 
+/// What a session tool does with a session: read it, or steer or cancel it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionAccess {
+    Read,
+    Control,
+}
+
 impl CoreRuntimeMcpBackend {
+    /// `bot.create`: a Bot with at most the caller's privileges, in the caller's Projects.
+    async fn create_bot(
+        &self,
+        principal: &McpSessionPrincipal,
+        params: BotCreateParams,
+    ) -> std::result::Result<CallToolResult, CallToolResult> {
+        let shared = self.shared()?;
+        let scheduler = self.scheduler()?;
+        let creator = self.own_bot(principal).await?;
+        let paths = bs_storage::AppPaths::new(&shared.config.bot_swarm_home);
+        let host = crate::bots::BotHost {
+            db: &shared.db,
+            scheduler: &scheduler,
+            world_hub: &shared.world_hub,
+            paths: &paths,
+        };
+        let request = crate::bots::CreateBotRequest {
+            bot: bs_core::NewBotRequest {
+                name: params.name,
+                role: params.role,
+                allowed_secrets: params.allowed_secrets,
+                max_concurrent_sessions: params.max_concurrent_sessions,
+                model: params.model,
+                effort: params.effort,
+            },
+            soul_md: params.soul_md,
+            agents_md: params.agents_md,
+            project_ids: params.project_ids,
+        };
+        let created =
+            crate::bots::create_bot_for(host, &creator, principal.project_id.as_ref(), request)
+                .await
+                .map_err(fail)?;
+        json_result(&json!({
+            "bot_id": created.bot_id,
+            "handle": format!("@{}", slug_from_bot_id(&created.bot_id)),
+            "name": created.manifest.name,
+            "role": created.manifest.role,
+            "harness": created.manifest.harness,
+            "project_ids": created.project_ids,
+            "allowed_secrets": created.manifest.allowed_secrets,
+            "max_concurrent_sessions": created.manifest.max_concurrent_sessions,
+        }))
+    }
+
+    /// `bot.delegate_task`: a task of another Bot for the coordinator's chat.
+    async fn delegate_task(
+        &self,
+        principal: &McpSessionPrincipal,
+        params: BotDelegateTaskParams,
+    ) -> std::result::Result<CallToolResult, CallToolResult> {
+        // The principal says coordinator; the stored, trusted manifest must say so too.
+        if !self.own_bot(principal).await?.manifest.coordinator {
+            return Err(fail(
+                "only the coordinator Bot may give tasks to other Bots",
+            ));
+        }
+        let shared = self.shared()?;
+        let project_id = params.project_id.filter(|p| !p.as_str().trim().is_empty());
+        let target = shared
+            .db
+            .bots()
+            .find_bot(project_id.as_ref(), &params.bot_id)
+            .await
+            .map_err(fail)?
+            .ok_or_else(|| {
+                fail(format!(
+                    "Bot `{}` does not exist on this node",
+                    params.bot_id
+                ))
+            })?;
+        if let Some(project) = &project_id {
+            let attached = target.scope_project_id.as_ref() == Some(project)
+                || crate::bots::bot_project_ids(&shared.db, &target)
+                    .await
+                    .map_err(fail)?
+                    .contains(project);
+            if !attached {
+                return Err(fail(format!(
+                    "Bot `{}` is not attached to Project `{project}`; pick one of its Projects \
+                     (see `swarm.list_bots`) or no Project",
+                    params.bot_id
+                )));
+            }
+        }
+        if target.paused {
+            return Err(fail(format!(
+                "Bot `{}` is paused; the user resumes it in the app",
+                params.bot_id
+            )));
+        }
+        let task_id = self
+            .scheduler()?
+            .delegate_task_from_chat(
+                &principal.session_id,
+                project_id.clone(),
+                params.bot_id.clone(),
+                params.title,
+                params.brief,
+                params.isolate_worktree,
+            )
+            .await
+            .map_err(fail)?;
+        json_result(&json!({
+            "task_session_id": task_id,
+            "bot_id": params.bot_id,
+            "project_id": project_id,
+            "state": "queued",
+        }))
+    }
+
+    /// `swarm.list_bots` for the coordinator: every Bot of the node, its Projects, and its
+    /// sessions that are not finished.
+    async fn list_all_bots(&self) -> std::result::Result<CallToolResult, CallToolResult> {
+        let shared = self.shared()?;
+        let bots = shared.db.bots().list_all_bots().await.map_err(fail)?;
+        let sessions = shared
+            .db
+            .sessions()
+            .list_sessions(None, None)
+            .await
+            .map_err(fail)?;
+        let mut items = Vec::with_capacity(bots.len());
+        for bot in &bots {
+            let projects = crate::bots::bot_project_ids(&shared.db, bot)
+                .await
+                .map_err(fail)?;
+            let active: Vec<Value> = sessions
+                .iter()
+                .filter(|s| s.bot_id.as_ref() == Some(&bot.bot_id) && !is_finished(s.state))
+                .map(session_json)
+                .collect();
+            items.push(json!({
+                "bot_id": bot.bot_id,
+                "handle": format!("@{}", slug_from_bot_id(&bot.bot_id)),
+                "name": bot.manifest.name,
+                "role": bot.manifest.role,
+                "coordinator": bot.manifest.coordinator,
+                "project_ids": projects,
+                "paused": bot.paused,
+                "ready": bot.trust_status == bs_storage::StoredTrustStatus::Trusted,
+                "active_sessions": active,
+            }));
+        }
+        json_result(&json!({ "bots": items }))
+    }
+
     /// `group_chat.list_channels`: the caller's Project channels (its default channel always,
     /// others when they have messages) and, for members, the global channels with messages.
     async fn list_channels(
@@ -1253,7 +1478,9 @@ impl CoreRuntimeMcpBackend {
         principal: &McpSessionPrincipal,
         params: SessionGetParams,
     ) -> std::result::Result<CallToolResult, CallToolResult> {
-        let rec = self.owned_session(principal, &params.session_id).await?;
+        let rec = self
+            .owned_session(principal, &params.session_id, SessionAccess::Read)
+            .await?;
         let shared = self.shared()?;
         let last = shared
             .db

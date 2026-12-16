@@ -559,6 +559,7 @@ impl WorkflowSessionExecutor {
             session_kind: ctx.kind,
             trigger_provenance: provenance,
             subagent_id: None,
+            coordinator: false,
         };
 
         // Exec steps' output is scrubbed: refuse the run if a stored secret could not be read.

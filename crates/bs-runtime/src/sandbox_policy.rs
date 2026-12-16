@@ -757,6 +757,7 @@ mod tests {
             cli_mode: Some(CliMode::CliDefault),
             model: None,
             effort: None,
+            coordinator: false,
         };
         assert_eq!(
             effective_cli_mode(Some(&manifest), CliMode::FullAccess),

@@ -318,6 +318,7 @@ impl WorldHub {
                 activity: ActivityKind::Idle,
                 paused: rec.paused,
                 project_ids: Vec::new(),
+                coordinator: rec.manifest.coordinator,
             };
             let mut bot = bot;
             bot.project_ids = guard.project_ids_for(&bot);
@@ -892,6 +893,7 @@ fn synthesize_contractor_bot(session: &WorldSession) -> WorldBot {
         activity: session.activity,
         paused: false,
         project_ids: session.project_id.iter().cloned().collect(),
+        coordinator: false,
     }
 }
 
@@ -1152,6 +1154,7 @@ mod tests {
                     cli_mode: None,
                     model: None,
                     effort: None,
+                    coordinator: false,
                 },
                 trust_status: StoredTrustStatus::Trusted,
                 paused: false,
@@ -1403,6 +1406,7 @@ mod tests {
             activity: ActivityKind::Idle,
             paused: false,
             project_ids: Vec::new(),
+            coordinator: false,
         };
         let proj_a = ProjectId::new("proj_a");
         let proj_b = ProjectId::new("proj_b");
@@ -1455,6 +1459,7 @@ mod tests {
             activity: ActivityKind::Idle,
             paused: false,
             project_ids: Vec::new(),
+            coordinator: false,
         });
         let (mut accumulated, mut rx) = hub.snapshot_and_subscribe();
 
@@ -1548,6 +1553,7 @@ mod tests {
                 activity: ActivityKind::Idle,
                 paused: false,
                 project_ids: Vec::new(),
+                coordinator: false,
             });
         }
         let states = [

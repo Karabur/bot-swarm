@@ -415,6 +415,7 @@ mod tests {
                     activity: ActivityKind::Idle,
                     paused: false,
                     project_ids: Vec::new(),
+                    coordinator: false,
                 }],
                 sessions: Vec::new(),
                 subagents: Vec::new(),
@@ -454,6 +455,7 @@ mod tests {
                     activity: ActivityKind::RunningCli,
                     paused: false,
                     project_ids: Vec::new(),
+                    coordinator: false,
                 }],
                 sessions: vec![WorldSession {
                     id: sess_b.clone(),
@@ -507,6 +509,7 @@ mod tests {
                     activity: ActivityKind::WaitingHuman,
                     paused: false,
                     project_ids: Vec::new(),
+                    coordinator: false,
                 }),
             },
         );

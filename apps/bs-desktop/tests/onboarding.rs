@@ -1,6 +1,6 @@
 //! First run and the welcome view (review-3 U21): starter Bots are seeded only with an
 //! installed agent CLI, write errors are recorded, and the welcome view's harness pick seeds
-//! or switches the starter Bots.
+//! or switches the starter Bots. An install without a coordinator gets Crewmate on start.
 
 use anyhow::Result;
 use bs_desktop::ipc_commands::bot_read_workspace_impl;
@@ -102,7 +102,7 @@ async fn first_run_without_a_cli_seeds_no_bots_and_the_pick_creates_them() -> Re
     assert!(done.completed);
     assert_eq!(done.seeded_harness.as_deref(), Some("codex"));
     assert_eq!(
-        harness_of(&state, "bot_main").await.as_deref(),
+        harness_of(&state, "bot_crewmate").await.as_deref(),
         Some("codex")
     );
     assert_eq!(
@@ -127,26 +127,26 @@ async fn first_run_seeds_bots_with_the_installed_cli_and_the_pick_switches_them(
         .await
         .expect("a first run");
     assert_eq!(record.seeded_harness.as_deref(), Some("claude"));
-    assert_eq!(record.seeded_bots, vec!["bot_main", "bot_reviewer"]);
+    assert_eq!(record.seeded_bots, vec!["bot_crewmate", "bot_reviewer"]);
     assert_eq!(
-        harness_of(&state, "bot_main").await.as_deref(),
+        harness_of(&state, "bot_crewmate").await.as_deref(),
         Some("claude")
     );
 
     let switched = onboarding_choose_harness_impl(&state, "codex", &choices).await?;
     assert_eq!(switched.seeded_harness.as_deref(), Some("codex"));
     assert_eq!(
-        harness_of(&state, "bot_main").await.as_deref(),
+        harness_of(&state, "bot_crewmate").await.as_deref(),
         Some("codex")
     );
     // The starter Bot keeps its own workspace files.
     let view = bot_read_workspace_impl(
         &state,
-        "bot_main".to_owned(),
+        "bot_crewmate".to_owned(),
         Some(STARTER_PROJECT_ID.to_owned()),
     )
     .await?;
-    assert!(view.soul_md.contains("Main Coordinator"));
+    assert!(view.soul_md.contains("Crewmate"));
     Ok(())
 }
 
@@ -172,5 +172,58 @@ async fn first_run_records_write_errors_and_dismiss_completes() -> Result<()> {
     let dismissed = onboarding_dismiss_impl(&state)?;
     assert!(dismissed.completed);
     assert!(read_record(&state).is_some_and(|r| r.completed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_install_without_a_coordinator_gets_crewmate_once() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = new_state(&tmp).await?;
+    let choices = [choice("claude", true, true)];
+    // An older install: Projects and Bots, but no coordinator.
+    bootstrap_first_run_workspace(&state, &[choice("claude", false, false)])
+        .await
+        .expect("a first run");
+    let mut old = bs_core::crewmate_manifest("claude");
+    old.name = "Helper".to_owned();
+    old.coordinator = false;
+    old.id = None;
+    bs_desktop::ipc_commands::bot_save_workspace_impl(
+        &state,
+        "bot_helper".to_owned(),
+        None,
+        old,
+        String::new(),
+        String::new(),
+    )
+    .await?;
+
+    assert!(bootstrap_first_run_workspace(&state, &choices)
+        .await
+        .is_none());
+    let crewmate = bs_proto::BotId::new("bot_crewmate");
+    let rec = state
+        .db
+        .bots()
+        .get_bot(None, &crewmate)
+        .await?
+        .expect("Crewmate");
+    assert!(rec.manifest.coordinator);
+    assert_eq!(rec.manifest.harness, "claude");
+    assert_eq!(rec.trust_status, bs_storage::StoredTrustStatus::Trusted);
+    assert!(state.scheduler.is_bot_registered(None, &crewmate));
+    assert!(
+        state
+            .world_hub
+            .bot(None, &crewmate)
+            .is_some_and(|b| b.coordinator),
+        "the World Graph marks the coordinator"
+    );
+
+    // The next start finds a coordinator and creates nothing.
+    assert!(bootstrap_first_run_workspace(&state, &choices)
+        .await
+        .is_none());
+    assert_eq!(state.db.bots().list_all_bots().await?.len(), 2);
     Ok(())
 }

@@ -1,8 +1,9 @@
 //! Core MCP tools from the Bot tool review, through the production backend: `session.get`,
 //! `session.cancel` on an ended session (F1), short group chat topics (F3),
 //! `group_chat.list_channels`, replies, `memory.delete`, `workflow.get` / `workflow.delete` /
-//! `workflow.run_status`, `package.list` and `access.request_list`. Every tool is checked
-//! against the cases it must refuse: other Bots, other Projects, paths outside its folder.
+//! `workflow.run_status`, `package.list`, `access.request_list`, `bot.create`, and the
+//! coordinator's `bot.delegate_task` and wider reads. Every tool is checked against the cases it
+//! must refuse: other Bots, other Projects, paths outside its folder, more privileges.
 
 use anyhow::{anyhow, Result};
 use bs_core::{AllowAllV1PolicyGate, ApprovalGate, SessionScheduler, WorldHub};
@@ -33,7 +34,7 @@ struct Env {
     paths: AppPaths,
     db: StorageDb,
     runtime: AgentRuntime,
-    _scheduler: Arc<SessionScheduler>,
+    scheduler: Arc<SessionScheduler>,
     main_ws: PathBuf,
     other_ws: PathBuf,
     anchor: PathBuf,
@@ -133,7 +134,7 @@ async fn start() -> Result<Env> {
         paths,
         db,
         runtime,
-        _scheduler: scheduler,
+        scheduler,
         main_ws,
         other_ws,
         anchor,
@@ -149,6 +150,7 @@ fn principal(bot: Option<&str>, project: Option<&str>) -> McpSessionPrincipal {
         session_kind: SessionKind::Chat,
         trigger_provenance: TriggerProvenance::UserInteractive,
         subagent_id: None,
+        coordinator: false,
     }
 }
 
@@ -756,5 +758,270 @@ async fn package_list_and_access_request_list_are_read_only_and_own_only() -> Re
     )
     .await?;
     assert_eq!(pending["requests"].as_array().map(Vec::len), Some(0));
+    Ok(())
+}
+
+/// Changes the stored manifest of `bot`.
+async fn edit_bot(
+    env: &Env,
+    bot: &str,
+    change: impl FnOnce(&mut BotManifest),
+) -> Result<BotRecord> {
+    let mut rec = env
+        .db
+        .bots()
+        .find_bot(None, &BotId::new(bot))
+        .await?
+        .ok_or_else(|| anyhow!("missing {bot}"))?;
+    change(&mut rec.manifest);
+    env.db.bots().upsert_bot(&rec).await?;
+    Ok(rec)
+}
+
+/// Lists `bots` in the Project's `project.settings.toml` `bots`.
+async fn attach(env: &Env, bots: &[&str]) -> Result<()> {
+    let mut rec = env
+        .db
+        .projects()
+        .get_project(&ProjectId::new(PROJECT))
+        .await?
+        .ok_or_else(|| anyhow!("missing project"))?;
+    rec.manifest.bots = bots.iter().map(|b| BotId::new(*b)).collect();
+    env.db.projects().upsert_project(&rec).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bot_create_stays_inside_the_creators_projects_and_privileges() -> Result<()> {
+    let env = start().await?;
+    edit_bot(&env, MAIN, |m| {
+        m.allowed_secrets = vec!["github".to_owned()];
+        m.max_concurrent_sessions = 2;
+    })
+    .await?;
+    let me = principal(Some(MAIN), Some(PROJECT));
+    let create = |args: Value| {
+        let mut args = args;
+        args["name"] = json!("Docs Writer");
+        args
+    };
+
+    // Not attached to the Project yet: refused.
+    let err = refused(&env, &me, "bot.create", create(json!({}))).await?;
+    assert!(err.contains("not attached"), "{err}");
+    attach(&env, &[MAIN]).await?;
+
+    // More than the creator has: refused.
+    let err = refused(
+        &env,
+        &me,
+        "bot.create",
+        create(json!({ "allowed_secrets": ["aws"] })),
+    )
+    .await?;
+    assert!(err.contains("aws"), "{err}");
+    let err = refused(
+        &env,
+        &me,
+        "bot.create",
+        create(json!({ "max_concurrent_sessions": 3 })),
+    )
+    .await?;
+    assert!(err.contains("max_concurrent_sessions"), "{err}");
+    let err = refused(
+        &env,
+        &me,
+        "bot.create",
+        create(json!({ "project_ids": ["proj_other"] })),
+    )
+    .await?;
+    assert!(err.contains("proj_other"), "{err}");
+    // A Bot cannot ask for triggers or the coordinator role: the schema has no such fields.
+    assert!(call(
+        &env,
+        &me,
+        "bot.create",
+        create(json!({ "coordinator": true }))
+    )
+    .await
+    .is_err());
+
+    let made = ok(
+        &env,
+        &me,
+        "bot.create",
+        create(json!({
+            "role": "Writes the docs",
+            "allowed_secrets": ["github"],
+            "agents_md": "Write clear docs.",
+        })),
+    )
+    .await?;
+    assert_eq!(made["bot_id"], "bot_docs-writer");
+    assert_eq!(made["handle"], "@docs-writer");
+    assert_eq!(made["harness"], "cli:claude");
+    assert_eq!(made["project_ids"], json!([PROJECT]));
+    assert_eq!(made["max_concurrent_sessions"], 2);
+
+    // Stored as a trusted global Bot whose pinned bot.toml is the one on disk.
+    let id = BotId::new("bot_docs-writer");
+    let rec = env
+        .db
+        .bots()
+        .find_bot(None, &id)
+        .await?
+        .ok_or_else(|| anyhow!("not stored"))?;
+    assert_eq!(rec.trust_status, StoredTrustStatus::Trusted);
+    assert!(!rec.manifest.coordinator);
+    assert!(rec.manifest.triggers.is_empty());
+    assert_eq!(rec.manifest.allowed_secrets, vec!["github".to_owned()]);
+    let ws = env.paths.bots_dir().join("docs-writer");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("AGENTS.md"))?,
+        "Write clear docs."
+    );
+    assert!(matches!(
+        bs_storage::ConfigTrustVerifier::verify_file(&env.db, &ws.join("bot.toml")).await?,
+        bs_storage::TrustStatus::Trusted { .. }
+    ));
+    assert!(env.scheduler.is_bot_registered(None, &id));
+    // Attached to the Project, in the database and in project.settings.toml.
+    let project = env
+        .db
+        .projects()
+        .get_project(&ProjectId::new(PROJECT))
+        .await?
+        .ok_or_else(|| anyhow!("missing project"))?;
+    assert!(project.manifest.has_bot(&id));
+    let settings = std::fs::read_to_string(env.anchor.join("project.settings.toml"))?;
+    assert!(settings.contains("bot_docs-writer"), "{settings}");
+    let audit = env
+        .db
+        .audit()
+        .list_audit_logs(Some(10), Some("bot.create"))
+        .await?;
+    assert!(
+        audit
+            .iter()
+            .any(|row| row.actor == "bot:bot_main" && row.target == id.as_str()),
+        "{audit:?}"
+    );
+
+    // The same name again gets the next free ID.
+    let again = ok(&env, &me, "bot.create", create(json!({}))).await?;
+    assert_eq!(again["bot_id"], "bot_docs-writer-2");
+
+    // The new Bot can create Bots too, but never more than it has.
+    let child = principal(Some("bot_docs-writer"), Some(PROJECT));
+    let err = refused(
+        &env,
+        &child,
+        "bot.create",
+        json!({ "name": "Grandchild", "max_concurrent_sessions": 3 }),
+    )
+    .await?;
+    assert!(err.contains("max_concurrent_sessions"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_coordinator_sees_every_bot_and_delegates_tasks() -> Result<()> {
+    let env = start().await?;
+    let main = edit_bot(&env, MAIN, |m| m.coordinator = true).await?;
+    let other = edit_bot(&env, OTHER, |_| {}).await?;
+    env.scheduler
+        .register_bot(None, BotId::new(MAIN), main.manifest.clone(), None);
+    env.scheduler
+        .register_bot(None, BotId::new(OTHER), other.manifest.clone(), None);
+    let busy = add_session(&env, OTHER, None, SessionKind::Task, SessionState::Thinking).await?;
+    add_output(&env, &busy, "OTHER_PROGRESS").await?;
+
+    // A Bot that is not the coordinator: its own scope only.
+    let plain = principal(Some(OTHER), None);
+    let list = ok(&env, &plain, "swarm.list_bots", json!({})).await?;
+    assert!(list["bots"][0].get("active_sessions").is_none(), "{list}");
+    let err = refused(&env, &plain, "session.list", json!({ "bot_id": MAIN })).await?;
+    assert!(err.contains("only the coordinator"), "{err}");
+    assert!(
+        call(
+            &env,
+            &plain,
+            "bot.delegate_task",
+            json!({ "bot_id": MAIN, "title": "t", "brief": "b" })
+        )
+        .await
+        .is_err(),
+        "the dispatcher refuses a non-coordinator"
+    );
+    // A principal that claims the role while the stored manifest does not have it.
+    let forged = McpSessionPrincipal {
+        coordinator: true,
+        ..principal(Some(OTHER), None)
+    };
+    let err = refused(
+        &env,
+        &forged,
+        "bot.delegate_task",
+        json!({ "bot_id": MAIN, "title": "t", "brief": "b" }),
+    )
+    .await?;
+    assert!(err.contains("only the coordinator"), "{err}");
+
+    // The coordinator: every Bot with its running sessions, and every session to read.
+    let chat = add_session(&env, MAIN, None, SessionKind::Chat, SessionState::Completed).await?;
+    let me = McpSessionPrincipal {
+        coordinator: true,
+        session_id: chat.clone(),
+        ..principal(Some(MAIN), None)
+    };
+    let list = ok(&env, &me, "swarm.list_bots", json!({})).await?;
+    let bots = list["bots"].as_array().cloned().unwrap_or_default();
+    assert_eq!(bots.len(), 4, "{list}");
+    let other_row = bots
+        .iter()
+        .find(|b| b["bot_id"] == OTHER)
+        .ok_or_else(|| anyhow!("no {OTHER}: {list}"))?;
+    assert_eq!(other_row["active_sessions"][0]["session_id"], json!(busy));
+    let sessions = ok(&env, &me, "session.list", json!({ "bot_id": OTHER })).await?;
+    assert_eq!(sessions["sessions"][0]["session_id"], json!(busy));
+    let got = ok(&env, &me, "session.get", json!({ "session_id": busy })).await?;
+    assert_eq!(got["output"], "OTHER_PROGRESS");
+    // Reading is not controlling: a session it did not start stays out of reach.
+    refused(&env, &me, "session.cancel", json!({ "session_id": busy })).await?;
+
+    // Delegation: only into a Project the Bot is attached to.
+    let err = refused(
+        &env,
+        &me,
+        "bot.delegate_task",
+        json!({ "bot_id": OTHER, "project_id": PROJECT, "title": "t", "brief": "b" }),
+    )
+    .await?;
+    assert!(err.contains("not attached"), "{err}");
+    let task = ok(
+        &env,
+        &me,
+        "bot.delegate_task",
+        json!({ "bot_id": OTHER, "title": "Check the docs", "brief": "Read the README." }),
+    )
+    .await?;
+    let task_id: SessionId = serde_json::from_value(task["task_session_id"].clone())?;
+    let rec = env
+        .db
+        .sessions()
+        .get_session(&task_id)
+        .await?
+        .ok_or_else(|| anyhow!("no task"))?;
+    assert_eq!(rec.bot_id, Some(BotId::new(OTHER)));
+    assert_eq!(rec.kind, SessionKind::Task);
+    assert_eq!(rec.origin_session_id.as_ref(), Some(&chat));
+    // A task it gave is under its control.
+    ok(
+        &env,
+        &me,
+        "session.cancel",
+        json!({ "session_id": task_id }),
+    )
+    .await?;
     Ok(())
 }

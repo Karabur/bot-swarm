@@ -2,7 +2,7 @@
 
 use crate::error::{PluginError, Result};
 use bs_mcp::{
-    is_forbidden_tool_name, CallToolResult, McpSessionPrincipal, McpToolDefinition,
+    is_reserved_tool_name, CallToolResult, McpSessionPrincipal, McpToolDefinition,
     CANONICAL_CORE_TOOL_NAMES,
 };
 use serde::{Deserialize, Serialize};
@@ -343,7 +343,7 @@ impl ExtensionRegistry {
         list_fn().await
     }
 
-    /// Registers a dynamic plugin agent tool, enforcing `FR-U2` (no `bot.spawn`/`bot.create`)
+    /// Registers a dynamic plugin agent tool, enforcing `FR-U2` (`bot.*` is Core's namespace)
     /// and preventing collisions with canonical Core MCP tools. A tool name that another
     /// plugin registered is refused ([`PluginError::DuplicateRegistration`]).
     pub fn register_tool(&self, spec: PluginAgentToolSpec) -> Result<()> {
@@ -351,7 +351,7 @@ impl ExtensionRegistry {
         if name.is_empty() {
             return Err(PluginError::ForbiddenToolName(spec.tool_name));
         }
-        if is_forbidden_tool_name(name) || name == "bot.spawn" || name == "bot.create" {
+        if is_reserved_tool_name(name) {
             return Err(PluginError::ForbiddenToolName(name.to_owned()));
         }
         if CANONICAL_CORE_TOOL_NAMES.contains(&name) {
@@ -382,7 +382,7 @@ impl ExtensionRegistry {
         guard
             .tools
             .values()
-            .filter(|t| !is_forbidden_tool_name(&t.tool_name))
+            .filter(|t| !is_reserved_tool_name(&t.tool_name))
             .map(PluginAgentToolSpec::to_mcp_definition)
             .collect()
     }
@@ -394,7 +394,7 @@ impl ExtensionRegistry {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<CallToolResult> {
-        if is_forbidden_tool_name(name) {
+        if is_reserved_tool_name(name) {
             return Err(PluginError::ForbiddenToolName(name.to_owned()));
         }
         let handler = {
@@ -493,7 +493,7 @@ impl ExtensionRegistry {
         for tool in &tools {
             let name = tool.tool_name.trim();
             if name.is_empty()
-                || is_forbidden_tool_name(name)
+                || is_reserved_tool_name(name)
                 || CANONICAL_CORE_TOOL_NAMES.contains(&name)
             {
                 return Err(PluginError::ForbiddenToolName(tool.tool_name.clone()));
@@ -555,7 +555,7 @@ impl ExtensionRegistry {
         guard
             .tools
             .values()
-            .filter(|t| !is_forbidden_tool_name(&t.tool_name) && include(&t.plugin_id))
+            .filter(|t| !is_reserved_tool_name(&t.tool_name) && include(&t.plugin_id))
             .map(PluginAgentToolSpec::to_mcp_definition)
             .collect()
     }
@@ -593,6 +593,7 @@ mod tests {
             session_kind: SessionKind::Chat,
             trigger_provenance: TriggerProvenance::UserInteractive,
             subagent_id: None,
+            coordinator: false,
         }
     }
 

@@ -63,6 +63,7 @@ fn bot_manifest(name: &str) -> BotManifest {
         cli_mode: None,
         model: None,
         effort: None,
+        coordinator: false,
     }
 }
 

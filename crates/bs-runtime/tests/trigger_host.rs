@@ -83,6 +83,7 @@ fn world_bot(node: &NodeId, state: BotState) -> WorldBot {
         activity: ActivityKind::Idle,
         paused: false,
         project_ids: Vec::new(),
+        coordinator: false,
     }
 }
 

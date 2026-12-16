@@ -311,6 +311,7 @@ mod tests {
             session_kind: SessionKind::Chat,
             trigger_provenance: TriggerProvenance::UserInteractive,
             subagent_id: None,
+            coordinator: false,
         };
         let mut req = TurnRequest::new(principal, "cli:agy", "/tmp/ws", "hello");
         req.skip_permission_prompts = skip_permission_prompts;

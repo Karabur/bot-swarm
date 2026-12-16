@@ -30,6 +30,7 @@
 pub mod access;
 pub mod boot_state;
 mod bot_secrets;
+pub mod bots;
 pub mod config;
 pub mod config_watch;
 pub mod executor;
@@ -57,6 +58,10 @@ mod turn_attachments;
 mod workflow_tools;
 pub mod workflows;
 
+pub use bots::{
+    bot_project_ids, create_bot_for, ensure_coordinator, BotCreateError, BotHost, CreateBotRequest,
+    CreatedBot,
+};
 pub use config::{default_search_path, find_executable, RuntimeConfig, DEFAULT_STANDALONE_HARNESS};
 pub use config_watch::{
     check_config_file, list_untrusted_config_files, ConfigFileTrust, ConfigTrustChange,

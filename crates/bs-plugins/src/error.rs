@@ -46,7 +46,7 @@ pub enum PluginError {
     #[error("TypeScript strip error: {0}")]
     TsStrip(String),
 
-    /// Registered tool name violates `FR-U2` or collides with a reserved Core MCP tool.
+    /// Registered tool name is in Core's `bot.*` namespace (`FR-U2`) or collides with a Core MCP tool.
     #[error("forbidden or conflicting plugin tool name `{0}`")]
     ForbiddenToolName(String),
 

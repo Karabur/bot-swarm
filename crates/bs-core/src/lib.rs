@@ -4,7 +4,9 @@
 //! (`T1.6`, `T3.1`–`T3.3`, `T4.1`–`T4.6`, `T5.5`).
 
 pub mod approval_gate;
+pub mod bot_creation;
 pub mod context;
+pub mod crewmate;
 pub mod error;
 pub mod group_chat;
 pub mod node_clock;
@@ -22,6 +24,14 @@ pub use approval_gate::{
     ApprovalGate, ApprovalResolution, ChangeSubmissionOutcome, PackageImportOutcome,
     ProposedFileChange, ReloadNotification, UserApprovalDecision, CHANGE_RESOLVED_SESSION_EVENT,
     DEFAULT_VERIFICATION_TIMEOUT_MS, RESERVED_BUNDLED_PREFIX,
+};
+pub use bot_creation::{
+    bot_slug, child_projects, derive_child_manifest, unique_bot_id, NewBotRequest,
+    MAX_BOTS_FOR_BOT_CREATE,
+};
+pub use crewmate::{
+    crewmate_manifest, CREWMATE_AGENTS_MD, CREWMATE_BOT_ID, CREWMATE_NAME, CREWMATE_ROLE,
+    CREWMATE_SOUL_MD,
 };
 pub use package_review::{
     FixedReviewer, PackageReview, PackageReviewRequest, PackageReviewer, PackageReviews,
