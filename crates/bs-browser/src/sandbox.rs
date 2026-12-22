@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use bs_sandbox::canonicalize_best_effort;
 
 use crate::error::{BrowserError, Result};
+use crate::netns_bridge::NETNS_PROXY_URL_PLACEHOLDER;
 use crate::runtime::{hardened_chromium_args, BrowserRuntime};
 
 /// Concrete outer command (`sandbox-exec` or `bwrap`) wrapping Chromium.
@@ -48,7 +49,10 @@ pub struct BrowserSandboxInput {
     pub proxy_port: u16,
     /// Proxy URL (`http://127.0.0.1:<port>`).
     pub proxy_url: String,
-    /// Explicit core + user deny list (always placed last on macOS, never bound on Linux).
+    /// Unix Domain Socket path for Core's [`crate::proxy::BrowserEgressProxy`] (used by Linux
+    /// `bwrap --unshare-all` so Chromium runs in a fully isolated network namespace).
+    pub proxy_uds_path: Option<PathBuf>,
+    /// Explicit core + user deny list (always placed last on macOS, verified non-overlapping on Linux).
     pub denied_paths: Vec<PathBuf>,
 }
 
@@ -414,17 +418,173 @@ fn build_macos_seatbelt_command(input: &BrowserSandboxInput) -> Result<BrowserSa
     })
 }
 
-/// Fail-closed on Linux: `bwrap` without `--unshare-net` shares the host network namespace and
-/// would allow Chromium (running with `--no-sandbox`) to bypass `BrowserEgressProxy` and reach
-/// localhost, RFC 1918, cloud metadata, and abstract Unix sockets—strictly weaker than the Bot's
-/// own sandbox. Refuse to launch until a netns-isolated UDS/slirp proxy bridge is in place.
+/// Generates the Linux `bwrap --unshare-all` argument vector (compiled on all platforms for
+/// deterministic security testing).
+///
+/// Key guarantees:
+/// - `--unshare-all` isolates user, pid, ipc, uts, cgroup, AND **network** (`--unshare-net`),
+///   preventing any direct internet, host loopback, RFC 1918, cloud metadata, or abstract Unix
+///   socket access even with `--no-sandbox`.
+/// - Does NOT bind `/etc/resolv.conf` (DNS happens strictly in Core's `BrowserEgressProxy`).
+/// - Mounts managed Chromium `policies.json` read-only at `/etc/chromium/policies/managed/` and
+///   `/etc/opt/chrome/policies/managed/`.
+/// - Mounts ONLY the single `bridge_exe` binary (never its parent dir) and ONLY the single
+///   `proxy_uds_path` socket inside `/run/bs-proxy/egress.sock`, running
+///   `internal-browser-bridge --uds /run/bs-proxy/egress.sock -- <chrome> <args>`.
+pub fn generate_linux_bwrap_args(
+    input: &BrowserSandboxInput,
+    bridge_exe: &Path,
+) -> Result<(Vec<String>, PathBuf)> {
+    validate_paths_against_denies(input)?;
+    let uds_path = input.proxy_uds_path.as_ref().ok_or_else(|| {
+        BrowserError::Sandbox(
+            "Linux bwrap --unshare-all requires `proxy_uds_path` for isolated egress bridging"
+                .to_owned(),
+        )
+    })?;
+    let active_dir = canonicalize_best_effort(&input.active_dir);
+    let user_data_dir = canonicalize_best_effort(&input.user_data_dir);
+    let tmp_dir = canonicalize_best_effort(&input.tmp_dir);
+    let uploads_dir = canonicalize_best_effort(&input.uploads_dir);
+    let downloads_dir = canonicalize_best_effort(&input.downloads_dir);
+    let runtime_root = canonicalize_best_effort(&input.runtime.readable_root);
+    let bridge_canon = canonicalize_best_effort(bridge_exe);
+    let uds_canon = canonicalize_best_effort(uds_path);
+    let crashes = tmp_dir.join("crashes");
+    let _ = std::fs::create_dir_all(&crashes);
+
+    const IN_SANDBOX_BRIDGE: &str = "/usr/local/bin/bs-browser-bridge";
+    const IN_SANDBOX_UDS: &str = "/run/bs-proxy/egress.sock";
+
+    let mut args = vec![
+        "--unshare-all".to_owned(),
+        "--die-with-parent".to_owned(),
+        "--new-session".to_owned(),
+        "--proc".to_owned(),
+        "/proc".to_owned(),
+        "--dev".to_owned(),
+        "/dev".to_owned(),
+        "--tmpfs".to_owned(),
+        "/tmp".to_owned(),
+        "--tmpfs".to_owned(),
+        "/dev/shm".to_owned(),
+        "--tmpfs".to_owned(),
+        "/home/bot".to_owned(),
+        "--tmpfs".to_owned(),
+        "/run/bs-proxy".to_owned(),
+    ];
+
+    for ro in ["/usr", "/lib", "/lib64", "/bin", "/etc/ssl", "/etc/fonts"] {
+        if Path::new(ro).exists() {
+            args.extend(["--ro-bind".to_owned(), ro.to_owned(), ro.to_owned()]);
+        }
+    }
+
+    // Mount managed Chromium policies read-only where Chromium actually reads them on Linux.
+    let policies_file = active_dir.join("policies.json");
+    if policies_file.is_file() {
+        let p_str = policies_file.to_string_lossy().into_owned();
+        args.extend([
+            "--dir".to_owned(),
+            "/etc/chromium/policies/managed".to_owned(),
+            "--ro-bind".to_owned(),
+            p_str.clone(),
+            "/etc/chromium/policies/managed/bot-swarm.json".to_owned(),
+            "--dir".to_owned(),
+            "/etc/opt/chrome/policies/managed".to_owned(),
+            "--ro-bind".to_owned(),
+            p_str,
+            "/etc/opt/chrome/policies/managed/bot-swarm.json".to_owned(),
+        ]);
+    }
+
+    // Read-only: managed browser runtime, uploads staging, and ONLY the bridge binary itself.
+    let rt_str = runtime_root.to_string_lossy().into_owned();
+    args.extend(["--ro-bind".to_owned(), rt_str.clone(), rt_str]);
+    let up_str = uploads_dir.to_string_lossy().into_owned();
+    args.extend(["--ro-bind".to_owned(), up_str.clone(), up_str]);
+    args.extend([
+        "--ro-bind".to_owned(),
+        bridge_canon.to_string_lossy().into_owned(),
+        IN_SANDBOX_BRIDGE.to_owned(),
+    ]);
+
+    // Read-write: ONLY this profile's active user-data, tmp, downloads, and Core's proxy UDS.
+    for rw in [&user_data_dir, &tmp_dir, &downloads_dir] {
+        let s = rw.to_string_lossy().into_owned();
+        args.extend(["--bind".to_owned(), s.clone(), s]);
+    }
+    args.extend([
+        "--bind".to_owned(),
+        uds_canon.to_string_lossy().into_owned(),
+        IN_SANDBOX_UDS.to_owned(),
+    ]);
+
+    args.extend([
+        "--".to_owned(),
+        IN_SANDBOX_BRIDGE.to_owned(),
+        "internal-browser-bridge".to_owned(),
+        "--uds".to_owned(),
+        IN_SANDBOX_UDS.to_owned(),
+        "--".to_owned(),
+        input.runtime.executable.to_string_lossy().into_owned(),
+    ]);
+    args.extend(hardened_chromium_args(
+        &user_data_dir,
+        NETNS_PROXY_URL_PLACEHOLDER,
+        &crashes,
+        input.runtime.is_headless_shell,
+        true,
+    ));
+
+    Ok((args, tmp_dir))
+}
+
 #[cfg(target_os = "linux")]
-fn build_linux_bwrap_command(_input: &BrowserSandboxInput) -> Result<BrowserSandboxCommand> {
-    Err(BrowserError::Sandbox(
-        "Linux browser sandbox refuses to launch without `--unshare-net` proxy bridging \
-         (sharing the host network namespace would bypass BrowserEgressProxy and SSRF guards)"
-            .to_owned(),
-    ))
+fn build_linux_bwrap_command(input: &BrowserSandboxInput) -> Result<BrowserSandboxCommand> {
+    let bwrap = find_binary("bwrap").ok_or_else(|| {
+        BrowserError::Sandbox(
+            "bubblewrap (`bwrap`) not found on PATH; refusing to run browser unsandboxed"
+                .to_owned(),
+        )
+    })?;
+    let bridge_exe = std::env::current_exe().map_err(|e| {
+        BrowserError::Sandbox(format!(
+            "cannot resolve current executable for Linux netns proxy bridge: {e}"
+        ))
+    })?;
+    let (args, tmp_dir) = generate_linux_bwrap_args(input, &bridge_exe)?;
+    let env = vec![
+        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ("HOME".to_owned(), "/home/bot".to_owned()),
+        ("TMPDIR".to_owned(), tmp_dir.to_string_lossy().into_owned()),
+        ("LANG".to_owned(), "en_US.UTF-8".to_owned()),
+    ];
+    Ok(BrowserSandboxCommand {
+        executable: bwrap,
+        args,
+        cwd: tmp_dir,
+        env,
+        generated_sbpl: None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn find_binary(name: &str) -> Option<PathBuf> {
+    for dir in ["/usr/bin", "/bin", "/usr/local/bin"] {
+        let cand = Path::new(dir).join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -476,4 +636,88 @@ fn escape_sbpl_regex_literal(raw: &str) -> Result<String> {
         out.push(ch);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn sample_input(tmp: &TempDir) -> BrowserSandboxInput {
+        let rt_dir = tmp.path().join("runtimes/hs-159");
+        let active = tmp.path().join("active/prof_bot_a");
+        std::fs::create_dir_all(&rt_dir).expect("rt dir");
+        std::fs::create_dir_all(active.join("user-data")).expect("udir");
+        std::fs::create_dir_all(active.join("tmp")).expect("tmp");
+        std::fs::create_dir_all(active.join("uploads")).expect("up");
+        std::fs::create_dir_all(active.join("downloads")).expect("dl");
+        std::fs::write(active.join("policies.json"), b"{}").expect("policies");
+        let exe = rt_dir.join("chrome-headless-shell");
+        std::fs::write(&exe, b"bin").expect("exe");
+        BrowserSandboxInput {
+            runtime: BrowserRuntime {
+                executable: exe,
+                readable_root: rt_dir,
+                source: "managed".to_owned(),
+                version: Some("159.0.0.0".to_owned()),
+                is_headless_shell: true,
+            },
+            active_dir: active.clone(),
+            user_data_dir: active.join("user-data"),
+            tmp_dir: active.join("tmp"),
+            uploads_dir: active.join("uploads"),
+            downloads_dir: active.join("downloads"),
+            proxy_port: 43210,
+            proxy_url: "http://127.0.0.1:43210".to_owned(),
+            proxy_uds_path: Some(active.join("proxy.sock")),
+            denied_paths: vec![tmp.path().join("denied")],
+        }
+    }
+
+    #[test]
+    fn linux_bwrap_uses_unshare_all_netns_bridge_managed_policies_and_no_resolv_conf() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let input = sample_input(&tmp);
+        let bridge = tmp.path().join("bot-swarm-daemon");
+        std::fs::write(&bridge, b"elf")?;
+
+        let (args, _tmp_dir) = generate_linux_bwrap_args(&input, &bridge)?;
+
+        assert!(args.contains(&"--unshare-all".to_owned()));
+        assert!(args.contains(&"--die-with-parent".to_owned()));
+        assert!(args.contains(&"--new-session".to_owned()));
+        // Must NEVER expose host DNS config into the isolated netns.
+        assert!(!args.iter().any(|a| a.contains("resolv.conf")));
+        // Managed Chromium policies mounted where Chromium reads them on Linux.
+        assert!(args.contains(&"/etc/chromium/policies/managed/bot-swarm.json".to_owned()));
+        assert!(args.contains(&"/etc/opt/chrome/policies/managed/bot-swarm.json".to_owned()));
+        // Proxy UDS socket + internal-browser-bridge + placeholder wired cleanly.
+        assert!(args.contains(&"/run/bs-proxy/egress.sock".to_owned()));
+        assert!(args.contains(&"internal-browser-bridge".to_owned()));
+        assert!(args.iter().any(|a| a == &format!("--proxy-server={NETNS_PROXY_URL_PLACEHOLDER}")));
+        Ok(())
+    }
+
+    #[test]
+    fn linux_bwrap_rejects_missing_uds_denied_overlap_and_broad_runtime_root() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let bridge = tmp.path().join("bot-swarm-daemon");
+        std::fs::write(&bridge, b"elf")?;
+
+        // 1. Missing proxy_uds_path -> fail closed.
+        let mut no_uds = sample_input(&tmp);
+        no_uds.proxy_uds_path = None;
+        assert!(generate_linux_bwrap_args(&no_uds, &bridge).is_err());
+
+        // 2. Denied path overlapping writable dir -> fail closed.
+        let mut overlap = sample_input(&tmp);
+        overlap.denied_paths.push(overlap.downloads_dir.clone());
+        assert!(generate_linux_bwrap_args(&overlap, &bridge).is_err());
+
+        // 3. Broad runtime root (`/tmp` or `$HOME`) -> fail closed.
+        let mut broad = sample_input(&tmp);
+        broad.runtime.readable_root = PathBuf::from("/tmp");
+        assert!(generate_linux_bwrap_args(&broad, &bridge).is_err());
+        Ok(())
+    }
 }

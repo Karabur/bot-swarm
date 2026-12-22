@@ -16,6 +16,13 @@ fn main() -> anyhow::Result<()> {
             bs_vault::run_askpass_client_from_env(&mut lock)?;
             Ok(())
         }
+        Some("internal-browser-bridge") => {
+            let code = bs_browser::run_browser_proxy_bridge_from_args(args)?;
+            if code != std::process::ExitCode::SUCCESS {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         _ => {
             // Keep logs on disk too: an app started with `open` has no terminal (OPS-PANIC).
             let log_dir = bs_storage::AppPaths::default_home()

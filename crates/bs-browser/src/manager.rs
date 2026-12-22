@@ -39,7 +39,7 @@ use crate::cdp_pipe::CdpPipeClient;
 use crate::envelope::{create_private_dir, create_private_dir_tree, ProfileEnvelope};
 use crate::error::{BrowserError, Result};
 use crate::proxy::{validate_navigation_url, BrowserEgressProxy, BrowserProxyConfig};
-use crate::runtime::BrowserRuntime;
+use crate::runtime::{managed_chromium_policy_json, BrowserRuntime};
 use crate::sandbox::{build_browser_sandbox_command, BrowserSandboxInput};
 
 /// Maximum single file size copied into the browser upload staging area (25 MiB).
@@ -345,6 +345,11 @@ impl BrowserManager {
         for dir in [&active_dir, &user_data_dir, &tmp_dir, &uploads_dir, &downloads_dir] {
             create_private_dir_tree(&self.browsers_root, dir)?;
         }
+        // Write hardened managed Chromium policy JSON (read-only bound on Linux into
+        // `/etc/chromium/policies/managed/bot-swarm.json` and `/etc/opt/chrome/policies/managed/`).
+        let policy_bytes = serde_json::to_vec_pretty(&managed_chromium_policy_json())
+            .map_err(|e| BrowserError::Sandbox(format!("policy JSON encode failed: {e}")))?;
+        fs::write(active_dir.join("policies.json"), policy_bytes)?;
 
         // Unseal persistent profile state into active_dir/user-data (skipped for Ephemeral).
         if cfg.profile_scope != BrowserProfileScope::Ephemeral {
@@ -357,12 +362,30 @@ impl BrowserManager {
                 .map_err(|e| BrowserError::Envelope(format!("unseal join error: {e}")))??;
         }
 
-        let proxy = BrowserEgressProxy::start(BrowserProxyConfig {
-            policy: cfg.network_policy,
-            granted_local_endpoints: caller.granted_local_endpoints.clone(),
-            allowlist: caller.egress_allowlist.clone(),
-            authorizer: None,
-        })
+        // Bind a Unix Domain Socket alongside TCP loopback for Linux `bwrap --unshare-all`
+        // (short path under `/tmp` on Linux if `active_dir` exceeds 103-byte `sockaddr_un` limit).
+        let proxy_uds_target = if cfg!(target_os = "linux") {
+            let candidate = active_dir.join("proxy.sock");
+            if candidate.as_os_str().len() <= 96 {
+                Some(candidate)
+            } else {
+                Some(std::env::temp_dir().join(format!(
+                    "bs-bproxy-{}.sock",
+                    ulid::Ulid::new().to_string().to_lowercase()
+                )))
+            }
+        } else {
+            None
+        };
+        let proxy = BrowserEgressProxy::start_with_uds(
+            BrowserProxyConfig {
+                policy: cfg.network_policy,
+                granted_local_endpoints: caller.granted_local_endpoints.clone(),
+                allowlist: caller.egress_allowlist.clone(),
+                authorizer: None,
+            },
+            proxy_uds_target.as_deref(),
+        )
         .await?;
 
         let sandbox_cmd = build_browser_sandbox_command(&BrowserSandboxInput {
@@ -374,6 +397,7 @@ impl BrowserManager {
             downloads_dir: downloads_dir.clone(),
             proxy_port: proxy.port(),
             proxy_url: proxy.proxy_url(),
+            proxy_uds_path: proxy.uds_path().map(Path::to_path_buf),
             denied_paths: caller.denied_paths.clone(),
         })?;
 

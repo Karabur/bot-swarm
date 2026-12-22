@@ -119,6 +119,11 @@ pub enum HeadlessCommand {
     InternalMcpStdio,
     /// Internal SUDO_ASKPASS client helper querying the ephemeral Core askpass socket.
     InternalAskpass,
+    /// Internal in-namespace loopback-to-UDS proxy bridge run inside Linux `bwrap --unshare-all`.
+    InternalBrowserBridge {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 /// `bot-swarm-daemon provider …` subcommands.
@@ -634,6 +639,14 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
             let mut stdout = std::io::stdout();
             bs_vault::run_askpass_client_from_env(&mut stdout)
                 .map_err(|e| anyhow::anyhow!("internal-askpass failed: {e}"))?;
+            Ok(())
+        }
+        HeadlessCommand::InternalBrowserBridge { args } => {
+            let code = bs_browser::run_browser_proxy_bridge_from_args(args)
+                .map_err(|e| anyhow::anyhow!("internal-browser-bridge failed: {e}"))?;
+            if code != std::process::ExitCode::SUCCESS {
+                std::process::exit(1);
+            }
             Ok(())
         }
     }

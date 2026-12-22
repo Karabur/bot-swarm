@@ -158,7 +158,7 @@
       <div class="card pad">
         <div id="secrets-list"></div>
         <div class="item-row">
-          <div class="name">Add Login Secret</div>
+          <div class="name" id="sec-form-title">Add Login Secret</div>
           <div class="grid">
             <div class="field">
               <label for="sec-provider">Provider</label>
@@ -207,6 +207,7 @@
           </div>
           <div class="row">
             <button id="btn-add-secret" class="primary">Save Login</button>
+            <button id="btn-cancel-edit" hidden>Cancel Edit</button>
             <span id="sec-status" class="status"></span>
           </div>
         </div>
@@ -227,6 +228,21 @@
     const invoke = window.__TAURI__?.core?.invoke;
     const statusEl = document.getElementById("status");
     let currentView = null;
+    let editingSecretId = null;
+
+    function resetSecretForm() {
+      editingSecretId = null;
+      document.getElementById("sec-form-title").textContent = "Add Login Secret";
+      document.getElementById("sec-provider").disabled = false;
+      document.getElementById("sec-label").value = "";
+      document.getElementById("sec-origin").value = "";
+      document.getElementById("sec-user").value = "";
+      document.getElementById("sec-pass").value = "";
+      document.getElementById("sec-pass").placeholder = "••••••••••••";
+      document.getElementById("sec-totp").value = "";
+      document.getElementById("btn-add-secret").textContent = "Save Login";
+      document.getElementById("btn-cancel-edit").hidden = true;
+    }
 
     function el(tag, text, className) {
       const n = document.createElement(tag);
@@ -407,6 +423,31 @@
           acts.appendChild(revBtn);
           acts.appendChild(hideBtn);
 
+          if (s.kind === "login") {
+            const editBtn = el("button", "Edit");
+            editBtn.addEventListener("click", () => {
+              editingSecretId = s.secret_id;
+              document.getElementById("sec-form-title").textContent = "Edit Login: " + s.label;
+              document.getElementById("sec-provider").value = s.provider_id;
+              document.getElementById("sec-provider").disabled = true;
+              document.getElementById("sec-label").value = s.label || "";
+              document.getElementById("sec-origin").value = (s.allowed_origins || []).join(", ");
+              document.getElementById("sec-user").value = s.username_hint || "";
+              document.getElementById("sec-pass").value = "";
+              document.getElementById("sec-pass").placeholder = "Leave blank to keep existing password";
+              document.getElementById("sec-totp").value = "";
+              document.getElementById("sec-scope").value = s.scope || "global";
+              updateScopeTargets();
+              if (s.scope === "bot" && s.bot_id) document.getElementById("sec-target").value = s.bot_id;
+              if (s.scope === "project" && s.project_id) document.getElementById("sec-target").value = s.project_id;
+              document.getElementById("sec-access").value = s.bot_access || "use_only";
+              document.getElementById("btn-add-secret").textContent = "Update Login";
+              document.getElementById("btn-cancel-edit").hidden = false;
+              document.getElementById("sec-label").focus();
+            });
+            acts.appendChild(editBtn);
+          }
+
           const delBtn = el("button", "Delete");
           delBtn.addEventListener("click", async () => {
             delBtn.disabled = true;
@@ -519,11 +560,15 @@
       }
     });
 
+    document.getElementById("btn-cancel-edit").addEventListener("click", () => {
+      resetSecretForm();
+    });
+
     document.getElementById("btn-add-secret").addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       const st = document.getElementById("sec-status");
       btn.disabled = true;
-      setStatus(st, "Saving login…");
+      setStatus(st, editingSecretId ? "Updating login…" : "Saving login…");
       try {
         const scope = document.getElementById("sec-scope").value;
         const target = document.getElementById("sec-target").value;
@@ -531,13 +576,14 @@
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean);
+        const rawPw = document.getElementById("sec-pass").value;
         await invoke("browser_secret_upsert", {
-          secret_id: null,
+          secret_id: editingSecretId,
           provider_id: document.getElementById("sec-provider").value || "builtin",
           label: document.getElementById("sec-label").value,
           allowed_origins: origins,
           username: document.getElementById("sec-user").value,
-          password: document.getElementById("sec-pass").value,
+          password: rawPw ? rawPw : null,
           totp_secret: document.getElementById("sec-totp").value || null,
           notes: null,
           scope,
@@ -546,11 +592,7 @@
           bot_access: document.getElementById("sec-access").value,
           require_per_use_approval: false,
         });
-        document.getElementById("sec-label").value = "";
-        document.getElementById("sec-origin").value = "";
-        document.getElementById("sec-user").value = "";
-        document.getElementById("sec-pass").value = "";
-        document.getElementById("sec-totp").value = "";
+        resetSecretForm();
         setStatus(st, "Saved.");
         await load();
       } catch (err) {

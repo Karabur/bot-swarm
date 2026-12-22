@@ -1522,18 +1522,32 @@ impl BrowserSecretProvider for OnePasswordProvider {
                     None,
                 )
                 .await?;
-            let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            #[derive(Deserialize, Zeroize)]
+            struct OpItemField {
+                #[serde(default)]
+                purpose: String,
+                #[serde(rename = "type", default)]
+                field_type: String,
+                #[serde(default)]
+                value: String,
+            }
+            #[derive(Deserialize, Zeroize)]
+            struct OpItemGet {
+                #[serde(default)]
+                category: String,
+                #[serde(default)]
+                fields: Vec<OpItemField>,
+            }
+
+            let val: Zeroizing<OpItemGet> = Zeroizing::new(serde_json::from_str(&raw).map_err(|e| {
                 VaultError::Backend(format!("invalid JSON from `op item get`: {e}"))
-            })?;
-            let category = val
-                .get("category")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            if !category.eq_ignore_ascii_case("LOGIN") {
+            })?);
+            if !val.category.eq_ignore_ascii_case("LOGIN") {
                 return Err(VaultError::SinkNotAllowed {
                     secret_name: item_id.to_owned(),
                     sink: format!(
-                        "1Password item `{item_id}` has category `{category}`; only LOGIN items may be fetched"
+                        "1Password item `{item_id}` has category `{}`; only LOGIN items may be fetched",
+                        val.category
                     ),
                 });
             }
@@ -1541,20 +1555,15 @@ impl BrowserSecretProvider for OnePasswordProvider {
             let mut password = String::new();
             let mut totp_secret = None;
             let mut notes = None;
-            if let Some(fields) = val.get("fields").and_then(|v| v.as_array()) {
-                for f in fields {
-                    let purpose = f.get("purpose").and_then(|v| v.as_str()).unwrap_or("");
-                    let ftype = f.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    let value = f.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                    if purpose == "USERNAME" {
-                        username = value.to_owned();
-                    } else if purpose == "PASSWORD" {
-                        password = value.to_owned();
-                    } else if purpose == "NOTES" && !value.is_empty() {
-                        notes = Some(value.to_owned());
-                    } else if ftype.eq_ignore_ascii_case("OTP") && !value.is_empty() {
-                        totp_secret = Some(value.to_owned());
-                    }
+            for f in &val.fields {
+                if f.purpose == "USERNAME" {
+                    username = f.value.clone();
+                } else if f.purpose == "PASSWORD" {
+                    password = f.value.clone();
+                } else if f.purpose == "NOTES" && !f.value.is_empty() {
+                    notes = Some(f.value.clone());
+                } else if f.field_type.eq_ignore_ascii_case("OTP") && !f.value.is_empty() {
+                    totp_secret = Some(f.value.clone());
                 }
             }
             Ok(Zeroizing::new(BrowserSecretPayload::Login {

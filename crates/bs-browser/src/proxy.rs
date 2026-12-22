@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{watch, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
@@ -157,18 +158,30 @@ struct ProxyShared {
     shutdown_rx: watch::Receiver<bool>,
 }
 
-/// Running loopback egress proxy owned by a sandboxed browser instance.
-/// Dropping the handle cancels the listener and every active tunnel/connection cleanly.
+/// Running loopback (and optional Unix Domain Socket) egress proxy owned by a sandboxed browser.
+/// Dropping the handle cancels listeners, every active tunnel/connection, and removes any UDS file.
 pub struct BrowserEgressProxy {
     port: u16,
+    uds_path: Option<PathBuf>,
     shared: Arc<ProxyShared>,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
+    uds_task: Option<JoinHandle<()>>,
 }
 
 impl BrowserEgressProxy {
     /// Starts the proxy on `127.0.0.1:0` and returns the bound handle.
     pub async fn start(config: BrowserProxyConfig) -> Result<Self> {
+        Self::start_with_uds(config, None).await
+    }
+
+    /// Starts the proxy on `127.0.0.1:0` and optionally also binds a `0o600` Unix Domain Socket
+    /// at `uds_path` (used by Linux `bwrap --unshare-all` via `netns_bridge` so the browser runs
+    /// in a completely isolated network namespace).
+    pub async fn start_with_uds(
+        config: BrowserProxyConfig,
+        uds_path: Option<&Path>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -182,8 +195,10 @@ impl BrowserEgressProxy {
             shutdown_rx: shutdown_rx.clone(),
         });
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+
         let loop_shared = Arc::clone(&shared);
-        let mut loop_shutdown = shutdown_rx;
+        let loop_sem = Arc::clone(&sem);
+        let mut loop_shutdown = shutdown_rx.clone();
         let task = tokio::spawn(async move {
             loop {
                 let accept = tokio::select! {
@@ -193,7 +208,7 @@ impl BrowserEgressProxy {
                 let Ok((stream, _)) = accept else {
                     break;
                 };
-                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                let Ok(permit) = Arc::clone(&loop_sem).try_acquire_owned() else {
                     drop(stream);
                     continue;
                 };
@@ -219,11 +234,67 @@ impl BrowserEgressProxy {
                 });
             }
         });
+
+        let (uds_path_owned, uds_task) = if let Some(path) = uds_path {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+            let uds_listener = UnixListener::bind(path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            let uds_shared = Arc::clone(&shared);
+            let uds_sem = Arc::clone(&sem);
+            let mut uds_shutdown = shutdown_rx;
+            let handle = tokio::spawn(async move {
+                loop {
+                    let accept = tokio::select! {
+                        _ = uds_shutdown.changed() => break,
+                        res = uds_listener.accept() => res,
+                    };
+                    let Ok((stream, _)) = accept else {
+                        break;
+                    };
+                    let Ok(permit) = Arc::clone(&uds_sem).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let shared = Arc::clone(&uds_shared);
+                    let mut conn_shutdown = uds_shared.shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req| {
+                            let shared = Arc::clone(&shared);
+                            async move {
+                                Ok::<_, std::convert::Infallible>(handle_req(shared, req).await)
+                            }
+                        });
+                        let conn = hyper::server::conn::http1::Builder::new()
+                            .preserve_header_case(true)
+                            .serve_connection(io, svc)
+                            .with_upgrades();
+                        tokio::select! {
+                            _ = conn_shutdown.changed() => {}
+                            _ = conn => {}
+                        }
+                    });
+                }
+            });
+            (Some(path.to_path_buf()), Some(handle))
+        } else {
+            (None, None)
+        };
+
         Ok(Self {
             port,
+            uds_path: uds_path_owned,
             shared,
             shutdown_tx,
             task,
+            uds_task,
         })
     }
 
@@ -242,6 +313,11 @@ impl BrowserEgressProxy {
         self.port
     }
 
+    /// Bound Unix Domain Socket path (when started with [`Self::start_with_uds`]).
+    pub fn uds_path(&self) -> Option<&Path> {
+        self.uds_path.as_deref()
+    }
+
     /// `--proxy-server` URL passed to Chromium.
     pub fn proxy_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
@@ -252,6 +328,12 @@ impl Drop for BrowserEgressProxy {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         self.task.abort();
+        if let Some(t) = self.uds_task.take() {
+            t.abort();
+        }
+        if let Some(p) = &self.uds_path {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -708,6 +790,72 @@ mod tests {
         };
         let ok = authorize_and_resolve(&shared_allowed, "127.0.0.1", local_port).await;
         assert!(ok.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uds_proxy_with_loopback_bridge_enforces_ssrf_and_forwards_granted_http() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Start a local test HTTP server.
+        let target_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let target_port = target_srv.local_addr()?.port();
+        let srv_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = target_srv.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nBRIDGED")
+                        .await;
+                }
+            }
+        });
+
+        let tmp = tempfile::TempDir::new()?;
+        let uds_path = tmp.path().join("egress.sock");
+
+        // Start proxy over UDS with NO local grants first -> must reject 127.0.0.1 with 403.
+        let proxy = BrowserEgressProxy::start_with_uds(BrowserProxyConfig::default(), Some(&uds_path)).await?;
+        let relay = crate::netns_bridge::LoopbackToUdsRelay::start(&uds_path)?;
+
+        let mut c1 = TcpStream::connect(("127.0.0.1", relay.port())).await?;
+        c1.write_all(
+            format!("GET http://127.0.0.1:{target_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+        let mut resp1 = String::new();
+        c1.read_to_string(&mut resp1).await?;
+        assert!(resp1.starts_with("HTTP/1.1 403"), "expected 403 via UDS bridge, got: {resp1}");
+
+        // Dynamically grant `127.0.0.1:<target_port>` -> now must return 200 BRIDGED!
+        let mut granted = BTreeSet::new();
+        granted.insert(format!("127.0.0.1:{target_port}"));
+        proxy
+            .update_policy(BrowserProxyConfig {
+                policy: BrowserNetworkPolicy::OpenPublic,
+                granted_local_endpoints: granted,
+                allowlist: Vec::new(),
+                authorizer: None,
+            })
+            .await;
+
+        let mut c2 = TcpStream::connect(("127.0.0.1", relay.port())).await?;
+        c2.write_all(
+            format!("GET http://127.0.0.1:{target_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+        let mut resp2 = String::new();
+        c2.read_to_string(&mut resp2).await?;
+        assert!(resp2.starts_with("HTTP/1.1 200"), "expected 200 via UDS bridge, got: {resp2}");
+        assert!(resp2.ends_with("BRIDGED"), "unexpected body: {resp2}");
+
+        relay.stop();
+        drop(proxy);
+        srv_task.abort();
+        assert!(!uds_path.exists(), "Drop must remove UDS socket file");
         Ok(())
     }
 }

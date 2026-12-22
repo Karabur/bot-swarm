@@ -753,4 +753,114 @@ net = ["api.example.com"]
         serve.await??;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn browser_admin_requests_manage_providers_secrets_and_profiles_live() -> Result<()> {
+        use crate::admin::AdminSecret;
+        let tmp = TempDir::new()?;
+        let runtime = HeadlessNodeRuntime::boot_with_systemd_cred_dir(tmp.path(), None).await?;
+        runtime
+            .vault()
+            .initialize_with_passphrase("browser-admin-test-passphrase")?;
+        assert!(runtime.browser().is_some());
+        assert!(runtime.browser_secret_providers().is_some());
+
+        // Builtin provider cannot be disconnected.
+        match dispatch_admin_request(
+            AdminRequest::BrowserProviderDisconnect {
+                provider_id: bs_vault::BUILTIN_BROWSER_PROVIDER_ID.to_owned(),
+            },
+            &runtime,
+        )
+        .await
+        {
+            AdminResponse::Error { message } => {
+                assert!(message.contains("cannot be disconnected"), "{message}");
+            }
+            other => anyhow::bail!("expected error disconnecting builtin, got {other:?}"),
+        }
+
+        // Invalid 1Password token prefix is rejected before vault writes.
+        match dispatch_admin_request(
+            AdminRequest::BrowserProviderConnect1password {
+                vault_name: "Bot Swarm".to_owned(),
+                read_only: false,
+                token: AdminSecret("not_a_service_account_token".to_owned()),
+            },
+            &runtime,
+        )
+        .await
+        {
+            AdminResponse::Error { message } => {
+                assert!(message.contains("ops_"), "{message}");
+            }
+            other => anyhow::bail!("expected error for bad token, got {other:?}"),
+        }
+
+        // Deleting a stored native browser secret removes BOTH the SQLite policy and vault payload.
+        let builtin = runtime
+            .browser_secret_providers()
+            .and_then(|r| r.get(bs_vault::BUILTIN_BROWSER_PROVIDER_ID))
+            .ok_or_else(|| anyhow::anyhow!("missing builtin provider"))?;
+        let meta = builtin
+            .upsert_item(bs_vault::BrowserSecretDraft {
+                external_item_id: None,
+                label: "Headless Login".to_owned(),
+                allowed_origins: vec!["https://app.example.com".to_owned()],
+                payload: zeroize::Zeroizing::new(bs_vault::BrowserSecretPayload::Login {
+                    username: "bot@example.com".to_owned(),
+                    password: "StrongTestPassword!99".to_owned(),
+                    totp_secret: None,
+                    notes: None,
+                }),
+            })
+            .await?;
+        runtime
+            .db()
+            .browser()
+            .upsert_secret_policy(
+                bs_storage::BrowserSecretPolicyRecord {
+                    secret_id: "bsec_headless_1".to_owned(),
+                    provider_id: bs_vault::BUILTIN_BROWSER_PROVIDER_ID.to_owned(),
+                    external_item_id: meta.external_item_id.clone(),
+                    kind: bs_vault::BrowserSecretKind::Login.as_str().to_owned(),
+                    label: meta.label,
+                    allowed_origins: meta.allowed_origins,
+                    username_hint: meta.username_hint,
+                    has_totp: false,
+                    scope: "global".to_owned(),
+                    bot_id: None,
+                    project_id: None,
+                    bot_access: bs_storage::BOT_ACCESS_USE_ONLY.to_owned(),
+                    require_per_use_approval: false,
+                    expires_at_ms: None,
+                    last_used_at_ms: None,
+                    last_used_by_bot: None,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                },
+                "test",
+            )
+            .await?;
+
+        match dispatch_admin_request(
+            AdminRequest::BrowserSecretDelete {
+                secret_id: "bsec_headless_1".to_owned(),
+            },
+            &runtime,
+        )
+        .await
+        {
+            AdminResponse::BrowserOk { .. } => {}
+            other => anyhow::bail!("expected BrowserOk deleting secret, got {other:?}"),
+        }
+        assert!(builtin.fetch_payload(&meta.external_item_id).await.is_err());
+        assert!(runtime
+            .db()
+            .browser()
+            .get_secret_policy("bsec_headless_1")
+            .await?
+            .is_none());
+        Ok(())
+    }
 }
