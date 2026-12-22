@@ -131,8 +131,8 @@ debug = false
 
 [profile.release]
 # Size first: the macOS package script fails above 25 MB (apps/bs-desktop/scripts/package-macos.sh).
-# Fat LTO with opt-level "s" builds about 23.4 MB; thin LTO with opt-level 3 built 33 MB.
-opt-level = "s"
+# Fat LTO with opt-level "z" keeps the full desktop binary (including bs-browser) comfortably under 25 MB.
+opt-level = "z"
 lto = "fat"
 strip = "symbols"
 codegen-units = 1
