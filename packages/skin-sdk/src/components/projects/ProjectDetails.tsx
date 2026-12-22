@@ -12,6 +12,8 @@ export interface ProjectDetailsProps {
   projectId?: ProjectId | null;
   /** "Manage" next to the context list: open the Project's context manager. */
   onManageContext?: (projectId: ProjectId) => void;
+  /** "Browse" / clicking a context source: open the Project's Files space. */
+  onOpenFiles?: (projectId: ProjectId) => void;
 }
 
 /** One context source of a Project, as the details list shows it. */
@@ -52,7 +54,11 @@ export function contextItemView(mount: ContextMountSpec): ContextItemView {
  * `[[context]]` sources of `project.toml`) as a list. The Bots of the chat work with this
  * context.
  */
-export function ProjectDetails({ projectId, onManageContext }: ProjectDetailsProps): ReactNode {
+export function ProjectDetails({
+  projectId,
+  onManageContext,
+  onOpenFiles,
+}: ProjectDetailsProps): ReactNode {
   const client = useSkinClient();
   const world = useWorld();
   const project = projectId ? world.getProjects().find((p) => p.id === projectId) : undefined;
@@ -92,16 +98,28 @@ export function ProjectDetails({ projectId, onManageContext }: ProjectDetailsPro
       </header>
       <div className="bs-section-head">
         <span className="bs-section-label">Context</span>
-        {onManageContext && (
-          <button
-            type="button"
-            className="bs-popover-link"
-            data-action="manage-project-context"
-            onClick={() => onManageContext(project.id)}
-          >
-            Manage
-          </button>
-        )}
+        <span className="bs-proj-details-links">
+          {onOpenFiles && (
+            <button
+              type="button"
+              className="bs-popover-link"
+              data-action="browse-project-files"
+              onClick={() => onOpenFiles(project.id)}
+            >
+              Files
+            </button>
+          )}
+          {onManageContext && (
+            <button
+              type="button"
+              className="bs-popover-link"
+              data-action="manage-project-context"
+              onClick={() => onManageContext(project.id)}
+            >
+              Manage
+            </button>
+          )}
+        </span>
       </div>
       {current?.error && <div className="bs-error">{current.error}</div>}
       {current?.items && current.items.length === 0 && (

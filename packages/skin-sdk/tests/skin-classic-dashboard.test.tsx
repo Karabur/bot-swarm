@@ -201,4 +201,87 @@ describe("skin-classic-dashboard", () => {
       expect(callsOf(sdk, "chat_history").at(-1)).toMatchObject({ bot_id: "bot_main", project_id: "proj_acme" }),
     );
   });
+
+  it("opens Project Files in main area and inserts file path into active chat from Quick Nav without leaving chat", async () => {
+    const sdk = createTestSdk();
+    sdk.transport.onInvoke("project_files_mounts", () => ({
+      project_id: "proj_acme",
+      mounts: [
+        {
+          mount_id: "local_dir",
+          kind: "local_dir",
+          label: "Docs",
+          detail: "/repo/docs",
+          writable: false,
+          remote: false,
+          root_path: "/repo/docs",
+        },
+      ],
+      notices: [],
+      pending_config_trust: false,
+    }));
+    sdk.transport.onInvoke("project_files_recent", () => [
+      {
+        project_id: "proj_acme",
+        mount_id: "local_dir",
+        mount_kind: "local_dir",
+        uri: "local://local_dir/spec.md",
+        name: "spec.md",
+        display_path: "spec.md",
+        insert_path: "/repo/docs/spec.md",
+        opened_at_ms: Date.now(),
+      },
+    ]);
+    sdk.transport.onInvoke("project_files_list", () => ({
+      project_id: "proj_acme",
+      mount_id: "local_dir",
+      subpath: "",
+      items: [],
+    }));
+    sdk.transport.onInvoke("project_files_record_recent", () => undefined);
+    sdk.transport.onInvoke("project_files_read", () => ({
+      project_id: "proj_acme",
+      mount_id: "local_dir",
+      mount_kind: "local_dir",
+      mount_label: "Docs",
+      uri: "local://local_dir/spec.md",
+      name: "spec.md",
+      display_path: "spec.md",
+      insert_path: "/repo/docs/spec.md",
+      writable: false,
+      mime_type: "text/markdown",
+      content_kind: "markdown",
+      content: "# Spec\nDetails here.\n",
+      data_url: null,
+      size_bytes: 20,
+      total_lines: 2,
+      truncated: false,
+    }));
+
+    const view = mountDashboard(sdk);
+    const input = need<HTMLTextAreaElement>(view.container, '[data-field="chat-input"]');
+    fireEvent.change(input, { target: { value: "Please review" } });
+
+    // Open Quick Nav while staying in chat and insert the file path into the active composer.
+    view.click('[data-quick-files-project="proj_acme"]');
+    await waitFor(() =>
+      expect(document.body.querySelector('[data-action="insert-file-path"]')).not.toBeNull(),
+    );
+    fireEvent.click(need(document.body, '[data-action="insert-file-path"]'));
+
+    // Still in chat, path inserted with smart spacing.
+    expect(view.container.querySelector('[data-field="chat-input"]')).not.toBeNull();
+    expect(need<HTMLTextAreaElement>(view.container, '[data-field="chat-input"]').value).toBe(
+      "Please review /repo/docs/spec.md",
+    );
+
+    // Clicking the Files row opens the in-app Files space in the main stage.
+    view.click('[data-project-files="proj_acme"]');
+    expect(
+      need(view.container, '[data-project-files="proj_acme"]').getAttribute("data-selected"),
+    ).toBe("true");
+    await waitFor(() =>
+      expect(view.container.querySelector('[data-testid="files-overview"]')).not.toBeNull(),
+    );
+  });
 });

@@ -20,8 +20,13 @@ import type {
   ChatMessage,
   PluginSettingsPayload,
   PowerThrottleEvent,
+  ProjectFileContentView,
+  ProjectFilesListView,
+  ProjectFilesMountsView,
+  ProjectFilesSearchView,
   ProjectId,
   ReasoningEffort,
+  RecentFileView,
   ProjectManifest,
   PackageExportResult,
   PackageImportOutcome,
@@ -595,6 +600,72 @@ export class SkinSdkClient {
    */
   project_detach_bot(args: { project_id: ProjectId; bot_id: BotId }): Promise<ProjectSaveResult> {
     return this.transport.invoke<ProjectSaveResult>("project_detach_bot", args);
+  }
+
+  /** Lists all connected resources (mounts) of a Project for the in-app file navigator. */
+  project_files_mounts(args: { project_id: ProjectId }): Promise<ProjectFilesMountsView> {
+    return this.transport.invoke<ProjectFilesMountsView>("project_files_mounts", args);
+  }
+
+  /** Lists folders and files under `subpath` (or root) of a Project resource mount. */
+  project_files_list(args: {
+    project_id: ProjectId;
+    mount_id: string;
+    subpath?: string | null;
+  }): Promise<ProjectFilesListView> {
+    return this.transport.invoke<ProjectFilesListView>("project_files_list", { ...args });
+  }
+
+  /** Reads a file for the in-app viewer and optionally records it in recent files. */
+  project_files_read(args: {
+    project_id: ProjectId;
+    mount_id: string;
+    uri: string;
+    display_name?: string | null;
+    record_recent?: boolean | null;
+  }): Promise<ProjectFileContentView> {
+    return this.transport.invoke<ProjectFileContentView>("project_files_read", { ...args });
+  }
+
+  /** Searches across a Project's connected resources (`include_remote: false` searches local mounts only). */
+  project_files_search(args: {
+    project_id: ProjectId;
+    query: string;
+    mount_id?: string | null;
+    include_remote?: boolean | null;
+    limit?: number | null;
+  }): Promise<ProjectFilesSearchView> {
+    return this.transport.invoke<ProjectFilesSearchView>("project_files_search", { ...args });
+  }
+
+  /** Lists recently opened or referenced files (for one Project, or globally when `project_id` is omitted). */
+  project_files_recent(args?: {
+    project_id?: ProjectId | null;
+    limit?: number | null;
+  }): Promise<RecentFileView[]> {
+    return this.transport.invoke<RecentFileView[]>("project_files_recent", { ...(args ?? {}) });
+  }
+
+  /** Records a file in recent files (for example when inserting its path into chat). */
+  project_files_record_recent(args: {
+    project_id: ProjectId;
+    mount_id: string;
+    uri: string;
+    name: string;
+    display_path: string;
+    insert_path: string;
+    mount_kind: string;
+  }): Promise<void> {
+    return this.transport.invoke<void>("project_files_record_recent", { ...args });
+  }
+
+  /** Creates or updates a Markdown note in the Project's writable Shared Notes mount. */
+  project_files_write_note(args: {
+    project_id: ProjectId;
+    relative_path: string;
+    content: string;
+  }): Promise<ProjectFileContentView> {
+    return this.transport.invoke<ProjectFileContentView>("project_files_write_note", { ...args });
   }
 
   /** Every Bot of the host, whatever Projects it is attached to. */

@@ -107,6 +107,10 @@ define_id!(
     SecretLeaseId,
     "Ephemeral session-scoped secret placeholder (`{{BS_SECRET:<secret_name>:<token>}}`)."
 );
+define_id!(
+    BrowserProfileId,
+    "Identifier for a persistent sandboxed browser profile (`prof_bot_<bot>`, `prof_proj_<proj>`, `prof_bp_<bot>_<proj>`, or `prof_eph_<sess>`)."
+);
 
 fn format_ulid_id(prefix: &str) -> String {
     let ulid = Ulid::new().to_string().to_lowercase();

@@ -76,6 +76,18 @@ export {
   type ContextMountsManagerProps,
 } from "./components/context-mounts/ContextMountsManager.js";
 export {
+  ProjectFilesView,
+  type ProjectFilesViewProps,
+} from "./components/files/ProjectFilesView.js";
+export {
+  ProjectFilesPopover,
+  type ProjectFilesPopoverProps,
+} from "./components/files/ProjectFilesPopover.js";
+export {
+  PROJECT_NOTES_MOUNT_ID,
+  resolveRelativeFileUri,
+} from "./components/files/files-utils.js";
+export {
   BotWorkspaceEditor,
   type BotWorkspaceEditorProps,
 } from "./components/bot-editor/BotWorkspaceEditor.js";

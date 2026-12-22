@@ -1219,6 +1219,28 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         tools
     }
 
+    fn browser_tool<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        tool_name: &'a str,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(match self.shared() {
+                Ok(shared) => {
+                    crate::browser_tools::handle_browser_tool(
+                        &shared,
+                        principal,
+                        tool_name,
+                        arguments,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            })
+        })
+    }
+
     fn call_extra_tool<'a>(
         &'a self,
         principal: &'a McpSessionPrincipal,

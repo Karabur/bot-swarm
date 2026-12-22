@@ -15,14 +15,15 @@ pub use attachments::{
     ChatAttachment, CHAT_ATTACHMENT_TYPES, MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_BYTES,
 };
 pub use config::{
-    is_valid_icon_name, BotManifest, CatchUpPolicy, CliMode, ContextMountSpec, EnvEventKind,
-    ProjectConfig, ProjectManifest, ProjectSettings, ReasoningEffort, TriggerAction, TriggerSpec,
+    is_valid_icon_name, BotManifest, BrowserConfig, BrowserNetworkPolicy, BrowserProfileScope,
+    BrowserSecretScope, CatchUpPolicy, CliMode, ContextMountSpec, EnvEventKind, ProjectConfig,
+    ProjectManifest, ProjectSettings, ReasoningEffort, TriggerAction, TriggerSpec,
     DEFAULT_MAX_CONCURRENT_SESSIONS, MAX_PROJECT_NAME_LEN, PROJECT_SETTINGS_TOML, PROJECT_TOML,
 };
 pub use hlc::{ClockDriftError, HlcClock, HlcParseError, HlcTimestamp, MAX_CLOCK_DRIFT_MS};
 pub use ids::{
-    BotId, ChangeReqId, IdParseError, NodeId, ProjectId, SecretLeaseId, SessionId, SubagentId,
-    WorkflowRunId,
+    BotId, BrowserProfileId, ChangeReqId, IdParseError, NodeId, ProjectId, SecretLeaseId,
+    SessionId, SubagentId, WorkflowRunId,
 };
 pub use policy::{PolicyAction, PolicyCheckContext, PolicyDecision, PolicyGate, TriggerProvenance};
 pub use remote::{

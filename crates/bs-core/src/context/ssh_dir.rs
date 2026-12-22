@@ -663,6 +663,7 @@ impl ContextConnector for SshDirConnector {
             for item in &mut items {
                 item.uri = self.format_uri(&item.uri);
             }
+            items.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
             Ok(items)
         })
     }
@@ -729,7 +730,8 @@ impl ContextConnector for SshDirConnector {
             let scrubbed = self.scrubber.scrub_bytes(bounded);
             Ok(ContextItemContent {
                 uri: self.format_uri(&remote_file),
-                mime_type: "text/plain".to_owned(),
+                mime_type: crate::context::local_dir::guess_mime_type(Path::new(&remote_file))
+                    .to_owned(),
                 content: String::from_utf8_lossy(&scrubbed).into_owned(),
                 truncated,
             })

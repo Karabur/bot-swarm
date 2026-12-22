@@ -41,7 +41,7 @@ pub use package_review::{
 
 pub use context::{
     ContextBoxFuture, ContextConnector, ContextError, ContextItemContent, ContextItemMeta,
-    ContextMountSummary, ContextSearchHit, GoogleDriveConnector, LinearConnector,
+    ContextMountSummary, ContextRawBytes, ContextSearchHit, GoogleDriveConnector, LinearConnector,
     LocalDirConnector, MockSshTransport, OpenSshCliTransport, ProjectContextManager,
     SshDirConnector, SshTarget, SshTransport, SyncStats, MAX_CONTEXT_ITEM_BYTES,
 };

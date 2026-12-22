@@ -33,6 +33,7 @@ flowchart TD
     P2 --> P10["Phase 10: Sandboxed Secret Access (RES-4, T10.0-T10.9)"]
     P10 --> P11["Follow-up 11: Self-Hosting Swarm Builder (S1.1-S1.5)"]
     P11 --> P12["Follow-up 12: Self-Update (SU.1-SU.7)"]
+    P10 --> P13["Follow-up 13: OS-Sandboxed Browsers & Secret Providers (B1.1-B4.2)"]
 ```
 
 | Phase File | Milestone | Tasks | Status | Summary |
@@ -50,6 +51,7 @@ flowchart TD
 | [`10-sandboxed-secret-access.md`](./10-sandboxed-secret-access.md) | — | `RES-4`, `T10.0`–`T10.9` | Built (macOS) | Research spike: let sandboxed full-access Bots use SSH keys, API tokens and CLI credentials without reading them. Records the current permission model (sandbox is the guard; deny list in Settings). |
 | [`11-self-hosting-swarm-builder.md`](./11-self-hosting-swarm-builder.md) | self-host preview | `S1.1`–`S1.5` | Built, manual checklist open | A Builder Bot works on the Bot Swarm repository: read-only toolchain extension (`bundled.sandbox.toolchain`), `examples/self-host` template, `bot-swarm-daemon selfhost install`, runbook in [`docs/self-hosting.md`](../self-hosting.md). The workflows and the manual install are replaced by plan `12`. |
 | [`12-self-update.md`](./12-self-update.md) | self-host preview | `SU.1`–`SU.7` | Built (macOS), manual checklist open | The swarm ships its own changes: `bundled.sandbox.self-dev` extension, `self_update.request` / `self_update.status` Bot tools, a sandboxed build of the Bot's commit, one approval of the diff against the running build, install, restart and rollback. `bot-swarm-daemon selfdev check`. |
+| [`13-sandboxed-browser-and-secret-providers.md`](./13-sandboxed-browser-and-secret-providers.md) | sandboxed-browser | `B1.1`–`B4.2` | In progress | OS-sandboxed headless Chromium sibling instances (`--remote-debugging-pipe`), persistent profiles (`bot` default, `project`, `bot_project`, `ephemeral`) sealed with `XChaCha20-Poly1305`, SSRF-guarded egress proxy (`open_public` default), Core-mediated file bridge, temporary user takeover, and extendable secret providers (Bot Swarm native vault + 1Password user-facing logins via vault-scoped Service Account). |
 
 **Total:** **10 phase files** (`01`–`10`, plus the `00` pre-read) with **66 items**: 55 tasks in phases 1–9 (`T1.1`–`T9.4`), and in phase 10 the research spike `RES-4` plus 10 tasks (`T10.0`–`T10.9`). The follow-up file `11` adds 5 tasks (`S1.1`–`S1.5`). The follow-up file `12` adds 7 tasks (`SU.1`–`SU.7`).
 

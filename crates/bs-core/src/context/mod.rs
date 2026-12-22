@@ -135,6 +135,16 @@ pub struct ContextItemContent {
     pub truncated: bool,
 }
 
+/// Bounded raw file bytes returned by [`ContextConnector::read_raw_bytes`] for local binary
+/// or image previews.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextRawBytes {
+    pub bytes: Vec<u8>,
+    pub total_size: u64,
+    pub mime_type: String,
+    pub uri: String,
+}
+
 /// Counters summarizing a [`ContextConnector::sync_cache_mirror`] execution.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncStats {
@@ -167,6 +177,15 @@ pub trait ContextConnector: Send + Sync {
         &'a self,
         item_uri: &'a str,
     ) -> ContextBoxFuture<'a, Result<ContextItemContent, ContextError>>;
+    /// Reads bounded raw bytes, total file size, and guessed MIME type for local binary/image
+    /// previews. Connectors that only expose text return `Ok(None)`.
+    fn read_raw_bytes<'a>(
+        &'a self,
+        _item_uri: &'a str,
+        _max_bytes: usize,
+    ) -> ContextBoxFuture<'a, Result<Option<ContextRawBytes>, ContextError>> {
+        Box::pin(async move { Ok(None) })
+    }
     /// Writes a Markdown note to a writable mount or Project context directory.
     fn write_note<'a>(
         &'a self,
@@ -358,6 +377,21 @@ impl ProjectContextManager {
         let conn = self.find_connector(project_id, mount_id)?;
         self.enforce(ctx, conn.kind(), false, item_uri)?;
         conn.read_item(item_uri).await
+    }
+
+    /// Reads bounded raw bytes from `mount_id` (when supported by the connector) after
+    /// verifying `PolicyGate`.
+    pub async fn read_raw_bytes(
+        &self,
+        ctx: &PolicyCheckContext,
+        project_id: &ProjectId,
+        mount_id: &str,
+        item_uri: &str,
+        max_bytes: usize,
+    ) -> Result<Option<ContextRawBytes>, ContextError> {
+        let conn = self.find_connector(project_id, mount_id)?;
+        self.enforce(ctx, conn.kind(), false, item_uri)?;
+        conn.read_raw_bytes(item_uri, max_bytes).await
     }
 
     /// Writes a shared project note into `<project_anchor>/context/<rel_path>` (`FR-U5`).

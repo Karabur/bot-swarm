@@ -48,6 +48,11 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
     (14, include_str!("migrations/014_trigger_dedupe.sql")),
     (15, include_str!("migrations/015_package_reviews.sql")),
     (16, include_str!("migrations/016_finished_chats.sql")),
+    (17, include_str!("migrations/017_recent_files.sql")),
+    (
+        18,
+        include_str!("migrations/018_browser_and_secret_providers.sql"),
+    ),
 ];
 
 /// The last migration allowed to use `CREATE ... IF NOT EXISTS`.

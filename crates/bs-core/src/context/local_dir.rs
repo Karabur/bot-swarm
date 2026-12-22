@@ -2,7 +2,8 @@
 
 use crate::context::{
     extract_search_snippet, ContextBoxFuture, ContextConnector, ContextError, ContextItemContent,
-    ContextItemMeta, ContextMountSummary, ContextSearchHit, SyncStats, MAX_CONTEXT_ITEM_BYTES,
+    ContextItemMeta, ContextMountSummary, ContextRawBytes, ContextSearchHit, SyncStats,
+    MAX_CONTEXT_ITEM_BYTES,
 };
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::Regex;
@@ -200,14 +201,6 @@ impl ContextConnector for LocalDirConnector {
                         continue;
                     }
 
-                    let Ok(bytes) = read_bounded_file(&canon, MAX_CONTEXT_ITEM_BYTES) else {
-                        continue;
-                    };
-                    let Ok(text) = std::str::from_utf8(&bytes) else {
-                        continue;
-                    };
-
-                    let match_count = regex.find_iter(text).count();
                     let rel_str = rel.to_string_lossy();
                     let name_bonus = if rel_str
                         .to_ascii_lowercase()
@@ -218,13 +211,30 @@ impl ContextConnector for LocalDirConnector {
                         0
                     };
 
-                    if match_count > 0 || name_bonus > 0 {
-                        hits.push(ContextSearchHit {
-                            uri: this.format_uri(rel),
-                            title: rel_str.into_owned(),
-                            snippet: extract_search_snippet(text, trimmed),
-                            score: match_count * 10 + name_bonus,
-                        });
+                    let Ok(bytes) = read_bounded_file(&canon, MAX_CONTEXT_ITEM_BYTES) else {
+                        continue;
+                    };
+                    match std::str::from_utf8(&bytes) {
+                        Ok(text) => {
+                            let match_count = regex.find_iter(text).count();
+                            if match_count > 0 || name_bonus > 0 {
+                                hits.push(ContextSearchHit {
+                                    uri: this.format_uri(rel),
+                                    title: rel_str.into_owned(),
+                                    snippet: extract_search_snippet(text, trimmed),
+                                    score: match_count * 10 + name_bonus,
+                                });
+                            }
+                        }
+                        Err(_) if name_bonus > 0 => {
+                            hits.push(ContextSearchHit {
+                                uri: this.format_uri(rel),
+                                title: rel_str.into_owned(),
+                                snippet: String::new(),
+                                score: name_bonus,
+                            });
+                        }
+                        Err(_) => {}
                     }
                 }
 
@@ -267,6 +277,40 @@ impl ContextConnector for LocalDirConnector {
                     content,
                     truncated,
                 })
+            })
+            .await?
+        })
+    }
+
+    fn read_raw_bytes<'a>(
+        &'a self,
+        item_uri: &'a str,
+        max_bytes: usize,
+    ) -> ContextBoxFuture<'a, Result<Option<ContextRawBytes>, ContextError>> {
+        Box::pin(async move {
+            let this = self.clone();
+            let rel_str = self.strip_uri_prefix(item_uri).to_owned();
+            tokio::task::spawn_blocking(move || {
+                let target = resolve_existing_contained_path(&this.canonical_root, &rel_str)?;
+                if !target.is_file() {
+                    return Err(ContextError::InvalidArgument(format!(
+                        "`{}` is not a regular file",
+                        target.display()
+                    )));
+                }
+                let meta = fs::metadata(&target)?;
+                let bytes = read_bounded_file(&target, max_bytes)?;
+                let rel = target.strip_prefix(&this.canonical_root).map_err(|_| {
+                    ContextError::PathTraversalDenied {
+                        path: rel_str.clone(),
+                    }
+                })?;
+                Ok(Some(ContextRawBytes {
+                    bytes,
+                    total_size: meta.len(),
+                    mime_type: guess_mime_type(&target).to_owned(),
+                    uri: this.format_uri(rel),
+                }))
             })
             .await?
         })
@@ -475,6 +519,8 @@ fn build_default_ignored_globs() -> Result<GlobSet, ContextError> {
         "target/**",
         "node_modules",
         "node_modules/**",
+        ".DS_Store",
+        "**/.DS_Store",
     ] {
         let glob = Glob::new(pat).map_err(|e| ContextError::InvalidArgument(e.to_string()))?;
         builder.add(glob);
@@ -484,11 +530,33 @@ fn build_default_ignored_globs() -> Result<GlobSet, ContextError> {
         .map_err(|e| ContextError::InvalidArgument(e.to_string()))
 }
 
-fn guess_mime_type(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("md" | "markdown") => "text/markdown",
-        Some("json") => "application/json",
+pub(crate) fn guess_mime_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("md" | "markdown" | "mdx") => "text/markdown",
+        Some("json" | "jsonl") => "application/json",
         Some("toml") => "application/toml",
+        Some("yaml" | "yml") => "text/yaml",
+        Some("xml" | "plist") => "application/xml",
+        Some("html" | "htm") => "text/html",
+        Some("css") => "text/css",
+        Some("js" | "mjs" | "cjs" | "jsx") => "text/javascript",
+        Some("ts" | "mts" | "cts" | "tsx") => "text/typescript",
+        Some("rs") => "text/x-rust",
+        Some("py") => "text/x-python",
+        Some("go") => "text/x-go",
+        Some("sh" | "bash" | "zsh") => "text/x-shellscript",
+        Some("sql") => "application/sql",
+        Some("csv") => "text/csv",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
         _ => "text/plain",
     }
 }

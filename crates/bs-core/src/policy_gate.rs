@@ -145,6 +145,22 @@ fn build_audit_entry(
             "policy.secret_lease_request",
             format!("{secret_name}:{sink_kind}"),
         ),
+        PolicyAction::BrowserNavigate { profile_id, url } => (
+            "policy.browser_navigate",
+            format!("{profile_id}:{url}"),
+        ),
+        PolicyAction::BrowserFillSecret {
+            secret_id,
+            provider_id,
+            origin,
+        } => (
+            "policy.browser_fill_secret",
+            format!("{provider_id}:{secret_id}@{origin}"),
+        ),
+        PolicyAction::BrowserTakeoverRequest { profile_id, reason } => (
+            "policy.browser_takeover_request",
+            format!("{profile_id}:{reason}"),
+        ),
     };
 
     let decision_str = match decision {

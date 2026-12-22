@@ -495,6 +495,114 @@
       "project_toml_path": "/tmp/proj/project.toml",
       "sha256": "0123456789abcdef0123456789abcdef"
     },
+    "project_files_list": {
+      "items": [
+        {
+          "insert_path": "/tmp/repo/docs/architecture.md",
+          "is_dir": false,
+          "modified_ms": 1700000000000,
+          "mount_id": "local_dir",
+          "name": "architecture.md",
+          "rel_path": "docs/architecture.md",
+          "size_bytes": 1024,
+          "uri": "local://local_dir/docs/architecture.md"
+        }
+      ],
+      "mount_id": "local_dir",
+      "project_id": "proj_contract",
+      "subpath": "docs"
+    },
+    "project_files_mounts": {
+      "mounts": [
+        {
+          "detail": "/tmp/repo",
+          "kind": "local_dir",
+          "label": "repo",
+          "mount_id": "local_dir",
+          "remote": false,
+          "root_path": "/tmp/repo",
+          "writable": false
+        },
+        {
+          "detail": "Project context notes",
+          "kind": "local_dir",
+          "label": "Shared Notes",
+          "mount_id": "project_context",
+          "remote": false,
+          "root_path": null,
+          "writable": true
+        }
+      ],
+      "notices": [],
+      "pending_config_trust": false,
+      "project_id": "proj_contract"
+    },
+    "project_files_read": {
+      "content": "# Architecture\n",
+      "content_kind": "markdown",
+      "data_url": null,
+      "display_path": "docs/architecture.md",
+      "insert_path": "/tmp/repo/docs/architecture.md",
+      "mime_type": "text/markdown",
+      "mount_id": "local_dir",
+      "mount_kind": "local_dir",
+      "mount_label": "repo",
+      "name": "architecture.md",
+      "project_id": "proj_contract",
+      "size_bytes": 15,
+      "total_lines": 1,
+      "truncated": false,
+      "uri": "local://local_dir/docs/architecture.md",
+      "writable": false
+    },
+    "project_files_recent": [
+      {
+        "display_path": "docs/architecture.md",
+        "insert_path": "/tmp/repo/docs/architecture.md",
+        "mount_id": "local_dir",
+        "mount_kind": "local_dir",
+        "name": "architecture.md",
+        "opened_at_ms": 1700000000000,
+        "project_id": "proj_contract",
+        "uri": "local://local_dir/docs/architecture.md"
+      }
+    ],
+    "project_files_search": {
+      "errors": [],
+      "hits": [
+        {
+          "display_path": "docs/architecture.md",
+          "insert_path": "/tmp/repo/docs/architecture.md",
+          "mount_id": "local_dir",
+          "mount_kind": "local_dir",
+          "mount_label": "repo",
+          "name": "architecture.md",
+          "score": 60,
+          "snippet": "# Architecture",
+          "uri": "local://local_dir/docs/architecture.md"
+        }
+      ],
+      "project_id": "proj_contract",
+      "skipped_remote": false
+    },
+    "project_files_write_note": {
+      "content": "# Architecture\n",
+      "content_kind": "markdown",
+      "data_url": null,
+      "display_path": "docs/architecture.md",
+      "insert_path": "/tmp/repo/docs/architecture.md",
+      "mime_type": "text/markdown",
+      "mount_id": "local_dir",
+      "mount_kind": "local_dir",
+      "mount_label": "repo",
+      "name": "architecture.md",
+      "project_id": "proj_contract",
+      "size_bytes": 15,
+      "total_lines": 1,
+      "truncated": false,
+      "uri": "local://local_dir/docs/architecture.md",
+      "writable": false
+    },
     "project_read_manifest": {
       "manifest": {
         "bots": [

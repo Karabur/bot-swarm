@@ -405,6 +405,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "bs-browser"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bs-proto",
+ "bs-sandbox",
+ "bs-storage",
+ "bs-vault",
+ "bytes",
+ "chacha20poly1305",
+ "chrono",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rand 0.9.5",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "ulid",
+ "url",
+ "walkdir",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
 name = "bs-core"
 version = "0.1.0"
 dependencies = [
@@ -691,6 +724,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "bs-browser",
  "bs-core",
  "bs-harnesses",
  "bs-mcp",

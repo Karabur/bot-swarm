@@ -31,6 +31,7 @@ pub mod access;
 pub mod boot_state;
 mod bot_secrets;
 pub mod bots;
+pub mod browser_tools;
 pub mod config;
 pub mod config_watch;
 pub mod executor;
@@ -71,7 +72,8 @@ pub use executor::{HarnessSessionExecutor, HARNESS_SESSION_EVENT_ROLE};
 pub use logic_plugins::{LogicPluginHost, LogicPluginInfo, LogicPluginState, MAX_BUDGET_STRIKES};
 pub use mcp_backend::CoreRuntimeMcpBackend;
 pub use project_context::{
-    ContextHit, ContextMountsView, ContextReadOutcome, ContextSearchOutcome, ProjectContext,
+    ContextHit, ContextListOutcome, ContextMountsView, ContextReadOutcome, ContextSearchOutcome,
+    ProjectContext, NOTES_MOUNT_ID,
 };
 pub use project_settings::{
     apply_project_settings, project_settings_path, save_project_settings,

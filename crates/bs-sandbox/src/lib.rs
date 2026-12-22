@@ -23,8 +23,8 @@ pub use policy::{
 };
 pub use process_group::{
     kill_all_process_groups, kill_process_group, live_process_groups, process_group_alive,
-    process_start_token, reap_process_group_journal, spawn_in_own_group,
-    start_process_group_journal,
+    process_start_token, reap_process_group_journal, register_group, spawn_in_own_group,
+    start_process_group_journal, unregister_group,
 };
 pub use test_runner::DirectUnsandboxedTestRunner;
 pub use worktree::{MergeOutcome, TaskWorktree, WorktreeError, WorktreeManager, WorktreeSummary};

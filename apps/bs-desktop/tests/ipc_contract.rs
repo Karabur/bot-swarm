@@ -802,6 +802,107 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             size_bytes: 2,
         })?,
     );
+    {
+        use bs_desktop::project_files_commands::*;
+        r.insert(
+            "project_files_mounts",
+            wire(ProjectFilesMountsView {
+                project_id: ProjectId::new("proj_contract"),
+                mounts: vec![
+                    ProjectFileMount {
+                        mount_id: "local_dir".to_owned(),
+                        kind: "local_dir".to_owned(),
+                        label: "repo".to_owned(),
+                        detail: "/tmp/repo".to_owned(),
+                        writable: false,
+                        remote: false,
+                        root_path: Some("/tmp/repo".to_owned()),
+                    },
+                    ProjectFileMount {
+                        mount_id: "project_context".to_owned(),
+                        kind: "local_dir".to_owned(),
+                        label: "Shared Notes".to_owned(),
+                        detail: "Project context notes".to_owned(),
+                        writable: true,
+                        remote: false,
+                        root_path: None,
+                    },
+                ],
+                notices: Vec::new(),
+                pending_config_trust: false,
+            })?,
+        );
+        r.insert(
+            "project_files_list",
+            wire(ProjectFilesListView {
+                project_id: ProjectId::new("proj_contract"),
+                mount_id: "local_dir".to_owned(),
+                subpath: "docs".to_owned(),
+                items: vec![ProjectFileEntry {
+                    mount_id: "local_dir".to_owned(),
+                    uri: "local://local_dir/docs/architecture.md".to_owned(),
+                    name: "architecture.md".to_owned(),
+                    rel_path: "docs/architecture.md".to_owned(),
+                    insert_path: "/tmp/repo/docs/architecture.md".to_owned(),
+                    is_dir: false,
+                    size_bytes: Some(1024),
+                    modified_ms: Some(1_700_000_000_000),
+                }],
+            })?,
+        );
+        let sample_file = ProjectFileContentView {
+            project_id: ProjectId::new("proj_contract"),
+            mount_id: "local_dir".to_owned(),
+            mount_kind: "local_dir".to_owned(),
+            mount_label: "repo".to_owned(),
+            uri: "local://local_dir/docs/architecture.md".to_owned(),
+            name: "architecture.md".to_owned(),
+            display_path: "docs/architecture.md".to_owned(),
+            insert_path: "/tmp/repo/docs/architecture.md".to_owned(),
+            writable: false,
+            mime_type: "text/markdown".to_owned(),
+            content_kind: FileContentKind::Markdown,
+            content: "# Architecture\n".to_owned(),
+            data_url: None,
+            size_bytes: Some(15),
+            total_lines: 1,
+            truncated: false,
+        };
+        r.insert("project_files_read", wire(sample_file.clone())?);
+        r.insert("project_files_write_note", wire(sample_file)?);
+        r.insert(
+            "project_files_search",
+            wire(ProjectFilesSearchView {
+                project_id: ProjectId::new("proj_contract"),
+                hits: vec![ProjectFileSearchHit {
+                    mount_id: "local_dir".to_owned(),
+                    mount_kind: "local_dir".to_owned(),
+                    mount_label: "repo".to_owned(),
+                    uri: "local://local_dir/docs/architecture.md".to_owned(),
+                    name: "architecture.md".to_owned(),
+                    display_path: "docs/architecture.md".to_owned(),
+                    insert_path: "/tmp/repo/docs/architecture.md".to_owned(),
+                    snippet: "# Architecture".to_owned(),
+                    score: 60,
+                }],
+                errors: Vec::new(),
+                skipped_remote: false,
+            })?,
+        );
+        r.insert(
+            "project_files_recent",
+            wire(vec![RecentFileView {
+                project_id: ProjectId::new("proj_contract"),
+                mount_id: "local_dir".to_owned(),
+                mount_kind: "local_dir".to_owned(),
+                uri: "local://local_dir/docs/architecture.md".to_owned(),
+                name: "architecture.md".to_owned(),
+                display_path: "docs/architecture.md".to_owned(),
+                insert_path: "/tmp/repo/docs/architecture.md".to_owned(),
+                opened_at_ms: 1_700_000_000_000,
+            }])?,
+        );
+    }
 
     let value = serde_json::json!({
         "_generated": "by apps/bs-desktop/tests/ipc_contract.rs; do not edit",

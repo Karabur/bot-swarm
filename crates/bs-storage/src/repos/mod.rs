@@ -3,9 +3,11 @@
 pub mod access;
 pub mod audit;
 pub mod bots;
+pub mod browser;
 pub mod group_chat;
 pub mod packages;
 pub mod projects;
+pub mod recent_files;
 pub mod sandbox_policy;
 pub mod sessions;
 pub mod token_usage;
@@ -21,6 +23,13 @@ pub use access::{
 };
 pub use audit::{AuditLogQuery, AuditLogRecord, AuditRepo, NewAuditLog, MAX_AUDIT_PAGE_SIZE};
 pub use bots::{BotRecord, BotsRepo};
+pub use browser::{
+    canonical_profile_id, BrowserProfileRecord, BrowserRepo, BrowserSecretCacheRecord,
+    BrowserSecretPolicyRecord, BrowserSecretProviderRecord, BrowserSettingsOverride,
+    BrowserTakeoverRecord, BOT_ACCESS_DENIED, BOT_ACCESS_USE_AND_SAVE, BOT_ACCESS_USE_ONLY,
+    BROWSER_SCOPE_NODE, TAKEOVER_STATUS_ACTIVE, TAKEOVER_STATUS_CANCELLED, TAKEOVER_STATUS_PENDING,
+    TAKEOVER_STATUS_RETURNED,
+};
 pub use group_chat::{
     GroupChatRepo, GroupMessageHoldRecord, GroupMessageRecord, PeerSyncCursorRecord,
     HOLD_REASON_CLOCK_SKEW, HOLD_REASON_INVALID_PROJECT, HOLD_REASON_UNVERIFIED_ORIGIN,
@@ -30,6 +39,7 @@ pub use packages::{
     PackagesRepo, PluginKvQuota, PluginKvRecord,
 };
 pub use projects::{ProjectRecord, ProjectsRepo};
+pub use recent_files::{RecentFileRecord, RecentFilesRepo, MAX_RECENT_PER_PROJECT};
 pub use sandbox_policy::{
     default_user_deny_seed, normalize_deny_path, DefaultDenyEntry, DenyUpsert, SandboxDenyRecord,
     SandboxPolicyRepo, DENY_ORIGIN_SEED, DENY_ORIGIN_USER,

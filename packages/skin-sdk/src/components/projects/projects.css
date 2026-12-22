@@ -96,12 +96,50 @@
   color: var(--bs-text);
 }
 
-/* The Project's channels, indented under its row: its group chat, `# workspace`. */
+/* The Project's channels, indented under its row: its group chat (`# workspace`) and `Files`. */
 .bs-proj-channels {
   display: flex;
   flex-direction: column;
   gap: var(--bs-space-2);
   padding: var(--bs-space-2) 0 var(--bs-space-4);
+}
+.bs-files-row-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.bs-files-row {
+  padding-right: calc(var(--bs-control-height-sm) + var(--bs-space-12));
+}
+.bs-files-row-icon {
+  width: var(--bs-icon-size);
+  height: var(--bs-icon-size);
+  color: var(--bs-text-muted);
+  flex-shrink: 0;
+}
+.bs-files-row[data-selected="true"] .bs-files-row-icon {
+  color: var(--bs-text);
+}
+.bs-files-quick-btn {
+  position: absolute;
+  right: var(--bs-space-6);
+  background: transparent;
+  border-color: transparent;
+  opacity: 0.55;
+  transition: opacity var(--bs-motion), background var(--bs-motion), color var(--bs-motion);
+}
+.bs-files-row-wrap:hover .bs-files-quick-btn,
+.bs-files-row-wrap:focus-within .bs-files-quick-btn,
+.bs-files-row-wrap[data-popover-open="true"] .bs-files-quick-btn {
+  opacity: 1;
+}
+.bs-files-quick-btn:hover,
+.bs-files-quick-btn[aria-expanded="true"] {
+  background: var(--bs-fill-strong);
+  color: var(--bs-text);
+}
+@media (hover: none) {
+  .bs-files-quick-btn { opacity: 1; }
 }
 
 .bs-projects-empty {
@@ -125,6 +163,11 @@
   gap: var(--bs-space-8);
   padding: var(--bs-space-4) var(--bs-space-8) var(--bs-space-6);
   min-width: 0;
+}
+.bs-proj-details-links {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--bs-space-8);
 }
 .bs-proj-details-icon {
   width: 22px;

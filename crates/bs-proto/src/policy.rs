@@ -72,6 +72,19 @@ pub enum PolicyAction {
         secret_name: String,
         sink_kind: String,
     },
+    BrowserNavigate {
+        profile_id: String,
+        url: String,
+    },
+    BrowserFillSecret {
+        secret_id: String,
+        provider_id: String,
+        origin: String,
+    },
+    BrowserTakeoverRequest {
+        profile_id: String,
+        reason: String,
+    },
 }
 
 /// Outcome returned by [`PolicyGate::check`].

@@ -221,7 +221,8 @@ body {
 .bs-chat-row[data-selected="true"],
 .bs-proj-row[data-active="true"],
 .bs-tab[data-active="true"],
-.bs-item-btn[data-active="true"] {
+.bs-item-btn[data-active="true"],
+.bs-files-tree-row[data-selected="true"] {
   color: var(--bs-text);
   background: var(--bs-selected);
   font-weight: 600;
@@ -253,12 +254,17 @@ body {
   display: none;
 }
 
-/* Keep the chat heading clear of the side panel toggle. */
-.bs-chat-topbar {
+/* Keep the chat and Files headings clear of the side panel toggle. */
+.bs-chat-topbar,
+.bs-files-topbar {
   border: 0;
   min-height: calc(var(--bs-control-height) + 2 * var(--bs-space-10));
   padding-block: var(--bs-space-10);
   padding-right: 120px;
+}
+
+.bs-files-nav {
+  border-right: 0;
 }
 
 .bs-chat-heading,

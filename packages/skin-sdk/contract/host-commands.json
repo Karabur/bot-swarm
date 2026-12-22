@@ -776,6 +776,152 @@
       "file": "ipc_commands.rs",
       "returns": "Result<ProjectSaveResponse>"
     },
+    "project_files_list": {
+      "args": {
+        "mount_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "subpath": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "project_files_commands.rs",
+      "returns": "Result<ProjectFilesListView>"
+    },
+    "project_files_mounts": {
+      "args": {
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "project_files_commands.rs",
+      "returns": "Result<ProjectFilesMountsView>"
+    },
+    "project_files_read": {
+      "args": {
+        "display_name": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "mount_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "record_recent": {
+          "optional": true,
+          "type": "Option<bool>"
+        },
+        "uri": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "project_files_commands.rs",
+      "returns": "Result<ProjectFileContentView>"
+    },
+    "project_files_recent": {
+      "args": {
+        "limit": {
+          "optional": true,
+          "type": "Option<u32>"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "project_files_commands.rs",
+      "returns": "Result<Vec<RecentFileView>>"
+    },
+    "project_files_record_recent": {
+      "args": {
+        "display_path": {
+          "optional": false,
+          "type": "String"
+        },
+        "insert_path": {
+          "optional": false,
+          "type": "String"
+        },
+        "mount_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "mount_kind": {
+          "optional": false,
+          "type": "String"
+        },
+        "name": {
+          "optional": false,
+          "type": "String"
+        },
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "uri": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "project_files_commands.rs",
+      "returns": "Result<()>"
+    },
+    "project_files_search": {
+      "args": {
+        "include_remote": {
+          "optional": true,
+          "type": "Option<bool>"
+        },
+        "limit": {
+          "optional": true,
+          "type": "Option<u32>"
+        },
+        "mount_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "query": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "project_files_commands.rs",
+      "returns": "Result<ProjectFilesSearchView>"
+    },
+    "project_files_write_note": {
+      "args": {
+        "content": {
+          "optional": false,
+          "type": "String"
+        },
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "relative_path": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "project_files_commands.rs",
+      "returns": "Result<ProjectFileContentView>"
+    },
     "project_read_manifest": {
       "args": {
         "project_id": {

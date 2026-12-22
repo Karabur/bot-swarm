@@ -63,6 +63,12 @@ export interface ChatPaneProps {
    * in `projectId`, this chat's Project. Without it a mention is plain text.
    */
   onOpenBotChat?: OpenBotChat;
+  /**
+   * Text to insert at the composer's caret (for example a file path from the sidebar's quick
+   * file navigator). Change `id` for each insertion; `ChatPane` inserts `text` once per `id`
+   * and focuses the input.
+   */
+  pendingInsert?: { id: number; text: string } | null;
 }
 
 /**
@@ -336,6 +342,7 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
             onRunCommand={runCommand}
             error={conversation.error}
             historyError={conversation.historyError}
+            pendingInsert={props.pendingInsert}
             modelPicker={<ModelPicker botId={dmBotId} projectId={projectId} containerRef={paneRef} />}
           />
         )}

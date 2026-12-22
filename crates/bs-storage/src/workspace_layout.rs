@@ -54,6 +54,33 @@ impl AppPaths {
         self.home_dir.join("vault")
     }
 
+    /// Root directory for Core-managed sandboxed browser runtimes, sealed profiles, and active
+    /// browser run dirs (`<home>/browsers/`). Always denied to every Bot sandbox.
+    pub fn browsers_dir(&self) -> PathBuf {
+        self.home_dir.join("browsers")
+    }
+
+    /// Managed Chromium runtimes (`<home>/browsers/runtimes/`).
+    pub fn browser_runtimes_dir(&self) -> PathBuf {
+        self.browsers_dir().join("runtimes")
+    }
+
+    /// Sealed persistent browser profiles (`<home>/browsers/profiles/`).
+    pub fn browser_profiles_dir(&self) -> PathBuf {
+        self.browsers_dir().join("profiles")
+    }
+
+    /// Directory of one persistent browser profile (`<home>/browsers/profiles/<profile_id>/`).
+    pub fn browser_profile_dir(&self, profile_id: &str) -> Result<PathBuf> {
+        validate_slug(profile_id)?;
+        Ok(self.browser_profiles_dir().join(profile_id))
+    }
+
+    /// Unsealed runtime directories for running browsers (`<home>/browsers/active/`).
+    pub fn browser_active_dir(&self) -> PathBuf {
+        self.browsers_dir().join("active")
+    }
+
     /// Path to global Bot workspaces (`<home>/bots/`).
     pub fn bots_dir(&self) -> PathBuf {
         self.home_dir.join("bots")

@@ -413,6 +413,146 @@ pub enum TriggerAction {
     },
 }
 
+/// Scope of a persistent sandboxed browser profile (`Plan 13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserProfileScope {
+    /// One persistent profile per Bot across Projects (default: accounts follow Bot identity).
+    #[default]
+    Bot,
+    /// One shared persistent profile for all Bots attached to a Project.
+    Project,
+    /// Separate persistent profile per `(Bot, Project)` pair.
+    BotProject,
+    /// Clean ephemeral profile discarded when the session ends.
+    Ephemeral,
+}
+
+impl BrowserProfileScope {
+    /// Canonical `snake_case` name stored in SQLite and config files.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bot => "bot",
+            Self::Project => "project",
+            Self::BotProject => "bot_project",
+            Self::Ephemeral => "ephemeral",
+        }
+    }
+
+    /// Parses a stored scope name.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().replace('-', "_").as_str() {
+            "bot" => Some(Self::Bot),
+            "project" => Some(Self::Project),
+            "bot_project" => Some(Self::BotProject),
+            "ephemeral" => Some(Self::Ephemeral),
+            _ => None,
+        }
+    }
+}
+
+/// Egress network policy for a sandboxed browser instance (`Plan 13`).
+///
+/// Both modes route through Core's Browser Egress Proxy, which resolves DNS in Core and
+/// blocks RFC 1918, link-local / cloud metadata, and ungranted loopback addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserNetworkPolicy {
+    /// Any public HTTP/HTTPS host is allowed; private/LAN/loopback hosts stay blocked unless
+    /// explicitly granted (default, configurable in Settings).
+    #[default]
+    OpenPublic,
+    /// Every host must be on the egress allowlist or explicitly approved by the user.
+    ProxyAllowlist,
+}
+
+impl BrowserNetworkPolicy {
+    /// Canonical `snake_case` name stored in SQLite and Settings.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenPublic => "open_public",
+            Self::ProxyAllowlist => "proxy_allowlist",
+        }
+    }
+
+    /// Parses a stored network policy name.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().replace('-', "_").as_str() {
+            "open_public" => Some(Self::OpenPublic),
+            "proxy_allowlist" => Some(Self::ProxyAllowlist),
+            _ => None,
+        }
+    }
+}
+
+/// Which scoped browser secrets a browser instance may blindly autofill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserSecretScope {
+    Bot,
+    Project,
+    Global,
+}
+
+impl BrowserSecretScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bot => "bot",
+            Self::Project => "project",
+            Self::Global => "global",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "bot" => Some(Self::Bot),
+            "project" => Some(Self::Project),
+            "global" => Some(Self::Global),
+            _ => None,
+        }
+    }
+}
+
+/// Effective browser configuration resolved from node Settings and optional Bot/Project overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserConfig {
+    /// Whether sandboxed browser tools are enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Profile persistence scope (default: [`BrowserProfileScope::Bot`]).
+    #[serde(default)]
+    pub profile_scope: BrowserProfileScope,
+    /// Network egress mode (default: [`BrowserNetworkPolicy::OpenPublic`]).
+    #[serde(default)]
+    pub network_policy: BrowserNetworkPolicy,
+    /// Which secret scopes this browser may autofill.
+    #[serde(default = "default_browser_secret_scopes")]
+    pub secret_scopes: Vec<BrowserSecretScope>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_browser_secret_scopes() -> Vec<BrowserSecretScope> {
+    vec![
+        BrowserSecretScope::Bot,
+        BrowserSecretScope::Project,
+        BrowserSecretScope::Global,
+    ]
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            profile_scope: BrowserProfileScope::default(),
+            network_policy: BrowserNetworkPolicy::default(),
+            secret_scopes: default_browser_secret_scopes(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

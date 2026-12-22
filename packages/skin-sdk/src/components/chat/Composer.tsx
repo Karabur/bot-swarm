@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -51,6 +52,8 @@ export interface ComposerProps {
   commands?: ChatCommandSpec[];
   /** Runs a command chosen in the popup, with the text after its name. */
   onRunCommand?: (name: string, args: string) => void;
+  /** Text inserted externally at the caret (e.g. a file path from Quick Nav). */
+  pendingInsert?: { id: number; text: string } | null;
 }
 
 const MENTION_AT_END = /(^|\s)@([a-zA-Z0-9_-]*)$/;
@@ -93,8 +96,29 @@ export function Composer(props: ComposerProps): ReactNode {
   const steering = steerable && delivery === "steer";
   const mentions = mentionSuggestions(bots, draft);
   const images = props.images ?? [];
-  // Where the caret goes after the `[image N]` tokens are inserted.
+  // Where the caret goes after the `[image N]` tokens or external path inserts are inserted.
   const pendingCaret = useRef<number | null>(null);
+  const lastInsertId = useRef<number | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const onDraftChangeRef = useRef(props.onDraftChange);
+  onDraftChangeRef.current = props.onDraftChange;
+
+  useEffect(() => {
+    const insert = props.pendingInsert;
+    if (!insert || !insert.text || insert.id === lastInsertId.current) return;
+    lastInsertId.current = insert.id;
+    const input = inputRef.current;
+    const current = draftRef.current;
+    const start = input?.selectionStart ?? current.length;
+    const end = input?.selectionEnd ?? start;
+    const next = insertAtSelection(current, start, end, insert.text);
+    pendingCaret.current = next.caret;
+    setCaret(next.caret);
+    setBlurred(false);
+    onDraftChangeRef.current(next.text);
+    input?.focus();
+  }, [props.pendingInsert, inputRef]);
 
   // The `/` command popup. It follows the caret and the focus; Esc hides it for the text
   // typed so far, and the highlighted row starts at the top for each new text.

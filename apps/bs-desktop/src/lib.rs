@@ -16,6 +16,7 @@ pub mod live_update;
 pub mod logging;
 pub mod model_commands;
 pub mod onboarding;
+pub mod project_files_commands;
 pub mod self_update_commands;
 pub mod settings_commands;
 pub mod skin_protocol;
@@ -254,6 +255,13 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::project_attach_bot,
             ipc_commands::project_detach_bot,
             ipc_commands::project_set_icon,
+            project_files_commands::project_files_mounts,
+            project_files_commands::project_files_list,
+            project_files_commands::project_files_read,
+            project_files_commands::project_files_search,
+            project_files_commands::project_files_recent,
+            project_files_commands::project_files_record_recent,
+            project_files_commands::project_files_write_note,
             ipc_commands::bot_list_all,
             ipc_commands::plugin_get_settings,
             ipc_commands::plugin_save_settings,

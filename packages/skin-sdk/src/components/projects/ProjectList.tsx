@@ -1,6 +1,6 @@
-import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
-import type { ProjectId, WorldProject } from "../../types.js";
+import type { ProjectId, SelectedProjectFile, WorldProject } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import { ProjectIcon } from "../../ui/ProjectIcon.js";
 import {
@@ -11,6 +11,7 @@ import {
 import { errorMessage } from "../../utils/errors.js";
 import { projectIdFromName } from "../../utils/project-id.js";
 import { ApprovalBadge } from "../approvals/ApprovalBadge.js";
+import { ProjectFilesPopover } from "../files/ProjectFilesPopover.js";
 import { ChatStartPicker, type OpenChat } from "./ChatStartPicker.js";
 import { ProjectIconPicker } from "./ProjectIconPicker.js";
 import "./projects.css";
@@ -18,10 +19,23 @@ import "./projects.css";
 export interface ProjectListProps {
   /** The Project whose group chat is open. Its `#workspace` row is selected. */
   selectedProjectId?: ProjectId;
+  /** The Project whose in-app Files space is open. Its `Files` row is selected. */
+  selectedFilesProjectId?: ProjectId;
   /** The Project the sidebar is focused on. Its focus button stays on and shows it. */
   focusedProjectId?: ProjectId;
   /** The user clicked a Project: open its group chat, channel `channelId`. */
   onSelectProject?: (projectId: ProjectId, channelId: string) => void;
+  /** The user clicked `Files` under a Project or picked a file to open from Quick Nav. */
+  onOpenFiles?: (projectId: ProjectId, file?: SelectedProjectFile) => void;
+  /** The user chose "Insert path" from a Project's Quick Nav popup. */
+  onInsertFilePath?: (insertPath: string, file: SelectedProjectFile, projectId: ProjectId) => void;
+  /** Opens a Project's context mounts manager (e.g. from Quick Nav's "Connect…"). */
+  onManageContext?: (projectId: ProjectId) => void;
+  /**
+   * External trigger (such as ⌘P) to toggle the Quick Nav files popup on `projectId`. Change
+   * `id` for each press.
+   */
+  quickNavRequest?: { id: number; projectId: ProjectId } | null;
   /** The focus button of a Project: focus on it, or (`undefined`) end the focus. */
   onFocusProject?: (projectId: ProjectId | undefined) => void;
   /** A new chat started from a Project's "new chat" picker. */
@@ -106,8 +120,15 @@ export function ProjectList(props: ProjectListProps): ReactNode {
             key={project.id}
             project={project}
             active={project.id === props.selectedProjectId}
+            filesActive={project.id === props.selectedFilesProjectId}
             focused={project.id === props.focusedProjectId}
+            quickNavId={
+              props.quickNavRequest?.projectId === project.id ? props.quickNavRequest.id : undefined
+            }
             onSelect={(channelId) => props.onSelectProject?.(project.id, channelId)}
+            onOpenFiles={props.onOpenFiles}
+            onInsertFilePath={props.onInsertFilePath}
+            onManageContext={props.onManageContext}
             onToggleFocus={() =>
               props.onFocusProject?.(project.id === props.focusedProjectId ? undefined : project.id)
             }
@@ -148,9 +169,14 @@ export function ProjectList(props: ProjectListProps): ReactNode {
 function ProjectRow(props: {
   project: WorldProject;
   active: boolean;
+  filesActive: boolean;
   focused: boolean;
+  quickNavId?: number;
   /** Opens the group chat channel `channelId` of the Project. */
   onSelect: (channelId: string) => void;
+  onOpenFiles?: (projectId: ProjectId, file?: SelectedProjectFile) => void;
+  onInsertFilePath?: (insertPath: string, file: SelectedProjectFile, projectId: ProjectId) => void;
+  onManageContext?: (projectId: ProjectId) => void;
   onToggleFocus: () => void;
   onOpenChat?: OpenChat;
 }): ReactNode {
@@ -159,9 +185,18 @@ function ProjectRow(props: {
   const channelName = channelDisplayName(channelId);
   const iconRef = useRef<HTMLButtonElement>(null);
   const newChatRef = useRef<HTMLButtonElement>(null);
-  const [popover, setPopover] = useState<"icon" | "chat" | null>(null);
-  const toggle = (which: "icon" | "chat"): void => setPopover((open) => (open === which ? null : which));
+  const quickFilesRef = useRef<HTMLButtonElement>(null);
+  const lastQuickNavId = useRef<number | undefined>(undefined);
+  const [popover, setPopover] = useState<"icon" | "chat" | "files" | null>(null);
+  const toggle = (which: "icon" | "chat" | "files"): void =>
+    setPopover((open) => (open === which ? null : which));
   const focusLabel = props.focused ? `Show all Projects` : `Focus on ${project.name}`;
+
+  useEffect(() => {
+    if (props.quickNavId === undefined || props.quickNavId === lastQuickNavId.current) return;
+    lastQuickNavId.current = props.quickNavId;
+    setPopover((open) => (open === "files" ? null : "files"));
+  }, [props.quickNavId]);
 
   return (
     <div className="bs-proj-group" data-project-group={project.id}>
@@ -170,7 +205,7 @@ function ProjectRow(props: {
         data-project-id={project.id}
         data-active={props.active}
         data-focused={props.focused}
-        data-popover-open={popover !== null}
+        data-popover-open={popover !== null && popover !== "files"}
       >
         <button
           type="button"
@@ -252,6 +287,46 @@ function ProjectRow(props: {
           </span>
           <span className="bs-chat-title">{channelName}</span>
         </button>
+        <div className="bs-files-row-wrap" data-popover-open={popover === "files"}>
+          <button
+            type="button"
+            className="bs-chat-row bs-files-row"
+            data-action="open-files"
+            data-project-files={project.id}
+            data-selected={props.filesActive}
+            aria-current={props.filesActive ? "true" : undefined}
+            title={`${project.name}: open Files`}
+            onClick={() => props.onOpenFiles?.(project.id)}
+          >
+            <Icon name="folder-open" className="bs-icon bs-files-row-icon" />
+            <span className="bs-chat-title">Files</span>
+          </button>
+          <button
+            ref={quickFilesRef}
+            type="button"
+            className="bs-row-action bs-files-quick-btn"
+            data-action="quick-nav-files"
+            data-quick-files-project={project.id}
+            title={`Quick browse files in ${project.name}`}
+            aria-label={`Quick browse files in ${project.name}`}
+            aria-haspopup="dialog"
+            aria-expanded={popover === "files"}
+            onClick={() => toggle("files")}
+          >
+            <Icon name="folder-search" />
+          </button>
+          {popover === "files" && (
+            <ProjectFilesPopover
+              projectId={project.id}
+              projectName={project.name}
+              anchorRef={quickFilesRef}
+              onOpenFiles={(pid, file) => props.onOpenFiles?.(pid, file)}
+              onInsertFilePath={props.onInsertFilePath}
+              onManageContext={props.onManageContext}
+              onClose={() => setPopover(null)}
+            />
+          )}
+        </div>
       </div>
     </div>
   );

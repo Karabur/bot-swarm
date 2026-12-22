@@ -49,9 +49,24 @@ pub const TOOL_WORKFLOW_RUN_STATUS: &str = "workflow.run_status";
 pub const TOOL_PACKAGE_LIST: &str = "package.list";
 pub const TOOL_BOT_CREATE: &str = "bot.create";
 pub const TOOL_BOT_DELEGATE_TASK: &str = "bot.delegate_task";
+pub const TOOL_BROWSER_OPEN: &str = "browser.open";
+pub const TOOL_BROWSER_NAVIGATE: &str = "browser.navigate";
+pub const TOOL_BROWSER_SNAPSHOT: &str = "browser.snapshot";
+pub const TOOL_BROWSER_SCREENSHOT: &str = "browser.screenshot";
+pub const TOOL_BROWSER_ACT: &str = "browser.act";
+pub const TOOL_BROWSER_TABS: &str = "browser.tabs";
+pub const TOOL_BROWSER_CLOSE_TAB: &str = "browser.close_tab";
+pub const TOOL_BROWSER_UPLOAD_FILE: &str = "browser.upload_file";
+pub const TOOL_BROWSER_LIST_DOWNLOADS: &str = "browser.list_downloads";
+pub const TOOL_BROWSER_SAVE_DOWNLOAD: &str = "browser.save_download";
+pub const TOOL_BROWSER_LIST_CREDENTIALS: &str = "browser.list_credentials";
+pub const TOOL_BROWSER_FILL_CREDENTIAL: &str = "browser.fill_credential";
+pub const TOOL_BROWSER_CREATE_AND_FILL_LOGIN: &str = "browser.create_and_fill_login";
+pub const TOOL_BROWSER_CAPTURE_SESSION: &str = "browser.capture_session";
+pub const TOOL_BROWSER_REQUEST_TAKEOVER: &str = "browser.request_takeover";
 
-/// Exhaustive list of the canonical Core MCP tool names (`FR-U2`, `FR-S7`). Plugins cannot
-/// register a tool with one of these names.
+/// Exhaustive list of the canonical Core MCP tool names (`FR-U2`, `FR-S7`, `Plan 13`). Plugins
+/// cannot register a tool with one of these names.
 pub const CANONICAL_CORE_TOOL_NAMES: &[&str] = &[
     TOOL_SWARM_ENVIRONMENT_INFO,
     TOOL_SWARM_LIST_BOTS,
@@ -86,6 +101,21 @@ pub const CANONICAL_CORE_TOOL_NAMES: &[&str] = &[
     TOOL_PACKAGE_LIST,
     TOOL_BOT_CREATE,
     TOOL_BOT_DELEGATE_TASK,
+    TOOL_BROWSER_OPEN,
+    TOOL_BROWSER_NAVIGATE,
+    TOOL_BROWSER_SNAPSHOT,
+    TOOL_BROWSER_SCREENSHOT,
+    TOOL_BROWSER_ACT,
+    TOOL_BROWSER_TABS,
+    TOOL_BROWSER_CLOSE_TAB,
+    TOOL_BROWSER_UPLOAD_FILE,
+    TOOL_BROWSER_LIST_DOWNLOADS,
+    TOOL_BROWSER_SAVE_DOWNLOAD,
+    TOOL_BROWSER_LIST_CREDENTIALS,
+    TOOL_BROWSER_FILL_CREDENTIAL,
+    TOOL_BROWSER_CREATE_AND_FILL_LOGIN,
+    TOOL_BROWSER_CAPTURE_SESSION,
+    TOOL_BROWSER_REQUEST_TAKEOVER,
 ];
 
 /// Authenticated session principal bound to each `BS_MCP_TOKEN`.
@@ -702,6 +732,21 @@ pub trait CoreMcpBackend: Send + Sync {
         not_supported(TOOL_PACKAGE_LIST)
     }
 
+    /// Executes a Core-brokered `browser.*` tool against the OS-sandboxed browser (`Plan 13`).
+    fn browser_tool<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        tool_name: &'a str,
+        _arguments: serde_json::Value,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        let name = tool_name.to_owned();
+        Box::pin(async move {
+            Ok(CallToolResult::error(format!(
+                "`{name}` is not available on this node"
+            )))
+        })
+    }
+
     /// Dynamic plugin tools hook merged into `tools/list` (`T5.2`).
     fn extra_tools(&self) -> Vec<McpToolDefinition> {
         Vec::new()
@@ -733,11 +778,11 @@ fn not_supported<'a>(tool: &'static str) -> BoxFuture<'a, Result<CallToolResult>
     })
 }
 
-/// Returns `true` if `name` is in Core's reserved `bot.*` namespace (`FR-U2`). Only Core's own
-/// tools (`bot.create`, `bot.delegate_task`) live there: a plugin or backend extra tool with
-/// such a name is never listed or called.
+/// Returns `true` if `name` is in Core's reserved `bot.*` or `browser.*` namespace (`FR-U2`,
+/// `Plan 13`). Only Core's own tools live there: a plugin or backend extra tool with such a
+/// name is never listed or called.
 pub fn is_reserved_tool_name(name: &str) -> bool {
-    name.starts_with("bot.")
+    name.starts_with("bot.") || name.starts_with("browser.")
 }
 
 /// How a channel id may be written (`group_chat.*`).
@@ -1280,6 +1325,199 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
                 "additionalProperties": false
             }),
         ),
+        tool_def(
+            TOOL_BROWSER_OPEN,
+            "Open a new tab in your OS-sandboxed Chromium instance (with your persistent Bot \
+             profile by default) and optionally navigate to an http/https URL.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Optional initial http/https URL." }
+                }
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_NAVIGATE,
+            "Navigate an open browser tab to a new http/https URL.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "url": { "type": "string" }
+                },
+                "required": ["tab_id", "url"]
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_SNAPSHOT,
+            "Read the structured accessibility tree of a tab (element refs `e1`, `e2`, ...; \
+             password inputs are masked) plus metadata of any stored credentials matching the \
+             current origin.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["tab_id"]
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_SCREENSHOT,
+            "Capture a PNG screenshot of the browser tab and save it into your session temp \
+             directory so you can inspect it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["tab_id"]
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_ACT,
+            "Perform a structured action on a tab using refs from `browser.snapshot`: `click`, \
+             `type`, `press`, `scroll`, `back`, `forward`, or `reload`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["click", "type", "press", "scroll", "back", "forward", "reload"] },
+                    "ref_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "clear_first": { "type": "boolean", "default": false },
+                    "key": { "type": "string" },
+                    "delta_x": { "type": "number", "default": 0 },
+                    "delta_y": { "type": "number", "default": 0 }
+                },
+                "required": ["tab_id", "action"]
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_TABS,
+            "List active browser tabs owned by this session.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        tool_def(
+            TOOL_BROWSER_CLOSE_TAB,
+            "Close an owned browser tab.",
+            json!({
+                "type": "object",
+                "properties": { "tab_id": { "type": "string" } },
+                "required": ["tab_id"]
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_UPLOAD_FILE,
+            "Upload a file from your own authorized workspace into a `<input type=\"file\">` \
+             element (`ref_id`). Core validates the path against your sandbox policy and stages \
+             a copy for the browser.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "ref_id": { "type": "string" },
+                    "path": { "type": "string", "description": "Absolute or workspace-relative file path." }
+                },
+                "required": ["tab_id", "ref_id", "path"]
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_LIST_DOWNLOADS,
+            "List files downloaded inside the sandboxed browser's isolated downloads folder.",
+            json!({
+                "type": "object",
+                "properties": { "tab_id": { "type": "string" } },
+                "required": ["tab_id"]
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_SAVE_DOWNLOAD,
+            "Copy a downloaded file from the browser's isolated downloads folder into your \
+             workspace (`dest_path`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "download_name": { "type": "string" },
+                    "dest_path": { "type": "string" }
+                },
+                "required": ["tab_id", "download_name", "dest_path"]
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_LIST_CREDENTIALS,
+            "List non-sensitive metadata of browser login credentials available for the tab's \
+             current origin (or all scoped credentials when `tab_id` is omitted). Never returns \
+             passwords or TOTP seeds.",
+            json!({
+                "type": "object",
+                "properties": { "tab_id": { "type": "string" } }
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_FILL_CREDENTIAL,
+            "Blindly autofill a stored login credential (username, password, optional TOTP) \
+             into the tab without ever exposing the secret to you. Core verifies the committed \
+             frame origin and that `password_ref` is `<input type=\"password\">`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "secret_id": { "type": "string" },
+                    "username_ref": { "type": "string" },
+                    "password_ref": { "type": "string" },
+                    "totp_ref": { "type": "string" },
+                    "submit": { "type": "boolean", "default": false }
+                },
+                "required": ["tab_id", "secret_id"]
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_CREATE_AND_FILL_LOGIN,
+            "Have Core generate a strong random password, save a new Login item into the \
+             selected secret provider (`builtin` or `1password`), and blindly fill the signup \
+             form fields without exposing the password.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "provider_id": { "type": "string", "default": "builtin" },
+                    "label": { "type": "string" },
+                    "username": { "type": "string" },
+                    "username_ref": { "type": "string" },
+                    "password_ref": { "type": "string" },
+                    "confirm_password_ref": { "type": "string" }
+                },
+                "required": ["tab_id", "label", "username", "password_ref"]
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_CAPTURE_SESSION,
+            "Save the current tab's origin cookies into Bot Swarm's native encrypted secret \
+             storage (never 1Password) for reuse.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "label": { "type": "string" }
+                },
+                "required": ["tab_id", "label"]
+            }),
+        ),
+        tool_def(
+            TOOL_BROWSER_REQUEST_TAKEOVER,
+            "Pause browser automation and ask the user to temporarily take control (e.g. for \
+             CAPTCHA, 2FA, or SSO). The request waits in this chat's approval panel without \
+             interrupting the user and resumes when they hand control back.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["tab_id", "reason"]
+            }),
+        ),
     ]);
 
     tools
@@ -1490,6 +1728,25 @@ pub async fn dispatch_tool_call(
             }
             let args: BotDelegateTaskParams = parse_tool_args(params.arguments)?;
             backend.bot_delegate_task(principal, args).await
+        }
+        TOOL_BROWSER_OPEN
+        | TOOL_BROWSER_NAVIGATE
+        | TOOL_BROWSER_SNAPSHOT
+        | TOOL_BROWSER_SCREENSHOT
+        | TOOL_BROWSER_ACT
+        | TOOL_BROWSER_TABS
+        | TOOL_BROWSER_CLOSE_TAB
+        | TOOL_BROWSER_UPLOAD_FILE
+        | TOOL_BROWSER_LIST_DOWNLOADS
+        | TOOL_BROWSER_SAVE_DOWNLOAD
+        | TOOL_BROWSER_LIST_CREDENTIALS
+        | TOOL_BROWSER_FILL_CREDENTIAL
+        | TOOL_BROWSER_CREATE_AND_FILL_LOGIN
+        | TOOL_BROWSER_CAPTURE_SESSION
+        | TOOL_BROWSER_REQUEST_TAKEOVER => {
+            backend
+                .browser_tool(principal, params.name.as_str(), params.arguments)
+                .await
         }
         other => {
             // `bot.*` belongs to Core (`FR-U2`): no extra tool answers there.

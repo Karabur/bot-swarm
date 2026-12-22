@@ -3,6 +3,7 @@ import { BotWorkspaceEditor } from "../components/bot-editor/BotWorkspaceEditor.
 import { CatalogLauncher } from "../components/catalog/CatalogLauncher.js";
 import { ChatPane } from "../components/chat/ChatPane.js";
 import { ContextMountsManager } from "../components/context-mounts/ContextMountsManager.js";
+import { ProjectFilesView } from "../components/files/ProjectFilesView.js";
 import { SessionInspector } from "../components/inspector/SessionInspector.js";
 import { PackageManager } from "../components/packages/PackageManager.js";
 import { PluginSettingsForm } from "../components/PluginSettingsForm.js";
@@ -37,6 +38,8 @@ export function DrawerPanel({ request, onDirtyChange, onDone }: DrawerPanelProps
       return <BotWorkspaceEditor botId={request.botId} onDirtyChange={onDirtyChange} />;
     case "context_manager":
       return <ContextMountsManager projectId={request.projectId} />;
+    case "project_files":
+      return <ProjectFilesView projectId={request.projectId} selectedFile={request.file} />;
     case "package_manager":
       return <PackageManager />;
     case "plugin_settings":

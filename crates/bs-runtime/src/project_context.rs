@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use bs_core::{
     ContextBoxFuture, ContextConnector, ContextError, ContextItemContent, ContextItemMeta,
-    ContextMountSummary, ContextSearchHit, GoogleDriveConnector, LinearConnector,
+    ContextMountSummary, ContextRawBytes, ContextSearchHit, GoogleDriveConnector, LinearConnector,
     LocalDirConnector, OpenSshCliTransport, ProjectContextManager, SshDirConnector, SshTarget,
     SshTransport, SyncStats,
 };
@@ -363,27 +363,53 @@ impl ProjectContext {
         mount_id: Option<&str>,
         limit: Option<usize>,
     ) -> Result<ContextSearchOutcome, String> {
+        let (outcome, _) = self
+            .search_scoped(caller, query, mount_id, true, limit)
+            .await?;
+        Ok(outcome)
+    }
+
+    /// Like [`Self::search`], with `include_remote = false` restricting un-targeted searches
+    /// to local mounts (`local_dir` and `project_context`). The returned boolean is `true`
+    /// when remote mounts were skipped.
+    pub async fn search_scoped(
+        &self,
+        caller: &PolicyCheckContext,
+        query: &str,
+        mount_id: Option<&str>,
+        include_remote: bool,
+        limit: Option<usize>,
+    ) -> Result<(ContextSearchOutcome, bool), String> {
         let limit = limit
             .unwrap_or(DEFAULT_SEARCH_LIMIT)
             .clamp(1, MAX_SEARCH_LIMIT);
         let shared = &self.shared;
         let service = self.service();
-        let mut outcome = self
+        let (mut outcome, skipped_remote) = self
             .run(caller, async {
                 if query.trim().is_empty() {
                     return Err("the search query is empty".to_owned());
                 }
                 let project = Self::project_of(caller)?;
                 service.ensure_project(shared, &project).await?;
+                let mut skipped_remote = false;
                 let mounts: Vec<String> = match mount_id {
                     Some(id) => vec![id.to_owned()],
-                    None => service
-                        .manager
-                        .list_mounts(caller, &project)
-                        .map_err(|e| e.to_string())?
-                        .into_iter()
-                        .map(|m| m.mount_id)
-                        .collect(),
+                    None => {
+                        let all = service
+                            .manager
+                            .list_mounts(caller, &project)
+                            .map_err(|e| e.to_string())?;
+                        let mut picked = Vec::new();
+                        for m in all {
+                            if !include_remote && m.kind != "local_dir" {
+                                skipped_remote = true;
+                                continue;
+                            }
+                            picked.push(m.mount_id);
+                        }
+                        picked
+                    }
                 };
                 let mut outcome = ContextSearchOutcome::default();
                 for mount in mounts {
@@ -407,7 +433,7 @@ impl ProjectContext {
                         Err(err) => outcome.errors.push(format!("{mount}: {err}")),
                     }
                 }
-                Ok(outcome)
+                Ok((outcome, skipped_remote))
             })
             .await?;
         outcome
@@ -423,7 +449,30 @@ impl ProjectContext {
         for err in &mut outcome.errors {
             *err = scrubber.scrub_str(err);
         }
-        Ok(outcome)
+        Ok((outcome, skipped_remote))
+    }
+
+    /// Reads bounded raw bytes from a local mount for binary/image preview, returning `None`
+    /// for remote mounts that only serve text via [`Self::read`].
+    pub async fn read_raw(
+        &self,
+        caller: &PolicyCheckContext,
+        path: &str,
+        mount_id: &str,
+        max_bytes: usize,
+    ) -> Result<Option<ContextRawBytes>, String> {
+        let shared = &self.shared;
+        let service = self.service();
+        self.run(caller, async {
+            let project = Self::project_of(caller)?;
+            service.ensure_project(shared, &project).await?;
+            service
+                .manager
+                .read_raw_bytes(caller, &project, mount_id, path, max_bytes)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
     }
 
     /// Reads one item. `path` is an item URI from a list or search result, or a path relative

@@ -132,6 +132,9 @@ pub struct DesktopHostState {
     pub scrubber: Arc<dyn ScrubberSource>,
     /// Production agent runtime (`None` when an executor was injected for tests).
     pub agent_runtime: Option<Arc<AgentRuntime>>,
+    /// Project context service for browsing, searching, and reading connected Project resources
+    /// (`local_dir`, `ssh_dir`, `google_drive`, `linear`, and shared Project notes).
+    pub project_context: bs_runtime::ProjectContext,
     /// App-owned provider credentials and sign-in flows (Providers & Sign-in window).
     pub providers: Arc<ProviderAuth>,
     /// Bot Swarm-owned SSH keys (SSH Keys window). `None` when no secret store is available.
@@ -213,61 +216,88 @@ impl DesktopHostState {
         let runtime_config = RuntimeConfig::for_app_paths(&paths);
         let provider_config =
             ProviderAuthConfig::new(paths.home_dir(), runtime_config.search_path.clone());
-        let (executor, agent_runtime, providers, ssh_keys, github_tokens, scrubber) =
-            match executor_source {
-                ExecutorSource::Injected(executor) => {
-                    // Tests never touch the real Keychain.
-                    let tracked = Arc::new(TrackedSecretStore::new(Arc::new(
-                        bs_vault::InMemorySecretStore::new(),
-                    )));
-                    let store: Arc<dyn bs_vault::SecretStore> = Arc::clone(&tracked) as _;
-                    let ssh_keys = Arc::new(bs_vault::SshKeyStore::new(Arc::clone(&store)));
-                    let github_tokens =
-                        Arc::new(bs_vault::GithubTokenStore::new(Arc::clone(&store)));
-                    let providers =
-                        Arc::new(ProviderAuth::new(provider_config, store).with_audit(db.clone()));
-                    (
-                        executor,
-                        None,
-                        providers,
-                        Some(ssh_keys),
-                        Some(github_tokens),
-                        tracked as Arc<dyn ScrubberSource>,
-                    )
+        let (
+            executor,
+            agent_runtime,
+            project_context,
+            providers,
+            ssh_keys,
+            github_tokens,
+            scrubber,
+        ) = match executor_source {
+            ExecutorSource::Injected(executor) => {
+                // Tests never touch the real Keychain.
+                let tracked = Arc::new(TrackedSecretStore::new(Arc::new(
+                    bs_vault::InMemorySecretStore::new(),
+                )));
+                let store: Arc<dyn bs_vault::SecretStore> = Arc::clone(&tracked) as _;
+                let ssh_keys = Arc::new(bs_vault::SshKeyStore::new(Arc::clone(&store)));
+                let github_tokens = Arc::new(bs_vault::GithubTokenStore::new(Arc::clone(&store)));
+                let providers =
+                    Arc::new(ProviderAuth::new(provider_config, store).with_audit(db.clone()));
+                // Build a lightweight non-started runtime solely to back `ProjectContext`
+                // with the exact same trust, deny-list, and connector logic used in production.
+                let scrub_source = Arc::clone(&tracked);
+                let context_runtime = AgentRuntime::new(
+                    runtime_config,
+                    RuntimeDeps {
+                        node_id: node_id.clone(),
+                        db: db.clone(),
+                        world_hub: Arc::clone(&world_hub),
+                        policy_gate: Arc::clone(&policy_gate),
+                        scrubber: Arc::new(move || scrub_source.scrubber()),
+                        sandbox: SandboxChoice::Unavailable("injected test executor".to_owned()),
+                        api: None,
+                        runner_override: None,
+                        providers: Some(Arc::clone(&providers)),
+                    },
+                );
+                let project_context = context_runtime.project_context();
+                (
+                    executor,
+                    None,
+                    project_context,
+                    providers,
+                    Some(ssh_keys),
+                    Some(github_tokens),
+                    tracked as Arc<dyn ScrubberSource>,
+                )
+            }
+            ExecutorSource::AgentRuntime => {
+                // One store for every writer, so the scrubber hears about every change.
+                let tracked = desktop_secret_store();
+                let providers = Arc::new(
+                    ProviderAuth::new(provider_config, Arc::clone(&tracked) as _)
+                        .with_audit(db.clone()),
+                );
+                if let Err(err) = providers.ensure_dirs() {
+                    tracing::warn!(error = %err, "could not create provider directories");
                 }
-                ExecutorSource::AgentRuntime => {
-                    // One store for every writer, so the scrubber hears about every change.
-                    let tracked = desktop_secret_store();
-                    let providers = Arc::new(
-                        ProviderAuth::new(provider_config, Arc::clone(&tracked) as _)
-                            .with_audit(db.clone()),
-                    );
-                    if let Err(err) = providers.ensure_dirs() {
-                        tracing::warn!(error = %err, "could not create provider directories");
-                    }
-                    let runtime = Arc::new(build_agent_runtime(
-                        runtime_config,
-                        &node_id,
-                        &db,
-                        &world_hub,
-                        &policy_gate,
-                        &tracked,
-                        Arc::clone(&providers),
-                    ));
-                    // The same key store the runtime gives to sessions.
-                    let ssh_keys = runtime.ssh_keys();
-                    // The same token store the session gateway reads.
-                    let github_tokens = runtime.github_tokens();
-                    (
-                        runtime.executor(),
-                        Some(runtime),
-                        providers,
-                        ssh_keys,
-                        github_tokens,
-                        tracked as Arc<dyn ScrubberSource>,
-                    )
-                }
-            };
+                let runtime = Arc::new(build_agent_runtime(
+                    runtime_config,
+                    &node_id,
+                    &db,
+                    &world_hub,
+                    &policy_gate,
+                    &tracked,
+                    Arc::clone(&providers),
+                ));
+                let project_context = runtime.project_context();
+                // The same key store the runtime gives to sessions.
+                let ssh_keys = runtime.ssh_keys();
+                // The same token store the session gateway reads.
+                let github_tokens = runtime.github_tokens();
+                (
+                    runtime.executor(),
+                    Some(runtime),
+                    project_context,
+                    providers,
+                    ssh_keys,
+                    github_tokens,
+                    tracked as Arc<dyn ScrubberSource>,
+                )
+            }
+        };
 
         let scheduler = Arc::new(SessionScheduler::new(
             node_id.clone(),
@@ -426,6 +456,7 @@ impl DesktopHostState {
             biometric_verifier,
             scrubber,
             agent_runtime,
+            project_context,
             providers,
             ssh_keys,
             github_tokens,

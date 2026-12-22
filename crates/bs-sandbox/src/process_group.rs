@@ -189,7 +189,7 @@ fn write_journal(path: &Path, file: &JournalFile) -> std::io::Result<()> {
 }
 
 /// Records a live group (the child was spawned with [`spawn_in_own_group`]).
-pub(crate) fn register_group(pgid: u32) {
+pub fn register_group(pgid: u32) {
     let leader_start = process_start_token(pgid);
     let mut reg = registry();
     reg.groups.insert(pgid, leader_start);
@@ -197,7 +197,7 @@ pub(crate) fn register_group(pgid: u32) {
 }
 
 /// Forgets a group after it was killed or reaped.
-pub(crate) fn unregister_group(pgid: u32) {
+pub fn unregister_group(pgid: u32) {
     let mut reg = registry();
     if reg.groups.remove(&pgid).is_some() {
         reg.persist();

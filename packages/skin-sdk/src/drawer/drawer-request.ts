@@ -1,4 +1,4 @@
-import type { BotId, ProjectId, SessionId } from "../types.js";
+import type { BotId, ProjectId, SelectedProjectFile, SessionId } from "../types.js";
 
 /** What a skin asks the drawer to show. `kind` selects the panel; the other fields are its inputs. */
 export type DrawerRequest =
@@ -7,6 +7,7 @@ export type DrawerRequest =
   | { kind: "workflow_launcher"; projectId?: ProjectId; catalogId?: string }
   | { kind: "bot_editor"; botId: BotId }
   | { kind: "context_manager"; projectId: ProjectId }
+  | { kind: "project_files"; projectId: ProjectId; file?: SelectedProjectFile }
   | { kind: "package_manager" }
   | {
       kind: "plugin_settings";
@@ -32,6 +33,8 @@ export function drawerTitle(request: DrawerRequest): string {
       return `Edit Bot · ${request.botId}`;
     case "context_manager":
       return `Context Mounts · ${request.projectId}`;
+    case "project_files":
+      return `Files · ${request.projectId}`;
     case "package_manager":
       return "Packages & Overlay";
     case "plugin_settings":
@@ -41,7 +44,11 @@ export function drawerTitle(request: DrawerRequest): string {
   }
 }
 
-const WIDE_KINDS: ReadonlySet<DrawerKind> = new Set(["session_inspector", "workflow_launcher"]);
+const WIDE_KINDS: ReadonlySet<DrawerKind> = new Set([
+  "session_inspector",
+  "workflow_launcher",
+  "project_files",
+]);
 
 /** Panels with much content get a wider drawer. */
 export function isWideDrawer(kind: DrawerKind): boolean {

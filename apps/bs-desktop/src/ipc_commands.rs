@@ -123,7 +123,7 @@ pub enum IpcCaller {
 
 impl IpcCaller {
     /// Core, Core windows and the skin: Bot Swarm's own UI. Any other window is not.
-    fn is_own_ui(&self) -> bool {
+    pub fn is_own_ui(&self) -> bool {
         matches!(
             self,
             Self::Core | Self::TrustedWindow { .. } | Self::Skin { .. }

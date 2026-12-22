@@ -131,6 +131,10 @@ pub(crate) struct RuntimeShared {
     pub logic_plugins: Arc<crate::logic_plugins::LogicPluginHost>,
     /// Self-update: builds and installs a Bot's commit of Bot Swarm after the user approves.
     pub self_update: Arc<crate::self_update::SelfUpdateService>,
+    /// OS-sandboxed Chromium manager (`Plan 13`). `None` without a secret store.
+    pub browser: Option<Arc<bs_browser::BrowserManager>>,
+    /// Extendable browser secret provider registry (native vault + 1Password).
+    pub browser_secret_providers: Option<Arc<bs_vault::BrowserSecretProviderRegistry>>,
     /// Build ID of the running app, if the app named it ([`AgentRuntime::set_build_id`]).
     pub build_id: RwLock<Option<String>>,
 }
@@ -280,8 +284,24 @@ impl AgentRuntime {
             deps.db.clone(),
             Arc::clone(&deps.world_hub),
         );
+        let browser_secret_providers = secret_store.as_ref().map(|store| {
+            Arc::new(bs_vault::BrowserSecretProviderRegistry::with_builtin(
+                Arc::clone(store),
+            ))
+        });
+        let browser = match (&secret_store, &browser_secret_providers) {
+            (Some(store), Some(providers)) => Some(Arc::new(bs_browser::BrowserManager::new(
+                config.bot_swarm_home.join("browsers"),
+                deps.db.clone(),
+                Arc::clone(store),
+                Arc::clone(providers),
+            ))),
+            _ => None,
+        };
         let shared = Arc::new_cyclic(|weak: &Weak<RuntimeShared>| RuntimeShared {
             self_update,
+            browser,
+            browser_secret_providers,
             subagents: Arc::new(SubagentManager::new(
                 Arc::clone(&deps.policy_gate),
                 Arc::new(crate::subagents::RuntimeSubagentExecutor::new(weak.clone())),
@@ -552,6 +572,14 @@ impl AgentRuntime {
 
         // A self-update outcome wakes the chat that asked for it.
         self.shared.self_update.attach_scheduler(scheduler);
+        // Hydrate any persisted 1Password / external browser secret providers from state.db.
+        if let (Some(store), Some(providers)) = (
+            &self.shared.secret_store,
+            &self.shared.browser_secret_providers,
+        ) {
+            crate::browser_tools::load_configured_providers(&self.shared.db, store, providers)
+                .await;
+        }
         // Before recovery: recovery records what each session lost for its restart notice.
         self.declare_boot(scheduler);
         let report = scheduler.recover_interrupted_sessions().await?;
@@ -605,6 +633,18 @@ impl AgentRuntime {
     /// The logic plugins of this node.
     pub fn logic_plugins(&self) -> Arc<crate::logic_plugins::LogicPluginHost> {
         Arc::clone(&self.shared.logic_plugins)
+    }
+
+    /// The OS-sandboxed browser manager of this node (used by trusted takeover & settings UI).
+    pub fn browser(&self) -> Option<Arc<bs_browser::BrowserManager>> {
+        self.shared.browser.clone()
+    }
+
+    /// Extendable browser secret provider registry (native vault + 1Password).
+    pub fn browser_secret_providers(
+        &self,
+    ) -> Option<Arc<bs_vault::BrowserSecretProviderRegistry>> {
+        self.shared.browser_secret_providers.clone()
     }
 
     /// Loads the logic plugins of the attached approval gate's packages now (new and changed

@@ -104,9 +104,10 @@ impl GoogleDriveConnector {
 
     async fn list_folder_files(
         &self,
+        parent_folder_id: &str,
         query_filter: Option<&str>,
     ) -> Result<Vec<DriveFileResource>, ContextError> {
-        let mut q = format!("'{}' in parents and trashed = false", self.folder_id);
+        let mut q = format!("'{parent_folder_id}' in parents and trashed = false");
         if let Some(search_q) = query_filter {
             let escaped = search_q.replace('\'', "\\'");
             q.push_str(&format!(" and fullText contains '{escaped}'"));
@@ -183,11 +184,29 @@ impl ContextConnector for GoogleDriveConnector {
 
     fn list_items<'a>(
         &'a self,
-        _subpath: Option<&'a str>,
+        subpath: Option<&'a str>,
     ) -> ContextBoxFuture<'a, Result<Vec<ContextItemMeta>, ContextError>> {
         Box::pin(async move {
-            let files = self.list_folder_files(None).await?;
-            Ok(files
+            let folder_id = match subpath.map(str::trim) {
+                None | Some("") | Some("/") => self.folder_id.clone(),
+                Some(raw) => {
+                    let id = raw.strip_prefix("gdrive://").unwrap_or(raw).trim();
+                    if id.is_empty()
+                        || id.contains('/')
+                        || id.contains("..")
+                        || id.contains('\'')
+                        || id.contains('\\')
+                        || id.chars().any(char::is_control)
+                    {
+                        return Err(ContextError::InvalidArgument(format!(
+                            "invalid Google Drive folder ID `{raw}`"
+                        )));
+                    }
+                    id.to_owned()
+                }
+            };
+            let files = self.list_folder_files(&folder_id, None).await?;
+            let mut items: Vec<ContextItemMeta> = files
                 .into_iter()
                 .map(|f| {
                     let is_dir = f.mime_type == GOOGLE_FOLDER_MIME;
@@ -205,7 +224,13 @@ impl ContextConnector for GoogleDriveConnector {
                         modified_ms,
                     }
                 })
-                .collect())
+                .collect();
+            items.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            });
+            Ok(items)
         })
     }
 
@@ -219,7 +244,9 @@ impl ContextConnector for GoogleDriveConnector {
             if trimmed.is_empty() || limit == 0 {
                 return Ok(Vec::new());
             }
-            let files = self.list_folder_files(Some(trimmed)).await?;
+            let files = self
+                .list_folder_files(&self.folder_id, Some(trimmed))
+                .await?;
             let mut hits = Vec::new();
             for file in files.into_iter().take(limit) {
                 let snippet = match self.fetch_file_content(&file).await {
@@ -294,7 +321,7 @@ impl ContextConnector for GoogleDriveConnector {
                 HashMap::new()
             };
 
-            let files = self.list_folder_files(None).await?;
+            let files = self.list_folder_files(&self.folder_id, None).await?;
             let mut stats = SyncStats::default();
 
             for file in files {

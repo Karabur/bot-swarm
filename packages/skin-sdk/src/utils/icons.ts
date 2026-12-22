@@ -5,23 +5,40 @@ import ArrowRight from "lucide/dist/esm/icons/arrow-right.mjs";
 import ArrowUp from "lucide/dist/esm/icons/arrow-up.mjs";
 import ArrowUpRight from "lucide/dist/esm/icons/arrow-up-right.mjs";
 import Blocks from "lucide/dist/esm/icons/blocks.mjs";
+import BookOpen from "lucide/dist/esm/icons/book-open.mjs";
 import Brain from "lucide/dist/esm/icons/brain.mjs";
 import Check from "lucide/dist/esm/icons/check.mjs";
+import ChevronDown from "lucide/dist/esm/icons/chevron-down.mjs";
 import ChevronLeft from "lucide/dist/esm/icons/chevron-left.mjs";
 import ChevronRight from "lucide/dist/esm/icons/chevron-right.mjs";
 import CircleCheck from "lucide/dist/esm/icons/circle-check.mjs";
+import Clock from "lucide/dist/esm/icons/clock.mjs";
 import Cloud from "lucide/dist/esm/icons/cloud.mjs";
+import Code from "lucide/dist/esm/icons/code.mjs";
+import Copy from "lucide/dist/esm/icons/copy.mjs";
+import CornerDownLeft from "lucide/dist/esm/icons/corner-down-left.mjs";
+import Eye from "lucide/dist/esm/icons/eye.mjs";
+import FileIcon from "lucide/dist/esm/icons/file.mjs";
+import FileCode from "lucide/dist/esm/icons/file-code.mjs";
+import FileImage from "lucide/dist/esm/icons/file-image.mjs";
+import FileText from "lucide/dist/esm/icons/file-text.mjs";
 import Focus from "lucide/dist/esm/icons/focus.mjs";
 import Folder from "lucide/dist/esm/icons/folder.mjs";
+import FolderOpen from "lucide/dist/esm/icons/folder-open.mjs";
 import FolderPlus from "lucide/dist/esm/icons/folder-plus.mjs";
+import FolderSearch from "lucide/dist/esm/icons/folder-search.mjs";
 import HardDrive from "lucide/dist/esm/icons/hard-drive.mjs";
 import ListTodo from "lucide/dist/esm/icons/list-todo.mjs";
+import MessageSquare from "lucide/dist/esm/icons/message-square.mjs";
 import MessageSquarePlus from "lucide/dist/esm/icons/message-square-plus.mjs";
+import PanelLeft from "lucide/dist/esm/icons/panel-left.mjs";
 import PanelRight from "lucide/dist/esm/icons/panel-right.mjs";
 import Pencil from "lucide/dist/esm/icons/pencil.mjs";
 import Plug from "lucide/dist/esm/icons/plug.mjs";
 import Plus from "lucide/dist/esm/icons/plus.mjs";
+import RefreshCw from "lucide/dist/esm/icons/refresh-cw.mjs";
 import RotateCcw from "lucide/dist/esm/icons/rotate-ccw.mjs";
+import Save from "lucide/dist/esm/icons/save.mjs";
 import Search from "lucide/dist/esm/icons/search.mjs";
 import Server from "lucide/dist/esm/icons/server.mjs";
 import Settings from "lucide/dist/esm/icons/settings.mjs";
@@ -44,23 +61,40 @@ const ICON_NODES = {
   "arrow-up": ArrowUp,
   "arrow-up-right": ArrowUpRight,
   blocks: Blocks,
+  "book-open": BookOpen,
   brain: Brain,
   check: Check,
+  "chevron-down": ChevronDown,
   "chevron-left": ChevronLeft,
   "chevron-right": ChevronRight,
   "circle-check": CircleCheck,
+  clock: Clock,
   cloud: Cloud,
+  code: Code,
+  copy: Copy,
+  "corner-down-left": CornerDownLeft,
+  eye: Eye,
+  file: FileIcon,
+  "file-code": FileCode,
+  "file-image": FileImage,
+  "file-text": FileText,
   focus: Focus,
   folder: Folder,
+  "folder-open": FolderOpen,
   "folder-plus": FolderPlus,
+  "folder-search": FolderSearch,
   "hard-drive": HardDrive,
   "list-todo": ListTodo,
+  "message-square": MessageSquare,
   "message-square-plus": MessageSquarePlus,
+  "panel-left": PanelLeft,
   "panel-right": PanelRight,
   pencil: Pencil,
   plug: Plug,
   plus: Plus,
+  "refresh-cw": RefreshCw,
   "rotate-ccw": RotateCcw,
+  save: Save,
   search: Search,
   server: Server,
   settings: Settings,

@@ -1,0 +1,39 @@
+[package]
+name = "bs-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+bs-proto.workspace = true
+bs-sandbox.workspace = true
+bs-storage.workspace = true
+bs-vault.workspace = true
+bytes.workspace = true
+chacha20poly1305.workspace = true
+chrono.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+libc.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+url.workspace = true
+walkdir.workspace = true
+zeroize.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tempfile.workspace = true

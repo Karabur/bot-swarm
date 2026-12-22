@@ -49,9 +49,17 @@ import type {
   PendingConfigTrustItem,
   PermissionDelta,
   PluginSettingsPayload,
+  ProjectFileContentView,
+  ProjectFileEntry,
+  ProjectFileMount,
+  ProjectFileSearchHit,
+  ProjectFilesListView,
+  ProjectFilesMountsView,
+  ProjectFilesSearchView,
   ProjectManifest,
   ProjectManifestView,
   ProjectSaveResult,
+  RecentFileView,
   SelfUpdateRequest,
   SelfUpdateView,
   SessionSpawnTaskResult,
@@ -200,6 +208,45 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   project_attach_bot: [{ project_id: "proj_a", bot_id: "bot_main" }],
   project_set_icon: [{ project_id: "proj_a", icon: "rocket" }],
   project_detach_bot: [{ project_id: "proj_a", bot_id: "bot_main" }],
+  project_files_mounts: [{ project_id: "proj_a" }],
+  project_files_list: [{ project_id: "proj_a", mount_id: "local_dir", subpath: "docs" }],
+  project_files_read: [
+    {
+      project_id: "proj_a",
+      mount_id: "local_dir",
+      uri: "local://local_dir/docs/architecture.md",
+      display_name: "architecture.md",
+      record_recent: true,
+    },
+  ],
+  project_files_search: [
+    {
+      project_id: "proj_a",
+      query: "architecture",
+      mount_id: "local_dir",
+      include_remote: false,
+      limit: 20,
+    },
+  ],
+  project_files_recent: [{ project_id: "proj_a", limit: 10 }],
+  project_files_record_recent: [
+    {
+      project_id: "proj_a",
+      mount_id: "local_dir",
+      uri: "local://local_dir/docs/architecture.md",
+      name: "architecture.md",
+      display_path: "docs/architecture.md",
+      insert_path: "/tmp/a/docs/architecture.md",
+      mount_kind: "local_dir",
+    },
+  ],
+  project_files_write_note: [
+    {
+      project_id: "proj_a",
+      relative_path: "specs/overview.md",
+      content: "# Overview\n",
+    },
+  ],
   bot_list_all: [],
   plugin_get_settings: [{ plugin_id: "p" }],
   plugin_save_settings: [{ plugin_id: "p", values: {} }],
@@ -875,9 +922,112 @@ const RESULT_SPECS: Record<
       size_bytes: "required",
     } satisfies Spec<PackageExportResult>,
   },
+  project_files_mounts: {
+    spec: {
+      project_id: "required",
+      mounts: "required",
+      notices: "required",
+      pending_config_trust: "required",
+    } satisfies Spec<ProjectFilesMountsView>,
+    nested: {
+      mounts: {
+        many: true,
+        spec: {
+          mount_id: "required",
+          kind: "required",
+          label: "required",
+          detail: "required",
+          writable: "required",
+          remote: "required",
+          root_path: "required",
+        } satisfies Spec<ProjectFileMount>,
+      },
+    },
+  },
+  project_files_list: {
+    spec: {
+      project_id: "required",
+      mount_id: "required",
+      subpath: "required",
+      items: "required",
+    } satisfies Spec<ProjectFilesListView>,
+    nested: {
+      items: {
+        many: true,
+        spec: {
+          mount_id: "required",
+          uri: "required",
+          name: "required",
+          rel_path: "required",
+          insert_path: "required",
+          is_dir: "required",
+          size_bytes: "required",
+          modified_ms: "required",
+        } satisfies Spec<ProjectFileEntry>,
+      },
+    },
+  },
+  project_files_read: {
+    spec: {
+      project_id: "required",
+      mount_id: "required",
+      mount_kind: "required",
+      mount_label: "required",
+      uri: "required",
+      name: "required",
+      display_path: "required",
+      insert_path: "required",
+      writable: "required",
+      mime_type: "required",
+      content_kind: "required",
+      content: "required",
+      data_url: "required",
+      size_bytes: "required",
+      total_lines: "required",
+      truncated: "required",
+    } satisfies Spec<ProjectFileContentView>,
+  },
+  project_files_search: {
+    spec: {
+      project_id: "required",
+      hits: "required",
+      errors: "required",
+      skipped_remote: "required",
+    } satisfies Spec<ProjectFilesSearchView>,
+    nested: {
+      hits: {
+        many: true,
+        spec: {
+          mount_id: "required",
+          mount_kind: "required",
+          mount_label: "required",
+          uri: "required",
+          name: "required",
+          display_path: "required",
+          insert_path: "required",
+          snippet: "required",
+          score: "required",
+        } satisfies Spec<ProjectFileSearchHit>,
+      },
+    },
+  },
+  project_files_recent: {
+    many: true,
+    spec: {
+      project_id: "required",
+      mount_id: "required",
+      mount_kind: "required",
+      uri: "required",
+      name: "required",
+      display_path: "required",
+      insert_path: "required",
+      opened_at_ms: "required",
+    } satisfies Spec<RecentFileView>,
+  },
 };
 // `worktree_discard` returns the same type as `worktree_merge`.
 RESULT_SPECS.worktree_discard = RESULT_SPECS.worktree_merge;
+RESULT_SPECS.project_files_write_note = RESULT_SPECS.project_files_read;
 
 function checkShape(where: string, value: unknown, spec: AnySpec): string[] {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {

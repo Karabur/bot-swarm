@@ -34,12 +34,20 @@ pub use repos::{
     VaultSecretsRepo, BOT_SECRET_NAME_PREFIX,
 };
 pub use repos::{
+    canonical_profile_id, BrowserProfileRecord, BrowserRepo, BrowserSecretCacheRecord,
+    BrowserSecretPolicyRecord, BrowserSecretProviderRecord, BrowserSettingsOverride,
+    BrowserTakeoverRecord, BOT_ACCESS_DENIED, BOT_ACCESS_USE_AND_SAVE, BOT_ACCESS_USE_ONLY,
+    BROWSER_SCOPE_NODE, TAKEOVER_STATUS_ACTIVE, TAKEOVER_STATUS_CANCELLED, TAKEOVER_STATUS_PENDING,
+    TAKEOVER_STATUS_RETURNED,
+};
+pub use repos::{
     default_user_deny_seed, normalize_deny_path, AuditLogQuery, AuditLogRecord, AuditRepo,
     BotRecord, BotsRepo, ChangeRequestRecord, ChangeRequestStatus, DefaultDenyEntry, DenyUpsert,
     DirectChatRecord, DirectChatScope, GroupChatRepo, GroupMessageRecord, NewAuditLog,
     NewSessionEvent, PackageReviewRecord, PackageSnapshotRecord, PackagesRepo,
     PeerSyncCursorRecord, PendingChatTurnRecord, PluginKvQuota, PluginKvRecord, ProjectRecord,
-    ProjectsRepo, SandboxDenyRecord, SandboxPolicyRepo, SessionEventRecord, SessionRecord,
+    ProjectsRepo, RecentFileRecord, RecentFilesRepo, SandboxDenyRecord, SandboxPolicyRepo,
+    SessionEventRecord, SessionRecord, MAX_RECENT_PER_PROJECT,
     SessionsRepo, StoredTrustStatus, TimerCursorRecord, WorkflowRunRecord, WorkflowStepRecord,
     WorkflowsRepo, DENY_ORIGIN_SEED, DENY_ORIGIN_USER, MAX_AUDIT_PAGE_SIZE,
 };

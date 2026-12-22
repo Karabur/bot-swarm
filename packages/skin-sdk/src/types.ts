@@ -999,3 +999,112 @@ export interface AccessRequestView {
   created_at_ms: number;
   resolved_at_ms: number | null;
 }
+
+/** One connected resource (context mount) of a Project (`project_files_mounts`). */
+export interface ProjectFileMount {
+  mount_id: string;
+  /** `local_dir`, `ssh_dir`, `google_drive`, `linear`, or `plugin`. */
+  kind: string;
+  /** Human-readable display label (folder name, custom label, `Shared Notes`, etc.). */
+  label: string;
+  /** Secondary detail (path, host, folder id, team). */
+  detail: string;
+  /** `true` for the Project's writable shared notes mount (`project_context`). */
+  writable: boolean;
+  /** `true` for remote mounts that require network access (`ssh_dir`, `google_drive`, `linear`). */
+  remote: boolean;
+  /** Canonical filesystem root for local folder mounts (`null` for notes and remote mounts). */
+  root_path: string | null;
+}
+
+/** Result of `project_files_mounts`. */
+export interface ProjectFilesMountsView {
+  project_id: ProjectId;
+  mounts: ProjectFileMount[];
+  notices: string[];
+  pending_config_trust: boolean;
+}
+
+/** One folder or file inside a Project resource (`project_files_list`). */
+export interface ProjectFileEntry {
+  mount_id: string;
+  uri: string;
+  name: string;
+  rel_path: string;
+  /** Path or context URI to insert into the chat input. */
+  insert_path: string;
+  is_dir: boolean;
+  size_bytes: number | null;
+  modified_ms: number | null;
+}
+
+/** Result of `project_files_list`. */
+export interface ProjectFilesListView {
+  project_id: ProjectId;
+  mount_id: string;
+  subpath: string;
+  items: ProjectFileEntry[];
+}
+
+/** How the in-app viewer displays a file. */
+export type FileContentKind = "markdown" | "text" | "image" | "binary";
+
+/** Result of `project_files_read` and `project_files_write_note`. */
+export interface ProjectFileContentView {
+  project_id: ProjectId;
+  mount_id: string;
+  mount_kind: string;
+  mount_label: string;
+  uri: string;
+  name: string;
+  display_path: string;
+  insert_path: string;
+  writable: boolean;
+  mime_type: string;
+  content_kind: FileContentKind;
+  content: string;
+  data_url: string | null;
+  size_bytes: number | null;
+  total_lines: number;
+  truncated: boolean;
+}
+
+/** One search hit returned by `project_files_search`. */
+export interface ProjectFileSearchHit {
+  mount_id: string;
+  mount_kind: string;
+  mount_label: string;
+  uri: string;
+  name: string;
+  display_path: string;
+  insert_path: string;
+  snippet: string;
+  score: number;
+}
+
+/** Result of `project_files_search`. */
+export interface ProjectFilesSearchView {
+  project_id: ProjectId;
+  hits: ProjectFileSearchHit[];
+  errors: string[];
+  skipped_remote: boolean;
+}
+
+/** One recently opened or referenced file (`project_files_recent`). */
+export interface RecentFileView {
+  project_id: ProjectId;
+  mount_id: string;
+  mount_kind: string;
+  uri: string;
+  name: string;
+  display_path: string;
+  insert_path: string;
+  opened_at_ms: number;
+}
+
+/** Pointer to a specific file inside a Project (suitable for viewer selection and future tabs). */
+export interface SelectedProjectFile {
+  mount_id: string;
+  uri: string;
+  name?: string;
+}

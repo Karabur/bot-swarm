@@ -1,6 +1,7 @@
 //! Secret storage, Aho-Corasick output scrubbing, HTTP credential proxy, and SUDO_ASKPASS helpers.
 
 pub mod askpass;
+pub mod browser_secrets;
 pub mod encrypted_file_vault;
 pub mod github_tokens;
 pub mod http_injector;
@@ -18,6 +19,16 @@ pub mod tracked;
 pub use askpass::{
     run_askpass_client_from_env, run_askpass_client_with_params, AskpassApprover, AskpassBoxFuture,
     AskpassBroker, AskpassClientRule, ENV_ASKPASS_NONCE, ENV_ASKPASS_SOCK, SUDO_EXECUTABLE,
+};
+pub use browser_secrets::{
+    bootstrap_onepassword_service_account, find_op_binary, generate_strong_password,
+    generate_totp_code, normalize_origin_pattern, onepassword_token_vault_key, origin_matches_url,
+    validate_onepassword_vault_name, BrowserSecretDraft, BrowserSecretKind, BrowserSecretMeta,
+    BrowserSecretPayload, BrowserSecretProvider, BrowserSecretProviderRegistry,
+    BuiltinVaultProvider, OnePasswordConfig, OnePasswordProvider, ProviderFuture,
+    SecretProviderCapabilities, SecretProviderStatus, BROWSER_PROFILE_KEY_PREFIX,
+    BROWSER_SECRET_VAULT_PREFIX, BUILTIN_BROWSER_PROVIDER_ID, DEFAULT_ONEPASSWORD_VAULT,
+    ONEPASSWORD_PROVIDER_KIND, ONEPASSWORD_TOKEN_VAULT_PREFIX,
 };
 pub use bs_proto::VaultLockState;
 pub use encrypted_file_vault::{

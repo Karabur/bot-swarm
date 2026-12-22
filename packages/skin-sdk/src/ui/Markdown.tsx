@@ -5,21 +5,25 @@ import { createElement, type CSSProperties, type ReactNode } from "react";
  * text node, and links accept only http(s) URLs, so tags such as `<script>` or
  * `<img onerror=...>` show as text.
  *
- * Supported: fenced code blocks (```lang), ATX headings (`#` to `######`), inline `code`,
- * **bold**, *italic*, bullet lists (`- ` / `* `), numbered lists (`1. ` / `1) `), pipe tables
- * (a header row, a `---` separator row, then body rows) and `http(s)://` links.
+ * Supported: fenced code blocks (```lang), ATX headings (`#` to `######`), blockquotes (`> `),
+ * horizontal rules (`---`), inline `code`, **bold**, *italic*, bullet lists (`- ` / `* `),
+ * numbered lists (`1. ` / `1) `), pipe tables (a header row, a `---` separator row, then body
+ * rows), `http(s)://` links, and relative document links via `onOpenLink`.
  *
  * With `renderMention`, each `@name` in plain text (not in code) becomes what it returns.
  */
 export function Markdown({
   text,
   renderMention,
+  onOpenLink,
 }: {
   text: string;
   renderMention?: RenderMention;
+  /** Called when the user clicks a relative (non-http) Markdown link, e.g. `./ux-rules.md`. */
+  onOpenLink?: (href: string) => void;
 }): ReactNode {
   return parseBlocks(text).map((block, index) => (
-    <Block key={index} block={block} mention={renderMention} />
+    <Block key={index} block={block} mention={renderMention} onOpenLink={onOpenLink} />
   ));
 }
 
@@ -37,6 +41,8 @@ type CellAlign = "left" | "center" | "right" | null;
 type MdBlock =
   | { type: "paragraph"; text: string }
   | { type: "heading"; level: number; text: string }
+  | { type: "quote"; text: string }
+  | { type: "hr" }
   | { type: "code"; lang: string; text: string }
   | { type: "list"; ordered: boolean; start: number; items: string[] }
   | { type: "table"; header: string[]; aligns: CellAlign[]; rows: string[][] };
@@ -92,6 +98,24 @@ function parseBlocks(raw: string): MdBlock[] {
       flush();
       blocks.push({ type: "heading", level: heading[1].length, text: heading[2] });
       i += 1;
+      continue;
+    }
+
+    if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
+      flush();
+      blocks.push({ type: "hr" });
+      i += 1;
+      continue;
+    }
+
+    if (/^\s{0,3}>\s?/.test(line)) {
+      flush();
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s{0,3}>\s?/, ""));
+        i += 1;
+      }
+      blocks.push({ type: "quote", text: quoteLines.join("\n") });
       continue;
     }
 
@@ -169,12 +193,34 @@ function cellAlign(separator: string): CellAlign {
   return null;
 }
 
-function Block({ block, mention }: { block: MdBlock; mention?: RenderMention }): ReactNode {
+function Block({
+  block,
+  mention,
+  onOpenLink,
+}: {
+  block: MdBlock;
+  mention?: RenderMention;
+  onOpenLink?: (href: string) => void;
+}): ReactNode {
   switch (block.type) {
     case "paragraph":
-      return <p className="bs-md-p">{inline(block.text, mention)}</p>;
+      return <p className="bs-md-p">{inline(block.text, mention, onOpenLink)}</p>;
     case "heading":
-      return createElement(`h${block.level}`, { className: "bs-md-h" }, inline(block.text, mention));
+      return createElement(
+        `h${block.level}`,
+        { className: "bs-md-h" },
+        inline(block.text, mention, onOpenLink),
+      );
+    case "quote":
+      return (
+        <blockquote className="bs-md-quote">
+          {parseBlocks(block.text).map((inner, idx) => (
+            <Block key={idx} block={inner} mention={mention} onOpenLink={onOpenLink} />
+          ))}
+        </blockquote>
+      );
+    case "hr":
+      return <hr className="bs-md-hr" />;
     case "code":
       return (
         <pre className="bs-md-pre" data-lang={block.lang || undefined}>
@@ -184,7 +230,9 @@ function Block({ block, mention }: { block: MdBlock; mention?: RenderMention }):
         </pre>
       );
     case "list": {
-      const items = block.items.map((item, index) => <li key={index}>{inline(item, mention)}</li>);
+      const items = block.items.map((item, index) => (
+        <li key={index}>{inline(item, mention, onOpenLink)}</li>
+      ));
       return block.ordered ? (
         <ol className="bs-md-ol" start={block.start !== 1 ? block.start : undefined}>
           {items}
@@ -194,7 +242,7 @@ function Block({ block, mention }: { block: MdBlock; mention?: RenderMention }):
       );
     }
     case "table":
-      return <Table {...block} mention={mention} />;
+      return <Table {...block} mention={mention} onOpenLink={onOpenLink} />;
   }
 }
 
@@ -203,6 +251,7 @@ function Table(props: {
   aligns: CellAlign[];
   rows: string[][];
   mention?: RenderMention;
+  onOpenLink?: (href: string) => void;
 }): ReactNode {
   const style = (column: number): CSSProperties | undefined => {
     const align = props.aligns[column];
@@ -214,7 +263,7 @@ function Table(props: {
         <tr>
           {props.header.map((cell, column) => (
             <th key={column} style={style(column)}>
-              {inline(cell, props.mention)}
+              {inline(cell, props.mention, props.onOpenLink)}
             </th>
           ))}
         </tr>
@@ -224,7 +273,7 @@ function Table(props: {
           <tr key={row}>
             {props.header.map((_, column) => (
               <td key={column} style={style(column)}>
-                {inline(cells[column] ?? "", props.mention)}
+                {inline(cells[column] ?? "", props.mention, props.onOpenLink)}
               </td>
             ))}
           </tr>
@@ -241,6 +290,13 @@ function isSafeHttpUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** True for a relative file/doc reference (no URI scheme and not a pure `#anchor`). */
+function isRelativeDocLink(href: string): boolean {
+  const trimmed = href.trim();
+  if (!trimmed || trimmed.startsWith("#")) return false;
+  return !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
 }
 
 const INLINE_TOKEN = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\([^)]+\))/g;
@@ -260,10 +316,14 @@ function plain(text: string, keyBase: string, mention?: RenderMention): ReactNod
 }
 
 /**
- * Inline `code`, **bold**, *italic*, [links](https://…) and `@mentions` (with `mention`);
- * everything else is plain text.
+ * Inline `code`, **bold**, *italic*, [links](https://…), relative doc links (with `onOpenLink`)
+ * and `@mentions` (with `mention`); everything else is plain text.
  */
-function inline(text: string, mention?: RenderMention): ReactNode[] {
+function inline(
+  text: string,
+  mention?: RenderMention,
+  onOpenLink?: (href: string) => void,
+): ReactNode[] {
   return text.split(INLINE_TOKEN).flatMap((token, index): ReactNode | ReactNode[] => {
     // `split` with one capture group puts the tokens at the odd indexes.
     if (index % 2 === 0) return plain(token, String(index), mention);
@@ -281,12 +341,27 @@ function inline(text: string, mention?: RenderMention): ReactNode[] {
       return <em key={index}>{plain(token.slice(1, -1), `${index}`, mention)}</em>;
     }
     const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
-    if (link && isSafeHttpUrl(link[2])) {
-      return (
-        <a key={index} href={link[2]} target="_blank" rel="noopener noreferrer">
-          {link[1]}
-        </a>
-      );
+    if (link) {
+      if (isSafeHttpUrl(link[2])) {
+        return (
+          <a key={index} href={link[2]} target="_blank" rel="noopener noreferrer">
+            {link[1]}
+          </a>
+        );
+      }
+      if (onOpenLink && isRelativeDocLink(link[2])) {
+        return (
+          <button
+            key={index}
+            type="button"
+            className="bs-md-link"
+            data-md-link={link[2]}
+            onClick={() => onOpenLink(link[2])}
+          >
+            {link[1]}
+          </button>
+        );
+      }
     }
     return token;
   });

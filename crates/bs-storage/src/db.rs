@@ -3,8 +3,9 @@
 use crate::error::{Result, StorageError};
 use crate::fs_perms;
 use crate::repos::{
-    AccessRepo, AuditRepo, BotsRepo, GroupChatRepo, PackagesRepo, ProjectsRepo, SandboxPolicyRepo,
-    SessionsRepo, TokenUsageRepo, TriggersRepo, VaultSecretsRepo, WorkflowsRepo,
+    AccessRepo, AuditRepo, BotsRepo, BrowserRepo, GroupChatRepo, PackagesRepo, ProjectsRepo,
+    RecentFilesRepo, SandboxPolicyRepo, SessionsRepo, TokenUsageRepo, TriggersRepo,
+    VaultSecretsRepo, WorkflowsRepo,
 };
 use rusqlite::{Connection, OpenFlags};
 use std::any::Any;
@@ -258,6 +259,17 @@ impl StorageDb {
     /// Returns a handle to the metadata of the vault secrets that Bots may use.
     pub fn vault_secrets(&self) -> VaultSecretsRepo {
         VaultSecretsRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the sandboxed browser settings, profiles, secret providers, and
+    /// takeover requests repository.
+    pub fn browser(&self) -> BrowserRepo {
+        BrowserRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the `recent_files` repository.
+    pub fn recent_files(&self) -> RecentFilesRepo {
+        RecentFilesRepo::new(self.clone())
     }
 }
 
