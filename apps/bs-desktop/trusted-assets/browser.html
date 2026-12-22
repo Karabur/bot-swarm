@@ -129,7 +129,7 @@
             <span class="name">1Password (Dedicated Vault — User-Facing Logins Only)</span>
             <span id="op-cli-badge" class="badge"></span>
           </div>
-          <p class="sub" style="margin:6px 0 0;">Creates or links a dedicated custom vault (never Personal/Private) via a vault-scoped Service Account so Bot Swarm can never reach your personal passwords. Cookies and sessions remain exclusively in Bot Swarm Vault.</p>
+          <p class="sub" style="margin:6px 0 0;">Creates or links a single whitelisted custom vault via a 1-vault Service Account token. Bot Swarm verifies the token can see ONLY that one dedicated custom vault—never any of your other vaults regardless of their name. Cookies and sessions remain exclusively in Bot Swarm Vault.</p>
           <div class="grid">
             <div class="field">
               <label for="op-vault">Dedicated Vault Name</label>
@@ -204,11 +204,6 @@
                 <option value="denied">Disabled for Bots</option>
               </select>
             </div>
-          </div>
-          <div class="row">
-            <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
-              <input id="sec-approve" type="checkbox" /> Ask for my approval on each autofill
-            </label>
           </div>
           <div class="row">
             <button id="btn-add-secret" class="primary">Save Login</button>
@@ -376,6 +371,19 @@
 
           const acts = el("div", null, "row");
           const revBtn = el("button", "Reveal (Touch ID)");
+          const hideBtn = el("button", "Hide");
+          hideBtn.hidden = true;
+          let hideTimer = null;
+          const clearReveal = () => {
+            if (hideTimer) {
+              clearTimeout(hideTimer);
+              hideTimer = null;
+            }
+            revealBox.textContent = "";
+            revealBox.hidden = true;
+            hideBtn.hidden = true;
+          };
+          hideBtn.addEventListener("click", clearReveal);
           revBtn.addEventListener("click", async () => {
             revBtn.disabled = true;
             try {
@@ -387,6 +395,9 @@
               if (r.notes) lines.push("Notes: " + r.notes);
               revealBox.textContent = lines.join("\n") || "(empty)";
               revealBox.hidden = false;
+              hideBtn.hidden = false;
+              if (hideTimer) clearTimeout(hideTimer);
+              hideTimer = setTimeout(clearReveal, 30000);
             } catch (e) {
               setStatus(statusEl, String(e), "error");
             } finally {
@@ -394,6 +405,7 @@
             }
           });
           acts.appendChild(revBtn);
+          acts.appendChild(hideBtn);
 
           const delBtn = el("button", "Delete");
           delBtn.addEventListener("click", async () => {
@@ -532,7 +544,7 @@
           bot_id: scope === "bot" ? target : null,
           project_id: scope === "project" ? target : null,
           bot_access: document.getElementById("sec-access").value,
-          require_per_use_approval: document.getElementById("sec-approve").checked,
+          require_per_use_approval: false,
         });
         document.getElementById("sec-label").value = "";
         document.getElementById("sec-origin").value = "";

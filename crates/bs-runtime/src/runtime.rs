@@ -572,13 +572,17 @@ impl AgentRuntime {
 
         // A self-update outcome wakes the chat that asked for it.
         self.shared.self_update.attach_scheduler(scheduler);
-        // Hydrate any persisted 1Password / external browser secret providers from state.db.
+        // Hydrate any persisted 1Password / external browser secret providers from state.db,
+        // and clean up orphaned browser takeovers / stale unsealed active dirs from prior runs.
         if let (Some(store), Some(providers)) = (
             &self.shared.secret_store,
             &self.shared.browser_secret_providers,
         ) {
             crate::browser_tools::load_configured_providers(&self.shared.db, store, providers)
                 .await;
+        }
+        if let Some(browser) = &self.shared.browser {
+            browser.recover_on_startup().await;
         }
         // Before recovery: recovery records what each session lost for its restart notice.
         self.declare_boot(scheduler);

@@ -9,17 +9,20 @@
 //! - Temporary user handover (`Owner::User` anti-shoulder-surfing lock + CDP screencast & input).
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use bs_proto::{BrowserConfig, BrowserProfileScope};
+use bs_proto::{BrowserConfig, BrowserProfileScope, BrowserSecretScope};
 use bs_storage::{
     canonical_profile_id, BrowserSecretPolicyRecord, BrowserTakeoverRecord, StorageDb,
-    BOT_ACCESS_USE_AND_SAVE, TAKEOVER_STATUS_ACTIVE, TAKEOVER_STATUS_CANCELLED,
-    TAKEOVER_STATUS_RETURNED,
+    BOT_ACCESS_USE_AND_SAVE, BOT_ACCESS_USE_ONLY, TAKEOVER_STATUS_ACTIVE,
+    TAKEOVER_STATUS_CANCELLED, TAKEOVER_STATUS_RETURNED,
 };
 use bs_vault::{
     generate_strong_password, generate_totp_code, origin_matches_url, BrowserSecretDraft,
@@ -29,13 +32,14 @@ use bs_vault::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot, Mutex};
+use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::cdp_pipe::CdpPipeClient;
-use crate::envelope::ProfileEnvelope;
+use crate::envelope::{create_private_dir, create_private_dir_tree, ProfileEnvelope};
 use crate::error::{BrowserError, Result};
 use crate::proxy::{validate_navigation_url, BrowserEgressProxy, BrowserProxyConfig};
-use crate::runtime::{managed_chromium_policy_json, BrowserRuntime};
+use crate::runtime::BrowserRuntime;
 use crate::sandbox::{build_browser_sandbox_command, BrowserSandboxInput};
 
 /// Maximum single file size copied into the browser upload staging area (25 MiB).
@@ -155,7 +159,7 @@ struct RunningProfile {
     uploads_dir: PathBuf,
     downloads_dir: PathBuf,
     cdp: Arc<CdpPipeClient>,
-    _proxy: BrowserEgressProxy,
+    proxy: BrowserEgressProxy,
 }
 
 struct ManagedTab {
@@ -167,12 +171,17 @@ struct ManagedTab {
     control: TabControlOwner,
     /// Map of short ref IDs (`e1`, `e2`, ...) -> `backendDOMNodeId` from the latest snapshot.
     refs: HashMap<String, i64>,
+    /// Password nodes blindly filled on the current page (masked even if page JS flips `type="text"`).
+    tainted_password_nodes: BTreeSet<i64>,
 }
 
 struct ActiveTakeover {
     request_id: String,
+    profile_id: String,
     tab_id: String,
+    is_active: bool,
     waiter: Option<oneshot::Sender<TakeoverResolution>>,
+    screencast_task: Option<JoinHandle<()>>,
 }
 
 /// Core singleton managing all sandboxed browser processes, profiles, tabs, and takeovers.
@@ -182,6 +191,8 @@ pub struct BrowserManager {
     envelope: ProfileEnvelope,
     providers: Arc<BrowserSecretProviderRegistry>,
     profiles: Mutex<HashMap<String, Arc<RunningProfile>>>,
+    /// Serializes concurrent `ensure_profile` launches per `profile_id` to avoid double-spawn races.
+    profile_init_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     tabs: Mutex<HashMap<String, ManagedTab>>,
     takeovers: Mutex<HashMap<String, ActiveTakeover>>,
     frames_tx: broadcast::Sender<TakeoverFrame>,
@@ -201,10 +212,40 @@ impl BrowserManager {
             envelope: ProfileEnvelope::new(secret_store),
             providers,
             profiles: Mutex::new(HashMap::new()),
+            profile_init_locks: Mutex::new(HashMap::new()),
             tabs: Mutex::new(HashMap::new()),
             takeovers: Mutex::new(HashMap::new()),
             frames_tx,
         }
+    }
+
+    /// Startup crash recovery: cancels any orphaned `'pending'`/`'active'` takeover rows from a
+    /// previous run and wipes any unsealed plaintext directories left under `browsers/active/`.
+    pub async fn recover_on_startup(&self) {
+        if let Err(err) = self
+            .db
+            .browser()
+            .cancel_all_pending_takeovers("core_startup")
+            .await
+        {
+            tracing::warn!(error = %err, "failed to cancel orphaned browser takeovers on startup");
+        }
+        let active_root = self.browsers_root.join("active");
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(entries) = fs::read_dir(&active_root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            let _ = fs::remove_file(&path);
+                        } else {
+                            let _ = fs::remove_dir_all(&path);
+                        }
+                    }
+                }
+            }
+        })
+        .await;
     }
 
     /// Subscribes to live screencast frames emitted during user takeover.
@@ -215,6 +256,19 @@ impl BrowserManager {
     /// Access to the secret provider registry.
     pub fn providers(&self) -> &Arc<BrowserSecretProviderRegistry> {
         &self.providers
+    }
+
+    /// Returns `(profile_id, committed_url)` for a Bot-owned tab (for `PolicyGate` evaluation).
+    pub async fn inspect_tab_context(
+        &self,
+        caller: &BrowserCaller,
+        tab_id: &str,
+    ) -> Result<(String, String)> {
+        let (profile, cdp_sid) = self.require_bot_tab(caller, tab_id).await?;
+        let (url, _) = committed_url_and_title(&profile.cdp, &cdp_sid)
+            .await
+            .unwrap_or_default();
+        Ok((profile.profile_id.clone(), url))
     }
 
     /// Resolves effective [`BrowserConfig`] and ensures the sandboxed Chromium process for the
@@ -238,9 +292,32 @@ impl BrowserManager {
             &caller.session_id,
         )?;
 
+        // Never open a new tab or attach to a profile that is currently locked in user takeover.
+        self.require_profile_not_in_takeover(&profile_id).await?;
+
+        let init_lock = {
+            let mut locks = self.profile_init_locks.lock().await;
+            Arc::clone(
+                locks
+                    .entry(profile_id.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _init_guard = init_lock.lock().await;
+
         {
             let guard = self.profiles.lock().await;
             if let Some(existing) = guard.get(&profile_id) {
+                // Keep live proxy policy & grants synchronized with latest Settings / caller.
+                existing
+                    .proxy
+                    .update_policy(BrowserProxyConfig {
+                        policy: cfg.network_policy,
+                        granted_local_endpoints: caller.granted_local_endpoints.clone(),
+                        allowlist: caller.egress_allowlist.clone(),
+                        authorizer: None,
+                    })
+                    .await;
                 return Ok(Arc::clone(existing));
             }
         }
@@ -254,13 +331,20 @@ impl BrowserManager {
         let uploads_dir = active_dir.join("exchange").join("uploads");
         let downloads_dir = active_dir.join("exchange").join("downloads");
 
-        for dir in [&profile_dir, &active_dir, &user_data_dir, &tmp_dir, &uploads_dir, &downloads_dir] {
-            fs::create_dir_all(dir)?;
+        // Enforce 0o700 on browsers root and every active/profile subdirectory.
+        create_private_dir(&self.browsers_root)?;
+        create_private_dir_tree(&self.browsers_root, &profile_dir)?;
+        // Wipe any leftover active directory before creating fresh private subdirs.
+        if let Ok(meta) = fs::symlink_metadata(&active_dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                let _ = fs::remove_file(&active_dir);
+            } else {
+                let _ = fs::remove_dir_all(&active_dir);
+            }
         }
-        // Write hardened managed policy JSON read-only into active_dir.
-        let policy_bytes = serde_json::to_vec_pretty(&managed_chromium_policy_json())
-            .map_err(|e| BrowserError::Sandbox(format!("policy JSON encode failed: {e}")))?;
-        fs::write(active_dir.join("policies.json"), policy_bytes)?;
+        for dir in [&active_dir, &user_data_dir, &tmp_dir, &uploads_dir, &downloads_dir] {
+            create_private_dir_tree(&self.browsers_root, dir)?;
+        }
 
         // Unseal persistent profile state into active_dir/user-data (skipped for Ephemeral).
         if cfg.profile_scope != BrowserProfileScope::Ephemeral {
@@ -327,7 +411,7 @@ impl BrowserManager {
             uploads_dir,
             downloads_dir,
             cdp,
-            _proxy: proxy,
+            proxy,
         });
 
         let mut guard = self.profiles.lock().await;
@@ -405,6 +489,7 @@ impl BrowserManager {
             owner_session_id: caller.session_id.clone(),
             control: TabControlOwner::Bot,
             refs: HashMap::new(),
+            tainted_password_nodes: BTreeSet::new(),
         };
         self.tabs.lock().await.insert(tab_id.clone(), managed);
 
@@ -418,6 +503,8 @@ impl BrowserManager {
     }
 
     /// Lists all active tabs owned by `caller.session_id`.
+    /// Tabs currently handed over to the user have their live URL and title redacted so Bots
+    /// cannot shoulder-surf OAuth/SSO callback tokens or magic links.
     pub async fn list_tabs(&self, caller: &BrowserCaller) -> Result<Vec<TabSummary>> {
         let owned: Vec<(String, String, String, bool)> = {
             let guard = self.tabs.lock().await;
@@ -436,7 +523,12 @@ impl BrowserManager {
         };
         let mut out = Vec::with_capacity(owned.len());
         for (tab_id, profile_id, cdp_sid, waiting) in owned {
-            let (url, title) = if let Ok(profile) = self.get_running_profile(&profile_id).await {
+            let (url, title) = if waiting {
+                (
+                    "<redacted during user takeover>".to_owned(),
+                    "<redacted during user takeover>".to_owned(),
+                )
+            } else if let Ok(profile) = self.get_running_profile(&profile_id).await {
                 committed_url_and_title(&profile.cdp, &cdp_sid)
                     .await
                     .unwrap_or_default()
@@ -458,6 +550,12 @@ impl BrowserManager {
     pub async fn navigate(&self, caller: &BrowserCaller, tab_id: &str, url: &str) -> Result<String> {
         let valid = validate_navigation_url(url)?.to_string();
         let (profile, cdp_sid) = self.require_bot_tab(caller, tab_id).await?;
+        {
+            let mut guard = self.tabs.lock().await;
+            if let Some(tab) = guard.get_mut(tab_id) {
+                tab.tainted_password_nodes.clear();
+            }
+        }
         let _ = profile
             .cdp
             .send("Page.navigate", json!({ "url": valid }), Some(&cdp_sid))
@@ -470,10 +568,17 @@ impl BrowserManager {
         Ok(committed)
     }
 
-    /// Captures a structured accessibility snapshot (masking password values) + matching
-    /// credential metadata (never secret bytes).
+    /// Captures a structured accessibility snapshot (masking password values AND any blindly
+    /// filled password nodes even if page JS flipped `type="text"`) + matching credential metadata.
     pub async fn snapshot(&self, caller: &BrowserCaller, tab_id: &str) -> Result<PageSnapshot> {
         let (profile, cdp_sid) = self.require_bot_tab(caller, tab_id).await?;
+        let tainted: BTreeSet<i64> = {
+            let guard = self.tabs.lock().await;
+            guard
+                .get(tab_id)
+                .map(|t| t.tainted_password_nodes.clone())
+                .unwrap_or_default()
+        };
         let (url, title) = committed_url_and_title(&profile.cdp, &cdp_sid).await?;
         let ax = profile
             .cdp
@@ -506,7 +611,7 @@ impl BrowserManager {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let is_password = is_ax_password_node(node, &role);
+                let is_password = tainted.contains(&backend_id) || is_ax_password_node(node, &role);
                 let value_preview = if is_password {
                     Some("<masked-password>".to_owned())
                 } else {
@@ -550,9 +655,23 @@ impl BrowserManager {
         })
     }
 
-    /// Captures a viewport PNG screenshot (blocked during user takeover).
+    /// Captures a viewport PNG screenshot (blocked during user takeover and while unsubmitted
+    /// blindly filled password fields are present on the page).
     pub async fn screenshot(&self, caller: &BrowserCaller, tab_id: &str) -> Result<Vec<u8>> {
         let (profile, cdp_sid) = self.require_bot_tab(caller, tab_id).await?;
+        let has_tainted = {
+            let guard = self.tabs.lock().await;
+            guard
+                .get(tab_id)
+                .is_some_and(|t| !t.tainted_password_nodes.is_empty())
+        };
+        if has_tainted {
+            return Err(BrowserError::PolicyDenied(
+                "screenshot is blocked while blindly filled password fields remain unsubmitted on \
+                 this page (submit or navigate away first)"
+                    .to_owned(),
+            ));
+        }
         let resp = profile
             .cdp
             .send(
@@ -649,7 +768,7 @@ impl BrowserManager {
         Ok(())
     }
 
-    /// Closes a Bot-owned tab.
+    /// Closes a Bot-owned tab (blocked while the tab or its profile is in user takeover).
     pub async fn close_tab(&self, caller: &BrowserCaller, tab_id: &str) -> Result<()> {
         let tab = {
             let mut guard = self.tabs.lock().await;
@@ -659,10 +778,27 @@ impl BrowserManager {
             if t.owner_session_id != caller.session_id {
                 return Err(BrowserError::TargetNotFound(tab_id.to_owned()));
             }
+            if let TabControlOwner::User { request_id } = &t.control {
+                return Err(BrowserError::PausedForUserTakeover {
+                    request_id: request_id.clone(),
+                });
+            }
+            let pid = t.profile_id.clone();
+            if let Some(req_id) = guard.values().find_map(|other| {
+                (other.profile_id == pid)
+                    .then(|| match &other.control {
+                        TabControlOwner::User { request_id } => Some(request_id.clone()),
+                        TabControlOwner::Bot => None,
+                    })
+                    .flatten()
+            }) {
+                return Err(BrowserError::PausedForUserTakeover { request_id: req_id });
+            }
             guard.remove(tab_id)
         };
         if let Some(tab) = tab {
             if let Ok(profile) = self.get_running_profile(&tab.profile_id).await {
+                let _ = fs::remove_dir_all(profile.uploads_dir.join(&tab.tab_id));
                 let _ = profile
                     .cdp
                     .send("Target.closeTarget", json!({ "targetId": tab.target_id }), None)
@@ -723,15 +859,17 @@ impl BrowserManager {
         Ok(())
     }
 
-    /// Lists downloaded filenames inside the browser's isolated `exchange/downloads/` folder.
+    /// Lists downloaded regular non-symlink filenames inside `exchange/downloads/`.
     pub async fn list_downloads(&self, caller: &BrowserCaller, tab_id: &str) -> Result<Vec<String>> {
         let (profile, _) = self.require_bot_tab(caller, tab_id).await?;
         let mut files = Vec::new();
         if let Ok(entries) = fs::read_dir(&profile.downloads_dir) {
             for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_file()) {
-                    if let Some(name) = entry.file_name().to_str() {
-                        files.push(name.to_owned());
+                if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                    if !meta.file_type().is_symlink() && meta.is_file() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            files.push(name.to_owned());
+                        }
                     }
                 }
             }
@@ -740,7 +878,9 @@ impl BrowserManager {
         Ok(files)
     }
 
-    /// Copies a downloaded file out of `exchange/downloads/` into a Core-verified Bot destination.
+    /// Copies a downloaded regular file out of `exchange/downloads/` into a Core-verified Bot
+    /// destination using `O_NOFOLLOW` on both source and destination (defeats browser-planted
+    /// download symlinks and dangling workspace symlinks).
     pub async fn save_download(
         &self,
         caller: &BrowserCaller,
@@ -758,40 +898,101 @@ impl BrowserManager {
         }
         let (profile, _) = self.require_bot_tab(caller, tab_id).await?;
         let src = profile.downloads_dir.join(download_name);
-        if !src.is_file() {
-            return Err(BrowserError::TargetNotFound(format!(
-                "download `{download_name}` not found"
+        let src_meta = fs::symlink_metadata(&src).map_err(|_| {
+            BrowserError::TargetNotFound(format!("download `{download_name}` not found"))
+        })?;
+        if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+            return Err(BrowserError::PolicyDenied(format!(
+                "refusing symlink or non-regular download `{download_name}`"
             )));
         }
+        // Reject any existing symlink at the destination or along its parents.
+        if let Ok(dest_meta) = fs::symlink_metadata(verified_dest_path) {
+            if dest_meta.file_type().is_symlink() || dest_meta.is_dir() {
+                return Err(BrowserError::PolicyDenied(
+                    "refusing to write download through a symlink or over a directory".to_owned(),
+                ));
+            }
+        }
         if let Some(parent) = verified_dest_path.parent() {
+            // Check existing ancestors for symlinks before creating missing subdirectories.
+            let mut cur = PathBuf::new();
+            for comp in parent.components() {
+                cur.push(comp);
+                if let Ok(m) = fs::symlink_metadata(&cur) {
+                    if m.file_type().is_symlink() && !matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+                        return Err(BrowserError::PolicyDenied(format!(
+                            "refusing download destination containing symlink `{}`",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
             fs::create_dir_all(parent)?;
         }
-        let bytes = fs::copy(&src, verified_dest_path)?;
+
+        let mut src_opts = OpenOptions::new();
+        src_opts.read(true);
+        #[cfg(unix)]
+        src_opts.custom_flags(libc::O_NOFOLLOW);
+        let mut src_file = src_opts.open(&src)?;
+        if !src_file.metadata()?.is_file() {
+            return Err(BrowserError::PolicyDenied(
+                "download source is not a regular file".to_owned(),
+            ));
+        }
+
+        let mut dst_opts = OpenOptions::new();
+        dst_opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            dst_opts.mode(0o600);
+            dst_opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut dst_file = dst_opts.open(verified_dest_path)?;
+        let bytes = io::copy(&mut src_file, &mut dst_file)?;
         Ok(bytes)
     }
 
     // --- Zero-Knowledge Browser Secret Operations ----------------------------------------
 
-    /// Lists matching credential metadata (never secret bytes) for `url` and `caller`.
+    /// Lists matching fillable Login credential metadata (including `secret_id`, never secret
+    /// bytes) for `url` and `caller`, enforcing `BrowserConfig.enabled`, `secret_scopes`,
+    /// `expires_at_ms`, and `bot_access`.
     pub async fn list_credentials_for_url(
         &self,
         caller: &BrowserCaller,
         url: &str,
     ) -> Result<Vec<BrowserSecretMeta>> {
+        let cfg = self
+            .db
+            .browser()
+            .resolve_config(caller.bot_id.as_deref(), caller.project_id.as_deref())
+            .await?;
+        if !cfg.enabled {
+            return Err(BrowserError::PolicyDenied(
+                "sandboxed browser is disabled in Settings for this Bot/Project".to_owned(),
+            ));
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let policies = self.db.browser().list_secret_policies().await?;
         let mut out = Vec::new();
         for p in policies {
-            if !policy_allows_caller(&p, caller) {
+            if p.kind != BrowserSecretKind::Login.as_str() {
+                continue;
+            }
+            if !policy_allows_caller(&p, caller, &cfg.secret_scopes, now_ms) {
                 continue;
             }
             if !url.is_empty() && !origin_matches_url(&p.allowed_origins, url) {
                 continue;
             }
             out.push(BrowserSecretMeta {
+                secret_id: Some(p.secret_id),
                 provider_id: p.provider_id,
                 external_item_id: p.external_item_id,
                 label: p.label,
-                kind: BrowserSecretKind::parse(&p.kind).unwrap_or(BrowserSecretKind::Login),
+                kind: BrowserSecretKind::Login,
                 allowed_origins: p.allowed_origins,
                 username_hint: p.username_hint,
                 has_totp: p.has_totp,
@@ -803,12 +1004,14 @@ impl BrowserManager {
     }
 
     /// Blindly autofills username, password, and optional TOTP into `tab_id` after verifying:
-    /// 1. Committed CDP frame origin matches the policy's `allowed_origins`.
-    /// 2. `password_ref` (if provided) resolves to a genuine `<input type="password">`.
-    /// 3. Secret scope & bot access policy permit this caller.
+    /// 1. `BrowserConfig.enabled`, `secret_scopes`, `expires_at_ms`, and `bot_access`.
+    /// 2. Both top-level frame AND each target node's owning frame origin match `allowed_origins`
+    ///    (re-verified AFTER fetching the secret to defeat TOCTOU/redirects/cross-origin iframes).
+    /// 3. `password_ref` resolves to a genuine `<input type="password">` and is injected atomically
+    ///    inside `Runtime.callFunctionOn` (defeating `onfocus` focus-hijack races).
     ///
-    /// Returns the raw secret values inside [`Zeroizing`] solely so Core can register them with
-    /// the session's `SecretScrubber` (never returned to the Bot).
+    /// Returns all injected sensitive values (including generated TOTP code) inside [`Zeroizing`]
+    /// so Core registers them with the session's dynamic `SecretScrubber`.
     #[allow(clippy::too_many_arguments)]
     pub async fn fill_credential(
         &self,
@@ -821,7 +1024,12 @@ impl BrowserManager {
         submit: bool,
     ) -> Result<Zeroizing<Vec<String>>> {
         let (profile, cdp_sid) = self.require_bot_tab(caller, tab_id).await?;
-        let (committed_url, _) = committed_url_and_title(&profile.cdp, &cdp_sid).await?;
+        let cfg = self
+            .db
+            .browser()
+            .resolve_config(caller.bot_id.as_deref(), caller.project_id.as_deref())
+            .await?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
 
         let policy = self
             .db
@@ -831,7 +1039,7 @@ impl BrowserManager {
             .ok_or_else(|| {
                 BrowserError::TargetNotFound(format!("browser secret `{secret_id}` not found"))
             })?;
-        if !policy_allows_caller(&policy, caller) {
+        if !policy_allows_caller(&policy, caller, &cfg.secret_scopes, now_ms) {
             return Err(BrowserError::PolicyDenied(format!(
                 "Bot is not permitted to use browser secret `{secret_id}`"
             )));
@@ -841,19 +1049,9 @@ impl BrowserManager {
                 "browser secret `{secret_id}` requires explicit user approval before filling"
             )));
         }
-        if !origin_matches_url(&policy.allowed_origins, &committed_url) {
-            return Err(BrowserError::PolicyDenied(format!(
-                "committed origin `{committed_url}` does not match allowed origins for `{secret_id}`"
-            )));
-        }
 
-        // Verify password target is actually `<input type="password">` BEFORE fetching secret.
         let password_node = match password_ref {
-            Some(r) => {
-                let bid = self.resolve_ref(tab_id, r).await?;
-                verify_password_input(&profile.cdp, &cdp_sid, bid).await?;
-                Some(bid)
-            }
+            Some(r) => Some(self.resolve_ref(tab_id, r).await?),
             None => None,
         };
         let username_node = match username_ref {
@@ -865,6 +1063,17 @@ impl BrowserManager {
             None => None,
         };
 
+        // Pre-check origin and target nodes before contacting external provider.
+        verify_target_nodes_and_origin(
+            &profile.cdp,
+            &cdp_sid,
+            &policy.allowed_origins,
+            username_node,
+            password_node,
+            totp_node,
+        )
+        .await?;
+
         let provider = self.providers.get(&policy.provider_id).ok_or_else(|| {
             BrowserError::TargetNotFound(format!(
                 "secret provider `{}` is not connected",
@@ -872,7 +1081,7 @@ impl BrowserManager {
             ))
         })?;
         let payload = provider.fetch_payload(&policy.external_item_id).await?;
-        let scrub_values = Zeroizing::new(payload.sensitive_values());
+        let mut scrub_vec = payload.sensitive_values();
 
         let BrowserSecretPayload::Login {
             username,
@@ -886,41 +1095,48 @@ impl BrowserManager {
             )));
         };
 
+        let totp_code = match totp_node {
+            Some(_) => {
+                let secret = totp_secret.as_deref().ok_or_else(|| {
+                    BrowserError::PolicyDenied(format!(
+                        "browser secret `{secret_id}` has no TOTP seed configured"
+                    ))
+                })?;
+                let code = generate_totp_code(secret, None)?;
+                scrub_vec.push(code.to_string());
+                Some(code)
+            }
+            None => None,
+        };
+
+        // Re-verify committed frame URLs & element types AFTER external provider fetch (anti-TOCTOU).
+        verify_target_nodes_and_origin(
+            &profile.cdp,
+            &cdp_sid,
+            &policy.allowed_origins,
+            username_node,
+            password_node,
+            totp_node,
+        )
+        .await?;
+
         if let Some(bid) = username_node {
-            focus_backend_node(&profile.cdp, &cdp_sid, bid).await?;
-            select_all_and_delete(&profile.cdp, &cdp_sid).await?;
-            let _ = profile
-                .cdp
-                .send("Input.insertText", json!({ "text": username }), Some(&cdp_sid))
-                .await?;
+            inject_input_value_atomically(&profile.cdp, &cdp_sid, bid, username, false).await?;
         }
         if let Some(bid) = password_node {
-            focus_backend_node(&profile.cdp, &cdp_sid, bid).await?;
-            select_all_and_delete(&profile.cdp, &cdp_sid).await?;
-            let _ = profile
-                .cdp
-                .send("Input.insertText", json!({ "text": password }), Some(&cdp_sid))
-                .await?;
+            inject_input_value_atomically(&profile.cdp, &cdp_sid, bid, password, true).await?;
+            let mut guard = self.tabs.lock().await;
+            if let Some(tab) = guard.get_mut(tab_id) {
+                tab.tainted_password_nodes.insert(bid);
+            }
         }
-        if let Some(bid) = totp_node {
-            let secret = totp_secret.as_deref().ok_or_else(|| {
-                BrowserError::PolicyDenied(format!(
-                    "browser secret `{secret_id}` has no TOTP seed configured"
-                ))
-            })?;
-            let code = generate_totp_code(secret, None)?;
-            focus_backend_node(&profile.cdp, &cdp_sid, bid).await?;
-            select_all_and_delete(&profile.cdp, &cdp_sid).await?;
-            let _ = profile
-                .cdp
-                .send(
-                    "Input.insertText",
-                    json!({ "text": code.as_str() }),
-                    Some(&cdp_sid),
-                )
-                .await?;
+        if let (Some(bid), Some(code)) = (totp_node, totp_code.as_ref()) {
+            inject_input_value_atomically(&profile.cdp, &cdp_sid, bid, code.as_str(), false).await?;
         }
         if submit {
+            if let Some(bid) = totp_node.or(password_node).or(username_node) {
+                let _ = focus_backend_node(&profile.cdp, &cdp_sid, bid).await;
+            }
             let _ = profile
                 .cdp
                 .send(
@@ -937,6 +1153,10 @@ impl BrowserManager {
                     Some(&cdp_sid),
                 )
                 .await?;
+            let mut guard = self.tabs.lock().await;
+            if let Some(tab) = guard.get_mut(tab_id) {
+                tab.tainted_password_nodes.clear();
+            }
         }
 
         let actor = caller
@@ -944,12 +1164,12 @@ impl BrowserManager {
             .as_deref()
             .unwrap_or(caller.session_id.as_str());
         let _ = self.db.browser().record_secret_use(secret_id, actor).await;
-        Ok(scrub_values)
+        Ok(Zeroizing::new(scrub_vec))
     }
 
     /// Blindly registers a new website account: Core generates a 32-char CSPRNG password, saves
-    /// the user-facing `Login` into `provider_id` (Bot Swarm Vault or 1Password `"Bot Swarm"`
-    /// vault), records its policy in `state.db`, and fills the form fields via CDP.
+    /// the user-facing `Login` into `provider_id` (Bot Swarm Vault or whitelisted 1Password
+    /// vault), records its policy in `state.db`, and injects it atomically via CDP.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_and_fill_login(
         &self,
@@ -963,6 +1183,15 @@ impl BrowserManager {
         confirm_password_ref: Option<&str>,
     ) -> Result<(BrowserSecretMeta, Zeroizing<Vec<String>>)> {
         let (profile, cdp_sid) = self.require_bot_tab(caller, tab_id).await?;
+        let scope = if caller.bot_id.is_some() {
+            "bot".to_owned()
+        } else if caller.project_id.is_some() {
+            "project".to_owned()
+        } else {
+            return Err(BrowserError::PolicyDenied(
+                "cannot save a new login without a Bot or Project scope".to_owned(),
+            ));
+        };
         let (committed_url, _) = committed_url_and_title(&profile.cdp, &cdp_sid).await?;
         let parsed = validate_navigation_url(&committed_url)?;
         let origin = format!(
@@ -971,21 +1200,37 @@ impl BrowserManager {
             parsed.host_str().unwrap_or_default(),
             parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
         );
+        let allowed_origins = vec![origin.clone()];
 
         let pw_bid = self.resolve_ref(tab_id, password_ref).await?;
-        verify_password_input(&profile.cdp, &cdp_sid, pw_bid).await?;
         let confirm_bid = match confirm_password_ref {
-            Some(r) => {
-                let bid = self.resolve_ref(tab_id, r).await?;
-                verify_password_input(&profile.cdp, &cdp_sid, bid).await?;
-                Some(bid)
-            }
+            Some(r) => Some(self.resolve_ref(tab_id, r).await?),
             None => None,
         };
         let user_bid = match username_ref {
             Some(r) => Some(self.resolve_ref(tab_id, r).await?),
             None => None,
         };
+        verify_target_nodes_and_origin(
+            &profile.cdp,
+            &cdp_sid,
+            &allowed_origins,
+            user_bid,
+            Some(pw_bid),
+            None,
+        )
+        .await?;
+        if let Some(cbid) = confirm_bid {
+            verify_target_nodes_and_origin(
+                &profile.cdp,
+                &cdp_sid,
+                &allowed_origins,
+                None,
+                Some(cbid),
+                None,
+            )
+            .await?;
+        }
 
         let provider = self.providers.get(provider_id).ok_or_else(|| {
             BrowserError::TargetNotFound(format!("secret provider `{provider_id}` not connected"))
@@ -998,11 +1243,11 @@ impl BrowserManager {
 
         let password = generate_strong_password(32)?;
         let scrub = Zeroizing::new(vec![password.to_string()]);
-        let meta = provider
+        let mut meta = provider
             .upsert_item(BrowserSecretDraft {
                 external_item_id: None,
                 label: label.to_owned(),
-                allowed_origins: vec![origin.clone()],
+                allowed_origins: allowed_origins.clone(),
                 payload: Zeroizing::new(BrowserSecretPayload::Login {
                     username: username.to_owned(),
                     password: password.to_string(),
@@ -1015,12 +1260,35 @@ impl BrowserManager {
             })
             .await?;
 
+        // Re-verify origin & password elements after external write (anti-TOCTOU).
+        verify_target_nodes_and_origin(
+            &profile.cdp,
+            &cdp_sid,
+            &allowed_origins,
+            user_bid,
+            Some(pw_bid),
+            None,
+        )
+        .await?;
+        if let Some(cbid) = confirm_bid {
+            verify_target_nodes_and_origin(
+                &profile.cdp,
+                &cdp_sid,
+                &allowed_origins,
+                None,
+                Some(cbid),
+                None,
+            )
+            .await?;
+        }
+
         let secret_id = format!("bsec_{}", ulid::Ulid::new().to_string().to_lowercase());
         let actor = caller
             .bot_id
             .as_deref()
             .unwrap_or(caller.session_id.as_str());
-        self.db
+        let saved = self
+            .db
             .browser()
             .upsert_secret_policy(
                 BrowserSecretPolicyRecord {
@@ -1032,11 +1300,7 @@ impl BrowserManager {
                     allowed_origins: meta.allowed_origins.clone(),
                     username_hint: meta.username_hint.clone(),
                     has_totp: meta.has_totp,
-                    scope: if caller.bot_id.is_some() {
-                        "bot".to_owned()
-                    } else {
-                        "global".to_owned()
-                    },
+                    scope,
                     bot_id: caller.bot_id.clone(),
                     project_id: caller.project_id.clone(),
                     bot_access: BOT_ACCESS_USE_AND_SAVE.to_owned(),
@@ -1050,36 +1314,26 @@ impl BrowserManager {
                 actor,
             )
             .await?;
+        meta.secret_id = Some(saved.secret_id);
 
         if let Some(bid) = user_bid {
-            focus_backend_node(&profile.cdp, &cdp_sid, bid).await?;
-            select_all_and_delete(&profile.cdp, &cdp_sid).await?;
-            let _ = profile
-                .cdp
-                .send("Input.insertText", json!({ "text": username }), Some(&cdp_sid))
-                .await?;
+            inject_input_value_atomically(&profile.cdp, &cdp_sid, bid, username, false).await?;
         }
-        focus_backend_node(&profile.cdp, &cdp_sid, pw_bid).await?;
-        select_all_and_delete(&profile.cdp, &cdp_sid).await?;
-        let _ = profile
-            .cdp
-            .send(
-                "Input.insertText",
-                json!({ "text": password.as_str() }),
-                Some(&cdp_sid),
-            )
+        inject_input_value_atomically(&profile.cdp, &cdp_sid, pw_bid, password.as_str(), true)
             .await?;
+        {
+            let mut guard = self.tabs.lock().await;
+            if let Some(tab) = guard.get_mut(tab_id) {
+                tab.tainted_password_nodes.insert(pw_bid);
+            }
+        }
         if let Some(bid) = confirm_bid {
-            focus_backend_node(&profile.cdp, &cdp_sid, bid).await?;
-            select_all_and_delete(&profile.cdp, &cdp_sid).await?;
-            let _ = profile
-                .cdp
-                .send(
-                    "Input.insertText",
-                    json!({ "text": password.as_str() }),
-                    Some(&cdp_sid),
-                )
+            inject_input_value_atomically(&profile.cdp, &cdp_sid, bid, password.as_str(), true)
                 .await?;
+            let mut guard = self.tabs.lock().await;
+            if let Some(tab) = guard.get_mut(tab_id) {
+                tab.tainted_password_nodes.insert(bid);
+            }
         }
 
         Ok((meta, scrub))
@@ -1094,6 +1348,15 @@ impl BrowserManager {
         label: &str,
     ) -> Result<BrowserSecretMeta> {
         let (profile, cdp_sid) = self.require_bot_tab(caller, tab_id).await?;
+        let scope = if caller.bot_id.is_some() {
+            "bot".to_owned()
+        } else if caller.project_id.is_some() {
+            "project".to_owned()
+        } else {
+            return Err(BrowserError::PolicyDenied(
+                "cannot save a browser session without a Bot or Project scope".to_owned(),
+            ));
+        };
         let (committed_url, _) = committed_url_and_title(&profile.cdp, &cdp_sid).await?;
         let parsed = validate_navigation_url(&committed_url)?;
         let origin = format!(
@@ -1113,7 +1376,7 @@ impl BrowserManager {
         let cookies_json = serde_json::to_string(&cookies.get("cookies").cloned().unwrap_or(json!([])))
             .map_err(|e| BrowserError::Cdp(format!("cookie encode failed: {e}")))?;
 
-        let meta = self
+        let mut meta = self
             .providers
             .store_session_bundle(BrowserSecretDraft {
                 external_item_id: None,
@@ -1133,7 +1396,8 @@ impl BrowserManager {
             .bot_id
             .as_deref()
             .unwrap_or(caller.session_id.as_str());
-        self.db
+        let saved = self
+            .db
             .browser()
             .upsert_secret_policy(
                 BrowserSecretPolicyRecord {
@@ -1145,11 +1409,7 @@ impl BrowserManager {
                     allowed_origins: meta.allowed_origins.clone(),
                     username_hint: None,
                     has_totp: false,
-                    scope: if caller.bot_id.is_some() {
-                        "bot".to_owned()
-                    } else {
-                        "global".to_owned()
-                    },
+                    scope,
                     bot_id: caller.bot_id.clone(),
                     project_id: caller.project_id.clone(),
                     bot_access: BOT_ACCESS_USE_AND_SAVE.to_owned(),
@@ -1163,6 +1423,7 @@ impl BrowserManager {
                 actor,
             )
             .await?;
+        meta.secret_id = Some(saved.secret_id);
         Ok(meta)
     }
 
@@ -1217,23 +1478,44 @@ impl BrowserManager {
             request_id.clone(),
             ActiveTakeover {
                 request_id,
+                profile_id: profile.profile_id.clone(),
                 tab_id: tab_id.to_owned(),
+                is_active: false,
                 waiter: Some(tx),
+                screencast_task: None,
             },
         );
         Ok((record, rx))
     }
 
     /// Called by the Core-trusted takeover window when the user clicks **Take Control**.
-    /// Starts CDP `Page.startScreencast` and forwards frames to [`Self::subscribe_takeover_frames`].
+    /// Idempotent if already active (never spawns duplicate screencast loops). Uses `Weak`
+    /// references to avoid retaining `CdpPipeClient` across shutdown.
     pub async fn start_takeover(&self, request_id: &str, actor: &str) -> Result<String> {
-        let tab_id = {
+        let (tab_id, already_active) = {
             let guard = self.takeovers.lock().await;
-            guard
+            let t = guard
                 .get(request_id)
-                .map(|t| t.tab_id.clone())
-                .ok_or_else(|| BrowserError::TargetNotFound(request_id.to_owned()))?
+                .ok_or_else(|| BrowserError::TargetNotFound(request_id.to_owned()))?;
+            (t.tab_id.clone(), t.is_active)
         };
+        if already_active {
+            return Ok(tab_id);
+        }
+
+        // Verify the tab is actually locked for this exact `request_id`.
+        {
+            let guard = self.tabs.lock().await;
+            let tab = guard
+                .get(&tab_id)
+                .ok_or_else(|| BrowserError::TargetNotFound(tab_id.clone()))?;
+            if tab.control != (TabControlOwner::User { request_id: request_id.to_owned() }) {
+                return Err(BrowserError::PolicyDenied(format!(
+                    "tab `{tab_id}` is not locked for takeover `{request_id}`"
+                )));
+            }
+        }
+
         let (profile, cdp_sid) = self.tab_profile_and_cdp(&tab_id).await?;
         self.db
             .browser()
@@ -1255,53 +1537,74 @@ impl BrowserManager {
             )
             .await?;
 
-        // Forward screencast frames in a background task until stopped.
+        // Forward screencast frames using a Weak CDP handle so shutdown is never kept alive.
         let mut rx = profile.cdp.subscribe_events();
-        let cdp_ack = Arc::clone(&profile.cdp);
+        let cdp_weak = Arc::downgrade(&profile.cdp);
         let frames_tx = self.frames_tx.clone();
         let req_id = request_id.to_owned();
         let tid = tab_id.clone();
         let sid_match = cdp_sid.clone();
-        tokio::spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                if ev.method == "Page.screencastFrame"
-                    && ev.session_id.as_deref() == Some(sid_match.as_str())
-                {
-                    let Some(data) = ev.params.get("data").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let meta = ev.params.get("metadata");
-                    let width = meta
-                        .and_then(|m| m.get("deviceWidth"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1280) as u32;
-                    let height = meta
-                        .and_then(|m| m.get("deviceHeight"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(800) as u32;
-                    let (url, _) = committed_url_and_title(&cdp_ack, &sid_match)
-                        .await
-                        .unwrap_or_default();
-                    let _ = frames_tx.send(TakeoverFrame {
-                        request_id: req_id.clone(),
-                        tab_id: tid.clone(),
-                        jpeg_b64: data.to_owned(),
-                        width,
-                        height,
-                        url,
-                    });
-                    if let Some(frame_sid) = ev.params.get("sessionId").and_then(Value::as_i64) {
-                        let _ = cdp_ack
-                            .send(
-                                "Page.screencastFrameAck",
-                                json!({ "sessionId": frame_sid }),
-                                Some(&sid_match),
-                            )
-                            .await;
+        let task = tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if ev.method == "Page.screencastFrame"
+                            && ev.session_id.as_deref() == Some(sid_match.as_str())
+                        {
+                            let Some(cdp_ack) = cdp_weak.upgrade() else {
+                                break;
+                            };
+                            let Some(data) = ev.params.get("data").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let meta = ev.params.get("metadata");
+                            let width = meta
+                                .and_then(|m| m.get("deviceWidth"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(1280) as u32;
+                            let height = meta
+                                .and_then(|m| m.get("deviceHeight"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(800) as u32;
+                            let (url, _) = committed_url_and_title(&cdp_ack, &sid_match)
+                                .await
+                                .unwrap_or_default();
+                            let _ = frames_tx.send(TakeoverFrame {
+                                request_id: req_id.clone(),
+                                tab_id: tid.clone(),
+                                jpeg_b64: data.to_owned(),
+                                width,
+                                height,
+                                url,
+                            });
+                            if let Some(frame_sid) =
+                                ev.params.get("sessionId").and_then(Value::as_i64)
+                            {
+                                let _ = cdp_ack
+                                    .send(
+                                        "Page.screencastFrameAck",
+                                        json!({ "sessionId": frame_sid }),
+                                        Some(&sid_match),
+                                    )
+                                    .await;
+                            }
+                        }
                     }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
+
+        let mut guard = self.takeovers.lock().await;
+        if let Some(t) = guard.get_mut(request_id) {
+            if let Some(old) = t.screencast_task.replace(task) {
+                old.abort();
+            }
+            t.is_active = true;
+        } else {
+            task.abort();
+        }
 
         Ok(tab_id)
     }
@@ -1310,10 +1613,15 @@ impl BrowserManager {
     pub async fn send_takeover_input(&self, request_id: &str, input: TakeoverInput) -> Result<()> {
         let tab_id = {
             let guard = self.takeovers.lock().await;
-            guard
+            let t = guard
                 .get(request_id)
-                .map(|t| t.tab_id.clone())
-                .ok_or_else(|| BrowserError::TargetNotFound(request_id.to_owned()))?
+                .ok_or_else(|| BrowserError::TargetNotFound(request_id.to_owned()))?;
+            if !t.is_active {
+                return Err(BrowserError::PolicyDenied(format!(
+                    "takeover `{request_id}` is not active yet"
+                )));
+            }
+            t.tab_id.clone()
         };
         let (profile, cdp_sid) = self.tab_profile_and_cdp(&tab_id).await?;
         match input {
@@ -1402,8 +1710,10 @@ impl BrowserManager {
         Ok(())
     }
 
-    /// Ends temporary user handover, stops screencasting, releases the `Owner::User` lock,
+    /// Ends temporary user handover, aborts the screencast loop, releases the `Owner::User` lock,
     /// and resumes the waiting Bot without leaking any keystrokes or intermediate frames.
+    /// When `cancelled` is `true` and the takeover only exists in SQLite (orphaned across a crash),
+    /// still marks the DB row cancelled so ghost approval cards can always be dismissed.
     pub async fn finish_takeover(
         &self,
         request_id: &str,
@@ -1411,12 +1721,34 @@ impl BrowserManager {
         user_note: Option<String>,
         actor: &str,
     ) -> Result<TakeoverResolution> {
-        let active = self
-            .takeovers
-            .lock()
-            .await
-            .remove(request_id)
-            .ok_or_else(|| BrowserError::TargetNotFound(request_id.to_owned()))?;
+        let active_opt = self.takeovers.lock().await.remove(request_id);
+        let Some(active) = active_opt else {
+            if cancelled {
+                if let Some(rec) = self
+                    .db
+                    .browser()
+                    .update_takeover_status(
+                        request_id,
+                        TAKEOVER_STATUS_CANCELLED,
+                        user_note.clone(),
+                        actor,
+                    )
+                    .await?
+                {
+                    return Ok(TakeoverResolution {
+                        request_id: rec.request_id,
+                        status: TAKEOVER_STATUS_CANCELLED.to_owned(),
+                        current_url: rec.url,
+                        user_note,
+                    });
+                }
+            }
+            return Err(BrowserError::TargetNotFound(request_id.to_owned()));
+        };
+
+        if let Some(task) = active.screencast_task {
+            task.abort();
+        }
 
         let mut current_url = String::new();
         if let Ok((profile, cdp_sid)) = self.tab_profile_and_cdp(&active.tab_id).await {
@@ -1432,6 +1764,7 @@ impl BrowserManager {
             let mut guard = self.tabs.lock().await;
             if let Some(tab) = guard.get_mut(&active.tab_id) {
                 tab.control = TabControlOwner::Bot;
+                tab.tainted_password_nodes.clear();
             }
         }
 
@@ -1457,9 +1790,43 @@ impl BrowserManager {
         Ok(resolution)
     }
 
-    /// Gracefully shuts down one running browser profile, re-sealing its encrypted envelope at
-    /// rest and wiping `active/<profile_id>`.
+    /// Gracefully shuts down one running browser profile, cancelling any active takeovers on it,
+    /// re-sealing its encrypted envelope at rest, and wiping `active/<profile_id>`.
     pub async fn shutdown_profile(&self, profile_id: &str) -> Result<()> {
+        // Cancel and abort any active takeovers belonging to this profile.
+        let orphan_takeovers: Vec<ActiveTakeover> = {
+            let mut guard = self.takeovers.lock().await;
+            let ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, t)| t.profile_id == profile_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
+        };
+        for t in orphan_takeovers {
+            if let Some(task) = t.screencast_task {
+                task.abort();
+            }
+            let _ = self
+                .db
+                .browser()
+                .update_takeover_status(
+                    &t.request_id,
+                    TAKEOVER_STATUS_CANCELLED,
+                    Some("Browser profile shut down".to_owned()),
+                    "core_shutdown",
+                )
+                .await;
+            if let Some(tx) = t.waiter {
+                let _ = tx.send(TakeoverResolution {
+                    request_id: t.request_id,
+                    status: TAKEOVER_STATUS_CANCELLED.to_owned(),
+                    current_url: String::new(),
+                    user_note: Some("Browser profile shut down".to_owned()),
+                });
+            }
+        }
+
         let running = self.profiles.lock().await.remove(profile_id);
         let Some(running) = running else {
             return Ok(());
@@ -1493,6 +1860,21 @@ impl BrowserManager {
 
     // --- Internal helpers ----------------------------------------------------------------
 
+    async fn require_profile_not_in_takeover(&self, profile_id: &str) -> Result<()> {
+        let guard = self.tabs.lock().await;
+        if let Some(req_id) = guard.values().find_map(|t| {
+            (t.profile_id == profile_id)
+                .then(|| match &t.control {
+                    TabControlOwner::User { request_id } => Some(request_id.clone()),
+                    TabControlOwner::Bot => None,
+                })
+                .flatten()
+        }) {
+            return Err(BrowserError::PausedForUserTakeover { request_id: req_id });
+        }
+        Ok(())
+    }
+
     async fn get_running_profile(&self, profile_id: &str) -> Result<Arc<RunningProfile>> {
         self.profiles
             .lock()
@@ -1519,6 +1901,16 @@ impl BrowserManager {
         caller: &BrowserCaller,
         tab_id: &str,
     ) -> Result<(Arc<RunningProfile>, String)> {
+        let cfg = self
+            .db
+            .browser()
+            .resolve_config(caller.bot_id.as_deref(), caller.project_id.as_deref())
+            .await?;
+        if !cfg.enabled {
+            return Err(BrowserError::PolicyDenied(
+                "sandboxed browser is disabled in Settings for this Bot/Project".to_owned(),
+            ));
+        }
         let (profile_id, cdp_sid) = {
             let guard = self.tabs.lock().await;
             let tab = guard
@@ -1532,7 +1924,20 @@ impl BrowserManager {
                     request_id: request_id.clone(),
                 });
             }
-            (tab.profile_id.clone(), tab.cdp_session_id.clone())
+            let pid = tab.profile_id.clone();
+            // Profile-wide anti-shoulder-surfing lock: block sibling tabs on the same profile
+            // while any tab is handed over to the user.
+            if let Some(req_id) = guard.values().find_map(|other| {
+                (other.profile_id == pid)
+                    .then(|| match &other.control {
+                        TabControlOwner::User { request_id } => Some(request_id.clone()),
+                        TabControlOwner::Bot => None,
+                    })
+                    .flatten()
+            }) {
+                return Err(BrowserError::PausedForUserTakeover { request_id: req_id });
+            }
+            (pid, tab.cdp_session_id.clone())
         };
         let profile = self.get_running_profile(&profile_id).await?;
         Ok((profile, cdp_sid))
@@ -1551,18 +1956,221 @@ impl BrowserManager {
     }
 }
 
-fn policy_allows_caller(policy: &BrowserSecretPolicyRecord, caller: &BrowserCaller) -> bool {
-    if policy.bot_access == bs_storage::BOT_ACCESS_DENIED {
+fn policy_allows_caller(
+    policy: &BrowserSecretPolicyRecord,
+    caller: &BrowserCaller,
+    allowed_scopes: &[BrowserSecretScope],
+    now_ms: i64,
+) -> bool {
+    if !matches!(
+        policy.bot_access.as_str(),
+        BOT_ACCESS_USE_ONLY | BOT_ACCESS_USE_AND_SAVE
+    ) {
         return false;
     }
+    if let Some(exp) = policy.expires_at_ms {
+        if exp <= now_ms {
+            return false;
+        }
+    }
     match policy.scope.as_str() {
-        "global" => true,
-        "bot" => policy.bot_id.as_deref() == caller.bot_id.as_deref() && caller.bot_id.is_some(),
+        "global" => allowed_scopes.contains(&BrowserSecretScope::Global),
+        "bot" => {
+            allowed_scopes.contains(&BrowserSecretScope::Bot)
+                && policy.bot_id.as_deref() == caller.bot_id.as_deref()
+                && caller.bot_id.is_some()
+        }
         "project" => {
-            policy.project_id.as_deref() == caller.project_id.as_deref()
+            allowed_scopes.contains(&BrowserSecretScope::Project)
+                && policy.project_id.as_deref() == caller.project_id.as_deref()
                 && caller.project_id.is_some()
         }
         _ => false,
+    }
+}
+
+fn find_frame_url_in_tree(frame_tree: &Value, target_frame_id: &str) -> Option<String> {
+    if let Some(frame) = frame_tree.get("frame") {
+        if frame.get("id").and_then(Value::as_str) == Some(target_frame_id) {
+            return frame.get("url").and_then(Value::as_str).map(ToOwned::to_owned);
+        }
+    }
+    if let Some(children) = frame_tree.get("childFrames").and_then(Value::as_array) {
+        for child in children {
+            if let Some(found) = find_frame_url_in_tree(child, target_frame_id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Verifies top-level committed URL, each target node's owning frame origin (defeating
+/// cross-origin iframe credential theft), and that password nodes are `<input type="password">`
+/// and TOTP/username nodes are `<input>` elements.
+async fn verify_target_nodes_and_origin(
+    cdp: &CdpPipeClient,
+    cdp_sid: &str,
+    allowed_origins: &[String],
+    username_node: Option<i64>,
+    password_node: Option<i64>,
+    totp_node: Option<i64>,
+) -> Result<()> {
+    let tree = cdp.send("Page.getFrameTree", json!({}), Some(cdp_sid)).await?;
+    let root_ft = tree
+        .get("frameTree")
+        .ok_or_else(|| BrowserError::Cdp("Page.getFrameTree missing frameTree".to_owned()))?;
+    let top_url = root_ft
+        .get("frame")
+        .and_then(|f| f.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !origin_matches_url(allowed_origins, top_url) {
+        return Err(BrowserError::PolicyDenied(format!(
+            "committed top-frame origin `{top_url}` does not match allowed origins"
+        )));
+    }
+
+    for (bid_opt, require_password) in [
+        (username_node, false),
+        (password_node, true),
+        (totp_node, false),
+    ] {
+        let Some(bid) = bid_opt else {
+            continue;
+        };
+        let desc = cdp
+            .send(
+                "DOM.describeNode",
+                json!({ "backendNodeId": bid }),
+                Some(cdp_sid),
+            )
+            .await?;
+        let node = desc.get("node").ok_or_else(|| {
+            BrowserError::PolicyDenied("could not inspect target DOM element".to_owned())
+        })?;
+        if let Some(fid) = node.get("frameId").and_then(Value::as_str) {
+            let frame_url = find_frame_url_in_tree(root_ft, fid).ok_or_else(|| {
+                BrowserError::PolicyDenied(
+                    "could not resolve target element's owning iframe origin".to_owned(),
+                )
+            })?;
+            if !origin_matches_url(allowed_origins, &frame_url) {
+                return Err(BrowserError::PolicyDenied(format!(
+                    "target element belongs to disallowed iframe origin `{frame_url}`"
+                )));
+            }
+        }
+        let name = node
+            .get("nodeName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !name.eq_ignore_ascii_case("INPUT") {
+            return Err(BrowserError::PolicyDenied(format!(
+                "refusing to inject credential into `<{name}>` (must be `<input>`)"
+            )));
+        }
+        if require_password {
+            let attrs = node
+                .get("attributes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut is_password = false;
+            for pair in attrs.as_chunks::<2>().0 {
+                if pair[0]
+                    .as_str()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("type"))
+                    && pair[1]
+                        .as_str()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("password"))
+                {
+                    is_password = true;
+                    break;
+                }
+            }
+            if !is_password {
+                return Err(BrowserError::PolicyDenied(
+                    "refusing to inject password into non-password input field".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Atomically verifies the target element inside its own DOM context and sets its value via the
+/// native `HTMLInputElement.prototype.value` setter (eliminating `DOM.focus` / `onfocus` focus-
+/// hijack races and working cleanly with React/Vue controlled inputs).
+async fn inject_input_value_atomically(
+    cdp: &CdpPipeClient,
+    cdp_sid: &str,
+    backend_id: i64,
+    value: &str,
+    require_password: bool,
+) -> Result<()> {
+    let resolved = cdp
+        .send(
+            "DOM.resolveNode",
+            json!({ "backendNodeId": backend_id }),
+            Some(cdp_sid),
+        )
+        .await?;
+    let object_id = resolved
+        .get("object")
+        .and_then(|o| o.get("objectId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrowserError::Cdp("DOM.resolveNode missing objectId".to_owned()))?;
+
+    let fn_decl = r#"function(val, reqPw) {
+        if (!this || this.tagName !== 'INPUT') { return 'not_input'; }
+        if (reqPw && String(this.type || '').toLowerCase() !== 'password') { return 'not_password'; }
+        const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+        if (desc && typeof desc.set === 'function') {
+            desc.set.call(this, val);
+        } else {
+            this.value = val;
+        }
+        this.dispatchEvent(new Event('input', { bubbles: true }));
+        this.dispatchEvent(new Event('change', { bubbles: true }));
+        return 'ok';
+    }"#;
+    let call_res = cdp
+        .send(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": fn_decl,
+                "arguments": [
+                    { "value": value },
+                    { "value": require_password }
+                ],
+                "returnByValue": true
+            }),
+            Some(cdp_sid),
+        )
+        .await?;
+    let _ = cdp
+        .send(
+            "Runtime.releaseObject",
+            json!({ "objectId": object_id }),
+            Some(cdp_sid),
+        )
+        .await;
+
+    let status = call_res
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match status {
+        "ok" => Ok(()),
+        "not_password" => Err(BrowserError::PolicyDenied(
+            "target field is no longer `<input type=\"password\">`; aborted injection".to_owned(),
+        )),
+        other => Err(BrowserError::PolicyDenied(format!(
+            "atomic credential injection rejected (`{other}`)"
+        ))),
     }
 }
 
@@ -1606,50 +2214,6 @@ fn is_ax_password_node(node: &Value, role: &str) -> bool {
                         .unwrap_or(false)
             })
         })
-}
-
-async fn verify_password_input(cdp: &CdpPipeClient, cdp_sid: &str, backend_id: i64) -> Result<()> {
-    let desc = cdp
-        .send(
-            "DOM.describeNode",
-            json!({ "backendNodeId": backend_id }),
-            Some(cdp_sid),
-        )
-        .await?;
-    let node = desc.get("node").ok_or_else(|| {
-        BrowserError::PolicyDenied("could not inspect target DOM element".to_owned())
-    })?;
-    let name = node
-        .get("nodeName")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !name.eq_ignore_ascii_case("INPUT") {
-        return Err(BrowserError::PolicyDenied(format!(
-            "refusing to inject password into `<{name}>` (must be `<input type=\"password\">`)"
-        )));
-    }
-    let attrs = node
-        .get("attributes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut is_password = false;
-    for pair in attrs.as_chunks::<2>().0 {
-        if pair[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case("type"))
-            && pair[1]
-                .as_str()
-                .is_some_and(|v| v.eq_ignore_ascii_case("password"))
-        {
-            is_password = true;
-            break;
-        }
-    }
-    if !is_password {
-        return Err(BrowserError::PolicyDenied(
-            "refusing to inject password into non-password input field (prevents screenshot/snapshot exfiltration)".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 async fn focus_backend_node(cdp: &CdpPipeClient, cdp_sid: &str, backend_id: i64) -> Result<()> {

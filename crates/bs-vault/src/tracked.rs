@@ -118,7 +118,26 @@ fn build_scrubber(store: &dyn SecretStore) -> SecretScrubber {
     let mut unreadable: Vec<String> = Vec::new();
     for name in names {
         match store.get_secret(&name) {
-            Ok(value) => entries.push((name, value)),
+            Ok(value) => {
+                // Unpack structured browser secret JSON items so inner passwords, TOTP seeds,
+                // cookies, and tokens are scrubbed individually rather than only the outer JSON.
+                if name.starts_with(crate::BROWSER_SECRET_VAULT_PREFIX) {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(value.as_str()) {
+                        if let Some(payload_val) = parsed.get("payload") {
+                            if let Ok(payload) = serde_json::from_value::<crate::BrowserSecretPayload>(
+                                payload_val.clone(),
+                            ) {
+                                for (idx, inner) in
+                                    payload.sensitive_values().into_iter().enumerate()
+                                {
+                                    entries.push((format!("{name}#inner{idx}"), Zeroizing::new(inner)));
+                                }
+                            }
+                        }
+                    }
+                }
+                entries.push((name, value));
+            }
             Err(VaultError::SecretNotFound(_)) => {}
             Err(err) => {
                 tracing::warn!(secret = %name, error = %err, "could not read a secret for output scrubbing");

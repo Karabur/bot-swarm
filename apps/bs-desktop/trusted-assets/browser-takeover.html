@@ -95,7 +95,9 @@
 
     function sendInput(input) {
       if (!requestId) return;
-      invoke("browser_takeover_input", { request_id: requestId, input }).catch(() => {});
+      invoke("browser_takeover_input", { request_id: requestId, input }).catch((err) => {
+        reasonEl.textContent = "Input error: " + String(err);
+      });
     }
 
     function coords(ev) {
@@ -150,7 +152,12 @@
 
     urlBar.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" && urlBar.value.trim()) {
-        sendInput({ kind: "navigate", url: urlBar.value.trim() });
+        let target = urlBar.value.trim();
+        if (!target.includes("://") && !target.startsWith("about:")) {
+          target = "https://" + target;
+          urlBar.value = target;
+        }
+        sendInput({ kind: "navigate", url: target });
       }
     });
     document.getElementById("btn-back").addEventListener("click", () => sendInput({ kind: "back" }));
@@ -180,8 +187,8 @@
     listen?.("bs://browser-takeover-active", () => { loadState(); });
     listen?.("bs://browser-takeover-frame", (ev) => {
       const f = ev?.payload;
-      if (!f || (requestId && f.request_id !== requestId)) return;
-      requestId = f.request_id;
+      // Never re-bind `requestId` from a stray frame when no takeover is active.
+      if (!f || !requestId || f.request_id !== requestId) return;
       frameWidth = f.width || 1280;
       frameHeight = f.height || 800;
       img.src = "data:image/jpeg;base64," + f.jpeg_b64;

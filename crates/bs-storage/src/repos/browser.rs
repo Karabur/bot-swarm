@@ -148,7 +148,8 @@ pub fn canonical_profile_id(
                 .map(clean)
                 .unwrap_or_else(|| clean(session_id));
             match project_id.filter(|p| !p.is_empty()) {
-                Some(proj) => Ok(format!("prof_bp_{bot}_{}", clean(proj))),
+                // Length-prefix `bot` so `("a_b", "c")` and `("a", "b_c")` never collide.
+                Some(proj) => Ok(format!("prof_bp_{}_{bot}__{}", bot.len(), clean(proj))),
                 None => Ok(format!("prof_bot_{bot}")),
             }
         }
@@ -495,6 +496,10 @@ impl BrowserRepo {
         self.db
             .write(move |conn| {
                 conn.execute(
+                    "DELETE FROM browser_secret_policies WHERE provider_id = ?1",
+                    params![provider_id],
+                )?;
+                conn.execute(
                     "DELETE FROM browser_secret_cache WHERE provider_id = ?1",
                     params![provider_id],
                 )?;
@@ -517,11 +522,45 @@ impl BrowserRepo {
             .await
     }
 
+    /// Removes any `browser_secret_policies` rows for `provider_id` whose `external_item_id` is
+    /// no longer in `keep_external_ids` (used during provider sync to prune deleted remote items).
+    pub async fn prune_provider_policies(
+        &self,
+        provider_id: &str,
+        keep_external_ids: &[String],
+    ) -> Result<usize> {
+        self.db.ensure_migrated().await?;
+        let provider_id = provider_id.to_owned();
+        let keep: std::collections::HashSet<String> = keep_external_ids.iter().cloned().collect();
+        self.db
+            .write(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT secret_id, external_item_id FROM browser_secret_policies \
+                     WHERE provider_id = ?1",
+                )?;
+                let existing: Vec<(String, String)> = stmt
+                    .query_map(params![provider_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                drop(stmt);
+                let mut removed = 0usize;
+                for (secret_id, ext_id) in existing {
+                    if !keep.contains(&ext_id) {
+                        removed += conn.execute(
+                            "DELETE FROM browser_secret_policies WHERE secret_id = ?1",
+                            params![secret_id],
+                        )?;
+                    }
+                }
+                Ok(removed)
+            })
+            .await
+    }
+
     // --- Secret Policies -----------------------------------------------------------------
 
     pub async fn upsert_secret_policy(
         &self,
-        policy: BrowserSecretPolicyRecord,
+        mut policy: BrowserSecretPolicyRecord,
         actor: &str,
     ) -> Result<BrowserSecretPolicyRecord> {
         self.db.ensure_migrated().await?;
@@ -529,6 +568,20 @@ impl BrowserRepo {
         let actor = actor.to_owned();
         self.db
             .write(move |conn| {
+                // If a row already exists for `(provider_id, external_item_id)` with a different
+                // `secret_id`, reuse its `secret_id` so upsert updates cleanly instead of hitting
+                // the `UNIQUE(provider_id, external_item_id)` constraint.
+                let existing_id: Option<String> = conn
+                    .query_row(
+                        "SELECT secret_id FROM browser_secret_policies \
+                         WHERE provider_id = ?1 AND external_item_id = ?2",
+                        params![policy.provider_id, policy.external_item_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = existing_id {
+                    policy.secret_id = id;
+                }
                 let origins_json = serde_json::to_string(&policy.allowed_origins)?;
                 conn.execute(
                     "INSERT INTO browser_secret_policies \
@@ -840,6 +893,55 @@ impl BrowserRepo {
             })
             .await
     }
+
+    /// Appends one audit log row for a browser file/security action.
+    pub async fn record_audit(
+        &self,
+        actor: &str,
+        action_kind: &str,
+        target: &str,
+        decision: &str,
+    ) -> Result<()> {
+        self.db.ensure_migrated().await?;
+        let actor = actor.to_owned();
+        let action_kind = action_kind.to_owned();
+        let target = target.to_owned();
+        let decision = decision.to_owned();
+        let now = Utc::now().timestamp_millis();
+        self.db
+            .write(move |conn| write_audit(conn, &actor, &action_kind, &target, &decision, now))
+            .await
+    }
+
+    /// Cancels all lingering `'pending'` or `'active'` takeover rows (used on startup recovery
+    /// so takeovers orphaned by a prior crash/restart never become undismissable ghost cards).
+    pub async fn cancel_all_pending_takeovers(&self, actor: &str) -> Result<usize> {
+        self.db.ensure_migrated().await?;
+        let actor = actor.to_owned();
+        let now = Utc::now().timestamp_millis();
+        self.db
+            .write(move |conn| {
+                let n = conn.execute(
+                    "UPDATE browser_takeover_requests \
+                     SET status = ?1, resolved_at_ms = ?2, \
+                         user_note = COALESCE(user_note, 'Cancelled on restart') \
+                     WHERE status IN ('pending', 'active')",
+                    params![TAKEOVER_STATUS_CANCELLED, now],
+                )?;
+                if n > 0 {
+                    write_audit(
+                        conn,
+                        &actor,
+                        "browser.takeover_recover_cancel",
+                        &format!("count:{n}"),
+                        "allow",
+                        now,
+                    )?;
+                }
+                Ok(n)
+            })
+            .await
+    }
 }
 
 fn write_audit(
@@ -929,7 +1031,12 @@ mod tests {
                 Some("proj_acme"),
                 "sess_1"
             )?,
-            "prof_bp_bot_qa_proj_acme"
+            "prof_bp_6_bot_qa__proj_acme"
+        );
+        // Delimiter collision freedom: ("a_b", "c") != ("a", "b_c")
+        assert_ne!(
+            canonical_profile_id(BrowserProfileScope::BotProject, Some("a_b"), Some("c"), "s1")?,
+            canonical_profile_id(BrowserProfileScope::BotProject, Some("a"), Some("b_c"), "s1")?,
         );
         assert_eq!(
             canonical_profile_id(BrowserProfileScope::Ephemeral, Some("bot_qa"), None, "sess_1")?,

@@ -166,9 +166,23 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
     assert_eq!(tab.profile_id, "prof_bot_bot_qa"); // default scope = bot!
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
-    // 2. Snapshot returns accessible refs + matching credential metadata (zero password bytes).
+    // 1b. Adversarial navigation checks: internal `about:*` and `file://` must be blocked.
+    assert!(matches!(
+        manager.navigate(&caller, &tab.tab_id, "about:version").await,
+        Err(BrowserError::PolicyDenied(_))
+    ));
+    assert!(matches!(
+        manager.navigate(&caller, &tab.tab_id, "file:///etc/passwd").await,
+        Err(BrowserError::PolicyDenied(_))
+    ));
+
+    // 2. Snapshot returns accessible refs + matching credential metadata WITH secret_id (zero password bytes).
     let snap = manager.snapshot(&caller, &tab.tab_id).await?;
     assert_eq!(snap.matching_credentials.len(), 1);
+    assert_eq!(
+        snap.matching_credentials[0].secret_id.as_deref(),
+        Some("bsec_acme")
+    );
     assert_eq!(
         snap.matching_credentials[0].username_hint.as_deref(),
         Some("qa-bot@acme.test")
@@ -212,7 +226,28 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
         "expected PolicyDenied for non-password input, got {trap_err:?}"
     );
 
-    // 4. Legitimate blind autofill into `<input type="password">` succeeds & returns scrub list.
+    // 4a. Fill with submit=false taints the password field: screenshot is blocked until submit!
+    let scrub_nosubmit = manager
+        .fill_credential(
+            &caller,
+            &tab.tab_id,
+            "bsec_acme",
+            Some(&user_ref),
+            Some(&pass_ref),
+            None,
+            false,
+        )
+        .await?;
+    assert!(scrub_nosubmit.iter().any(|s| s == "UltraSecretPassword!987"));
+    assert!(
+        matches!(
+            manager.screenshot(&caller, &tab.tab_id).await,
+            Err(BrowserError::PolicyDenied(_))
+        ),
+        "screenshot must be blocked while blindly filled password remains unsubmitted"
+    );
+
+    // 4b. Legitimate blind autofill with submit=true succeeds & clears taint.
     let scrub = manager
         .fill_credential(
             &caller,
@@ -227,6 +262,27 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
     assert!(scrub.iter().any(|s| s == "UltraSecretPassword!987"));
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
+    // 4c. Symlink planted in downloads_dir must never be listed or copied out by save_download.
+    #[cfg(unix)]
+    {
+        let host_secret = tmp.path().join("host_secret.txt");
+        std::fs::write(&host_secret, b"HOST_SSH_KEY")?;
+        let dl_dir = browsers_root
+            .join("active")
+            .join(&tab.profile_id)
+            .join("exchange/downloads");
+        std::os::unix::fs::symlink(&host_secret, dl_dir.join("evil.txt"))?;
+        let listed = manager.list_downloads(&caller, &tab.tab_id).await?;
+        assert!(!listed.contains(&"evil.txt".to_owned()));
+        let out_dest = tmp.path().join("out.txt");
+        assert!(matches!(
+            manager
+                .save_download(&caller, &tab.tab_id, "evil.txt", &out_dest)
+                .await,
+            Err(BrowserError::PolicyDenied(_))
+        ));
+    }
+
     // 5. Capture session cookies into native vault only.
     let captured = manager
         .capture_session(&caller, &tab.tab_id, "Acme QA Session")
@@ -234,7 +290,7 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
     assert_eq!(captured.provider_id, BUILTIN_BROWSER_PROVIDER_ID);
     assert_eq!(captured.kind, BrowserSecretKind::SessionBundle);
 
-    // 6. Temporary user takeover pauses Bot automation & streams frames, then hands back.
+    // 6. Temporary user takeover pauses Bot automation profile-wide, redacts URLs, and blocks close_tab/open_tab.
     let (takeover_rec, rx) = manager
         .request_takeover(&caller, &tab.tab_id, "Please verify CAPTCHA")
         .await?;
@@ -244,6 +300,24 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
     assert!(matches!(
         paused,
         Err(BrowserError::PausedForUserTakeover { .. })
+    ));
+    assert!(matches!(
+        manager.close_tab(&caller, &tab.tab_id).await,
+        Err(BrowserError::PausedForUserTakeover { .. })
+    ));
+    assert!(matches!(
+        manager.open_tab(&caller, Some("about:blank")).await,
+        Err(BrowserError::PausedForUserTakeover { .. })
+    ));
+    let tabs_during = manager.list_tabs(&caller).await?;
+    assert_eq!(tabs_during[0].url, "<redacted during user takeover>");
+
+    // Input before start_takeover must be rejected.
+    assert!(matches!(
+        manager
+            .send_takeover_input(&takeover_rec.request_id, TakeoverInput::Reload)
+            .await,
+        Err(BrowserError::PolicyDenied(_))
     ));
 
     let _ = manager.start_takeover(&takeover_rec.request_id, "user").await?;
@@ -262,8 +336,8 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
     let bot_res = rx.await?;
     assert_eq!(bot_res.user_note.as_deref(), Some("CAPTCHA solved"));
 
-    // 7. Shutdown seals profile envelope with XChaCha20-Poly1305 and deletes active dir.
-    manager.shutdown_profile(&tab.profile_id).await?;
+    // 7. shutdown_all seals profile envelope with XChaCha20-Poly1305 and deletes active dir.
+    manager.shutdown_all().await;
     let sealed_path = browsers_root
         .join("profiles")
         .join(&tab.profile_id)

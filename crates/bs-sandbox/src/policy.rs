@@ -274,6 +274,7 @@ impl SandboxSpec {
             bot_swarm_home.join("vault"),
             bot_swarm_home.join("state.db"),
             bot_swarm_home.join("bots"),
+            bot_swarm_home.join("browsers"),
         ]
     }
 

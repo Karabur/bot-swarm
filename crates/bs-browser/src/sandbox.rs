@@ -1,15 +1,15 @@
 //! OS-level sandbox builder for headless Chromium sibling processes (`Plan 13`).
 //!
 //! Strictly equal to or narrower than the Bot's own OS sandbox:
-//! - macOS: Seatbelt (`/usr/bin/sandbox-exec -p <sbpl>`) with `(deny default)`, explicit
-//!   Mach allowlist (local Mojo + minimal system/font/CoreServices), explicit Mach denials
-//!   for Keychain, clipboard (`pasteboard.1`), and `windowserver.active`, loopback-only
-//!   network locked to Core's `BrowserEgressProxy` port, and filesystem RW limited strictly
-//!   to the active profile directory, private tmp, and exchange downloads dir.
-//! - Linux: `bubblewrap` (`bwrap --unshare-all --unshare-net --die-with-parent`) with
-//!   read-only system/Chromium binds, synthetic `/home/bot` and `/dev/shm` tmpfs, and RW
-//!   limited strictly to the active profile directory, private tmp, and exchange dir.
-//! - Fail-closed: refuses to start if the host sandbox wrapper is missing.
+//! - macOS: Seatbelt (`/usr/bin/sandbox-exec -p <sbpl>`) with `(deny default)`, no blanket
+//!   `user-preference-read` / `mach-task-name` / `FSEvents`, explicit Mach denials for Keychain,
+//!   clipboard (`pasteboard.1`), `windowserver.active`, and `launchservicesd`, scoped exec/mmap
+//!   limited to system libraries + managed runtime root, TCP loopback-only egress locked strictly
+//!   to `127.0.0.1:<proxy_port>`, and filesystem RW limited strictly to this profile's active
+//!   user-data, private tmp, and exchange downloads dir.
+//! - Linux: Fail-closed `bubblewrap` requiring `--unshare-net` (never runs with open host network).
+//! - Fail-closed: refuses to start if the host sandbox wrapper is missing or any path overlaps
+//!   the deny list or exposes broad user directories.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,13 @@ pub struct BrowserSandboxInput {
 
 /// Builds the OS-enforced sandbox invocation for a headless Chromium instance.
 pub fn build_browser_sandbox_command(input: &BrowserSandboxInput) -> Result<BrowserSandboxCommand> {
+    if input.proxy_port == 0 {
+        return Err(BrowserError::Sandbox(
+            "browser egress proxy port must be non-zero".to_owned(),
+        ));
+    }
+    validate_paths_against_denies(input)?;
+
     #[cfg(target_os = "macos")]
     {
         build_macos_seatbelt_command(input)
@@ -64,16 +71,84 @@ pub fn build_browser_sandbox_command(input: &BrowserSandboxInput) -> Result<Brow
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = input;
         Err(BrowserError::Sandbox(
             "OS-sandboxed browser is only supported on macOS and Linux".to_owned(),
         ))
     }
 }
 
+/// Validates that no browser writable/readable root overlaps any denied path or exposes a broad
+/// host root such as `$HOME`, `/`, or `/tmp`.
+fn validate_paths_against_denies(input: &BrowserSandboxInput) -> Result<()> {
+    let user_data_dir = canonicalize_best_effort(&input.user_data_dir);
+    let tmp_dir = canonicalize_best_effort(&input.tmp_dir);
+    let uploads_dir = canonicalize_best_effort(&input.uploads_dir);
+    let downloads_dir = canonicalize_best_effort(&input.downloads_dir);
+    let runtime_root = canonicalize_best_effort(&input.runtime.readable_root);
+
+    let denied_canon: Vec<PathBuf> = input
+        .denied_paths
+        .iter()
+        .map(|p| canonicalize_best_effort(p))
+        .collect();
+
+    for path in [&user_data_dir, &tmp_dir, &downloads_dir, &uploads_dir] {
+        if let Some(d) = denied_canon
+            .iter()
+            .find(|d| *path == **d || path.starts_with(d) || d.starts_with(path))
+        {
+            return Err(BrowserError::Sandbox(format!(
+                "browser sandbox path `{}` overlaps denied path `{}`",
+                path.display(),
+                d.display()
+            )));
+        }
+    }
+
+    // Refuse overly broad `runtime_root` that would expose user data or the whole filesystem.
+    let mut forbidden_runtime_roots: Vec<PathBuf> = vec![
+        canonicalize_best_effort(Path::new("/")),
+        canonicalize_best_effort(Path::new("/tmp")),
+        canonicalize_best_effort(Path::new("/var")),
+        canonicalize_best_effort(Path::new("/Users")),
+        canonicalize_best_effort(Path::new("/home")),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            let h = canonicalize_best_effort(Path::new(&home));
+            forbidden_runtime_roots.push(h.clone());
+            forbidden_runtime_roots.push(h.join(".bot-swarm"));
+        }
+    }
+    if forbidden_runtime_roots.contains(&runtime_root) {
+        return Err(BrowserError::Sandbox(format!(
+            "refusing overly broad browser runtime root `{}`",
+            runtime_root.display()
+        )));
+    }
+    if let Some(d) = denied_canon
+        .iter()
+        .find(|d| runtime_root == **d || runtime_root.starts_with(d) || d.starts_with(&runtime_root))
+    {
+        return Err(BrowserError::Sandbox(format!(
+            "browser runtime root `{}` overlaps denied path `{}`",
+            runtime_root.display(),
+            d.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Generates the macOS Seatbelt SBPL profile for a sandboxed headless Chromium process.
 #[cfg(target_os = "macos")]
 pub fn generate_browser_seatbelt_profile(input: &BrowserSandboxInput) -> Result<String> {
+    if input.proxy_port == 0 {
+        return Err(BrowserError::Sandbox(
+            "browser egress proxy port must be non-zero".to_owned(),
+        ));
+    }
+    validate_paths_against_denies(input)?;
+
     let active_dir = canonicalize_best_effort(&input.active_dir);
     let user_data_dir = canonicalize_best_effort(&input.user_data_dir);
     let tmp_dir = canonicalize_best_effort(&input.tmp_dir);
@@ -87,57 +162,64 @@ pub fn generate_browser_seatbelt_profile(input: &BrowserSandboxInput) -> Result<
         .iter()
         .map(|p| canonicalize_best_effort(p))
         .collect();
-    for w in &writable_roots {
-        if let Some(d) = denied_canon.iter().find(|d| *w == *d || w.starts_with(d)) {
-            return Err(BrowserError::Sandbox(format!(
-                "browser writable path `{}` overlaps denied path `{}`",
-                w.display(),
-                d.display()
-            )));
-        }
-    }
 
     let mut lines = vec![
         "(version 1)".to_owned(),
         "(deny default)".to_owned(),
         String::new(),
-        ";; Process & IPC within the browser's own sandbox only".to_owned(),
-        "(allow process-exec)".to_owned(),
+        ";; Process & IPC strictly within the browser's own sandbox".to_owned(),
         "(allow process-fork)".to_owned(),
         "(allow signal (target same-sandbox))".to_owned(),
         "(allow process-info* (target same-sandbox))".to_owned(),
         "(allow sysctl-read)".to_owned(),
         "(allow ipc-posix-shm*)".to_owned(),
         "(allow file-read-metadata)".to_owned(),
-        "(allow file-map-executable)".to_owned(),
-        "(allow mach-register)".to_owned(),
-        "(allow mach-task-name)".to_owned(),
-        "(allow user-preference-read)".to_owned(),
-        "(allow file-ioctl)".to_owned(),
+        "(allow mach-register (local-name-prefix \"\"))".to_owned(),
+        "(allow mach-register (global-name-prefix \"chrome-headless-shell.MachPortRendezvousServer.\"))".to_owned(),
+        "(allow mach-register (global-name-prefix \"headless_shell.MachPortRendezvousServer.\"))".to_owned(),
+        "(allow mach-register (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\"))".to_owned(),
         String::new(),
-        ";; Strict Mach service allowlist: local Mojo ports + minimal system/font services".to_owned(),
+        ";; Executable mapping & exec restricted ONLY to immutable system libs + managed runtime".to_owned(),
+    ];
+
+    for exec_root in [
+        "/System",
+        "/usr/lib",
+        "/Library/Apple",
+        "/private/var/db/dyld",
+    ] {
+        let esc = escape_sbpl(exec_root)?;
+        lines.push(format!(
+            "(allow process-exec file-map-executable (subpath \"{esc}\"))"
+        ));
+    }
+    let rt_esc = escape_sbpl_path(&runtime_root)?;
+    lines.push(format!(
+        "(allow process-exec file-map-executable (subpath \"{rt_esc}\"))"
+    ));
+
+    lines.extend([
+        String::new(),
+        ";; Strict Mach service allowlist: local Mojo + chrome-headless-shell rendezvous + minimal system/fonts".to_owned(),
+        ";; Never allows com.google.Chrome.* (user's personal Chrome), FSEvents, or user-preference-read.".to_owned(),
         "(allow mach-lookup".to_owned(),
         "  (local-name-prefix \"\")".to_owned(),
-        "  (global-name-prefix \"org.chromium.\")".to_owned(),
-        "  (global-name-prefix \"com.google.Chrome.MachPortRendezvousServer.\")".to_owned(),
         "  (global-name-prefix \"chrome-headless-shell.MachPortRendezvousServer.\")".to_owned(),
         "  (global-name-prefix \"headless_shell.MachPortRendezvousServer.\")".to_owned(),
+        "  (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\")".to_owned(),
         "  (global-name \"com.apple.system.opendirectoryd.libinfo\")".to_owned(),
         "  (global-name \"com.apple.system.opendirectoryd.membership\")".to_owned(),
         "  (global-name \"com.apple.system.notification_center\")".to_owned(),
         "  (global-name \"com.apple.logd\")".to_owned(),
         "  (global-name \"com.apple.system.logger\")".to_owned(),
         "  (global-name \"com.apple.bsd.dirhelper\")".to_owned(),
-        "  (global-name \"com.apple.cfprefsd.daemon\")".to_owned(),
-        "  (global-name \"com.apple.cfprefsd.agent\")".to_owned(),
-        "  (global-name \"com.apple.FSEvents\")".to_owned(),
         "  (global-name \"com.apple.fonts\")".to_owned(),
         "  (global-name \"com.apple.FontObjectsServer\")".to_owned(),
         "  (global-name \"com.apple.CoreServices.coreservicesd\")".to_owned(),
         "  (global-name \"com.apple.PowerManagement.control\")".to_owned(),
         "  (global-name \"com.apple.SystemConfiguration.configd\")".to_owned(),
         ")".to_owned(),
-        ";; Explicit Mach denials: no Keychain, no Clipboard, no WindowServer, no LaunchServices".to_owned(),
+        ";; Explicit Mach denials: no Keychain, no Clipboard, no WindowServer, no LaunchServices, no cfprefsd".to_owned(),
         "(deny mach-lookup".to_owned(),
         "  (global-name \"com.apple.pasteboard.1\")".to_owned(),
         "  (global-name \"com.apple.SecurityServer\")".to_owned(),
@@ -145,41 +227,33 @@ pub fn generate_browser_seatbelt_profile(input: &BrowserSandboxInput) -> Result<
         "  (global-name \"com.apple.security.agent\")".to_owned(),
         "  (global-name \"com.apple.windowserver.active\")".to_owned(),
         "  (global-name \"com.apple.coreservices.launchservicesd\")".to_owned(),
+        "  (global-name \"com.apple.cfprefsd.daemon\")".to_owned(),
+        "  (global-name \"com.apple.cfprefsd.agent\")".to_owned(),
+        "  (global-name \"com.apple.FSEvents\")".to_owned(),
         ")".to_owned(),
         String::new(),
-        ";; Read-only system runtime, fonts, and Chromium binary bundle".to_owned(),
-    ];
+        ";; Read-only system runtime, fonts, and managed chrome-headless-shell bundle".to_owned(),
+    ]);
 
     for sys in [
         "/System",
         "/usr/lib",
         "/usr/share",
-        "/usr/bin",
-        "/bin",
         "/Library/Apple",
         "/Library/Fonts",
-        "/Library/Preferences",
         "/private/var/db/dyld",
         "/private/var/db/timezone",
         "/private/etc",
     ] {
         lines.push(format!("(allow file-read* (subpath \"{}\"))", escape_sbpl(sys)?));
     }
-    lines.push(format!(
-        "(allow file-read* (subpath \"{}\"))",
-        escape_sbpl_path(&runtime_root)?
-    ));
+    lines.push(format!("(allow file-read* (subpath \"{rt_esc}\"))"));
     lines.push(format!(
         "(allow file-read* (subpath \"{}\"))",
         escape_sbpl_path(&uploads_dir)?
     ));
-    // Managed policies.json lives read-only directly in active_dir.
-    lines.push(format!(
-        "(allow file-read* (literal \"{}\"))",
-        escape_sbpl_path(&active_dir.join("policies.json"))?
-    ));
     lines.push("(allow file-read-data (literal \"/\"))".to_owned());
-    lines.push("(allow file-read* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (literal \"/dev/tty\") (regex #\"^/dev/fd/\"))".to_owned());
+    lines.push("(allow file-read* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (regex #\"^/dev/fd/\"))".to_owned());
     lines.push("(allow file-write* (literal \"/dev/null\"))".to_owned());
     lines.push(String::new());
 
@@ -191,9 +265,9 @@ pub fn generate_browser_seatbelt_profile(input: &BrowserSandboxInput) -> Result<
         ));
     }
 
-    // Chromium's ProcessSingleton creates a dot-prefixed temp socket directory under
-    // DARWIN_USER_TEMP_DIR or /private/tmp because Unix socket paths are limited to 103 bytes.
-    // Restrict strictly to Chromium's own singleton subdir pattern—never the parent temp dir.
+    // `chrome-headless-shell`'s ProcessSingleton creates an `org.chromium.Chromium.*` socket
+    // directory under DARWIN_USER_TEMP_DIR or /private/tmp when user-data-dir exceeds the 103-byte
+    // sockaddr_un limit. Never allow `com.google.Chrome.*` (which belongs to personal Chrome.app).
     let mut singleton_prefixes = vec!["/private/tmp".to_owned()];
     if let Some(darwin_tmp) = macos_darwin_user_temp_dir() {
         singleton_prefixes.push(darwin_tmp);
@@ -201,18 +275,15 @@ pub fn generate_browser_seatbelt_profile(input: &BrowserSandboxInput) -> Result<
     for prefix in &singleton_prefixes {
         let re_prefix = escape_sbpl_regex_literal(prefix)?;
         lines.push(format!(
-            "(allow file-read* file-write* (regex #\"^{re_prefix}/\\.?com\\.google\\.Chrome\\.[^/]+(/.*)?$\"))"
-        ));
-        lines.push(format!(
             "(allow file-read* file-write* (regex #\"^{re_prefix}/\\.?org\\.chromium\\.Chromium\\.[^/]+(/.*)?$\"))"
         ));
     }
     lines.push(String::new());
 
-    lines.push(";; Network: loopback BrowserEgressProxy port ONLY (no direct internet, no mDNS)".to_owned());
+    lines.push(";; Network: TCP to Core's localhost BrowserEgressProxy port ONLY (no UDP, no external)".to_owned());
     lines.push("(deny network*)".to_owned());
     lines.push(format!(
-        "(allow network-outbound (remote ip \"localhost:{}\"))",
+        "(allow network-outbound (remote tcp \"localhost:{}\"))",
         input.proxy_port
     ));
     for dir in [&user_data_dir, &tmp_dir] {
@@ -227,17 +298,18 @@ pub fn generate_browser_seatbelt_profile(input: &BrowserSandboxInput) -> Result<
     for prefix in &singleton_prefixes {
         let re_prefix = escape_sbpl_regex_literal(prefix)?;
         lines.push(format!(
-            "(allow network-bind network-inbound (local unix-socket (regex #\"^{re_prefix}/\\.?(com\\.google\\.Chrome|org\\.chromium\\.Chromium)\\.[^/]+(/.*)?$\")))"
+            "(allow network-bind network-inbound (local unix-socket (regex #\"^{re_prefix}/\\.?org\\.chromium\\.Chromium\\.[^/]+(/.*)?$\")))"
         ));
         lines.push(format!(
-            "(allow network-outbound (remote unix-socket (regex #\"^{re_prefix}/\\.?(com\\.google\\.Chrome|org\\.chromium\\.Chromium)\\.[^/]+(/.*)?$\")))"
+            "(allow network-outbound (remote unix-socket (regex #\"^{re_prefix}/\\.?org\\.chromium\\.Chromium\\.[^/]+(/.*)?$\")))"
         ));
     }
     lines.push(String::new());
 
     lines.push(";; Explicit denials (placed last so they always win over every allow)".to_owned());
     let mut denied_set: BTreeSet<PathBuf> = denied_canon.into_iter().collect();
-    // Always explicitly deny user's personal macOS browser profiles & 1Password data.
+    // Deny user's personal browser profiles, 1Password, Keychain, SSH/cloud creds, and Bot Swarm
+    // sensitive trees (vault, state.db, profiles/, bots/, packages/) outside this profile's active_dir.
     if let Ok(home) = std::env::var("HOME") {
         let h = PathBuf::from(home);
         for extra in [
@@ -249,13 +321,36 @@ pub fn generate_browser_seatbelt_profile(input: &BrowserSandboxInput) -> Result<
             h.join("Library/Safari"),
             h.join("Library/Group Containers/2BUA8C4S2C.com.1password"),
             h.join("Library/Keychains"),
+            h.join("Library/Preferences"),
             h.join(".ssh"),
             h.join(".aws"),
             h.join(".gnupg"),
+            h.join(".bot-swarm/vault"),
+            h.join(".bot-swarm/bots"),
+            h.join(".bot-swarm/packages"),
+            h.join(".bot-swarm/browsers/profiles"),
         ] {
             let c = canonicalize_best_effort(&extra);
-            if !writable_roots.iter().any(|w| w.starts_with(&c)) {
+            if !writable_roots.iter().any(|w| w.starts_with(&c)) && !runtime_root.starts_with(&c) {
                 denied_set.insert(c);
+            }
+        }
+    }
+    // Also deny sibling profiles under the parent `active/` directory if `active_dir` is inside one.
+    if let Some(active_parent) = active_dir.parent() {
+        if let Some(browsers_root) = active_parent.parent() {
+            let profiles_sibling = canonicalize_best_effort(&browsers_root.join("profiles"));
+            if !writable_roots.iter().any(|w| w.starts_with(&profiles_sibling)) {
+                denied_set.insert(profiles_sibling);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(active_parent) {
+            for entry in entries.flatten() {
+                let sibling = canonicalize_best_effort(&entry.path());
+                if sibling != active_dir && !writable_roots.iter().any(|w| w.starts_with(&sibling))
+                {
+                    denied_set.insert(sibling);
+                }
             }
         }
     }
@@ -319,98 +414,17 @@ fn build_macos_seatbelt_command(input: &BrowserSandboxInput) -> Result<BrowserSa
     })
 }
 
+/// Fail-closed on Linux: `bwrap` without `--unshare-net` shares the host network namespace and
+/// would allow Chromium (running with `--no-sandbox`) to bypass `BrowserEgressProxy` and reach
+/// localhost, RFC 1918, cloud metadata, and abstract Unix sockets—strictly weaker than the Bot's
+/// own sandbox. Refuse to launch until a netns-isolated UDS/slirp proxy bridge is in place.
 #[cfg(target_os = "linux")]
-fn build_linux_bwrap_command(input: &BrowserSandboxInput) -> Result<BrowserSandboxCommand> {
-    let bwrap = find_binary("bwrap").ok_or_else(|| {
-        BrowserError::Sandbox(
-            "bubblewrap (`bwrap`) not found on PATH; refusing to run browser unsandboxed"
-                .to_owned(),
-        )
-    })?;
-    let user_data_dir = canonicalize_best_effort(&input.user_data_dir);
-    let tmp_dir = canonicalize_best_effort(&input.tmp_dir);
-    let uploads_dir = canonicalize_best_effort(&input.uploads_dir);
-    let downloads_dir = canonicalize_best_effort(&input.downloads_dir);
-    let runtime_root = canonicalize_best_effort(&input.runtime.readable_root);
-    let crashes = tmp_dir.join("crashes");
-    let _ = std::fs::create_dir_all(&crashes);
-
-    let mut args = vec![
-        "--unshare-pid".to_owned(),
-        "--unshare-ipc".to_owned(),
-        "--unshare-uts".to_owned(),
-        "--die-with-parent".to_owned(),
-        "--new-session".to_owned(),
-        "--proc".to_owned(),
-        "/proc".to_owned(),
-        "--dev".to_owned(),
-        "/dev".to_owned(),
-        "--tmpfs".to_owned(),
-        "/tmp".to_owned(),
-        "--tmpfs".to_owned(),
-        "/dev/shm".to_owned(),
-        "--tmpfs".to_owned(),
-        "/home/bot".to_owned(),
-    ];
-    for ro in [
-        "/usr",
-        "/lib",
-        "/lib64",
-        "/bin",
-        "/etc/ssl",
-        "/etc/fonts",
-        "/etc/resolv.conf",
-    ] {
-        if Path::new(ro).exists() {
-            args.push("--ro-bind".to_owned());
-            args.push(ro.to_owned());
-            args.push(ro.to_owned());
-        }
-    }
-    let rt_str = runtime_root.to_string_lossy().into_owned();
-    args.extend(["--ro-bind".to_owned(), rt_str.clone(), rt_str]);
-    let up_str = uploads_dir.to_string_lossy().into_owned();
-    args.extend(["--ro-bind".to_owned(), up_str.clone(), up_str]);
-
-    for rw in [&user_data_dir, &tmp_dir, &downloads_dir] {
-        let s = rw.to_string_lossy().into_owned();
-        args.extend(["--bind".to_owned(), s.clone(), s]);
-    }
-    args.push("--".to_owned());
-    args.push(input.runtime.executable.to_string_lossy().into_owned());
-    args.extend(hardened_chromium_args(
-        &user_data_dir,
-        &input.proxy_url,
-        &crashes,
-        input.runtime.is_headless_shell,
-        true,
-    ));
-
-    let env = vec![
-        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-        ("HOME".to_owned(), "/home/bot".to_owned()),
-        ("TMPDIR".to_owned(), tmp_dir.to_string_lossy().into_owned()),
-        ("LANG".to_owned(), "en_US.UTF-8".to_owned()),
-    ];
-    Ok(BrowserSandboxCommand {
-        executable: bwrap,
-        args,
-        cwd: tmp_dir,
-        env,
-        generated_sbpl: None,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn find_binary(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(name);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+fn build_linux_bwrap_command(_input: &BrowserSandboxInput) -> Result<BrowserSandboxCommand> {
+    Err(BrowserError::Sandbox(
+        "Linux browser sandbox refuses to launch without `--unshare-net` proxy bridging \
+         (sharing the host network namespace would bypass BrowserEgressProxy and SSRF guards)"
+            .to_owned(),
+    ))
 }
 
 #[cfg(target_os = "macos")]

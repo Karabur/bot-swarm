@@ -48,8 +48,8 @@ pub const BROWSER_PROFILE_KEY_PREFIX: &str = "browser.profile.";
 /// Key prefix inside [`SecretStore`] for 1Password Service Account tokens.
 pub const ONEPASSWORD_TOKEN_VAULT_PREFIX: &str = "provider.1password.";
 
-/// Built-in 1Password personal vault names that a Service Account must never target.
-const FORBIDDEN_PERSONAL_VAULTS: &[&str] = &["personal", "private", "employee", "shared"];
+/// Timeout for any `op` CLI invocation so a stalled subprocess never hangs Core.
+const OP_CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Category of a browser secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,6 +113,9 @@ pub enum SecretProviderStatus {
 /// Non-sensitive metadata safe to show in Settings and return to Bots (`browser.list_credentials`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserSecretMeta {
+    /// Bot Swarm policy ID (`bsec_...`) used by `browser.fill_credential` when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<String>,
     pub provider_id: String,
     pub external_item_id: String,
     pub label: String,
@@ -288,9 +291,24 @@ pub trait BrowserSecretProvider: Send + Sync {
 // Origin verification & password / TOTP helpers
 // =========================================================================================
 
+fn is_loopback_url_host(host: &str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+}
+
+fn validate_wildcard_suffix(suffix: &str) -> bool {
+    // Require at least two DNS labels (e.g. `*.acme.com`, never `*.com` or `*.`) and reject IPs.
+    !suffix.is_empty()
+        && !suffix.starts_with('.')
+        && !suffix.ends_with('.')
+        && !suffix.contains('*')
+        && suffix.contains('.')
+        && suffix.parse::<std::net::IpAddr>().is_err()
+}
+
 /// Normalizes an origin rule (`https://staging.acme.com` or `staging.acme.com` ->
-/// `https://staging.acme.com`). Rejects non-HTTP(S) schemes and plain `http://` for non-loopback
-/// hosts so credentials can never be downgraded onto unencrypted links.
+/// `https://staging.acme.com`). Rejects non-HTTP(S) schemes, single-label wildcards (`*.com`),
+/// and plain `http://` for non-loopback hosts so credentials can never be downgraded onto
+/// unencrypted links.
 pub fn normalize_origin_pattern(raw: &str) -> Result<String, VaultError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -308,7 +326,18 @@ pub fn normalize_origin_pattern(raw: &str) -> Result<String, VaultError> {
         .host_str()
         .ok_or_else(|| VaultError::InvalidHttpUrl(format!("origin `{raw}` has no host")))?
         .to_ascii_lowercase();
-    let is_loopback = host == "localhost" || host == "127.0.0.1" || host == "::1";
+    if let Some(suffix) = host.strip_prefix("*.") {
+        if !validate_wildcard_suffix(suffix) {
+            return Err(VaultError::InvalidHttpUrl(format!(
+                "overly broad or invalid wildcard origin `{raw}`"
+            )));
+        }
+    } else if host.contains('*') {
+        return Err(VaultError::InvalidHttpUrl(format!(
+            "invalid wildcard placement in origin `{raw}`"
+        )));
+    }
+    let is_loopback = is_loopback_url_host(&host);
     match scheme {
         "https" => {}
         "http" if is_loopback => {}
@@ -329,7 +358,8 @@ pub fn normalize_origin_pattern(raw: &str) -> Result<String, VaultError> {
 }
 
 /// Returns `true` iff `committed_url` (read from CDP frame tree) matches at least one
-/// `allowed_origins` entry by scheme, host (exact or `*.domain`), and explicit port (if specified).
+/// `allowed_origins` entry by exact RFC 6454 `(scheme, host, port)` tuple (with safe `*.domain.tld`
+/// subdomain wildcard support). Default ports are compared explicitly (`443` != `8443`, `80` != `3000`).
 pub fn origin_matches_url(allowed_origins: &[String], committed_url: &str) -> bool {
     let Ok(target) = Url::parse(committed_url) else {
         return false;
@@ -338,10 +368,7 @@ pub fn origin_matches_url(allowed_origins: &[String], committed_url: &str) -> bo
         return false;
     };
     let target_scheme = target.scheme();
-    if target_scheme != "https"
-        && !(target_scheme == "http"
-            && (target_host == "localhost" || target_host == "127.0.0.1" || target_host == "::1"))
-    {
+    if target_scheme != "https" && !(target_scheme == "http" && is_loopback_url_host(&target_host)) {
         return false;
     }
     let target_port = target.port_or_known_default();
@@ -359,16 +386,17 @@ pub fn origin_matches_url(allowed_origins: &[String], committed_url: &str) -> bo
         if parsed.scheme() != target_scheme {
             continue;
         }
-        if let Some(rule_port) = parsed.port() {
-            if Some(rule_port) != target_port {
-                continue;
-            }
+        // Strict port matching: `https://example.com` (443) NEVER matches `:8443`,
+        // and `http://localhost` (80) NEVER matches `:3000`.
+        if parsed.port_or_known_default() != target_port {
+            continue;
         }
         let Some(rule_host) = parsed.host_str().map(str::to_ascii_lowercase) else {
             continue;
         };
         if let Some(suffix) = rule_host.strip_prefix("*.") {
-            if target_host.len() > suffix.len() + 1
+            if validate_wildcard_suffix(suffix)
+                && target_host.len() > suffix.len() + 1
                 && target_host.ends_with(suffix)
                 && target_host.as_bytes()[target_host.len() - suffix.len() - 1] == b'.'
             {
@@ -604,6 +632,7 @@ impl BuiltinVaultProvider {
             }
         };
         BrowserSecretMeta {
+            secret_id: None,
             provider_id: BUILTIN_BROWSER_PROVIDER_ID.to_owned(),
             external_item_id: item.id.clone(),
             label: item.label.clone(),
@@ -761,12 +790,17 @@ impl BrowserSecretProvider for BuiltinVaultProvider {
 pub struct OnePasswordConfig {
     pub provider_id: String,
     pub display_name: String,
-    /// Dedicated custom vault name (default `"Bot Swarm"`). Personal/Private vaults are rejected.
+    /// Whitelisted dedicated custom vault name (default `"Bot Swarm"`).
+    /// Access is strictly enforced by a 1-vault whitelist on the Service Account token rather than
+    /// a blocklist of personal vault names (so a user's personal vault can be named anything).
     pub vault_name: String,
+    /// Immutable 1Password vault UUID pinned on connect/bootstrap (strictly whitelisted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<String>,
     /// When `true`, Bots and Core can only read items from this vault (never create/modify).
     #[serde(default)]
     pub read_only: bool,
-    /// Optional explicit path to the `op` CLI binary; auto-detected when `None`.
+    /// Optional explicit path to the `op` CLI binary (trusted paths only; auto-detected when `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_binary: Option<PathBuf>,
 }
@@ -777,13 +811,16 @@ impl Default for OnePasswordConfig {
             provider_id: ONEPASSWORD_PROVIDER_KIND.to_owned(),
             display_name: "1Password (Bot Swarm Vault)".to_owned(),
             vault_name: DEFAULT_ONEPASSWORD_VAULT.to_owned(),
+            vault_id: None,
             read_only: false,
             op_binary: None,
         }
     }
 }
 
-/// Validates that `vault_name` is a dedicated custom vault, never a built-in personal vault.
+/// Validates syntactic safety of a 1Password vault name (prevents CLI flag/grant injection via
+/// leading `-`, `:`, `,`, slashes, or control characters). Vault isolation is enforced by
+/// strict single-vault whitelisting on the Service Account token, not a vault-name blocklist.
 pub fn validate_onepassword_vault_name(vault_name: &str) -> Result<String, VaultError> {
     let trimmed = vault_name.trim();
     if trimmed.is_empty() || trimmed.len() > 80 {
@@ -791,23 +828,72 @@ pub fn validate_onepassword_vault_name(vault_name: &str) -> Result<String, Vault
             "1Password vault name must be 1..=80 characters".to_owned(),
         ));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if FORBIDDEN_PERSONAL_VAULTS.contains(&lower.as_str()) {
-        return Err(VaultError::SinkNotAllowed {
-            secret_name: trimmed.to_owned(),
-            sink: "1Password built-in personal/private vaults cannot be used; create a dedicated \
-                   custom vault such as `Bot Swarm`"
+    if trimmed.starts_with('-') {
+        return Err(VaultError::InvalidSecretName(
+            "1Password vault name cannot start with `-`".to_owned(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, ':' | ',' | '/' | '\\' | '\0') || c.is_control())
+    {
+        return Err(VaultError::InvalidSecretName(
+            "1Password vault name contains forbidden characters (`:`, `,`, slashes, or control chars)"
                 .to_owned(),
-        });
+        ));
     }
     Ok(trimmed.to_owned())
 }
 
-/// Locates the `op` CLI binary on `PATH` or common macOS/Linux install paths.
+/// Validates a `provider_id` slug (`[a-z0-9_-]{1,64}`).
+pub fn validate_provider_id(provider_id: &str) -> Result<String, VaultError> {
+    let trimmed = provider_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with('-')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(VaultError::InvalidSecretName(format!(
+            "invalid secret provider id `{provider_id}`"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates a 1Password item or vault ID (prevents CLI flag injection).
+pub fn validate_onepassword_item_id(id: &str) -> Result<&str, VaultError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(VaultError::InvalidSecretName(format!(
+            "invalid 1Password identifier `{id}`"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Trusted absolute install locations for the official 1Password CLI (`op`).
+const TRUSTED_OP_PATHS: &[&str] = &["/opt/homebrew/bin/op", "/usr/local/bin/op", "/usr/bin/op"];
+
+/// Locates the `op` CLI binary, preferring trusted system locations over `$PATH` so a compromised
+/// PATH directory cannot intercept `OP_SERVICE_ACCOUNT_TOKEN`.
 pub fn find_op_binary(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         if p.is_file() {
             return Some(p.to_path_buf());
+        }
+    }
+    for cand in TRUSTED_OP_PATHS {
+        let p = PathBuf::from(cand);
+        if p.is_file() {
+            return Some(p);
         }
     }
     if let Ok(path_var) = std::env::var("PATH") {
@@ -818,12 +904,6 @@ pub fn find_op_binary(explicit: Option<&Path>) -> Option<PathBuf> {
             }
         }
     }
-    for cand in ["/opt/homebrew/bin/op", "/usr/local/bin/op", "/usr/bin/op"] {
-        let p = PathBuf::from(cand);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
     None
 }
 
@@ -832,17 +912,189 @@ pub fn onepassword_token_vault_key(provider_id: &str) -> String {
     format!("{ONEPASSWORD_TOKEN_VAULT_PREFIX}{provider_id}.sa_token")
 }
 
+/// Parsed vault entry from `op vault list --format json` or `op vault get --format json`.
+#[derive(Debug, Deserialize)]
+struct OpVaultInfo {
+    id: String,
+    name: String,
+    #[serde(rename = "type", default)]
+    vault_type: Option<String>,
+}
+
+/// Verifies a Service Account token strictly against a **single-vault whitelist**:
+/// the token MUST see **exactly one** custom (`USER_CREATED`) vault matching the whitelisted
+/// `vault_id` (if pinned) or `vault_name`. If the token can reach *any* additional vault (including
+/// any personal vault of any name), fails closed and refuses connection.
+///
+/// Returns `(canonical_vault_id, canonical_vault_name)`.
+pub async fn verify_onepassword_single_vault_whitelist(
+    op_bin: &Path,
+    token: &str,
+    expected_vault_id: Option<&str>,
+    expected_vault_name: &str,
+) -> Result<(String, String), VaultError> {
+    let raw = run_op_with_token(op_bin, token, &["vault", "list", "--format", "json"], None).await?;
+    let vaults: Vec<OpVaultInfo> = serde_json::from_str(&raw).map_err(|e| {
+        VaultError::Backend(format!("invalid JSON from `op vault list`: {e}"))
+    })?;
+    if vaults.is_empty() {
+        return Err(VaultError::SinkNotAllowed {
+            secret_name: expected_vault_name.to_owned(),
+            sink: "1Password Service Account has access to 0 vaults; grant access to the \
+                   dedicated Bot Swarm vault only"
+                .to_owned(),
+        });
+    }
+    if vaults.len() != 1 {
+        let names: Vec<&str> = vaults.iter().map(|v| v.name.as_str()).collect();
+        return Err(VaultError::SinkNotAllowed {
+            secret_name: expected_vault_name.to_owned(),
+            sink: format!(
+                "1Password Service Account must be whitelisted to exactly ONE dedicated vault, \
+                 but this token can access {} vaults ({}). Create a Service Account scoped to \
+                 only your dedicated Bot Swarm vault.",
+                vaults.len(),
+                names.join(", ")
+            ),
+        });
+    }
+    let only = &vaults[0];
+    if let Some(vt) = only.vault_type.as_deref() {
+        if !vt.eq_ignore_ascii_case("USER_CREATED") {
+            return Err(VaultError::SinkNotAllowed {
+                secret_name: only.name.clone(),
+                sink: format!(
+                    "1Password vault `{}` has built-in type `{vt}`; only dedicated user-created \
+                     custom vaults (`USER_CREATED`) may be whitelisted for Bot Swarm",
+                    only.name
+                ),
+            });
+        }
+    }
+    if let Some(pin_id) = expected_vault_id {
+        if only.id != pin_id {
+            return Err(VaultError::SinkNotAllowed {
+                secret_name: only.name.clone(),
+                sink: format!(
+                    "1Password Service Account vault `{}` (`{}`) does not match whitelisted vault id `{pin_id}`",
+                    only.name, only.id
+                ),
+            });
+        }
+    } else if !only.name.eq_ignore_ascii_case(expected_vault_name) && only.id != expected_vault_name {
+        return Err(VaultError::SinkNotAllowed {
+            secret_name: only.name.clone(),
+            sink: format!(
+                "1Password Service Account only grants access to vault `{}`, not whitelisted vault `{expected_vault_name}`",
+                only.name
+            ),
+        });
+    }
+    let _ = validate_onepassword_item_id(&only.id)?;
+    Ok((only.id.clone(), only.name.clone()))
+}
+
+/// Spawns `op` in a fresh private `0o700` temp HOME with `env_clear()`, strict timeout,
+/// and stderr scrubbing of `token`.
+async fn run_op_with_token(
+    op_bin: &Path,
+    token: &str,
+    args: &[&str],
+    stdin_json: Option<Zeroizing<String>>,
+) -> Result<Zeroizing<String>, VaultError> {
+    let temp_home = create_private_op_temp_dir()?;
+    let mut cmd = Command::new(op_bin);
+    cmd.env_clear()
+        .env("OP_SERVICE_ACCOUNT_TOKEN", token)
+        .env("HOME", temp_home.path())
+        .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if stdin_json.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| VaultError::Backend(format!("failed to spawn `op`: {e}")))?;
+    if let Some(payload) = stdin_json {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(payload.as_bytes())
+                .await
+                .map_err(|e| VaultError::Backend(format!("failed writing to `op` stdin: {e}")))?;
+            stdin
+                .shutdown()
+                .await
+                .map_err(|e| VaultError::Backend(format!("failed closing `op` stdin: {e}")))?;
+        }
+    }
+    let output = tokio::time::timeout(OP_CLI_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| VaultError::Backend("1Password CLI (`op`) timed out after 30s".to_owned()))?
+        .map_err(|e| VaultError::Backend(format!("`op` failed: {e}")))?;
+    if !output.status.success() {
+        let raw_err = String::from_utf8_lossy(&output.stderr);
+        let scrubbed = raw_err.replace(token, "[REDACTED_OP_TOKEN]");
+        return Err(VaultError::Backend(format!(
+            "1Password CLI error: {}",
+            scrubbed.trim()
+        )));
+    }
+    Ok(Zeroizing::new(
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    ))
+}
+
+struct PrivateTempDir(PathBuf);
+
+impl PrivateTempDir {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_op_temp_dir() -> Result<PrivateTempDir, VaultError> {
+    let mut rnd = [0u8; 16];
+    OsRng
+        .try_fill_bytes(&mut rnd)
+        .map_err(|e| VaultError::Backend(format!("OS RNG failed: {e}")))?;
+    let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("bs-op-{hex}"));
+    std::fs::create_dir(&dir)
+        .map_err(|e| VaultError::Backend(format!("failed creating private op tmp dir: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| VaultError::Backend(format!("failed chmod on op tmp dir: {e}")))?;
+    }
+    Ok(PrivateTempDir(dir))
+}
+
 /// 1-click desktop bootstrap: uses the user's running 1Password Desktop app **once** (1 Touch ID
-/// prompt) to ensure the dedicated custom vault exists and mint a vault-scoped Service Account
-/// token, storing it inside Bot Swarm's [`SecretStore`].
+/// prompt) to ensure the dedicated custom (`USER_CREATED`) vault exists, mint a Service Account
+/// token whitelisted strictly to that single vault ID, verify the single-vault whitelist, and
+/// store the token inside Bot Swarm's [`SecretStore`].
 ///
 /// After bootstrap completes, runtime access uses **only** `OP_SERVICE_ACCOUNT_TOKEN` with a
-/// clean environment—never touching the user's personal vaults or Desktop IPC again.
+/// clean environment—never touching any non-whitelisted vault or Desktop IPC again.
 pub async fn bootstrap_onepassword_service_account(
     store: Arc<dyn SecretStore>,
     config: &OnePasswordConfig,
     node_label: &str,
 ) -> Result<OnePasswordProvider, VaultError> {
+    let _ = validate_provider_id(&config.provider_id)?;
     let vault_name = validate_onepassword_vault_name(&config.vault_name)?;
     let op_bin = find_op_binary(config.op_binary.as_deref()).ok_or_else(|| {
         VaultError::Backend(
@@ -852,24 +1104,60 @@ pub async fn bootstrap_onepassword_service_account(
         )
     })?;
 
-    // 1. Check whether the dedicated vault already exists; create it if not.
-    let vault_check = Command::new(&op_bin)
-        .args(["vault", "get", &vault_name, "--format", "json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| VaultError::Backend(format!("failed to run `op vault get`: {e}")))?;
-    if !vault_check.status.success() {
-        let create = Command::new(&op_bin)
-            .args(["vault", "create", &vault_name, "--format", "json"])
+    // 1. Check whether the dedicated vault already exists; verify it is USER_CREATED, or create it.
+    let vault_check = tokio::time::timeout(
+        OP_CLI_TIMEOUT,
+        Command::new(&op_bin)
+            .args(["vault", "get", "--format", "json", "--", &vault_name])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
-            .await
-            .map_err(|e| VaultError::Backend(format!("failed to run `op vault create`: {e}")))?;
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| VaultError::Backend("`op vault get` timed out".to_owned()))?
+    .map_err(|e| VaultError::Backend(format!("failed to run `op vault get`: {e}")))?;
+
+    let vault_info: OpVaultInfo = if vault_check.status.success() {
+        let info: OpVaultInfo = serde_json::from_slice(&vault_check.stdout).map_err(|e| {
+            VaultError::Backend(format!("invalid JSON from `op vault get`: {e}"))
+        })?;
+        if let Some(vt) = info.vault_type.as_deref() {
+            if !vt.eq_ignore_ascii_case("USER_CREATED") {
+                return Err(VaultError::SinkNotAllowed {
+                    secret_name: info.name,
+                    sink: format!(
+                        "vault `{vault_name}` is a built-in 1Password vault (`{vt}`); choose a \
+                         dedicated custom vault name such as `Bot Swarm`"
+                    ),
+                });
+            }
+        }
+        info
+    } else {
+        let create = tokio::time::timeout(
+            OP_CLI_TIMEOUT,
+            Command::new(&op_bin)
+                .args([
+                    "vault",
+                    "create",
+                    "--description",
+                    "Dedicated Bot Swarm vault (whitelisted via Service Account)",
+                    "--format",
+                    "json",
+                    "--",
+                    &vault_name,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| VaultError::Backend("`op vault create` timed out".to_owned()))?
+        .map_err(|e| VaultError::Backend(format!("failed to run `op vault create`: {e}")))?;
         if !create.status.success() {
             let err = String::from_utf8_lossy(&create.stderr);
             return Err(VaultError::Backend(format!(
@@ -877,33 +1165,42 @@ pub async fn bootstrap_onepassword_service_account(
                 err.trim()
             )));
         }
-    }
+        serde_json::from_slice(&create.stdout).map_err(|e| {
+            VaultError::Backend(format!("invalid JSON from `op vault create`: {e}"))
+        })?
+    };
+    let _ = validate_onepassword_item_id(&vault_info.id)?;
 
-    // 2. Mint a least-privilege Service Account scoped strictly to `vault_name`.
+    // 2. Mint a least-privilege Service Account scoped strictly to this ONE vault ID.
     let perms = if config.read_only {
         "read_items"
     } else {
         "read_items,write_items"
     };
     let sa_name = format!("Bot Swarm ({node_label})");
-    let vault_grant = format!("{vault_name}:{perms}");
-    let out = Command::new(&op_bin)
-        .args([
-            "service-account",
-            "create",
-            &sa_name,
-            "--vault",
-            &vault_grant,
-            "--raw",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| {
-            VaultError::Backend(format!("failed to run `op service-account create`: {e}"))
-        })?;
+    let vault_grant = format!("{}:{perms}", vault_info.id);
+    let out = tokio::time::timeout(
+        OP_CLI_TIMEOUT,
+        Command::new(&op_bin)
+            .args([
+                "service-account",
+                "create",
+                &sa_name,
+                "--vault",
+                &vault_grant,
+                "--raw",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| VaultError::Backend("`op service-account create` timed out".to_owned()))?
+    .map_err(|e| {
+        VaultError::Backend(format!("failed to run `op service-account create`: {e}"))
+    })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(VaultError::Backend(format!(
@@ -911,28 +1208,36 @@ pub async fn bootstrap_onepassword_service_account(
             err.trim()
         )));
     }
-    let token = Zeroizing::new(
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .to_owned(),
-    );
+    let token = Zeroizing::new(String::from_utf8_lossy(&out.stdout).trim().to_owned());
     if !token.starts_with("ops_") {
         return Err(VaultError::Backend(
             "1Password did not return a valid Service Account token (`ops_...`)".to_owned(),
         ));
     }
 
-    // 3. Persist the token inside Bot Swarm's own SecretStore.
+    // 3. Enforce single-vault whitelist on the newly minted token before storing it.
+    let (verified_id, verified_name) = verify_onepassword_single_vault_whitelist(
+        &op_bin,
+        token.as_str(),
+        Some(&vault_info.id),
+        &vault_info.name,
+    )
+    .await?;
+
+    // 4. Persist the verified token inside Bot Swarm's own SecretStore.
     let token_key = onepassword_token_vault_key(&config.provider_id);
     let writer = Arc::clone(&store);
     tokio::task::spawn_blocking(move || writer.put_secret(&token_key, token))
         .await
         .map_err(|e| VaultError::Backend(format!("vault write failed: {e}")))??;
 
-    OnePasswordProvider::new(store, config.clone())
+    let mut pinned = config.clone();
+    pinned.vault_id = Some(verified_id);
+    pinned.vault_name = verified_name;
+    OnePasswordProvider::new(store, pinned)
 }
 
-/// 1Password browser secret provider backed strictly by a vault-scoped Service Account token.
+/// 1Password browser secret provider backed strictly by a single-vault-whitelisted Service Account.
 ///
 /// **User-facing logins only:** `SessionBundle` (cookies/localStorage) and `WebToken` writes are
 /// refused; those stay in [`BuiltinVaultProvider`].
@@ -940,28 +1245,44 @@ pub struct OnePasswordProvider {
     store: Arc<dyn SecretStore>,
     config: OnePasswordConfig,
     token_vault_key: String,
-    op_tmp_dir: PathBuf,
 }
 
 impl OnePasswordProvider {
     pub fn new(store: Arc<dyn SecretStore>, config: OnePasswordConfig) -> Result<Self, VaultError> {
+        let _ = validate_provider_id(&config.provider_id)?;
         let _ = validate_onepassword_vault_name(&config.vault_name)?;
+        if let Some(vid) = &config.vault_id {
+            let _ = validate_onepassword_item_id(vid)?;
+        }
         let token_vault_key = onepassword_token_vault_key(&config.provider_id);
-        let op_tmp_dir = std::env::temp_dir().join(format!("bs-op-{}", config.provider_id));
         Ok(Self {
             store,
             config,
             token_vault_key,
-            op_tmp_dir,
         })
     }
 
-    /// Stores a manually supplied Service Account token (e.g. headless Linux CLI setup).
+    /// Returns the pinned [`OnePasswordConfig`] (including resolved `vault_id`).
+    pub fn config(&self) -> &OnePasswordConfig {
+        &self.config
+    }
+
+    /// Canonical vault selector passed to `--vault` (prefers immutable `vault_id` when pinned).
+    fn vault_selector(&self) -> &str {
+        self.config
+            .vault_id
+            .as_deref()
+            .unwrap_or(self.config.vault_name.as_str())
+    }
+
+    /// Stores a manually supplied Service Account token (e.g. headless Linux CLI setup) after
+    /// verifying it matches the single-vault whitelist when `op` is installed.
     pub async fn store_service_account_token(
         store: Arc<dyn SecretStore>,
         provider_id: &str,
         token: Zeroizing<String>,
     ) -> Result<(), VaultError> {
+        let _ = validate_provider_id(provider_id)?;
         let trimmed = Zeroizing::new(token.trim().to_owned());
         if !trimmed.starts_with("ops_") {
             return Err(VaultError::Backend(
@@ -972,6 +1293,25 @@ impl OnePasswordProvider {
         tokio::task::spawn_blocking(move || store.put_secret(&key, trimmed))
             .await
             .map_err(|e| VaultError::Backend(format!("vault write failed: {e}")))?
+    }
+
+    /// Verifies that the stored Service Account token still satisfies the strict 1-vault whitelist.
+    pub async fn verify_whitelist(&self) -> Result<(String, String), VaultError> {
+        let op_bin = find_op_binary(self.config.op_binary.as_deref()).ok_or_else(|| {
+            VaultError::Backend("1Password CLI (`op`) is not installed".to_owned())
+        })?;
+        let store = Arc::clone(&self.store);
+        let key = self.token_vault_key.clone();
+        let token = tokio::task::spawn_blocking(move || store.get_secret(&key))
+            .await
+            .map_err(|e| VaultError::Backend(format!("vault read failed: {e}")))??;
+        verify_onepassword_single_vault_whitelist(
+            &op_bin,
+            token.as_str(),
+            self.config.vault_id.as_deref(),
+            &self.config.vault_name,
+        )
+        .await
     }
 
     /// Spawns `op` with `env_clear()` and ONLY `OP_SERVICE_ACCOUNT_TOKEN` (never Desktop IPC).
@@ -988,48 +1328,7 @@ impl OnePasswordProvider {
         let token = tokio::task::spawn_blocking(move || store.get_secret(&key))
             .await
             .map_err(|e| VaultError::Backend(format!("vault read failed: {e}")))??;
-
-        let _ = std::fs::create_dir_all(&self.op_tmp_dir);
-        let mut cmd = Command::new(&op_bin);
-        cmd.env_clear()
-            .env("OP_SERVICE_ACCOUNT_TOKEN", token.as_str())
-            .env("HOME", &self.op_tmp_dir)
-            .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if stdin_json.is_some() {
-            cmd.stdin(Stdio::piped());
-        } else {
-            cmd.stdin(Stdio::null());
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| VaultError::Backend(format!("failed to spawn `op`: {e}")))?;
-        if let Some(payload) = stdin_json {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(payload.as_bytes())
-                    .await
-                    .map_err(|e| VaultError::Backend(format!("failed writing to `op` stdin: {e}")))?;
-                stdin
-                    .shutdown()
-                    .await
-                    .map_err(|e| VaultError::Backend(format!("failed closing `op` stdin: {e}")))?;
-            }
-        }
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|e| VaultError::Backend(format!("`op` failed: {e}")))?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(VaultError::Backend(format!("1Password CLI error: {}", err.trim())));
-        }
-        Ok(Zeroizing::new(
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-        ))
+        run_op_with_token(&op_bin, token.as_str(), args, stdin_json).await
     }
 
     fn parse_op_item_meta(&self, item: &serde_json::Value) -> Option<BrowserSecretMeta> {
@@ -1093,6 +1392,7 @@ impl OnePasswordProvider {
         let deep_link = vault_id.map(|vid| format!("onepassword://view-item/?v={vid}&i={id}"));
 
         Some(BrowserSecretMeta {
+            secret_id: None,
             provider_id: self.config.provider_id.clone(),
             external_item_id: id,
             label,
@@ -1152,14 +1452,10 @@ impl BrowserSecretProvider for OnePasswordProvider {
                     ),
                 };
             }
-            match self
-                .run_op(&["vault", "get", &self.config.vault_name, "--format", "json"], None)
-                .await
-            {
-                Ok(_) => SecretProviderStatus::Connected {
+            match self.verify_whitelist().await {
+                Ok((_, name)) => SecretProviderStatus::Connected {
                     detail: format!(
-                        "Vault `{}` ({})",
-                        self.config.vault_name,
+                        "Whitelisted vault `{name}` ({})",
                         if self.config.read_only {
                             "read-only"
                         } else {
@@ -1176,13 +1472,14 @@ impl BrowserSecretProvider for OnePasswordProvider {
 
     fn list_items(&self) -> ProviderFuture<'_, Result<Vec<BrowserSecretMeta>, VaultError>> {
         Box::pin(async move {
+            let _ = self.verify_whitelist().await?;
             let raw = self
                 .run_op(
                     &[
                         "item",
                         "list",
                         "--vault",
-                        &self.config.vault_name,
+                        self.vault_selector(),
                         "--categories",
                         "Login",
                         "--format",
@@ -1208,16 +1505,19 @@ impl BrowserSecretProvider for OnePasswordProvider {
         external_item_id: &'a str,
     ) -> ProviderFuture<'a, Result<Zeroizing<BrowserSecretPayload>, VaultError>> {
         Box::pin(async move {
+            let item_id = validate_onepassword_item_id(external_item_id)?;
+            let _ = self.verify_whitelist().await?;
             let raw = self
                 .run_op(
                     &[
                         "item",
                         "get",
-                        external_item_id,
                         "--vault",
-                        &self.config.vault_name,
+                        self.vault_selector(),
                         "--format",
                         "json",
+                        "--",
+                        item_id,
                     ],
                     None,
                 )
@@ -1225,6 +1525,18 @@ impl BrowserSecretProvider for OnePasswordProvider {
             let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
                 VaultError::Backend(format!("invalid JSON from `op item get`: {e}"))
             })?;
+            let category = val
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if !category.eq_ignore_ascii_case("LOGIN") {
+                return Err(VaultError::SinkNotAllowed {
+                    secret_name: item_id.to_owned(),
+                    sink: format!(
+                        "1Password item `{item_id}` has category `{category}`; only LOGIN items may be fetched"
+                    ),
+                });
+            }
             let mut username = String::new();
             let mut password = String::new();
             let mut totp_secret = None;
@@ -1343,20 +1655,23 @@ impl BrowserSecretProvider for OnePasswordProvider {
                 VaultError::Backend(format!("failed to encode 1Password item template: {e}"))
             })?);
 
+            let _ = self.verify_whitelist().await?;
             // Secrets travel strictly via stdin (`--template -`), never argv.
             let raw = match &draft.external_item_id {
                 Some(item_id) => {
+                    let item_id = validate_onepassword_item_id(item_id)?;
                     self.run_op(
                         &[
                             "item",
                             "edit",
-                            item_id,
                             "--vault",
-                            &self.config.vault_name,
+                            self.vault_selector(),
                             "--template",
                             "-",
                             "--format",
                             "json",
+                            "--",
+                            item_id,
                         ],
                         Some(template_json),
                     )
@@ -1368,7 +1683,7 @@ impl BrowserSecretProvider for OnePasswordProvider {
                             "item",
                             "create",
                             "--vault",
-                            &self.config.vault_name,
+                            self.vault_selector(),
                             "--template",
                             "-",
                             "--format",
@@ -1399,15 +1714,18 @@ impl BrowserSecretProvider for OnePasswordProvider {
                     sink: format!("1Password provider `{}` is read-only", self.config.provider_id),
                 });
             }
+            let item_id = validate_onepassword_item_id(external_item_id)?;
+            let _ = self.verify_whitelist().await?;
             let _ = self
                 .run_op(
                     &[
                         "item",
                         "delete",
-                        external_item_id,
                         "--vault",
-                        &self.config.vault_name,
+                        self.vault_selector(),
                         "--archive",
+                        "--",
+                        item_id,
                     ],
                     None,
                 )
@@ -1506,25 +1824,36 @@ mod tests {
     use crate::store::InMemorySecretStore;
 
     #[test]
-    fn origin_matching_enforces_https_and_exact_or_wildcard_hosts() -> anyhow::Result<()> {
+    fn origin_matching_enforces_https_strict_ports_ipv6_and_safe_wildcards() -> anyhow::Result<()> {
         let origins = vec![
             normalize_origin_pattern("https://staging.acme.com")?,
             normalize_origin_pattern("*.internal.acme.com")?,
             normalize_origin_pattern("http://localhost:3000")?,
+            normalize_origin_pattern("http://[::1]:4000")?,
+            normalize_origin_pattern("http://localhost")?,
         ];
         assert!(origin_matches_url(&origins, "https://staging.acme.com/login"));
+        assert!(origin_matches_url(&origins, "https://staging.acme.com:443/login"));
         assert!(origin_matches_url(&origins, "https://app.internal.acme.com/dash"));
         assert!(origin_matches_url(&origins, "http://localhost:3000/auth"));
+        assert!(origin_matches_url(&origins, "http://[::1]:4000/auth"));
+        assert!(origin_matches_url(&origins, "http://localhost/auth"));
 
-        // Reject downgrade, subdomain mismatch, wrong port, non-http(s) schemes.
+        // Strict port matching: default port 443 must NEVER match :8443, and localhost:80 must NEVER match :8080.
+        assert!(!origin_matches_url(&origins, "https://staging.acme.com:8443/login"));
+        assert!(!origin_matches_url(&origins, "http://localhost:8080/auth"));
+        assert!(!origin_matches_url(&origins, "http://[::1]:9000/auth"));
+        // Reject downgrade, subdomain mismatch, non-http(s) schemes.
         assert!(!origin_matches_url(&origins, "http://staging.acme.com/login"));
         assert!(!origin_matches_url(&origins, "https://evil-staging.acme.com/login"));
         assert!(!origin_matches_url(&origins, "https://internal.acme.com/login"));
-        assert!(!origin_matches_url(&origins, "http://localhost:4000/auth"));
         assert!(!origin_matches_url(&origins, "javascript:alert(1)"));
         assert!(!origin_matches_url(&origins, "file:///etc/passwd"));
 
         assert!(normalize_origin_pattern("http://example.com").is_err());
+        assert!(normalize_origin_pattern("https://*.com").is_err());
+        assert!(normalize_origin_pattern("https://*.").is_err());
+        assert!(normalize_origin_pattern("https://*.1.1.1").is_err());
         Ok(())
     }
 
@@ -1592,14 +1921,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn onepassword_rejects_personal_vaults_and_session_bundles() -> anyhow::Result<()> {
+    async fn onepassword_enforces_syntax_single_vault_whitelist_and_no_sessions() -> anyhow::Result<()> {
         let store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-        for forbidden in ["Personal", "private", "Employee", "Shared"] {
-            assert!(validate_onepassword_vault_name(forbidden).is_err());
+        // Vault name validation rejects injection chars (`-`, `:`, `,`, `/`) rather than a name blocklist.
+        for bad in ["", "-evil", "Bot:read_items,write_items", "Vault,Other", "a/b"] {
+            assert!(validate_onepassword_vault_name(bad).is_err(), "{bad}");
         }
         assert_eq!(validate_onepassword_vault_name("Bot Swarm")?, "Bot Swarm");
+        assert_eq!(validate_onepassword_vault_name("QA Bots")?, "QA Bots");
+        assert!(validate_onepassword_item_id("-flag").is_err());
+        assert!(validate_provider_id("../escape").is_err());
 
-        let provider = OnePasswordProvider::new(store, OnePasswordConfig::default())?;
+        let provider = OnePasswordProvider::new(Arc::clone(&store), OnePasswordConfig::default())?;
         assert!(provider.capabilities().supports_logins);
         assert!(!provider.capabilities().supports_sessions);
         assert!(!provider.capabilities().supports_web_tokens);
@@ -1618,6 +1951,57 @@ mod tests {
             })
             .await;
         assert!(matches!(err, Err(VaultError::SinkNotAllowed { .. })));
+
+        // Verify single-vault whitelist rejects multi-vault tokens and built-in vault types
+        // regardless of the vault's human name.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::TempDir::new()?;
+            let mock_op = tmp.path().join("mock-op");
+            // Case 1: token sees 2 vaults (including a user vault named "My Secrets") -> REJECTED!
+            std::fs::write(
+                &mock_op,
+                "#!/bin/sh\necho '[{\"id\":\"v1\",\"name\":\"Bot Swarm\",\"type\":\"USER_CREATED\"},{\"id\":\"v2\",\"name\":\"My Secrets\",\"type\":\"USER_CREATED\"}]'\n",
+            )?;
+            std::fs::set_permissions(&mock_op, std::fs::Permissions::from_mode(0o755))?;
+            let multi = verify_onepassword_single_vault_whitelist(
+                &mock_op,
+                "ops_test",
+                None,
+                "Bot Swarm",
+            )
+            .await;
+            assert!(matches!(multi, Err(VaultError::SinkNotAllowed { .. })));
+
+            // Case 2: token sees 1 built-in PERSONAL vault (even if renamed) -> REJECTED!
+            std::fs::write(
+                &mock_op,
+                "#!/bin/sh\necho '[{\"id\":\"v1\",\"name\":\"Bot Swarm\",\"type\":\"PERSONAL\"}]'\n",
+            )?;
+            let builtin_vault = verify_onepassword_single_vault_whitelist(
+                &mock_op,
+                "ops_test",
+                None,
+                "Bot Swarm",
+            )
+            .await;
+            assert!(matches!(builtin_vault, Err(VaultError::SinkNotAllowed { .. })));
+
+            // Case 3: token sees ONLY 1 USER_CREATED whitelisted vault -> ACCEPTED!
+            std::fs::write(
+                &mock_op,
+                "#!/bin/sh\necho '[{\"id\":\"v_botswarm_123\",\"name\":\"Bot Swarm\",\"type\":\"USER_CREATED\"}]'\n",
+            )?;
+            let ok = verify_onepassword_single_vault_whitelist(
+                &mock_op,
+                "ops_test",
+                None,
+                "Bot Swarm",
+            )
+            .await?;
+            assert_eq!(ok, ("v_botswarm_123".to_owned(), "Bot Swarm".to_owned()));
+        }
         Ok(())
     }
 }

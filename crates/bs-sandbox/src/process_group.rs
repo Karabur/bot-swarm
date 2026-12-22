@@ -182,10 +182,36 @@ impl Registry {
 }
 
 fn write_journal(path: &Path, file: &JournalFile) -> std::io::Result<()> {
+    use std::io::Write;
     let bytes = serde_json::to_vec(file).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("groups.json");
+    let tmp = parent.join(format!(".{stem}.{}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Records a live group (the child was spawned with [`spawn_in_own_group`]).
@@ -213,19 +239,44 @@ pub fn live_process_groups() -> Vec<u32> {
 /// Call it last on shutdown, after running turns had their chance to stop.
 pub fn kill_all_process_groups() -> usize {
     let mut reg = registry();
-    let groups: Vec<u32> = reg.groups.keys().copied().collect();
-    for &pgid in &groups {
-        kill_process_group(pgid);
+    let groups: Vec<(u32, Option<u64>)> = reg
+        .groups
+        .iter()
+        .map(|(&pgid, &start)| (pgid, start))
+        .collect();
+    let mut killed = 0;
+    for &(pgid, leader_start) in &groups {
+        let leader_now = process_start_token(pgid);
+        let ours = match leader_now {
+            Some(now) => leader_start == Some(now),
+            None => process_group_alive(pgid),
+        };
+        if ours {
+            kill_process_group(pgid);
+            killed += 1;
+        }
     }
     reg.groups.clear();
     reg.persist();
-    if !groups.is_empty() {
-        tracing::info!(
-            count = groups.len(),
-            "killed agent process groups at shutdown"
-        );
+    if killed > 0 {
+        tracing::info!(count = killed, "killed agent process groups at shutdown");
     }
-    groups.len()
+    killed
+}
+
+fn journal_owned_by_other_live_process(journal: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(journal) else {
+        return false;
+    };
+    let Ok(file) = serde_json::from_slice::<JournalFile>(&bytes) else {
+        return false;
+    };
+    let Some(owner) = file.owner else {
+        return false;
+    };
+    let me = this_process();
+    let same_process = owner.pid == me.pid && owner.start == me.start;
+    !same_process && owner.start.is_some() && process_start_token(owner.pid) == owner.start
 }
 
 /// Kills the process groups that a previous run recorded in `journal` and that are still
@@ -282,7 +333,16 @@ pub fn reap_process_group_journal(journal: &Path) -> usize {
 
 /// Reaps the groups the previous run left in `journal` ([`reap_process_group_journal`]), then
 /// records this process's live groups there from now on. Returns how many groups were killed.
+///
+/// If another live instance currently owns `journal`, this process refuses to clobber it.
 pub fn start_process_group_journal(journal: &Path) -> usize {
+    if journal_owned_by_other_live_process(journal) {
+        tracing::warn!(
+            path = %journal.display(),
+            "process group journal belongs to another live instance; not taking ownership"
+        );
+        return 0;
+    }
     let killed = reap_process_group_journal(journal);
     if let Some(dir) = journal.parent() {
         if let Err(err) = std::fs::create_dir_all(dir) {

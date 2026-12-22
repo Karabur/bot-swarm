@@ -208,6 +208,8 @@ pub struct HeadlessNodeRuntime {
     identity: DeviceIdentity,
     vault: Arc<EncryptedFileVault>,
     world_hub: Arc<WorldHub>,
+    browser: Option<Arc<bs_browser::BrowserManager>>,
+    browser_secret_providers: Option<Arc<bs_vault::BrowserSecretProviderRegistry>>,
     approval_gate: Arc<ApprovalGate>,
     approval_verifier: Arc<SignedApprovalVerifier>,
     peers_store: PairedPeersStore,
@@ -472,6 +474,8 @@ impl HeadlessNodeRuntime {
         // The runtime's registry also holds the tools and catalogs of logic plugins.
         let extension_registry = Arc::new(agent_runtime.extension_registry());
         let logic_plugins = agent_runtime.logic_plugins();
+        let browser = agent_runtime.browser();
+        let browser_secret_providers = agent_runtime.browser_secret_providers();
         register_workflows_catalog(&extension_registry, vec![workflows_dir])
             .context("failed to register built-in workflows catalog")?;
 
@@ -482,6 +486,8 @@ impl HeadlessNodeRuntime {
             identity,
             vault,
             world_hub,
+            browser,
+            browser_secret_providers,
             approval_gate,
             approval_verifier,
             peers_store,
@@ -516,6 +522,16 @@ impl HeadlessNodeRuntime {
         *lock(&self.federation_services) = services;
         *lock(&self.lan_backend) = None;
         *lock(&self.gossip) = None;
+    }
+
+    pub fn browser(&self) -> Option<&Arc<bs_browser::BrowserManager>> {
+        self.browser.as_ref()
+    }
+
+    pub fn browser_secret_providers(
+        &self,
+    ) -> Option<&Arc<bs_vault::BrowserSecretProviderRegistry>> {
+        self.browser_secret_providers.as_ref()
     }
 
     /// Returns the LAN discovery backend, starting it on first use (`None` when off or when
@@ -1860,6 +1876,15 @@ impl HeadlessNodeRuntime {
                     }
                 }
             }
+        }
+
+        // Seal and shut down any running sandboxed browser profiles before draining/killing agents.
+        if let Some(browser) = &self.browser {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                browser.shutdown_all(),
+            )
+            .await;
         }
 
         // Drain: running turns are cancelled and get a bounded time to stop; then every agent

@@ -2,13 +2,14 @@
 //!
 //! Zero TCP port and zero Unix socket are opened for CDP, so neither a Bot process nor a
 //! DNS-rebinding web page can ever reach DevTools. Uses non-blocking `AsyncFd` over POSIX pipes
-//! so reads/writes never block tokio worker threads and shutdown cancels immediately.
+//! with bounded frame buffers, write timeouts, RAII pending-call cleanup, and safe PGID
+//! tracking so shutdown cancels immediately without leaking FDs or killing reused PGIDs.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ use crate::error::{BrowserError, Result};
 use crate::sandbox::BrowserSandboxCommand;
 
 const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard cap on any single incoming CDP JSON frame (64 MiB) to prevent OOM DoS by a compromised browser.
+const MAX_CDP_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// Serializes FD 3 & 4 reservation around `Command::spawn()` so Rust's internal `O_CLOEXEC`
 /// exec-error pipe never lands on FD 3 or FD 4 (which `--remote-debugging-pipe` claims).
@@ -32,7 +35,7 @@ struct ReservedLowFds(Vec<libc::c_int>);
 impl ReservedLowFds {
     /// Temporarily occupies any free FD in `3..=4` with `/dev/null` (`FD_CLOEXEC`) until dropped.
     fn reserve_3_and_4() -> Result<Self> {
-        let mut opened = Vec::new();
+        let mut guard = Self(Vec::new());
         for target in [3 as libc::c_int, 4 as libc::c_int] {
             let is_open = unsafe { libc::fcntl(target, libc::F_GETFD) } >= 0;
             if !is_open {
@@ -42,7 +45,7 @@ impl ReservedLowFds {
                     return Err(BrowserError::Io(std::io::Error::last_os_error()));
                 }
                 if fd == target {
-                    opened.push(fd);
+                    guard.0.push(fd);
                 } else {
                     if unsafe { libc::dup2(fd, target) } < 0 {
                         let err = std::io::Error::last_os_error();
@@ -55,11 +58,11 @@ impl ReservedLowFds {
                         let _ = libc::fcntl(target, libc::F_SETFD, libc::FD_CLOEXEC);
                         let _ = libc::close(fd);
                     }
-                    opened.push(target);
+                    guard.0.push(target);
                 }
             }
         }
-        Ok(Self(opened))
+        Ok(guard)
     }
 }
 
@@ -81,15 +84,19 @@ pub struct CdpEvent {
     pub session_id: Option<String>,
 }
 
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+type PipeWriter = Arc<Mutex<AsyncFd<std::fs::File>>>;
+
 /// Active Chromium process controlled strictly over `--remote-debugging-pipe`.
 pub struct CdpPipeClient {
     next_id: AtomicU64,
-    writer: Arc<Mutex<AsyncFd<std::fs::File>>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
+    writer: PipeWriter,
+    pending: PendingMap,
     events_tx: broadcast::Sender<CdpEvent>,
     reader_task: JoinHandle<()>,
     child: Mutex<Child>,
-    pgid: Option<u32>,
+    /// Live process group ID, or `0` once reaped and unregistered.
+    pgid: AtomicU32,
 }
 
 impl CdpPipeClient {
@@ -97,7 +104,7 @@ impl CdpPipeClient {
     /// private OS pipes, and places the child in its own process group so dropping the handle
     /// terminates every Chromium helper process cleanly.
     pub async fn spawn(sandbox_cmd: &BrowserSandboxCommand) -> Result<Self> {
-        let (child, p2c_w, c2p_r) = {
+        let (mut child, p2c_w_owned, c2p_r_owned) = {
             // Keep FDs 3 and 4 occupied across `cmd.spawn()` so Rust's internal exec-error pipe
             // is allocated on FD >= 5 and never clobbered by `pre_exec`'s `dup2(..., 3/4)`.
             let _fd_lock = SPAWN_FD_LOCK
@@ -107,6 +114,10 @@ impl CdpPipeClient {
 
             let (p2c_r, p2c_w) = create_os_pipe()?;
             let (c2p_r, c2p_w) = create_os_pipe()?;
+            let p2c_r_raw = p2c_r.into_raw_fd();
+            let p2c_w_raw = p2c_w.into_raw_fd();
+            let c2p_r_raw = c2p_r.into_raw_fd();
+            let c2p_w_raw = c2p_w.into_raw_fd();
 
             let mut cmd = Command::new(&sandbox_cmd.executable);
             cmd.env_clear();
@@ -117,7 +128,8 @@ impl CdpPipeClient {
                 .current_dir(&sandbox_cmd.cwd)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
 
             // Map p2c_r -> fd 3, c2p_w -> fd 4, clear FD_CLOEXEC on 3 & 4, close other pipe ends,
             // and put the child in its own process group for clean teardown.
@@ -125,11 +137,11 @@ impl CdpPipeClient {
             unsafe {
                 cmd.pre_exec(move || {
                     let _ = libc::setpgid(0, 0);
-                    let tmp_r = libc::fcntl(p2c_r, libc::F_DUPFD, 10);
+                    let tmp_r = libc::fcntl(p2c_r_raw, libc::F_DUPFD, 10);
                     if tmp_r < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    let tmp_w = libc::fcntl(c2p_w, libc::F_DUPFD, 10);
+                    let tmp_w = libc::fcntl(c2p_w_raw, libc::F_DUPFD, 10);
                     if tmp_w < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -141,7 +153,7 @@ impl CdpPipeClient {
                     }
                     let _ = libc::fcntl(3, libc::F_SETFD, 0);
                     let _ = libc::fcntl(4, libc::F_SETFD, 0);
-                    for fd in [p2c_r, p2c_w, c2p_r, c2p_w, tmp_r, tmp_w] {
+                    for fd in [p2c_r_raw, p2c_w_raw, c2p_r_raw, c2p_w_raw, tmp_r, tmp_w] {
                         if fd != 3 && fd != 4 {
                             let _ = libc::close(fd);
                         }
@@ -151,45 +163,57 @@ impl CdpPipeClient {
             }
 
             let spawn_res = cmd.spawn();
+            // Always close child-side FDs in parent.
             unsafe {
-                let _ = libc::close(p2c_r);
-                let _ = libc::close(c2p_w);
+                let _ = libc::close(p2c_r_raw);
+                let _ = libc::close(c2p_w_raw);
             }
+            // Wrap parent-side FDs in `OwnedFd` immediately so no subsequent error can leak them.
+            let p2c_w_owned = unsafe { OwnedFd::from_raw_fd(p2c_w_raw) };
+            let c2p_r_owned = unsafe { OwnedFd::from_raw_fd(c2p_r_raw) };
 
-            let child = match spawn_res {
-                Ok(child) => child,
-                Err(err) => {
-                    unsafe {
-                        let _ = libc::close(p2c_w);
-                        let _ = libc::close(c2p_r);
-                    }
-                    return Err(BrowserError::Cdp(format!(
-                        "failed to spawn sandboxed browser `{}`: {err}",
-                        sandbox_cmd.executable.display()
-                    )));
-                }
-            };
-            (child, p2c_w, c2p_r)
+            let child = spawn_res.map_err(|err| {
+                BrowserError::Cdp(format!(
+                    "failed to spawn sandboxed browser `{}`: {err}",
+                    sandbox_cmd.executable.display()
+                ))
+            })?;
+            (child, p2c_w_owned, c2p_r_owned)
         };
 
-        let pgid = child.id();
-        if let Some(pgid) = pgid {
+        let pgid = child.id().unwrap_or(0);
+        if pgid > 0 {
             bs_sandbox::register_group(pgid);
         }
 
-        set_nonblocking(p2c_w)?;
-        set_nonblocking(c2p_r)?;
+        let setup_res = (|| -> Result<(PipeWriter, AsyncFd<std::fs::File>)> {
+            use std::os::fd::AsRawFd;
+            set_nonblocking(p2c_w_owned.as_raw_fd())?;
+            set_nonblocking(c2p_r_owned.as_raw_fd())?;
+            let write_std = std::fs::File::from(p2c_w_owned);
+            let read_std = std::fs::File::from(c2p_r_owned);
+            // SAFETY: `write_std` and `read_std` are valid, exclusively-owned non-blocking pipe FDs.
+            let writer = Arc::new(Mutex::new(
+                unsafe { AsyncFd::register(write_std) }
+                    .map_err(|e| BrowserError::Cdp(e.to_string()))?,
+            ));
+            let reader = unsafe { AsyncFd::register(read_std) }
+                .map_err(|e| BrowserError::Cdp(e.to_string()))?;
+            Ok((writer, reader))
+        })();
 
-        // SAFETY: `p2c_w` and `c2p_r` are valid open FDs owned exclusively by this client.
-        let write_std = unsafe { std::fs::File::from_raw_fd(p2c_w) };
-        let read_std = unsafe { std::fs::File::from_raw_fd(c2p_r) };
-        // SAFETY: `write_std` and `read_std` are valid, exclusively-owned non-blocking pipe FDs
-        // that remain open for the lifetime of the `AsyncFd`.
-        let writer = Arc::new(Mutex::new(
-            unsafe { AsyncFd::register(write_std) }.map_err(|e| BrowserError::Cdp(e.to_string()))?,
-        ));
-        let reader =
-            unsafe { AsyncFd::register(read_std) }.map_err(|e| BrowserError::Cdp(e.to_string()))?;
+        let (writer, reader) = match setup_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if pgid > 0 {
+                    bs_sandbox::kill_process_group(pgid);
+                    bs_sandbox::unregister_group(pgid);
+                }
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+        };
 
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -208,7 +232,7 @@ impl CdpPipeClient {
             events_tx,
             reader_task,
             child: Mutex::new(child),
-            pgid,
+            pgid: AtomicU32::new(pgid),
         })
     }
 
@@ -231,6 +255,33 @@ impl CdpPipeClient {
             guard.insert(id, tx);
         }
 
+        // RAII guard ensures cancelling this future removes `id` from `pending`.
+        struct PendingCleanup<'a> {
+            pending: &'a PendingMap,
+            id: u64,
+            armed: bool,
+        }
+        impl Drop for PendingCleanup<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Ok(mut guard) = self.pending.try_lock() {
+                        guard.remove(&self.id);
+                    } else {
+                        let map = Arc::clone(self.pending);
+                        let id = self.id;
+                        tokio::spawn(async move {
+                            map.lock().await.remove(&id);
+                        });
+                    }
+                }
+            }
+        }
+        let mut cleanup = PendingCleanup {
+            pending: &self.pending,
+            id,
+            armed: true,
+        };
+
         let mut frame = json!({
             "id": id,
             "method": method,
@@ -247,30 +298,37 @@ impl CdpPipeClient {
 
         {
             let mut w = self.writer.lock().await;
-            if let Err(err) = write_all_async_fd(&mut w, &bytes).await {
-                self.pending.lock().await.remove(&id);
-                return Err(BrowserError::Cdp(format!(
-                    "failed writing CDP `{method}` to pipe: {err}"
-                )));
+            match tokio::time::timeout(CDP_CALL_TIMEOUT, write_all_async_fd(&mut w, &bytes)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    return Err(BrowserError::Cdp(format!(
+                        "failed writing CDP `{method}` to pipe: {err}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(BrowserError::Cdp(format!(
+                        "CDP pipe write timed out for `{method}`"
+                    )));
+                }
             }
         }
 
-        match tokio::time::timeout(CDP_CALL_TIMEOUT, rx).await {
+        let res = match tokio::time::timeout(CDP_CALL_TIMEOUT, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(BrowserError::Cdp(format!(
                 "CDP pipe closed while waiting for `{method}`"
             ))),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(BrowserError::Cdp(format!(
-                    "CDP call `{method}` timed out after {}s",
-                    CDP_CALL_TIMEOUT.as_secs()
-                )))
-            }
-        }
+            Err(_) => Err(BrowserError::Cdp(format!(
+                "CDP call `{method}` timed out after {}s",
+                CDP_CALL_TIMEOUT.as_secs()
+            ))),
+        };
+        cleanup.armed = false;
+        res
     }
 
-    /// Gracefully closes Chromium and kills its process group if it does not exit quickly.
+    /// Gracefully closes Chromium, kills any stragglers in its process group, and unregisters
+    /// the PGID so `Drop` never signals a reused PGID.
     pub async fn shutdown(&self) {
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
@@ -282,12 +340,19 @@ impl CdpPipeClient {
         let exited = tokio::time::timeout(Duration::from_secs(2), child.wait())
             .await
             .is_ok();
+        let pgid = self.pgid.swap(0, Ordering::SeqCst);
         if !exited {
-            if let Some(pgid) = self.pgid {
+            if pgid > 0 {
                 bs_sandbox::kill_process_group(pgid);
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
+        } else if pgid > 0 && bs_sandbox::process_group_alive(pgid) {
+            // Reap any lingering helper process left in the exited leader's process group.
+            bs_sandbox::kill_process_group(pgid);
+        }
+        if pgid > 0 {
+            bs_sandbox::unregister_group(pgid);
         }
     }
 }
@@ -295,14 +360,15 @@ impl CdpPipeClient {
 impl Drop for CdpPipeClient {
     fn drop(&mut self) {
         self.reader_task.abort();
-        if let Some(pgid) = self.pgid {
+        let pgid = self.pgid.swap(0, Ordering::SeqCst);
+        if pgid > 0 {
             bs_sandbox::kill_process_group(pgid);
             bs_sandbox::unregister_group(pgid);
         }
     }
 }
 
-fn create_os_pipe() -> Result<(libc::c_int, libc::c_int)> {
+fn create_os_pipe() -> Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as libc::c_int; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(BrowserError::Io(std::io::Error::last_os_error()));
@@ -310,8 +376,8 @@ fn create_os_pipe() -> Result<(libc::c_int, libc::c_int)> {
     unsafe {
         let _ = libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
         let _ = libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+        Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])))
     }
-    Ok((fds[0], fds[1]))
 }
 
 fn set_nonblocking(fd: libc::c_int) -> Result<()> {
@@ -360,6 +426,13 @@ async fn read_cdp_pipe_loop(
             Err(_would_block) => continue,
         };
         if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > MAX_CDP_FRAME_BYTES {
+            tracing::warn!(
+                max_bytes = MAX_CDP_FRAME_BYTES,
+                "CDP pipe frame exceeded maximum allowed size; closing pipe"
+            );
             break;
         }
         buf.extend_from_slice(&chunk[..n]);

@@ -7,18 +7,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use bs_browser::BrowserRuntime;
 use bs_proto::{BrowserNetworkPolicy, BrowserProfileScope};
-use bs_storage::{
-    AppPaths, BrowserSecretProviderRecord, BrowserSettingsOverride, StorageDb, BROWSER_SCOPE_NODE,
-};
+use bs_storage::{AppPaths, BrowserSettingsOverride, StorageDb, BROWSER_SCOPE_NODE};
 use bs_vault::{
-    onepassword_token_vault_key, validate_onepassword_vault_name, EncryptedFileVault,
-    OnePasswordConfig, SecretStore, BUILTIN_BROWSER_PROVIDER_ID, DEFAULT_ONEPASSWORD_VAULT,
-    ONEPASSWORD_PROVIDER_KIND,
+    validate_onepassword_vault_name, BUILTIN_BROWSER_PROVIDER_ID, DEFAULT_ONEPASSWORD_VAULT,
 };
 use clap::{Args, Subcommand, ValueEnum};
-use zeroize::Zeroizing;
 
-use crate::provider_cli::read_input;
+use crate::admin::{AdminRequest, AdminResponse, AdminSecret};
+use crate::provider_cli::{admin, read_input};
 use crate::sandbox_cmd::HEADLESS_CLI_ACTOR;
 
 #[derive(Debug, Args)]
@@ -281,17 +277,16 @@ pub async fn browser_command_output(
             Ok(out.trim_end().to_owned())
         }
         BrowserCommand::Profile(ProfileCommand::Delete { profile_id }) => {
-            if let Ok(pdir) = paths.browser_profile_dir(&profile_id) {
-                let _ = std::fs::remove_dir_all(&pdir);
+            match admin(
+                paths.home_dir(),
+                &AdminRequest::BrowserProfileDelete { profile_id },
+            )
+            .await?
+            {
+                AdminResponse::BrowserOk { message } => Ok(message),
+                AdminResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected admin response: {other:?}"),
             }
-            let deleted = db
-                .browser()
-                .delete_profile(&profile_id, HEADLESS_CLI_ACTOR)
-                .await?;
-            if !deleted {
-                bail!("browser profile `{profile_id}` not found");
-            }
-            Ok(format!("Deleted browser profile `{profile_id}`."))
         }
         BrowserCommand::Provider(BrowserProviderCommand::List { json }) => {
             let providers = db.browser().list_providers().await?;
@@ -311,59 +306,41 @@ pub async fn browser_command_output(
             Ok(out.trim_end().to_owned())
         }
         BrowserCommand::Provider(BrowserProviderCommand::Connect1password { vault, read_only }) => {
-            let vault = validate_onepassword_vault_name(&vault).map_err(|e| anyhow::anyhow!("{e}"))?;
-
+            let vault =
+                validate_onepassword_vault_name(&vault).map_err(|e| anyhow::anyhow!("{e}"))?;
             let token = read_input("1Password Service Account token (ops_...)", true)?;
-            if token.trim().is_empty() {
-                bail!("empty Service Account token");
+            if !token.trim().starts_with("ops_") {
+                bail!("invalid 1Password Service Account token (expected `ops_...`)");
             }
-            let vault_store = EncryptedFileVault::open(paths.vault_dir())?;
-            let key = onepassword_token_vault_key(ONEPASSWORD_PROVIDER_KIND);
-            vault_store
-                .put_secret(&key, Zeroizing::new(token.trim().to_owned()))
-                .context("failed to store 1Password Service Account token (is the vault initialized and unsealed?)")?;
-
-            let cfg = OnePasswordConfig {
-                provider_id: ONEPASSWORD_PROVIDER_KIND.to_owned(),
-                display_name: format!("1Password ({vault})"),
-                vault_name: vault.clone(),
-                read_only,
-                op_binary: None,
-            };
-            db.browser()
-                .upsert_provider(
-                    BrowserSecretProviderRecord {
-                        provider_id: cfg.provider_id.clone(),
-                        kind: ONEPASSWORD_PROVIDER_KIND.to_owned(),
-                        display_name: cfg.display_name.clone(),
-                        config_json: serde_json::to_string(&cfg)?,
-                        enabled: true,
-                        read_only,
-                        created_at_ms: 0,
-                        updated_at_ms: 0,
-                    },
-                    HEADLESS_CLI_ACTOR,
-                )
-                .await?;
-            Ok(format!(
-                "Connected 1Password provider for dedicated vault `{vault}` (read_only={read_only})."
-            ))
+            match admin(
+                paths.home_dir(),
+                &AdminRequest::BrowserProviderConnect1password {
+                    vault_name: vault,
+                    read_only,
+                    token: AdminSecret(token.trim().to_owned()),
+                },
+            )
+            .await?
+            {
+                AdminResponse::BrowserOk { message } => Ok(message),
+                AdminResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected admin response: {other:?}"),
+            }
         }
         BrowserCommand::Provider(BrowserProviderCommand::Disconnect { provider_id }) => {
             if provider_id == BUILTIN_BROWSER_PROVIDER_ID {
                 bail!("Bot Swarm Vault cannot be disconnected");
             }
-            let removed = db
-                .browser()
-                .delete_provider(&provider_id, HEADLESS_CLI_ACTOR)
-                .await?;
-            if let Ok(vault_store) = EncryptedFileVault::open(paths.vault_dir()) {
-                let _ = vault_store.delete_secret(&onepassword_token_vault_key(&provider_id));
+            match admin(
+                paths.home_dir(),
+                &AdminRequest::BrowserProviderDisconnect { provider_id },
+            )
+            .await?
+            {
+                AdminResponse::BrowserOk { message } => Ok(message),
+                AdminResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected admin response: {other:?}"),
             }
-            if !removed {
-                bail!("browser secret provider `{provider_id}` not found");
-            }
-            Ok(format!("Disconnected browser secret provider `{provider_id}`."))
         }
         BrowserCommand::Secret(BrowserSecretCommand::List { json }) => {
             let secrets = db.browser().list_secret_policies().await?;
@@ -389,14 +366,16 @@ pub async fn browser_command_output(
             Ok(out.trim_end().to_owned())
         }
         BrowserCommand::Secret(BrowserSecretCommand::Delete { secret_id }) => {
-            let deleted = db
-                .browser()
-                .delete_secret_policy(&secret_id, HEADLESS_CLI_ACTOR)
-                .await?;
-            if !deleted {
-                bail!("browser secret `{secret_id}` not found");
+            match admin(
+                paths.home_dir(),
+                &AdminRequest::BrowserSecretDelete { secret_id },
+            )
+            .await?
+            {
+                AdminResponse::BrowserOk { message } => Ok(message),
+                AdminResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected admin response: {other:?}"),
             }
-            Ok(format!("Deleted browser secret `{secret_id}`."))
         }
     }
 }

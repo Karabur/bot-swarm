@@ -160,6 +160,24 @@ pub enum AdminRequest {
     },
     /// Status of the logic plugins.
     LogicPlugins,
+    /// Shuts down and deletes a persistent browser profile, its envelope, and its vault key.
+    BrowserProfileDelete {
+        profile_id: String,
+    },
+    /// Connects a single-vault-whitelisted 1Password Service Account on the running daemon.
+    BrowserProviderConnect1password {
+        vault_name: String,
+        read_only: bool,
+        token: AdminSecret,
+    },
+    /// Disconnects a browser secret provider, removing its token and policies.
+    BrowserProviderDisconnect {
+        provider_id: String,
+    },
+    /// Deletes a browser secret policy and its stored payload (for native vault items).
+    BrowserSecretDelete {
+        secret_id: String,
+    },
 }
 
 /// Response returned by [`handle_admin_stream`].
@@ -208,6 +226,9 @@ pub enum AdminResponse {
         items: Vec<bs_runtime::WorkflowApprovalItem>,
     },
     WorkflowApprovalResolved,
+    BrowserOk {
+        message: String,
+    },
     /// What a package import did: installed after a passing review, or refused.
     PackageImport {
         outcome: bs_core::PackageImportOutcome,
@@ -617,6 +638,203 @@ pub async fn dispatch_admin_request(
                     }
                 }
                 Err(message) => AdminResponse::Error { message },
+            }
+        }
+        AdminRequest::BrowserProfileDelete { profile_id } => {
+            if let Some(browser) = runtime.browser() {
+                let _ = browser.shutdown_profile(&profile_id).await;
+            }
+            if let Ok(pdir) = runtime.paths().browser_profile_dir(&profile_id) {
+                let store = std::sync::Arc::clone(runtime.providers().store());
+                let pid = profile_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let env = bs_browser::ProfileEnvelope::new(store);
+                    let _ = env.delete_profile_state(&pid, &pdir);
+                    let _ = std::fs::remove_dir_all(&pdir);
+                })
+                .await;
+            }
+            match runtime
+                .db()
+                .browser()
+                .delete_profile(&profile_id, HEADLESS_CLI_ACTOR)
+                .await
+            {
+                Ok(true) => AdminResponse::BrowserOk {
+                    message: format!("Deleted browser profile `{profile_id}`."),
+                },
+                Ok(false) => AdminResponse::Error {
+                    message: format!("browser profile `{profile_id}` not found"),
+                },
+                Err(err) => AdminResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        AdminRequest::BrowserProviderConnect1password {
+            vault_name,
+            read_only,
+            token,
+        } => {
+            let vault = match bs_vault::validate_onepassword_vault_name(&vault_name) {
+                Ok(v) => v,
+                Err(err) => {
+                    return AdminResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            };
+            let token_z = token.into_zeroizing();
+            let trimmed = token_z.trim().to_owned();
+            if !trimmed.starts_with("ops_") {
+                return AdminResponse::Error {
+                    message: "invalid 1Password Service Account token (expected `ops_...`)"
+                        .to_owned(),
+                };
+            }
+            let Some(op_bin) = bs_vault::find_op_binary(None) else {
+                return AdminResponse::Error {
+                    message: "1Password CLI (`op`) is required to verify single-vault whitelist"
+                        .to_owned(),
+                };
+            };
+            let (verified_id, verified_name) = match bs_vault::verify_onepassword_single_vault_whitelist(
+                &op_bin,
+                &trimmed,
+                None,
+                &vault,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return AdminResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            };
+            let cfg = bs_vault::OnePasswordConfig {
+                provider_id: bs_vault::ONEPASSWORD_PROVIDER_KIND.to_owned(),
+                display_name: format!("1Password ({verified_name})"),
+                vault_name: verified_name.clone(),
+                vault_id: Some(verified_id),
+                read_only,
+                op_binary: None,
+            };
+            let store = std::sync::Arc::clone(runtime.providers().store());
+            if let Err(err) = bs_vault::OnePasswordProvider::store_service_account_token(
+                std::sync::Arc::clone(&store),
+                &cfg.provider_id,
+                zeroize::Zeroizing::new(trimmed),
+            )
+            .await
+            {
+                return AdminResponse::Error {
+                    message: err.to_string(),
+                };
+            }
+            let provider = match bs_vault::OnePasswordProvider::new(store, cfg.clone()) {
+                Ok(p) => std::sync::Arc::new(p),
+                Err(err) => {
+                    return AdminResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            };
+            if let Some(reg) = runtime.browser_secret_providers() {
+                reg.register(provider);
+            }
+            let cfg_json = match serde_json::to_string(&cfg) {
+                Ok(j) => j,
+                Err(err) => {
+                    return AdminResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            };
+            match runtime
+                .db()
+                .browser()
+                .upsert_provider(
+                    bs_storage::BrowserSecretProviderRecord {
+                        provider_id: cfg.provider_id,
+                        kind: bs_vault::ONEPASSWORD_PROVIDER_KIND.to_owned(),
+                        display_name: cfg.display_name,
+                        config_json: cfg_json,
+                        enabled: true,
+                        read_only,
+                        created_at_ms: 0,
+                        updated_at_ms: 0,
+                    },
+                    HEADLESS_CLI_ACTOR,
+                )
+                .await
+            {
+                Ok(_) => AdminResponse::BrowserOk {
+                    message: format!(
+                        "Connected 1Password provider for whitelisted vault `{verified_name}` (read_only={read_only})."
+                    ),
+                },
+                Err(err) => AdminResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        AdminRequest::BrowserProviderDisconnect { provider_id } => {
+            if provider_id == bs_vault::BUILTIN_BROWSER_PROVIDER_ID {
+                return AdminResponse::Error {
+                    message: "Bot Swarm Vault cannot be disconnected".to_owned(),
+                };
+            }
+            if let Some(reg) = runtime.browser_secret_providers() {
+                reg.unregister(&provider_id);
+            }
+            let key = bs_vault::onepassword_token_vault_key(&provider_id);
+            let store = std::sync::Arc::clone(runtime.providers().store());
+            let _ = tokio::task::spawn_blocking(move || store.delete_secret(&key)).await;
+            match runtime
+                .db()
+                .browser()
+                .delete_provider(&provider_id, HEADLESS_CLI_ACTOR)
+                .await
+            {
+                Ok(true) => AdminResponse::BrowserOk {
+                    message: format!("Disconnected browser secret provider `{provider_id}`."),
+                },
+                Ok(false) => AdminResponse::Error {
+                    message: format!("browser secret provider `{provider_id}` not found"),
+                },
+                Err(err) => AdminResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        AdminRequest::BrowserSecretDelete { secret_id } => {
+            if let Ok(Some(policy)) = runtime.db().browser().get_secret_policy(&secret_id).await {
+                if policy.provider_id == bs_vault::BUILTIN_BROWSER_PROVIDER_ID {
+                    if let Some(provider) = runtime
+                        .browser_secret_providers()
+                        .and_then(|reg| reg.get(&policy.provider_id))
+                    {
+                        let _ = provider.delete_item(&policy.external_item_id).await;
+                    }
+                }
+            }
+            match runtime
+                .db()
+                .browser()
+                .delete_secret_policy(&secret_id, HEADLESS_CLI_ACTOR)
+                .await
+            {
+                Ok(true) => AdminResponse::BrowserOk {
+                    message: format!("Deleted browser secret `{secret_id}`."),
+                },
+                Ok(false) => AdminResponse::Error {
+                    message: format!("browser secret `{secret_id}` not found"),
+                },
+                Err(err) => AdminResponse::Error {
+                    message: err.to_string(),
+                },
             }
         }
     }

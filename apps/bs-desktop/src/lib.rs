@@ -352,6 +352,39 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             onboarding::onboarding_dismiss,
         ])
         .on_window_event(|window, event| {
+            if window.label() == trusted_ui::TRUSTED_WINDOW_BROWSER_TAKEOVER {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    // Never destroy the takeover window while a tab is locked in `Owner::User`:
+                    // hide the window and cleanly cancel the active takeover so the Bot unblocks.
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let req_id = app
+                            .try_state::<browser_commands::TakeoverWindowTracker>()
+                            .and_then(|t| {
+                                let id = t.active();
+                                t.set_active(None);
+                                id
+                            });
+                        if let (Some(req_id), Some(state)) =
+                            (req_id, app.try_state::<DesktopHostState>())
+                        {
+                            if let Some(browser) = &state.browser {
+                                let _ = browser
+                                    .finish_takeover(
+                                        &req_id,
+                                        true,
+                                        Some("Takeover window closed".to_owned()),
+                                        "trusted_window:core-browser-takeover",
+                                    )
+                                    .await;
+                            }
+                        }
+                    });
+                }
+                return;
+            }
             if window.label() == "main-skin" {
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
@@ -549,17 +582,25 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             Ok(())
         })
         .build(tauri::generate_context!())?
-        .run(|_app, event| match event {
-            // Every exit path (Quit, restart to update, the app menu) ends here. Quit already
-            // drained; this kills any agent process group that is still alive.
+        .run(|app, event| match event {
+            // Every exit path (Quit, restart to update, the app menu) ends here. Seal and shut
+            // down running sandboxed browser profiles before killing remaining process groups.
             tauri::RunEvent::Exit => {
+                if let Some(state) = app.try_state::<DesktopHostState>() {
+                    if let Some(browser) = state.browser.clone() {
+                        let _ = tauri::async_runtime::block_on(tokio::time::timeout(
+                            std::time::Duration::from_secs(6),
+                            browser.shutdown_all(),
+                        ));
+                    }
+                }
                 bs_sandbox::kill_all_process_groups();
             }
             // A click on the Dock icon brings back the closed (hidden) main window, as it was
             // (review-3 U19).
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => {
-                if let Err(err) = window_manager::show_main_window(_app) {
+                if let Err(err) = window_manager::show_main_window(app) {
                     tracing::warn!(error = %err, "could not show the main window on reopen");
                 }
             }

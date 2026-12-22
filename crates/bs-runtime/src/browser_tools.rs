@@ -1,8 +1,8 @@
 //! Core MCP `browser.*` tool execution and secret-provider lifecycle wiring (`Plan 13`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use bs_browser::{BrowserAction, BrowserCaller, BrowserManager};
@@ -15,19 +15,42 @@ use bs_mcp::{
 };
 use bs_proto::{PolicyAction, PolicyDecision};
 use bs_sandbox::canonicalize_best_effort;
-use bs_storage::StorageDb;
+use bs_storage::{canonical_profile_id, StorageDb};
 use bs_vault::{
     BrowserSecretProviderRegistry, OnePasswordConfig, OnePasswordProvider, SecretScrubber,
     SecretStore, BUILTIN_BROWSER_PROVIDER_ID, ONEPASSWORD_PROVIDER_KIND,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
 use crate::mcp_backend::{fail, json_result, parse_args};
 use crate::runtime::RuntimeShared;
 
 /// How long `browser.request_takeover` waits before returning `"pending"` to the Bot.
 const TAKEOVER_WAIT_BUDGET: Duration = Duration::from_secs(120);
+
+/// Per-session dynamic secret values filled into browsers (passwords + generated TOTP codes)
+/// so they are scrubbed from every browser MCP tool output even when fetched from external
+/// providers such as 1Password.
+static SESSION_BROWSER_SECRETS: OnceLock<StdMutex<HashMap<String, Vec<Zeroizing<String>>>>> =
+    OnceLock::new();
+
+fn session_browser_secrets() -> &'static StdMutex<HashMap<String, Vec<Zeroizing<String>>>> {
+    SESSION_BROWSER_SECRETS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn register_session_browser_secrets(session_id: &str, values: Zeroizing<Vec<String>>) {
+    let mut map = session_browser_secrets()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let entry = map.entry(session_id.to_owned()).or_default();
+    for v in values.iter() {
+        if v.len() >= 4 && !entry.iter().any(|existing| existing.as_str() == v.as_str()) {
+            entry.push(Zeroizing::new(v.clone()));
+        }
+    }
+}
 
 /// Re-registers persisted external browser secret providers (such as 1Password) from `state.db`.
 pub(crate) async fn load_configured_providers(
@@ -50,6 +73,8 @@ pub(crate) async fn load_configured_providers(
         cfg.provider_id = row.provider_id.clone();
         cfg.display_name = row.display_name.clone();
         cfg.read_only = row.read_only;
+        // Never trust an arbitrary `op_binary` path stored in SQLite; always resolve from trusted locations.
+        cfg.op_binary = None;
         match OnePasswordProvider::new(Arc::clone(store), cfg) {
             Ok(provider) => registry.register(Arc::new(provider)),
             Err(err) => {
@@ -81,7 +106,9 @@ pub(crate) async fn handle_browser_tool(
             tool_navigate(shared, &browser, principal, &caller, arguments).await
         }
         TOOL_BROWSER_SNAPSHOT => tool_snapshot(&browser, &caller, arguments).await,
-        TOOL_BROWSER_SCREENSHOT => tool_screenshot(shared, &browser, principal, &caller, arguments).await,
+        TOOL_BROWSER_SCREENSHOT => {
+            tool_screenshot(shared, &browser, principal, &caller, arguments).await
+        }
         TOOL_BROWSER_ACT => tool_act(&browser, &caller, arguments).await,
         TOOL_BROWSER_TABS => {
             let tabs = browser.list_tabs(&caller).await.map_err(fail)?;
@@ -109,11 +136,12 @@ pub(crate) async fn handle_browser_tool(
         other => Err(fail(format!("unknown browser tool `{other}`"))),
     };
 
-    // Always scrub tool outputs through the active vault SecretScrubber.
+    // Always scrub tool outputs through both the vault SecretScrubber AND dynamic session secrets.
     let scrubber = (shared.scrubber)();
+    let sid = principal.session_id.as_str();
     match result {
-        Ok(res) => Ok(scrub_result(res, &scrubber)),
-        Err(err) => Err(scrub_result(err, &scrubber)),
+        Ok(res) => Ok(scrub_result(res, &scrubber, sid)),
+        Err(err) => Err(scrub_result(err, &scrubber, sid)),
     }
 }
 
@@ -148,6 +176,11 @@ async fn build_browser_caller(
             home,
             &shared.config.bot_swarm_home,
         ));
+    } else {
+        // Always deny sensitive Bot Swarm home trees even if `user_home` is unset.
+        for rel in ["packages", "vault", "state.db", "bots", "browsers"] {
+            denied_paths.push(shared.config.bot_swarm_home.join(rel));
+        }
     }
     if let Ok(user_denies) = shared.db.sandbox_policy().list_denies().await {
         for rec in user_denies {
@@ -196,19 +229,30 @@ async fn tool_open(
     arguments: Value,
 ) -> std::result::Result<CallToolResult, CallToolResult> {
     let args: OpenArgs = parse_args(arguments)?;
-    if let Some(url) = &args.url {
-        check_policy(
-            shared,
-            principal,
-            PolicyAction::BrowserNavigate {
-                profile_id: caller
-                    .bot_id
-                    .clone()
-                    .unwrap_or_else(|| caller.session_id.clone()),
-                url: url.clone(),
-            },
-        )?;
-    }
+    let cfg = shared
+        .db
+        .browser()
+        .resolve_config(caller.bot_id.as_deref(), caller.project_id.as_deref())
+        .await
+        .map_err(fail)?;
+    let profile_id = canonical_profile_id(
+        cfg.profile_scope,
+        caller.bot_id.as_deref(),
+        caller.project_id.as_deref(),
+        &caller.session_id,
+    )
+    .map_err(fail)?;
+    check_policy(
+        shared,
+        principal,
+        PolicyAction::BrowserNavigate {
+            profile_id,
+            url: args
+                .url
+                .clone()
+                .unwrap_or_else(|| "about:blank".to_owned()),
+        },
+    )?;
     let summary = browser
         .open_tab(caller, args.url.as_deref())
         .await
@@ -230,11 +274,15 @@ async fn tool_navigate(
     arguments: Value,
 ) -> std::result::Result<CallToolResult, CallToolResult> {
     let args: NavigateArgs = parse_args(arguments)?;
+    let (profile_id, _) = browser
+        .inspect_tab_context(caller, &args.tab_id)
+        .await
+        .map_err(fail)?;
     check_policy(
         shared,
         principal,
         PolicyAction::BrowserNavigate {
-            profile_id: args.tab_id.clone(),
+            profile_id,
             url: args.url.clone(),
         },
     )?;
@@ -371,11 +419,38 @@ async fn tool_upload_file(
 ) -> std::result::Result<CallToolResult, CallToolResult> {
     let args: UploadArgs = parse_args(arguments)?;
     let verified = resolve_verified_bot_path(shared, principal, caller, &args.path, false).await?;
-    browser
+    let actor = caller.bot_id.as_deref().unwrap_or(&caller.session_id);
+    match browser
         .upload_file(caller, &args.tab_id, &args.ref_id, &verified)
         .await
-        .map_err(fail)?;
-    json_result(&json!({ "uploaded": true, "tab_id": args.tab_id }))
+    {
+        Ok(()) => {
+            let _ = shared
+                .db
+                .browser()
+                .record_audit(
+                    actor,
+                    "browser.upload_file",
+                    &verified.to_string_lossy(),
+                    "allow",
+                )
+                .await;
+            json_result(&json!({ "uploaded": true, "tab_id": args.tab_id }))
+        }
+        Err(err) => {
+            let _ = shared
+                .db
+                .browser()
+                .record_audit(
+                    actor,
+                    "browser.upload_file",
+                    &verified.to_string_lossy(),
+                    "deny",
+                )
+                .await;
+            Err(fail(err))
+        }
+    }
 }
 
 async fn tool_list_downloads(
@@ -408,15 +483,42 @@ async fn tool_save_download(
     let args: SaveDownloadArgs = parse_args(arguments)?;
     let verified =
         resolve_verified_bot_path(shared, principal, caller, &args.dest_path, true).await?;
-    let bytes = browser
+    let actor = caller.bot_id.as_deref().unwrap_or(&caller.session_id);
+    match browser
         .save_download(caller, &args.tab_id, &args.download_name, &verified)
         .await
-        .map_err(fail)?;
-    json_result(&json!({
-        "saved": true,
-        "path": verified.to_string_lossy(),
-        "bytes": bytes,
-    }))
+    {
+        Ok(bytes) => {
+            let _ = shared
+                .db
+                .browser()
+                .record_audit(
+                    actor,
+                    "browser.save_download",
+                    &verified.to_string_lossy(),
+                    "allow",
+                )
+                .await;
+            json_result(&json!({
+                "saved": true,
+                "path": verified.to_string_lossy(),
+                "bytes": bytes,
+            }))
+        }
+        Err(err) => {
+            let _ = shared
+                .db
+                .browser()
+                .record_audit(
+                    actor,
+                    "browser.save_download",
+                    &verified.to_string_lossy(),
+                    "deny",
+                )
+                .await;
+            Err(fail(err))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -432,14 +534,11 @@ async fn tool_list_credentials(
 ) -> std::result::Result<CallToolResult, CallToolResult> {
     let args: ListCredsArgs = parse_args(arguments)?;
     let url = if let Some(tid) = &args.tab_id {
-        browser
-            .list_tabs(caller)
+        let (_, committed_url) = browser
+            .inspect_tab_context(caller, tid)
             .await
-            .map_err(fail)?
-            .into_iter()
-            .find(|t| t.tab_id == *tid)
-            .map(|t| t.url)
-            .unwrap_or_default()
+            .map_err(fail)?;
+        committed_url
     } else {
         String::new()
     };
@@ -472,16 +571,29 @@ async fn tool_fill_credential(
     arguments: Value,
 ) -> std::result::Result<CallToolResult, CallToolResult> {
     let args: FillCredArgs = parse_args(arguments)?;
+    let (_, committed_url) = browser
+        .inspect_tab_context(caller, &args.tab_id)
+        .await
+        .map_err(fail)?;
+    let provider_id = shared
+        .db
+        .browser()
+        .get_secret_policy(&args.secret_id)
+        .await
+        .map_err(fail)?
+        .map(|p| p.provider_id)
+        .unwrap_or_else(|| "unknown".to_owned());
     check_policy(
         shared,
         principal,
         PolicyAction::BrowserFillSecret {
             secret_id: args.secret_id.clone(),
-            provider_id: "policy".to_owned(),
-            origin: args.tab_id.clone(),
+            provider_id,
+            origin: committed_url,
         },
     )?;
-    let _scrub = browser
+    let actor = caller.bot_id.as_deref().unwrap_or(&caller.session_id);
+    match browser
         .fill_credential(
             caller,
             &args.tab_id,
@@ -492,13 +604,25 @@ async fn tool_fill_credential(
             args.submit,
         )
         .await
-        .map_err(fail)?;
-    json_result(&json!({
-        "filled": true,
-        "tab_id": args.tab_id,
-        "secret_id": args.secret_id,
-        "submitted": args.submit,
-    }))
+    {
+        Ok(scrub_values) => {
+            register_session_browser_secrets(principal.session_id.as_str(), scrub_values);
+            json_result(&json!({
+                "filled": true,
+                "tab_id": args.tab_id,
+                "secret_id": args.secret_id,
+                "submitted": args.submit,
+            }))
+        }
+        Err(err) => {
+            let _ = shared
+                .db
+                .browser()
+                .record_audit(actor, "browser.fill_secret", &args.secret_id, "deny")
+                .await;
+            Err(fail(err))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -527,16 +651,20 @@ async fn tool_create_and_fill_login(
     arguments: Value,
 ) -> std::result::Result<CallToolResult, CallToolResult> {
     let args: CreateLoginArgs = parse_args(arguments)?;
+    let (_, committed_url) = browser
+        .inspect_tab_context(caller, &args.tab_id)
+        .await
+        .map_err(fail)?;
     check_policy(
         shared,
         principal,
         PolicyAction::BrowserFillSecret {
             secret_id: args.label.clone(),
             provider_id: args.provider_id.clone(),
-            origin: args.tab_id.clone(),
+            origin: committed_url,
         },
     )?;
-    let (meta, _scrub) = browser
+    let (meta, scrub_values) = browser
         .create_and_fill_login(
             caller,
             &args.tab_id,
@@ -549,6 +677,7 @@ async fn tool_create_and_fill_login(
         )
         .await
         .map_err(fail)?;
+    register_session_browser_secrets(principal.session_id.as_str(), scrub_values);
     json_result(&json!({
         "created_and_filled": true,
         "credential": meta,
@@ -591,11 +720,15 @@ async fn tool_request_takeover(
     arguments: Value,
 ) -> std::result::Result<CallToolResult, CallToolResult> {
     let args: TakeoverArgs = parse_args(arguments)?;
+    let (profile_id, _) = browser
+        .inspect_tab_context(caller, &args.tab_id)
+        .await
+        .map_err(fail)?;
     check_policy(
         shared,
         principal,
         PolicyAction::BrowserTakeoverRequest {
-            profile_id: args.tab_id.clone(),
+            profile_id,
             reason: args.reason.clone(),
         },
     )?;
@@ -618,8 +751,9 @@ async fn tool_request_takeover(
     }
 }
 
-/// Validates that `raw_path` lies within the Bot's own authorized workspace, session temp dir,
-/// or granted folders, and NEVER overlaps any denied or write-denied path.
+/// Validates that `raw_path` lies within the Bot's own authorized workspace/worktree, session
+/// temp dir, or granted folders, contains NO symlinks (including dangling leaf symlinks), and
+/// NEVER overlaps any denied or write-protected path (checked case-insensitively for macOS APFS).
 async fn resolve_verified_bot_path(
     shared: &Arc<RuntimeShared>,
     principal: &McpSessionPrincipal,
@@ -632,11 +766,29 @@ async fn resolve_verified_bot_path(
         .session_tmp_root
         .join(principal.session_id.as_str());
     let default_root = shared.config.bot_swarm_home.join("workdir");
-    let workspace_root = match &principal.project_id {
-        Some(pid) => crate::executor::project_repo_root(shared, pid)
-            .await
-            .unwrap_or(default_root),
-        None => default_root,
+
+    // Prefer the session's isolated task worktree when present; never widen a worktree task to
+    // the shared repository root.
+    let worktree_root = shared
+        .db
+        .sessions()
+        .get_session(&principal.session_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.worktree_path)
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from);
+
+    let workspace_root = if let Some(wt) = worktree_root {
+        wt
+    } else {
+        match &principal.project_id {
+            Some(pid) => crate::executor::project_repo_root(shared, pid)
+                .await
+                .unwrap_or(default_root),
+            None => default_root,
+        }
     };
 
     let candidate = {
@@ -650,30 +802,55 @@ async fn resolve_verified_bot_path(
             workspace_root.join(p)
         }
     };
-    let canonical = canonicalize_best_effort(&candidate);
 
-    // Deny list always wins.
+    // Reject dangling or existing symlinks at the target leaf BEFORE `canonicalize_best_effort`,
+    // which otherwise treats a dangling symlink as a plain filename inside its parent directory.
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            return Err(fail(format!(
+                "refusing symlink path `{}`",
+                candidate.display()
+            )));
+        }
+    }
+    let canonical = canonicalize_best_effort(&candidate);
+    if let Ok(meta) = std::fs::symlink_metadata(&canonical) {
+        if meta.file_type().is_symlink() {
+            return Err(fail(format!(
+                "refusing symlink path `{}`",
+                canonical.display()
+            )));
+        }
+    }
+
+    // Deny list always wins (case-insensitive comparison for macOS APFS safety).
+    let canon_lower = canonical.to_string_lossy().to_ascii_lowercase();
     for denied in &caller.denied_paths {
         let d = canonicalize_best_effort(denied);
-        if canonical == d || canonical.starts_with(&d) {
+        let d_lower = d.to_string_lossy().to_ascii_lowercase();
+        if canonical == d
+            || canonical.starts_with(&d)
+            || canon_lower == d_lower
+            || canon_lower.starts_with(&format!("{d_lower}/"))
+        {
             return Err(fail(format!(
                 "path `{}` is blocked by the sandbox deny list",
                 canonical.display()
             )));
         }
     }
-    // Never allow writing protected repo files.
-    if write {
-        let text = canonical.to_string_lossy();
-        if text.contains("/.git/hooks/")
-            || text.ends_with("/.git/hooks")
-            || text.ends_with("/.bot-swarm/project.toml")
-        {
-            return Err(fail(format!(
-                "path `{}` is write-protected",
-                canonical.display()
-            )));
-        }
+    // Never allow writing protected git internals (`.git/hooks`, `.git/config`, etc.) or
+    // `.bot-swarm` configs — checked case-insensitively for macOS APFS.
+    if write
+        && (canon_lower.contains("/.git/")
+            || canon_lower.ends_with("/.git")
+            || canon_lower.contains("/.bot-swarm/")
+            || canon_lower.ends_with("/.bot-swarm"))
+    {
+        return Err(fail(format!(
+            "path `{}` is write-protected",
+            canonical.display()
+        )));
     }
 
     // Must lie inside workspace_root, session_tmp, or an applied path grant.
@@ -705,10 +882,24 @@ async fn resolve_verified_bot_path(
     Ok(canonical)
 }
 
-fn scrub_result(mut res: CallToolResult, scrubber: &SecretScrubber) -> CallToolResult {
+fn scrub_result(mut res: CallToolResult, scrubber: &SecretScrubber, session_id: &str) -> CallToolResult {
+    let dynamic_secrets: Vec<Zeroizing<String>> = session_browser_secrets()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(session_id)
+        .cloned()
+        .unwrap_or_default();
     for item in &mut res.content {
         match item {
-            bs_mcp::McpContent::Text { text } => *text = scrubber.scrub_str(text),
+            bs_mcp::McpContent::Text { text } => {
+                let mut cleaned = scrubber.scrub_str(text);
+                for secret in &dynamic_secrets {
+                    if cleaned.contains(secret.as_str()) {
+                        cleaned = cleaned.replace(secret.as_str(), "[REDACTED_BROWSER_SECRET]");
+                    }
+                }
+                *text = cleaned;
+            }
         }
     }
     res

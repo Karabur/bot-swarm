@@ -13,10 +13,11 @@ use bs_storage::{
 };
 use bs_vault::{
     bootstrap_onepassword_service_account, find_op_binary, generate_totp_code,
-    onepassword_token_vault_key, BrowserSecretDraft, BrowserSecretKind, BrowserSecretPayload,
-    BrowserSecretProvider, OnePasswordConfig, OnePasswordProvider, SecretProviderCapabilities,
-    SecretProviderStatus, BUILTIN_BROWSER_PROVIDER_ID, DEFAULT_ONEPASSWORD_VAULT,
-    ONEPASSWORD_PROVIDER_KIND,
+    normalize_origin_pattern, onepassword_token_vault_key, origin_matches_url,
+    validate_onepassword_vault_name, verify_onepassword_single_vault_whitelist, BrowserSecretDraft,
+    BrowserSecretKind, BrowserSecretPayload, BrowserSecretProvider, OnePasswordConfig,
+    OnePasswordProvider, SecretProviderCapabilities, SecretProviderStatus,
+    BUILTIN_BROWSER_PROVIDER_ID, DEFAULT_ONEPASSWORD_VAULT, ONEPASSWORD_PROVIDER_KIND,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, EventTarget, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -327,9 +328,13 @@ pub async fn browser_profile_delete(
     }
     if let Ok(pdir) = state.paths.browser_profile_dir(&profile_id) {
         let store = Arc::clone(state.providers.store());
-        let env = bs_browser::ProfileEnvelope::new(store);
-        let _ = env.delete_profile_state(&profile_id, &pdir);
-        let _ = std::fs::remove_dir_all(&pdir);
+        let pid = profile_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let env = bs_browser::ProfileEnvelope::new(store);
+            let _ = env.delete_profile_state(&pid, &pdir);
+            let _ = std::fs::remove_dir_all(&pdir);
+        })
+        .await;
     }
     Ok(state
         .db
@@ -355,17 +360,20 @@ pub async fn browser_provider_connect_1password(
         .as_ref()
         .ok_or_else(|| DesktopError::InvalidArgument("secret store unavailable".to_owned()))?;
     let store = Arc::clone(state.providers.store());
-    let vault = vault_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_ONEPASSWORD_VAULT)
-        .to_owned();
+    let vault = validate_onepassword_vault_name(
+        vault_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_ONEPASSWORD_VAULT),
+    )
+    .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?;
     let ro = read_only.unwrap_or(false);
-    let cfg = OnePasswordConfig {
+    let mut cfg = OnePasswordConfig {
         provider_id: ONEPASSWORD_PROVIDER_KIND.to_owned(),
         display_name: format!("1Password ({vault})"),
         vault_name: vault.clone(),
+        vault_id: None,
         read_only: ro,
         op_binary: None,
     };
@@ -375,6 +383,25 @@ pub async fn browser_provider_connect_1password(
         .filter(|s| !s.is_empty())
     {
         Some(token) => {
+            if !token.starts_with("ops_") {
+                return Err(DesktopError::InvalidArgument(
+                    "invalid 1Password Service Account token (expected `ops_...`)".to_owned(),
+                ));
+            }
+            // Enforce single-vault whitelist BEFORE persisting the token in Keychain.
+            let op_bin = find_op_binary(None).ok_or_else(|| {
+                DesktopError::InvalidArgument(
+                    "1Password CLI (`op`) is required to verify single-vault whitelist".to_owned(),
+                )
+            })?;
+            let (verified_id, verified_name) =
+                verify_onepassword_single_vault_whitelist(&op_bin, &token, None, &vault)
+                    .await
+                    .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?;
+            cfg.vault_id = Some(verified_id);
+            cfg.vault_name = verified_name.clone();
+            cfg.display_name = format!("1Password ({verified_name})");
+
             OnePasswordProvider::store_service_account_token(
                 Arc::clone(&store),
                 &cfg.provider_id,
@@ -394,11 +421,16 @@ pub async fn browser_provider_connect_1password(
                 .find(|n| n.is_local)
                 .map(|n| n.name)
                 .unwrap_or_else(|| "local".to_owned());
-            bootstrap_onepassword_service_account(Arc::clone(&store), &cfg, &node_name)
-                .await
-                .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?
+            let bootstrapped =
+                bootstrap_onepassword_service_account(Arc::clone(&store), &cfg, &node_name)
+                    .await
+                    .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?;
+            cfg = bootstrapped.config().clone();
+            bootstrapped
         }
     };
+
+    let vault = cfg.vault_name.clone();
 
     let provider = Arc::new(provider);
     let status = provider.status().await;
@@ -533,6 +565,12 @@ pub async fn browser_provider_sync(
         .browser()
         .replace_provider_cache(&provider_id, cache_rows)
         .await?;
+    let keep_ids: Vec<String> = items.iter().map(|i| i.external_item_id.clone()).collect();
+    let _ = state
+        .db
+        .browser()
+        .prune_provider_policies(&provider_id, &keep_ids)
+        .await?;
     Ok(items.len())
 }
 
@@ -565,6 +603,36 @@ pub async fn browser_secret_upsert(
             "invalid bot_access `{bot_access}`"
         )));
     }
+    if !matches!(scope.as_str(), "global" | "bot" | "project") {
+        return Err(DesktopError::InvalidArgument(format!(
+            "invalid secret scope `{scope}` (expected global, bot, or project)"
+        )));
+    }
+    let clean_bot_id = bot_id.filter(|s| !s.trim().is_empty());
+    let clean_project_id = project_id.filter(|s| !s.trim().is_empty());
+    if scope == "bot" && clean_bot_id.is_none() {
+        return Err(DesktopError::InvalidArgument(
+            "scope `bot` requires selecting a Bot".to_owned(),
+        ));
+    }
+    if scope == "project" && clean_project_id.is_none() {
+        return Err(DesktopError::InvalidArgument(
+            "scope `project` requires selecting a Project".to_owned(),
+        ));
+    }
+    let mut normalized_origins = Vec::with_capacity(allowed_origins.len());
+    for raw in &allowed_origins {
+        let norm = normalize_origin_pattern(raw)
+            .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?;
+        if !normalized_origins.contains(&norm) {
+            normalized_origins.push(norm);
+        }
+    }
+    if normalized_origins.is_empty() {
+        return Err(DesktopError::InvalidArgument(
+            "at least one allowed origin is required".to_owned(),
+        ));
+    }
     let provider = state
         .browser_secret_providers
         .as_ref()
@@ -577,6 +645,14 @@ pub async fn browser_secret_upsert(
         Some(id) => state.db.browser().get_secret_policy(id).await?,
         None => None,
     };
+    if let Some(ex) = &existing {
+        if ex.provider_id != provider_id {
+            return Err(DesktopError::InvalidArgument(format!(
+                "cannot move existing secret `{}` from provider `{}` to `{provider_id}`",
+                ex.secret_id, ex.provider_id
+            )));
+        }
+    }
 
     let (external_item_id, norm_origins, has_totp, username_hint) =
         if let Some(pw) = password.filter(|s| !s.is_empty()) {
@@ -584,7 +660,7 @@ pub async fn browser_secret_upsert(
                 .upsert_item(BrowserSecretDraft {
                     external_item_id: existing.as_ref().map(|e| e.external_item_id.clone()),
                     label: label.clone(),
-                    allowed_origins: allowed_origins.clone(),
+                    allowed_origins: normalized_origins.clone(),
                     payload: Zeroizing::new(BrowserSecretPayload::Login {
                         username: username.clone(),
                         password: pw,
@@ -603,7 +679,7 @@ pub async fn browser_secret_upsert(
         } else if let Some(ex) = &existing {
             (
                 ex.external_item_id.clone(),
-                allowed_origins,
+                normalized_origins,
                 ex.has_totp,
                 if username.is_empty() {
                     ex.username_hint.clone()
@@ -635,9 +711,9 @@ pub async fn browser_secret_upsert(
                 allowed_origins: norm_origins,
                 username_hint,
                 has_totp,
-                scope,
-                bot_id: bot_id.filter(|s| !s.is_empty()),
-                project_id: project_id.filter(|s| !s.is_empty()),
+                scope: scope.clone(),
+                bot_id: (scope == "bot").then_some(clean_bot_id).flatten(),
+                project_id: (scope == "project").then_some(clean_project_id).flatten(),
                 bot_access,
                 require_per_use_approval,
                 expires_at_ms: None,
@@ -668,11 +744,14 @@ pub async fn browser_secret_reveal(
         .await?
         .ok_or_else(|| DesktopError::NotFound(format!("browser secret `{secret_id}` not found")))?;
 
-    // Require biometric confirmation (Touch ID on macOS) before reading plaintext secret.
-    match state
-        .biometric_verifier
-        .verify_approval(&format!("Reveal browser secret `{}`", policy.label))?
-    {
+    // Require biometric confirmation (Touch ID on macOS) off the async worker thread before
+    // reading any plaintext secret.
+    let verifier = Arc::clone(&state.biometric_verifier);
+    let reason = format!("Reveal browser secret `{}`", policy.label);
+    let outcome = tokio::task::spawn_blocking(move || verifier.verify_approval(&reason))
+        .await
+        .map_err(|e| DesktopError::BiometricRejected(format!("biometric task failed: {e}")))??;
+    match outcome {
         BiometricOutcome::Authenticated => {}
         BiometricOutcome::Failed(msg) | BiometricOutcome::Unavailable(msg) => {
             return Err(DesktopError::BiometricRejected(msg));
@@ -801,6 +880,22 @@ pub async fn browser_takeover_open(
         .as_ref()
         .ok_or_else(|| DesktopError::InvalidArgument("browser manager unavailable".to_owned()))?;
 
+    // Prevent mid-keystroke context swap: refuse opening a different takeover while one is active.
+    if let Some(current) = tracker.active() {
+        if current != request_id {
+            return Err(DesktopError::InvalidArgument(format!(
+                "another browser takeover (`{current}`) is currently active; hand it back or cancel it first"
+            )));
+        }
+        open_or_focus_takeover_window(&app)?;
+        let pending = state.db.browser().list_pending_takeovers().await?;
+        return pending
+            .into_iter()
+            .find(|r| r.request_id == request_id)
+            .map(BrowserTakeoverView::from)
+            .ok_or_else(|| DesktopError::NotFound(format!("takeover `{request_id}` not found")));
+    }
+
     let _ = browser
         .start_takeover(&request_id, "user")
         .await
@@ -849,6 +944,7 @@ pub async fn browser_takeover_open(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn browser_takeover_cancel(
+    app: AppHandle,
     state: State<'_, DesktopHostState>,
     tracker: State<'_, TakeoverWindowTracker>,
     window: WebviewWindow,
@@ -865,6 +961,14 @@ pub async fn browser_takeover_cancel(
         .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?;
     if tracker.active().as_deref() == Some(request_id.as_str()) {
         tracker.set_active(None);
+        let _ = app.emit_to(
+            EventTarget::webview_window(TRUSTED_WINDOW_BROWSER_TAKEOVER),
+            EVENT_TAKEOVER_ACTIVE,
+            Option::<String>::None,
+        );
+        if let Some(win) = app.get_webview_window(TRUSTED_WINDOW_BROWSER_TAKEOVER) {
+            let _ = win.hide();
+        }
     }
     Ok(res)
 }
@@ -907,11 +1011,19 @@ pub async fn browser_takeover_state(
     let active = active_id
         .and_then(|id| pending.into_iter().find(|r| r.request_id == id))
         .map(BrowserTakeoverView::from);
-    let all_secrets = state.db.browser().list_secret_policies().await?;
-    let matching_secrets = all_secrets
-        .into_iter()
-        .filter(|s| s.kind == BrowserSecretKind::Login.as_str())
-        .collect();
+    let matching_secrets = if let Some(act) = &active {
+        let all_secrets = state.db.browser().list_secret_policies().await?;
+        all_secrets
+            .into_iter()
+            .filter(|s| {
+                s.kind == BrowserSecretKind::Login.as_str()
+                    && !act.url.is_empty()
+                    && origin_matches_url(&s.allowed_origins, &act.url)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(TakeoverWindowState {
         active,
         matching_secrets,
@@ -921,11 +1033,17 @@ pub async fn browser_takeover_state(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn browser_takeover_input(
     state: State<'_, DesktopHostState>,
+    tracker: State<'_, TakeoverWindowTracker>,
     window: WebviewWindow,
     request_id: String,
     input: TakeoverInput,
 ) -> Result<()> {
     ensure_takeover_window_caller(window.label())?;
+    if tracker.active().as_deref() != Some(request_id.as_str()) {
+        return Err(DesktopError::InvalidArgument(format!(
+            "takeover `{request_id}` is not the active takeover in this window"
+        )));
+    }
     let browser = state
         .browser
         .as_ref()
