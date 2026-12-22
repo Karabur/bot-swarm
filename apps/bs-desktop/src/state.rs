@@ -142,6 +142,10 @@ pub struct DesktopHostState {
     /// GitHub tokens stored for Bots (Access & Security window). `None` when no secret store
     /// is available.
     pub github_tokens: Option<Arc<bs_vault::GithubTokenStore>>,
+    /// OS-sandboxed browser manager (`Plan 13`).
+    pub browser: Option<Arc<bs_browser::BrowserManager>>,
+    /// Extendable browser secret provider registry (Bot Swarm Vault + 1Password).
+    pub browser_secret_providers: Option<Arc<bs_vault::BrowserSecretProviderRegistry>>,
 }
 
 impl std::fmt::Debug for DesktopHostState {
@@ -223,6 +227,8 @@ impl DesktopHostState {
             providers,
             ssh_keys,
             github_tokens,
+            browser,
+            browser_secret_providers,
             scrubber,
         ) = match executor_source {
             ExecutorSource::Injected(executor) => {
@@ -253,6 +259,8 @@ impl DesktopHostState {
                     },
                 );
                 let project_context = context_runtime.project_context();
+                let browser = context_runtime.browser();
+                let browser_secret_providers = context_runtime.browser_secret_providers();
                 (
                     executor,
                     None,
@@ -260,6 +268,8 @@ impl DesktopHostState {
                     providers,
                     Some(ssh_keys),
                     Some(github_tokens),
+                    browser,
+                    browser_secret_providers,
                     tracked as Arc<dyn ScrubberSource>,
                 )
             }
@@ -287,6 +297,8 @@ impl DesktopHostState {
                 let ssh_keys = runtime.ssh_keys();
                 // The same token store the session gateway reads.
                 let github_tokens = runtime.github_tokens();
+                let browser = runtime.browser();
+                let browser_secret_providers = runtime.browser_secret_providers();
                 (
                     runtime.executor(),
                     Some(runtime),
@@ -294,6 +306,8 @@ impl DesktopHostState {
                     providers,
                     ssh_keys,
                     github_tokens,
+                    browser,
+                    browser_secret_providers,
                     tracked as Arc<dyn ScrubberSource>,
                 )
             }
@@ -460,6 +474,8 @@ impl DesktopHostState {
             providers,
             ssh_keys,
             github_tokens,
+            browser,
+            browser_secret_providers,
         })
     }
 

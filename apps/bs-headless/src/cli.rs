@@ -88,6 +88,9 @@ pub enum HeadlessCommand {
     /// Show or change the security layer: `security show | extension <id> <on|off|default> |
     /// network <open|proxy> | allow-host <host> | disallow-host <host>`.
     Security(crate::security_cmd::SecurityArgs),
+    /// Manage the sandboxed Chromium runtime, browser profiles, and browser secret providers
+    /// (Bot Swarm native vault + 1Password): `browser runtime | settings | profile | provider | secret`.
+    Browser(crate::browser_cmd::BrowserArgs),
     /// Manage Bot secrets (API tokens a Bot may use without seeing them): `secret list | set
     /// <name> --host <host> | delete <name>`. Needs the running daemon with an unsealed vault.
     Secret(crate::secret_cmd::SecretArgs),
@@ -616,6 +619,10 @@ pub async fn run_cli(cli: HeadlessCli) -> Result<()> {
         HeadlessCommand::Security(args) => {
             let home = resolve_home_dir(args.home.as_deref())?;
             crate::security_cmd::run_security_command(&home, args.command).await
+        }
+        HeadlessCommand::Browser(args) => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            crate::browser_cmd::run_browser_command(&home, args.command).await
         }
         HeadlessCommand::InternalMcpStdio => {
             bs_mcp::run_stdio_to_uds_bridge_from_env()

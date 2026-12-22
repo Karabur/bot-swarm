@@ -29,6 +29,7 @@ import type {
   BotModelOptions,
   BotSaveResult,
   BotWorkspaceFiles,
+  BrowserTakeoverView,
   CatalogLaunchResult,
   CatalogWithItems,
   ChatAttachmentData,
@@ -64,6 +65,7 @@ import type {
   SelfUpdateView,
   SessionSpawnTaskResult,
   SkinInfo,
+  TakeoverResolution,
   UpstreamPrReview,
   WaitingApproval,
   WorkflowApprovalItem,
@@ -291,6 +293,9 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   upstream_pr_resolve: [{ request_id: "upr_1", submit: false }],
   access_requests_pending: [],
   access_resolve: [{ request_id: "acc_1", approve: true, scope: "session" }],
+  browser_takeovers_pending: [],
+  browser_takeover_open: [{ request_id: "bto_1" }],
+  browser_takeover_cancel: [{ request_id: "bto_1" }],
 };
 
 describe("Skin SDK ↔ host IPC contract", () => {
@@ -875,6 +880,43 @@ const RESULT_SPECS: Record<
       created_at_ms: "required",
       resolved_at_ms: "required",
     } satisfies Spec<AccessRequestView>,
+  },
+  browser_takeovers_pending: {
+    many: true,
+    spec: {
+      request_id: "required",
+      profile_id: "required",
+      tab_id: "required",
+      session_id: "required",
+      bot_id: "required",
+      project_id: "required",
+      reason: "required",
+      url: "required",
+      status: "required",
+      created_at_ms: "required",
+    } satisfies Spec<BrowserTakeoverView>,
+  },
+  browser_takeover_open: {
+    spec: {
+      request_id: "required",
+      profile_id: "required",
+      tab_id: "required",
+      session_id: "required",
+      bot_id: "required",
+      project_id: "required",
+      reason: "required",
+      url: "required",
+      status: "required",
+      created_at_ms: "required",
+    } satisfies Spec<BrowserTakeoverView>,
+  },
+  browser_takeover_cancel: {
+    spec: {
+      request_id: "required",
+      status: "required",
+      current_url: "required",
+      user_note: "required",
+    } satisfies Spec<TakeoverResolution>,
   },
   package_list_all: {
     many: true,

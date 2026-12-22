@@ -7,7 +7,14 @@ import { beforeEach, describe, expect, it } from "vitest";
 const DIR = resolve(process.cwd(), "apps/bs-desktop/trusted-assets");
 const read = (name: string) => readFileSync(resolve(DIR, name), "utf8");
 
-const PAGES = ["providers.html", "access.html", "settings.html", "ssh-keys.html", "audit.html"];
+const PAGES = [
+  "providers.html",
+  "access.html",
+  "settings.html",
+  "browser.html",
+  "ssh-keys.html",
+  "audit.html",
+];
 const NAV = read("settings-nav.html");
 const STYLE_MARKER = "<!-- settings-shell:style -->";
 const NAV_MARKER = "<!-- settings-shell:nav -->";

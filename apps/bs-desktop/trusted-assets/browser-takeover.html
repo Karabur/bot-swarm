@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bot Swarm — Browser Takeover</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f6f8;
+      --panel: #ffffff;
+      --border: #d9dee7;
+      --text: #1b2230;
+      --muted: #5d6b82;
+      --accent: #2f6fe4;
+      --danger: #d93545;
+      --warn-bg: rgba(183, 121, 31, 0.12);
+      --warn-text: #8a5a00;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0f16;
+        --panel: #141925;
+        --border: #273043;
+        --text: #edf2f8;
+        --muted: #93a1b8;
+        --accent: #4f8cff;
+        --danger: #ff5c6c;
+        --warn-bg: rgba(245, 166, 35, 0.14);
+        --warn-text: #ffd084;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+    .toolbar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
+    .banner { display: flex; gap: 10px; align-items: center; padding: 6px 12px; background: var(--warn-bg); color: var(--warn-text); font-size: 12px; border-bottom: 1px solid var(--border); }
+    .url-input { flex: 1; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-family: ui-monospace, monospace; font-size: 12px; }
+    .note-input { width: 220px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 12px; }
+    button { padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; font-size: 12px; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    button.danger { color: var(--danger); border-color: var(--danger); }
+    .stage { flex: 1; display: flex; align-items: center; justify-content: center; overflow: auto; background: #111; position: relative; }
+    #viewport { display: block; max-width: 100%; max-height: 100%; cursor: default; outline: none; }
+    .empty { color: var(--muted); font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="banner">
+    <strong>Core Takeover Active</strong>
+    <span id="reason-text">Bot automation is paused. Keystrokes and screen frames stay private to you.</span>
+  </div>
+  <div class="toolbar">
+    <button id="btn-back" title="Back">←</button>
+    <button id="btn-fwd" title="Forward">→</button>
+    <button id="btn-reload" title="Reload">↻</button>
+    <input id="url-bar" class="url-input" type="text" placeholder="https://…" />
+    <input id="user-note" class="note-input" type="text" placeholder="Optional note for the Bot…" />
+    <button id="btn-hand-back" class="primary">Hand Back to Bot</button>
+    <button id="btn-cancel" class="danger">Cancel</button>
+  </div>
+  <div class="stage">
+    <img id="viewport" tabindex="0" alt="Sandboxed browser live view" hidden />
+    <div id="empty" class="empty">Connecting to sandboxed browser…</div>
+  </div>
+
+  <script>
+    const invoke = window.__TAURI__?.core?.invoke;
+    const listen = window.__TAURI__?.event?.listen;
+    const img = document.getElementById("viewport");
+    const empty = document.getElementById("empty");
+    const urlBar = document.getElementById("url-bar");
+    const reasonEl = document.getElementById("reason-text");
+    const noteEl = document.getElementById("user-note");
+
+    let requestId = null;
+    let frameWidth = 1280;
+    let frameHeight = 800;
+
+    async function loadState() {
+      try {
+        const st = await invoke("browser_takeover_state");
+        if (st.active) {
+          requestId = st.active.request_id;
+          urlBar.value = st.active.url || "";
+          reasonEl.textContent = "Bot asked: \"" + st.active.reason + "\" — automation is paused while you have control.";
+        } else {
+          requestId = null;
+          empty.textContent = "No active browser takeover.";
+          empty.hidden = false;
+          img.hidden = true;
+        }
+      } catch (err) {
+        empty.textContent = String(err);
+      }
+    }
+
+    function sendInput(input) {
+      if (!requestId) return;
+      invoke("browser_takeover_input", { request_id: requestId, input }).catch(() => {});
+    }
+
+    function coords(ev) {
+      const rect = img.getBoundingClientRect();
+      const sx = rect.width > 0 ? frameWidth / rect.width : 1;
+      const sy = rect.height > 0 ? frameHeight / rect.height : 1;
+      return { x: (ev.clientX - rect.left) * sx, y: (ev.clientY - rect.top) * sy };
+    }
+
+    function mouseButton(btn) {
+      return btn === 2 ? "right" : btn === 1 ? "middle" : "left";
+    }
+
+    function modifiers(ev) {
+      return (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0);
+    }
+
+    img.addEventListener("mousemove", (ev) => {
+      const { x, y } = coords(ev);
+      sendInput({ kind: "mouse_move", x, y });
+    });
+    img.addEventListener("mousedown", (ev) => {
+      img.focus();
+      const { x, y } = coords(ev);
+      sendInput({ kind: "mouse_down", x, y, button: mouseButton(ev.button) });
+    });
+    img.addEventListener("mouseup", (ev) => {
+      const { x, y } = coords(ev);
+      sendInput({ kind: "mouse_up", x, y, button: mouseButton(ev.button) });
+    });
+    img.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      const { x, y } = coords(ev);
+      sendInput({ kind: "wheel", x, y, delta_x: ev.deltaX, delta_y: ev.deltaY });
+    }, { passive: false });
+    img.addEventListener("keydown", (ev) => {
+      // Explicit user paste forwards only the pasted text—Chromium never has ambient clipboard access.
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "v") return;
+      ev.preventDefault();
+      const text = ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey ? ev.key : null;
+      sendInput({ kind: "key_down", key: ev.key, code: ev.code, text, modifiers: modifiers(ev) });
+    });
+    img.addEventListener("keyup", (ev) => {
+      ev.preventDefault();
+      sendInput({ kind: "key_up", key: ev.key, code: ev.code, modifiers: modifiers(ev) });
+    });
+    img.addEventListener("paste", (ev) => {
+      ev.preventDefault();
+      const text = ev.clipboardData?.getData("text/plain") || "";
+      if (text) sendInput({ kind: "insert_text", text });
+    });
+
+    urlBar.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && urlBar.value.trim()) {
+        sendInput({ kind: "navigate", url: urlBar.value.trim() });
+      }
+    });
+    document.getElementById("btn-back").addEventListener("click", () => sendInput({ kind: "back" }));
+    document.getElementById("btn-fwd").addEventListener("click", () => sendInput({ kind: "forward" }));
+    document.getElementById("btn-reload").addEventListener("click", () => sendInput({ kind: "reload" }));
+
+    document.getElementById("btn-hand-back").addEventListener("click", async () => {
+      if (!requestId) return;
+      await invoke("browser_takeover_finish", {
+        request_id: requestId,
+        cancelled: false,
+        user_note: noteEl.value || null,
+      });
+      noteEl.value = "";
+      requestId = null;
+    });
+    document.getElementById("btn-cancel").addEventListener("click", async () => {
+      if (!requestId) return;
+      await invoke("browser_takeover_finish", {
+        request_id: requestId,
+        cancelled: true,
+        user_note: null,
+      });
+      requestId = null;
+    });
+
+    listen?.("bs://browser-takeover-active", () => { loadState(); });
+    listen?.("bs://browser-takeover-frame", (ev) => {
+      const f = ev?.payload;
+      if (!f || (requestId && f.request_id !== requestId)) return;
+      requestId = f.request_id;
+      frameWidth = f.width || 1280;
+      frameHeight = f.height || 800;
+      img.src = "data:image/jpeg;base64," + f.jpeg_b64;
+      img.hidden = false;
+      empty.hidden = true;
+      if (document.activeElement !== urlBar && f.url) urlBar.value = f.url;
+    });
+
+    loadState();
+  </script>
+</body>
+</html>

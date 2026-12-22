@@ -6,6 +6,7 @@
 
 pub mod access_commands;
 pub mod approval_inbox;
+pub mod browser_commands;
 pub mod chat_attachments;
 pub mod chat_commands;
 pub mod error;
@@ -330,6 +331,22 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             integration_commands::integrations_slack_token,
             workflow_approval_commands::workflow_approvals_list,
             workflow_approval_commands::workflow_approval_resolve,
+            browser_commands::browser_settings_view,
+            browser_commands::browser_runtime_install,
+            browser_commands::browser_settings_save,
+            browser_commands::browser_profile_delete,
+            browser_commands::browser_provider_connect_1password,
+            browser_commands::browser_provider_disconnect,
+            browser_commands::browser_provider_sync,
+            browser_commands::browser_secret_upsert,
+            browser_commands::browser_secret_reveal,
+            browser_commands::browser_secret_delete,
+            browser_commands::browser_takeovers_pending,
+            browser_commands::browser_takeover_open,
+            browser_commands::browser_takeover_cancel,
+            browser_commands::browser_takeover_state,
+            browser_commands::browser_takeover_input,
+            browser_commands::browser_takeover_finish,
             onboarding::onboarding_status,
             onboarding::onboarding_choose_harness,
             onboarding::onboarding_dismiss,
@@ -383,6 +400,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
 
             app.manage(host_state);
             app.manage(approval_inbox::ApprovalInboxState::default());
+            app.manage(browser_commands::TakeoverWindowTracker::default());
 
             let app_handle = app.handle().clone();
             {

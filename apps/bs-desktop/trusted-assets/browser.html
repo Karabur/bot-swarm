@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bot Swarm — Browser &amp; Secrets</title>
+  <!-- settings-shell:style -->
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f6f8;
+      --panel: #ffffff;
+      --border: #d9dee7;
+      --text: #1b2230;
+      --muted: #5d6b82;
+      --accent: #2f6fe4;
+      --danger: #d93545;
+      --warn: #b7791f;
+      --ok: #1f9d57;
+      --input-bg: #ffffff;
+      --control: #eef1f5;
+      --code-bg: #f3f5f8;
+      --chip: #eef1f5;
+      --primary-bg: #2f6fe4;
+      --accent-soft: rgba(47, 111, 228, 0.10);
+      --accent-line: rgba(47, 111, 228, 0.35);
+      --accent-text: #1f56c0;
+      --danger-text: #b4232f;
+      --danger-soft: rgba(217, 53, 69, 0.08);
+      --danger-line: rgba(217, 53, 69, 0.45);
+      --warn-text: #8a5a00;
+      --warn-soft: rgba(183, 121, 31, 0.10);
+      --ok-text: #157a43;
+      --ok-soft: rgba(31, 157, 87, 0.10);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0f16;
+        --panel: #141925;
+        --border: #273043;
+        --text: #edf2f8;
+        --muted: #93a1b8;
+        --accent: #4f8cff;
+        --danger: #ff5c6c;
+        --warn: #f5a623;
+        --ok: #38c976;
+        --input-bg: #0c1018;
+        --control: #1d2536;
+        --code-bg: #090c12;
+        --chip: #1a2130;
+        --primary-bg: #1f3c78;
+        --accent-soft: rgba(79, 140, 255, 0.16);
+        --accent-line: rgba(79, 140, 255, 0.35);
+        --accent-text: #8bb4ff;
+        --danger-text: #ff9ba5;
+        --danger-soft: rgba(255, 92, 108, 0.14);
+        --danger-line: rgba(255, 92, 108, 0.5);
+        --warn-text: #ffd084;
+        --warn-soft: rgba(245, 166, 35, 0.14);
+        --ok-text: #8ae7b0;
+        --ok-soft: rgba(56, 201, 118, 0.12);
+      }
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 10px; }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .field input, .field select { width: 100%; box-sizing: border-box; }
+    .item-row { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 10px; }
+    .item-row:first-child { border-top: none; padding-top: 0; margin-top: 0; }
+    .name { font-weight: 600; }
+    .reveal-box { margin-top: 8px; padding: 8px 10px; background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; font-family: ui-monospace, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <!-- settings-shell:nav -->
+  <main class="page">
+    <header>
+      <h1>Browser &amp; Secrets</h1>
+      <p class="sub">Bots run isolated headless Chromium instances under an OS sandbox tighter than their own process. Cookies and web storage stay encrypted in Bot Swarm's native vault; 1Password is strictly for user-facing logins in a dedicated Bot Swarm vault.</p>
+    </header>
+
+    <section class="group">
+      <h2>Browser Runtime &amp; Defaults</h2>
+      <div class="card pad">
+        <div class="row" id="runtime-row">
+          <span class="name">Managed Chromium (`chrome-headless-shell`)</span>
+          <span id="runtime-badge" class="badge">Checking…</span>
+          <button id="btn-install-runtime" class="primary" hidden>Install Runtime</button>
+        </div>
+        <div id="runtime-detail" class="sub" style="margin-top:4px;"></div>
+
+        <div class="grid" style="margin-top:14px;">
+          <div class="field">
+            <label for="cfg-enabled">Sandboxed Browser</label>
+            <select id="cfg-enabled">
+              <option value="true">Enabled</option>
+              <option value="false">Disabled</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfg-scope">Default Profile Scope</label>
+            <select id="cfg-scope">
+              <option value="bot">Per Bot (remembers sessions across Projects)</option>
+              <option value="project">Per Project (shared across Project Bots)</option>
+              <option value="bot_project">Per Bot + Project</option>
+              <option value="ephemeral">Ephemeral (discarded after session)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfg-net">Default Network Mode</label>
+            <select id="cfg-net">
+              <option value="open_public">Open Public Internet (blocks LAN/localhost unless granted)</option>
+              <option value="proxy_allowlist">Strict Allowlist (prompt on every new host)</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <button id="btn-save-cfg" class="primary">Save Defaults</button>
+          <span id="cfg-status" class="status"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="group">
+      <h2>Secret Providers</h2>
+      <div class="card pad">
+        <div id="providers-list"></div>
+        <div class="item-row" id="op-connect-box">
+          <div class="row">
+            <span class="name">1Password (Dedicated Vault — User-Facing Logins Only)</span>
+            <span id="op-cli-badge" class="badge"></span>
+          </div>
+          <p class="sub" style="margin:6px 0 0;">Creates or links a dedicated custom vault (never Personal/Private) via a vault-scoped Service Account so Bot Swarm can never reach your personal passwords. Cookies and sessions remain exclusively in Bot Swarm Vault.</p>
+          <div class="grid">
+            <div class="field">
+              <label for="op-vault">Dedicated Vault Name</label>
+              <input id="op-vault" type="text" value="Bot Swarm" placeholder="Bot Swarm" />
+            </div>
+            <div class="field">
+              <label for="op-token">Service Account Token (optional — leave blank for 1-click desktop setup)</label>
+              <input id="op-token" type="password" placeholder="ops_... (optional)" />
+            </div>
+          </div>
+          <div class="row">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
+              <input id="op-ro" type="checkbox" /> Read-only vault (Bots can use logins, never save new ones)
+            </label>
+          </div>
+          <div class="row">
+            <button id="btn-connect-op" class="primary">Connect 1Password</button>
+            <span id="op-status" class="status"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="group">
+      <h2>Browser Secrets (Logins &amp; Native Sessions)</h2>
+      <div class="card pad">
+        <div id="secrets-list"></div>
+        <div class="item-row">
+          <div class="name">Add Login Secret</div>
+          <div class="grid">
+            <div class="field">
+              <label for="sec-provider">Provider</label>
+              <select id="sec-provider"></select>
+            </div>
+            <div class="field">
+              <label for="sec-label">Label</label>
+              <input id="sec-label" type="text" placeholder="Staging Admin" />
+            </div>
+            <div class="field">
+              <label for="sec-origin">Allowed Origin(s) (comma-separated)</label>
+              <input id="sec-origin" type="text" placeholder="staging.acme.com" />
+            </div>
+            <div class="field">
+              <label for="sec-user">Username / Email</label>
+              <input id="sec-user" type="text" placeholder="bot@acme.com" />
+            </div>
+            <div class="field">
+              <label for="sec-pass">Password</label>
+              <input id="sec-pass" type="password" placeholder="••••••••••••" />
+            </div>
+            <div class="field">
+              <label for="sec-totp">TOTP Secret / otpauth URI (optional)</label>
+              <input id="sec-totp" type="password" placeholder="Optional Base32 or otpauth://" />
+            </div>
+            <div class="field">
+              <label for="sec-scope">Scope</label>
+              <select id="sec-scope">
+                <option value="global">Every Bot</option>
+                <option value="bot">One Bot</option>
+                <option value="project">One Project</option>
+              </select>
+            </div>
+            <div class="field" id="sec-target-wrap" hidden>
+              <label for="sec-target">Target Bot / Project</label>
+              <select id="sec-target"></select>
+            </div>
+            <div class="field">
+              <label for="sec-access">Bot Access</label>
+              <select id="sec-access">
+                <option value="use_only">Blind autofill only</option>
+                <option value="use_and_save">Blind autofill &amp; update</option>
+                <option value="denied">Disabled for Bots</option>
+              </select>
+            </div>
+          </div>
+          <div class="row">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
+              <input id="sec-approve" type="checkbox" /> Ask for my approval on each autofill
+            </label>
+          </div>
+          <div class="row">
+            <button id="btn-add-secret" class="primary">Save Login</button>
+            <span id="sec-status" class="status"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="group">
+      <h2>Persistent Browser Profiles</h2>
+      <div class="card pad">
+        <div id="profiles-list"></div>
+      </div>
+    </section>
+
+    <div id="status" class="status">Loading…</div>
+  </main>
+
+  <script>
+    const invoke = window.__TAURI__?.core?.invoke;
+    const statusEl = document.getElementById("status");
+    let currentView = null;
+
+    function el(tag, text, className) {
+      const n = document.createElement(tag);
+      if (className) n.className = className;
+      if (text != null) n.textContent = String(text);
+      return n;
+    }
+
+    function setStatus(node, msg, kind) {
+      node.textContent = msg || "";
+      node.className = "status" + (kind ? " " + kind : "");
+    }
+
+    function updateScopeTargets() {
+      const scope = document.getElementById("sec-scope").value;
+      const wrap = document.getElementById("sec-target-wrap");
+      const sel = document.getElementById("sec-target");
+      sel.textContent = "";
+      if (!currentView || scope === "global") {
+        wrap.hidden = true;
+        return;
+      }
+      wrap.hidden = false;
+      const entries = scope === "bot" ? currentView.bots : currentView.projects;
+      for (const [id, name] of entries) {
+        const opt = document.createElement("option");
+        opt.value = id;
+        opt.textContent = name + " (" + id + ")";
+        sel.appendChild(opt);
+      }
+    }
+
+    function render(view) {
+      currentView = view;
+
+      // Runtime
+      const rtBadge = document.getElementById("runtime-badge");
+      const rtDetail = document.getElementById("runtime-detail");
+      const installBtn = document.getElementById("btn-install-runtime");
+      if (view.runtime.installed) {
+        rtBadge.textContent = "Installed" + (view.runtime.version ? " · " + view.runtime.version : "");
+        rtBadge.className = "badge ok";
+        rtDetail.textContent = view.runtime.executable || "";
+        installBtn.hidden = true;
+      } else {
+        rtBadge.textContent = "Not installed";
+        rtBadge.className = "badge warn";
+        rtDetail.textContent = "Bot Swarm never launches your personal Chrome.app. Install the isolated headless runtime with one click.";
+        installBtn.hidden = false;
+      }
+
+      // Config defaults
+      document.getElementById("cfg-enabled").value = String(view.node_config.enabled);
+      document.getElementById("cfg-scope").value = view.node_config.profile_scope;
+      document.getElementById("cfg-net").value = view.node_config.network_policy;
+
+      // 1Password CLI badge
+      const opBadge = document.getElementById("op-cli-badge");
+      opBadge.textContent = view.op_cli_installed ? "op CLI detected" : "op CLI not found";
+      opBadge.className = "badge" + (view.op_cli_installed ? " ok" : " warn");
+
+      // Providers list
+      const pList = document.getElementById("providers-list");
+      pList.textContent = "";
+      const secProv = document.getElementById("sec-provider");
+      secProv.textContent = "";
+      let hasOp = false;
+      for (const p of view.providers) {
+        if (p.kind === "1password") hasOp = true;
+        const row = el("div", null, "item-row");
+        const top = el("div", null, "row");
+        top.appendChild(el("span", p.display_name, "name"));
+        const st = p.status?.state || "unknown";
+        const badge = el("span", st + (p.status?.detail ? " · " + p.status.detail : ""), "badge" + (st === "connected" ? " ok" : " warn"));
+        top.appendChild(badge);
+        row.appendChild(top);
+
+        const acts = el("div", null, "row");
+        if (p.kind === "1password") {
+          const syncBtn = el("button", "Sync Logins");
+          syncBtn.addEventListener("click", async () => {
+            syncBtn.disabled = true;
+            try {
+              const count = await invoke("browser_provider_sync", { provider_id: p.provider_id });
+              setStatus(statusEl, "Synced " + count + " login(s) from " + p.display_name + ".");
+              await load();
+            } catch (e) {
+              setStatus(statusEl, String(e), "error");
+            } finally {
+              syncBtn.disabled = false;
+            }
+          });
+          acts.appendChild(syncBtn);
+
+          const discBtn = el("button", "Disconnect");
+          discBtn.addEventListener("click", async () => {
+            discBtn.disabled = true;
+            try {
+              await invoke("browser_provider_disconnect", { provider_id: p.provider_id });
+              await load();
+            } catch (e) {
+              setStatus(statusEl, String(e), "error");
+              discBtn.disabled = false;
+            }
+          });
+          acts.appendChild(discBtn);
+        }
+        if (acts.childNodes.length > 0) row.appendChild(acts);
+        pList.appendChild(row);
+
+        if (p.capabilities?.supports_write) {
+          const opt = document.createElement("option");
+          opt.value = p.provider_id;
+          opt.textContent = p.display_name;
+          secProv.appendChild(opt);
+        }
+      }
+      document.getElementById("op-connect-box").hidden = hasOp;
+
+      // Secrets table
+      const sList = document.getElementById("secrets-list");
+      sList.textContent = "";
+      if (view.secrets.length === 0) {
+        sList.appendChild(el("div", "No browser logins or captured sessions yet.", "sub"));
+      } else {
+        for (const s of view.secrets) {
+          const row = el("div", null, "item-row");
+          const top = el("div", null, "row");
+          top.appendChild(el("span", s.label, "name"));
+          top.appendChild(el("span", s.kind === "session_bundle" ? "Native Session" : "Login", "badge"));
+          top.appendChild(el("span", s.provider_id, "badge"));
+          top.appendChild(el("span", s.scope + (s.bot_id ? ":" + s.bot_id : s.project_id ? ":" + s.project_id : ""), "badge"));
+          if (s.has_totp) top.appendChild(el("span", "TOTP", "badge ok"));
+          row.appendChild(top);
+
+          const meta = el("div", (s.username_hint ? s.username_hint + " · " : "") + (s.allowed_origins || []).join(", "), "sub");
+          row.appendChild(meta);
+
+          const revealBox = el("div", null, "reveal-box");
+          revealBox.hidden = true;
+          row.appendChild(revealBox);
+
+          const acts = el("div", null, "row");
+          const revBtn = el("button", "Reveal (Touch ID)");
+          revBtn.addEventListener("click", async () => {
+            revBtn.disabled = true;
+            try {
+              const r = await invoke("browser_secret_reveal", { secret_id: s.secret_id });
+              const lines = [];
+              if (r.username) lines.push("Username: " + r.username);
+              if (r.password) lines.push("Password: " + r.password);
+              if (r.totp_code) lines.push("Current TOTP: " + r.totp_code);
+              if (r.notes) lines.push("Notes: " + r.notes);
+              revealBox.textContent = lines.join("\n") || "(empty)";
+              revealBox.hidden = false;
+            } catch (e) {
+              setStatus(statusEl, String(e), "error");
+            } finally {
+              revBtn.disabled = false;
+            }
+          });
+          acts.appendChild(revBtn);
+
+          const delBtn = el("button", "Delete");
+          delBtn.addEventListener("click", async () => {
+            delBtn.disabled = true;
+            try {
+              await invoke("browser_secret_delete", { secret_id: s.secret_id, delete_from_provider: s.provider_id === "builtin" });
+              await load();
+            } catch (e) {
+              setStatus(statusEl, String(e), "error");
+              delBtn.disabled = false;
+            }
+          });
+          acts.appendChild(delBtn);
+          row.appendChild(acts);
+          sList.appendChild(row);
+        }
+      }
+
+      // Profiles
+      const prList = document.getElementById("profiles-list");
+      prList.textContent = "";
+      if (view.profiles.length === 0) {
+        prList.appendChild(el("div", "No persistent browser profiles created yet. A profile is created automatically the first time a Bot opens a browser.", "sub"));
+      } else {
+        for (const pr of view.profiles) {
+          const row = el("div", null, "item-row");
+          const top = el("div", null, "row");
+          top.appendChild(el("span", pr.profile_id, "name mono"));
+          top.appendChild(el("span", pr.scope, "badge"));
+          const delBtn = el("button", "Delete Profile");
+          delBtn.addEventListener("click", async () => {
+            delBtn.disabled = true;
+            try {
+              await invoke("browser_profile_delete", { profile_id: pr.profile_id });
+              await load();
+            } catch (e) {
+              setStatus(statusEl, String(e), "error");
+              delBtn.disabled = false;
+            }
+          });
+          top.appendChild(delBtn);
+          row.appendChild(top);
+          prList.appendChild(row);
+        }
+      }
+
+      updateScopeTargets();
+      setStatus(statusEl, "");
+    }
+
+    async function load() {
+      try {
+        const view = await invoke("browser_settings_view");
+        render(view);
+      } catch (err) {
+        setStatus(statusEl, "Failed to load Browser settings: " + String(err), "error");
+      }
+    }
+
+    document.getElementById("sec-scope").addEventListener("change", updateScopeTargets);
+
+    document.getElementById("btn-install-runtime").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      setStatus(statusEl, "Downloading official chrome-headless-shell…");
+      try {
+        await invoke("browser_runtime_install");
+        setStatus(statusEl, "Runtime installed.");
+        await load();
+      } catch (err) {
+        setStatus(statusEl, String(err), "error");
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById("btn-save-cfg").addEventListener("click", async () => {
+      const st = document.getElementById("cfg-status");
+      setStatus(st, "Saving…");
+      try {
+        await invoke("browser_settings_save", {
+          scope_key: "node",
+          enabled: document.getElementById("cfg-enabled").value === "true",
+          profile_scope: document.getElementById("cfg-scope").value,
+          network_policy: document.getElementById("cfg-net").value,
+        });
+        setStatus(st, "Saved.");
+        await load();
+      } catch (err) {
+        setStatus(st, String(err), "error");
+      }
+    });
+
+    document.getElementById("btn-connect-op").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const st = document.getElementById("op-status");
+      btn.disabled = true;
+      setStatus(st, "Connecting 1Password (approve Touch ID if prompted)…");
+      try {
+        await invoke("browser_provider_connect_1password", {
+          vault_name: document.getElementById("op-vault").value,
+          read_only: document.getElementById("op-ro").checked,
+          service_account_token: document.getElementById("op-token").value || null,
+        });
+        document.getElementById("op-token").value = "";
+        setStatus(st, "Connected.");
+        await load();
+      } catch (err) {
+        setStatus(st, String(err), "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById("btn-add-secret").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const st = document.getElementById("sec-status");
+      btn.disabled = true;
+      setStatus(st, "Saving login…");
+      try {
+        const scope = document.getElementById("sec-scope").value;
+        const target = document.getElementById("sec-target").value;
+        const origins = document.getElementById("sec-origin").value
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        await invoke("browser_secret_upsert", {
+          secret_id: null,
+          provider_id: document.getElementById("sec-provider").value || "builtin",
+          label: document.getElementById("sec-label").value,
+          allowed_origins: origins,
+          username: document.getElementById("sec-user").value,
+          password: document.getElementById("sec-pass").value,
+          totp_secret: document.getElementById("sec-totp").value || null,
+          notes: null,
+          scope,
+          bot_id: scope === "bot" ? target : null,
+          project_id: scope === "project" ? target : null,
+          bot_access: document.getElementById("sec-access").value,
+          require_per_use_approval: document.getElementById("sec-approve").checked,
+        });
+        document.getElementById("sec-label").value = "";
+        document.getElementById("sec-origin").value = "";
+        document.getElementById("sec-user").value = "";
+        document.getElementById("sec-pass").value = "";
+        document.getElementById("sec-totp").value = "";
+        setStatus(st, "Saved.");
+        await load();
+      } catch (err) {
+        setStatus(st, String(err), "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    load();
+  </script>
+</body>
+</html>

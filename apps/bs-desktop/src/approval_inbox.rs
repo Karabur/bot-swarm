@@ -234,6 +234,14 @@ pub async fn pending_approvals(state: &DesktopHostState) -> Result<Vec<PendingAp
             request.project_id,
         ));
     }
+    for takeover in crate::browser_commands::browser_takeovers_pending_impl(state, label).await? {
+        items.push(PendingApproval::new(
+            format!("browser-takeover:{}", takeover.request_id),
+            "browser_takeover",
+            takeover.bot_id,
+            takeover.project_id,
+        ));
+    }
     let world = state.world_hub.snapshot();
     let bots = world.bots.iter().map(|bot| bot.id.to_string()).collect();
     let projects = world

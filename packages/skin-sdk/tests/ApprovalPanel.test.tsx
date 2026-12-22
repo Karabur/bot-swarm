@@ -11,6 +11,7 @@ import type {
   AccessRequestView,
   ApprovalKind,
   ApprovalsState,
+  BrowserTakeoverView,
   PackageChangeItem,
   PendingConfigTrustItem,
   SelfUpdateView,
@@ -38,6 +39,10 @@ function configItem(over: Partial<PendingConfigTrustItem> = {}): PendingConfigTr
 
 function accessItem(over: Partial<AccessRequestView> = {}): AccessRequestView {
   return { ...hostResult<AccessRequestView[]>("access_requests_pending")[0]!, ...over };
+}
+
+function takeoverItem(over: Partial<BrowserTakeoverView> = {}): BrowserTakeoverView {
+  return { ...hostResult<BrowserTakeoverView[]>("browser_takeovers_pending")[0]!, ...over };
 }
 
 /** Core says that `items` wait. */
@@ -84,6 +89,9 @@ describe("approvalKey", () => {
       "config:/p/bot.toml:ff",
     );
     expect(approvalKey("access", accessItem({ id: "acc_2" }))).toBe("access:acc_2");
+    expect(approvalKey("browser_takeover", takeoverItem({ request_id: "bto_9" }))).toBe(
+      "browser-takeover:bto_9",
+    );
     const view = hostResult<SelfUpdateView[]>("self_update_list")[0]!;
     expect(approvalKey("self_update", view)).toBe(`self-update:${view.request.id}`);
   });
@@ -279,6 +287,37 @@ describe("<ApprovalPanel>", () => {
     await act(async () => {});
     expect(view.container.querySelector(".bs-approval-row")).not.toBeNull();
     expect(button(row, "Approve, install and restart").disabled).toBe(true);
+  });
+
+  it("shows a browser takeover request, opens Core's takeover window, or cancels it", async () => {
+    const sdk = createTestSdk();
+    const pending = takeoverItem({
+      request_id: "bto_1",
+      reason: "Complete Cloudflare Turnstile and MFA",
+      url: "https://staging.acme.com/login",
+    });
+    sdk.transport.onInvoke("browser_takeovers_pending", () => [pending]);
+    sdk.transport.onInvoke("browser_takeover_open", () => ({ ...pending, status: "active" }));
+    sdk.transport.onInvoke("browser_takeover_cancel", () => ({
+      request_id: "bto_1",
+      status: "cancelled",
+      current_url: pending.url,
+      user_note: "Cancelled by user",
+    }));
+    const view = renderWithSdk(<ApprovalPanel botId="bot_main" projectId="proj_a" />, sdk);
+    announce(sdk, [waiting("browser-takeover:bto_1", "browser_takeover", "bot_main", "proj_a")]);
+    await waitFor(() => expect(view.container.querySelector(".bs-approval-row")).not.toBeNull());
+    const row = openRow(view.container);
+    expect(row.querySelector(".bs-approval-kind")?.textContent).toBe("Browser takeover");
+    expect(need(row, ".bs-approval-quote blockquote").textContent).toBe(pending.reason);
+
+    fireEvent.click(button(row, "Take Control"));
+    await waitFor(() => expect(callsOf(sdk, "browser_takeover_open")).toHaveLength(1));
+    expect(callsOf(sdk, "browser_takeover_open")[0]).toEqual({ request_id: "bto_1" });
+
+    fireEvent.click(button(row, "Cancel"));
+    await waitFor(() => expect(callsOf(sdk, "browser_takeover_cancel")).toHaveLength(1));
+    expect(callsOf(sdk, "browser_takeover_cancel")[0]).toEqual({ request_id: "bto_1" });
   });
 
   it("shows the items of the Packages view there", async () => {

@@ -2,6 +2,7 @@
 
 pub mod access_cmd;
 pub mod admin;
+pub mod browser_cmd;
 pub mod cli;
 pub mod conn_limits;
 pub mod daemon;

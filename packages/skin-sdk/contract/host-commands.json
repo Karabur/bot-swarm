@@ -218,6 +218,230 @@
       "file": "model_commands.rs",
       "returns": "Result<BotModelView>"
     },
+    "browser_profile_delete": {
+      "args": {
+        "profile_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<bool>"
+    },
+    "browser_provider_connect_1password": {
+      "args": {
+        "read_only": {
+          "optional": true,
+          "type": "Option<bool>"
+        },
+        "service_account_token": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "vault_name": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<BrowserProviderView>"
+    },
+    "browser_provider_disconnect": {
+      "args": {
+        "provider_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<bool>"
+    },
+    "browser_provider_sync": {
+      "args": {
+        "provider_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<usize>"
+    },
+    "browser_runtime_install": {
+      "args": {},
+      "file": "browser_commands.rs",
+      "returns": "Result<BrowserRuntimeView>"
+    },
+    "browser_secret_delete": {
+      "args": {
+        "delete_from_provider": {
+          "optional": true,
+          "type": "Option<bool>"
+        },
+        "secret_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<bool>"
+    },
+    "browser_secret_reveal": {
+      "args": {
+        "secret_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<RevealedBrowserSecret>"
+    },
+    "browser_secret_upsert": {
+      "args": {
+        "allowed_origins": {
+          "optional": false,
+          "type": "Vec<String>"
+        },
+        "bot_access": {
+          "optional": false,
+          "type": "String"
+        },
+        "bot_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "label": {
+          "optional": false,
+          "type": "String"
+        },
+        "notes": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "password": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "provider_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "require_per_use_approval": {
+          "optional": false,
+          "type": "bool"
+        },
+        "scope": {
+          "optional": false,
+          "type": "String"
+        },
+        "secret_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "totp_secret": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "username": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<BrowserSecretPolicyRecord>"
+    },
+    "browser_settings_save": {
+      "args": {
+        "enabled": {
+          "optional": true,
+          "type": "Option<bool>"
+        },
+        "network_policy": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "profile_scope": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "scope_key": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<BrowserConfig>"
+    },
+    "browser_settings_view": {
+      "args": {},
+      "file": "browser_commands.rs",
+      "returns": "Result<BrowserSettingsView>"
+    },
+    "browser_takeover_cancel": {
+      "args": {
+        "request_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<TakeoverResolution>"
+    },
+    "browser_takeover_finish": {
+      "args": {
+        "cancelled": {
+          "optional": false,
+          "type": "bool"
+        },
+        "request_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "user_note": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<TakeoverResolution>"
+    },
+    "browser_takeover_input": {
+      "args": {
+        "input": {
+          "optional": false,
+          "type": "TakeoverInput"
+        },
+        "request_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<()>"
+    },
+    "browser_takeover_open": {
+      "args": {
+        "request_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<BrowserTakeoverView>"
+    },
+    "browser_takeover_state": {
+      "args": {},
+      "file": "browser_commands.rs",
+      "returns": "Result<TakeoverWindowState>"
+    },
+    "browser_takeovers_pending": {
+      "args": {},
+      "file": "browser_commands.rs",
+      "returns": "Result<Vec<BrowserTakeoverView>>"
+    },
     "catalog_launch": {
       "args": {
         "bot_id": {

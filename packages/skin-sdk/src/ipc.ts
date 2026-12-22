@@ -2,6 +2,7 @@ import type {
   AccessRequestView,
   ApprovalsState,
   BotId,
+  BrowserTakeoverView,
   ConfigTrustDecision,
   ConfigTrustResolution,
   GrantScope,
@@ -10,6 +11,7 @@ import type {
   PendingConfigTrustItem,
   SelfUpdateResolution,
   SelfUpdateView,
+  TakeoverResolution,
   UpstreamPrReview,
   WorkflowApprovalItem,
   BotListItem,
@@ -894,6 +896,21 @@ export class SkinSdkClient {
     scope: GrantScope | null;
   }): Promise<AccessRequestView> {
     return this.transport.invoke<AccessRequestView>("access_resolve", args);
+  }
+
+  /** Browser takeover requests that wait for the user. */
+  browser_takeovers_pending(): Promise<BrowserTakeoverView[]> {
+    return this.transport.invoke<BrowserTakeoverView[]>("browser_takeovers_pending");
+  }
+
+  /** Opens Core's trusted takeover window for `request_id` (user-initiated). */
+  browser_takeover_open(args: { request_id: string }): Promise<BrowserTakeoverView> {
+    return this.transport.invoke<BrowserTakeoverView>("browser_takeover_open", args);
+  }
+
+  /** Cancels a pending or active browser takeover and resumes the Bot without changes. */
+  browser_takeover_cancel(args: { request_id: string }): Promise<TakeoverResolution> {
+    return this.transport.invoke<TakeoverResolution>("browser_takeover_cancel", args);
   }
 
   onWorldDelta(cb: (delta: WorldDelta) => void): Promise<() => void> {

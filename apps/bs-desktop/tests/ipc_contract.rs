@@ -717,6 +717,38 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             "scopes": ["once", "session", "bot"], "created_at_ms": 1, "resolved_at_ms": null
         }]))?,
     );
+    {
+        use bs_desktop::browser_commands::BrowserTakeoverView;
+        let takeover = BrowserTakeoverView {
+            request_id: "bto_1".to_owned(),
+            profile_id: "bprof_bot_bot_main".to_owned(),
+            tab_id: "tab_1".to_owned(),
+            session_id: "sess_1".to_owned(),
+            bot_id: Some("bot_main".to_owned()),
+            project_id: Some("proj_a".to_owned()),
+            reason: "Solve login MFA".to_owned(),
+            url: "https://staging.acme.com/login".to_owned(),
+            status: "pending".to_owned(),
+            created_at_ms: 1,
+        };
+        r.insert("browser_takeovers_pending", wire(vec![takeover.clone()])?);
+        r.insert(
+            "browser_takeover_open",
+            wire(BrowserTakeoverView {
+                status: "active".to_owned(),
+                ..takeover
+            })?,
+        );
+        r.insert(
+            "browser_takeover_cancel",
+            wire(bs_browser::TakeoverResolution {
+                request_id: "bto_1".to_owned(),
+                status: "cancelled".to_owned(),
+                current_url: "https://staging.acme.com/login".to_owned(),
+                user_note: Some("Cancelled by user".to_owned()),
+            })?,
+        );
+    }
     r.insert(
         "package_list_all",
         roundtrip::<Vec<PackageInfoView>>(serde_json::json!([{

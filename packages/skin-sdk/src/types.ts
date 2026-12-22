@@ -781,7 +781,8 @@ export type ApprovalKind =
   | "config"
   | "workflow"
   | "upstream_pr"
-  | "access";
+  | "access"
+  | "browser_takeover";
 
 /**
  * Something that waits for the user's decision: its key, its kind and its owner. Core drops
@@ -1100,6 +1101,30 @@ export interface RecentFileView {
   display_path: string;
   insert_path: string;
   opened_at_ms: number;
+}
+
+/** A Bot's request for the user to take temporary interactive control of a sandboxed browser tab. */
+export interface BrowserTakeoverView {
+  request_id: string;
+  profile_id: string;
+  tab_id: string;
+  session_id: SessionId;
+  bot_id: BotId | null;
+  project_id: ProjectId | null;
+  /** The Bot's words, not checked: show them as a marked quote of text. */
+  reason: string;
+  /** Committed URL of the sandboxed browser tab (Core-verified). */
+  url: string;
+  status: string;
+  created_at_ms: number;
+}
+
+/** Result of cancelling or finishing a browser takeover (`browser_takeover_cancel`). */
+export interface TakeoverResolution {
+  request_id: string;
+  status: string;
+  current_url: string;
+  user_note: string | null;
 }
 
 /** Pointer to a specific file inside a Project (suitable for viewer selection and future tabs). */

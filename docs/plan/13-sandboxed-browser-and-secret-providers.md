@@ -190,9 +190,9 @@ secret_scopes = ["bot", "project"]   # scopes eligible for blind autofill
 | `B1.3` | `--remote-debugging-pipe` CDP client & `BrowserEgressProxy` (SSRF/DNS guard) | `bs-browser` | Built |
 | `B1.4` | `BrowserManager` (1-process-per-profile, tab multiplexer, snapshot/act/screenshot, upload/download bridge) | `bs-browser` | Built |
 | `B2.1` | Persistent profile lifecycle & `XChaCha20-Poly1305` `ProfileEnvelope` sealing | `bs-browser`, `bs-storage` | Built |
-| `B3.1` | Temporary User Handover lock & CDP screencast/input router (core built); `ApprovalInbox` card & `core-browser-takeover` window (UI next) | `bs-browser`, `bs-runtime`, `apps/bs-desktop`, `packages/skin-sdk` | Partial (core + MCP built; desktop UI next) |
+| `B3.1` | Temporary User Handover lock & CDP screencast/input router, `ApprovalInbox` card, Skin SDK `<ApprovalPanel>` card & `core-browser-takeover` window | `bs-browser`, `bs-runtime`, `apps/bs-desktop`, `packages/skin-sdk` | Built |
 | `B4.1` | Extendable `BrowserSecretProvider` trait, `BuiltinVaultProvider` (Logins + Sessions + WebTokens), `OnePasswordProvider` (user-facing Logins only + 1-click Service Account bootstrap + TOTP) | `bs-vault` | Built |
-| `B4.2` | Core MCP `browser.*` tools, blind origin-verified autofill, blind login registration, native session capture (core built); Settings UI (`core-browser`) & headless CLI (next) | `bs-mcp`, `bs-runtime`, `apps/bs-desktop`, `apps/bs-headless` | Partial (MCP + runtime built; Settings UI & headless CLI next) |
+| `B4.2` | Core MCP `browser.*` tools, blind origin-verified autofill, blind login registration, native session capture, Settings UI (`core-browser`) & headless CLI (`bot-swarm-daemon browser`) | `bs-mcp`, `bs-runtime`, `apps/bs-desktop`, `apps/bs-headless` | Built |
 
 ---
 

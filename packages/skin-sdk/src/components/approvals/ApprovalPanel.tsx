@@ -4,6 +4,7 @@ import type {
   AccessRequestView,
   ApprovalKind,
   BotId,
+  BrowserTakeoverView,
   GrantScope,
   PackageChangeItem,
   PendingConfigTrustItem,
@@ -77,6 +78,7 @@ export function ApprovalPanel({ botId, projectId, packages }: ApprovalPanelProps
 const KIND_LABELS: Record<ApprovalKind, string> = {
   self_update: "Self-update",
   access: "Access request",
+  browser_takeover: "Browser takeover",
   package: "Package change",
   workflow: "Workflow step",
   upstream_pr: "Pull request",
@@ -89,6 +91,8 @@ function entryTitle(entry: ApprovalEntry): string {
       return entry.item.request.summary;
     case "access":
       return entry.item.summary;
+    case "browser_takeover":
+      return `${entry.item.url || "Sandboxed browser"} — ${entry.item.reason}`;
     case "package":
       return `${entry.item.target_package_id}: ${entry.item.rationale}`;
     case "workflow":
@@ -120,6 +124,8 @@ function ApprovalCard({
       return <SelfUpdateCard item={entry.item} hold={hold} reload={reload} />;
     case "access":
       return <AccessCard item={entry.item} hold={hold} reload={reload} />;
+    case "browser_takeover":
+      return <BrowserTakeoverCard item={entry.item} hold={hold} reload={reload} />;
     case "package":
       return <PackageCard item={entry.item} hold={hold} reload={reload} />;
     case "workflow":
@@ -773,6 +779,59 @@ function AccessCard(props: CardProps<AccessRequestView>) {
           onClick={() => answer(true)}
         >
           Allow
+        </button>
+      </Actions>
+    </div>
+  );
+}
+
+function BrowserTakeoverCard(props: CardProps<BrowserTakeoverView>) {
+  const item = props.item;
+  const client = useSkinClient();
+  const decision = useDecision(props);
+  const openTakeover = () =>
+    decision.run(async () => {
+      await client.browser_takeover_open({ request_id: item.request_id });
+    });
+  const cancelTakeover = () =>
+    decision.run(async () => {
+      await client.browser_takeover_cancel({ request_id: item.request_id });
+    });
+  const fields: Array<[string, string]> = [
+    ["URL", item.url || "(blank)"],
+    ["Profile", item.profile_id],
+    ["Asked by", item.bot_id ? `Bot ${item.bot_id}` : `Session ${item.session_id}`],
+  ];
+  if (item.project_id) fields.push(["Project", item.project_id]);
+  return (
+    <div className="bs-approval-card">
+      <Meta fields={fields} />
+      <BotWords
+        label="The Bot's reason. Bot Swarm did not check it."
+        text={item.reason}
+      />
+      <div className="bs-approval-sub">
+        Opens Core's private browser window. While you have control, the Bot is paused and cannot
+        see your screen or keystrokes.
+      </div>
+      {decision.status}
+      <Actions>
+        <button
+          type="button"
+          className="bs-btn"
+          disabled={decision.busy}
+          onClick={cancelTakeover}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="bs-btn bs-btn-primary"
+          data-action="approve"
+          disabled={decision.busy}
+          onClick={openTakeover}
+        >
+          {item.status === "active" ? "Focus Browser Window" : "Take Control"}
         </button>
       </Actions>
     </div>

@@ -491,6 +491,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "block2",
+ "bs-browser",
  "bs-core",
  "bs-harnesses",
  "bs-mcp",
@@ -594,6 +595,7 @@ name = "bs-headless"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bs-browser",
  "bs-core",
  "bs-federation",
  "bs-harnesses",

@@ -177,6 +177,38 @@
         }
       ]
     },
+    "browser_takeover_cancel": {
+      "current_url": "https://staging.acme.com/login",
+      "request_id": "bto_1",
+      "status": "cancelled",
+      "user_note": "Cancelled by user"
+    },
+    "browser_takeover_open": {
+      "bot_id": "bot_main",
+      "created_at_ms": 1,
+      "profile_id": "bprof_bot_bot_main",
+      "project_id": "proj_a",
+      "reason": "Solve login MFA",
+      "request_id": "bto_1",
+      "session_id": "sess_1",
+      "status": "active",
+      "tab_id": "tab_1",
+      "url": "https://staging.acme.com/login"
+    },
+    "browser_takeovers_pending": [
+      {
+        "bot_id": "bot_main",
+        "created_at_ms": 1,
+        "profile_id": "bprof_bot_bot_main",
+        "project_id": "proj_a",
+        "reason": "Solve login MFA",
+        "request_id": "bto_1",
+        "session_id": "sess_1",
+        "status": "pending",
+        "tab_id": "tab_1",
+        "url": "https://staging.acme.com/login"
+      }
+    ],
     "catalog_launch": {
       "session_id": "sess_contract_1",
       "status": "queued",

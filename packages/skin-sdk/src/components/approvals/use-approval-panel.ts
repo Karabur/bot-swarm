@@ -5,6 +5,7 @@ import type {
   AccessRequestView,
   ApprovalKind,
   ApprovalSubject,
+  BrowserTakeoverView,
   PackageChangeItem,
   PendingConfigTrustItem,
   SelfUpdateView,
@@ -20,7 +21,8 @@ export type ApprovalEntry =
   | { key: string; kind: "config"; item: PendingConfigTrustItem }
   | { key: string; kind: "workflow"; item: WorkflowApprovalItem }
   | { key: string; kind: "upstream_pr"; item: UpstreamPrReview }
-  | { key: string; kind: "access"; item: AccessRequestView };
+  | { key: string; kind: "access"; item: AccessRequestView }
+  | { key: string; kind: "browser_takeover"; item: BrowserTakeoverView };
 
 type EntryOf<K extends ApprovalKind> = Extract<ApprovalEntry, { kind: K }>;
 
@@ -39,6 +41,10 @@ const KINDS: { [K in ApprovalKind]: KindSpec<K> } = {
   access: {
     list: (client) => client.access_requests_pending(),
     key: (request) => `access:${request.id}`,
+  },
+  browser_takeover: {
+    list: (client) => client.browser_takeovers_pending(),
+    key: (item) => `browser-takeover:${item.request_id}`,
   },
   package: {
     list: (client) => client.approval_list_pending(),

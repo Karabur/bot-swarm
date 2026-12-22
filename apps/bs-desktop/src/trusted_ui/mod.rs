@@ -33,6 +33,12 @@ pub const TRUSTED_WINDOW_SSH_KEYS: &str = "core-ssh-keys";
 /// Caller label of the Settings page "Access & Security". No window has this label.
 pub const TRUSTED_WINDOW_ACCESS: &str = "core-access";
 
+/// Caller label of the Settings page "Browser & Secrets". No window has this label.
+pub const TRUSTED_WINDOW_BROWSER: &str = "core-browser";
+
+/// Trusted window label for the Core-owned interactive Browser Takeover window.
+pub const TRUSTED_WINDOW_BROWSER_TAKEOVER: &str = "core-browser-takeover";
+
 /// Caller label of a Settings window that shows no known page. It has no rights.
 pub const SETTINGS_UNKNOWN_PAGE_LABEL: &str = "core-settings:unknown-page";
 
@@ -56,6 +62,12 @@ pub const SSH_KEYS_HTML: &str = include_str!("../../trusted-assets/ssh-keys.html
 
 /// Compiled-in Access & Security HTML (never overridable by `packages/local/`).
 pub const ACCESS_HTML: &str = include_str!("../../trusted-assets/access.html");
+
+/// Compiled-in Browser & Secrets Settings HTML (never overridable by `packages/local/`).
+pub const BROWSER_HTML: &str = include_str!("../../trusted-assets/browser.html");
+
+/// Compiled-in Core Browser Takeover Window HTML (never overridable by `packages/local/`).
+pub const BROWSER_TAKEOVER_HTML: &str = include_str!("../../trusted-assets/browser-takeover.html");
 
 /// Styles that every Settings page shares. Core puts them into the page when it serves it.
 pub const SETTINGS_SHELL_CSS: &str = include_str!("../../trusted-assets/settings-shell.css");
@@ -81,6 +93,8 @@ pub enum SettingsSection {
     Access,
     /// Sandbox deny list and CLI run mode.
     Sandbox,
+    /// Sandboxed browser settings, profiles, and secret providers (native vault + 1Password).
+    Browser,
     /// Bot Swarm-owned SSH keys.
     SshKeys,
     /// Read-only audit log.
@@ -89,10 +103,11 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every page, in sidebar order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Providers,
         Self::Access,
         Self::Sandbox,
+        Self::Browser,
         Self::SshKeys,
         Self::Audit,
     ];
@@ -106,6 +121,7 @@ impl SettingsSection {
             Self::Providers => "providers.html",
             Self::Access => "access.html",
             Self::Sandbox => "settings.html",
+            Self::Browser => "browser.html",
             Self::SshKeys => "ssh-keys.html",
             Self::Audit => "audit.html",
         }
@@ -117,6 +133,7 @@ impl SettingsSection {
             Self::Providers => TRUSTED_WINDOW_PROVIDERS,
             Self::Access => TRUSTED_WINDOW_ACCESS,
             Self::Sandbox => TRUSTED_WINDOW_SETTINGS,
+            Self::Browser => TRUSTED_WINDOW_BROWSER,
             Self::SshKeys => TRUSTED_WINDOW_SSH_KEYS,
             Self::Audit => TRUSTED_WINDOW_AUDIT,
         }
@@ -153,6 +170,7 @@ impl SettingsSection {
             Self::Providers => PROVIDERS_HTML,
             Self::Access => ACCESS_HTML,
             Self::Sandbox => SETTINGS_HTML,
+            Self::Browser => BROWSER_HTML,
             Self::SshKeys => SSH_KEYS_HTML,
             Self::Audit => AUDIT_HTML,
         }
@@ -213,6 +231,8 @@ pub fn is_trusted_window_label(label: &str) -> bool {
             | TRUSTED_WINDOW_SETTINGS
             | TRUSTED_WINDOW_SSH_KEYS
             | TRUSTED_WINDOW_ACCESS
+            | TRUSTED_WINDOW_BROWSER
+            | TRUSTED_WINDOW_BROWSER_TAKEOVER
     )
 }
 
@@ -244,6 +264,12 @@ pub fn resolve_trusted_asset(rel_path: &str, window_label: &str) -> Result<SkinA
         TRUSTED_WINDOW_SETTINGS => match SettingsSection::from_page(trimmed) {
             Some(section) => Ok(trusted_html(section.html().into_bytes())),
             None => not_found(),
+        },
+        TRUSTED_WINDOW_BROWSER_TAKEOVER => match trimmed {
+            "" | "index.html" | "browser-takeover.html" => {
+                Ok(trusted_html(BROWSER_TAKEOVER_HTML.into()))
+            }
+            _ => not_found(),
         },
         _ => Err(DesktopError::UntrustedWindowCaller {
             label: window_label.to_owned(),
@@ -342,6 +368,45 @@ mod tests {
         }
         // The Bot's reason is untrusted text. The page never builds HTML from data.
         assert!(!access_html.contains("innerHTML"));
+
+        let browser_html = settings_page(SettingsSection::Browser);
+        for command in [
+            "browser_settings_view",
+            "browser_runtime_install",
+            "browser_settings_save",
+            "browser_profile_delete",
+            "browser_provider_connect_1password",
+            "browser_provider_disconnect",
+            "browser_provider_sync",
+            "browser_secret_upsert",
+            "browser_secret_reveal",
+            "browser_secret_delete",
+        ] {
+            assert!(browser_html.contains(command), "{command}");
+        }
+        assert!(!browser_html.contains("innerHTML"));
+
+        let takeover =
+            resolve_trusted_asset("browser-takeover.html", TRUSTED_WINDOW_BROWSER_TAKEOVER)
+                .expect("core-browser-takeover must load browser-takeover.html");
+        assert_eq!(takeover.status, 200);
+        let takeover_html = String::from_utf8(takeover.body).expect("utf-8");
+        for command in [
+            "browser_takeover_state",
+            "browser_takeover_input",
+            "browser_takeover_finish",
+        ] {
+            assert!(takeover_html.contains(command), "{command}");
+        }
+        assert!(!takeover_html.contains("innerHTML"));
+        assert!(matches!(
+            resolve_trusted_asset("browser-takeover.html", "main-skin"),
+            Err(DesktopError::UntrustedWindowCaller { .. })
+        ));
+        assert!(matches!(
+            resolve_trusted_asset("browser-takeover.html", TRUSTED_WINDOW_SETTINGS),
+            Err(DesktopError::NotFound(_))
+        ));
     }
 
     #[test]
