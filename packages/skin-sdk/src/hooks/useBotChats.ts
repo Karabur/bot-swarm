@@ -7,11 +7,23 @@ import type { WorldStore } from "../world-store.js";
 
 const listenersByClient = new WeakMap<SkinSdkClient, Map<BotId, Set<() => void>>>();
 
-/**
- * Tells every mounted `useBotChats(botId, ...)` on `client` to load its list again, so
- * multiple sidebar views of the same Bot stay in sync immediately after starting or finishing
- * a chat.
- */
+/** Calls `listener` after `notifyBotChatsChanged` for the Bot. Returns the way to stop. */
+export function onBotChatsChanged(client: SkinSdkClient, botId: BotId, listener: () => void): () => void {
+  let byBot = listenersByClient.get(client);
+  if (!byBot) {
+    byBot = new Map();
+    listenersByClient.set(client, byBot);
+  }
+  const set = byBot.get(botId) ?? new Set();
+  byBot.set(botId, set);
+  set.add(listener);
+  return () => {
+    set.delete(listener);
+    if (set.size === 0 && byBot.get(botId) === set) byBot.delete(botId);
+  };
+}
+
+/** Tells every list of the Bot's chats on `client` to load again, after a start or a finish. */
 export function notifyBotChatsChanged(client: SkinSdkClient, botId: BotId): void {
   const listeners = listenersByClient.get(client)?.get(botId);
   if (!listeners) return;
@@ -31,7 +43,7 @@ export interface BotChats {
  * A stamp of the Bot's chat sessions in the World. It changes when a chat of the Bot starts,
  * starts or ends a turn, or gets its first message: then the list loads again.
  */
-function chatStamp(world: WorldStore, botId: BotId, projectId: ProjectId | null | undefined): string {
+export function chatStamp(world: WorldStore, botId: BotId, projectId: ProjectId | null | undefined): string {
   const sessions = world
     .getSessions({ botId, kind: "chat" })
     .filter((s) => projectId === undefined || (s.project_id ?? null) === projectId)
@@ -68,22 +80,7 @@ export function useBotChats(botId: BotId | undefined, projectId?: ProjectId | nu
 
   useEffect(() => {
     if (!botId) return;
-    let byBot = listenersByClient.get(client);
-    if (!byBot) {
-      byBot = new Map();
-      listenersByClient.set(client, byBot);
-    }
-    let set = byBot.get(botId);
-    if (!set) {
-      set = new Set();
-      byBot.set(botId, set);
-    }
-    const trigger = (): void => setAttempt((n) => n + 1);
-    set.add(trigger);
-    return () => {
-      set.delete(trigger);
-      if (set.size === 0) byBot.delete(botId);
-    };
+    return onBotChatsChanged(client, botId, () => setAttempt((n) => n + 1));
   }, [client, botId]);
 
   useEffect(() => {

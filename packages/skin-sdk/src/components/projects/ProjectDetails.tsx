@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { ContextMountSpec, ProjectId } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
-import { NoProjectIcon, ProjectIcon } from "../../ui/ProjectIcon.js";
+import { GENERAL_LABEL, ProjectIcon, ProjectMark } from "../../ui/ProjectIcon.js";
 import { errorMessage } from "../../utils/errors.js";
 import type { IconName } from "../../utils/icons.js";
 import "./projects.css";
@@ -163,7 +163,7 @@ export function ProjectDetails({
 }
 
 /**
- * The side panel of a chat without a Project: "No Project" and the default working folder,
+ * The side panel of a topic without a Project: "General" and the default working folder,
  * where the chat runs. Every Bot shares that folder.
  */
 export function NoProjectDetails(): ReactNode {
@@ -188,8 +188,8 @@ export function NoProjectDetails(): ReactNode {
   return (
     <section className="bs-root bs-proj-details" data-project-id="" aria-label="Project">
       <header className="bs-proj-details-head">
-        <NoProjectIcon className="bs-proj-glyph bs-proj-details-icon" />
-        <span className="bs-proj-details-name">No Project</span>
+        <ProjectMark projectId={null} className="bs-proj-glyph bs-proj-details-icon" />
+        <span className="bs-proj-details-name">{GENERAL_LABEL}</span>
       </header>
       <div className="bs-section-head">
         <span className="bs-section-label">Context</span>

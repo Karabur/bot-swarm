@@ -35,7 +35,7 @@ describe("<ActiveSessionsRail>", () => {
     expect(getByTitle("1 running").textContent).toBe("1");
     expect(q(card("sess_done_1"))).toBeNull();
     const toggle = q(TOGGLE)!;
-    expect(toggle.textContent).toContain("Completed (2)");
+    expect(toggle.textContent).toContain("Done (2)");
     expect(toggle.textContent).toContain("1 failed");
     expect(container.firstElementChild?.lastElementChild).toBe(getByTestId("rail-done"));
 
@@ -43,7 +43,7 @@ describe("<ActiveSessionsRail>", () => {
     expect(q(`[data-testid="rail-done"] ${card("sess_done_1")}`)).toBeTruthy();
     expect(q(`[data-testid="rail-done"] ${card("sess_done_2")}`)).toBeTruthy();
     expect(q(`${card("sess_done_1")} [data-testid="session-meta"]`)).toBeNull();
-    expect(q(`${card("sess_done_2")} [data-testid="session-meta"]`)?.textContent).toBe("failed");
+    expect(q(`${card("sess_done_2")} [data-testid="session-meta"]`)?.textContent).toBe("Failed");
 
     fireEvent.click(q(TOGGLE)!);
     expect(q(card("sess_done_1"))).toBeNull();
@@ -137,8 +137,8 @@ describe("<ActiveSessionsRail>", () => {
     const { container } = renderWithSdk(<ActiveSessionsRail projectId="proj_acme" />, sdk);
     const meta = (id: string) => container.querySelector(`${card(id)} [data-testid="session-meta"]`)?.textContent;
 
-    expect(meta("sess_task_1")).toBe("acting");
-    expect(meta("sess_waiting")).toBe("waiting input");
+    expect(meta("sess_task_1")).toBe("Working");
+    expect(meta("sess_waiting")).toBe("Needs you");
     expect(container.querySelector(card("sess_task_1"))?.textContent).not.toContain("bs/main/billing-tax-fix");
   });
 
@@ -166,17 +166,17 @@ describe("<ActiveSessionsRail>", () => {
     const agent = (id: string) => container.querySelector(`${card(id)} .bs-session-agent`);
 
     const claude = agent("sess_claude")!;
-    expect(claude.getAttribute("aria-label")).toBe("Claude · thinking");
-    expect(claude.getAttribute("title")).toBe("Claude · thinking");
+    expect(claude.getAttribute("aria-label")).toBe("Claude · Working");
+    expect(claude.getAttribute("title")).toBe("Claude · Working");
     expect(claude.getAttribute("data-state")).toBe("thinking");
     expect(claude.querySelector("svg")?.getAttribute("data-provider")).toBe("claude");
     expect(container.querySelector(`${card("sess_claude")} .bs-dot`)).toBeNull();
 
-    expect(agent("sess_api")?.getAttribute("aria-label")).toBe("openrouter API · waiting input");
+    expect(agent("sess_api")?.getAttribute("aria-label")).toBe("openrouter API · Needs you");
     expect(agent("sess_api")?.querySelector("svg")?.getAttribute("data-provider")).toBe("api");
-    expect(agent("sess_failed")?.getAttribute("aria-label")).toBe("Codex · failed");
+    expect(agent("sess_failed")?.getAttribute("aria-label")).toBe("Codex · Failed");
     expect(agent("sess_failed")?.getAttribute("data-state")).toBe("failed");
-    expect(agent("sess_cancelled")?.getAttribute("aria-label")).toBe("Antigravity · cancelled");
+    expect(agent("sess_cancelled")?.getAttribute("aria-label")).toBe("Antigravity · Stopped");
     expect(agent("sess_cancelled")?.getAttribute("data-state")).toBe("cancelled");
 
     // No known agent: the state dot stays.

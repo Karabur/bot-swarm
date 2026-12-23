@@ -49,7 +49,7 @@ export const SEND_TIMEOUT_MS = 30_000;
 export const SEND_WITH_IMAGES_TIMEOUT_MS = 120_000;
 
 /** `call`, or an error when the host does not answer within `ms`. */
-function withTimeout<T>(call: Promise<T>, ms: number): Promise<T> {
+export function withTimeout<T>(call: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(

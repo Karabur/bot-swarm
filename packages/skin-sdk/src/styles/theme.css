@@ -44,6 +44,19 @@
   --bs-on-warning: #1f1408;
   --bs-on-danger: light-dark(#ffffff, #2a1210);
 
+  /* Faces of the Bots: muted, and never a state color. 0 is the coordinator. */
+  --bs-face-ink: #27303a;
+  --bs-face-0: #b9bfca;
+  --bs-face-1: #a8c3d9;
+  --bs-face-2: #c5c99e;
+  --bs-face-3: #d6b9a6;
+  --bs-face-4: #c4b6d8;
+  --bs-face-5: #d2b1c6;
+  --bs-face-6: #c9c3a4;
+  --bs-face-7: #afc4c9;
+  --bs-face-8: #cbbcb4;
+  --bs-face-9: #bdb9d0;
+
   /* Brand colors of the agent logos. */
   --bs-provider-claude: #d97757;
   --bs-provider-agy: #6b9bff;

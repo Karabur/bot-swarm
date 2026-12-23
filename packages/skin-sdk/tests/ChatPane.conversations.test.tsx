@@ -303,7 +303,7 @@ describe("<ChatPane> conversations", () => {
     await waitFor(() => expect(resume()).toBeTruthy());
     expect(chat.messageIds()).toEqual(["ev_done"]);
     expect(container.querySelector("textarea")).toBeNull();
-    expect(container.textContent).toContain("This chat is finished.");
+    expect(container.textContent).toContain("This topic is finished.");
 
     fireEvent.click(resume() as HTMLButtonElement);
     expect(chat.callsOf("chat_resume")).toEqual([{ session_id: "sess_done" }]);

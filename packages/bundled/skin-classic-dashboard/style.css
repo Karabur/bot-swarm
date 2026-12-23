@@ -14,7 +14,6 @@
   --bs-on-warning: light-dark(white, #251f16);
   --bs-success-soft: color-mix(in srgb, var(--bs-success) 9%, transparent);
   --bs-danger-soft: color-mix(in srgb, var(--bs-danger) 8%, transparent);
-  --bs-selected: color-mix(in srgb, var(--bs-accent) 13%, transparent);
   --bs-user-message-bg: light-dark(#eef1f5, #303640);
   --bs-focus-border: color-mix(in srgb, var(--bs-accent) 74%, var(--bs-surface));
   --bs-focus-ring: none;
@@ -49,7 +48,7 @@ body {
 
 .dash-shell {
   display: grid;
-  grid-template-columns: clamp(180px, 21vw, 232px) minmax(0, 1fr) auto;
+  grid-template-columns: clamp(200px, 22vw, 256px) minmax(0, 1fr) auto;
   height: 100vh;
   width: 100vw;
   overflow: hidden;
@@ -61,15 +60,19 @@ body {
   flex-direction: column;
   justify-content: space-between;
   min-height: 0;
-  padding: var(--bs-space-12) var(--bs-space-10) var(--bs-space-10);
+  padding: var(--bs-space-12) var(--bs-space-8) var(--bs-space-10);
 }
 
 .dash-sidebar-scroll {
   display: flex;
   flex-direction: column;
-  gap: var(--bs-space-20);
   min-height: 0;
   overflow-y: auto;
+}
+
+/* A long list scrolls; it never squeezes its rows. */
+.dash-sidebar-scroll > * {
+  flex: none;
 }
 
 .dash-sidebar-footer {
@@ -211,15 +214,7 @@ body {
   padding-right: 0;
 }
 
-/* Let the section spacing and the selected row carry the navigation hierarchy. */
-.bs-bot-name,
-.bs-proj-name {
-  color: var(--bs-text);
-}
-
-.bs-bot-card[data-selected="true"],
-.bs-chat-row[data-selected="true"],
-.bs-proj-row[data-active="true"],
+/* The selected row has a neutral fill and stronger text: the accent is for actions only. */
 .bs-tab[data-active="true"],
 .bs-item-btn[data-active="true"],
 .bs-files-tree-row[data-selected="true"] {
@@ -228,7 +223,6 @@ body {
   font-weight: 600;
 }
 
-.bs-count-pill,
 .bs-rail-head .bs-badge {
   background: transparent;
   color: var(--bs-text-muted);
@@ -267,17 +261,6 @@ body {
   border-right: 0;
 }
 
-.bs-chat-heading,
-.bs-chat-role {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.bs-chat-role {
-  flex-shrink: 4;
-}
-
 /* Give the conversation a stable reading surface as the pointer moves over it. */
 .bs-msg:not([data-sender-kind="user"]):hover {
   background: transparent;
@@ -310,9 +293,7 @@ body {
 .bs-memory-item,
 .bs-pc-bot,
 .bs-item-btn,
-.bs-row-action,
 .bs-inline-btn,
-.bs-empty-monogram,
 .bs-starter-chip,
 .bs-task-shortcut-btn,
 .bs-delivery-toggle,
@@ -371,7 +352,8 @@ body {
 }
 
 /* Align pending decisions with the message box, including in a wide window. */
-.bs-chat-shell > .bs-approval-panel {
+.bs-chat-shell > .bs-approval-panel,
+.bs-crew-page > .bs-approval-panel {
   width: calc(100% - 2 * var(--bs-space-24));
   max-width: var(--bs-content-width);
   margin-inline: auto;

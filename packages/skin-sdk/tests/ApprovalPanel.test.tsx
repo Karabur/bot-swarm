@@ -6,7 +6,7 @@ import { ApprovalBadge } from "../src/components/approvals/ApprovalBadge.js";
 import { ApprovalPanel } from "../src/components/approvals/ApprovalPanel.js";
 import { approvalBelongsTo } from "../src/components/approvals/approvals-store.js";
 import { approvalKey } from "../src/components/approvals/use-approval-panel.js";
-import { BotRoster } from "../src/components/BotRoster.js";
+import { CrewSidebar } from "../src/components/crew/CrewSidebar.js";
 import type {
   AccessRequestView,
   ApprovalKind,
@@ -362,10 +362,13 @@ describe("approval badges", () => {
     expect(view.getByTestId("packages").textContent).toBe("1");
   });
 
-  it("marks the Bot in the roster whose chat has something waiting", async () => {
+  it("marks the Bot on the left side that has something waiting", async () => {
     const sdk = createTestSdk();
-    const view = renderWithSdk(<BotRoster focusProjectId="proj_acme" />, sdk);
-    expect(view.container.querySelector(".bs-approval-badge")).toBeNull();
+    const view = renderWithSdk(
+      <CrewSidebar topics={[]} place={{ kind: "overview" }} onOpen={() => {}} />,
+      sdk,
+    );
+    expect(view.container.querySelector("[data-bot-id] .bs-approval-badge")).toBeNull();
     announce(sdk, [item("bot_reviewer", "proj_acme")]);
     await waitFor(() =>
       expect(

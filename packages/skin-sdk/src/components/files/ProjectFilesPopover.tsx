@@ -18,6 +18,7 @@ import type {
 } from "../../types.js";
 import { AnchoredPopover } from "../../ui/AnchoredPopover.js";
 import { Icon } from "../../ui/Icon.js";
+import { ProjectMark } from "../../ui/ProjectIcon.js";
 import { errorMessage } from "../../utils/errors.js";
 import { entryIcon, formatFileSize, formatRecentTime, mountIcon } from "./files-utils.js";
 import "./files.css";
@@ -688,9 +689,12 @@ export function ProjectFilesPopover(props: ProjectFilesPopoverProps): ReactNode 
                       <span className="bs-quick-row-text">
                         <span className="bs-picker-label">{row.item.name}</span>
                         <span className="bs-quick-row-sub">
-                          {recentScope === "all" && row.item.project_id !== projectId
-                            ? `${projectNames.get(row.item.project_id) ?? row.item.project_id} · `
-                            : ""}
+                          {recentScope === "all" && row.item.project_id !== projectId && (
+                            <>
+                              <ProjectMark projectId={row.item.project_id} />
+                              {`${projectNames.get(row.item.project_id) ?? row.item.project_id} · `}
+                            </>
+                          )}
                           {row.item.display_path}
                         </span>
                       </span>

@@ -163,7 +163,7 @@ describe("<ChatPane>", () => {
     }
   });
 
-  it("focuses the composer on mount and conversation switch while preserving draft text", () => {
+  it("focuses the composer on mount and conversation switch, and keeps the draft of each conversation", () => {
     const sdk = createTestSdk();
     const chat = mountChat(sdk, DM);
     expect(document.activeElement).toBe(chat.input());
@@ -172,6 +172,8 @@ describe("<ChatPane>", () => {
     chat.input().blur();
     chat.setProps({ ...DM, botId: "bot_reviewer" });
     expect(document.activeElement).toBe(chat.input());
+    expect(chat.input().value).toBe("");
+    chat.setProps(DM);
     expect(chat.input().value).toBe("half a thought");
   });
 

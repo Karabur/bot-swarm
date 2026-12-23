@@ -37,7 +37,7 @@ tests/
 
 ## Rules for a component
 
-1. **Co-locate private parts.** Keep private sub-components, single-use hooks, and small helpers in the same file as the panel that uses them (see `BotRoster.tsx`, `PluginSettingsForm.tsx`). Split into a folder (`components/chat/`) only when a panel genuinely grows past ~300 lines or has distinct reusable/testable modules — avoid tiny single-use files. Export the main component and its `<Name>Props` interface.
+1. **Co-locate private parts.** Keep private sub-components, single-use hooks, and small helpers in the same file as the panel that uses them (see `CrewSidebar.tsx`, `PluginSettingsForm.tsx`). Split into a folder (`components/chat/`) only when a panel genuinely grows past ~300 lines or has distinct reusable/testable modules — avoid tiny single-use files. Export the main component and its `<Name>Props` interface.
 2. **Read the World with `useWorld()`.** The hook returns the store, and the component renders again after each World change. Call it in each component that reads the World; do not pass the store down as a prop.
 3. **Call Core with `useSkinClient()`.** Do not call `getDefaultSkinClient()` or `getDefaultWorldStore()` in a component.
 4. **Props down, callbacks up.** A component tells its parent what happened through a callback prop named `on<Verb><Noun>`: `onSelectBot`, `onSaved`. Do not dispatch DOM events. When the parent must know a value (the selected Bot), the parent holds it and passes it as a prop.
@@ -51,7 +51,7 @@ tests/
 Follow the [UX rules and review checklist](../../docs/ux-rules.md). Keep the default desktop
 palette and layout overrides in the [Classic Dashboard stylesheet](../bundled/skin-classic-dashboard/style.css).
 
-1. Put component-specific CSS next to the component (`import "./BotRoster.css";`), or use `styles/base.css` instead of creating tiny one-line CSS files.
+1. Put component-specific CSS next to the component (`import "./crew.css";`), or use `styles/base.css` instead of creating tiny one-line CSS files.
 2. The root element of a component has `className="bs-root bs-<name>"`. `bs-root` sets the font, the text color and `box-sizing`.
 3. Class names start with `bs-`. They are public: a skin can restyle a component by class. Each selector must be specific to its component, because all styles are in one global stylesheet. Do not write a bare element selector (`button { ... }`).
 4. Take every value from the `--bs-*` tokens of `styles/theme.css`: colors, fills, lines, shadows, font sizes, spacing (`--bs-space-*`), radii (`--bs-radius-*`), motion and z-index. Do not write color literals, and do not give `var()` a fallback value. Fixed layout sizes of one component (a 64px thumbnail, a 400px menu) can stay as px.
@@ -114,24 +114,33 @@ if (app) mountSkin(app, <MySkin />);
 `mountSkin` gives the skin the SDK context and a drawer, and connects the World store to Core. In the root component:
 
 ```tsx
-import { BotRoster, useDrawer } from "@bot-swarm/skin-sdk";
+import { useState } from "react";
+import { CrewSidebar, TopicPage, useCrewTopics, useDrawer, type CrewPlace } from "@bot-swarm/skin-sdk";
 
 export function MySkin() {
   const drawer = useDrawer();
+  const topics = useCrewTopics();
+  const [place, setPlace] = useState<CrewPlace>({ kind: "overview" });
   return (
-    <BotRoster
-      onSelectChat={(botId, sessionId, projectId) =>
-        drawer.open({ kind: "bot_chat", botId, sessionId, projectId: projectId ?? undefined })
-      }
-      onEditBot={(botId) => drawer.open({ kind: "bot_editor", botId })}
-    />
+    <>
+      <CrewSidebar topics={topics} place={place} onOpen={setPlace} />
+      {place.kind === "page" && (
+        <TopicPage
+          place={place}
+          topics={topics}
+          onOpen={setPlace}
+          onAboutBot={(botId) => drawer.open({ kind: "bot_editor", botId })}
+        />
+      )}
+    </>
   );
 }
 ```
 
 1. **Use the SDK panels.** Do not write a private chat, roster or editor in a skin. If a panel is missing, add it to the SDK.
 2. **Open a panel in the drawer with `useDrawer().open(request)`.** The request is data: `{ kind: "bot_chat", botId }`, `{ kind: "session_inspector", sessionId }`. `DrawerRequest` in `src/drawer/drawer-request.ts` lists each kind.
-3. **Keep the skin state in the root component** (the selected Project, the selected Bot) and pass it down as props.
+3. **Keep the skin state in the root component** and pass it down as props. For the crew this is one `CrewPlace` (the Overview, a page, a topic, Everyone or Files) and the topics of `useCrewTopics()`. `ClassicDashboard.tsx` is the example.
+   Show a Project with `<ProjectMark>` (its icon, else two letters) and a Bot with `<BotFace>`: never draw your own.
 4. **Follow the component rules above** for the skin's own code: keep a small skin flat rather than splitting single-use sub-components and hooks into separate files.
 5. **Run `npm run build:skins` after each change** and commit `skin.js`. A test fails when a committed `skin.js` is stale.
 6. **Test the root component** in `packages/skin-sdk/tests/skin-<name>.test.tsx` with `renderWithSdk()`.

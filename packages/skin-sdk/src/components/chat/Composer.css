@@ -144,6 +144,13 @@
   padding: var(--bs-space-2);
   gap: var(--bs-space-2);
 }
+/* In a narrow pane the choice has its own line: its words stay whole. */
+.bs-composer-bar:has(.bs-delivery-toggle) {
+  flex-wrap: wrap;
+}
+.bs-composer-bar:has(.bs-delivery-toggle) > .bs-composer-actions {
+  margin-left: auto;
+}
 .bs-delivery-toggle button {
   appearance: none;
   border: none;
@@ -153,6 +160,7 @@
   padding: var(--bs-space-2) var(--bs-space-8);
   font-size: var(--bs-font-size-sm);
   font-family: inherit;
+  white-space: nowrap;
   cursor: pointer;
 }
 .bs-delivery-toggle button[aria-pressed="true"] {

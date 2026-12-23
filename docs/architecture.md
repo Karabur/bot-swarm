@@ -65,8 +65,8 @@ Every Bot owns a persistent, user-editable workspace (`SOUL.md`, `AGENTS.md`, `b
 
 1. **`chat` Sessions (Interactive Command Bridge):**
    - Each conversation channel (1:1 User DM vs. a Project Group Chat channel) maps to a distinct `chat` session thread on that Bot, enforcing anti-loop group-chat turn routing (`@bot` addressing, `ack_no_reply`, max autonomous bot-to-bot turns per `FR-S9`).
-   - **No-Project mode:** a direct chat does not need a Project. The Bot's "new chat" picker lists "No Project" first. Such a chat (and the tasks it starts) runs in the default working folder `~/.bot-swarm/workdir/`, which exists from the first start. Every Bot can work there, a Project-scoped Bot too (`BotsRepo::find_bot`: the global Bot with that id, else the one Project Bot with it). The side panel shows the folder.
-   - A Bot has **several direct chats** per Project, each its own `chat` session (own history, own agent CLI conversation, own FIFO of turns). The sidebar lists them under the Bot, newest activity first, named by their first message. `/new` (or the Bot's "+") starts another chat and leaves the others as they are; a task's callback goes to the chat that started it (`bs-core` `scheduler/new_chat.rs`).
+   - **No-Project mode:** a direct chat does not need a Project. The app calls this place "General". Such a chat (and the tasks it starts) runs in the default working folder `~/.bot-swarm/workdir/`, which exists from the first start. Every Bot can work there, a Project-scoped Bot too (`BotsRepo::find_bot`: the global Bot with that id, else the one Project Bot with it). The side panel shows the folder.
+   - A Bot has **several direct chats** per Project, each its own `chat` session (own history, own agent CLI conversation, own FIFO of turns). The app calls them **topics** and lists them on the left side under the Bot and under the Project, named by their first message ([design principles](design-principles.md) §3). `/new` (or the message box on the page of the Bot or the Project) starts another chat and leaves the others as they are; a task's callback goes to the chat that started it (`bs-core` `scheduler/new_chat.rs`).
    - Runs in a **dedicated interactive priority lane** separate from the background worker cap so talking to a Bot is never blocked by heavy background jobs (while turns *within* the same session execute sequentially/steerably in order).
    - Equipped with Core MCP tools (`session.spawn_task`, `session.list`, `session.steer`, `session.cancel`): when asked to work on a task separately, the Bot distills the relevant context/files from `chat` and launches a parallel **`task` session**, keeping `chat` clean and immediately available to plan and launch the next task.
 2. **`task` Sessions (Focused Goal-Driven Execution):**
@@ -166,7 +166,7 @@ credential = "{{BS_SECRET:linear_token}}"
 Example **`project.settings.toml`**:
 ```toml
 name = "Acme Billing"
-icon = "receipt"                     # Lucide icon name; leave it out to show the name's initial
+icon = "receipt"                     # Lucide icon name; leave it out to show two letters of the name
 bots = ["bot_main", "bot_reviewer"]  # Global Bots attached to this Project (they can run sessions here)
 ```
 

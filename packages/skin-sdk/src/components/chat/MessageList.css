@@ -28,19 +28,6 @@
   text-align: center;
   gap: var(--bs-space-12);
 }
-.bs-empty-monogram {
-  width: 40px;
-  height: 40px;
-  border-radius: var(--bs-radius-lg);
-  background: var(--bs-accent-soft);
-  border: 1px solid var(--bs-accent-strong);
-  color: var(--bs-accent);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-weight: 700;
-  font-size: var(--bs-font-size-2xl);
-}
 .bs-empty-title {
   font-size: var(--bs-font-size-2xl);
   font-weight: 600;

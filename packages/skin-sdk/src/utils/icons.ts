@@ -12,6 +12,7 @@ import Check from "lucide/dist/esm/icons/check.mjs";
 import ChevronDown from "lucide/dist/esm/icons/chevron-down.mjs";
 import ChevronLeft from "lucide/dist/esm/icons/chevron-left.mjs";
 import ChevronRight from "lucide/dist/esm/icons/chevron-right.mjs";
+import Circle from "lucide/dist/esm/icons/circle.mjs";
 import CircleCheck from "lucide/dist/esm/icons/circle-check.mjs";
 import Clock from "lucide/dist/esm/icons/clock.mjs";
 import Cloud from "lucide/dist/esm/icons/cloud.mjs";
@@ -51,6 +52,7 @@ import Settings from "lucide/dist/esm/icons/settings.mjs";
 import Square from "lucide/dist/esm/icons/square.mjs";
 import SquarePen from "lucide/dist/esm/icons/square-pen.mjs";
 import Trash from "lucide/dist/esm/icons/trash.mjs";
+import Users from "lucide/dist/esm/icons/users.mjs";
 import X from "lucide/dist/esm/icons/x.mjs";
 import Zap from "lucide/dist/esm/icons/zap.mjs";
 
@@ -76,6 +78,7 @@ const ICON_NODES = {
   "chevron-down": ChevronDown,
   "chevron-left": ChevronLeft,
   "chevron-right": ChevronRight,
+  circle: Circle,
   "circle-check": CircleCheck,
   clock: Clock,
   cloud: Cloud,
@@ -115,6 +118,7 @@ const ICON_NODES = {
   square: Square,
   "square-pen": SquarePen,
   trash: Trash,
+  users: Users,
   x: X,
   zap: Zap,
 } satisfies Record<string, IconNode>;

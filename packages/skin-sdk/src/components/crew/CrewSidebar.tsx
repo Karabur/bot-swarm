@@ -1,0 +1,461 @@
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useStoredState } from "../../hooks/useStoredState.js";
+import { useWorld } from "../../sdk-context.js";
+import type { BotId, ProjectId, SelectedProjectFile, WorldBot, WorldProject } from "../../types.js";
+import { Icon } from "../../ui/Icon.js";
+import { ProjectMark, projectName } from "../../ui/ProjectIcon.js";
+import { EVERYONE_LABEL } from "../../utils/channels.js";
+import { ApprovalBadge } from "../approvals/ApprovalBadge.js";
+import { useApprovals } from "../approvals/approvals-store.js";
+import { ProjectFilesPopover } from "../files/ProjectFilesPopover.js";
+import { CrewSearch } from "./CrewSearch.js";
+import { Face, Sign, botName } from "./parts.js";
+import {
+  bestSign,
+  countLabel,
+  crewProjects,
+  groupTopics,
+  openWork,
+  placeOfTopic,
+  type CrewPlace,
+  type Door,
+  type OpenPlace,
+  type Topic,
+  type TopicGroup,
+} from "./topics.js";
+import { useFinishTopic } from "./useCrewTopics.js";
+import "./crew.css";
+
+export interface CrewSidebarProps {
+  /** Every topic (`useCrewTopics`). */
+  topics: Topic[];
+  /** Where the user is. Its row is selected. */
+  place: CrewPlace;
+  onOpen: OpenPlace;
+  onCreateProject?: () => void;
+  /** Opens the quick file list of a Project (⌘P). Change `id` for each press. */
+  quickFiles?: { id: number; projectId: ProjectId } | null;
+  onInsertFilePath?: (insertPath: string, file: SelectedProjectFile, projectId: ProjectId) => void;
+  onManageContext?: (projectId: ProjectId) => void;
+}
+
+/**
+ * What the user opened and closed: `bot:<id>` and `project:<id>` are lists (`true`: open), and
+ * `bot:<id>/<project>` and `project:<id>/<bot>` are groups (`true`: one line).
+ */
+type ListState = Readonly<Record<string, boolean>>;
+
+interface Lists {
+  state: ListState;
+  set: (key: string, value: boolean) => void;
+}
+
+/** At first the lists of the Bots are open, and those of the Projects are closed. */
+function isListOpen(lists: Lists, door: Door, id: string): boolean {
+  return lists.state[`${door}:${id}`] ?? door === "bot";
+}
+
+/** The row under which `place` is: the Bot or the Project of the door the user came through. */
+function ownerOf(place: CrewPlace): { door: Door; id: string } | null {
+  if (place.kind === "overview") return null;
+  if (place.kind === "everyone" || place.kind === "files") return { door: "project", id: place.projectId };
+  const id = place.door === "bot" ? place.botId : place.projectId;
+  return id ? { door: place.door, id } : null;
+}
+
+/**
+ * The left side: search, the Overview, the crew and the Projects. Under each Bot and each Project
+ * is one flat list of its open topics. Topics of the same Project (or Bot) stay together and can
+ * become one line. The two doors show the same topics; a row is selected only on the side it was
+ * opened from. A list opens when the user opens something in it, and never closes by itself.
+ */
+export function CrewSidebar(props: CrewSidebarProps): ReactNode {
+  const { place, onOpen, topics } = props;
+  const world = useWorld();
+  const approvals = useApprovals();
+  const [state, setState] = useStoredState<ListState>("bs-crew-lists", {});
+  const lists: Lists = { state, set: (key, value) => setState({ ...state, [key]: value }) };
+  const { finish, error } = useFinishTopic();
+
+  const owner = ownerOf(place);
+  const placeKey = JSON.stringify(place);
+  useEffect(() => {
+    if (owner && !isListOpen(lists, owner.door, owner.id)) lists.set(`${owner.door}:${owner.id}`, true);
+  }, [placeKey]);
+
+  const open = topics.filter((t) => !t.finished);
+  const waiting = openWork(world, topics, approvals).waitingCount;
+  const common = { place, onOpen, lists, onFinish: finish };
+
+  return (
+    <nav className="bs-root bs-crew" aria-label="Crew and Projects">
+      <CrewSearch topics={topics} onOpen={onOpen}>
+        <button
+          type="button"
+          className="bs-crew-line-btn"
+          data-action="open-overview"
+          data-selected={place.kind === "overview"}
+          aria-current={place.kind === "overview" ? "page" : undefined}
+          onClick={() => onOpen({ kind: "overview" })}
+        >
+          <span className="bs-crew-slot">
+            <Icon name="list-todo" />
+          </span>
+          <span className="bs-crew-name">Overview</span>
+          {waiting > 0 && (
+            <span className="bs-approval-badge" aria-label={`${waiting} need you`} title={`${waiting} need you`}>
+              {waiting}
+            </span>
+          )}
+        </button>
+
+        <div className="bs-crew-label">Crew</div>
+        {world.getBots().length === 0 && <div className="bs-crew-empty">Nobody here yet.</div>}
+        {world.getBots().map((bot) => (
+          <BotEntry key={bot.id} bot={bot} topics={open.filter((t) => t.botId === bot.id)} {...common} />
+        ))}
+
+        <div className="bs-crew-label">
+          <span>Projects</span>
+          {props.onCreateProject && (
+            <button
+              type="button"
+              className="bs-crew-toggle"
+              data-action="toggle-create"
+              title="New Project"
+              aria-label="New Project"
+              onClick={props.onCreateProject}
+            >
+              <Icon name="plus" />
+            </button>
+          )}
+        </div>
+        {crewProjects(world).length === 0 && <div className="bs-crew-empty">No Projects yet.</div>}
+        {crewProjects(world).map((project) => (
+          <ProjectEntry
+            key={project.id}
+            project={project}
+            topics={open.filter((t) => t.projectId === project.id)}
+            quickFilesId={props.quickFiles?.projectId === project.id ? props.quickFiles.id : undefined}
+            onInsertFilePath={props.onInsertFilePath}
+            onManageContext={props.onManageContext}
+            {...common}
+          />
+        ))}
+        {error && (
+          <div className="bs-error" role="alert">
+            {error}
+          </div>
+        )}
+      </CrewSearch>
+    </nav>
+  );
+}
+
+interface EntryProps {
+  topics: Topic[];
+  place: CrewPlace;
+  onOpen: OpenPlace;
+  lists: Lists;
+  onFinish: (topic: Topic) => void;
+}
+
+/**
+ * Whether the row of a Bot or a Project is selected: its page is open, or something of it is open
+ * that has no row of its own in the list now (a closed list, a finished topic).
+ */
+function entrySelected(place: CrewPlace, door: Door, id: string, topics: Topic[], listOpen: boolean): boolean {
+  const owner = ownerOf(place);
+  if (owner?.door !== door || owner.id !== id) return false;
+  if (!listOpen || place.kind === "files") return true;
+  if (place.kind === "everyone") return false;
+  if (place.kind === "topic") return !topics.some((t) => t.sessionId === place.sessionId);
+  return place.kind === "page" && (door === "bot" ? place.projectId === undefined : !place.botId);
+}
+
+function BotEntry({ bot, ...props }: EntryProps & { bot: WorldBot }): ReactNode {
+  const { topics } = props;
+  const open = isListOpen(props.lists, "bot", bot.id);
+  const shown = open && topics.length > 0;
+  return (
+    <div className="bs-crew-entry" data-bot-group={bot.id}>
+      <EntryRow
+        door="bot"
+        id={bot.id}
+        name={bot.name}
+        mark={<Face botId={bot.id} size={26} />}
+        status={shown ? undefined : <BotStatus bot={bot} topics={topics} />}
+        right={<ApprovalBadge bot_id={bot.id} />}
+        selected={entrySelected(props.place, "bot", bot.id, topics, open)}
+        hasList={topics.length > 0}
+        open={open}
+        onToggle={() => props.lists.set(`bot:${bot.id}`, !open)}
+        onOpen={() => props.onOpen({ kind: "page", door: "bot", botId: bot.id })}
+      />
+      {shown && <TopicLines door="bot" ownerId={bot.id} label={`Topics with ${bot.name}`} {...props} />}
+    </div>
+  );
+}
+
+/** What a Bot does now, in plain words. */
+function BotStatus({ bot, topics }: { bot: WorldBot; topics: Topic[] }): ReactNode {
+  const world = useWorld();
+  const sign = bestSign(topics);
+  const { state } = world.getBotAggregateState(bot.id);
+  if (sign === "needs" || state === "needs_input") return <span data-sign="needs">Needs you</span>;
+  if (sign === "working") return `Working: ${topics.find((t) => t.sign === "working")?.title}`;
+  if (state === "paused") return "Paused";
+  if (state === "working") return "Working";
+  return topics.length > 0 ? countLabel(topics.length, "topic") : "Free";
+}
+
+function ProjectEntry({
+  project,
+  quickFilesId,
+  ...props
+}: EntryProps & {
+  project: WorldProject;
+  quickFilesId?: number;
+  onInsertFilePath?: CrewSidebarProps["onInsertFilePath"];
+  onManageContext?: CrewSidebarProps["onManageContext"];
+}): ReactNode {
+  const { topics, place, onOpen } = props;
+  const rowRef = useRef<HTMLButtonElement>(null);
+  const lastQuickFiles = useRef<number | undefined>(undefined);
+  const [filesOpen, setFilesOpen] = useState(false);
+  useEffect(() => {
+    if (quickFilesId === undefined || quickFilesId === lastQuickFiles.current) return;
+    lastQuickFiles.current = quickFilesId;
+    setFilesOpen((now) => !now);
+  }, [quickFilesId]);
+
+  const open = isListOpen(props.lists, "project", project.id);
+  const everyone = place.kind === "everyone" && place.projectId === project.id;
+  return (
+    <div className="bs-crew-entry" data-project-group={project.id}>
+      <EntryRow
+        door="project"
+        id={project.id}
+        name={project.name}
+        mark={
+          <span className="bs-crew-slot">
+            <ProjectMark projectId={project.id} />
+          </span>
+        }
+        right={
+          <>
+            {project.pending_config_trust && <span className="bs-badge">review</span>}
+            {!open && topics.length > 0 && <span className="bs-crew-count">{topics.length}</span>}
+            {!open && <Sign sign={bestSign(topics)} />}
+            <ApprovalBadge project_id={project.id} />
+          </>
+        }
+        selected={entrySelected(place, "project", project.id, topics, open)}
+        hasList
+        open={open}
+        rowRef={rowRef}
+        onToggle={() => props.lists.set(`project:${project.id}`, !open)}
+        onOpen={() => onOpen({ kind: "page", door: "project", projectId: project.id })}
+      />
+      {open && (
+        <TopicLines door="project" ownerId={project.id} label={`Topics of ${project.name}`} {...props}>
+          <div className="bs-crew-line">
+            <button
+              type="button"
+              className="bs-crew-line-btn bs-crew-sub-line"
+              data-action="open-everyone"
+              data-selected={everyone}
+              aria-current={everyone ? "page" : undefined}
+              onClick={() => onOpen({ kind: "everyone", projectId: project.id })}
+            >
+              <span className="bs-crew-mark">
+                <Face botId={null} size={18} />
+              </span>
+              <span className="bs-crew-name">{EVERYONE_LABEL}</span>
+            </button>
+            <span className="bs-crew-toggle-space" />
+          </div>
+        </TopicLines>
+      )}
+      {filesOpen && (
+        <ProjectFilesPopover
+          projectId={project.id}
+          projectName={project.name}
+          anchorRef={rowRef}
+          onOpenFiles={(projectId, file) => onOpen({ kind: "files", projectId, file: file ?? null })}
+          onInsertFilePath={props.onInsertFilePath}
+          onManageContext={props.onManageContext}
+          onClose={() => setFilesOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** The row of a Bot or a Project, with the button that opens and closes its list. */
+function EntryRow(props: {
+  door: Door;
+  id: string;
+  name: string;
+  mark: ReactNode;
+  status?: ReactNode;
+  right?: ReactNode;
+  selected: boolean;
+  hasList: boolean;
+  open: boolean;
+  rowRef?: RefObject<HTMLButtonElement | null>;
+  onToggle: () => void;
+  onOpen: () => void;
+}): ReactNode {
+  return (
+    <div className="bs-crew-line">
+      <button
+        ref={props.rowRef}
+        type="button"
+        className="bs-crew-line-btn"
+        {...{ [`data-${props.door}-id`]: props.id }}
+        data-selected={props.selected}
+        aria-current={props.selected ? "page" : undefined}
+        title={props.name}
+        onClick={props.onOpen}
+      >
+        {props.mark}
+        <span className="bs-crew-text">
+          <span className="bs-crew-name">{props.name}</span>
+          {props.status && <span className="bs-crew-sub">{props.status}</span>}
+        </span>
+        {props.right}
+      </button>
+      {props.hasList ? (
+        <Toggle
+          open={props.open}
+          label={`${props.open ? "Hide" : "Show"} the topics of ${props.name}`}
+          attrs={{ "data-toggle-list": `${props.door}:${props.id}` }}
+          onToggle={props.onToggle}
+        />
+      ) : (
+        <span className="bs-crew-toggle-space" />
+      )}
+    </div>
+  );
+}
+
+function Toggle(props: {
+  open: boolean;
+  label: string;
+  attrs: Record<string, string>;
+  onToggle: () => void;
+}): ReactNode {
+  return (
+    <button
+      type="button"
+      className="bs-crew-toggle"
+      aria-expanded={props.open}
+      aria-label={props.label}
+      title={props.label}
+      onClick={props.onToggle}
+      {...props.attrs}
+    >
+      <Icon name={props.open ? "chevron-down" : "chevron-right"} />
+    </button>
+  );
+}
+
+/** The flat list of topics under a Bot or a Project. `children` come first ("Everyone"). */
+function TopicLines(
+  props: EntryProps & { door: Door; ownerId: BotId | ProjectId; label: string; children?: ReactNode },
+): ReactNode {
+  const world = useWorld();
+  return (
+    <div className="bs-crew-topics" role="group" aria-label={props.label}>
+      {props.children}
+      {groupTopics(world, props.topics, props.door).map((group) => (
+        <GroupLines key={`${group.botId}|${group.projectId}`} group={group} {...props} />
+      ))}
+    </div>
+  );
+}
+
+/** The topics of one Bot in one Project: a row for each, or one line for all of them. */
+function GroupLines(
+  props: EntryProps & { door: Door; ownerId: BotId | ProjectId; group: TopicGroup },
+): ReactNode {
+  const { group, door, place, onOpen, lists } = props;
+  const { botId, projectId, topics } = group;
+  const world = useWorld();
+  const name = door === "bot" ? projectName(world, projectId) : botName(world, botId);
+  const mark = (
+    <span className="bs-crew-mark">
+      {door === "bot" ? <ProjectMark projectId={projectId} /> : <Face botId={botId} size={18} />}
+    </span>
+  );
+  const foldKey = `${door}:${props.ownerId}/${door === "bot" ? (projectId ?? "") : botId}`;
+  const many = topics.length > 1;
+  const folded = many && lists.state[foldKey] === true;
+  const openId = place.kind === "topic" && place.door === door ? place.sessionId : undefined;
+  const toggle = many ? (
+    <Toggle
+      open={!folded}
+      label={folded ? `Show ${countLabel(topics.length, "topic")}: ${name}` : `Show ${name} as one line`}
+      attrs={{ "data-toggle-group": foldKey }}
+      onToggle={() => lists.set(foldKey, !folded)}
+    />
+  ) : (
+    <span className="bs-crew-toggle-space" />
+  );
+
+  if (folded) {
+    const selected =
+      topics.some((t) => t.sessionId === openId) ||
+      (place.kind === "page" && place.door === door && place.botId === botId && place.projectId === projectId);
+    return (
+      <div className="bs-crew-line">
+        <button
+          type="button"
+          className="bs-crew-line-btn bs-crew-sub-line"
+          data-group-line={foldKey}
+          data-selected={selected}
+          aria-current={selected ? "page" : undefined}
+          title={`${name}: ${countLabel(topics.length, "topic")}`}
+          onClick={() => onOpen({ kind: "page", door, botId, projectId })}
+        >
+          {mark}
+          <span className="bs-crew-name">{name}</span>
+          <span className="bs-crew-count">{topics.length}</span>
+          <Sign sign={bestSign(topics)} />
+        </button>
+        {toggle}
+      </div>
+    );
+  }
+  return topics.map((topic, index) => (
+    <div key={topic.sessionId} className="bs-crew-line">
+      <button
+        type="button"
+        className="bs-crew-line-btn bs-crew-sub-line"
+        data-chat-session-id={topic.sessionId}
+        data-selected={topic.sessionId === openId}
+        aria-current={topic.sessionId === openId ? "page" : undefined}
+        title={`${topic.title} · ${name}`}
+        onClick={() => onOpen(placeOfTopic(topic, door))}
+      >
+        {mark}
+        <span className="bs-crew-name">{topic.title}</span>
+        <Sign sign={topic.sign} />
+      </button>
+      {!topic.busy && !topic.sign && (
+        <button
+          type="button"
+          className="bs-crew-toggle bs-crew-finish"
+          data-finish-chat={topic.sessionId}
+          title="Finish topic"
+          aria-label={`Finish topic: ${topic.title}`}
+          onClick={() => props.onFinish(topic)}
+        >
+          <Icon name="circle-check" />
+        </button>
+      )}
+      {index === 0 ? toggle : <span className="bs-crew-toggle-space" />}
+    </div>
+  ));
+}

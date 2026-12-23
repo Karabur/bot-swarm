@@ -7,6 +7,9 @@
 /** Topic of a Project's own group chat channel. */
 export const PROJECT_WORKSPACE_TOPIC = "workspace";
 
+/** The name that the user sees for a Project's group chat. */
+export const EVERYONE_LABEL = "Everyone";
+
 const LEGACY_ALIASES = ["workspace", "group"];
 
 /** `proj:<project_id>:workspace`. */

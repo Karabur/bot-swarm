@@ -20,7 +20,7 @@ import type {
 } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import { Markdown } from "../../ui/Markdown.js";
-import { ProjectIcon } from "../../ui/ProjectIcon.js";
+import { ProjectIcon, ProjectMark } from "../../ui/ProjectIcon.js";
 import { errorMessage } from "../../utils/errors.js";
 import {
   PROJECT_NOTES_MOUNT_ID,
@@ -690,6 +690,7 @@ function ProjectFilesInner(props: ProjectFilesViewProps): ReactNode {
                                 <span className="bs-files-item-name">{item.name}</span>
                                 {recentScope === "all" && item.project_id !== projectId && (
                                   <span className="bs-files-recent-proj">
+                                    <ProjectMark projectId={item.project_id} />
                                     {projectNames.get(item.project_id) ?? item.project_id}
                                   </span>
                                 )}
@@ -1173,7 +1174,10 @@ function FilesOverview(props: {
   return (
     <div className="bs-files-overview" data-testid="files-overview">
       <div className="bs-files-overview-head">
-        <h2 className="bs-files-overview-title">{props.projectName}</h2>
+        <h2 className="bs-files-overview-title bs-with-icon">
+          <ProjectMark projectId={props.projectId} />
+          {props.projectName}
+        </h2>
         <p className="bs-muted">
           Browse project documentation, folders, remote directories, and cloud docs without leaving
           Bot Swarm.
@@ -1218,9 +1222,12 @@ function FilesOverview(props: {
                 <Icon name={entryIcon(item.name, false)} className="bs-icon bs-files-item-icon" />
                 <span className="bs-files-overview-name">{item.name}</span>
                 <span className="bs-files-overview-detail">
-                  {props.recentScope === "all" && item.project_id !== props.projectId
-                    ? `${props.projectNames.get(item.project_id) ?? item.project_id} · `
-                    : ""}
+                  {props.recentScope === "all" && item.project_id !== props.projectId && (
+                    <>
+                      <ProjectMark projectId={item.project_id} />
+                      {`${props.projectNames.get(item.project_id) ?? item.project_id} · `}
+                    </>
+                  )}
                   {item.display_path}
                 </span>
                 <span className="bs-quick-time">{formatRecentTime(item.opened_at_ms)}</span>

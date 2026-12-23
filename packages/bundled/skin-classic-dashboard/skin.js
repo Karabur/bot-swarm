@@ -2,118 +2,89 @@
 import { mountSkin } from "skin://sdk/index.js";
 
 // ClassicDashboard.tsx
-import { useEffect, useEffectEvent, useState } from "skin://sdk/react.js";
+import { useEffect, useEffectEvent, useRef, useState } from "skin://sdk/react.js";
 import {
   ActiveSessionsRail,
   ApprovalBadge,
-  BotRoster,
   ChatPane,
+  CrewSidebar,
   Icon,
-  NewChatBar,
   NoProjectDetails,
+  Overview,
   ProjectDetails,
   ProjectFilesView,
-  ProjectList,
-  botWorksInProject,
+  TopicHeader,
+  TopicPage,
+  useCrewTopics,
   useDrawer,
   useSkinClient,
   useWorld
 } from "skin://sdk/index.js";
 import { jsx, jsxs } from "skin://sdk/jsx-runtime.js";
-function homeProject(world, bot) {
-  return world.getProjects().find((p) => botWorksInProject(bot, p.id))?.id ?? null;
-}
-function sidebarBots(world, focusId) {
-  const coordinators = world.getBots().filter((b) => b.coordinator === true);
-  return [...coordinators, ...world.getBots(focusId).filter((b) => b.coordinator !== true)];
-}
-function currentView(world, picked, focusId) {
-  const projectIds = new Set(world.getProjects().map((p) => p.id));
-  if (picked?.kind === "group" && projectIds.has(picked.projectId)) return picked;
-  if (picked?.kind === "files" && projectIds.has(picked.projectId)) return picked;
-  if (picked?.kind === "dm" && world.getBots().some((b) => b.id === picked.botId) && (picked.projectId === null || projectIds.has(picked.projectId))) {
-    return picked;
-  }
-  const bot = world.getBots(focusId).at(0);
-  if (bot) return { kind: "dm", botId: bot.id, projectId: focusId ?? homeProject(world, bot) };
-  const projectId = focusId ?? world.getProjects().at(0)?.id;
-  return projectId ? { kind: "group", projectId } : void 0;
+function currentPlace(world, picked) {
+  const botId = "botId" in picked ? picked.botId : void 0;
+  const projectId = "projectId" in picked ? picked.projectId : void 0;
+  const exists = (!botId || world.getBots().some((b) => b.id === botId)) && (!projectId || world.getProjects().some((p) => p.id === projectId));
+  return exists ? picked : { kind: "overview" };
 }
 function ClassicDashboard() {
   const world = useWorld();
   const client = useSkinClient();
   const drawer = useDrawer();
-  const [picked, setPicked] = useState();
-  const [lastChat, setLastChat] = useState();
-  const [focusPick, setFocusPick] = useState();
+  const topics = useCrewTopics();
+  const [picked, setPicked] = useState({ kind: "overview" });
+  const [beforeFiles, setBeforeFiles] = useState({ kind: "overview" });
   const [pendingInsert, setPendingInsert] = useState(null);
-  const [quickNavRequest, setQuickNavRequest] = useState(null);
-  const [panelPinnedOpen, setPanelPinnedOpen] = useState(null);
-  const focusId = world.getProjects().some((p) => p.id === focusPick) ? focusPick : void 0;
-  const view = currentView(world, picked, focusId);
-  const projectId = view?.projectId ?? void 0;
-  const dm = view?.kind === "dm" ? view : void 0;
-  const openChat = (botId, sessionId, chatProject) => {
-    const next = { kind: "dm", botId, projectId: chatProject, sessionId };
-    setLastChat(next);
+  const insertCount = useRef(0);
+  const [quickFiles, setQuickFiles] = useState(null);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const place = currentPlace(world, picked);
+  const projectId = "projectId" in place ? place.projectId ?? void 0 : void 0;
+  const botId = "botId" in place ? place.botId : void 0;
+  const open = (next) => {
+    if (next.kind === "files" && place.kind !== "files") setBeforeFiles(place);
     setPicked(next);
+    setPendingInsert(null);
   };
-  const openGroup = (id) => {
-    const next = { kind: "group", projectId: id };
-    setLastChat(next);
-    setPicked(next);
-  };
-  const openFiles = (id, file) => {
-    if (view && view.kind !== "files") setLastChat(view);
-    setPicked((prev) => ({
-      kind: "files",
-      projectId: id,
-      file: file ?? (prev?.kind === "files" && prev.projectId === id ? prev.file : null)
-    }));
-  };
-  const insertFilePath = (insertPath, fallbackProjectId) => {
-    if (view?.kind === "files") {
-      const targetProject = fallbackProjectId ?? view.projectId;
-      const validLastChat = lastChat && (lastChat.projectId === null || world.getProjects().some((p) => p.id === lastChat.projectId)) ? lastChat : void 0;
-      const targetChat = validLastChat ?? { kind: "group", projectId: targetProject };
-      setPicked(targetChat);
+  const openFiles = (id, file) => open({
+    kind: "files",
+    projectId: id,
+    file: file ?? (place.kind === "files" && place.projectId === id ? place.file : null)
+  });
+  const insertFilePath = (insertPath, fileProjectId) => {
+    if (place.kind !== "topic" && place.kind !== "everyone") {
+      const last = currentPlace(world, beforeFiles);
+      const back = last.kind === "topic" || last.kind === "everyone";
+      open(place.kind === "files" && back ? last : { kind: "everyone", projectId: fileProjectId });
     }
-    setPendingInsert((prev) => ({ id: (prev?.id ?? 0) + 1, text: insertPath }));
+    insertCount.current += 1;
+    setPendingInsert({ id: insertCount.current, text: insertPath });
   };
   const onKeyDown = useEffectEvent((ev) => {
     if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
-    if (ev.key.toLowerCase() === "p") {
-      const id = projectId ?? focusId ?? world.getProjects().at(0)?.id;
+    if (ev.key.toLowerCase() === "p" || ev.key === "0") {
+      const id = projectId ?? world.getProjects().at(0)?.id;
       if (!id) return;
       ev.preventDefault();
-      setQuickNavRequest((prev) => ({ id: (prev?.id ?? 0) + 1, projectId: id }));
-      return;
-    }
-    if (ev.key === "0") {
-      const id = projectId ?? focusId ?? world.getProjects().at(0)?.id;
-      if (!id) return;
-      ev.preventDefault();
-      openGroup(id);
+      if (ev.key === "0") open({ kind: "everyone", projectId: id });
+      else setQuickFiles((prev) => ({ id: (prev?.id ?? 0) + 1, projectId: id }));
       return;
     }
     const index = Number(ev.key) - 1;
-    const bot = index >= 0 && index < 9 ? sidebarBots(world, focusId).at(index) : void 0;
+    const bot = index >= 0 && index < 9 ? world.getBots().at(index) : void 0;
     if (!bot) return;
     ev.preventDefault();
-    const inProject = [focusId, projectId].find((id) => id && botWorksInProject(bot, id));
-    openChat(bot.id, void 0, inProject ?? homeProject(world, bot));
+    open({ kind: "page", door: "bot", botId: bot.id });
   });
   useEffect(() => {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
-  const tasksBotId = dm?.botId;
-  const taskCount = world.getSessions({ projectId, botId: tasksBotId }).filter((session) => session.kind !== "chat").length;
-  const panelOpen = panelPinnedOpen ?? (view?.kind !== "files" && (projectId !== void 0 || taskCount > 0));
+  const taskCount = world.getSessions({ projectId, botId }).filter((s) => s.kind !== "chat").length;
   const panelLabel = panelOpen ? "Hide side panel" : "Show side panel";
   const inspectSession = (sessionId) => drawer.open({ kind: "session_inspector", sessionId });
   const openContext = (id) => drawer.open({ kind: "context_manager", projectId: id });
-  const openDeleteProject = (id) => drawer.open({ kind: "project_delete", projectId: id });
+  const editBot = (id) => drawer.open({ kind: "bot_editor", botId: id });
   const footerActions = [
     {
       label: "Settings",
@@ -142,51 +113,73 @@ function ClassicDashboard() {
       badge: /* @__PURE__ */ jsx(ApprovalBadge, { packages: true })
     }
   ];
+  let center;
+  switch (place.kind) {
+    case "overview":
+      center = /* @__PURE__ */ jsx(Overview, { topics, onOpen: open, draft: place.draft, onInspectSession: inspectSession });
+      break;
+    case "page":
+      center = /* @__PURE__ */ jsx(
+        TopicPage,
+        {
+          place,
+          topics,
+          onOpen: open,
+          onAboutBot: editBot,
+          onAboutProject: () => setPanelOpen(true)
+        }
+      );
+      break;
+    case "files":
+      center = /* @__PURE__ */ jsx(
+        ProjectFilesView,
+        {
+          projectId: place.projectId,
+          selectedFile: place.file,
+          onSelectFile: (file) => setPicked({ ...place, file }),
+          onManageContext: openContext,
+          onInsertInChat: (path) => insertFilePath(path, place.projectId),
+          onOpenOtherProjectFile: openFiles
+        }
+      );
+      break;
+    case "topic":
+    case "everyone":
+      center = /* @__PURE__ */ jsx(
+        ChatPane,
+        {
+          mode: place.kind === "topic" ? "dm" : "group",
+          projectId: place.projectId,
+          botId,
+          sessionId: place.kind === "topic" ? place.sessionId : void 0,
+          header: /* @__PURE__ */ jsx(TopicHeader, { place, topics, onOpen: open }),
+          pendingInsert,
+          onSessionChange: (sessionId) => {
+            if (place.kind === "topic") setPicked({ ...place, sessionId });
+          },
+          onTaskSpawned: () => setPanelOpen(true),
+          onInspectSession: inspectSession,
+          onOpenBotChat: (id, chatProject) => open({ kind: "page", door: "bot", botId: id, projectId: chatProject })
+        }
+      );
+  }
   return /* @__PURE__ */ jsxs("div", { className: "dash-shell", children: [
     /* @__PURE__ */ jsxs("aside", { className: "dash-sidebar", children: [
-      /* @__PURE__ */ jsxs("div", { className: "dash-sidebar-scroll", children: [
-        /* @__PURE__ */ jsx(NewChatBar, { onOpenChat: (botId, chatProject, sessionId) => openChat(botId, sessionId, chatProject) }),
-        /* @__PURE__ */ jsx(
-          BotRoster,
-          {
-            coordinator: "only",
-            selectedBotId: dm?.botId,
-            selectedSessionId: dm?.sessionId,
-            onSelectChat: openChat,
-            onEditBot: (id) => drawer.open({ kind: "bot_editor", botId: id })
-          }
-        ),
-        /* @__PURE__ */ jsx(
-          ProjectList,
-          {
-            selectedProjectId: view?.kind === "group" ? view.projectId : void 0,
-            selectedFilesProjectId: view?.kind === "files" ? view.projectId : void 0,
-            selectedBotId: dm?.botId,
-            selectedSessionId: dm?.sessionId,
-            focusedProjectId: focusId,
-            quickNavRequest,
-            onSelectProject: openGroup,
-            onOpenFiles: openFiles,
-            onInsertFilePath: (path, _file, pid) => insertFilePath(path, pid),
-            onManageContext: openContext,
-            onFocusProject: setFocusPick,
-            onOpenChat: (botId, chatProject, sessionId) => openChat(botId, sessionId, chatProject),
-            onCreateProject: () => drawer.open({ kind: "project_create", onCreated: openGroup }),
-            onDeleteProject: openDeleteProject
-          }
-        ),
-        /* @__PURE__ */ jsx(
-          BotRoster,
-          {
-            coordinator: "omit",
-            focusProjectId: focusId,
-            selectedBotId: dm?.botId,
-            selectedSessionId: dm?.sessionId,
-            onSelectChat: openChat,
-            onEditBot: (id) => drawer.open({ kind: "bot_editor", botId: id })
-          }
-        )
-      ] }),
+      /* @__PURE__ */ jsx("div", { className: "dash-sidebar-scroll", children: /* @__PURE__ */ jsx(
+        CrewSidebar,
+        {
+          topics,
+          place,
+          onOpen: open,
+          quickFiles,
+          onInsertFilePath: (path, _file, id) => insertFilePath(path, id),
+          onManageContext: openContext,
+          onCreateProject: () => drawer.open({
+            kind: "project_create",
+            onCreated: (id) => open({ kind: "page", door: "project", projectId: id })
+          })
+        }
+      ) }),
       /* @__PURE__ */ jsx("footer", { className: "dash-sidebar-footer", children: footerActions.map((item) => /* @__PURE__ */ jsxs(
         "button",
         {
@@ -215,7 +208,7 @@ function ClassicDashboard() {
           title: panelLabel,
           "aria-label": panelLabel,
           "aria-pressed": panelOpen,
-          onClick: () => setPanelPinnedOpen(!panelOpen),
+          onClick: () => setPanelOpen(!panelOpen),
           children: [
             /* @__PURE__ */ jsx(Icon, { name: "panel-right", className: "dash-pill-icon" }),
             taskCount > 0 && /* @__PURE__ */ jsxs("span", { "data-task-count": taskCount, children: [
@@ -225,53 +218,19 @@ function ClassicDashboard() {
           ]
         }
       ) }),
-      view?.kind === "files" ? /* @__PURE__ */ jsx(
-        ProjectFilesView,
-        {
-          projectId: view.projectId,
-          selectedFile: view.file,
-          onSelectFile: (file) => setPicked(
-            (prev) => prev?.kind === "files" ? { ...prev, file } : prev
-          ),
-          onManageContext: openContext,
-          onInsertInChat: (path) => insertFilePath(path, view.projectId),
-          onOpenOtherProjectFile: (pid, file) => openFiles(pid, file)
-        }
-      ) : /* @__PURE__ */ jsx(
-        ChatPane,
-        {
-          mode: view?.kind === "group" ? "group" : "dm",
-          projectId,
-          botId: dm?.botId,
-          sessionId: dm?.sessionId,
-          pendingInsert,
-          onSessionChange: (id) => {
-            if (dm) setPicked({ ...dm, sessionId: id });
-          },
-          onTaskSpawned: () => setPanelPinnedOpen(true),
-          onInspectSession: inspectSession,
-          onOpenBotChat: (botId, chatProject) => openChat(botId, void 0, chatProject)
-        }
-      )
+      center
     ] }),
-    /* @__PURE__ */ jsxs("aside", { className: "dash-side-panel", "data-collapsed": !panelOpen, children: [
-      dm?.projectId === null ? /* @__PURE__ */ jsx(NoProjectDetails, {}) : /* @__PURE__ */ jsx(
+    /* @__PURE__ */ jsxs("aside", { className: "dash-side-panel", "data-collapsed": !panelOpen, inert: !panelOpen, children: [
+      projectId ? /* @__PURE__ */ jsx(
         ProjectDetails,
         {
           projectId,
           onManageContext: openContext,
           onOpenFiles: (id) => openFiles(id),
-          onDeleteProject: openDeleteProject
+          onDeleteProject: (id) => drawer.open({ kind: "project_delete", projectId: id })
         }
-      ),
-      /* @__PURE__ */ jsx(
-        ActiveSessionsRail,
-        {
-          projectId,
-          botId: tasksBotId,
-          onSelectSession: inspectSession
-        }
-      )
+      ) : place.kind === "topic" && /* @__PURE__ */ jsx(NoProjectDetails, {}),
+      /* @__PURE__ */ jsx(ActiveSessionsRail, { projectId, botId, onSelectSession: inspectSession })
     ] })
   ] });
 }

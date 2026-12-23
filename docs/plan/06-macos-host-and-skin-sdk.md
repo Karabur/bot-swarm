@@ -223,3 +223,20 @@
   4. **SDK:** `<BotRoster>`: each active chat row has a "Finish" button (`circle-check`) on hover or focus, off while the chat's World session is `queued`, `thinking`, `acting`, `waiting_input` or `waiting_subagents` (title "Stop the work in this chat to finish it"). Finished chats leave the active list for a "Completed N" toggle, the last item under the Bot, collapsed by default; collapsed, it still shows the open chat when that chat is finished. A click on the Bot opens its newest active chat (or the picker). `<ChatPane>`: for a finished direct chat (from `useBotChats`), the history stays and a "This chat is finished." bar with Resume takes the composer's place; Resume calls `chat_resume`, and the composer comes back. Neither the roster nor the pane switches the open chat by itself.
 - **Not done:** finishing from the chat pane or a slash command; finishing a group chat.
 - **Verification:** `cargo test -p bs-storage --test storage_integration finish`, `cargo test -p bs-core finish` (`a_finished_chat_takes_no_message_until_resumed`, `a_working_chat_cannot_be_finished`), `cargo test -p bs-desktop --test chat_commands --test ipc_contract`; `npm test` (`BotRoster.test.tsx`, `ChatPane.conversations.test.tsx`, `contract.test.ts`).
+
+---
+
+## Task `T6.13`: The crew: topics under Bots and Projects, pages, Overview (`packages/skin-sdk`, `skin-classic-dashboard`)
+
+> **Status (2026-12-23): Built.** Step 1 of the "Order of work" in [`docs/design-principles.md`](../design-principles.md), which is the specification. Interface only: no change of the Core, the IPC or the storage. The tests cover the components and the dashboard in `happy-dom`; the dashboard was also checked in WebKit with mock data (light, dark, 800 px wide).
+
+- **Depends On:** `T6.10`, `T6.11`, `T6.12`. It replaces their interface: `<ProjectList>`, `<BotRoster>`, `<ChatStartPicker>`, `<NewChatBar>`, the Project focus button and the "Completed N" toggle are deleted. The host commands stay.
+- **What it does:**
+  1. **Place** (`components/crew/topics.ts`): a skin holds one `CrewPlace`: `overview`, `page` (a Bot, a Project, or both), `topic`, `everyone` or `files`. `door` says if the user came from the Bot or from the Project. A topic is a direct chat session. `useCrewTopics()` returns all of them with their sign (`needs`, `working`), which also counts the Tasks that the topic started.
+  2. **Left side** (`<CrewSidebar>`): search, Overview with the number of waiting decisions, Crew, Projects. One flat list under each Bot and each Project; topics of the same Project (or Bot) are together and fold to one line; the line opens the page of the two. Open lists and folded groups are remembered (`localStorage`, `bs-crew-lists`). ⌘K puts the results in place of the lists; the last result asks the first Bot.
+  3. **Pages** (`<TopicPage>`, `<Overview>`, `<TopicHeader>`): the page lists topics, finished ones at the end. `<StartBox>` always starts a new topic (`/new`, then the message); "About: …" or "To: …" asks only for what the page does not say, and a Bot that is not in the Project is added after an inline question.
+  4. **Marks:** `<ProjectMark>` and `<ProjectIcon>` show the Lucide icon of the Project, else two letters (`projectLetters`), and a circle for General. `<BotFace>` draws a face from the id of the Bot.
+  5. **Drafts** (`useDraft`): each topic and each page keeps its own unsent text and images while the app runs.
+  6. **Skin** (`skin-classic-dashboard`): starts on the Overview. The right side is closed until the user opens it or starts a Task. ⌘1..⌘9 open the pages of the Bots, ⌘0 "Everyone", ⌘P the files of the open Project.
+- **Not done:** see "Order of work" in the design principles.
+- **Verification:** `npm test` (`CrewSidebar.test.tsx`, `crew-pages.test.tsx`, `projects.test.tsx`, `ChatPane.*.test.tsx`, `skin-classic-dashboard.test.tsx`), `npm run typecheck`.

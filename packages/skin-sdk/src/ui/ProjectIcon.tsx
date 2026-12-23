@@ -1,12 +1,34 @@
 import type { ReactNode } from "react";
-import type { WorldProject } from "../types.js";
+import { useWorld } from "../sdk-context.js";
+import type { ProjectId, WorldProject } from "../types.js";
 import { useLucideIcon } from "../utils/lucide-catalog.js";
+import type { WorldStore } from "../world-store.js";
 import { Icon, IconNodeSvg } from "./Icon.js";
 
+/** The name of the place for topics that belong to no Project. */
+export const GENERAL_LABEL = "General";
+
+/** The name of a Project, or "General" for `null`. */
+export function projectName(world: WorldStore, projectId: ProjectId | null): string {
+  if (projectId === null) return GENERAL_LABEL;
+  return world.getProjects().find((p) => p.id === projectId)?.name ?? projectId;
+}
+
 /**
- * The icon of a Project: its Lucide icon (`project.icon`), or its initial in a small square
- * when it has none, while the icon loads, and when the name is not a Lucide icon. Nothing for
- * no Project. It takes the size of the text around it; `.bs-proj-glyph` sets 16 px.
+ * Two letters for a Project without an icon: the first letters of its first two words
+ * ("Acme Billing": AB), or the first two letters of one word ("Website": WE).
+ */
+export function projectLetters(name: string): string {
+  const words = name.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const [first = "P", second] = words;
+  const letters = second ? [...first].slice(0, 1).concat([...second][0] ?? "") : [...first].slice(0, 2);
+  return letters.join("").toUpperCase();
+}
+
+/**
+ * The mark of a Project, the same everywhere it shows: its Lucide icon (`project.icon`), or
+ * two letters when it has none, while the icon loads, and when the name is not a Lucide icon.
+ * Nothing for no Project.
  */
 export function ProjectIcon({
   project,
@@ -24,19 +46,29 @@ export function ProjectIcon({
       </span>
     );
   }
-  const initial = (project.name.trim()[0] ?? "P").toUpperCase();
   return (
-    <span className={className} data-project-icon="" data-initial="true" aria-hidden="true">
-      {initial}
+    <span className={className} data-project-icon="" data-letters="true" aria-hidden="true">
+      {projectLetters(project.name)}
     </span>
   );
 }
 
-/** The icon of "No Project": a chat that runs in the default working folder. */
-export function NoProjectIcon({ className = "bs-proj-glyph" }: { className?: string }): ReactNode {
-  return (
-    <span className={className} data-project-icon="none" aria-hidden="true">
-      <Icon name="folder" className="bs-proj-glyph-svg" />
-    </span>
-  );
+/** The mark of a Project by its id; a circle for "General" (`null`). */
+export function ProjectMark({
+  projectId,
+  className = "bs-proj-glyph",
+}: {
+  projectId: ProjectId | null;
+  className?: string;
+}): ReactNode {
+  const world = useWorld();
+  if (projectId === null) {
+    return (
+      <span className={className} data-project-icon="general" aria-hidden="true">
+        <Icon name="circle" className="bs-proj-glyph-general" />
+      </span>
+    );
+  }
+  const project = world.getProjects().find((p) => p.id === projectId);
+  return <ProjectIcon project={project ?? { name: projectId }} className={className} />;
 }

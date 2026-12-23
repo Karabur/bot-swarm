@@ -1,5 +1,5 @@
 import type { BotId, SessionId, WorldBot } from "../../types.js";
-import { channelDisplayName } from "../../utils/channels.js";
+import { EVERYONE_LABEL, PROJECT_WORKSPACE_TOPIC, channelDisplayName } from "../../utils/channels.js";
 import type { WorldStore } from "../../world-store.js";
 import type { ChatTarget, Conversation } from "./conversation.js";
 
@@ -31,14 +31,15 @@ export function activeBot(world: WorldStore, target: ChatTarget): WorldBot | und
   return bots.find(byId) ?? world.getBots().find(byId);
 }
 
-/** Short name of the group chat channel, shown after `#` (`workspace`). */
+/** The name of the group chat: "Everyone" for the Project's own channel, else `#name`. */
 export function channelLabel(target: ChatTarget): string {
-  return channelDisplayName(target.channelId);
+  const name = channelDisplayName(target.channelId);
+  return name === PROJECT_WORKSPACE_TOPIC ? EVERYONE_LABEL : `#${name}`;
 }
 
-/** The title of the conversation: `# workspace`, or the Bot's name. */
+/** The title of the conversation: "Everyone", or the Bot's name. */
 export function chatHeading(world: WorldStore, target: ChatTarget): string {
-  if (target.mode === "group") return `# ${channelLabel(target)}`;
+  if (target.mode === "group") return channelLabel(target);
   return activeBot(world, target)?.name ?? target.botId ?? "Main Coordinator";
 }
 

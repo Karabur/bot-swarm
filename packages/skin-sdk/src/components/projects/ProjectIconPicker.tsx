@@ -14,7 +14,7 @@ export const ICON_GRID_LIMIT = 320;
 /**
  * The icon picker of a Project: a search box over every Lucide icon and a grid of the matches.
  * The current icon comes first. A click (or Enter on the highlighted icon) saves the icon in
- * `project.settings.toml` and closes the popover. "Use initial" removes the icon.
+ * `project.settings.toml` and closes the popover. "Use letters" removes the icon.
  */
 export function ProjectIconPicker(props: {
   project: WorldProject;
@@ -105,7 +105,7 @@ export function ProjectIconPicker(props: {
             disabled={busy}
             onClick={() => void save(null)}
           >
-            Use initial
+            Use letters
           </button>
         )}
       </div>

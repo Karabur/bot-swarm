@@ -1,0 +1,467 @@
+/* The crew: the left side, the pages, the Overview and the start of a topic. */
+
+.bs-cut,
+.bs-crew-name,
+.bs-crew-title,
+.bs-crew-sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- Signs ---------- */
+
+.bs-sign {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--bs-radius-full);
+}
+.bs-sign[data-sign="needs"] {
+  background: var(--bs-warning);
+}
+.bs-sign[data-sign="working"] {
+  border: 2px solid var(--bs-text-muted);
+  border-right-color: transparent;
+  animation: bs-sign-turn 1.6s linear infinite;
+}
+@keyframes bs-sign-turn {
+  to { transform: rotate(1turn); }
+}
+.bs-sign-text {
+  flex: none;
+  font-size: var(--bs-font-size-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--bs-text-muted);
+}
+.bs-sign-text[data-sign="needs"],
+.bs-crew-sub [data-sign="needs"] {
+  color: var(--bs-warning);
+  font-weight: 600;
+}
+
+/* Who and where: "Developer · AB Acme Billing". */
+.bs-where {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: bottom;
+}
+.bs-where .bs-proj-glyph {
+  width: 18px;
+  height: 15px;
+  font-size: 9px;
+}
+.bs-where .bs-proj-glyph-svg {
+  width: 13px;
+  height: 13px;
+}
+
+/* ---------- Left side ---------- */
+
+.bs-crew {
+  gap: 1px;
+}
+/* The rows keep their height when the list is longer than the window. */
+.bs-crew > *,
+.bs-crew-entry > *,
+.bs-crew-topics > * {
+  flex: none;
+}
+.bs-crew-search {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-8);
+  height: 30px;
+  margin-bottom: var(--bs-space-6);
+  padding: 0 var(--bs-space-8);
+  border-radius: var(--bs-radius-sm);
+  background: color-mix(in srgb, var(--bs-text) 6%, var(--bs-bg));
+  color: var(--bs-text-muted);
+  cursor: text;
+}
+.bs-crew-search:focus-within {
+  background: color-mix(in srgb, var(--bs-text) 10%, var(--bs-bg));
+}
+.bs-crew-search input {
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--bs-text);
+  font-family: inherit;
+  font-size: var(--bs-font-size-md);
+}
+.bs-crew-search input::placeholder {
+  color: var(--bs-text-muted);
+}
+.bs-crew-search input::-webkit-search-cancel-button {
+  appearance: none;
+}
+.bs-crew-search kbd {
+  flex: none;
+  font-family: var(--bs-font-mono);
+  font-size: var(--bs-font-size-sm);
+}
+.bs-crew-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 24px;
+  margin-top: var(--bs-space-10);
+  padding-left: var(--bs-space-8);
+  font-size: var(--bs-font-size-sm);
+  color: var(--bs-text-muted);
+}
+.bs-crew-empty {
+  margin: 0;
+  padding: var(--bs-space-4) var(--bs-space-8);
+  color: var(--bs-text-muted);
+}
+
+/* A line: the row, then the button that opens or folds. */
+.bs-crew-line {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.bs-crew-line-btn {
+  appearance: none;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-8);
+  min-width: 0;
+  min-height: 32px;
+  padding: 3px var(--bs-space-8);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text);
+  font-family: inherit;
+  font-size: var(--bs-font-size-base);
+  text-align: left;
+  cursor: pointer;
+}
+.bs-crew > .bs-crew-line-btn {
+  margin-right: 22px;
+}
+.bs-crew-line-btn:hover {
+  background: var(--bs-fill-subtle);
+}
+.bs-crew-line-btn[data-selected="true"] {
+  background: var(--bs-selected);
+}
+.bs-crew-line-btn[data-selected="true"] .bs-crew-name {
+  font-weight: 600;
+}
+.bs-crew-name {
+  flex: 1;
+  line-height: 1.3;
+}
+.bs-crew-text {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.bs-crew-text > .bs-crew-name {
+  flex: none;
+}
+.bs-crew-sub {
+  font-size: var(--bs-font-size-sm);
+  line-height: 1.35;
+  color: var(--bs-text-muted);
+}
+.bs-crew-slot {
+  flex: none;
+  display: inline-flex;
+  justify-content: center;
+  width: 26px;
+  color: var(--bs-text-muted);
+}
+.bs-crew-slot > .bs-icon {
+  width: 16px;
+  height: 16px;
+}
+.bs-crew-count {
+  flex: none;
+  font-size: var(--bs-font-size-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--bs-text-muted);
+}
+
+/* Topics: indented one time, whatever their Project or Bot. */
+.bs-crew-topics {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 1px 0 var(--bs-space-4);
+}
+.bs-crew-sub-line {
+  min-height: 28px;
+  padding-left: 22px;
+  font-size: var(--bs-font-size-md);
+}
+.bs-crew-mark {
+  flex: none;
+  display: inline-flex;
+  justify-content: center;
+  width: 22px;
+  color: var(--bs-text-muted);
+}
+.bs-crew-toggle,
+.bs-crew-toggle-space {
+  flex: none;
+  width: 22px;
+}
+.bs-crew-toggle {
+  appearance: none;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--bs-icon-size);
+  cursor: pointer;
+}
+.bs-crew-toggle:hover {
+  background: var(--bs-fill);
+  color: var(--bs-text);
+}
+/* Finish: on the row under the pointer or the focus. It is always visible in the topic. */
+.bs-crew-finish {
+  position: absolute;
+  right: 22px;
+  opacity: 0;
+}
+.bs-crew-finish:hover {
+  background: transparent;
+}
+.bs-crew-line:hover > .bs-crew-finish,
+.bs-crew-finish:focus-visible {
+  opacity: 1;
+}
+.bs-crew-line:has(> .bs-crew-finish):hover > .bs-crew-line-btn {
+  padding-right: 26px;
+}
+
+/* ---------- Rows of a page, the Overview and the search ---------- */
+
+.bs-crew-row {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-10);
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: var(--bs-space-6) var(--bs-space-8);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text);
+  font-family: inherit;
+  font-size: var(--bs-font-size-lg);
+  text-align: left;
+  cursor: pointer;
+}
+.bs-crew-row:hover,
+.bs-crew-row[data-active="true"] {
+  background: var(--bs-fill);
+}
+.bs-crew-title {
+  line-height: 1.35;
+}
+.bs-crew-results .bs-crew-row {
+  gap: var(--bs-space-8);
+  font-size: var(--bs-font-size-md);
+}
+.bs-crew-results .bs-crew-row[data-hit="ask"] .bs-crew-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Center ---------- */
+
+.bs-crew-page {
+  height: 100%;
+}
+.bs-crew-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--bs-space-8) var(--bs-space-24);
+}
+.bs-crew-column {
+  width: 100%;
+  max-width: var(--bs-content-width);
+  margin: 0 auto;
+}
+.bs-crew-hello {
+  margin: 0;
+  padding: var(--bs-space-16) var(--bs-space-8) var(--bs-space-8);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+}
+.bs-crew-section {
+  margin-top: var(--bs-space-12);
+}
+.bs-crew-section-head {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-8);
+  min-height: 30px;
+  max-width: 100%;
+  padding: 2px var(--bs-space-8);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text);
+  font-family: inherit;
+  font-size: var(--bs-font-size-base);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.bs-crew-section-head:hover {
+  background: var(--bs-fill-subtle);
+}
+.bs-crew-section-head > .bs-icon {
+  color: var(--bs-text-muted);
+}
+.bs-crew-indent {
+  padding-left: calc(22px + var(--bs-space-8));
+}
+
+/* The top of a topic and of a page. */
+.bs-crew-head {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-4);
+  min-width: 0;
+}
+.bs-crew-head-top {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-8);
+  min-width: 0;
+}
+.bs-crew-head .bs-chat-heading {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--bs-font-size-2xl);
+  line-height: 1.3;
+}
+.bs-crew-head-top > .bs-chat-heading {
+  flex: 0 1 auto;
+}
+/* A Project name stays on the line of its mark when the actions go to the next line. */
+.bs-crew-icon-btn + .bs-chat-heading {
+  max-width: calc(100% - 46px);
+}
+.bs-crew-head-top > .bs-crew-text {
+  flex: 0 1 auto;
+}
+.bs-crew-action,
+.bs-crew-chip,
+.bs-crew-face-btn,
+.bs-crew-icon-btn,
+.bs-target-btn {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 2px var(--bs-space-8);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  font-family: inherit;
+  font-size: var(--bs-font-size-md);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.bs-crew-action:hover:not(:disabled),
+.bs-crew-chip:hover:not([data-static]),
+.bs-crew-face-btn:hover,
+.bs-crew-icon-btn:hover,
+.bs-target-btn:hover {
+  background: var(--bs-fill);
+  color: var(--bs-text);
+}
+.bs-crew-action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.bs-crew-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  margin-left: calc(-1 * var(--bs-space-8));
+}
+.bs-crew-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.bs-crew-chip[data-static] {
+  cursor: default;
+}
+.bs-crew-faces {
+  display: inline-flex;
+  flex-wrap: wrap;
+}
+.bs-crew-face-btn,
+.bs-crew-icon-btn {
+  padding: 2px 4px;
+}
+.bs-crew-icon-btn {
+  margin-left: -4px;
+}
+.bs-proj-glyph-lg {
+  width: 30px;
+  height: 26px;
+  font-size: var(--bs-font-size-md);
+}
+.bs-proj-glyph-lg .bs-proj-glyph-svg {
+  width: 22px;
+  height: 22px;
+}
+.bs-target-btn {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: calc(-1 * var(--bs-space-8));
+}
+
+/* A narrow center: the actions of the top go under the title. */
+.bs-chat-topbar:has(.bs-crew-head) {
+  container-type: inline-size;
+}
+@container (max-width: 480px) {
+  .bs-crew-head-top {
+    flex-wrap: wrap;
+  }
+}

@@ -76,7 +76,7 @@
   gap: var(--bs-space-4);
 }
 
-/* A group head in a sidebar list: "BOTS", "PROJECTS", "BACKGROUND". */
+/* The head of a group in a side panel. */
 .bs-section-head {
   display: flex;
   align-items: center;
@@ -91,78 +91,6 @@
   letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--bs-text-muted);
-}
-
-/* A selectable row of a sidebar list (a Bot, a Project). */
-.bs-nav-item,
-.bs-proj-row {
-  appearance: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--bs-space-8);
-  width: 100%;
-  padding: var(--bs-space-6) var(--bs-space-8);
-  border: none;
-  border-radius: var(--bs-radius-sm);
-  background: transparent;
-  color: var(--bs-text-muted);
-  font-family: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--bs-motion), color var(--bs-motion);
-}
-.bs-nav-item:hover,
-.bs-proj-row:hover {
-  background: var(--bs-fill-subtle);
-  color: var(--bs-text);
-}
-.bs-nav-item[data-selected="true"],
-.bs-proj-row[data-active="true"] {
-  background: var(--bs-fill);
-  color: var(--bs-text);
-}
-
-/* A row indented under a sidebar row: a chat of a Bot, a channel of a Project. */
-.bs-chat-row {
-  appearance: none;
-  display: flex;
-  align-items: center;
-  gap: var(--bs-space-8);
-  width: 100%;
-  min-width: 0;
-  padding: var(--bs-space-4) var(--bs-space-8) var(--bs-space-4) var(--bs-space-24);
-  border: none;
-  border-radius: var(--bs-radius-sm);
-  background: transparent;
-  color: var(--bs-text-muted);
-  font-family: inherit;
-  font-size: var(--bs-font-size-md);
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--bs-motion), color var(--bs-motion);
-}
-.bs-chat-row:hover {
-  background: var(--bs-fill-subtle);
-  color: var(--bs-text);
-}
-.bs-chat-row[data-selected="true"] {
-  background: var(--bs-selected);
-  color: var(--bs-text);
-}
-.bs-chat-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* The `#` before a channel name. */
-.bs-hash {
-  width: var(--bs-icon-size);
-  text-align: center;
-  font-weight: 600;
-  font-size: var(--bs-font-size-base);
-  color: var(--bs-text-muted);
-  flex-shrink: 0;
 }
 
 /* ---------- Controls ---------- */
@@ -258,29 +186,34 @@
   color: var(--bs-danger);
 }
 
-/* ---------- Project icon ---------- */
+/* ---------- Project mark ---------- */
 
-/* A Project's Lucide icon, or its initial in a small square when it has none. */
+/* A Project's Lucide icon, or two letters in a small square when it has none. */
 .bs-proj-glyph {
-  width: 16px;
-  height: 16px;
+  width: 22px;
+  height: 18px;
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: var(--bs-radius-xs);
   color: inherit;
-  font-size: var(--bs-font-size-xs);
+  font-size: 10px;
   font-weight: 700;
+  letter-spacing: 0.02em;
   line-height: 1;
 }
-.bs-proj-glyph[data-initial="true"] {
+.bs-proj-glyph[data-letters="true"] {
   background: var(--bs-fill-strong);
 }
 .bs-proj-glyph-svg {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   stroke-width: 1.75;
+}
+.bs-proj-glyph-general {
+  width: 10px;
+  height: 10px;
 }
 
 /* ---------- Popover ---------- */
@@ -324,25 +257,6 @@
   outline: none;
 }
 .bs-popover-search:focus { border-color: var(--bs-focus-border); }
-/* The back button of a picker step ("new chat": Bots, back to Projects). */
-.bs-picker-back {
-  appearance: none;
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: var(--bs-control-height);
-  height: var(--bs-control-height);
-  padding: 0;
-  border: none;
-  border-radius: var(--bs-radius-sm);
-  background: transparent;
-  color: var(--bs-text-muted);
-  cursor: pointer;
-  transition: background var(--bs-motion), color var(--bs-motion);
-}
-.bs-picker-back:hover { background: var(--bs-fill); color: var(--bs-text); }
-.bs-picker-back .bs-icon { width: 16px; height: 16px; }
 .bs-popover-link {
   appearance: none;
   flex: none;
@@ -373,7 +287,7 @@
 .bs-popover-note[data-kind="error"] { color: var(--bs-danger); }
 .bs-popover-note[data-kind="warning"] { color: var(--bs-warning); }
 
-/* The "new chat" picker: Bots of a Project, or Projects of a Bot. */
+/* A list of choices in a popover: a target of a new topic, a file. */
 .bs-picker-list {
   flex: 1;
   min-height: 0;

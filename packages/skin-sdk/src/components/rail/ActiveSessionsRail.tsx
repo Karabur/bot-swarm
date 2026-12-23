@@ -40,9 +40,20 @@ function isFinished(state: SessionState): boolean {
   return state === "completed" || state === "failed" || state === "cancelled";
 }
 
-/** The state as words: `waiting_input` reads "waiting input". */
+const STATE_TEXT: Record<SessionState, string> = {
+  queued: "Starting",
+  thinking: "Working",
+  acting: "Working",
+  waiting_subagents: "Working",
+  waiting_input: "Needs you",
+  completed: "Done",
+  failed: "Failed",
+  cancelled: "Stopped",
+};
+
+/** The state in the words of the design principles: `waiting_input` reads "Needs you". */
 function stateText(state: SessionState): string {
-  return state.replace(/_/g, " ");
+  return STATE_TEXT[state] ?? state.replace(/_/g, " ");
 }
 
 const CLI_LABEL: Record<string, string> = { claude: "Claude", codex: "Codex", agy: "Antigravity" };
@@ -136,7 +147,7 @@ export function ActiveSessionsRail(props: ActiveSessionsRailProps): ReactNode {
             <span className="bs-rail-done-chevron" aria-hidden="true">
               ›
             </span>
-            <span className="bs-rail-done-label">{`Completed (${finished.length})`}</span>
+            <span className="bs-rail-done-label">{`Done (${finished.length})`}</span>
             {failedCount > 0 && <span className="bs-rail-done-failed">{`${failedCount} failed`}</span>}
           </button>
           {finishedOpen && finished.map(renderCard)}

@@ -19,9 +19,17 @@ export type { DrawerKind, DrawerRequest } from "./drawer/drawer-request.js";
 export { useLoad, type LoadState } from "./hooks/useLoad.js";
 export { useDismiss } from "./hooks/useDismiss.js";
 export { useBotChats, type BotChats } from "./hooks/useBotChats.js";
+export { useStoredState } from "./hooks/useStoredState.js";
 export { usePrefersReducedMotion } from "./hooks/usePrefersReducedMotion.js";
 export { Icon, IconNodeSvg, ProviderLogo } from "./ui/Icon.js";
-export { NoProjectIcon, ProjectIcon } from "./ui/ProjectIcon.js";
+export {
+  GENERAL_LABEL,
+  ProjectIcon,
+  ProjectMark,
+  projectLetters,
+  projectName,
+} from "./ui/ProjectIcon.js";
+export { BotFace, EveryoneFace } from "./ui/BotFace.js";
 export { AnchoredPopover } from "./ui/AnchoredPopover.js";
 export { Markdown, type RenderMention } from "./ui/Markdown.js";
 export { StatusDot } from "./ui/StatusDot.js";
@@ -38,9 +46,13 @@ export {
 } from "./utils/lucide-catalog.js";
 
 // Panels.
-export { BOT_CHATS_SHOWN, BotRoster, type BotRosterProps } from "./components/BotRoster.js";
-export { ProjectList, type ProjectListProps } from "./components/projects/ProjectList.js";
-export { NewChatBar, type NewChatBarProps } from "./components/projects/NewChatBar.js";
+export { CrewSidebar, type CrewSidebarProps } from "./components/crew/CrewSidebar.js";
+export { Overview } from "./components/crew/Overview.js";
+export { TopicPage, type TopicPageProps } from "./components/crew/TopicPage.js";
+export { TopicHeader } from "./components/crew/TopicHeader.js";
+export { StartBox } from "./components/crew/StartBox.js";
+export { useCrewTopics } from "./components/crew/useCrewTopics.js";
+export type { CrewPlace, Door, OpenPlace, Topic, TopicSign } from "./components/crew/topics.js";
 export {
   NoProjectDetails,
   ProjectDetails,
@@ -48,15 +60,6 @@ export {
   type ContextItemView,
   type ProjectDetailsProps,
 } from "./components/projects/ProjectDetails.js";
-export {
-  ChatStartPicker,
-  NO_PROJECT_LABEL,
-  chatStartOptions,
-  startProjectChat,
-  type ChatStartOption,
-  type ChatStartSubject,
-  type OpenChat,
-} from "./components/projects/ChatStartPicker.js";
 export { ProjectIconPicker } from "./components/projects/ProjectIconPicker.js";
 export {
   ProjectDeleteDialog,

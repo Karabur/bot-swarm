@@ -1,5 +1,7 @@
 import { memo, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import type { ChatMessage, SessionId, TaskCallbackEvent } from "../../types.js";
+import { useWorld } from "../../sdk-context.js";
+import { BotFace } from "../../ui/BotFace.js";
 import { Icon } from "../../ui/Icon.js";
 import { Markdown } from "../../ui/Markdown.js";
 import { StatusDot } from "../../ui/StatusDot.js";
@@ -33,6 +35,9 @@ const MessageBody = memo(function MessageBody({ text }: { text: string }): React
  */
 export function Message(props: MessageProps): ReactNode {
   const { message, delivery } = props;
+  const world = useWorld();
+  const bot =
+    message.sender_kind === "bot" ? world.getBots().find((b) => b.id === message.sender_id) : undefined;
   if (isSessionDivider(message)) {
     return (
       <div
@@ -75,6 +80,7 @@ export function Message(props: MessageProps): ReactNode {
     >
       {showAuthor && (
         <div className="bs-msg-head">
+          {bot && <BotFace bot={bot} size={18} />}
           <span className="bs-msg-author">{message.sender_name ?? message.sender_id}</span>
         </div>
       )}
@@ -105,8 +111,8 @@ export function Message(props: MessageProps): ReactNode {
         delivery && (
           <div className="bs-msg-delivery" data-delivery={delivery}>
             {delivery === "steer"
-              ? "Steered the current reply"
-              : "Queued · sent after the current reply"}
+              ? "Told at once"
+              : "They read it after the current reply"}
           </div>
         )
       )}

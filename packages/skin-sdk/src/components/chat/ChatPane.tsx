@@ -2,24 +2,16 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useBotChats } from "../../hooks/useBotChats.js";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { BotId, ChatMessage, ProjectId, SessionId } from "../../types.js";
+import { BotFace, EveryoneFace } from "../../ui/BotFace.js";
 import { Icon } from "../../ui/Icon.js";
 import { StatusDot } from "../../ui/StatusDot.js";
 import { PROJECT_WORKSPACE_TOPIC } from "../../utils/channels.js";
 import { errorMessage } from "../../utils/errors.js";
-import {
-  acceptImages,
-  objectUrlOf,
-  outgoingFromAttachment,
-  outgoingImage,
-  removeToken,
-  revokeObjectUrl,
-  type DraftImage,
-  type OutgoingImage,
-} from "./attachments.js";
+import { outgoingFromAttachment, outgoingImage, revokeObjectUrl, type OutgoingImage } from "./attachments.js";
 import "./ChatPane.css";
 import { activeBot, channelLabel, chatHeading, targetBotId, workingStatus } from "./chat-status.js";
 import { Composer } from "./Composer.js";
-import { groupChannelId, type ChatDelivery, type ChatMode, type ChatTarget } from "./conversation.js";
+import { groupChannelId, paneKey, type ChatDelivery, type ChatMode, type ChatTarget } from "./conversation.js";
 import { MessageList } from "./MessageList.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { parseSlashCommand } from "./slash-commands.js";
@@ -28,6 +20,7 @@ import { MentionScopeProvider, type OpenBotChat } from "./BotMention.js";
 import { useChatActions } from "./useChatActions.js";
 import { useChatCommands } from "./useChatCommands.js";
 import { useConversation } from "./useConversation.js";
+import { useDraft } from "./useDraft.js";
 import { useFollowLatest } from "./useFollowLatest.js";
 
 export type { ChatDelivery, ChatMode } from "./conversation.js";
@@ -69,6 +62,8 @@ export interface ChatPaneProps {
    * and focuses the input.
    */
   pendingInsert?: { id: number; text: string } | null;
+  /** The content of the top bar, in place of the name and role of the Bot. */
+  header?: ReactNode;
 }
 
 /**
@@ -100,14 +95,9 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
   const scrollSignal = `${conversation.messages.length}:${lastMsg?.msg_id ?? ""}:${lastMsg?.body.length ?? 0}:${working.busy}`;
   const scroll = useFollowLatest(chat.viewKey, scrollSignal);
 
-  const [draft, setDraft] = useState("");
+  // The draft belongs to the chat that the skin opened. Images go only into a direct chat.
+  const draft = useDraft(props.sessionId ?? paneKey(target));
   const [delivery, setDelivery] = useState<ChatDelivery>("queue");
-  // Images pasted into the draft of a direct chat. Their labels count up per draft.
-  const [images, setImages] = useState<DraftImage[]>([]);
-  const [imageError, setImageError] = useState<string | null>(null);
-  const imageNumber = useRef(0);
-  const imagesRef = useRef(images);
-  imagesRef.current = images;
   const paneRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const commands = useChatCommands(mode, dmBotId, projectId, conversation.sessionId);
@@ -123,30 +113,9 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
 
   useEffect(() => inputRef.current?.focus(), [chat.viewKey, finished]);
   useEffect(() => setResumeError(null), [chat.viewKey]);
-  // The thumbnails' object URLs go with the pane.
-  useEffect(() => () => imagesRef.current.forEach((image) => revokeObjectUrl(image.url)), []);
 
-  /** Adds images to the draft; returns the labels of those it took. */
-  function addImages(files: File[]): string[] {
-    if (group) return [];
-    const { accepted, error } = acceptImages(images.length, files);
-    setImageError(error);
-    const added = accepted.map((file) => {
-      const number = ++imageNumber.current;
-      return { key: `img_${number}`, label: `image ${number}`, file, url: objectUrlOf(file) };
-    });
-    if (added.length > 0) setImages((now) => [...now, ...added]);
-    return added.map((image) => image.label);
-  }
-
-  /** Removes an image from the draft, and its `[image N]` token from the text. */
   function removeImage(key: string): void {
-    const image = images.find((i) => i.key === key);
-    if (!image) return;
-    revokeObjectUrl(image.url);
-    setImages((now) => now.filter((i) => i.key !== key));
-    setDraft((now) => removeToken(now, image.label));
-    setImageError(null);
+    draft.removeImage(key);
     inputRef.current?.focus();
   }
 
@@ -164,16 +133,8 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
       attachments: how.attachments,
     });
     if (!accepted && !how.retryOf && chat.isOpen(sentFrom)) {
-      setDraft((now) => (now.trim() ? now : body));
+      draft.setText((now) => (now.trim() ? now : body));
     }
-  }
-
-  /** Drops the draft's images (a command that starts a new session takes them with it). */
-  function clearImages(): void {
-    imagesRef.current.forEach((image) => revokeObjectUrl(image.url));
-    setImages([]);
-    imageNumber.current = 0;
-    setImageError(null);
   }
 
   /**
@@ -190,8 +151,8 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
     void actions.runCommand(name, args).then((ok) => {
       commandRunning.current = false;
       if (!ok || !chat.isPaneOpen(ranFrom)) return;
-      setDraft("");
-      clearImages();
+      draft.setText("");
+      draft.clearImages();
       inputRef.current?.focus();
     });
   }
@@ -204,21 +165,19 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
       return;
     }
     // A group chat takes no images (they stay in the direct chat's draft).
-    const attached = withImages && !group ? images : [];
+    const attached = withImages && !group ? draft.images : [];
     if ((!body && attached.length === 0) || conversation.sending) return;
     const steer = steerable && delivery === "steer";
     if (attached.length > 0 && steer) {
-      setImageError("Images cannot steer the current reply. Choose Queue to send them after it.");
+      draft.setImageError("Images cannot go into the current reply. Choose “Tell them after this”.");
       return;
     }
-    setDraft("");
+    draft.setText("");
     if (attached.length === 0) {
       void deliver(body, { steer });
       return;
     }
-    setImages([]);
-    imageNumber.current = 0;
-    setImageError(null);
+    draft.takeImages();
     void Promise.all(attached.map(outgoingImage)).then(
       (outgoing) => {
         attached.forEach((image) => revokeObjectUrl(image.url));
@@ -226,16 +185,16 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
       },
       (err: unknown) => {
         // Nothing was sent: the draft comes back as it was.
-        setImages(attached);
-        setDraft((now) => (now.trim() ? now : body));
-        setImageError(`An image could not be read: ${errorMessage(err)}`);
+        draft.restoreImages(attached);
+        draft.setText((now) => (now.trim() ? now : body));
+        draft.setImageError(`An image could not be read: ${errorMessage(err)}`);
       },
     );
   }
 
   function retry(message: ChatMessage): void {
     if (conversation.sending) return;
-    if (draft.trim() === message.body) setDraft("");
+    if (draft.text.trim() === message.body) draft.setText("");
     const attachments = (message.attachments ?? [])
       .map(outgoingFromAttachment)
       .filter((image): image is OutgoingImage => image !== null);
@@ -250,13 +209,13 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
   }
 
   function spawnDraftAsTask(): void {
-    const brief = draft.trim();
-    if (images.length > 0) {
-      setImageError("A background Task cannot take images yet. Send them in the chat.");
+    const brief = draft.text.trim();
+    if (draft.images.length > 0) {
+      draft.setImageError("A background Task cannot take images yet. Send them in the chat.");
       return;
     }
     if (!brief) return;
-    setDraft("");
+    draft.setText("");
     spawnTask(brief);
   }
 
@@ -276,7 +235,7 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
       },
       (err: unknown) => {
         resuming.current = false;
-        setResumeError(`Cannot resume the chat: ${errorMessage(err)}`);
+        setResumeError(`Cannot resume the topic: ${errorMessage(err)}`);
       },
     );
   }
@@ -290,11 +249,13 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
     <div className="bs-root bs-chat-pane" ref={paneRef}>
       <div className="bs-panel bs-chat-shell">
         <header className="bs-chat-topbar">
-          <div className="bs-chat-identity">
-            {!group && <StatusDot state={bot?.state ?? "idle"} />}
-            <h3 className="bs-chat-heading">{heading}</h3>
-            {headerRole && <span className="bs-chat-role">{headerRole}</span>}
-          </div>
+          {props.header ?? (
+            <div className="bs-chat-identity">
+              {!group && <StatusDot state={bot?.state ?? "idle"} />}
+              <h3 className="bs-chat-heading">{heading}</h3>
+              {headerRole && <span className="bs-chat-role">{headerRole}</span>}
+            </div>
+          )}
         </header>
         <MentionScopeProvider projectId={projectId ?? null} onOpenBotChat={props.onOpenBotChat}>
           <MessageList
@@ -305,8 +266,8 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
             containerRef={paneRef}
             emptyStage={
               <EmptyStage
-                name={heading}
-                title={group ? `Collaborate in #${channelLabel(target)}` : `Ask ${heading} anything`}
+                face={bot && !group ? <BotFace bot={bot} size={44} /> : <EveryoneFace size={44} />}
+                title={group ? "Ask everyone on this Project" : `Ask ${heading} anything`}
                 onSend={(text) => submit(text, false)}
                 onSpawnTask={spawnTask}
               />
@@ -325,19 +286,19 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
             mode={mode}
             projectId={projectId}
             recipient={group ? channelLabel(target) : heading}
-            draft={draft}
-            onDraftChange={setDraft}
+            draft={draft.text}
+            onDraftChange={draft.setText}
             inputRef={inputRef}
             steerable={steerable}
             delivery={delivery}
             onDeliveryChange={setDelivery}
             sending={conversation.sending}
-            onSend={() => submit(draft.trim())}
+            onSend={() => submit(draft.text.trim())}
             onSpawnTask={spawnDraftAsTask}
-            images={group ? undefined : images}
-            onAddImages={group ? undefined : addImages}
+            images={group ? undefined : draft.images}
+            onAddImages={group ? undefined : draft.addImages}
             onRemoveImage={removeImage}
-            imageError={imageError}
+            imageError={draft.imageError}
             commands={commands}
             onRunCommand={runCommand}
             error={conversation.error}
@@ -357,7 +318,7 @@ function ResumeBar({ error, onResume }: { error: string | null; onResume: () => 
     <div className="bs-composer-dock">
       <div className="bs-composer-wrap bs-resume-bar" data-chat-finished="true">
         <div className="bs-resume-row">
-          <span className="bs-muted">This chat is finished.</span>
+          <span className="bs-muted">This topic is finished.</span>
           <button
             type="button"
             className="bs-btn bs-btn-primary bs-with-icon"
@@ -379,23 +340,22 @@ function ResumeBar({ error, onResume }: { error: string | null; onResume: () => 
 }
 
 function EmptyStage({
-  name,
+  face,
   title,
   onSend,
   onSpawnTask,
 }: {
-  name: string;
+  face: ReactNode;
   title: string;
   onSend: (text: string) => void;
   onSpawnTask: (brief: string) => void;
 }): ReactNode {
-  const monogram = (name.replace(/^#\s*/, "")[0] ?? "B").toUpperCase();
   return (
     <div className="bs-empty-stage">
-      <div className="bs-empty-monogram">{monogram}</div>
+      {face}
       <p className="bs-empty-title">{title}</p>
       <p className="bs-empty-sub">
-        Press Enter to chat instantly, or ⌘Enter to spin off a parallel background task.
+        Enter sends. ⌘Enter starts it as a Task that runs in the background.
       </p>
       <div className="bs-starter-row">
         <button

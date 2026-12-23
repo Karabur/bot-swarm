@@ -2,7 +2,7 @@ import { fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
   ProjectFilesView,
-  ProjectList,
+  CrewSidebar,
   resolveRelativeFileUri,
   type ProjectFileContentView,
   type ProjectFilesListView,
@@ -300,22 +300,25 @@ describe("ProjectFilesView", () => {
   });
 });
 
-describe("ProjectList Files item & Quick Nav popover", () => {
-  it("opens full Files view on row click, and browses + inserts path or opens file from Quick Nav", async () => {
+describe("the quick file list of the left side (⌘P)", () => {
+  it("browses and inserts a path, and opens a recent file", async () => {
     const sdk = wireFilesSdk();
-    const onOpenFiles = vi.fn();
+    const onOpen = vi.fn();
     const onInsertPath = vi.fn();
-    const view = renderWithSdk(
-      <ProjectList onOpenFiles={onOpenFiles} onInsertFilePath={onInsertPath} />,
-      sdk,
+    const sidebar = (press: number) => (
+      <CrewSidebar
+        topics={[]}
+        place={{ kind: "overview" }}
+        onOpen={onOpen}
+        onInsertFilePath={onInsertPath}
+        quickFiles={press > 0 ? { id: press, projectId: "proj_acme" } : null}
+      />
     );
+    const view = renderWithSdk(sidebar(0), sdk);
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
 
-    // 1. Clicking the Files row opens the full Files space.
-    fireEvent.click(need(view.container, '[data-project-files="proj_acme"]'));
-    expect(onOpenFiles).toHaveBeenCalledWith("proj_acme");
-
-    // 2. Clicking the Quick Nav button opens the popover with Recent + Resources.
-    fireEvent.click(need(view.container, '[data-quick-files-project="proj_acme"]'));
+    // 1. The key opens the list with Recent + Resources.
+    view.rerender(sidebar(1));
     await waitFor(() =>
       expect(document.body.querySelector('[data-quick-mount="local_dir"]')).not.toBeNull(),
     );
@@ -340,16 +343,16 @@ describe("ProjectList Files item & Quick Nav popover", () => {
     );
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
 
-    // 3. Re-open Quick Nav and click a recent file row to open it in the viewer.
-    fireEvent.click(need(view.container, '[data-quick-files-project="proj_acme"]'));
+    // 2. Open it again and click a recent file to open it in Files.
+    view.rerender(sidebar(2));
     await waitFor(() =>
       expect(document.body.querySelector('[data-quick-uri="local://local_dir/README.md"]')).not.toBeNull(),
     );
     fireEvent.click(need(document.body, '[data-quick-uri="local://local_dir/README.md"]'));
-    expect(onOpenFiles).toHaveBeenLastCalledWith("proj_acme", {
-      mount_id: "local_dir",
-      uri: "local://local_dir/README.md",
-      name: "README.md",
+    expect(onOpen).toHaveBeenLastCalledWith({
+      kind: "files",
+      projectId: "proj_acme",
+      file: { mount_id: "local_dir", uri: "local://local_dir/README.md", name: "README.md" },
     });
   });
 });

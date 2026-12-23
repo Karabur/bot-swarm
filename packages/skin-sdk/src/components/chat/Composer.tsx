@@ -31,7 +31,12 @@ export interface ComposerProps {
   onDeliveryChange: (delivery: ChatDelivery) => void;
   sending: boolean;
   onSend: () => void;
-  onSpawnTask: () => void;
+  /** Runs the draft as a background Task (⌘Enter). Without it there is no Task button. */
+  onSpawnTask?: () => void;
+  /** The text of the empty box. Default: from the recipient. */
+  placeholder?: string;
+  /** A control at the left of the button row, in place of the hints. */
+  leading?: ReactNode;
   error: string | null;
   historyError?: string;
   modelPicker?: ReactNode;
@@ -59,11 +64,12 @@ export interface ComposerProps {
 const MENTION_AT_END = /(^|\s)@([a-zA-Z0-9_-]*)$/;
 
 const DELIVERY_CHOICES: Array<{ value: ChatDelivery; label: string; title: string }> = [
-  { value: "queue", label: "Queue", title: "Send after the current reply ends" },
-  { value: "steer", label: "Steer", title: "Interrupt the current reply and redirect it now" },
+  { value: "queue", label: "Tell them after this", title: "They read it after the current reply" },
+  { value: "steer", label: "Tell them now", title: "They stop the current reply and read it" },
 ];
 
-function botSlug(bot: WorldBot): string {
+/** The name of a Bot after `@`. */
+export function botSlug(bot: WorldBot): string {
   return bot.id.replace(/^bot_/, "");
 }
 
@@ -253,22 +259,23 @@ export function Composer(props: ComposerProps): ReactNode {
     if (ev.key !== "Enter") return;
     if (ev.metaKey || ev.ctrlKey) {
       ev.preventDefault();
-      props.onSpawnTask();
+      props.onSpawnTask?.();
     } else if (!ev.shiftKey) {
       ev.preventDefault();
       props.onSend();
     }
   }
 
-  let placeholder = `Message ${recipient}…`;
-  if (mode === "group") placeholder = `Message #${recipient} (@ to mention a Bot)…`;
-  else if (steering) placeholder = `Steer ${recipient}: interrupts and redirects the current reply…`;
-  else if (steerable) placeholder = `Queue a message: ${recipient} reads it after the current reply…`;
+  let placeholder = props.placeholder ?? `Write to ${recipient}…`;
+  if (mode === "group" && !props.placeholder) placeholder = `Write to ${recipient} (@ asks one Bot)…`;
+  else if (steering) placeholder = `Tell ${recipient} now: they stop the current reply and read it…`;
+  else if (steerable) placeholder = `Tell ${recipient} after this: they read it after the current reply…`;
 
-  const sendLabel = steering ? "Steer the current reply" : steerable ? "Queue message" : "Send message";
+  const sendLabel = steering ? "Tell them now" : steerable ? "Tell them after this" : "Send message";
 
   let hints: ReactNode = <span className="bs-muted bs-composer-hint">↵ send · ⌘↵ background task</span>;
-  if (mode === "group") {
+  if (props.leading !== undefined) hints = props.leading;
+  else if (mode === "group") {
     hints = bots.slice(0, 4).map((bot) => (
       <button
         key={bot.id}
@@ -394,16 +401,18 @@ export function Composer(props: ComposerProps): ReactNode {
             <div className="bs-composer-hints">{hints}</div>
             <div className="bs-composer-actions">
               {props.modelPicker}
-              <button
-                type="button"
-                className="bs-task-shortcut-btn bs-with-icon"
-                data-action="spawn-draft-task"
-                title="Run prompt as an isolated background Task (⌘Enter)"
-                onClick={props.onSpawnTask}
-              >
-                <Icon name="zap" />
-                Task
-              </button>
+              {props.onSpawnTask && (
+                <button
+                  type="button"
+                  className="bs-task-shortcut-btn bs-with-icon"
+                  data-action="spawn-draft-task"
+                  title="Run it as a Task in the background (⌘Enter)"
+                  onClick={props.onSpawnTask}
+                >
+                  <Icon name="zap" />
+                  Task
+                </button>
+              )}
               <button
                 type="button"
                 className="bs-send-btn"

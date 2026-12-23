@@ -1,0 +1,23 @@
+.bs-face {
+  flex: none;
+  display: block;
+}
+.bs-face-fill {
+  fill: var(--bs-face-ink);
+}
+.bs-face-line {
+  fill: none;
+  stroke: var(--bs-face-ink);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+}
+.bs-face-everyone {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--bs-text-muted);
+}
+.bs-face-everyone .bs-icon {
+  width: 80%;
+  height: 80%;
+}

@@ -1,7 +1,7 @@
 # UI work
 
 Before changing a screen, skin or shared UI component, read and follow
-[the UX rules](docs/ux-rules.md).
+[the UX rules](docs/ux-rules.md) and [the design principles](docs/design-principles.md).
 
 For the default desktop appearance, use the
 [Classic Dashboard stylesheet](packages/bundled/skin-classic-dashboard/style.css)

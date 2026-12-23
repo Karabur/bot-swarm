@@ -11,7 +11,7 @@ import {
 import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { BotId, ProjectId, WorldBot } from "../../types.js";
 import { AnchoredPopover } from "../../ui/AnchoredPopover.js";
-import { StatusDot } from "../../ui/StatusDot.js";
+import { BotFace } from "../../ui/BotFace.js";
 import { errorMessage } from "../../utils/errors.js";
 import { botWorksInProject } from "../../world-store.js";
 
@@ -109,7 +109,6 @@ function MentionCard(props: {
   const member = !projectId || botWorksInProject(bot, projectId);
   // A Bot that belongs to one Project joins no other.
   const canJoin = !member && !bot.project_id;
-  const { state } = world.getBotAggregateState(bot.id);
 
   async function chat(): Promise<void> {
     if (busy) return;
@@ -136,7 +135,7 @@ function MentionCard(props: {
       onClose={props.onClose}
     >
       <div className="bs-mention-card-head" data-mention-card={bot.id}>
-        <StatusDot state={state} />
+        <BotFace bot={bot} size={24} />
         <span className="bs-mention-card-name">{bot.name}</span>
         {bot.role && <span className="bs-mention-card-role">{bot.role}</span>}
       </div>
