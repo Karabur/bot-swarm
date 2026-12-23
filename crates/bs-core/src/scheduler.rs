@@ -2951,12 +2951,18 @@ fn registered_worktree_repo(
         )));
     };
 
-    let repo_root = proj.repo_root.or_else(|| {
-        proj.manifest.context.iter().find_map(|mount| match mount {
-            ContextMountSpec::LocalDir { path, .. } => Some(path.clone()),
-            _ => None,
-        })
-    });
+    let home = bs_storage::os_user_home();
+    let repo_root = proj
+        .repo_root
+        .and_then(|path| bs_storage::expand_home_path(&path, home.as_deref()).ok())
+        .or_else(|| {
+            proj.manifest.context.iter().find_map(|mount| match mount {
+                ContextMountSpec::LocalDir { path, .. } => {
+                    bs_storage::expand_home_path(path, home.as_deref()).ok()
+                }
+                _ => None,
+            })
+        });
     let Some(repo_root) = repo_root else {
         return Err(CoreError::InvalidOperation(format!(
             "worktree isolation needs a project with a git repository; project `{proj_id}` \

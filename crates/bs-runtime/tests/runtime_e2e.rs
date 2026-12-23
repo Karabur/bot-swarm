@@ -3128,6 +3128,84 @@ async fn a_bot_in_a_project_reaches_its_context_and_no_other_project() -> Result
     Ok(())
 }
 
+/// A cloud-anchored Project whose `local_dir` mount uses `~/...` runs turns with that
+/// expanded folder as its workspace root, rather than falling back to the Bot workspace.
+#[tokio::test]
+async fn a_bot_in_a_cloud_project_with_home_relative_mount_runs_in_the_expanded_folder()
+-> Result<()> {
+    let runner = streaming_runner();
+    let env = start_env(EnvOptions {
+        runner: Some(runner.clone() as Arc<dyn AgentRunner>),
+        ..EnvOptions::default()
+    })
+    .await?;
+    let bot = BotId::new(BOT);
+    let repo = env.tmp.path().join("home/work/demo-app");
+    std::fs::create_dir_all(&repo)?;
+
+    let paths = AppPaths::new(env.tmp.path().join("home"));
+    let project_id = ProjectId::new("proj_demo");
+    let project_paths = bs_storage::ProjectPaths::for_cloud(&paths, &project_id)?;
+    let manifest = bs_proto::ProjectManifest {
+        icon: None,
+        project_id: project_id.clone(),
+        name: "Demo".to_owned(),
+        bots: vec![bot.clone()],
+        context: vec![bs_proto::ContextMountSpec::LocalDir {
+            path: PathBuf::from("~/work/demo-app"),
+            label: None,
+        }],
+    };
+    project_paths.init_project_workspace(&manifest).await?;
+    ConfigTrustVerifier::trust_file(&env.db, &project_paths.project_toml(), "user").await?;
+    env.db
+        .projects()
+        .upsert_project(&bs_storage::ProjectRecord {
+            project_id: project_id.clone(),
+            name: "Demo".to_owned(),
+            anchor_path: project_paths.config_root().to_string_lossy().into_owned(),
+            repo_path: None,
+            manifest: manifest.clone(),
+            trust_status: StoredTrustStatus::Trusted,
+            updated_at_ms: 1,
+        })
+        .await?;
+    env.scheduler.register_project(bs_core::RegisteredProject {
+        project_id: project_id.clone(),
+        name: "Demo".to_owned(),
+        manifest,
+        repo_root: None,
+        worktrees_base_dir: None,
+    });
+
+    let session = env
+        .scheduler
+        .start_chat_session(
+            Some(project_id),
+            Some(bot),
+            None,
+            "Chat".to_owned(),
+            Some(TriggerProvenance::UserInteractive),
+        )
+        .await?;
+    let result = env
+        .scheduler
+        .run_chat_turn(&session, "hi".to_owned())
+        .await?;
+    assert_eq!(
+        result.final_state,
+        SessionState::Completed,
+        "{}",
+        result.output_text
+    );
+    let request = runner.requests().remove(0);
+    assert_eq!(
+        bs_sandbox::canonicalize_best_effort(&request.workspace_root),
+        bs_sandbox::canonicalize_best_effort(&repo)
+    );
+    Ok(())
+}
+
 /// In a repository-backed Project the session writes in the repository, but never the
 /// protected `.bot-swarm/project.toml`; `.bot-swarm/project.settings.toml` stays writable.
 #[tokio::test]

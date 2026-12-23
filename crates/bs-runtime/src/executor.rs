@@ -16,8 +16,7 @@ use bs_harnesses::{
 };
 use bs_mcp::McpSessionPrincipal;
 use bs_proto::{
-    ActivityKind, BotId, ContextMountSpec, ProjectId, SessionId, SessionKind, TokenUsage,
-    TriggerProvenance,
+    ActivityKind, BotId, ProjectId, SessionId, SessionKind, TokenUsage, TriggerProvenance,
 };
 use bs_storage::{AppPaths, BotRecord, NewSessionEvent, NewTokenUsage, StoredTrustStatus};
 use bs_vault::{SecretScrubber, SecretSinkPolicy};
@@ -877,19 +876,15 @@ fn cli_name(kind: CliHarnessKind) -> &'static str {
 }
 
 /// The repository of a project, from its record: the repo path, else its first local-dir
-/// context mount. Task worktrees are made from the same repository.
+/// context mount (with `~` and relative paths resolved). Task worktrees are made from the same
+/// repository.
 pub(crate) async fn project_repo_root(
     shared: &RuntimeShared,
     project_id: &bs_proto::ProjectId,
 ) -> Option<PathBuf> {
     let project = shared.db.projects().get_project(project_id).await.ok()??;
-    let repo = project.repo_path.as_ref().map(PathBuf::from).or_else(|| {
-        project.manifest.context.iter().find_map(|m| match m {
-            ContextMountSpec::LocalDir { path, .. } => Some(path.clone()),
-            _ => None,
-        })
-    });
-    repo.filter(|p| p.is_dir())
+    bs_storage::resolve_project_repo_root(&project, shared.config.user_home.as_deref())
+        .filter(|p| p.is_dir())
 }
 
 /// Task worktree > project repo root > the default working folder (no Project) > Bot workspace.

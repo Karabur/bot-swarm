@@ -1961,15 +1961,17 @@ impl HeadlessNodeRuntime {
     }
 }
 
-/// Returns the project's git repository root: `repo_path` if set and a git checkout, else the
-/// project anchor directory if it is one.
+/// Returns the project's git repository root: `repo_path` if set and a git checkout, else its
+/// first `local_dir` context mount (with `~` and relative paths resolved), else the project
+/// anchor directory if it is one.
 async fn project_repo_root(project: &ProjectRecord) -> Option<PathBuf> {
-    for candidate in project
-        .repo_path
-        .iter()
-        .chain(std::iter::once(&project.anchor_path))
-    {
-        let root = PathBuf::from(candidate);
+    let user_home = bs_storage::os_user_home();
+    let mut candidates = Vec::new();
+    if let Some(root) = bs_storage::resolve_project_repo_root(project, user_home.as_deref()) {
+        candidates.push(root);
+    }
+    candidates.push(PathBuf::from(&project.anchor_path));
+    for root in candidates {
         if tokio::fs::try_exists(root.join(".git"))
             .await
             .unwrap_or(false)

@@ -19,7 +19,7 @@
 //!
 //! A relative `local_dir` path is relative to the folder that holds `.bot-swarm/` (the
 //! repository), or to the project's repository path for projects kept under
-//! `~/.bot-swarm/projects/`.
+//! `~/.bot-swarm/projects/`. A `~` or `~/...` path expands against the OS user's home directory.
 //!
 //! The `credential` of a remote mount:
 //! - `{{BS_SECRET:<name>}}` or `<name>`: a Bot secret (Access & Security → Bot secrets). For
@@ -46,8 +46,8 @@ use bs_mcp::{
 };
 use bs_proto::{ContextMountSpec, PolicyCheckContext, PolicyGate, ProjectId, SessionId};
 use bs_storage::{
-    bot_secret_vault_name, validate_bot_secret_name, ProjectRecord, StorageDb, StoredTrustStatus,
-    VaultSecretRecord,
+    bot_secret_vault_name, local_mount_base, resolve_local_mount_root, validate_bot_secret_name,
+    ProjectRecord, StorageDb, StoredTrustStatus, VaultSecretRecord,
 };
 use bs_vault::{
     HttpExchangeTransport, ReqwestTransport, ScrubberSource, SecretLeaseManager, SecretScrubber,
@@ -940,21 +940,6 @@ fn mount_ids(specs: &[ContextMountSpec]) -> Vec<String> {
         .collect()
 }
 
-/// The folder that relative `local_dir` paths start from.
-fn local_mount_base(record: &ProjectRecord) -> PathBuf {
-    let anchor = PathBuf::from(&record.anchor_path);
-    if anchor.file_name().is_some_and(|name| name == ".bot-swarm") {
-        if let Some(parent) = anchor.parent() {
-            return parent.to_path_buf();
-        }
-    }
-    record
-        .repo_path
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or(anchor)
-}
-
 /// A path from the sandbox deny lists, checked against `local_dir` mounts.
 struct MountDenyRule {
     path: PathBuf,
@@ -1053,7 +1038,7 @@ fn build_connectors(
 ) -> (Vec<Arc<dyn ContextConnector>>, Vec<String>) {
     let mut connectors: Vec<Arc<dyn ContextConnector>> = Vec::new();
     let mut notices = Vec::new();
-    let base = local_mount_base(record);
+    let base = local_mount_base(record, shared.config.user_home.as_deref());
     for (spec, mount_id) in record
         .manifest
         .context
@@ -1062,11 +1047,18 @@ fn build_connectors(
     {
         match spec {
             ContextMountSpec::LocalDir { path, label } => {
-                let root = if path.is_absolute() {
-                    path.clone()
-                } else {
-                    base.join(path)
-                };
+                let root =
+                    match resolve_local_mount_root(path, &base, shared.config.user_home.as_deref())
+                    {
+                        Ok(root) => root,
+                        Err(err) => {
+                            notices.push(format!(
+                                "mount `{mount_id}` ({}) is not available: {err}",
+                                path.display()
+                            ));
+                            continue;
+                        }
+                    };
                 if let Some(reason) = mount_denied(&root, &base, denies) {
                     tracing::warn!(mount = %mount_id, root = %root.display(), %reason, "context mount refused by the deny list");
                     notices.push(format!(
@@ -1656,6 +1648,34 @@ mod tests {
             local("docs"),
         ]);
         assert_eq!(ids, vec!["local_dir", "linear", "local_dir_2"]);
+    }
+
+    #[test]
+    fn local_mount_roots_expand_home_and_keep_relative_paths() {
+        let base = Path::new("/repo");
+        let home = Path::new("/home/u");
+        assert_eq!(
+            resolve_local_mount_root(Path::new("~/work/demo-app"), base, Some(home)),
+            Ok(home.join("work/demo-app"))
+        );
+        assert_eq!(
+            resolve_local_mount_root(Path::new("~"), base, Some(home)),
+            Ok(home.to_path_buf())
+        );
+        assert_eq!(
+            resolve_local_mount_root(Path::new("src"), base, Some(home)),
+            Ok(base.join("src"))
+        );
+        assert_eq!(
+            resolve_local_mount_root(Path::new("/srv/data"), base, Some(home)),
+            Ok(PathBuf::from("/srv/data"))
+        );
+        assert!(resolve_local_mount_root(Path::new("~/work"), base, None).is_err());
+        assert!(resolve_local_mount_root(Path::new("~/work"), base, Some(Path::new(""))).is_err());
+        assert_eq!(
+            resolve_local_mount_root(Path::new("~other/work"), base, Some(home)),
+            Ok(base.join("~other/work"))
+        );
     }
 
     #[test]

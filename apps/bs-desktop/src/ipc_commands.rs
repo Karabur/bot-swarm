@@ -27,9 +27,9 @@ use bs_plugins::{
     UpstreamPrRequest,
 };
 use bs_proto::{
-    BotId, BotManifest, BotState, ChangeReqId, ContextMountSpec, ProjectConfig, ProjectId,
-    ProjectManifest, ProjectSettings, SessionId, SessionKind, SessionState, TriggerProvenance,
-    WorldBot, WorldProject, WorldSnapshot,
+    BotId, BotManifest, BotState, ChangeReqId, ProjectConfig, ProjectId, ProjectManifest,
+    ProjectSettings, SessionId, SessionKind, SessionState, TriggerProvenance, WorldBot,
+    WorldProject, WorldSnapshot,
 };
 use bs_runtime::{ProviderId, ProviderStatus, SignInMethod, StepSink};
 use bs_sandbox::{MergeOutcome, TaskWorktree, WorktreeSummary};
@@ -1305,12 +1305,10 @@ async fn resolve_repo_root_for_session(
     let Some(proj) = state.db.projects().get_project(proj_id).await? else {
         return Ok(None);
     };
-    Ok(proj.repo_path.map(PathBuf::from).or_else(|| {
-        proj.manifest.context.iter().find_map(|mount| match mount {
-            ContextMountSpec::LocalDir { path, .. } => Some(path.clone()),
-            _ => None,
-        })
-    }))
+    Ok(bs_storage::resolve_project_repo_root(
+        &proj,
+        bs_storage::os_user_home().as_deref(),
+    ))
 }
 
 pub async fn worktree_get_diff_impl(
@@ -1877,17 +1875,15 @@ pub async fn project_save_manifest_impl(
 
 /// Scheduler registration of a trusted Project. Task worktrees go under
 /// `<home>/worktrees/<project_id>`, the same place the headless daemon uses.
-fn registered_project(
-    paths: &AppPaths,
-    repo_path: Option<String>,
-    manifest: &ProjectManifest,
-) -> RegisteredProject {
+fn registered_project(paths: &AppPaths, record: &ProjectRecord) -> RegisteredProject {
+    let repo_root =
+        bs_storage::resolve_project_repo_root(record, bs_storage::os_user_home().as_deref());
     RegisteredProject {
-        project_id: manifest.project_id.clone(),
-        name: manifest.name.clone(),
-        manifest: manifest.clone(),
-        repo_root: repo_path.map(PathBuf::from),
-        worktrees_base_dir: Some(paths.project_worktrees_dir(&manifest.project_id)),
+        project_id: record.manifest.project_id.clone(),
+        name: record.manifest.name.clone(),
+        manifest: record.manifest.clone(),
+        repo_root,
+        worktrees_base_dir: Some(paths.project_worktrees_dir(&record.manifest.project_id)),
     }
 }
 
@@ -1912,7 +1908,14 @@ pub async fn project_save_manifest_as(
     // No repo path means "keep where the Project is": an editor that does not know the repo
     // path must not move a repo-anchored Project to the cloud anchor (review-3 U6).
     let repo_path = match repo_path.filter(|r| !r.trim().is_empty()) {
-        Some(repo) => Some(repo),
+        Some(repo) => {
+            let expanded = bs_storage::expand_home_path(
+                Path::new(repo.trim()),
+                bs_storage::os_user_home().as_deref(),
+            )
+            .map_err(DesktopError::InvalidArgument)?;
+            Some(expanded.to_string_lossy().into_owned())
+        }
         None => existing.as_ref().and_then(|p| p.repo_path.clone()),
     };
     let project_paths = match &repo_path {
@@ -1964,7 +1967,7 @@ pub async fn project_save_manifest_as(
     if trusted {
         state
             .scheduler
-            .register_project(registered_project(&state.paths, repo_path, &manifest));
+            .register_project(registered_project(&state.paths, &record));
     } else {
         state.scheduler.unregister_project(&manifest.project_id);
     }
@@ -2408,11 +2411,9 @@ pub async fn config_trust_resolve_impl(
                 updated_at_ms: now_ms_i64(),
             };
             state.db.projects().upsert_project(&approved).await?;
-            state.scheduler.register_project(registered_project(
-                &state.paths,
-                rec.repo_path.clone(),
-                &manifest,
-            ));
+            state
+                .scheduler
+                .register_project(registered_project(&state.paths, &approved));
             state
                 .world_hub
                 .upsert_project(world_project(state, &approved));

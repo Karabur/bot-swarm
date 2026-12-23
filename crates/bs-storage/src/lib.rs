@@ -67,7 +67,8 @@ pub use repos::{
 };
 pub use retention::{RetentionPolicy, RetentionReport};
 pub use workspace_layout::{
-    init_bot_workspace, is_plain_session_id, load_bot_context, read_project_settings_file,
+    expand_home_path, init_bot_workspace, is_plain_session_id, load_bot_context, local_mount_base,
+    os_user_home, read_project_settings_file, resolve_local_mount_root, resolve_project_repo_root,
     write_project_settings_file, AppPaths, BotContext, BotWorkspacePaths, ProjectBacking,
     ProjectPaths,
 };

@@ -39,7 +39,8 @@ fn hydrated_project_registration(
     paths: &AppPaths,
     proj: ProjectRecord,
 ) -> bs_core::RegisteredProject {
-    let repo_root = proj.repo_path.as_ref().map(PathBuf::from);
+    let repo_root =
+        bs_storage::resolve_project_repo_root(&proj, bs_storage::os_user_home().as_deref());
     let worktrees_base_dir = Some(paths.project_worktrees_dir(&proj.project_id));
     bs_core::RegisteredProject {
         project_id: proj.project_id,

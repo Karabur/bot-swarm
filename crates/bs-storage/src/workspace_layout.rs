@@ -3,9 +3,10 @@
 
 use crate::bot_memory::{load_recent_memory_entries_sync, MemoryEntry};
 use crate::error::{Result, StorageError};
+use crate::repos::ProjectRecord;
 use bs_proto::{
-    BotManifest, ProjectConfig, ProjectId, ProjectManifest, ProjectSettings, SessionId,
-    PROJECT_SETTINGS_TOML, PROJECT_TOML,
+    BotManifest, ContextMountSpec, ProjectConfig, ProjectId, ProjectManifest, ProjectSettings,
+    SessionId, PROJECT_SETTINGS_TOML, PROJECT_TOML,
 };
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -28,10 +29,8 @@ impl AppPaths {
 
     /// Resolves the default production root (`$HOME/.bot-swarm`).
     pub fn default_home() -> Result<Self> {
-        let home = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .ok_or(StorageError::MissingHomeDir)?;
-        Ok(Self::new(PathBuf::from(home).join(".bot-swarm")))
+        let home = os_user_home().ok_or(StorageError::MissingHomeDir)?;
+        Ok(Self::new(home.join(".bot-swarm")))
     }
 
     /// Returns the root home directory (`~/.bot-swarm`).
@@ -527,6 +526,85 @@ pub fn is_plain_session_id(id: &str) -> bool {
     })
 }
 
+/// Returns the OS user's home directory from `HOME`, ignoring empty values.
+pub fn os_user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Expands a leading `~` component (`~` or `~/...`) against `user_home`.
+///
+/// Absolute paths, plain relative paths, and paths like `~other/work` are returned unchanged.
+/// Returns an error when `path` starts with `~` and `user_home` is unknown or empty.
+pub fn expand_home_path(
+    path: &Path,
+    user_home: Option<&Path>,
+) -> std::result::Result<PathBuf, String> {
+    if let Ok(relative) = path.strip_prefix("~") {
+        let home = user_home
+            .filter(|h| !h.as_os_str().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "cannot expand `{}`: the OS user's home directory is unknown",
+                    path.display()
+                )
+            })?;
+        return Ok(home.join(relative));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// The base directory that relative `local_dir` paths of `record` start from.
+pub fn local_mount_base(record: &ProjectRecord, user_home: Option<&Path>) -> PathBuf {
+    let anchor = PathBuf::from(&record.anchor_path);
+    if anchor.file_name().is_some_and(|name| name == ".bot-swarm") {
+        if let Some(parent) = anchor.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    record
+        .repo_path
+        .as_deref()
+        .map(Path::new)
+        .and_then(|p| expand_home_path(p, user_home).ok())
+        .unwrap_or(anchor)
+}
+
+/// Resolves a `local_dir` mount path: absolute paths stay as-is, `~` / `~/...` expands against
+/// `user_home`, and other relative paths resolve under `base`.
+pub fn resolve_local_mount_root(
+    path: &Path,
+    base: &Path,
+    user_home: Option<&Path>,
+) -> std::result::Result<PathBuf, String> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    if path.strip_prefix("~").is_ok() {
+        return expand_home_path(path, user_home);
+    }
+    Ok(base.join(path))
+}
+
+/// Resolves a Project's primary local root: `repo_path` if set, else its first `local_dir`
+/// context mount resolved against [`local_mount_base`] and `user_home`.
+pub fn resolve_project_repo_root(
+    record: &ProjectRecord,
+    user_home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(repo) = record.repo_path.as_deref() {
+        return expand_home_path(Path::new(repo), user_home).ok();
+    }
+    let base = local_mount_base(record, user_home);
+    record.manifest.context.iter().find_map(|spec| match spec {
+        ContextMountSpec::LocalDir { path, .. } => {
+            resolve_local_mount_root(path, &base, user_home).ok()
+        }
+        _ => None,
+    })
+}
+
 fn validate_slug(slug: &str) -> Result<()> {
     if slug.trim().is_empty()
         || slug == "."
@@ -540,4 +618,100 @@ fn validate_slug(slug: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repos::StoredTrustStatus;
+
+    fn sample_record(
+        anchor_path: &str,
+        repo_path: Option<&str>,
+        context: Vec<ContextMountSpec>,
+    ) -> ProjectRecord {
+        ProjectRecord {
+            project_id: ProjectId::new("proj_demo"),
+            name: "Demo".to_owned(),
+            anchor_path: anchor_path.to_owned(),
+            repo_path: repo_path.map(str::to_owned),
+            manifest: ProjectManifest {
+                icon: None,
+                project_id: ProjectId::new("proj_demo"),
+                name: "Demo".to_owned(),
+                bots: Vec::new(),
+                context,
+            },
+            trust_status: StoredTrustStatus::Trusted,
+            updated_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn expand_home_path_handles_tilde_absolute_relative_and_missing_home() {
+        let home = Path::new("/home/u");
+        assert_eq!(
+            expand_home_path(Path::new("~/work/demo-app"), Some(home)),
+            Ok(home.join("work/demo-app"))
+        );
+        assert_eq!(
+            expand_home_path(Path::new("~"), Some(home)),
+            Ok(home.to_path_buf())
+        );
+        assert_eq!(
+            expand_home_path(Path::new("/srv/data"), Some(home)),
+            Ok(PathBuf::from("/srv/data"))
+        );
+        assert_eq!(
+            expand_home_path(Path::new("src"), Some(home)),
+            Ok(PathBuf::from("src"))
+        );
+        assert_eq!(
+            expand_home_path(Path::new("~other/work"), Some(home)),
+            Ok(PathBuf::from("~other/work"))
+        );
+        assert!(expand_home_path(Path::new("~/work"), None).is_err());
+        assert!(expand_home_path(Path::new("~/work"), Some(Path::new(""))).is_err());
+    }
+
+    #[test]
+    fn resolve_project_repo_root_expands_cloud_local_dir_and_repo_paths() {
+        let home = Path::new("/home/u");
+        let cloud_home_mount = sample_record(
+            "/home/u/.bot-swarm/projects/proj_demo",
+            None,
+            vec![ContextMountSpec::LocalDir {
+                path: PathBuf::from("~/work/demo-app"),
+                label: None,
+            }],
+        );
+        assert_eq!(
+            resolve_project_repo_root(&cloud_home_mount, Some(home)),
+            Some(home.join("work/demo-app"))
+        );
+        assert_eq!(resolve_project_repo_root(&cloud_home_mount, None), None);
+
+        let cloud_rel_mount = sample_record(
+            "/home/u/.bot-swarm/projects/proj_demo",
+            None,
+            vec![ContextMountSpec::LocalDir {
+                path: PathBuf::from("docs"),
+                label: None,
+            }],
+        );
+        assert_eq!(
+            resolve_project_repo_root(&cloud_rel_mount, Some(home)),
+            Some(PathBuf::from("/home/u/.bot-swarm/projects/proj_demo/docs"))
+        );
+
+        let home_repo_path = sample_record(
+            "/home/u/work/demo-app/.bot-swarm",
+            Some("~/work/demo-app"),
+            Vec::new(),
+        );
+        assert_eq!(
+            resolve_project_repo_root(&home_repo_path, Some(home)),
+            Some(home.join("work/demo-app"))
+        );
+    }
 }

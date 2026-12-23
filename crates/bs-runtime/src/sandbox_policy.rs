@@ -51,7 +51,7 @@ impl SandboxPolicyPaths {
     /// `$HOME` plus the Bot Swarm home of `paths` (for Settings UIs and the admin CLI).
     pub fn for_app_paths(paths: &AppPaths) -> Self {
         Self {
-            user_home: std::env::var_os("HOME").map(PathBuf::from),
+            user_home: bs_storage::os_user_home(),
             bot_swarm_home: paths.home_dir().to_path_buf(),
         }
     }

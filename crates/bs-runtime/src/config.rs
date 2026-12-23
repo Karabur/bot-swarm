@@ -36,7 +36,7 @@ pub struct RuntimeConfig {
 impl RuntimeConfig {
     /// Production defaults for a node whose Bot Swarm home is `paths`.
     pub fn for_app_paths(paths: &AppPaths) -> Self {
-        let user_home = std::env::var_os("HOME").map(PathBuf::from);
+        let user_home = bs_storage::os_user_home();
         let bot_swarm_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bot-swarm"));
         Self {
             bot_swarm_home: paths.home_dir().to_path_buf(),

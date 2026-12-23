@@ -374,6 +374,66 @@ async fn local_dir_mount_lists_searches_reads_and_writes_notes_inside_its_projec
     Ok(())
 }
 
+#[tokio::test]
+async fn local_dir_mount_expands_a_home_relative_path() -> Result<()> {
+    let env = start_env().await?;
+    let home = env.tmp.path().join("home");
+    let repo = home.join("work/demo-app");
+    std::fs::create_dir_all(&repo)?;
+    std::fs::write(repo.join("README.md"), "# Demo App\n")?;
+    std::fs::create_dir_all(home.join(".ssh"))?;
+
+    // Cloud-anchored project (`~/.bot-swarm/projects/proj_demo`, `repo_path = None`), matching
+    // what the New Project dialog saves when a user enters a `~/...` folder.
+    let anchor = env.tmp.path().join("home/.bot-swarm/projects/proj_demo");
+    std::fs::create_dir_all(&anchor)?;
+    let raw = "project_id = \"proj_demo\"\nname = \"proj_demo\"\n\n\
+               [[context]]\nkind = \"local_dir\"\npath = \"~/work/demo-app\"\n\n\
+               [[context]]\nkind = \"local_dir\"\npath = \"~/.ssh\"\n\n\
+               [[context]]\nkind = \"local_dir\"\npath = \"~\"\n";
+    let manifest: ProjectManifest = toml::from_str(raw)?;
+    let project_toml = anchor.join("project.toml");
+    std::fs::write(&project_toml, raw)?;
+    ConfigTrustVerifier::trust_file(&env.db, &project_toml, "user").await?;
+    env.db
+        .projects()
+        .upsert_project(&ProjectRecord {
+            project_id: ProjectId::new("proj_demo"),
+            name: "proj_demo".to_owned(),
+            anchor_path: anchor.to_string_lossy().into_owned(),
+            repo_path: None,
+            manifest,
+            trust_status: StoredTrustStatus::Trusted,
+            updated_at_ms: 1,
+        })
+        .await?;
+
+    let caller = principal("proj_demo");
+    let mounts = ok_json(&call(&env, &caller, "context.list_mounts", json!({})).await?)?;
+    let notices = mounts["notices"]
+        .as_array()
+        .expect("notices array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(notices.len(), 2, "{mounts}");
+    assert!(
+        notices.iter().all(|n| n.contains("sandbox deny list")),
+        "{notices:?}"
+    );
+    let read = ok_json(
+        &call(
+            &env,
+            &caller,
+            "context.read",
+            json!({ "path": "local://local_dir/README.md" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(read["content"], "# Demo App\n");
+    Ok(())
+}
+
 /// `context.list` and `context.delete`, and the mount default of `context.read` (F2, G1, G2).
 #[tokio::test]
 async fn context_list_and_delete_follow_the_read_and_write_rules() -> Result<()> {
