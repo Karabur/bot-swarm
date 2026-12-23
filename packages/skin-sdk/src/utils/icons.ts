@@ -1,6 +1,7 @@
 /// <reference path="./lucide-icon-modules.d.ts" />
 // One module per icon, not the `lucide` index: the index re-exports every icon, and the SDK
 // build would then load all of them at start (see `lucide-catalog.ts`).
+import ArrowLeft from "lucide/dist/esm/icons/arrow-left.mjs";
 import ArrowRight from "lucide/dist/esm/icons/arrow-right.mjs";
 import ArrowUp from "lucide/dist/esm/icons/arrow-up.mjs";
 import ArrowUpRight from "lucide/dist/esm/icons/arrow-up-right.mjs";
@@ -27,10 +28,14 @@ import Folder from "lucide/dist/esm/icons/folder.mjs";
 import FolderOpen from "lucide/dist/esm/icons/folder-open.mjs";
 import FolderPlus from "lucide/dist/esm/icons/folder-plus.mjs";
 import FolderSearch from "lucide/dist/esm/icons/folder-search.mjs";
+import Globe from "lucide/dist/esm/icons/globe.mjs";
+import Hand from "lucide/dist/esm/icons/hand.mjs";
 import HardDrive from "lucide/dist/esm/icons/hard-drive.mjs";
 import ListTodo from "lucide/dist/esm/icons/list-todo.mjs";
+import Maximize2 from "lucide/dist/esm/icons/maximize-2.mjs";
 import MessageSquare from "lucide/dist/esm/icons/message-square.mjs";
 import MessageSquarePlus from "lucide/dist/esm/icons/message-square-plus.mjs";
+import Minimize2 from "lucide/dist/esm/icons/minimize-2.mjs";
 import PanelLeft from "lucide/dist/esm/icons/panel-left.mjs";
 import PanelRight from "lucide/dist/esm/icons/panel-right.mjs";
 import Pencil from "lucide/dist/esm/icons/pencil.mjs";
@@ -38,11 +43,14 @@ import Plug from "lucide/dist/esm/icons/plug.mjs";
 import Plus from "lucide/dist/esm/icons/plus.mjs";
 import RefreshCw from "lucide/dist/esm/icons/refresh-cw.mjs";
 import RotateCcw from "lucide/dist/esm/icons/rotate-ccw.mjs";
+import RotateCw from "lucide/dist/esm/icons/rotate-cw.mjs";
 import Save from "lucide/dist/esm/icons/save.mjs";
 import Search from "lucide/dist/esm/icons/search.mjs";
 import Server from "lucide/dist/esm/icons/server.mjs";
 import Settings from "lucide/dist/esm/icons/settings.mjs";
+import Square from "lucide/dist/esm/icons/square.mjs";
 import SquarePen from "lucide/dist/esm/icons/square-pen.mjs";
+import Trash from "lucide/dist/esm/icons/trash.mjs";
 import X from "lucide/dist/esm/icons/x.mjs";
 import Zap from "lucide/dist/esm/icons/zap.mjs";
 
@@ -57,6 +65,7 @@ export type IconNode = ReadonlyArray<
  * icon the user picks from the whole set, see `lucide-catalog.ts`.
  */
 const ICON_NODES = {
+  "arrow-left": ArrowLeft,
   "arrow-right": ArrowRight,
   "arrow-up": ArrowUp,
   "arrow-up-right": ArrowUpRight,
@@ -83,10 +92,14 @@ const ICON_NODES = {
   "folder-open": FolderOpen,
   "folder-plus": FolderPlus,
   "folder-search": FolderSearch,
+  globe: Globe,
+  hand: Hand,
   "hard-drive": HardDrive,
   "list-todo": ListTodo,
+  "maximize-2": Maximize2,
   "message-square": MessageSquare,
   "message-square-plus": MessageSquarePlus,
+  "minimize-2": Minimize2,
   "panel-left": PanelLeft,
   "panel-right": PanelRight,
   pencil: Pencil,
@@ -94,11 +107,14 @@ const ICON_NODES = {
   plus: Plus,
   "refresh-cw": RefreshCw,
   "rotate-ccw": RotateCcw,
+  "rotate-cw": RotateCw,
   save: Save,
   search: Search,
   server: Server,
   settings: Settings,
+  square: Square,
   "square-pen": SquarePen,
+  trash: Trash,
   x: X,
   zap: Zap,
 } satisfies Record<string, IconNode>;

@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "browser-takeover",
+  "description": "Minimal event-listener capability for the Core-owned browser takeover window",
+  "windows": ["core-browser-takeover"],
+  "remote": {
+    "urls": [
+      "skin://core-trusted/*",
+      "skin://*",
+      "skin://*/*",
+      "http://skin.localhost/*"
+    ]
+  },
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

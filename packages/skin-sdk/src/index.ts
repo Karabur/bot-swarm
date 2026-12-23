@@ -59,6 +59,10 @@ export {
 } from "./components/projects/ChatStartPicker.js";
 export { ProjectIconPicker } from "./components/projects/ProjectIconPicker.js";
 export {
+  ProjectDeleteDialog,
+  type ProjectDeleteDialogProps,
+} from "./components/projects/ProjectDeleteDialog.js";
+export {
   ProjectCreateDialog,
   type ProjectCreateDialogProps,
 } from "./components/project-create/ProjectCreateDialog.js";
@@ -104,6 +108,7 @@ export {
   type ActiveSessionsRailProps,
 } from "./components/rail/ActiveSessionsRail.js";
 export { ChatPane, type ChatPaneProps } from "./components/chat/ChatPane.js";
+export { BrowserLiveOverlay } from "./components/browser/BrowserLiveOverlay.js";
 export { botForMention, type OpenBotChat } from "./components/chat/BotMention.js";
 export { ApprovalPanel, type ApprovalPanelProps } from "./components/approvals/ApprovalPanel.js";
 export {

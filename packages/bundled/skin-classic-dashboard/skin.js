@@ -74,7 +74,8 @@ function ClassicDashboard() {
   const insertFilePath = (insertPath, fallbackProjectId) => {
     if (view?.kind === "files") {
       const targetProject = fallbackProjectId ?? view.projectId;
-      const targetChat = lastChat ?? { kind: "group", projectId: targetProject };
+      const validLastChat = lastChat && (lastChat.projectId === null || world.getProjects().some((p) => p.id === lastChat.projectId)) ? lastChat : void 0;
+      const targetChat = validLastChat ?? { kind: "group", projectId: targetProject };
       setPicked(targetChat);
     }
     setPendingInsert((prev) => ({ id: (prev?.id ?? 0) + 1, text: insertPath }));
@@ -112,6 +113,7 @@ function ClassicDashboard() {
   const panelLabel = panelOpen ? "Hide side panel" : "Show side panel";
   const inspectSession = (sessionId) => drawer.open({ kind: "session_inspector", sessionId });
   const openContext = (id) => drawer.open({ kind: "context_manager", projectId: id });
+  const openDeleteProject = (id) => drawer.open({ kind: "project_delete", projectId: id });
   const footerActions = [
     {
       label: "Settings",
@@ -159,6 +161,8 @@ function ClassicDashboard() {
           {
             selectedProjectId: view?.kind === "group" ? view.projectId : void 0,
             selectedFilesProjectId: view?.kind === "files" ? view.projectId : void 0,
+            selectedBotId: dm?.botId,
+            selectedSessionId: dm?.sessionId,
             focusedProjectId: focusId,
             quickNavRequest,
             onSelectProject: openGroup,
@@ -167,7 +171,8 @@ function ClassicDashboard() {
             onManageContext: openContext,
             onFocusProject: setFocusPick,
             onOpenChat: (botId, chatProject, sessionId) => openChat(botId, sessionId, chatProject),
-            onCreateProject: () => drawer.open({ kind: "project_create", onCreated: openGroup })
+            onCreateProject: () => drawer.open({ kind: "project_create", onCreated: openGroup }),
+            onDeleteProject: openDeleteProject
           }
         ),
         /* @__PURE__ */ jsx(
@@ -255,7 +260,8 @@ function ClassicDashboard() {
         {
           projectId,
           onManageContext: openContext,
-          onOpenFiles: (id) => openFiles(id)
+          onOpenFiles: (id) => openFiles(id),
+          onDeleteProject: openDeleteProject
         }
       ),
       /* @__PURE__ */ jsx(

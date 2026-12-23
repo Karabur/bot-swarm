@@ -549,6 +549,52 @@ impl GroupChatRepo {
             .await
     }
 
+    /// Deletes all group messages, signatures, holds, anti-loop channel states, and peer sync
+    /// cursors belonging to `project_id`. Returns the number of deleted group messages.
+    pub async fn delete_for_project(&self, project_id: &ProjectId) -> Result<usize> {
+        let pid = project_id.as_str().to_owned();
+        // Exact prefix range for `proj:<project_id>:` (`;` is ASCII `:` + 1, no LIKE wildcards).
+        let chan_start = format!("proj:{pid}:");
+        let chan_end = format!("proj:{pid};");
+        self.db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "DELETE FROM group_message_sigs
+                     WHERE msg_id IN (
+                         SELECT msg_id FROM group_messages
+                         WHERE project_id = ?1
+                            OR (channel_id >= ?2 AND channel_id < ?3)
+                     )",
+                    params![&pid, &chan_start, &chan_end],
+                )?;
+                let deleted_msgs = tx.execute(
+                    "DELETE FROM group_messages
+                     WHERE project_id = ?1
+                        OR (channel_id >= ?2 AND channel_id < ?3)",
+                    params![&pid, &chan_start, &chan_end],
+                )?;
+                tx.execute(
+                    "DELETE FROM group_chat_channel_state
+                     WHERE channel_id >= ?1 AND channel_id < ?2",
+                    params![&chan_start, &chan_end],
+                )?;
+                tx.execute(
+                    "DELETE FROM group_message_holds
+                     WHERE channel_id >= ?1 AND channel_id < ?2",
+                    params![&chan_start, &chan_end],
+                )?;
+                tx.execute(
+                    "DELETE FROM peer_sync_cursors
+                     WHERE channel_id >= ?1 AND channel_id < ?2",
+                    params![&chan_start, &chan_end],
+                )?;
+                tx.commit()?;
+                Ok(deleted_msgs)
+            })
+            .await
+    }
+
     /// Returns the persisted HLC state of local node `node_id` (`node_clock`).
     pub async fn get_node_clock(&self, node_id: &NodeId) -> Result<Option<HlcTimestamp>> {
         let node = node_id.as_str().to_owned();

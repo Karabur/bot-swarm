@@ -162,3 +162,70 @@
   margin-left: auto;
   color: var(--bs-text-muted);
 }
+
+/* Level-2 subgroup under a Project (a Bot) or under a Bot (a Project / "No Project"). */
+.bs-sub-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-2);
+}
+.bs-sub-group + .bs-sub-group {
+  margin-top: var(--bs-space-4);
+}
+.bs-files-row-wrap + .bs-sub-group {
+  margin-top: var(--bs-space-4);
+}
+.bs-sub-row-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.bs-sub-row {
+  color: var(--bs-text);
+  font-weight: 500;
+}
+.bs-sub-title {
+  flex: 1;
+  min-width: 0;
+}
+/* Centers the 8px StatusDot in the same icon slot as # and Files rows. */
+.bs-sub-dot-slot {
+  width: var(--bs-icon-size);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.bs-sub-row-action {
+  position: absolute;
+  right: var(--bs-space-6);
+  opacity: 0;
+  transition: opacity var(--bs-motion), color var(--bs-motion), background var(--bs-motion);
+}
+.bs-sub-row-wrap:hover .bs-sub-row-action,
+.bs-sub-row-wrap:focus-within .bs-sub-row-action {
+  opacity: 1;
+}
+@media (hover: none) {
+  .bs-sub-row-action { opacity: 1; }
+}
+.bs-sub-row-wrap:hover .bs-sub-row,
+.bs-sub-row-wrap:focus-within .bs-sub-row {
+  padding-right: calc(var(--bs-control-height-sm) + var(--bs-space-12));
+}
+
+/* Level-3 session rows under a subgroup (aligned with the subgroup's label). */
+.bs-sub-chat-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-2);
+}
+.bs-chat-row-nested {
+  padding-left: calc(var(--bs-space-24) + var(--bs-icon-size) + var(--bs-space-8));
+}
+.bs-chat-more-nested {
+  font-size: var(--bs-font-size-sm);
+}
+.bs-chat-error-nested {
+  margin-left: calc(var(--bs-space-24) + var(--bs-icon-size) + var(--bs-space-8));
+}

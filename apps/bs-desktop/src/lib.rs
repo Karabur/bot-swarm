@@ -256,6 +256,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::project_attach_bot,
             ipc_commands::project_detach_bot,
             ipc_commands::project_set_icon,
+            ipc_commands::project_delete,
             project_files_commands::project_files_mounts,
             project_files_commands::project_files_list,
             project_files_commands::project_files_read,
@@ -347,6 +348,11 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             browser_commands::browser_takeover_state,
             browser_commands::browser_takeover_input,
             browser_commands::browser_takeover_finish,
+            browser_commands::browser_live_state,
+            browser_commands::browser_live_take_control,
+            browser_commands::browser_live_release_control,
+            browser_commands::browser_live_input,
+            browser_commands::browser_live_stop,
             onboarding::onboarding_status,
             onboarding::onboarding_choose_harness,
             onboarding::onboarding_dismiss,
@@ -358,6 +364,13 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                     // hide the window and cleanly cancel the active takeover so the Bot unblocks.
                     api.prevent_close();
                     let _ = window.hide();
+                    let _ = window.app_handle().emit_to(
+                        tauri::EventTarget::webview_window(
+                            trusted_ui::TRUSTED_WINDOW_BROWSER_TAKEOVER,
+                        ),
+                        browser_commands::EVENT_TAKEOVER_ACTIVE,
+                        Option::<String>::None,
+                    );
                     let app = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
                         let req_id = app
@@ -455,6 +468,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             // The tray and the skin learn what waits for a decision. No window opens for it
             // (docs/ux-rules.md).
             approval_inbox::spawn_approval_inbox_watcher(&app_handle);
+            // Forward live sandboxed browser state and render frames to the main skin window.
+            browser_commands::spawn_browser_live_forwarders(&app_handle);
 
             let _poller =
                 hit_test::spawn_cursor_hit_test_poller(app_handle.clone(), hit_test_state.clone());
@@ -588,10 +603,13 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             tauri::RunEvent::Exit => {
                 if let Some(state) = app.try_state::<DesktopHostState>() {
                     if let Some(browser) = state.browser.clone() {
-                        let _ = tauri::async_runtime::block_on(tokio::time::timeout(
-                            std::time::Duration::from_secs(6),
-                            browser.shutdown_all(),
-                        ));
+                        let _ = tauri::async_runtime::block_on(async move {
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(6),
+                                browser.shutdown_all(),
+                            )
+                            .await
+                        });
                     }
                 }
                 bs_sandbox::kill_all_process_groups();

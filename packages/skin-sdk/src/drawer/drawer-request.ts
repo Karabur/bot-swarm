@@ -1,3 +1,4 @@
+import type { ProjectDeleteResult } from "../ipc.js";
 import type { BotId, ProjectId, SelectedProjectFile, SessionId } from "../types.js";
 
 /** What a skin asks the drawer to show. `kind` selects the panel; the other fields are its inputs. */
@@ -16,7 +17,8 @@ export type DrawerRequest =
       title?: string;
       onSaved?: (values: Record<string, unknown>) => void;
     }
-  | { kind: "project_create"; onCreated?: (projectId: ProjectId) => void };
+  | { kind: "project_create"; onCreated?: (projectId: ProjectId) => void }
+  | { kind: "project_delete"; projectId: ProjectId; onDeleted?: (result: ProjectDeleteResult) => void };
 
 export type DrawerKind = DrawerRequest["kind"];
 
@@ -41,6 +43,8 @@ export function drawerTitle(request: DrawerRequest): string {
       return request.title ?? `Settings · ${request.pluginId}`;
     case "project_create":
       return "New Project";
+    case "project_delete":
+      return "Delete Project";
   }
 }
 

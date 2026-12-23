@@ -811,8 +811,8 @@ function BrowserTakeoverCard(props: CardProps<BrowserTakeoverView>) {
         text={item.reason}
       />
       <div className="bs-approval-sub">
-        Opens Core's private browser window. While you have control, the Bot is paused and cannot
-        see your screen or keystrokes.
+        Expands the browser view inside this window so you can take control. While you have
+        control, the Bot is paused and cannot see your screen or keystrokes.
       </div>
       {decision.status}
       <Actions>
@@ -831,7 +831,7 @@ function BrowserTakeoverCard(props: CardProps<BrowserTakeoverView>) {
           disabled={decision.busy}
           onClick={openTakeover}
         >
-          {item.status === "active" ? "Focus Browser Window" : "Take Control"}
+          {item.status === "active" ? "Open Browser View" : "Take Control"}
         </button>
       </Actions>
     </div>

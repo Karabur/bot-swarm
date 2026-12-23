@@ -389,7 +389,7 @@ impl SessionsRepo {
             .await
     }
 
-    /// Deletes a session (cascading to `session_events`).
+    /// Deletes a session (cascading to `session_events` and `pending_chat_turns`).
     pub async fn delete_session(&self, session_id: &SessionId) -> Result<bool> {
         let id = session_id.as_str().to_owned();
         self.db
@@ -397,6 +397,40 @@ impl SessionsRepo {
                 let changed =
                     conn.execute("DELETE FROM sessions WHERE session_id = ?1", params![id])?;
                 Ok(changed > 0)
+            })
+            .await
+    }
+
+    /// Deletes all sessions belonging to `project_id` (cascading to `session_events` and
+    /// `pending_chat_turns`, and removing any `workflow_runs` tied to those sessions). Returns
+    /// the IDs of the deleted sessions.
+    pub async fn delete_for_project(&self, project_id: &ProjectId) -> Result<Vec<SessionId>> {
+        let pid = project_id.as_str().to_owned();
+        self.db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let ids: Vec<String> = {
+                    let mut stmt =
+                        tx.prepare("SELECT session_id FROM sessions WHERE project_id = ?1")?;
+                    let rows = stmt.query_map(params![&pid], |row| row.get::<_, String>(0))?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        out.push(row?);
+                    }
+                    out
+                };
+                if !ids.is_empty() {
+                    tx.execute(
+                        "DELETE FROM workflow_runs
+                         WHERE session_id IN (SELECT session_id FROM sessions WHERE project_id = ?1)",
+                        params![&pid],
+                    )?;
+                    tx.execute("DELETE FROM sessions WHERE project_id = ?1", params![&pid])?;
+                }
+                tx.commit()?;
+                ids.into_iter()
+                    .map(|raw| SessionId::from_str(&raw).map_err(Into::into))
+                    .collect()
             })
             .await
     }

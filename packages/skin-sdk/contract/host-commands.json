@@ -218,6 +218,63 @@
       "file": "model_commands.rs",
       "returns": "Result<BotModelView>"
     },
+    "browser_live_input": {
+      "args": {
+        "input": {
+          "optional": false,
+          "type": "TakeoverInput"
+        },
+        "tab_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<()>"
+    },
+    "browser_live_release_control": {
+      "args": {
+        "cancelled": {
+          "optional": true,
+          "type": "Option<bool>"
+        },
+        "tab_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "user_note": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<BrowserLiveState>"
+    },
+    "browser_live_state": {
+      "args": {},
+      "file": "browser_commands.rs",
+      "returns": "Result<BrowserLiveSnapshot>"
+    },
+    "browser_live_stop": {
+      "args": {
+        "profile_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<BrowserLiveState>"
+    },
+    "browser_live_take_control": {
+      "args": {
+        "tab_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<BrowserLiveTab>"
+    },
     "browser_profile_delete": {
       "args": {
         "profile_id": {
@@ -985,6 +1042,16 @@
       },
       "file": "ipc_commands.rs",
       "returns": "Result<ProjectSaveResponse>"
+    },
+    "project_delete": {
+      "args": {
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<ProjectDeleteResponse>"
     },
     "project_detach_bot": {
       "args": {

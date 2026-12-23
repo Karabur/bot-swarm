@@ -1127,6 +1127,75 @@ export interface TakeoverResolution {
   user_note: string | null;
 }
 
+/** Control owner of a running sandboxed browser tab. */
+export type BrowserTabControl = "bot" | "user";
+
+/** Summary of one live sandboxed browser tab (`bs://browser-live-state`). */
+export interface BrowserLiveTab {
+  tab_id: string;
+  profile_id: string;
+  session_id: SessionId;
+  bot_id: BotId | null;
+  project_id: ProjectId | null;
+  url: string;
+  title: string;
+  control: BrowserTabControl | string;
+  takeover_request_id: string | null;
+  takeover_reason: string | null;
+  takeover_status: string | null;
+}
+
+/** Live state of all running sandboxed browser tabs (`bs://browser-live-state`). */
+export interface BrowserLiveState {
+  tabs: BrowserLiveTab[];
+  active_tab_id: string | null;
+}
+
+/** One live JPEG render frame emitted by a running sandboxed browser tab (`bs://browser-live-frame`). */
+export interface BrowserLiveFrame {
+  tab_id: string;
+  profile_id: string;
+  jpeg_b64: string;
+  width: number;
+  height: number;
+  url: string;
+  title: string;
+  control: BrowserTabControl | string;
+}
+
+/** Initial live browser snapshot returned by `browser_live_state`. */
+export interface BrowserLiveSnapshot {
+  tabs: BrowserLiveTab[];
+  active_tab_id: string | null;
+  initial_frame: BrowserLiveFrame | null;
+}
+
+/** Payload of `bs://browser-live-expand` asking the main window to expand its browser popup. */
+export interface BrowserLiveExpandEvent {
+  tab_id: string;
+  request_id: string | null;
+}
+
+/** Interactive user input forwarded to a user-controlled browser tab (`browser_live_input`). */
+export type BrowserTakeoverInput =
+  | { kind: "mouse_move"; x: number; y: number }
+  | { kind: "mouse_down"; x: number; y: number; button: "left" | "middle" | "right" }
+  | { kind: "mouse_up"; x: number; y: number; button: "left" | "middle" | "right" }
+  | { kind: "wheel"; x: number; y: number; delta_x: number; delta_y: number }
+  | {
+      kind: "key_down";
+      key: string;
+      code: string;
+      text: string | null;
+      modifiers: number;
+    }
+  | { kind: "key_up"; key: string; code: string; modifiers: number }
+  | { kind: "insert_text"; text: string }
+  | { kind: "navigate"; url: string }
+  | { kind: "back" }
+  | { kind: "forward" }
+  | { kind: "reload" };
+
 /** Pointer to a specific file inside a Project (suitable for viewer selection and future tabs). */
 export interface SelectedProjectFile {
   mount_id: string;

@@ -1,8 +1,18 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useBotChats } from "../../hooks/useBotChats.js";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
-import type { ProjectId, SelectedProjectFile, WorldProject } from "../../types.js";
+import type {
+  BotId,
+  ProjectId,
+  SelectedProjectFile,
+  SessionId,
+  WorldBot,
+  WorldProject,
+} from "../../types.js";
+import { AnchoredPopover } from "../../ui/AnchoredPopover.js";
 import { Icon } from "../../ui/Icon.js";
 import { ProjectIcon } from "../../ui/ProjectIcon.js";
+import { StatusDot } from "../../ui/StatusDot.js";
 import {
   PROJECT_WORKSPACE_TOPIC,
   canonicalChannelId,
@@ -11,8 +21,10 @@ import {
 import { errorMessage } from "../../utils/errors.js";
 import { projectIdFromName } from "../../utils/project-id.js";
 import { ApprovalBadge } from "../approvals/ApprovalBadge.js";
+import { ChatSessionGroup } from "../ChatSessionGroup.js";
 import { ProjectFilesPopover } from "../files/ProjectFilesPopover.js";
 import { ChatStartPicker, type OpenChat } from "./ChatStartPicker.js";
+import { ProjectDeleteDialog } from "./ProjectDeleteDialog.js";
 import { ProjectIconPicker } from "./ProjectIconPicker.js";
 import "./projects.css";
 
@@ -21,6 +33,10 @@ export interface ProjectListProps {
   selectedProjectId?: ProjectId;
   /** The Project whose in-app Files space is open. Its `Files` row is selected. */
   selectedFilesProjectId?: ProjectId;
+  /** The Bot whose direct chat is open. Used to highlight the open session under a Project. */
+  selectedBotId?: BotId;
+  /** The direct chat session that is open. Its row under the Project's Bot is selected. */
+  selectedSessionId?: SessionId;
   /** The Project the sidebar is focused on. Its focus button stays on and shows it. */
   focusedProjectId?: ProjectId;
   /** The user clicked a Project: open its group chat, channel `channelId`. */
@@ -45,13 +61,19 @@ export interface ProjectListProps {
    * list shows its own one-line form (a name only).
    */
   onCreateProject?: () => void;
+  /**
+   * The user asked to delete a Project: open a confirmation dialog. Without this callback the
+   * row shows an anchored confirmation popover.
+   */
+  onDeleteProject?: (projectId: ProjectId) => void;
 }
 
 /**
  * The Projects of this node. Each row shows the Project's icon (a click picks another), its
- * name, and on hover a focus button and a "new chat" button. Under the row is the Project's
- * group chat channel, `# workspace`. A click on the channel or on the Project row opens the
- * group chat.
+ * name, and on hover a focus button, a "new chat" button and a delete button. Under the row are
+ * the Project's group chat channel (`# workspace`), its `Files` space, and each assigned Bot
+ * that has at least one unfinished direct chat in the Project (with its sessions and a direct
+ * "new chat" button).
  */
 export function ProjectList(props: ProjectListProps): ReactNode {
   const client = useSkinClient();
@@ -121,6 +143,8 @@ export function ProjectList(props: ProjectListProps): ReactNode {
             project={project}
             active={project.id === props.selectedProjectId}
             filesActive={project.id === props.selectedFilesProjectId}
+            selectedBotId={props.selectedBotId}
+            selectedSessionId={props.selectedSessionId}
             focused={project.id === props.focusedProjectId}
             quickNavId={
               props.quickNavRequest?.projectId === project.id ? props.quickNavRequest.id : undefined
@@ -133,6 +157,7 @@ export function ProjectList(props: ProjectListProps): ReactNode {
               props.onFocusProject?.(project.id === props.focusedProjectId ? undefined : project.id)
             }
             onOpenChat={props.onOpenChat}
+            onDeleteProject={props.onDeleteProject}
           />
         ))}
         {projects.length === 0 && <span className="bs-muted bs-projects-empty">No Projects yet.</span>}
@@ -170,6 +195,8 @@ function ProjectRow(props: {
   project: WorldProject;
   active: boolean;
   filesActive: boolean;
+  selectedBotId?: BotId;
+  selectedSessionId?: SessionId;
   focused: boolean;
   quickNavId?: number;
   /** Opens the group chat channel `channelId` of the Project. */
@@ -179,18 +206,30 @@ function ProjectRow(props: {
   onManageContext?: (projectId: ProjectId) => void;
   onToggleFocus: () => void;
   onOpenChat?: OpenChat;
+  onDeleteProject?: (projectId: ProjectId) => void;
 }): ReactNode {
   const { project } = props;
+  const world = useWorld();
+  const bots = world.getBots(project.id);
   const channelId = canonicalChannelId(PROJECT_WORKSPACE_TOPIC, project.id);
   const channelName = channelDisplayName(channelId);
   const iconRef = useRef<HTMLButtonElement>(null);
   const newChatRef = useRef<HTMLButtonElement>(null);
+  const deleteRef = useRef<HTMLButtonElement>(null);
   const quickFilesRef = useRef<HTMLButtonElement>(null);
   const lastQuickNavId = useRef<number | undefined>(undefined);
-  const [popover, setPopover] = useState<"icon" | "chat" | "files" | null>(null);
-  const toggle = (which: "icon" | "chat" | "files"): void =>
+  const [popover, setPopover] = useState<"icon" | "chat" | "files" | "delete" | null>(null);
+  const toggle = (which: "icon" | "chat" | "files" | "delete"): void =>
     setPopover((open) => (open === which ? null : which));
   const focusLabel = props.focused ? `Show all Projects` : `Focus on ${project.name}`;
+
+  function requestDelete(): void {
+    if (props.onDeleteProject) {
+      props.onDeleteProject(project.id);
+      return;
+    }
+    toggle("delete");
+  }
 
   useEffect(() => {
     if (props.quickNavId === undefined || props.quickNavId === lastQuickNavId.current) return;
@@ -258,6 +297,20 @@ function ProjectRow(props: {
           >
             <Icon name="message-square-plus" />
           </button>
+          <button
+            ref={deleteRef}
+            type="button"
+            className="bs-row-action bs-row-action-danger"
+            data-action="delete-project"
+            data-delete-project={project.id}
+            title={`Delete ${project.name}`}
+            aria-label={`Delete ${project.name}`}
+            aria-haspopup="dialog"
+            aria-expanded={!props.onDeleteProject ? popover === "delete" : undefined}
+            onClick={requestDelete}
+          >
+            <Icon name="trash" />
+          </button>
         </div>
         {popover === "icon" && (
           <ProjectIconPicker project={project} anchorRef={iconRef} onClose={() => setPopover(null)} />
@@ -269,6 +322,20 @@ function ProjectRow(props: {
             onOpenChat={(...args) => props.onOpenChat?.(...args)}
             onClose={() => setPopover(null)}
           />
+        )}
+        {popover === "delete" && (
+          <AnchoredPopover
+            anchorRef={deleteRef}
+            label={`Delete ${project.name}`}
+            className="bs-proj-delete-popover"
+            onClose={() => setPopover(null)}
+          >
+            <ProjectDeleteDialog
+              projectId={project.id}
+              onDone={() => setPopover(null)}
+              onCancel={() => setPopover(null)}
+            />
+          </AnchoredPopover>
         )}
       </div>
       <div className="bs-proj-channels" role="group" aria-label={`Channels of ${project.name}`}>
@@ -327,7 +394,56 @@ function ProjectRow(props: {
             />
           )}
         </div>
+        {bots.map((bot) => (
+          <ProjectBotGroup
+            key={bot.id}
+            project={project}
+            bot={bot}
+            openSessionId={bot.id === props.selectedBotId ? props.selectedSessionId : undefined}
+            onOpenChat={props.onOpenChat}
+          />
+        ))}
       </div>
     </div>
+  );
+}
+
+/**
+ * One Bot assigned to `project`, shown under the Project when it has at least one unfinished
+ * direct chat in `project`. Mirrors `Bot -> Project -> Session` in `BotRoster`.
+ */
+function ProjectBotGroup(props: {
+  project: WorldProject;
+  bot: WorldBot;
+  openSessionId?: SessionId;
+  onOpenChat?: OpenChat;
+}): ReactNode {
+  const world = useWorld();
+  const { bot, project } = props;
+  const { chats: allChats = [] } = useBotChats(bot.id, project.id);
+  const chats = allChats.filter((c) => c.finished_at_ms == null);
+  if (chats.length === 0) return null;
+  const { state } = world.getBotAggregateState(bot.id);
+  return (
+    <ChatSessionGroup
+      botId={bot.id}
+      projectId={project.id}
+      chats={chats}
+      openSessionId={props.openSessionId}
+      icon={
+        <span className="bs-sub-dot-slot" aria-hidden="true">
+          <StatusDot state={state} />
+        </span>
+      }
+      label={bot.name}
+      headerTitle={`${bot.name} in ${project.name}`}
+      groupLabel={`Chats with ${bot.name} in ${project.name}`}
+      newChatLabel={`New chat with ${bot.name} in ${project.name}`}
+      right={<ApprovalBadge bot_id={bot.id} project_id={project.id} />}
+      groupAttrs={{ "data-project-bot-group": bot.id }}
+      headerAttrs={{ "data-project-bot-id": bot.id }}
+      newChatAttrs={{ "data-new-chat-project-bot": `${project.id}:${bot.id}` }}
+      onSelectChat={(sessionId) => props.onOpenChat?.(bot.id, project.id, sessionId)}
+    />
   );
 }

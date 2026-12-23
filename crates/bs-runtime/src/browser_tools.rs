@@ -98,40 +98,41 @@ pub(crate) async fn handle_browser_tool(
     let browser = shared.browser.clone().ok_or_else(|| {
         fail("sandboxed browser is not initialized on this node (no secret store)")
     })?;
-    let caller = build_browser_caller(shared, principal).await?;
+    let ctx = build_browser_context(shared, principal).await?;
+    let caller = &ctx.caller;
 
     let result = match tool_name {
-        TOOL_BROWSER_OPEN => tool_open(shared, &browser, principal, &caller, arguments).await,
+        TOOL_BROWSER_OPEN => tool_open(shared, &browser, principal, caller, arguments).await,
         TOOL_BROWSER_NAVIGATE => {
-            tool_navigate(shared, &browser, principal, &caller, arguments).await
+            tool_navigate(shared, &browser, principal, caller, arguments).await
         }
-        TOOL_BROWSER_SNAPSHOT => tool_snapshot(&browser, &caller, arguments).await,
+        TOOL_BROWSER_SNAPSHOT => tool_snapshot(&browser, caller, arguments).await,
         TOOL_BROWSER_SCREENSHOT => {
-            tool_screenshot(shared, &browser, principal, &caller, arguments).await
+            tool_screenshot(shared, &browser, principal, caller, arguments).await
         }
-        TOOL_BROWSER_ACT => tool_act(&browser, &caller, arguments).await,
+        TOOL_BROWSER_ACT => tool_act(&browser, caller, arguments).await,
         TOOL_BROWSER_TABS => {
-            let tabs = browser.list_tabs(&caller).await.map_err(fail)?;
+            let tabs = browser.list_tabs(caller).await.map_err(fail)?;
             json_result(&json!({ "tabs": tabs }))
         }
-        TOOL_BROWSER_CLOSE_TAB => tool_close_tab(&browser, &caller, arguments).await,
+        TOOL_BROWSER_CLOSE_TAB => tool_close_tab(&browser, caller, arguments).await,
         TOOL_BROWSER_UPLOAD_FILE => {
-            tool_upload_file(shared, &browser, principal, &caller, arguments).await
+            tool_upload_file(shared, &browser, principal, &ctx, arguments).await
         }
-        TOOL_BROWSER_LIST_DOWNLOADS => tool_list_downloads(&browser, &caller, arguments).await,
+        TOOL_BROWSER_LIST_DOWNLOADS => tool_list_downloads(&browser, caller, arguments).await,
         TOOL_BROWSER_SAVE_DOWNLOAD => {
-            tool_save_download(shared, &browser, principal, &caller, arguments).await
+            tool_save_download(shared, &browser, principal, &ctx, arguments).await
         }
-        TOOL_BROWSER_LIST_CREDENTIALS => tool_list_credentials(&browser, &caller, arguments).await,
+        TOOL_BROWSER_LIST_CREDENTIALS => tool_list_credentials(&browser, caller, arguments).await,
         TOOL_BROWSER_FILL_CREDENTIAL => {
-            tool_fill_credential(shared, &browser, principal, &caller, arguments).await
+            tool_fill_credential(shared, &browser, principal, caller, arguments).await
         }
         TOOL_BROWSER_CREATE_AND_FILL_LOGIN => {
-            tool_create_and_fill_login(shared, &browser, principal, &caller, arguments).await
+            tool_create_and_fill_login(shared, &browser, principal, caller, arguments).await
         }
-        TOOL_BROWSER_CAPTURE_SESSION => tool_capture_session(&browser, &caller, arguments).await,
+        TOOL_BROWSER_CAPTURE_SESSION => tool_capture_session(&browser, caller, arguments).await,
         TOOL_BROWSER_REQUEST_TAKEOVER => {
-            tool_request_takeover(shared, &browser, principal, &caller, arguments).await
+            tool_request_takeover(shared, &browser, principal, caller, arguments).await
         }
         other => Err(fail(format!("unknown browser tool `{other}`"))),
     };
@@ -145,10 +146,63 @@ pub(crate) async fn handle_browser_tool(
     }
 }
 
-async fn build_browser_caller(
+struct BrowserToolContext {
+    caller: BrowserCaller,
+    /// Full Bot deny list (still includes `bot_swarm_home/browsers`) enforced on Bot-side file
+    /// exchange paths (`browser.upload_file` and `browser.save_download`).
+    bot_denied_paths: Vec<PathBuf>,
+}
+
+async fn load_expanded_user_denies(
+    shared: &RuntimeShared,
+) -> std::result::Result<Vec<PathBuf>, CallToolResult> {
+    let user_denies = shared
+        .db
+        .sandbox_policy()
+        .list_denies()
+        .await
+        .map_err(|e| fail(format!("browser blocked: could not load sandbox deny list ({e})")))?;
+    let user_home = shared.config.user_home.as_deref();
+    Ok(user_denies
+        .into_iter()
+        .filter_map(|rec| crate::sandbox_policy::expand_deny_path(&rec.path, user_home))
+        .collect())
+}
+
+fn browser_sandbox_denied_paths(shared: &RuntimeShared, user_denies: &[PathBuf]) -> Vec<PathBuf> {
+    let mut denied = bs_sandbox::SandboxSpec::default_browser_denied_paths(
+        shared.config.user_home.as_deref(),
+        &shared.config.bot_swarm_home,
+    );
+    denied.extend(user_denies.iter().cloned());
+    denied
+}
+
+fn bot_file_denied_paths(shared: &RuntimeShared, user_denies: &[PathBuf]) -> Vec<PathBuf> {
+    let bs_home = &shared.config.bot_swarm_home;
+    let mut denied = if let Some(home) = &shared.config.user_home {
+        bs_sandbox::SandboxSpec::default_denied_paths(home, bs_home)
+    } else {
+        // Always deny sensitive Bot Swarm home trees even if `user_home` is unset.
+        ["packages", "vault", "state.db", "bots", "browsers"]
+            .into_iter()
+            .map(|rel| bs_home.join(rel))
+            .collect()
+    };
+    denied.extend([
+        bs_home.join("state.db-wal"),
+        bs_home.join("state.db-shm"),
+        bs_home.join("node.json"),
+        bs_home.join("run"),
+    ]);
+    denied.extend(user_denies.iter().cloned());
+    denied
+}
+
+async fn build_browser_context(
     shared: &Arc<RuntimeShared>,
     principal: &McpSessionPrincipal,
-) -> std::result::Result<BrowserCaller, CallToolResult> {
+) -> std::result::Result<BrowserToolContext, CallToolResult> {
     let settings = crate::access::load_settings(&shared.db).await;
     let grants = crate::access::session_grants(
         &shared.db,
@@ -170,31 +224,20 @@ async fn build_browser_caller(
         }
     }
 
-    let mut denied_paths = Vec::new();
-    if let Some(home) = &shared.config.user_home {
-        denied_paths.extend(bs_sandbox::SandboxSpec::default_denied_paths(
-            home,
-            &shared.config.bot_swarm_home,
-        ));
-    } else {
-        // Always deny sensitive Bot Swarm home trees even if `user_home` is unset.
-        for rel in ["packages", "vault", "state.db", "bots", "browsers"] {
-            denied_paths.push(shared.config.bot_swarm_home.join(rel));
-        }
-    }
-    if let Ok(user_denies) = shared.db.sandbox_policy().list_denies().await {
-        for rec in user_denies {
-            denied_paths.push(PathBuf::from(rec.path));
-        }
-    }
+    let user_denies = load_expanded_user_denies(shared).await?;
+    let browser_denied_paths = browser_sandbox_denied_paths(shared, &user_denies);
+    let bot_denied_paths = bot_file_denied_paths(shared, &user_denies);
 
-    Ok(BrowserCaller {
-        session_id: principal.session_id.as_str().to_owned(),
-        bot_id: principal.bot_id.as_ref().map(|b| b.as_str().to_owned()),
-        project_id: principal.project_id.as_ref().map(|p| p.as_str().to_owned()),
-        denied_paths,
-        granted_local_endpoints,
-        egress_allowlist: settings.egress_allowlist,
+    Ok(BrowserToolContext {
+        caller: BrowserCaller {
+            session_id: principal.session_id.as_str().to_owned(),
+            bot_id: principal.bot_id.as_ref().map(|b| b.as_str().to_owned()),
+            project_id: principal.project_id.as_ref().map(|p| p.as_str().to_owned()),
+            denied_paths: browser_denied_paths,
+            granted_local_endpoints,
+            egress_allowlist: settings.egress_allowlist,
+        },
+        bot_denied_paths,
     })
 }
 
@@ -414,11 +457,19 @@ async fn tool_upload_file(
     shared: &Arc<RuntimeShared>,
     browser: &BrowserManager,
     principal: &McpSessionPrincipal,
-    caller: &BrowserCaller,
+    ctx: &BrowserToolContext,
     arguments: Value,
 ) -> std::result::Result<CallToolResult, CallToolResult> {
     let args: UploadArgs = parse_args(arguments)?;
-    let verified = resolve_verified_bot_path(shared, principal, caller, &args.path, false).await?;
+    let verified = resolve_verified_bot_path(
+        shared,
+        principal,
+        &ctx.bot_denied_paths,
+        &args.path,
+        false,
+    )
+    .await?;
+    let caller = &ctx.caller;
     let actor = caller.bot_id.as_deref().unwrap_or(&caller.session_id);
     match browser
         .upload_file(caller, &args.tab_id, &args.ref_id, &verified)
@@ -477,12 +528,19 @@ async fn tool_save_download(
     shared: &Arc<RuntimeShared>,
     browser: &BrowserManager,
     principal: &McpSessionPrincipal,
-    caller: &BrowserCaller,
+    ctx: &BrowserToolContext,
     arguments: Value,
 ) -> std::result::Result<CallToolResult, CallToolResult> {
     let args: SaveDownloadArgs = parse_args(arguments)?;
-    let verified =
-        resolve_verified_bot_path(shared, principal, caller, &args.dest_path, true).await?;
+    let verified = resolve_verified_bot_path(
+        shared,
+        principal,
+        &ctx.bot_denied_paths,
+        &args.dest_path,
+        true,
+    )
+    .await?;
+    let caller = &ctx.caller;
     let actor = caller.bot_id.as_deref().unwrap_or(&caller.session_id);
     match browser
         .save_download(caller, &args.tab_id, &args.download_name, &verified)
@@ -757,7 +815,7 @@ async fn tool_request_takeover(
 async fn resolve_verified_bot_path(
     shared: &Arc<RuntimeShared>,
     principal: &McpSessionPrincipal,
-    caller: &BrowserCaller,
+    bot_denied_paths: &[PathBuf],
     raw_path: &str,
     write: bool,
 ) -> std::result::Result<PathBuf, CallToolResult> {
@@ -825,7 +883,7 @@ async fn resolve_verified_bot_path(
 
     // Deny list always wins (case-insensitive comparison for macOS APFS safety).
     let canon_lower = canonical.to_string_lossy().to_ascii_lowercase();
-    for denied in &caller.denied_paths {
+    for denied in bot_denied_paths {
         let d = canonicalize_best_effort(denied);
         let d_lower = d.to_string_lossy().to_ascii_lowercase();
         if canonical == d

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { BrowserLiveOverlay } from "./components/browser/BrowserLiveOverlay.js";
 import { DrawerProvider } from "./drawer/DrawerProvider.js";
 import { getDefaultSkinClient, type SkinSdkClient } from "./ipc.js";
 import { SkinProvider } from "./sdk-context.js";
@@ -37,7 +38,10 @@ export function mountSkin(
   const root = createRoot(container);
   root.render(
     <SkinProvider client={client} store={store}>
-      <DrawerProvider>{skin}</DrawerProvider>
+      <DrawerProvider>
+        {skin}
+        <BrowserLiveOverlay />
+      </DrawerProvider>
     </SkinProvider>,
   );
   if (options.autoConnect !== false) void store.connect();

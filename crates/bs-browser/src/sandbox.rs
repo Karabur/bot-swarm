@@ -81,9 +81,28 @@ pub fn build_browser_sandbox_command(input: &BrowserSandboxInput) -> Result<Brow
     }
 }
 
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    if a == b || a.starts_with(b) || b.starts_with(a) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let a_lower = a.to_string_lossy().to_ascii_lowercase();
+        let b_lower = b.to_string_lossy().to_ascii_lowercase();
+        if a_lower == b_lower
+            || a_lower.starts_with(&format!("{b_lower}/"))
+            || b_lower.starts_with(&format!("{a_lower}/"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validates that no browser writable/readable root overlaps any denied path or exposes a broad
 /// host root such as `$HOME`, `/`, or `/tmp`.
 fn validate_paths_against_denies(input: &BrowserSandboxInput) -> Result<()> {
+    let active_dir = canonicalize_best_effort(&input.active_dir);
     let user_data_dir = canonicalize_best_effort(&input.user_data_dir);
     let tmp_dir = canonicalize_best_effort(&input.tmp_dir);
     let uploads_dir = canonicalize_best_effort(&input.uploads_dir);
@@ -96,11 +115,8 @@ fn validate_paths_against_denies(input: &BrowserSandboxInput) -> Result<()> {
         .map(|p| canonicalize_best_effort(p))
         .collect();
 
-    for path in [&user_data_dir, &tmp_dir, &downloads_dir, &uploads_dir] {
-        if let Some(d) = denied_canon
-            .iter()
-            .find(|d| *path == **d || path.starts_with(d) || d.starts_with(path))
-        {
+    for path in [&user_data_dir, &tmp_dir, &downloads_dir, &uploads_dir, &active_dir] {
+        if let Some(d) = denied_canon.iter().find(|d| paths_overlap(path, d)) {
             return Err(BrowserError::Sandbox(format!(
                 "browser sandbox path `{}` overlaps denied path `{}`",
                 path.display(),
@@ -132,7 +148,7 @@ fn validate_paths_against_denies(input: &BrowserSandboxInput) -> Result<()> {
     }
     if let Some(d) = denied_canon
         .iter()
-        .find(|d| runtime_root == **d || runtime_root.starts_with(d) || d.starts_with(&runtime_root))
+        .find(|d| paths_overlap(&runtime_root, d))
     {
         return Err(BrowserError::Sandbox(format!(
             "browser runtime root `{}` overlaps denied path `{}`",
@@ -335,7 +351,10 @@ pub fn generate_browser_seatbelt_profile(input: &BrowserSandboxInput) -> Result<
             h.join(".bot-swarm/browsers/profiles"),
         ] {
             let c = canonicalize_best_effort(&extra);
-            if !writable_roots.iter().any(|w| w.starts_with(&c)) && !runtime_root.starts_with(&c) {
+            if !writable_roots.iter().any(|w| w.starts_with(&c))
+                && !uploads_dir.starts_with(&c)
+                && !runtime_root.starts_with(&c)
+            {
                 denied_set.insert(c);
             }
         }
@@ -718,6 +737,78 @@ mod tests {
         let mut broad = sample_input(&tmp);
         broad.runtime.readable_root = PathBuf::from("/tmp");
         assert!(generate_linux_bwrap_args(&broad, &bridge).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn default_browser_denies_allow_managed_runtime_and_active_profile_while_user_deny_blocks() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().join("home");
+        let bs_home = home.join(".bot-swarm");
+        let browsers = bs_home.join("browsers");
+        let rt_dir = browsers.join("runtimes/chrome-headless-shell-159");
+        let active = browsers.join("active/prof_bot_main");
+        let sibling = browsers.join("active/prof_bot_other");
+        std::fs::create_dir_all(&rt_dir)?;
+        std::fs::create_dir_all(active.join("user-data"))?;
+        std::fs::create_dir_all(active.join("tmp"))?;
+        std::fs::create_dir_all(active.join("exchange/uploads"))?;
+        std::fs::create_dir_all(active.join("exchange/downloads"))?;
+        std::fs::create_dir_all(&sibling)?;
+        std::fs::write(active.join("policies.json"), b"{}")?;
+        let exe = rt_dir.join("chrome-headless-shell");
+        std::fs::write(&exe, b"bin")?;
+
+        let mut input = BrowserSandboxInput {
+            runtime: BrowserRuntime {
+                executable: exe,
+                readable_root: rt_dir,
+                source: "managed".to_owned(),
+                version: Some("159.0.0.0".to_owned()),
+                is_headless_shell: true,
+            },
+            active_dir: active.clone(),
+            user_data_dir: active.join("user-data"),
+            tmp_dir: active.join("tmp"),
+            uploads_dir: active.join("exchange/uploads"),
+            downloads_dir: active.join("exchange/downloads"),
+            proxy_port: 43210,
+            proxy_url: "http://127.0.0.1:43210".to_owned(),
+            proxy_uds_path: Some(active.join("proxy.sock")),
+            denied_paths: bs_sandbox::SandboxSpec::default_browser_denied_paths(
+                Some(&home),
+                &bs_home,
+            ),
+        };
+
+        let bridge = tmp.path().join("bot-swarm-daemon");
+        std::fs::write(&bridge, b"elf")?;
+        assert!(generate_linux_bwrap_args(&input, &bridge).is_ok());
+
+        #[cfg(target_os = "macos")]
+        {
+            let sbpl = generate_browser_seatbelt_profile(&input)?;
+            let canon_profiles = canonicalize_best_effort(&browsers.join("profiles"));
+            let canon_sibling = canonicalize_best_effort(&sibling);
+            let canon_vault = canonicalize_best_effort(&bs_home.join("vault"));
+            assert!(sbpl.contains(&canon_profiles.to_string_lossy().into_owned()));
+            assert!(sbpl.contains(&canon_sibling.to_string_lossy().into_owned()));
+            assert!(sbpl.contains(&canon_vault.to_string_lossy().into_owned()));
+        }
+
+        // Adding a conflicting user denial for `browsers/` must still fail closed.
+        input.denied_paths.push(browsers.clone());
+        let err = generate_linux_bwrap_args(&input, &bridge)
+            .expect_err("explicit user deny on browsers/ must block launch");
+        assert!(err.to_string().contains("overlaps denied path"), "{err}");
+
+        #[cfg(target_os = "macos")]
+        {
+            let err = generate_browser_seatbelt_profile(&input)
+                .expect_err("explicit user deny on browsers/ must block macOS launch");
+            assert!(err.to_string().contains("overlaps denied path"), "{err}");
+        }
+
         Ok(())
     }
 }

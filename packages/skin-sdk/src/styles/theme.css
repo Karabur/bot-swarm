@@ -52,6 +52,7 @@
   --bs-overlay: light-dark(rgb(43 41 39 / 0.3), rgb(8 7 6 / 0.58)); /* behind dialogs */
   --bs-scrim: rgb(0 0 0 / 0.78);                                       /* behind a full-size image */
   --bs-on-scrim: #eceff4;
+  --bs-browser-stage-bg: light-dark(#181a1f, #0d0f13);                 /* live browser canvas */
 
   /* ---------- 2. Scales ---------- */
 
@@ -100,6 +101,7 @@
   --bs-motion-duration: 120ms;
   --bs-motion: var(--bs-motion-duration) ease;   /* hover and state transitions */
   --bs-z-popover: 20;
+  --bs-z-floating: 30;
   --bs-z-modal: 1000;
 
   /* ---------- 3. Derived ---------- */

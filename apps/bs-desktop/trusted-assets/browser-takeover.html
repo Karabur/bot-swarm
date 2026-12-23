@@ -39,7 +39,8 @@
     button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
     button.danger { color: var(--danger); border-color: var(--danger); }
     .stage { flex: 1; display: flex; align-items: center; justify-content: center; overflow: auto; background: #111; position: relative; }
-    #viewport { display: block; max-width: 100%; max-height: 100%; cursor: default; outline: none; }
+    #viewport { display: block; max-width: 100%; max-height: 100%; cursor: default; outline: none; user-select: none; -webkit-user-drag: none; }
+    #viewport[hidden], [hidden] { display: none !important; }
     .empty { color: var(--muted); font-size: 14px; }
   </style>
 </head>
@@ -58,7 +59,7 @@
     <button id="btn-cancel" class="danger">Cancel</button>
   </div>
   <div class="stage">
-    <img id="viewport" tabindex="0" alt="Sandboxed browser live view" hidden />
+    <img id="viewport" tabindex="0" alt="Sandboxed browser live view" draggable="false" hidden />
     <div id="empty" class="empty">Connecting to sandboxed browser…</div>
   </div>
 
@@ -74,22 +75,45 @@
     let requestId = null;
     let frameWidth = 1280;
     let frameHeight = 800;
+    let lastMouseMoveAt = 0;
+
+    function applyFrame(f) {
+      // Never re-bind `requestId` from a stray frame when no takeover is active.
+      if (!f || !requestId || f.request_id !== requestId || !f.jpeg_b64) return;
+      frameWidth = f.width || 1280;
+      frameHeight = f.height || 800;
+      img.src = "data:image/jpeg;base64," + f.jpeg_b64;
+      img.hidden = false;
+      empty.hidden = true;
+      if (document.activeElement !== urlBar && f.url) urlBar.value = f.url;
+    }
+
+    function clearViewport(message) {
+      img.hidden = true;
+      img.removeAttribute("src");
+      empty.textContent = message;
+      empty.hidden = false;
+    }
 
     async function loadState() {
       try {
         const st = await invoke("browser_takeover_state");
         if (st.active) {
+          const switched = requestId !== st.active.request_id;
           requestId = st.active.request_id;
           urlBar.value = st.active.url || "";
           reasonEl.textContent = "Bot asked: \"" + st.active.reason + "\" — automation is paused while you have control.";
+          if (st.initial_frame) {
+            applyFrame(st.initial_frame);
+          } else if (switched) {
+            clearViewport("Connecting to sandboxed browser…");
+          }
         } else {
           requestId = null;
-          empty.textContent = "No active browser takeover.";
-          empty.hidden = false;
-          img.hidden = true;
+          clearViewport("No active browser takeover.");
         }
       } catch (err) {
-        empty.textContent = String(err);
+        clearViewport("Takeover error: " + String(err));
       }
     }
 
@@ -116,10 +140,14 @@
     }
 
     img.addEventListener("mousemove", (ev) => {
+      const now = performance.now();
+      if (now - lastMouseMoveAt < 30) return;
+      lastMouseMoveAt = now;
       const { x, y } = coords(ev);
       sendInput({ kind: "mouse_move", x, y });
     });
     img.addEventListener("mousedown", (ev) => {
+      ev.preventDefault();
       img.focus();
       const { x, y } = coords(ev);
       sendInput({ kind: "mouse_down", x, y, button: mouseButton(ev.button) });
@@ -166,38 +194,39 @@
 
     document.getElementById("btn-hand-back").addEventListener("click", async () => {
       if (!requestId) return;
+      const id = requestId;
+      requestId = null;
+      clearViewport("Handing control back to Bot…");
       await invoke("browser_takeover_finish", {
-        request_id: requestId,
+        request_id: id,
         cancelled: false,
         user_note: noteEl.value || null,
       });
       noteEl.value = "";
-      requestId = null;
     });
     document.getElementById("btn-cancel").addEventListener("click", async () => {
       if (!requestId) return;
+      const id = requestId;
+      requestId = null;
+      clearViewport("Takeover cancelled.");
       await invoke("browser_takeover_finish", {
-        request_id: requestId,
+        request_id: id,
         cancelled: true,
         user_note: null,
       });
-      requestId = null;
     });
 
-    listen?.("bs://browser-takeover-active", () => { loadState(); });
-    listen?.("bs://browser-takeover-frame", (ev) => {
-      const f = ev?.payload;
-      // Never re-bind `requestId` from a stray frame when no takeover is active.
-      if (!f || !requestId || f.request_id !== requestId) return;
-      frameWidth = f.width || 1280;
-      frameHeight = f.height || 800;
-      img.src = "data:image/jpeg;base64," + f.jpeg_b64;
-      img.hidden = false;
-      empty.hidden = true;
-      if (document.activeElement !== urlBar && f.url) urlBar.value = f.url;
-    });
-
-    loadState();
+    (async () => {
+      try {
+        if (listen) {
+          await listen("bs://browser-takeover-active", () => { loadState(); });
+          await listen("bs://browser-takeover-frame", (ev) => { applyFrame(ev?.payload); });
+        }
+      } catch (err) {
+        reasonEl.textContent = "Live view event listener failed: " + String(err);
+      }
+      await loadState();
+    })();
   </script>
 </body>
 </html>

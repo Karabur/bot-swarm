@@ -162,8 +162,30 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
     };
 
     // 1. Open tab and navigate to local login page through BrowserEgressProxy.
+    let mut live_state_rx = manager.subscribe_live_state();
+    let mut live_frames_rx = manager.subscribe_live_frames();
     let tab = manager.open_tab(&caller, Some(&login_url)).await?;
     assert_eq!(tab.profile_id, "prof_bot_bot_qa"); // default scope = bot!
+
+    // Opening a tab immediately announces live state and streams a JPEG render frame.
+    let live_state = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        live_state_rx.recv(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for initial live state"))??;
+    assert_eq!(live_state.tabs.len(), 1);
+    assert_eq!(live_state.tabs[0].tab_id, tab.tab_id);
+    assert_eq!(live_state.tabs[0].control, "bot");
+
+    let initial_live_frame = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        live_frames_rx.recv(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for initial live render frame"))??;
+    assert_eq!(initial_live_frame.tab_id, tab.tab_id);
+    assert!(!initial_live_frame.jpeg_b64.is_empty());
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
     // 1b. Adversarial navigation checks: internal `about:*` and `file://` must be blocked.
@@ -320,10 +342,40 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
         Err(BrowserError::PolicyDenied(_))
     ));
 
+    let mut frames_rx = manager.subscribe_takeover_frames();
     let _ = manager.start_takeover(&takeover_rec.request_id, "user").await?;
+
+    // Static page must immediately produce a valid JPEG takeover frame via both broadcast and
+    // `current_takeover_frame` without needing user/page activity first.
+    let first_frame = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        frames_rx.recv(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for initial takeover frame"))??;
+    assert_eq!(first_frame.request_id, takeover_rec.request_id);
+    assert!(!first_frame.jpeg_b64.is_empty());
+    assert!(first_frame.width > 0 && first_frame.height > 0);
+
+    let cached_frame = manager
+        .current_takeover_frame(&takeover_rec.request_id)
+        .await?;
+    assert_eq!(cached_frame.request_id, takeover_rec.request_id);
+    assert!(!cached_frame.jpeg_b64.is_empty());
+
     manager
         .send_takeover_input(&takeover_rec.request_id, TakeoverInput::Reload)
         .await?;
+    // Verify live CDP `Page.screencastFrame` delivery actually fires on page activity (not just
+    // the initial `capture_takeover_frame` fallback).
+    let live_frame = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        frames_rx.recv(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for live screencast frame after Reload"))??;
+    assert_eq!(live_frame.request_id, takeover_rec.request_id);
+    assert!(!live_frame.jpeg_b64.is_empty());
     let res = manager
         .finish_takeover(
             &takeover_rec.request_id,
@@ -336,8 +388,25 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
     let bot_res = rx.await?;
     assert_eq!(bot_res.user_note.as_deref(), Some("CAPTCHA solved"));
 
-    // 7. shutdown_all seals profile envelope with XChaCha20-Poly1305 and deletes active dir.
-    manager.shutdown_all().await;
+    // 6b. Proactive user Take Control + Release Control + Stop Browser via live API.
+    let manual = manager.take_control(&tab.tab_id, "user").await?;
+    assert_eq!(manual.control, "user");
+    assert!(matches!(
+        manager.act(&caller, &tab.tab_id, BrowserAction::Reload).await,
+        Err(BrowserError::PausedForUserTakeover { .. })
+    ));
+    manager
+        .send_tab_input(&tab.tab_id, TakeoverInput::Reload)
+        .await?;
+    let after_release = manager
+        .release_control(&tab.tab_id, false, None, "user")
+        .await?;
+    assert_eq!(after_release.tabs.len(), 1);
+    assert_eq!(after_release.tabs[0].control, "bot");
+
+    // 7. stop_browser seals profile envelope with XChaCha20-Poly1305, deletes active dir, and empties live state.
+    let after_stop = manager.stop_browser(Some(&tab.profile_id)).await?;
+    assert!(after_stop.tabs.is_empty());
     let sealed_path = browsers_root
         .join("profiles")
         .join(&tab.profile_id)

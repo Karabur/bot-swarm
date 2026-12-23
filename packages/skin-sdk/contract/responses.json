@@ -177,6 +177,69 @@
         }
       ]
     },
+    "browser_live_release_control": {
+      "active_tab_id": "tab_1",
+      "tabs": [
+        {
+          "bot_id": "bot_main",
+          "control": "bot",
+          "profile_id": "prof_bot_bot_main",
+          "project_id": "proj_a",
+          "session_id": "sess_1",
+          "tab_id": "tab_1",
+          "takeover_reason": null,
+          "takeover_request_id": null,
+          "takeover_status": null,
+          "title": "Acme Login",
+          "url": "https://staging.acme.com/login"
+        }
+      ]
+    },
+    "browser_live_state": {
+      "active_tab_id": "tab_1",
+      "initial_frame": {
+        "control": "bot",
+        "height": 800,
+        "jpeg_b64": "/9j/4AAQSkZJRg==",
+        "profile_id": "prof_bot_bot_main",
+        "tab_id": "tab_1",
+        "title": "Acme Login",
+        "url": "https://staging.acme.com/login",
+        "width": 1280
+      },
+      "tabs": [
+        {
+          "bot_id": "bot_main",
+          "control": "bot",
+          "profile_id": "prof_bot_bot_main",
+          "project_id": "proj_a",
+          "session_id": "sess_1",
+          "tab_id": "tab_1",
+          "takeover_reason": null,
+          "takeover_request_id": null,
+          "takeover_status": null,
+          "title": "Acme Login",
+          "url": "https://staging.acme.com/login"
+        }
+      ]
+    },
+    "browser_live_stop": {
+      "active_tab_id": null,
+      "tabs": []
+    },
+    "browser_live_take_control": {
+      "bot_id": "bot_main",
+      "control": "user",
+      "profile_id": "prof_bot_bot_main",
+      "project_id": "proj_a",
+      "session_id": "sess_1",
+      "tab_id": "tab_1",
+      "takeover_reason": null,
+      "takeover_request_id": null,
+      "takeover_status": null,
+      "title": "Acme Login",
+      "url": "https://staging.acme.com/login"
+    },
     "browser_takeover_cancel": {
       "current_url": "https://staging.acme.com/login",
       "request_id": "bto_1",
@@ -519,6 +582,13 @@
       "project_id": "proj_contract",
       "project_toml_path": "/tmp/proj/project.toml",
       "sha256": "0123456789abcdef0123456789abcdef"
+    },
+    "project_delete": {
+      "cancelled_sessions": 1,
+      "deleted_sessions": 2,
+      "name": "Contract",
+      "project_id": "proj_contract",
+      "workspace_removed": true
     },
     "project_detach_bot": {
       "pending_config_trust": false,

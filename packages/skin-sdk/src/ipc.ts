@@ -2,6 +2,12 @@ import type {
   AccessRequestView,
   ApprovalsState,
   BotId,
+  BrowserLiveExpandEvent,
+  BrowserLiveFrame,
+  BrowserLiveSnapshot,
+  BrowserLiveState,
+  BrowserLiveTab,
+  BrowserTakeoverInput,
   BrowserTakeoverView,
   ConfigTrustDecision,
   ConfigTrustResolution,
@@ -360,6 +366,15 @@ export interface ProjectSaveResult extends ConfigSaveResult {
   project_toml_path: string;
 }
 
+/** Result of `project_delete`. */
+export interface ProjectDeleteResult {
+  project_id: ProjectId;
+  name: string;
+  cancelled_sessions: number;
+  deleted_sessions: number;
+  workspace_removed: boolean;
+}
+
 /** Result of `project_read_manifest` (`null` when the host does not know the Project). */
 export interface ProjectManifestView {
   project_id: ProjectId;
@@ -602,6 +617,14 @@ export class SkinSdkClient {
    */
   project_detach_bot(args: { project_id: ProjectId; bot_id: BotId }): Promise<ProjectSaveResult> {
     return this.transport.invoke<ProjectSaveResult>("project_detach_bot", args);
+  }
+
+  /**
+   * Deletes a Project and its Bot Swarm state (chats, tasks, recent files). Global Bots and
+   * user repositories / mounted local folders on disk are never deleted.
+   */
+  project_delete(args: { project_id: ProjectId }): Promise<ProjectDeleteResult> {
+    return this.transport.invoke<ProjectDeleteResult>("project_delete", args);
   }
 
   /** Lists all connected resources (mounts) of a Project for the in-app file navigator. */
@@ -903,7 +926,7 @@ export class SkinSdkClient {
     return this.transport.invoke<BrowserTakeoverView[]>("browser_takeovers_pending");
   }
 
-  /** Opens Core's trusted takeover window for `request_id` (user-initiated). */
+  /** Opens the in-window browser popup in control mode for `request_id` (user-initiated). */
   browser_takeover_open(args: { request_id: string }): Promise<BrowserTakeoverView> {
     return this.transport.invoke<BrowserTakeoverView>("browser_takeover_open", args);
   }
@@ -911,6 +934,50 @@ export class SkinSdkClient {
   /** Cancels a pending or active browser takeover and resumes the Bot without changes. */
   browser_takeover_cancel(args: { request_id: string }): Promise<TakeoverResolution> {
     return this.transport.invoke<TakeoverResolution>("browser_takeover_cancel", args);
+  }
+
+  /** Current live sandboxed browser tabs and initial JPEG render frame. */
+  browser_live_state(): Promise<BrowserLiveSnapshot> {
+    return this.transport.invoke<BrowserLiveSnapshot>("browser_live_state");
+  }
+
+  /** Gives the user interactive control of `tab_id` (pausing Bot automation). */
+  browser_live_take_control(args: { tab_id: string }): Promise<BrowserLiveTab> {
+    return this.transport.invoke<BrowserLiveTab>("browser_live_take_control", args);
+  }
+
+  /** Hands control of `tab_id` back to the Bot. */
+  browser_live_release_control(args: {
+    tab_id: string;
+    cancelled?: boolean | null;
+    user_note?: string | null;
+  }): Promise<BrowserLiveState> {
+    return this.transport.invoke<BrowserLiveState>("browser_live_release_control", args);
+  }
+
+  /** Forwards one interactive input event to a user-controlled browser tab. */
+  browser_live_input(args: { tab_id: string; input: BrowserTakeoverInput }): Promise<void> {
+    return this.transport.invoke<void>("browser_live_input", args);
+  }
+
+  /** Stops the running browser profile (or all running browsers when `profile_id` is omitted). */
+  browser_live_stop(args?: { profile_id?: string | null }): Promise<BrowserLiveState> {
+    return this.transport.invoke<BrowserLiveState>("browser_live_stop", { ...(args ?? {}) });
+  }
+
+  /** Fires whenever live sandboxed browser tabs open, navigate, change control, or stop. */
+  onBrowserLiveState(cb: (state: BrowserLiveState) => void): Promise<() => void> {
+    return this.transport.listen<BrowserLiveState>("bs://browser-live-state", cb);
+  }
+
+  /** Fires with each live JPEG render frame of a running sandboxed browser tab. */
+  onBrowserLiveFrame(cb: (frame: BrowserLiveFrame) => void): Promise<() => void> {
+    return this.transport.listen<BrowserLiveFrame>("bs://browser-live-frame", cb);
+  }
+
+  /** Fires when Core asks the main window to expand its in-window browser popup. */
+  onBrowserLiveExpand(cb: (ev: BrowserLiveExpandEvent) => void): Promise<() => void> {
+    return this.transport.listen<BrowserLiveExpandEvent>("bs://browser-live-expand", cb);
   }
 
   onWorldDelta(cb: (delta: WorldDelta) => void): Promise<() => void> {

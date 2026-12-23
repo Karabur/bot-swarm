@@ -67,7 +67,7 @@ describe("<BotRoster>", () => {
     expect(onSelectChat).not.toHaveBeenCalled();
   });
 
-  it("lists each Bot's chats in all Projects with the Project's icon, and marks the open chat", async () => {
+  it("groups each Bot's active chats by Project or No Project with icons, and marks the open chat", async () => {
     const sdk = sdkWithTwoProjects();
     sdk.transport.onInvoke("chat_list", (args) =>
       args?.bot_id === "bot_writer"
@@ -87,25 +87,95 @@ describe("<BotRoster>", () => {
     expect(callsOf(sdk, "chat_list")).toContainEqual({ bot_id: "bot_writer", all_projects: true });
     expect(titles(view.container, "bot_writer")).toEqual(["Chat 1", "Chat 2", "Loose chat"]);
 
-    // Each chat row starts with the icon of its Project: the Lucide icon, else the initial.
-    const icon = (id: string) => need(view.container, `[data-chat-session-id="${id}"] .bs-proj-glyph`);
-    await waitFor(() => expect(icon("sess_1").getAttribute("data-project-icon")).toBe("rocket"));
-    expect(icon("sess_1").querySelector("svg")).not.toBeNull();
-    expect(icon("sess_2").textContent).toBe("A");
-    expect(icon("sess_3").getAttribute("data-project-icon")).toBe("");
+    // Active chats are grouped under their Project (or "No Project" when unlinked), newest first.
+    const groups = Array.from(
+      view.container.querySelectorAll('[data-bot-group="bot_writer"] [data-bot-project-id]'),
+    );
+    expect(groups.map((el) => el.getAttribute("data-bot-project-id"))).toEqual([
+      "proj_beta",
+      "proj_acme",
+      "",
+    ]);
+    expect(groups.map((el) => el.querySelector(".bs-sub-title")?.textContent)).toEqual([
+      "Beta Launch",
+      "Acme Billing",
+      "No Project",
+    ]);
+
+    // Each Project subgroup header shows its Project icon, or the folder icon for "No Project".
+    const groupIcon = (projectId: string) =>
+      need(view.container, `[data-bot-group="bot_writer"] [data-bot-project-id="${projectId}"] .bs-proj-glyph`);
+    await waitFor(() => expect(groupIcon("proj_beta").getAttribute("data-project-icon")).toBe("rocket"));
+    expect(groupIcon("proj_beta").querySelector("svg")).not.toBeNull();
+    expect(groupIcon("proj_acme").textContent).toBe("A");
+    expect(groupIcon("").getAttribute("data-project-icon")).toBe("none");
+
+    // Each session sits inside its own Project / No Project subgroup.
+    expect(
+      need(view.container, '[data-bot-project-group="proj_beta"] [data-chat-session-id="sess_1"]'),
+    ).toBeTruthy();
+    expect(
+      need(view.container, '[data-bot-project-group="proj_acme"] [data-chat-session-id="sess_2"]'),
+    ).toBeTruthy();
+    expect(
+      need(view.container, '[data-bot-project-group=""] [data-chat-session-id="sess_3"]'),
+    ).toBeTruthy();
 
     const selected = (sel: string) => need(view.container, sel).getAttribute("data-selected");
     expect(selected('[data-chat-session-id="sess_2"]')).toBe("true");
     expect(selected('[data-chat-session-id="sess_1"]')).toBe("false");
     expect(selected('[data-bot-id="bot_writer"]')).toBe("false");
 
-    // A chat row opens that chat in its Project; the Bot row opens the most recent chat.
+    // A chat row opens that chat; a Project subgroup row opens its newest chat; the Bot row opens the newest overall.
     fireEvent.click(need(view.container, '[data-chat-session-id="sess_2"]'));
     expect(onSelectChat).toHaveBeenLastCalledWith("bot_writer", "sess_2", "proj_acme");
     fireEvent.click(need(view.container, '[data-chat-session-id="sess_3"]'));
     expect(onSelectChat).toHaveBeenLastCalledWith("bot_writer", "sess_3", null);
+    fireEvent.click(need(view.container, '[data-bot-project-id="proj_acme"]'));
+    expect(onSelectChat).toHaveBeenLastCalledWith("bot_writer", "sess_2", "proj_acme");
+    fireEvent.click(need(view.container, '[data-bot-project-id=""]'));
+    expect(onSelectChat).toHaveBeenLastCalledWith("bot_writer", "sess_3", null);
     fireEvent.click(need(view.container, '[data-bot-id="bot_writer"]'));
     expect(onSelectChat).toHaveBeenLastCalledWith("bot_writer", "sess_1", "proj_beta");
+  });
+
+  it("starts a new chat directly from a Bot's Project or No Project subgroup button", async () => {
+    const sdk = sdkWithTwoProjects();
+    let list: ChatListItem[] = [chat(1, "proj_beta"), { ...chat(2, null), title: "Loose chat" }];
+    sdk.transport.onInvoke("chat_list", (args) => (args?.bot_id === "bot_writer" ? list : []));
+    let seq = 10;
+    sdk.transport.onInvoke("chat_command_run", (args) => {
+      const id = `sess_${++seq}`;
+      const pid = (args?.project_id as string | null) ?? null;
+      list = [{ ...chat(seq, pid), session_id: id, title: "New chat" }, ...list];
+      return { kind: "new_session", session_id: id, reused: false };
+    });
+    const onSelectChat = vi.fn();
+    const view = renderWithSdk(<BotRoster onSelectChat={onSelectChat} />, sdk);
+    await waitFor(() => expect(chatRows(view.container, "bot_writer")).toHaveLength(2));
+
+    // Direct new chat in Beta Launch (no picker dialog needed).
+    fireEvent.click(view.getByRole("button", { name: "New chat with Writer in Beta Launch" }));
+    await waitFor(() => expect(onSelectChat).toHaveBeenCalledWith("bot_writer", "sess_11", "proj_beta"));
+    expect(view.queryByRole("dialog")).toBeNull();
+    expect(callsOf(sdk, "chat_command_run").at(-1)).toEqual({
+      name: "new",
+      args: "",
+      bot_id: "bot_writer",
+      project_id: "proj_beta",
+      session_id: null,
+    });
+
+    // Direct new chat in No Project (project_id: null).
+    fireEvent.click(view.getByRole("button", { name: "New chat with Writer without a Project" }));
+    await waitFor(() => expect(onSelectChat).toHaveBeenCalledWith("bot_writer", "sess_12", null));
+    expect(callsOf(sdk, "chat_command_run").at(-1)).toEqual({
+      name: "new",
+      args: "",
+      bot_id: "bot_writer",
+      project_id: null,
+      session_id: null,
+    });
   });
 
   it("asks only for the focused Project's chats in focus mode", async () => {

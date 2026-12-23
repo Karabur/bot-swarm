@@ -427,6 +427,75 @@ impl WorldHub {
         });
     }
 
+    /// Removes a [`WorldProject`], its sessions (and their subagents), any Project-scoped Bots,
+    /// and its Bot attachments from the live World Graph, broadcasting `EntityRemoved` / updated
+    /// Bot `EntityUpserted` deltas. Returns `true` if the Project existed in the graph.
+    pub fn remove_project(&self, project_id: &ProjectId) -> bool {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let existed = guard.projects.remove(project_id).is_some();
+        guard.attachments.remove(project_id);
+
+        // Remove all sessions belonging to this Project (and their child subagents).
+        let session_ids: Vec<SessionId> = guard
+            .sessions
+            .values()
+            .filter(|s| s.project_id.as_ref() == Some(project_id))
+            .map(|s| s.id.clone())
+            .collect();
+        for sid in session_ids {
+            self.remove_session_locked(&mut guard, &sid);
+        }
+
+        // Remove any Project-scoped Bots owned exclusively by this Project.
+        let scoped_bot_keys: Vec<ScopeKey> = guard
+            .bots
+            .keys()
+            .filter(|(scope, _)| scope.as_ref() == Some(project_id))
+            .cloned()
+            .collect();
+        for key in scoped_bot_keys {
+            if let Some(removed_bot) = guard.bots.remove(&key) {
+                let _ = self.deltas_tx.send(WorldDelta::EntityRemoved {
+                    entity_kind: WorldEntityKind::Bot,
+                    id: removed_bot.id.as_str().to_owned(),
+                });
+            }
+        }
+
+        // Refresh `project_ids` on remaining local Bots (e.g. global Bots that were attached).
+        let local_keys: Vec<ScopeKey> = guard
+            .bots
+            .iter()
+            .filter(|(_, b)| b.node_id == self.local_node_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in local_keys {
+            let Some(bot) = guard.bots.get(&key) else {
+                continue;
+            };
+            let project_ids = guard.project_ids_for(bot);
+            if let Some(bot) = guard.bots.get_mut(&key) {
+                if bot.project_ids != project_ids {
+                    bot.project_ids = project_ids;
+                    let _ = self.deltas_tx.send(WorldDelta::EntityUpserted {
+                        entity: WorldEntity::Bot(bot.clone()),
+                    });
+                }
+            }
+        }
+
+        if existed {
+            let _ = self.deltas_tx.send(WorldDelta::EntityRemoved {
+                entity_kind: WorldEntityKind::Project,
+                id: project_id.as_str().to_owned(),
+            });
+        }
+        existed
+    }
+
     /// Inserts or updates a [`WorldBot`] and broadcasts `EntityUpserted`.
     ///
     /// For a Bot of this node, `project_ids` is set from the attached Projects (see
@@ -1750,5 +1819,109 @@ mod tests {
         }
         let total = hub.session(&id).and_then(|s| s.token_usage);
         assert_eq!(total.map(|u| u.input_tokens), Some(8 * 200));
+    }
+
+    #[test]
+    fn remove_project_clears_project_sessions_scoped_bots_and_global_attachments() {
+        let hub = WorldHub::with_local_node_id(NodeId::new("node_local"));
+        let proj_a = ProjectId::new("proj_a");
+        let proj_b = ProjectId::new("proj_b");
+        let global_bot = BotId::new("bot_global");
+        let scoped_bot = BotId::new("bot_scoped");
+
+        hub.upsert_project(WorldProject {
+            id: proj_a.clone(),
+            name: "Alpha".to_owned(),
+            node_id: NodeId::new("node_local"),
+            anchor_path: None,
+            pending_config_trust: false,
+            icon: None,
+        });
+        hub.upsert_project(WorldProject {
+            id: proj_b.clone(),
+            name: "Beta".to_owned(),
+            node_id: NodeId::new("node_local"),
+            anchor_path: None,
+            pending_config_trust: false,
+            icon: None,
+        });
+        hub.set_project_bots(&proj_a, std::slice::from_ref(&global_bot));
+        hub.set_project_bots(&proj_b, std::slice::from_ref(&global_bot));
+        hub.upsert_bot(WorldBot {
+            id: global_bot.clone(),
+            node_id: NodeId::new("node_local"),
+            project_id: None,
+            name: "Global".to_owned(),
+            role: None,
+            state: BotState::Idle,
+            activity: ActivityKind::Idle,
+            paused: false,
+            project_ids: Vec::new(),
+            coordinator: false,
+        });
+        hub.upsert_bot(WorldBot {
+            id: scoped_bot.clone(),
+            node_id: NodeId::new("node_local"),
+            project_id: Some(proj_a.clone()),
+            name: "Scoped".to_owned(),
+            role: None,
+            state: BotState::Idle,
+            activity: ActivityKind::Idle,
+            paused: false,
+            project_ids: Vec::new(),
+            coordinator: false,
+        });
+        let sess_a = SessionId::new_ulid();
+        let sess_b = SessionId::new_ulid();
+        hub.upsert_session(test_session(
+            sess_a.clone(),
+            Some(proj_a.clone()),
+            Some(global_bot.clone()),
+            SessionState::Acting,
+            ActivityKind::Editing,
+            10,
+        ));
+        hub.upsert_session(test_session(
+            sess_b.clone(),
+            Some(proj_b.clone()),
+            Some(global_bot.clone()),
+            SessionState::Completed,
+            ActivityKind::Idle,
+            20,
+        ));
+
+        let mut rx = hub.subscribe();
+        assert!(hub.remove_project(&proj_a));
+        assert!(!hub.remove_project(&proj_a));
+
+        let snap = hub.snapshot();
+        assert_eq!(snap.projects.len(), 1);
+        assert_eq!(snap.projects[0].id, proj_b);
+        assert_eq!(snap.sessions.len(), 1);
+        assert_eq!(snap.sessions[0].id, sess_b);
+        assert_eq!(snap.bots.len(), 1);
+        assert_eq!(snap.bots[0].id, global_bot);
+        assert_eq!(snap.bots[0].project_ids, vec![proj_b]);
+        assert_eq!(snap.bots[0].state, BotState::Idle);
+
+        let mut deltas = Vec::new();
+        while let Ok(delta) = rx.try_recv() {
+            deltas.push(delta);
+        }
+        assert!(deltas.iter().any(|d| matches!(
+            d,
+            WorldDelta::EntityRemoved { entity_kind: WorldEntityKind::Session, id }
+                if id == sess_a.as_str()
+        )));
+        assert!(deltas.iter().any(|d| matches!(
+            d,
+            WorldDelta::EntityRemoved { entity_kind: WorldEntityKind::Bot, id }
+                if id == scoped_bot.as_str()
+        )));
+        assert!(deltas.iter().any(|d| matches!(
+            d,
+            WorldDelta::EntityRemoved { entity_kind: WorldEntityKind::Project, id }
+                if id == proj_a.as_str()
+        )));
     }
 }

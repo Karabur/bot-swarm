@@ -2,9 +2,10 @@
 import { act, fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { chatStartOptions } from "../src/components/projects/ChatStartPicker.js";
+import { ProjectDeleteDialog } from "../src/components/projects/ProjectDeleteDialog.js";
 import { NoProjectDetails, ProjectDetails } from "../src/components/projects/ProjectDetails.js";
 import { ProjectList } from "../src/components/projects/ProjectList.js";
-import type { ProjectManifestView, ProjectSaveResult } from "../src/ipc.js";
+import type { ProjectDeleteResult, ProjectManifestView, ProjectSaveResult } from "../src/ipc.js";
 import { callsOf, createTestSdk, hostResult, need, renderWithSdk, type TestSdk } from "./harness.js";
 import { twoProjectSnapshot } from "./projects-fixture.js";
 
@@ -188,6 +189,128 @@ describe("<ProjectList>", () => {
     await waitFor(() => expect(container.textContent).toContain("disk is full"));
     expect(container.querySelector(NAME_FIELD)).not.toBeNull();
   });
+
+  it("shows assigned Bots with unfinished sessions under each Project, with direct new-chat and finish controls", async () => {
+    const sdk = sdkWithTwoProjects();
+    let acmeMainChats = [
+      {
+        session_id: "sess_m1",
+        project_id: "proj_acme",
+        title: "Billing bug",
+        created_at_ms: 20,
+        updated_at_ms: 20,
+      },
+      {
+        session_id: "sess_m2",
+        project_id: "proj_acme",
+        title: "Tax cleanup",
+        created_at_ms: 10,
+        updated_at_ms: 10,
+      },
+    ];
+    let betaWriterChats = [
+      {
+        session_id: "sess_w1",
+        project_id: "proj_beta",
+        title: "Launch copy",
+        created_at_ms: 30,
+        updated_at_ms: 30,
+      },
+    ];
+    sdk.transport.onInvoke("chat_list", (args) => {
+      if (args?.bot_id === "bot_main" && args?.project_id === "proj_acme") return acmeMainChats;
+      // Reviewer has only a finished session in Acme: should not appear under Acme.
+      if (args?.bot_id === "bot_reviewer" && args?.project_id === "proj_acme") {
+        return [
+          {
+            session_id: "sess_r_done",
+            project_id: "proj_acme",
+            title: "Old audit",
+            created_at_ms: 5,
+            updated_at_ms: 5,
+            finished_at_ms: 9,
+          },
+        ];
+      }
+      if (args?.bot_id === "bot_writer" && args?.project_id === "proj_beta") return betaWriterChats;
+      return [];
+    });
+    sdk.transport.onInvoke("chat_command_run", (args) => {
+      const created = {
+        session_id: "sess_m3",
+        project_id: String(args?.project_id),
+        title: "New chat",
+        created_at_ms: 40,
+        updated_at_ms: 40,
+      };
+      acmeMainChats = [created, ...acmeMainChats];
+      return { kind: "new_session", session_id: "sess_m3", reused: false };
+    });
+    sdk.transport.onInvoke("chat_finish", (args) => {
+      betaWriterChats = betaWriterChats.map((c) =>
+        c.session_id === args?.session_id ? { ...c, finished_at_ms: 99 } : c,
+      );
+      return null;
+    });
+
+    const onOpenChat = vi.fn();
+    const view = renderWithSdk(
+      <ProjectList
+        selectedBotId="bot_main"
+        selectedSessionId="sess_m2"
+        onOpenChat={onOpenChat}
+      />,
+      sdk,
+    );
+
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('[data-project-group="proj_acme"] [data-project-bot-id="bot_main"]'),
+      ).not.toBeNull(),
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('[data-project-group="proj_beta"] [data-project-bot-id="bot_writer"]'),
+      ).not.toBeNull(),
+    );
+
+    // Reviewer has only a finished session, so it is hidden under Acme Billing.
+    expect(
+      view.container.querySelector('[data-project-group="proj_acme"] [data-project-bot-id="bot_reviewer"]'),
+    ).toBeNull();
+
+    // Open session row is highlighted; clicking a session or Bot row opens the right chat.
+    expect(
+      need(view.container, '[data-project-group="proj_acme"] [data-chat-session-id="sess_m2"]').getAttribute(
+        "data-selected",
+      ),
+    ).toBe("true");
+    fireEvent.click(need(view.container, '[data-project-group="proj_acme"] [data-chat-session-id="sess_m1"]'));
+    expect(onOpenChat).toHaveBeenLastCalledWith("bot_main", "proj_acme", "sess_m1");
+    fireEvent.click(need(view.container, '[data-project-group="proj_acme"] [data-project-bot-id="bot_main"]'));
+    expect(onOpenChat).toHaveBeenLastCalledWith("bot_main", "proj_acme", "sess_m1");
+
+    // Clicking the Bot item's "new chat" button directly starts a new chat in that Project.
+    fireEvent.click(view.getByRole("button", { name: "New chat with Main in Acme Billing" }));
+    await waitFor(() => expect(onOpenChat).toHaveBeenCalledWith("bot_main", "proj_acme", "sess_m3"));
+    expect(callsOf(sdk, "chat_command_run")).toEqual([
+      { name: "new", args: "", bot_id: "bot_main", project_id: "proj_acme", session_id: null },
+    ]);
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('[data-project-group="proj_acme"] [data-chat-session-id="sess_m3"]'),
+      ).not.toBeNull(),
+    );
+
+    // Finishing the last unfinished session hides the Bot under the Project.
+    fireEvent.click(need(view.container, '[data-project-group="proj_beta"] [data-finish-chat="sess_w1"]'));
+    expect(callsOf(sdk, "chat_finish")).toEqual([{ session_id: "sess_w1" }]);
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('[data-project-group="proj_beta"] [data-project-bot-id="bot_writer"]'),
+      ).toBeNull(),
+    );
+  });
 });
 
 describe("<ChatStartPicker>", () => {
@@ -341,5 +464,103 @@ describe("<NoProjectDetails>", () => {
       ),
     );
     expect(need(view.container, ".bs-proj-context-kind").textContent).toBe("Default folder");
+  });
+});
+
+describe("<ProjectDeleteDialog> and Project deletion triggers", () => {
+  it("delegates delete clicks in ProjectList and ProjectDetails to onDeleteProject", () => {
+    const sdk = sdkWithTwoProjects();
+    const onDeleteProject = vi.fn();
+    const listView = renderWithSdk(<ProjectList onDeleteProject={onDeleteProject} />, sdk);
+    fireEvent.click(need(listView.container, '[data-delete-project="proj_beta"]'));
+    expect(onDeleteProject).toHaveBeenCalledWith("proj_beta");
+
+    sdk.transport.onInvoke("project_read_manifest", () => ({
+      ...hostResult<ProjectManifestView>("project_read_manifest"),
+      manifest: { project_id: "proj_acme", name: "Acme Billing", context: [] },
+    }));
+    const detailsView = renderWithSdk(
+      <ProjectDetails projectId="proj_acme" onDeleteProject={onDeleteProject} />,
+      sdk,
+    );
+    fireEvent.click(need(detailsView.container, '[data-action="delete-project"]'));
+    expect(onDeleteProject).toHaveBeenLastCalledWith("proj_acme");
+  });
+
+  it("opens a confirmation popover in ProjectList when onDeleteProject is omitted", async () => {
+    const sdk = sdkWithTwoProjects();
+    sdk.transport.onInvoke("project_read_manifest", () => null);
+    sdk.transport.onInvoke("project_delete", () => ({
+      ...hostResult<ProjectDeleteResult>("project_delete"),
+      project_id: "proj_beta",
+      name: "Beta Launch",
+    }));
+    const view = renderWithSdk(<ProjectList />, sdk);
+    fireEvent.click(need(view.container, '[data-delete-project="proj_beta"]'));
+    const dialog = view.getByRole("dialog", { name: "Delete Beta Launch" });
+    expect(dialog.textContent).toContain("Beta Launch");
+
+    fireEvent.click(need(dialog, '[data-action="confirm-delete-project"]'));
+    await waitFor(() =>
+      expect(callsOf(sdk, "project_delete")).toEqual([{ project_id: "proj_beta" }]),
+    );
+    await waitFor(() => expect(view.queryByRole("dialog")).toBeNull());
+  });
+
+  it("shows active session warning, repo safety notice, and calls project_delete on confirm", async () => {
+    const sdk = sdkWithTwoProjects();
+    sdk.transport.onInvoke("project_read_manifest", () => ({
+      ...hostResult<ProjectManifestView>("project_read_manifest"),
+      project_id: "proj_acme",
+      repo_path: "/Users/dev/acme",
+      manifest: { project_id: "proj_acme", name: "Acme Billing", context: [] },
+    }));
+    const deleteResult: ProjectDeleteResult = {
+      ...hostResult<ProjectDeleteResult>("project_delete"),
+      project_id: "proj_acme",
+      name: "Acme Billing",
+      workspace_removed: false,
+    };
+    sdk.transport.onInvoke("project_delete", () => deleteResult);
+
+    const onDeleted = vi.fn();
+    const onDone = vi.fn();
+    const onCancel = vi.fn();
+    const view = renderWithSdk(
+      <ProjectDeleteDialog
+        projectId="proj_acme"
+        onDeleted={onDeleted}
+        onDone={onDone}
+        onCancel={onCancel}
+      />,
+      sdk,
+    );
+
+    expect(need(view.container, '[data-testid="delete-active-warning"]').textContent).toContain(
+      "active session",
+    );
+    await waitFor(() => expect(view.container.textContent).toContain("/Users/dev/acme"));
+
+    fireEvent.click(need(view.container, '[data-action="cancel-delete-project"]'));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(callsOf(sdk, "project_delete")).toEqual([]);
+
+    fireEvent.click(need(view.container, '[data-action="confirm-delete-project"]'));
+    await waitFor(() => expect(onDeleted).toHaveBeenCalledWith(deleteResult));
+    expect(onDone).toHaveBeenCalledTimes(1);
+    expect(callsOf(sdk, "project_delete")).toEqual([{ project_id: "proj_acme" }]);
+  });
+
+  it("shows an error and stays open when project_delete fails", async () => {
+    const sdk = sdkWithTwoProjects();
+    sdk.transport.onInvoke("project_read_manifest", () => null);
+    sdk.transport.onInvoke("project_delete", () => {
+      throw new Error("permission denied");
+    });
+    const onDone = vi.fn();
+    const view = renderWithSdk(<ProjectDeleteDialog projectId="proj_beta" onDone={onDone} />, sdk);
+    fireEvent.click(need(view.container, '[data-action="confirm-delete-project"]'));
+    await waitFor(() => expect(view.container.textContent).toContain("permission denied"));
+    expect(onDone).not.toHaveBeenCalled();
   });
 });

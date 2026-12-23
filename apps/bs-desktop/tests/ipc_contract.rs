@@ -572,6 +572,16 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
     r.insert("project_detach_bot", wire(attach_response(false))?);
     r.insert("project_set_icon", wire(attach_response(false))?);
     r.insert(
+        "project_delete",
+        wire(ProjectDeleteResponse {
+            project_id: ProjectId::new("proj_contract"),
+            name: "Contract".to_owned(),
+            cancelled_sessions: 1,
+            deleted_sessions: 2,
+            workspace_removed: true,
+        })?,
+    );
+    r.insert(
         "bot_list_all",
         wire(vec![BotListItem {
             bot_id: BotId::new("bot_main"),
@@ -746,6 +756,58 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
                 status: "cancelled".to_owned(),
                 current_url: "https://staging.acme.com/login".to_owned(),
                 user_note: Some("Cancelled by user".to_owned()),
+            })?,
+        );
+        let live_tab = bs_browser::BrowserLiveTab {
+            tab_id: "tab_1".to_owned(),
+            profile_id: "prof_bot_bot_main".to_owned(),
+            session_id: "sess_1".to_owned(),
+            bot_id: Some("bot_main".to_owned()),
+            project_id: Some("proj_a".to_owned()),
+            url: "https://staging.acme.com/login".to_owned(),
+            title: "Acme Login".to_owned(),
+            control: "bot".to_owned(),
+            takeover_request_id: None,
+            takeover_reason: None,
+            takeover_status: None,
+        };
+        let live_frame = bs_browser::BrowserLiveFrame {
+            tab_id: "tab_1".to_owned(),
+            profile_id: "prof_bot_bot_main".to_owned(),
+            jpeg_b64: "/9j/4AAQSkZJRg==".to_owned(),
+            width: 1280,
+            height: 800,
+            url: "https://staging.acme.com/login".to_owned(),
+            title: "Acme Login".to_owned(),
+            control: "bot".to_owned(),
+        };
+        r.insert(
+            "browser_live_state",
+            wire(bs_desktop::browser_commands::BrowserLiveSnapshot {
+                tabs: vec![live_tab.clone()],
+                active_tab_id: Some("tab_1".to_owned()),
+                initial_frame: Some(live_frame),
+            })?,
+        );
+        r.insert(
+            "browser_live_take_control",
+            wire(bs_browser::BrowserLiveTab {
+                control: "user".to_owned(),
+                ..live_tab.clone()
+            })?,
+        );
+        r.insert(
+            "browser_live_release_control",
+            wire(bs_browser::BrowserLiveState {
+                tabs: vec![live_tab],
+                active_tab_id: Some("tab_1".to_owned()),
+            })?,
+        );
+        r.insert(
+            "browser_live_stop",
+            wire(bs_browser::BrowserLiveState {
+                tabs: Vec::new(),
+                active_tab_id: None,
             })?,
         );
     }

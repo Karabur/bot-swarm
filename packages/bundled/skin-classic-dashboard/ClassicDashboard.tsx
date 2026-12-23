@@ -135,7 +135,13 @@ export function ClassicDashboard(): ReactNode {
     // so the path lands directly in a visible composer. When already in a chat, stay put!
     if (view?.kind === "files") {
       const targetProject = fallbackProjectId ?? view.projectId;
-      const targetChat = lastChat ?? { kind: "group", projectId: targetProject };
+      const validLastChat =
+        lastChat &&
+        (lastChat.projectId === null ||
+          world.getProjects().some((p) => p.id === lastChat.projectId))
+          ? lastChat
+          : undefined;
+      const targetChat = validLastChat ?? { kind: "group", projectId: targetProject };
       setPicked(targetChat);
     }
     setPendingInsert((prev) => ({ id: (prev?.id ?? 0) + 1, text: insertPath }));
@@ -183,6 +189,8 @@ export function ClassicDashboard(): ReactNode {
   const inspectSession = (sessionId: string): void =>
     drawer.open({ kind: "session_inspector", sessionId });
   const openContext = (id: ProjectId): void => drawer.open({ kind: "context_manager", projectId: id });
+  const openDeleteProject = (id: ProjectId): void =>
+    drawer.open({ kind: "project_delete", projectId: id });
 
   const footerActions: Array<{
     label: string;
@@ -234,6 +242,8 @@ export function ClassicDashboard(): ReactNode {
           <ProjectList
             selectedProjectId={view?.kind === "group" ? view.projectId : undefined}
             selectedFilesProjectId={view?.kind === "files" ? view.projectId : undefined}
+            selectedBotId={dm?.botId}
+            selectedSessionId={dm?.sessionId}
             focusedProjectId={focusId}
             quickNavRequest={quickNavRequest}
             onSelectProject={openGroup}
@@ -243,6 +253,7 @@ export function ClassicDashboard(): ReactNode {
             onFocusProject={setFocusPick}
             onOpenChat={(botId, chatProject, sessionId) => openChat(botId, sessionId, chatProject)}
             onCreateProject={() => drawer.open({ kind: "project_create", onCreated: openGroup })}
+            onDeleteProject={openDeleteProject}
           />
           <BotRoster
             coordinator="omit"
@@ -325,6 +336,7 @@ export function ClassicDashboard(): ReactNode {
             projectId={projectId}
             onManageContext={openContext}
             onOpenFiles={(id) => openFiles(id)}
+            onDeleteProject={openDeleteProject}
           />
         )}
         <ActiveSessionsRail

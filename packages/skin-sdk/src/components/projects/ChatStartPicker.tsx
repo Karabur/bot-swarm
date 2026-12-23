@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { notifyBotChatsChanged } from "../../hooks/useBotChats.js";
 import type { SkinSdkClient } from "../../ipc.js";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { BotId, ProjectId, SessionId, WorldBot, WorldProject } from "../../types.js";
@@ -114,6 +115,7 @@ export async function startProjectChat(
     project_id: projectId,
     session_id: null,
   });
+  notifyBotChatsChanged(client, botId);
   return res.session_id;
 }
 

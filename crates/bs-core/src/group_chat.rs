@@ -307,6 +307,18 @@ impl GroupChatRouter {
         }
     }
 
+    /// Clears cached anti-loop state and Project-scoped participants for a deleted Project.
+    pub fn remove_project(&self, project_id: &ProjectId) {
+        self.channel_states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|ch, _| project_from_channel_id(ch).as_ref() != Some(project_id));
+        self.participants
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|p| p.project_id.as_ref() != Some(project_id));
+    }
+
     /// Connects the router to the scheduler (`T3.3`).
     ///
     /// After this call:

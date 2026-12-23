@@ -360,6 +360,10 @@ body {
   background: var(--bs-danger-soft);
 }
 
+.bs-btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--bs-danger) 16%, transparent);
+}
+
 .bs-btn-success,
 .bs-inline-merge[data-confirming="true"] {
   color: var(--bs-success);

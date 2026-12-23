@@ -14,6 +14,8 @@ export interface ProjectDetailsProps {
   onManageContext?: (projectId: ProjectId) => void;
   /** "Browse" / clicking a context source: open the Project's Files space. */
   onOpenFiles?: (projectId: ProjectId) => void;
+  /** "Delete" in the header: open the Project deletion confirmation. */
+  onDeleteProject?: (projectId: ProjectId) => void;
 }
 
 /** One context source of a Project, as the details list shows it. */
@@ -58,6 +60,7 @@ export function ProjectDetails({
   projectId,
   onManageContext,
   onOpenFiles,
+  onDeleteProject,
 }: ProjectDetailsProps): ReactNode {
   const client = useSkinClient();
   const world = useWorld();
@@ -95,6 +98,18 @@ export function ProjectDetails({
         <ProjectIcon project={project} className="bs-proj-glyph bs-proj-details-icon" />
         <span className="bs-proj-details-name">{project.name}</span>
         {project.pending_config_trust && <span className="bs-badge">review</span>}
+        {onDeleteProject && (
+          <button
+            type="button"
+            className="bs-proj-details-delete"
+            data-action="delete-project"
+            title={`Delete ${project.name}`}
+            aria-label={`Delete ${project.name}`}
+            onClick={() => onDeleteProject(project.id)}
+          >
+            <Icon name="trash" />
+          </button>
+        )}
       </header>
       <div className="bs-section-head">
         <span className="bs-section-label">Context</span>

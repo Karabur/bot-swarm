@@ -4,7 +4,10 @@
 
 use std::sync::Arc;
 
-use bs_browser::{BrowserRuntime, TakeoverInput, TakeoverResolution};
+use bs_browser::{
+    BrowserLiveFrame, BrowserLiveState, BrowserLiveTab, BrowserRuntime, TakeoverFrame,
+    TakeoverInput, TakeoverResolution,
+};
 use bs_proto::{BrowserConfig, BrowserNetworkPolicy, BrowserProfileScope};
 use bs_storage::{
     BrowserProfileRecord, BrowserSecretPolicyRecord, BrowserSecretProviderRecord,
@@ -20,14 +23,14 @@ use bs_vault::{
     BUILTIN_BROWSER_PROVIDER_ID, DEFAULT_ONEPASSWORD_VAULT, ONEPASSWORD_PROVIDER_KIND,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, EventTarget, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, EventTarget, Manager, State, WebviewWindow};
 use zeroize::Zeroizing;
 
 use crate::error::{DesktopError, Result};
-use crate::ipc_commands::ensure_approval_caller;
+use crate::ipc_commands::{ensure_approval_caller, MAIN_SKIN_WINDOW_LABEL};
 use crate::state::DesktopHostState;
 use crate::trusted_ui::{
-    caller_label, touchid_macos::BiometricOutcome, TRUSTED_ASSET_HOST, TRUSTED_WINDOW_BROWSER,
+    caller_label, touchid_macos::BiometricOutcome, TRUSTED_WINDOW_BROWSER,
     TRUSTED_WINDOW_BROWSER_TAKEOVER,
 };
 
@@ -36,6 +39,15 @@ pub const EVENT_TAKEOVER_FRAME: &str = "bs://browser-takeover-frame";
 
 /// Event telling `core-browser-takeover` which takeover request is now active.
 pub const EVENT_TAKEOVER_ACTIVE: &str = "bs://browser-takeover-active";
+
+/// Event broadcasting live running browser tabs to `main-skin`.
+pub const EVENT_BROWSER_LIVE_STATE: &str = "bs://browser-live-state";
+
+/// Event streaming live browser render frames (JPEG) to `main-skin`.
+pub const EVENT_BROWSER_LIVE_FRAME: &str = "bs://browser-live-frame";
+
+/// Event telling `main-skin` to expand its in-window browser popup (e.g. from ApprovalPanel).
+pub const EVENT_BROWSER_LIVE_EXPAND: &str = "bs://browser-live-expand";
 
 fn ensure_browser_settings_caller(label: &str) -> Result<()> {
     if label == TRUSTED_WINDOW_BROWSER {
@@ -134,18 +146,80 @@ impl From<BrowserTakeoverRecord> for BrowserTakeoverView {
     }
 }
 
+/// Initial live browser snapshot returned by `browser_live_state`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserLiveSnapshot {
+    pub tabs: Vec<BrowserLiveTab>,
+    pub active_tab_id: Option<String>,
+    pub initial_frame: Option<BrowserLiveFrame>,
+}
+
+/// Payload of `EVENT_BROWSER_LIVE_EXPAND`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserLiveExpandEvent {
+    pub tab_id: String,
+    pub request_id: Option<String>,
+}
+
 /// State shown inside the Core-owned `core-browser-takeover` window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TakeoverWindowState {
     pub active: Option<BrowserTakeoverView>,
     pub matching_secrets: Vec<BrowserSecretPolicyRecord>,
+    pub initial_frame: Option<TakeoverFrame>,
 }
 
-/// Tracks which takeover request is currently bound to `core-browser-takeover` (managed by Tauri).
+/// Tracks which takeover request is currently active (managed by Tauri).
 #[derive(Debug, Default)]
 pub struct TakeoverWindowTracker {
     active_request_id: std::sync::Mutex<Option<String>>,
-    frame_forwarder_started: std::sync::atomic::AtomicBool,
+}
+
+/// Spawns background tasks that forward live browser tab state and render frames from
+/// `BrowserManager` exclusively to the main skin window (`main-skin`).
+pub fn spawn_browser_live_forwarders(app: &AppHandle) {
+    let Some(browser) = app
+        .try_state::<DesktopHostState>()
+        .and_then(|s| s.browser.clone())
+    else {
+        return;
+    };
+
+    let mut state_rx = browser.subscribe_live_state();
+    let app_for_state = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match state_rx.recv().await {
+                Ok(live_state) => {
+                    let _ = app_for_state.emit_to(
+                        EventTarget::webview_window(MAIN_SKIN_WINDOW_LABEL),
+                        EVENT_BROWSER_LIVE_STATE,
+                        &live_state,
+                    );
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let mut frame_rx = browser.subscribe_live_frames();
+    let app_for_frames = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match frame_rx.recv().await {
+                Ok(frame) => {
+                    let _ = app_for_frames.emit_to(
+                        EventTarget::webview_window(MAIN_SKIN_WINDOW_LABEL),
+                        EVENT_BROWSER_LIVE_FRAME,
+                        &frame,
+                    );
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
 }
 
 impl TakeoverWindowTracker {
@@ -864,8 +938,8 @@ pub async fn browser_takeovers_pending(
     browser_takeovers_pending_impl(&state, window.label()).await
 }
 
-/// User clicked "Take Control" in `<ApprovalPanel>`: opens the Core-owned trusted
-/// `core-browser-takeover` window and begins streaming CDP screencast frames to it only.
+/// User clicked "Take Control" in `<ApprovalPanel>`: activates the takeover and expands the
+/// in-window browser popup inside `main-skin` (never opens a separate OS window).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn browser_takeover_open(
     app: AppHandle,
@@ -887,51 +961,36 @@ pub async fn browser_takeover_open(
                 "another browser takeover (`{current}`) is currently active; hand it back or cancel it first"
             )));
         }
-        open_or_focus_takeover_window(&app)?;
         let pending = state.db.browser().list_pending_takeovers().await?;
-        return pending
+        let view = pending
             .into_iter()
             .find(|r| r.request_id == request_id)
             .map(BrowserTakeoverView::from)
-            .ok_or_else(|| DesktopError::NotFound(format!("takeover `{request_id}` not found")));
+            .ok_or_else(|| DesktopError::NotFound(format!("takeover `{request_id}` not found")))?;
+        let _ = app.emit_to(
+            EventTarget::webview_window(MAIN_SKIN_WINDOW_LABEL),
+            EVENT_BROWSER_LIVE_EXPAND,
+            &BrowserLiveExpandEvent {
+                tab_id: view.tab_id.clone(),
+                request_id: Some(request_id),
+            },
+        );
+        return Ok(view);
     }
 
-    let _ = browser
+    let tab_id = browser
         .start_takeover(&request_id, "user")
         .await
         .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?;
     tracker.set_active(Some(request_id.clone()));
 
-    // Spawn the single frame forwarder task that sends CDP screencast frames ONLY to
-    // `core-browser-takeover` (never to `main-skin`).
-    if !tracker
-        .frame_forwarder_started
-        .swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
-        let mut rx = browser.subscribe_takeover_frames();
-        let app_for_frames = app.clone();
-        tauri::async_runtime::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(frame) => {
-                        let _ = app_for_frames.emit_to(
-                            EventTarget::webview_window(TRUSTED_WINDOW_BROWSER_TAKEOVER),
-                            EVENT_TAKEOVER_FRAME,
-                            &frame,
-                        );
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-    }
-
-    open_or_focus_takeover_window(&app)?;
     let _ = app.emit_to(
-        EventTarget::webview_window(TRUSTED_WINDOW_BROWSER_TAKEOVER),
-        EVENT_TAKEOVER_ACTIVE,
-        &request_id,
+        EventTarget::webview_window(MAIN_SKIN_WINDOW_LABEL),
+        EVENT_BROWSER_LIVE_EXPAND,
+        &BrowserLiveExpandEvent {
+            tab_id,
+            request_id: Some(request_id.clone()),
+        },
     );
 
     let pending = state.db.browser().list_pending_takeovers().await?;
@@ -974,30 +1033,145 @@ pub async fn browser_takeover_cancel(
 }
 
 // =========================================================================================
-// Core Trusted Takeover Window (`core-browser-takeover` only)
+// In-Window Live Browser Stream & Interactive Control (`main-skin` only)
 // =========================================================================================
 
-fn open_or_focus_takeover_window(app: &AppHandle) -> Result<()> {
-    if let Some(existing) = app.get_webview_window(TRUSTED_WINDOW_BROWSER_TAKEOVER) {
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-    let url: url::Url = format!("skin://{TRUSTED_ASSET_HOST}/browser-takeover.html")
-        .parse()
-        .map_err(|e: url::ParseError| DesktopError::Tauri(e.to_string()))?;
-    WebviewWindowBuilder::new(
-        app,
-        TRUSTED_WINDOW_BROWSER_TAKEOVER,
-        WebviewUrl::External(url),
-    )
-    .title("Bot Swarm — Browser Takeover")
-    .inner_size(1200.0, 820.0)
-    .min_inner_size(800.0, 560.0)
-    .center()
-    .build()?;
-    Ok(())
+/// Returns the current live browser tabs and an initial JPEG frame for `main-skin`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn browser_live_state(
+    state: State<'_, DesktopHostState>,
+    window: WebviewWindow,
+) -> Result<BrowserLiveSnapshot> {
+    ensure_approval_caller(window.label())?;
+    let Some(browser) = state.browser.as_ref() else {
+        return Ok(BrowserLiveSnapshot {
+            tabs: Vec::new(),
+            active_tab_id: None,
+            initial_frame: None,
+        });
+    };
+    let live = browser.live_state().await;
+    let initial_frame = match &live.active_tab_id {
+        Some(tab_id) => browser.current_live_frame(tab_id).await.ok(),
+        None => None,
+    };
+    Ok(BrowserLiveSnapshot {
+        tabs: live.tabs,
+        active_tab_id: live.active_tab_id,
+        initial_frame,
+    })
 }
+
+/// Gives the user interactive control of `tab_id` inside the main window popup.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn browser_live_take_control(
+    state: State<'_, DesktopHostState>,
+    tracker: State<'_, TakeoverWindowTracker>,
+    window: WebviewWindow,
+    tab_id: String,
+) -> Result<BrowserLiveTab> {
+    ensure_approval_caller(window.label())?;
+    let browser = state
+        .browser
+        .as_ref()
+        .ok_or_else(|| DesktopError::InvalidArgument("browser manager unavailable".to_owned()))?;
+    let tab = browser
+        .take_control(&tab_id, "user")
+        .await
+        .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?;
+    if let Some(req_id) = &tab.takeover_request_id {
+        tracker.set_active(Some(req_id.clone()));
+    }
+    Ok(tab)
+}
+
+/// Releases user control of `tab_id` back to the Bot.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn browser_live_release_control(
+    state: State<'_, DesktopHostState>,
+    tracker: State<'_, TakeoverWindowTracker>,
+    window: WebviewWindow,
+    tab_id: String,
+    cancelled: Option<bool>,
+    user_note: Option<String>,
+) -> Result<BrowserLiveState> {
+    ensure_approval_caller(window.label())?;
+    let browser = state
+        .browser
+        .as_ref()
+        .ok_or_else(|| DesktopError::InvalidArgument("browser manager unavailable".to_owned()))?;
+    let before = browser.live_state().await;
+    let req_on_tab = before
+        .tabs
+        .iter()
+        .find(|t| t.tab_id == tab_id)
+        .and_then(|t| t.takeover_request_id.clone());
+    let live = browser
+        .release_control(
+            &tab_id,
+            cancelled.unwrap_or(false),
+            user_note.filter(|s| !s.trim().is_empty()),
+            "user",
+        )
+        .await
+        .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?;
+    if req_on_tab.is_some() && tracker.active() == req_on_tab {
+        tracker.set_active(None);
+    }
+    Ok(live)
+}
+
+/// Forwards mouse, wheel, keyboard, paste, or navigation input into a user-controlled tab.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn browser_live_input(
+    state: State<'_, DesktopHostState>,
+    window: WebviewWindow,
+    tab_id: String,
+    input: TakeoverInput,
+) -> Result<()> {
+    ensure_approval_caller(window.label())?;
+    let browser = state
+        .browser
+        .as_ref()
+        .ok_or_else(|| DesktopError::InvalidArgument("browser manager unavailable".to_owned()))?;
+    browser
+        .send_tab_input(&tab_id, input)
+        .await
+        .map_err(|e| DesktopError::InvalidArgument(e.to_string()))
+}
+
+/// Stops one running browser profile (or all running browsers when `profile_id` is omitted).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn browser_live_stop(
+    state: State<'_, DesktopHostState>,
+    tracker: State<'_, TakeoverWindowTracker>,
+    window: WebviewWindow,
+    profile_id: Option<String>,
+) -> Result<BrowserLiveState> {
+    ensure_approval_caller(window.label())?;
+    let browser = state
+        .browser
+        .as_ref()
+        .ok_or_else(|| DesktopError::InvalidArgument("browser manager unavailable".to_owned()))?;
+    let live = browser
+        .stop_browser(profile_id.as_deref())
+        .await
+        .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?;
+    if let Some(active_req) = tracker.active() {
+        let still_present = live
+            .tabs
+            .iter()
+            .any(|t| t.takeover_request_id.as_deref() == Some(active_req.as_str()));
+        if !still_present {
+            tracker.set_active(None);
+        }
+    }
+    Ok(live)
+}
+
+// =========================================================================================
+// Core Trusted Takeover Window (`core-browser-takeover` only)
+// =========================================================================================
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn browser_takeover_state(
@@ -1024,9 +1198,14 @@ pub async fn browser_takeover_state(
     } else {
         Vec::new()
     };
+    let initial_frame = match (&active, &state.browser) {
+        (Some(act), Some(browser)) => browser.current_takeover_frame(&act.request_id).await.ok(),
+        _ => None,
+    };
     Ok(TakeoverWindowState {
         active,
         matching_secrets,
+        initial_frame,
     })
 }
 

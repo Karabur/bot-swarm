@@ -149,6 +149,18 @@ impl RecentFilesRepo {
             })
             .await
     }
+
+    /// Removes all recent file entries belonging to `project_id`.
+    pub async fn delete_for_project(&self, project_id: &ProjectId) -> Result<usize> {
+        let pid = project_id.as_str().to_owned();
+        self.db
+            .write(move |conn| {
+                let changed =
+                    conn.execute("DELETE FROM recent_files WHERE project_id = ?1", params![pid])?;
+                Ok(changed)
+            })
+            .await
+    }
 }
 
 struct RawRecentFileRow {

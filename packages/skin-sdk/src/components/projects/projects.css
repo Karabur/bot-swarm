@@ -310,3 +310,94 @@
   height: 14px;
   color: var(--bs-text-muted);
 }
+
+/* Destructive hover treatment for delete controls (red reserved for destructive actions). */
+.bs-row-action-danger:hover,
+.bs-row-action-danger[aria-expanded="true"] {
+  color: var(--bs-danger);
+  background: var(--bs-danger-soft);
+}
+
+.bs-proj-details-delete {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--bs-control-height-sm);
+  height: var(--bs-control-height-sm);
+  padding: 0;
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  cursor: pointer;
+  transition: background var(--bs-motion), color var(--bs-motion);
+}
+.bs-proj-details-delete:hover {
+  background: var(--bs-danger-soft);
+  color: var(--bs-danger);
+}
+
+/* ProjectDeleteDialog: clear target, scope, and consequences before deletion. */
+.bs-proj-delete {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-12);
+}
+.bs-proj-delete-target {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-10);
+  padding: var(--bs-space-8) var(--bs-space-10);
+  border-radius: var(--bs-radius-md);
+  background: var(--bs-fill-subtle);
+  min-width: 0;
+}
+.bs-proj-delete-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: var(--bs-space-2);
+}
+.bs-proj-delete-name {
+  font-size: var(--bs-font-size-lg);
+  font-weight: 600;
+  color: var(--bs-text);
+  overflow-wrap: anywhere;
+}
+.bs-proj-delete-id {
+  font-family: var(--bs-font-mono);
+  font-size: var(--bs-font-size-sm);
+  color: var(--bs-text-muted);
+}
+.bs-proj-delete-scope {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-8);
+}
+.bs-proj-delete-lead {
+  margin: 0;
+  font-size: var(--bs-font-size-base);
+  color: var(--bs-text);
+}
+.bs-proj-delete-list {
+  margin: 0;
+  padding-left: var(--bs-space-16);
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-6);
+  font-size: var(--bs-font-size-md);
+  color: var(--bs-text-muted);
+}
+.bs-proj-delete-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--bs-space-8);
+  padding-top: var(--bs-space-4);
+}
+.bs-proj-delete-popover {
+  width: 340px;
+  padding: var(--bs-space-12);
+  user-select: text;
+}

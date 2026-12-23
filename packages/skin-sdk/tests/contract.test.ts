@@ -29,6 +29,10 @@ import type {
   BotModelOptions,
   BotSaveResult,
   BotWorkspaceFiles,
+  BrowserLiveFrame,
+  BrowserLiveSnapshot,
+  BrowserLiveState,
+  BrowserLiveTab,
   BrowserTakeoverView,
   CatalogLaunchResult,
   CatalogWithItems,
@@ -50,6 +54,7 @@ import type {
   PendingConfigTrustItem,
   PermissionDelta,
   PluginSettingsPayload,
+  ProjectDeleteResult,
   ProjectFileContentView,
   ProjectFileEntry,
   ProjectFileMount,
@@ -210,6 +215,7 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   project_attach_bot: [{ project_id: "proj_a", bot_id: "bot_main" }],
   project_set_icon: [{ project_id: "proj_a", icon: "rocket" }],
   project_detach_bot: [{ project_id: "proj_a", bot_id: "bot_main" }],
+  project_delete: [{ project_id: "proj_a" }],
   project_files_mounts: [{ project_id: "proj_a" }],
   project_files_list: [{ project_id: "proj_a", mount_id: "local_dir", subpath: "docs" }],
   project_files_read: [
@@ -296,6 +302,11 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   browser_takeovers_pending: [],
   browser_takeover_open: [{ request_id: "bto_1" }],
   browser_takeover_cancel: [{ request_id: "bto_1" }],
+  browser_live_state: [],
+  browser_live_take_control: [{ tab_id: "tab_1" }],
+  browser_live_release_control: [{ tab_id: "tab_1", cancelled: false, user_note: "done" }],
+  browser_live_input: [{ tab_id: "tab_1", input: { kind: "reload" } }],
+  browser_live_stop: [{ profile_id: "prof_bot_bot_main" }],
 };
 
 describe("Skin SDK ↔ host IPC contract", () => {
@@ -684,6 +695,15 @@ const RESULT_SPECS: Record<
       pending_reason: "optional",
     } satisfies Spec<ProjectSaveResult>,
   },
+  project_delete: {
+    spec: {
+      project_id: "required",
+      name: "required",
+      cancelled_sessions: "required",
+      deleted_sessions: "required",
+      workspace_removed: "required",
+    } satisfies Spec<ProjectDeleteResult>,
+  },
   bot_list_all: {
     many: true,
     spec: {
@@ -917,6 +937,70 @@ const RESULT_SPECS: Record<
       current_url: "required",
       user_note: "required",
     } satisfies Spec<TakeoverResolution>,
+  },
+  browser_live_state: {
+    spec: {
+      tabs: "required",
+      active_tab_id: "required",
+      initial_frame: "required",
+    } satisfies Spec<BrowserLiveSnapshot>,
+    nested: {
+      tabs: {
+        many: true,
+        spec: {
+          tab_id: "required",
+          profile_id: "required",
+          session_id: "required",
+          bot_id: "required",
+          project_id: "required",
+          url: "required",
+          title: "required",
+          control: "required",
+          takeover_request_id: "required",
+          takeover_reason: "required",
+          takeover_status: "required",
+        } satisfies Spec<BrowserLiveTab>,
+      },
+      initial_frame: {
+        spec: {
+          tab_id: "required",
+          profile_id: "required",
+          jpeg_b64: "required",
+          width: "required",
+          height: "required",
+          url: "required",
+          title: "required",
+          control: "required",
+        } satisfies Spec<BrowserLiveFrame>,
+      },
+    },
+  },
+  browser_live_take_control: {
+    spec: {
+      tab_id: "required",
+      profile_id: "required",
+      session_id: "required",
+      bot_id: "required",
+      project_id: "required",
+      url: "required",
+      title: "required",
+      control: "required",
+      takeover_request_id: "required",
+      takeover_reason: "required",
+      takeover_status: "required",
+    } satisfies Spec<BrowserLiveTab>,
+  },
+  browser_live_release_control: {
+    spec: {
+      tabs: "required",
+      active_tab_id: "required",
+    } satisfies Spec<BrowserLiveState>,
+  },
+  browser_live_stop: {
+    spec: {
+      tabs: "required",
+      active_tab_id: "required",
+    } satisfies Spec<BrowserLiveState>,
   },
   package_list_all: {
     many: true,

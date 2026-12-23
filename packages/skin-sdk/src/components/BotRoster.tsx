@@ -1,21 +1,17 @@
 import { useRef, useState, type ReactNode } from "react";
 import { useBotChats } from "../hooks/useBotChats.js";
 import type { ChatListItem } from "../ipc.js";
-import { useSkinClient, useWorld } from "../sdk-context.js";
+import { useWorld } from "../sdk-context.js";
 import type { BotId, ProjectId, SessionId, WorldBot } from "../types.js";
 import { Icon } from "../ui/Icon.js";
-import { ProjectIcon } from "../ui/ProjectIcon.js";
+import { NoProjectIcon, ProjectIcon } from "../ui/ProjectIcon.js";
 import { StatusDot } from "../ui/StatusDot.js";
-import { errorMessage } from "../utils/errors.js";
 import { ApprovalBadge } from "./approvals/ApprovalBadge.js";
-import { ChatStartPicker } from "./projects/ChatStartPicker.js";
+import { BOT_CHATS_SHOWN, ChatSessionGroup, ChatSessionRow } from "./ChatSessionGroup.js";
+import { ChatStartPicker, NO_PROJECT_LABEL } from "./projects/ChatStartPicker.js";
 import "./BotRoster.css";
 
-/** A chat in one of these states works or waits: it cannot be finished until it stops. */
-const BUSY_STATES = new Set(["queued", "thinking", "acting", "waiting_input", "waiting_subagents"]);
-
-/** Chats listed under a Bot before "Show more". */
-export const BOT_CHATS_SHOWN = 5;
+export { BOT_CHATS_SHOWN };
 
 export interface BotRosterProps {
   /**
@@ -28,8 +24,8 @@ export interface BotRosterProps {
   /** The chat that is open: a direct chat session of `selectedBotId`. Its row is selected. */
   selectedSessionId?: SessionId;
   /**
-   * The user opened a chat of a Bot: a chat row, the Bot row (its most recent chat), or a new
-   * chat from the Bot's "new chat" picker. `projectId` is the chat's Project (`null`: none).
+   * The user opened a chat of a Bot: a chat row, the Bot row (its most recent chat), a nested
+   * Project row, or a new chat. `projectId` is the chat's Project (`null`: none).
    */
   onSelectChat?: (botId: BotId, sessionId: SessionId, projectId: ProjectId | null) => void;
   onEditBot?: (botId: BotId) => void;
@@ -42,12 +38,12 @@ export interface BotRosterProps {
 }
 
 /**
- * The Bots, one row each, with their chats under them (newest first, each with the icon of its
- * Project). A click on a chat opens it; a click on the Bot opens its most recent active chat.
- * The Bot's "new chat" button opens a picker of Projects; a Bot with no active chat opens it
- * too. A chat's "Finish" button (on hover or focus) moves it to the Bot's "Completed" group,
- * the last item under the Bot, collapsed until the user opens it. The button is off while the
- * chat works or waits: the user stops it first.
+ * The Bots, one row each, with their active chats grouped by Project (or "No Project" when not
+ * linked to a Project), newest activity first. A click on a chat opens it; a click on the Bot
+ * opens its most recent active chat; a click on a Project subgroup opens the most recent active
+ * chat in that Project. The Bot's "new chat" button opens a picker of Projects, while each
+ * Project subgroup's "new chat" button starts a new chat directly in that Project. Finished
+ * chats move to the Bot's collapsed "Completed" group at the bottom.
  */
 export function BotRoster(props: BotRosterProps): ReactNode {
   const world = useWorld();
@@ -87,18 +83,20 @@ export function BotRoster(props: BotRosterProps): ReactNode {
 }
 
 /**
- * The chats a Bot row shows: the first `BOT_CHATS_SHOWN`, or all when `expanded`. The open
- * chat is always shown, also when it is older.
+ * Groups unfinished chats by Project (`null` for chats not linked to a Project), keeping
+ * newest-activity-first order for both the Project groups and the chats inside each group.
  */
-function visibleChats(
+function groupChatsByProject(
   chats: ChatListItem[],
-  expanded: boolean,
-  openSessionId: SessionId | undefined,
-): ChatListItem[] {
-  if (expanded || chats.length <= BOT_CHATS_SHOWN) return chats;
-  const shown = chats.slice(0, BOT_CHATS_SHOWN);
-  const open = chats.find((c) => c.session_id === openSessionId);
-  return open && !shown.includes(open) ? [...shown, open] : shown;
+): Array<{ projectId: ProjectId | null; chats: ChatListItem[] }> {
+  const groups = new Map<ProjectId | null, ChatListItem[]>();
+  for (const chat of chats) {
+    const key = chat.project_id ?? null;
+    const list = groups.get(key);
+    if (list) list.push(chat);
+    else groups.set(key, [chat]);
+  }
+  return Array.from(groups, ([projectId, list]) => ({ projectId, chats: list }));
 }
 
 function BotRow(props: {
@@ -112,71 +110,27 @@ function BotRow(props: {
 }): ReactNode {
   const { bot } = props;
   const world = useWorld();
-  const client = useSkinClient();
   const { state, activeSessionCount } = world.getBotAggregateState(bot.id);
-  const { chats: allChats = [], reload } = useBotChats(bot.id, props.focusProjectId);
+  const { chats: allChats = [] } = useBotChats(bot.id, props.focusProjectId);
   const chats = allChats.filter((c) => c.finished_at_ms == null);
   const completed = allChats.filter((c) => c.finished_at_ms != null);
-  const [expanded, setExpanded] = useState(false);
   const [completedOpen, setCompletedOpen] = useState(false);
   const [picking, setPicking] = useState(false);
-  const [finishError, setFinishError] = useState<string | null>(null);
   const newChatRef = useRef<HTMLButtonElement>(null);
   const subtitle =
     bot.activity && bot.activity !== "idle" ? bot.activity.replace(/_/g, " ") : (bot.role ?? "");
   const projects = world.getProjects();
 
   const openSessionId = props.selected ? props.selectedSessionId : undefined;
-  const shown = visibleChats(chats, expanded, openSessionId);
+  const projectGroups = groupChatsByProject(chats);
   // Collapsed, the "Completed" group still shows the open chat.
   const shownCompleted = completedOpen
     ? completed
     : completed.filter((c) => c.session_id === openSessionId);
-  const chatOpen = [...shown, ...shownCompleted].some((c) => c.session_id === openSessionId);
-
-  function finish(chat: ChatListItem): void {
-    setFinishError(null);
-    client.chat_finish({ session_id: chat.session_id }).then(reload, (err: unknown) =>
-      setFinishError(`Cannot finish the chat: ${errorMessage(err)}`),
-    );
-  }
-
-  function chatRow(chat: ChatListItem, finished: boolean): ReactNode {
-    const project = projects.find((p) => p.id === chat.project_id);
-    const open = chat.session_id === openSessionId;
-    const busy = BUSY_STATES.has(world.getSession(chat.session_id)?.state ?? "");
-    return (
-      <div key={chat.session_id} className="bs-chat-row-wrap">
-        <button
-          type="button"
-          className="bs-chat-row"
-          data-chat-session-id={chat.session_id}
-          data-chat-project-id={chat.project_id ?? ""}
-          data-chat-finished={finished}
-          data-selected={open}
-          aria-current={open ? "true" : undefined}
-          title={project ? `${chat.title} · ${project.name}` : chat.title}
-          onClick={() => props.onSelectChat(chat.session_id, chat.project_id ?? null)}
-        >
-          <ProjectIcon project={project} />
-          <span className="bs-chat-title">{chat.title}</span>
-        </button>
-        {!finished && (
-          <button
-            type="button"
-            className="bs-row-action bs-chat-row-action"
-            data-finish-chat={chat.session_id}
-            disabled={busy}
-            title={busy ? "Stop the work in this chat to finish it" : "Finish chat"}
-            aria-label={`Finish chat: ${chat.title}`}
-            onClick={() => finish(chat)}
-          >
-            <Icon name="circle-check" />
-          </button>
-        )}
-      </div>
-    );
-  }
+  const chatOpen =
+    openSessionId !== undefined &&
+    (chats.some((c) => c.session_id === openSessionId) ||
+      shownCompleted.some((c) => c.session_id === openSessionId));
 
   function openLatest(): void {
     // The most recent active chat; finished chats open only from the "Completed" group.
@@ -240,26 +194,45 @@ function BotRow(props: {
           subject={{ botId: bot.id }}
           anchorRef={newChatRef}
           onOpenChat={(_botId, projectId, sessionId) => {
-            reload();
             props.onSelectChat(sessionId, projectId);
           }}
           onClose={() => setPicking(false)}
         />
       )}
-      {(shown.length > 0 || completed.length > 0) && (
+      {(projectGroups.length > 0 || completed.length > 0) && (
         <div className="bs-chat-list" role="group" aria-label={`Chats with ${bot.name}`}>
-          {shown.map((chat) => chatRow(chat, false))}
-          {chats.length > BOT_CHATS_SHOWN && (
-            <button
-              type="button"
-              className="bs-chat-row bs-chat-more"
-              data-action="toggle-more-chats"
-              aria-expanded={expanded}
-              onClick={() => setExpanded(!expanded)}
-            >
-              {expanded ? "Show less" : "Show more"}
-            </button>
-          )}
+          {projectGroups.map(({ projectId, chats: groupChats }) => {
+            const project = projectId !== null ? projects.find((p) => p.id === projectId) : undefined;
+            const label = projectId === null ? NO_PROJECT_LABEL : (project?.name ?? projectId);
+            const newChatLabel =
+              projectId === null
+                ? `New chat with ${bot.name} without a Project`
+                : `New chat with ${bot.name} in ${label}`;
+            return (
+              <ChatSessionGroup
+                key={projectId ?? ""}
+                botId={bot.id}
+                projectId={projectId}
+                chats={groupChats}
+                openSessionId={openSessionId}
+                icon={projectId === null ? <NoProjectIcon /> : <ProjectIcon project={project} />}
+                label={label}
+                headerTitle={
+                  projectId === null ? `${bot.name} · ${NO_PROJECT_LABEL}` : `${bot.name} in ${label}`
+                }
+                groupLabel={
+                  projectId === null
+                    ? `Chats with ${bot.name} without a Project`
+                    : `Chats with ${bot.name} in ${label}`
+                }
+                newChatLabel={newChatLabel}
+                groupAttrs={{ "data-bot-project-group": projectId ?? "" }}
+                headerAttrs={{ "data-bot-project-id": projectId ?? "" }}
+                newChatAttrs={{ "data-new-chat-bot-project": `${bot.id}:${projectId ?? ""}` }}
+                onSelectChat={(sessionId) => props.onSelectChat(sessionId, projectId)}
+              />
+            );
+          })}
           {completed.length > 0 && (
             <button
               type="button"
@@ -273,12 +246,20 @@ function BotRow(props: {
               <span className="bs-chat-completed-count">{completed.length}</span>
             </button>
           )}
-          {shownCompleted.map((chat) => chatRow(chat, true))}
-        </div>
-      )}
-      {finishError && (
-        <div className="bs-chat-error" role="alert">
-          {finishError}
+          {shownCompleted.map((chat) => {
+            const project = projects.find((p) => p.id === chat.project_id);
+            return (
+              <ChatSessionRow
+                key={chat.session_id}
+                chat={chat}
+                finished
+                open={chat.session_id === openSessionId}
+                icon={chat.project_id ? <ProjectIcon project={project} /> : <NoProjectIcon />}
+                titleTooltip={project ? `${chat.title} · ${project.name}` : chat.title}
+                onSelect={() => props.onSelectChat(chat.session_id, chat.project_id ?? null)}
+              />
+            );
+          })}
         </div>
       )}
     </div>

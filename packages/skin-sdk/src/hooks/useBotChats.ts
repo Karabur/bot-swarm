@@ -1,9 +1,22 @@
 import { useEffect, useState } from "react";
-import type { ChatListItem } from "../ipc.js";
+import type { ChatListItem, SkinSdkClient } from "../ipc.js";
 import { useSkinClient, useWorld } from "../sdk-context.js";
 import type { BotId, ProjectId } from "../types.js";
 import { errorMessage } from "../utils/errors.js";
 import type { WorldStore } from "../world-store.js";
+
+const listenersByClient = new WeakMap<SkinSdkClient, Map<BotId, Set<() => void>>>();
+
+/**
+ * Tells every mounted `useBotChats(botId, ...)` on `client` to load its list again, so
+ * multiple sidebar views of the same Bot stay in sync immediately after starting or finishing
+ * a chat.
+ */
+export function notifyBotChatsChanged(client: SkinSdkClient, botId: BotId): void {
+  const listeners = listenersByClient.get(client)?.get(botId);
+  if (!listeners) return;
+  for (const listener of listeners) listener();
+}
 
 export interface BotChats {
   /** The Bot's direct chats, newest activity first. `undefined` until the first load ends. */
@@ -19,11 +32,17 @@ export interface BotChats {
  * starts or ends a turn, or gets its first message: then the list loads again.
  */
 function chatStamp(world: WorldStore, botId: BotId, projectId: ProjectId | null | undefined): string {
-  return world
+  const sessions = world
     .getSessions({ botId, kind: "chat" })
     .filter((s) => projectId === undefined || (s.project_id ?? null) === projectId)
     .map((s) => `${s.id}:${s.updated_at_ms}:${s.state}`)
     .join("|");
+  if (projectId !== undefined) return sessions;
+  const projects = world
+    .getProjects()
+    .map((p) => p.id)
+    .join(",");
+  return `${sessions}#${projects}`;
 }
 
 /**
@@ -46,6 +65,26 @@ export function useBotChats(botId: BotId | undefined, projectId?: ProjectId | nu
     chats?: ChatListItem[];
     error: string | null;
   }>({ subject, error: null });
+
+  useEffect(() => {
+    if (!botId) return;
+    let byBot = listenersByClient.get(client);
+    if (!byBot) {
+      byBot = new Map();
+      listenersByClient.set(client, byBot);
+    }
+    let set = byBot.get(botId);
+    if (!set) {
+      set = new Set();
+      byBot.set(botId, set);
+    }
+    const trigger = (): void => setAttempt((n) => n + 1);
+    set.add(trigger);
+    return () => {
+      set.delete(trigger);
+      if (set.size === 0) byBot.delete(botId);
+    };
+  }, [client, botId]);
 
   useEffect(() => {
     if (!botId) return;
@@ -77,6 +116,9 @@ export function useBotChats(botId: BotId | undefined, projectId?: ProjectId | nu
   return {
     chats: current ? state.chats : undefined,
     error: current ? state.error : null,
-    reload: () => setAttempt((n) => n + 1),
+    reload: () => {
+      if (botId) notifyBotChatsChanged(client, botId);
+      else setAttempt((n) => n + 1);
+    },
   };
 }

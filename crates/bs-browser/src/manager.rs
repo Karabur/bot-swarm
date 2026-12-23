@@ -63,6 +63,46 @@ pub struct TakeoverFrame {
     pub url: String,
 }
 
+/// Live summary of one running browser tab shown in the main window's render stream overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserLiveTab {
+    pub tab_id: String,
+    pub profile_id: String,
+    pub session_id: String,
+    pub bot_id: Option<String>,
+    pub project_id: Option<String>,
+    pub url: String,
+    pub title: String,
+    /// `"bot"` while the Bot controls the tab, or `"user"` while the user has control.
+    pub control: String,
+    /// Pending or active Bot takeover request ID, if any.
+    pub takeover_request_id: Option<String>,
+    /// Reason provided by the Bot when requesting takeover (untrusted text).
+    pub takeover_reason: Option<String>,
+    /// `"pending"` or `"active"` when a Bot takeover request is open, else `None`.
+    pub takeover_status: Option<String>,
+}
+
+/// Snapshot of all currently running sandboxed browser tabs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserLiveState {
+    pub tabs: Vec<BrowserLiveTab>,
+    pub active_tab_id: Option<String>,
+}
+
+/// Live JPEG render frame emitted whenever a sandboxed browser tab is active.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserLiveFrame {
+    pub tab_id: String,
+    pub profile_id: String,
+    pub jpeg_b64: String,
+    pub width: u32,
+    pub height: u32,
+    pub url: String,
+    pub title: String,
+    pub control: String,
+}
+
 /// Interactive input event sent by the user during takeover.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -162,13 +202,31 @@ struct RunningProfile {
     proxy: BrowserEgressProxy,
 }
 
+struct TabLiveMeta {
+    url: String,
+    title: String,
+    control: String,
+    latest_frame: Option<BrowserLiveFrame>,
+    /// When a Bot takeover is active on this tab, mirror frames to its `TakeoverFrame` channel.
+    active_takeover: Option<(String, Arc<Mutex<Option<TakeoverFrame>>>)>,
+    /// Notifies the tab's live render loop to capture a fresh frame promptly (after actions/input).
+    refresh_notify: Arc<tokio::sync::Notify>,
+}
+
 struct ManagedTab {
     tab_id: String,
     profile_id: String,
     target_id: String,
     cdp_session_id: String,
     owner_session_id: String,
+    bot_id: Option<String>,
+    project_id: Option<String>,
+    created_order: u64,
     control: TabControlOwner,
+    /// Shared metadata + latest frame updated by the tab's live screencast task.
+    live_meta: Arc<Mutex<TabLiveMeta>>,
+    /// Live CDP screencast loop started on `open_tab` and aborted on `close_tab`/`shutdown_profile`.
+    live_screencast_task: Option<JoinHandle<()>>,
     /// Map of short ref IDs (`e1`, `e2`, ...) -> `backendDOMNodeId` from the latest snapshot.
     refs: HashMap<String, i64>,
     /// Password nodes blindly filled on the current page (masked even if page JS flips `type="text"`).
@@ -179,7 +237,10 @@ struct ActiveTakeover {
     request_id: String,
     profile_id: String,
     tab_id: String,
+    reason: String,
     is_active: bool,
+    starting: bool,
+    latest_frame: Arc<Mutex<Option<TakeoverFrame>>>,
     waiter: Option<oneshot::Sender<TakeoverResolution>>,
     screencast_task: Option<JoinHandle<()>>,
 }
@@ -195,7 +256,10 @@ pub struct BrowserManager {
     profile_init_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     tabs: Mutex<HashMap<String, ManagedTab>>,
     takeovers: Mutex<HashMap<String, ActiveTakeover>>,
+    next_tab_order: std::sync::atomic::AtomicU64,
     frames_tx: broadcast::Sender<TakeoverFrame>,
+    live_frames_tx: broadcast::Sender<BrowserLiveFrame>,
+    live_state_tx: broadcast::Sender<BrowserLiveState>,
 }
 
 impl BrowserManager {
@@ -206,6 +270,8 @@ impl BrowserManager {
         providers: Arc<BrowserSecretProviderRegistry>,
     ) -> Self {
         let (frames_tx, _) = broadcast::channel(64);
+        let (live_frames_tx, _) = broadcast::channel(64);
+        let (live_state_tx, _) = broadcast::channel(64);
         Self {
             browsers_root,
             db,
@@ -215,7 +281,10 @@ impl BrowserManager {
             profile_init_locks: Mutex::new(HashMap::new()),
             tabs: Mutex::new(HashMap::new()),
             takeovers: Mutex::new(HashMap::new()),
+            next_tab_order: std::sync::atomic::AtomicU64::new(1),
             frames_tx,
+            live_frames_tx,
+            live_state_tx,
         }
     }
 
@@ -251,6 +320,572 @@ impl BrowserManager {
     /// Subscribes to live screencast frames emitted during user takeover.
     pub fn subscribe_takeover_frames(&self) -> broadcast::Receiver<TakeoverFrame> {
         self.frames_tx.subscribe()
+    }
+
+    /// Subscribes to live render stream frames for all running browser tabs.
+    pub fn subscribe_live_frames(&self) -> broadcast::Receiver<BrowserLiveFrame> {
+        self.live_frames_tx.subscribe()
+    }
+
+    /// Subscribes to live browser state updates (tab open/navigate/close/control/stop).
+    pub fn subscribe_live_state(&self) -> broadcast::Receiver<BrowserLiveState> {
+        self.live_state_tx.subscribe()
+    }
+
+    /// Returns the current live state of all running sandboxed browser tabs.
+    pub async fn live_state(&self) -> BrowserLiveState {
+        let takeovers_by_tab: HashMap<String, (String, String, bool)> = {
+            let guard = self.takeovers.lock().await;
+            guard
+                .values()
+                .map(|t| (t.tab_id.clone(), (t.request_id.clone(), t.reason.clone(), t.is_active)))
+                .collect()
+        };
+        let snapshot: Vec<(
+            u64,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+            Arc<Mutex<TabLiveMeta>>,
+        )> = {
+            let guard = self.tabs.lock().await;
+            guard
+                .values()
+                .map(|t| {
+                    (
+                        t.created_order,
+                        t.tab_id.clone(),
+                        t.profile_id.clone(),
+                        t.owner_session_id.clone(),
+                        t.bot_id.clone(),
+                        t.project_id.clone(),
+                        matches!(t.control, TabControlOwner::User { .. }),
+                        Arc::clone(&t.live_meta),
+                    )
+                })
+                .collect()
+        };
+
+        let mut ordered = snapshot;
+        ordered.sort_by_key(|item| item.0);
+        let mut tabs = Vec::with_capacity(ordered.len());
+        for (_, tab_id, profile_id, session_id, bot_id, project_id, is_user, meta) in ordered {
+            let (url, title) = {
+                let m = meta.lock().await;
+                (m.url.clone(), m.title.clone())
+            };
+            let takeover = takeovers_by_tab.get(&tab_id);
+            let (takeover_request_id, takeover_reason, takeover_status, takeover_pending) =
+                match takeover {
+                    Some((req_id, reason, active)) => (
+                        Some(req_id.clone()),
+                        Some(reason.clone()),
+                        Some(if *active { "active" } else { "pending" }.to_owned()),
+                        !*active,
+                    ),
+                    None => (None, None, None, false),
+                };
+            let user_has_control = is_user && !takeover_pending;
+            tabs.push(BrowserLiveTab {
+                tab_id,
+                profile_id,
+                session_id,
+                bot_id,
+                project_id,
+                url,
+                title,
+                control: if user_has_control { "user" } else { "bot" }.to_owned(),
+                takeover_request_id,
+                takeover_reason,
+                takeover_status,
+            });
+        }
+        // Prefer any tab actively controlled by the user, else the most recently opened tab.
+        let active_tab_id = tabs
+            .iter()
+            .rev()
+            .find(|t| t.control == "user")
+            .or_else(|| tabs.last())
+            .map(|t| t.tab_id.clone());
+        BrowserLiveState {
+            tabs,
+            active_tab_id,
+        }
+    }
+
+    async fn emit_live_state(&self) {
+        let state = self.live_state().await;
+        let _ = self.live_state_tx.send(state);
+    }
+
+    /// Returns the latest live render frame for `tab_id`, capturing one on demand if none yet.
+    pub async fn current_live_frame(&self, tab_id: &str) -> Result<BrowserLiveFrame> {
+        let (profile_id, cdp_sid, meta, control) = {
+            let guard = self.tabs.lock().await;
+            let tab = guard
+                .get(tab_id)
+                .ok_or_else(|| BrowserError::TargetNotFound(tab_id.to_owned()))?;
+            (
+                tab.profile_id.clone(),
+                tab.cdp_session_id.clone(),
+                Arc::clone(&tab.live_meta),
+                if matches!(tab.control, TabControlOwner::User { .. }) {
+                    "user".to_owned()
+                } else {
+                    "bot".to_owned()
+                },
+            )
+        };
+        if let Some(existing) = meta.lock().await.latest_frame.clone() {
+            return Ok(existing);
+        }
+        let profile = self.get_running_profile(&profile_id).await?;
+        let frame = capture_live_frame(&profile.cdp, &cdp_sid, tab_id, &profile_id, &control).await?;
+        {
+            let mut m = meta.lock().await;
+            m.url = frame.url.clone();
+            m.title = frame.title.clone();
+            m.latest_frame = Some(frame.clone());
+        }
+        Ok(frame)
+    }
+
+    /// Gives the user interactive control of `tab_id` (activating a pending Bot takeover request
+    /// if one exists on that tab, or starting a proactive user control session).
+    pub async fn take_control(&self, tab_id: &str, actor: &str) -> Result<BrowserLiveTab> {
+        // If this tab already has a Bot-requested takeover, activate it via `start_takeover`.
+        let pending_req_id = {
+            let guard = self.takeovers.lock().await;
+            guard
+                .values()
+                .find(|t| t.tab_id == tab_id)
+                .map(|t| t.request_id.clone())
+        };
+        if let Some(req_id) = pending_req_id {
+            let _ = self.start_takeover(&req_id, actor).await?;
+        } else {
+            let meta = {
+                let mut guard = self.tabs.lock().await;
+                let tab = guard
+                    .get_mut(tab_id)
+                    .ok_or_else(|| BrowserError::TargetNotFound(tab_id.to_owned()))?;
+                if !matches!(tab.control, TabControlOwner::User { .. }) {
+                    tab.control = TabControlOwner::User {
+                        request_id: format!("manual_{}", ulid::Ulid::new().to_string().to_lowercase()),
+                    };
+                }
+                Arc::clone(&tab.live_meta)
+            };
+            meta.lock().await.control = "user".to_owned();
+            self.emit_live_state().await;
+        }
+        let state = self.live_state().await;
+        state
+            .tabs
+            .into_iter()
+            .find(|t| t.tab_id == tab_id)
+            .ok_or_else(|| BrowserError::TargetNotFound(tab_id.to_owned()))
+    }
+
+    /// Releases user control of `tab_id` back to the Bot (resolving any Bot takeover request
+    /// waiting on this tab, or clearing a proactive manual control lock).
+    pub async fn release_control(
+        &self,
+        tab_id: &str,
+        cancelled: bool,
+        user_note: Option<String>,
+        actor: &str,
+    ) -> Result<BrowserLiveState> {
+        let active_req_id = {
+            let guard = self.takeovers.lock().await;
+            guard
+                .values()
+                .find(|t| t.tab_id == tab_id)
+                .map(|t| t.request_id.clone())
+        };
+        if let Some(req_id) = active_req_id {
+            let _ = self
+                .finish_takeover(&req_id, cancelled, user_note, actor)
+                .await?;
+            return Ok(self.live_state().await);
+        }
+
+        let meta_opt = {
+            let mut guard = self.tabs.lock().await;
+            if let Some(tab) = guard.get_mut(tab_id) {
+                tab.control = TabControlOwner::Bot;
+                tab.tainted_password_nodes.clear();
+                Some(Arc::clone(&tab.live_meta))
+            } else {
+                None
+            }
+        };
+        if let Some(meta) = meta_opt {
+            meta.lock().await.control = "bot".to_owned();
+        }
+        self.emit_live_state().await;
+        Ok(self.live_state().await)
+    }
+
+    /// Forwards one user input event into `tab_id` while the user holds control.
+    pub async fn send_tab_input(&self, tab_id: &str, input: TakeoverInput) -> Result<()> {
+        let control_req_id = {
+            let guard = self.tabs.lock().await;
+            let tab = guard
+                .get(tab_id)
+                .ok_or_else(|| BrowserError::TargetNotFound(tab_id.to_owned()))?;
+            match &tab.control {
+                TabControlOwner::User { request_id } => Some(request_id.clone()),
+                TabControlOwner::Bot => None,
+            }
+        };
+        let Some(req_id) = control_req_id else {
+            return Err(BrowserError::PolicyDenied(format!(
+                "tab `{tab_id}` is not under user control; click Take Control first"
+            )));
+        };
+        // If this lock belongs to a Bot-requested takeover, require it to be explicitly started.
+        if let Some(takeover) = self.takeovers.lock().await.get(&req_id) {
+            if !takeover.is_active {
+                return Err(BrowserError::PolicyDenied(format!(
+                    "takeover `{req_id}` is pending; click Take Control first"
+                )));
+            }
+        }
+        let (profile, cdp_sid, refresh_notify) = {
+            let guard = self.tabs.lock().await;
+            let tab = guard
+                .get(tab_id)
+                .ok_or_else(|| BrowserError::TargetNotFound(tab_id.to_owned()))?;
+            let meta = Arc::clone(&tab.live_meta);
+            drop(guard);
+            let notify = Arc::clone(&meta.lock().await.refresh_notify);
+            let (profile, cdp_sid) = self.tab_profile_and_cdp(tab_id).await?;
+            (profile, cdp_sid, notify)
+        };
+        dispatch_cdp_input(&profile.cdp, &cdp_sid, input).await?;
+        refresh_notify.notify_one();
+        Ok(())
+    }
+
+    /// Stops one running browser profile (or all running profiles when `profile_id` is `None`),
+    /// sealing persistent profiles and notifying live stream subscribers.
+    pub async fn stop_browser(&self, profile_id: Option<&str>) -> Result<BrowserLiveState> {
+        match profile_id {
+            Some(pid) => {
+                self.shutdown_profile(pid).await?;
+            }
+            None => {
+                self.shutdown_all().await;
+            }
+        }
+        let state = self.live_state().await;
+        let _ = self.live_state_tx.send(state.clone());
+        Ok(state)
+    }
+
+    /// Starts the continuous live render stream for a tab.
+    ///
+    /// Uses CDP `Page.screencastFrame` for zero-polling real-time updates whenever Chromium's
+    /// compositor pushes frames, AND runs an adaptive `Page.captureScreenshot` fallback whenever
+    /// `Page.screencastFrame` is silent (for example on macOS `chrome-headless-shell` under
+    /// Seatbelt where `CVDisplayLink` is unavailable or after a cross-process renderer swap).
+    /// Identical frames are deduplicated so idle tabs incur minimal IPC traffic.
+    async fn start_tab_live_screencast(
+        &self,
+        profile: &Arc<RunningProfile>,
+        tab_id: &str,
+        cdp_sid: &str,
+        meta: &Arc<Mutex<TabLiveMeta>>,
+    ) {
+        let mut rx = profile.cdp.subscribe_events();
+        let cdp_weak = Arc::downgrade(&profile.cdp);
+        let live_frames_tx = self.live_frames_tx.clone();
+        let takeover_frames_tx = self.frames_tx.clone();
+        let tid = tab_id.to_owned();
+        let pid = profile.profile_id.clone();
+        let sid_match = cdp_sid.to_owned();
+        let meta_for_task = Arc::clone(meta);
+        let refresh_notify = Arc::clone(&meta.lock().await.refresh_notify);
+
+        let task = tokio::spawn(async move {
+            use std::time::{Duration, Instant};
+
+            let mut last_screencast_at = Instant::now() - Duration::from_secs(60);
+            let mut last_emitted_b64 = String::new();
+            let mut last_emitted_url = String::new();
+            let mut last_emitted_control = String::new();
+
+            let emit_frame = |frame: BrowserLiveFrame,
+                              active_takeover: Option<(String, Arc<Mutex<Option<TakeoverFrame>>>)>,
+                              last_b64: &mut String,
+                              last_url: &mut String,
+                              last_ctl: &mut String,
+                              force: bool| {
+                let changed = force
+                    || frame.jpeg_b64 != *last_b64
+                    || frame.url != *last_url
+                    || frame.control != *last_ctl;
+                if !changed {
+                    return None;
+                }
+                *last_b64 = frame.jpeg_b64.clone();
+                *last_url = frame.url.clone();
+                *last_ctl = frame.control.clone();
+                let _ = live_frames_tx.send(frame.clone());
+                Some((frame, active_takeover))
+            };
+
+            let mut poll_interval = tokio::time::interval(Duration::from_millis(250));
+            poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    recv_res = rx.recv() => match recv_res {
+                        Ok(ev) => {
+                            if ev.session_id.as_deref() != Some(sid_match.as_str()) {
+                                continue;
+                            }
+                            if ev.method == "Page.frameNavigated" {
+                                let frame_obj = ev.params.get("frame");
+                                let is_top = frame_obj.and_then(|f| f.get("parentId")).is_none();
+                                if is_top {
+                                    if let Some(u) = frame_obj
+                                        .and_then(|f| f.get("url"))
+                                        .and_then(Value::as_str)
+                                    {
+                                        meta_for_task.lock().await.url = u.to_owned();
+                                    }
+                                    // Cross-process navigation can detach screencast on the old
+                                    // RenderWidgetHost; re-arm screencast and capture promptly.
+                                    if let Some(cdp) = cdp_weak.upgrade() {
+                                        let _ = cdp
+                                            .send(
+                                                "Page.startScreencast",
+                                                json!({
+                                                    "format": "jpeg",
+                                                    "quality": 70,
+                                                    "maxWidth": 1280,
+                                                    "maxHeight": 800,
+                                                    "everyNthFrame": 1,
+                                                }),
+                                                Some(&sid_match),
+                                            )
+                                            .await;
+                                    }
+                                    refresh_notify.notify_one();
+                                }
+                                continue;
+                            }
+                            if ev.method == "Page.navigatedWithinDocument" {
+                                if let Some(u) = ev.params.get("url").and_then(Value::as_str) {
+                                    meta_for_task.lock().await.url = u.to_owned();
+                                }
+                                refresh_notify.notify_one();
+                                continue;
+                            }
+                            if ev.method == "Page.loadEventFired"
+                                || ev.method == "Page.domContentEventFired"
+                            {
+                                refresh_notify.notify_one();
+                                continue;
+                            }
+                            if ev.method != "Page.screencastFrame" {
+                                continue;
+                            }
+                            let Some(cdp_ack) = cdp_weak.upgrade() else {
+                                break;
+                            };
+                            // Acknowledge screencast frame immediately so Chromium keeps producing.
+                            if let Some(frame_sid) =
+                                ev.params.get("sessionId").and_then(Value::as_i64)
+                            {
+                                let _ = cdp_ack
+                                    .send(
+                                        "Page.screencastFrameAck",
+                                        json!({ "sessionId": frame_sid }),
+                                        Some(&sid_match),
+                                    )
+                                    .await;
+                            }
+                            let Some(data) = ev.params.get("data").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            last_screencast_at = Instant::now();
+                            let meta_obj = ev.params.get("metadata");
+                            let width = meta_obj
+                                .and_then(|m| m.get("deviceWidth"))
+                                .and_then(Value::as_u64)
+                                .filter(|&v| v > 0)
+                                .unwrap_or(1280) as u32;
+                            let height = meta_obj
+                                .and_then(|m| m.get("deviceHeight"))
+                                .and_then(Value::as_u64)
+                                .filter(|&v| v > 0)
+                                .unwrap_or(800) as u32;
+                            let (url, title) = committed_url_and_title(&cdp_ack, &sid_match)
+                                .await
+                                .unwrap_or_default();
+                            let (frame, active_takeover) = {
+                                let mut m = meta_for_task.lock().await;
+                                if !url.is_empty() {
+                                    m.url = url.clone();
+                                }
+                                if !title.is_empty() {
+                                    m.title = title.clone();
+                                }
+                                let frame = BrowserLiveFrame {
+                                    tab_id: tid.clone(),
+                                    profile_id: pid.clone(),
+                                    jpeg_b64: data.to_owned(),
+                                    width,
+                                    height,
+                                    url: m.url.clone(),
+                                    title: m.title.clone(),
+                                    control: m.control.clone(),
+                                };
+                                m.latest_frame = Some(frame.clone());
+                                (frame, m.active_takeover.clone())
+                            };
+                            if let Some((f, Some((req_id, takeover_latest)))) = emit_frame(
+                                frame,
+                                active_takeover,
+                                &mut last_emitted_b64,
+                                &mut last_emitted_url,
+                                &mut last_emitted_control,
+                                true,
+                            ) {
+                                let t_frame = TakeoverFrame {
+                                    request_id: req_id,
+                                    tab_id: tid.clone(),
+                                    jpeg_b64: f.jpeg_b64,
+                                    width: f.width,
+                                    height: f.height,
+                                    url: f.url,
+                                };
+                                *takeover_latest.lock().await = Some(t_frame.clone());
+                                let _ = takeover_frames_tx.send(t_frame);
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                    _ = refresh_notify.notified() => {
+                        let Some(cdp) = cdp_weak.upgrade() else {
+                            break;
+                        };
+                        // Short settle so the DOM/paint commit lands before capture.
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let control = meta_for_task.lock().await.control.clone();
+                        if let Ok(frame) =
+                            capture_live_frame(&cdp, &sid_match, &tid, &pid, &control).await
+                        {
+                            let active_takeover = {
+                                let mut m = meta_for_task.lock().await;
+                                if !frame.url.is_empty() {
+                                    m.url = frame.url.clone();
+                                }
+                                if !frame.title.is_empty() {
+                                    m.title = frame.title.clone();
+                                }
+                                m.latest_frame = Some(frame.clone());
+                                m.active_takeover.clone()
+                            };
+                            if let Some((f, Some((req_id, takeover_latest)))) = emit_frame(
+                                frame,
+                                active_takeover,
+                                &mut last_emitted_b64,
+                                &mut last_emitted_url,
+                                &mut last_emitted_control,
+                                false,
+                            ) {
+                                let t_frame = TakeoverFrame {
+                                    request_id: req_id,
+                                    tab_id: tid.clone(),
+                                    jpeg_b64: f.jpeg_b64,
+                                    width: f.width,
+                                    height: f.height,
+                                    url: f.url,
+                                };
+                                *takeover_latest.lock().await = Some(t_frame.clone());
+                                let _ = takeover_frames_tx.send(t_frame);
+                            }
+                        }
+                    }
+                    _ = poll_interval.tick() => {
+                        let Some(cdp) = cdp_weak.upgrade() else {
+                            break;
+                        };
+                        // Skip polling while native CDP screencast is actively pushing frames.
+                        if last_screencast_at.elapsed() < Duration::from_millis(500) {
+                            continue;
+                        }
+                        let control = meta_for_task.lock().await.control.clone();
+                        if let Ok(frame) =
+                            capture_live_frame(&cdp, &sid_match, &tid, &pid, &control).await
+                        {
+                            let active_takeover = {
+                                let mut m = meta_for_task.lock().await;
+                                if !frame.url.is_empty() {
+                                    m.url = frame.url.clone();
+                                }
+                                if !frame.title.is_empty() {
+                                    m.title = frame.title.clone();
+                                }
+                                m.latest_frame = Some(frame.clone());
+                                m.active_takeover.clone()
+                            };
+                            if let Some((f, Some((req_id, takeover_latest)))) = emit_frame(
+                                frame,
+                                active_takeover,
+                                &mut last_emitted_b64,
+                                &mut last_emitted_url,
+                                &mut last_emitted_control,
+                                false,
+                            ) {
+                                let t_frame = TakeoverFrame {
+                                    request_id: req_id,
+                                    tab_id: tid.clone(),
+                                    jpeg_b64: f.jpeg_b64,
+                                    width: f.width,
+                                    height: f.height,
+                                    url: f.url,
+                                };
+                                *takeover_latest.lock().await = Some(t_frame.clone());
+                                let _ = takeover_frames_tx.send(t_frame);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let _ = profile
+            .cdp
+            .send(
+                "Page.startScreencast",
+                json!({
+                    "format": "jpeg",
+                    "quality": 70,
+                    "maxWidth": 1280,
+                    "maxHeight": 800,
+                    "everyNthFrame": 1,
+                }),
+                Some(cdp_sid),
+            )
+            .await;
+
+        let mut guard = self.tabs.lock().await;
+        if let Some(tab) = guard.get_mut(tab_id) {
+            if let Some(old) = tab.live_screencast_task.replace(task) {
+                old.abort();
+            }
+        } else {
+            task.abort();
+        }
     }
 
     /// Access to the secret provider registry.
@@ -494,6 +1129,21 @@ impl BrowserManager {
                 Some(&cdp_session_id),
             )
             .await?;
+        // Default to a standard desktop viewport so modern web apps (and takeover screencasts)
+        // do not render cramped 800x600 mobile/tablet layouts.
+        let _ = profile
+            .cdp
+            .send(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": 1280,
+                    "height": 800,
+                    "deviceScaleFactor": 1,
+                    "mobile": false,
+                }),
+                Some(&cdp_session_id),
+            )
+            .await;
 
         let mut final_url = "about:blank".to_owned();
         if let Some(u) = target_url {
@@ -505,17 +1155,38 @@ impl BrowserManager {
         }
 
         let tab_id = format!("tab_{}", ulid::Ulid::new().to_string().to_lowercase());
+        let created_order = self
+            .next_tab_order
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let live_meta = Arc::new(Mutex::new(TabLiveMeta {
+            url: final_url.clone(),
+            title: String::new(),
+            control: "bot".to_owned(),
+            latest_frame: None,
+            active_takeover: None,
+            refresh_notify: Arc::new(tokio::sync::Notify::new()),
+        }));
         let managed = ManagedTab {
             tab_id: tab_id.clone(),
             profile_id: profile.profile_id.clone(),
             target_id,
-            cdp_session_id,
+            cdp_session_id: cdp_session_id.clone(),
             owner_session_id: caller.session_id.clone(),
+            bot_id: caller.bot_id.clone(),
+            project_id: caller.project_id.clone(),
+            created_order,
             control: TabControlOwner::Bot,
+            live_meta: Arc::clone(&live_meta),
+            live_screencast_task: None,
             refs: HashMap::new(),
             tainted_password_nodes: BTreeSet::new(),
         };
         self.tabs.lock().await.insert(tab_id.clone(), managed);
+
+        self.start_tab_live_screencast(&profile, &tab_id, &cdp_session_id, &live_meta)
+            .await;
+        self.emit_live_state().await;
+        live_meta.lock().await.refresh_notify.notify_one();
 
         Ok(TabSummary {
             tab_id,
@@ -586,9 +1257,20 @@ impl BrowserManager {
             .await?;
         // Brief settle for initial frame commit.
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        let (committed, _) = committed_url_and_title(&profile.cdp, &cdp_sid)
+        let (committed, title) = committed_url_and_title(&profile.cdp, &cdp_sid)
             .await
             .unwrap_or((valid, String::new()));
+        let meta_opt = {
+            let guard = self.tabs.lock().await;
+            guard.get(tab_id).map(|t| Arc::clone(&t.live_meta))
+        };
+        if let Some(meta) = meta_opt {
+            let mut m = meta.lock().await;
+            m.url = committed.clone();
+            m.title = title;
+            m.refresh_notify.notify_one();
+        }
+        self.emit_live_state().await;
         Ok(committed)
     }
 
@@ -789,6 +1471,13 @@ impl BrowserManager {
                     .await?;
             }
         }
+        let meta_opt = {
+            let guard = self.tabs.lock().await;
+            guard.get(tab_id).map(|t| Arc::clone(&t.live_meta))
+        };
+        if let Some(meta) = meta_opt {
+            meta.lock().await.refresh_notify.notify_one();
+        }
         Ok(())
     }
 
@@ -821,13 +1510,21 @@ impl BrowserManager {
             guard.remove(tab_id)
         };
         if let Some(tab) = tab {
+            if let Some(task) = tab.live_screencast_task {
+                task.abort();
+            }
             if let Ok(profile) = self.get_running_profile(&tab.profile_id).await {
+                let _ = profile
+                    .cdp
+                    .send("Page.stopScreencast", json!({}), Some(&tab.cdp_session_id))
+                    .await;
                 let _ = fs::remove_dir_all(profile.uploads_dir.join(&tab.tab_id));
                 let _ = profile
                     .cdp
                     .send("Target.closeTarget", json!({ "targetId": tab.target_id }), None)
                     .await;
             }
+            self.emit_live_state().await;
         }
         Ok(())
     }
@@ -1504,136 +2201,158 @@ impl BrowserManager {
                 request_id,
                 profile_id: profile.profile_id.clone(),
                 tab_id: tab_id.to_owned(),
+                reason: reason.to_owned(),
                 is_active: false,
+                starting: false,
+                latest_frame: Arc::new(Mutex::new(None)),
                 waiter: Some(tx),
                 screencast_task: None,
             },
         );
+        self.emit_live_state().await;
         Ok((record, rx))
     }
 
-    /// Called by the Core-trusted takeover window when the user clicks **Take Control**.
-    /// Idempotent if already active (never spawns duplicate screencast loops). Uses `Weak`
-    /// references to avoid retaining `CdpPipeClient` across shutdown.
+    /// Called when the user clicks **Take Control** on a pending Bot takeover request.
+    /// Idempotent if already active. Attaches takeover frame mirroring onto the tab's live
+    /// screencast (starting the screencast if not yet running).
     pub async fn start_takeover(&self, request_id: &str, actor: &str) -> Result<String> {
-        let (tab_id, already_active) = {
+        let (tab_id, latest_frame) = {
+            let mut guard = self.takeovers.lock().await;
+            let t = guard
+                .get_mut(request_id)
+                .ok_or_else(|| BrowserError::TargetNotFound(request_id.to_owned()))?;
+            if t.is_active {
+                return Ok(t.tab_id.clone());
+            }
+            if t.starting {
+                return Err(BrowserError::PolicyDenied(format!(
+                    "takeover `{request_id}` is already starting"
+                )));
+            }
+            t.starting = true;
+            (t.tab_id.clone(), Arc::clone(&t.latest_frame))
+        };
+
+        let setup_res: Result<(Arc<RunningProfile>, String, Arc<Mutex<TabLiveMeta>>)> = async {
+            // Verify the tab is actually locked for this exact `request_id`.
+            let (meta, needs_screencast) = {
+                let guard = self.tabs.lock().await;
+                let tab = guard
+                    .get(&tab_id)
+                    .ok_or_else(|| BrowserError::TargetNotFound(tab_id.clone()))?;
+                if tab.control
+                    != (TabControlOwner::User {
+                        request_id: request_id.to_owned(),
+                    })
+                {
+                    return Err(BrowserError::PolicyDenied(format!(
+                        "tab `{tab_id}` is not locked for takeover `{request_id}`"
+                    )));
+                }
+                (Arc::clone(&tab.live_meta), tab.live_screencast_task.is_none())
+            };
+
+            let (profile, cdp_sid) = self.tab_profile_and_cdp(&tab_id).await?;
+            self.db
+                .browser()
+                .update_takeover_status(request_id, TAKEOVER_STATUS_ACTIVE, None, actor)
+                .await?;
+
+            {
+                let mut m = meta.lock().await;
+                m.control = "user".to_owned();
+                m.active_takeover = Some((request_id.to_owned(), Arc::clone(&latest_frame)));
+            }
+
+            if needs_screencast {
+                self.start_tab_live_screencast(&profile, &tab_id, &cdp_sid, &meta)
+                    .await;
+            }
+
+            Ok((profile, cdp_sid, meta))
+        }
+        .await;
+
+        let (profile, cdp_sid, meta) = match setup_res {
+            Ok(v) => v,
+            Err(err) => {
+                let mut guard = self.takeovers.lock().await;
+                if let Some(t) = guard.get_mut(request_id) {
+                    t.starting = false;
+                }
+                return Err(err);
+            }
+        };
+
+        let activated = {
+            let mut guard = self.takeovers.lock().await;
+            if let Some(t) = guard.get_mut(request_id) {
+                t.starting = false;
+                t.is_active = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if !activated {
+            meta.lock().await.active_takeover = None;
+            return Err(BrowserError::TargetNotFound(request_id.to_owned()));
+        }
+
+        // Seed an immediate initial takeover frame (from cached live frame or fresh capture) so
+        // static pages render right away.
+        if latest_frame.lock().await.is_none() {
+            let cached = meta.lock().await.latest_frame.clone();
+            let frame_opt = match cached {
+                Some(lf) => Some(TakeoverFrame {
+                    request_id: request_id.to_owned(),
+                    tab_id: tab_id.clone(),
+                    jpeg_b64: lf.jpeg_b64,
+                    width: lf.width,
+                    height: lf.height,
+                    url: lf.url,
+                }),
+                None => capture_takeover_frame(&profile.cdp, &cdp_sid, request_id, &tab_id)
+                    .await
+                    .ok(),
+            };
+            if let Some(frame) = frame_opt {
+                *latest_frame.lock().await = Some(frame.clone());
+                let _ = self.frames_tx.send(frame);
+            }
+        }
+
+        self.emit_live_state().await;
+        Ok(tab_id)
+    }
+
+    /// Returns the latest screencast frame for an active takeover, or captures an immediate JPEG
+    /// snapshot of the tab so a newly opened/reused takeover window renders static pages right away.
+    pub async fn current_takeover_frame(&self, request_id: &str) -> Result<TakeoverFrame> {
+        let (tab_id, latest_frame) = {
             let guard = self.takeovers.lock().await;
             let t = guard
                 .get(request_id)
                 .ok_or_else(|| BrowserError::TargetNotFound(request_id.to_owned()))?;
-            (t.tab_id.clone(), t.is_active)
-        };
-        if already_active {
-            return Ok(tab_id);
-        }
-
-        // Verify the tab is actually locked for this exact `request_id`.
-        {
-            let guard = self.tabs.lock().await;
-            let tab = guard
-                .get(&tab_id)
-                .ok_or_else(|| BrowserError::TargetNotFound(tab_id.clone()))?;
-            if tab.control != (TabControlOwner::User { request_id: request_id.to_owned() }) {
+            if !t.is_active {
                 return Err(BrowserError::PolicyDenied(format!(
-                    "tab `{tab_id}` is not locked for takeover `{request_id}`"
+                    "takeover `{request_id}` is not active yet"
                 )));
             }
+            (t.tab_id.clone(), Arc::clone(&t.latest_frame))
+        };
+        if let Some(existing) = latest_frame.lock().await.clone() {
+            return Ok(existing);
         }
-
         let (profile, cdp_sid) = self.tab_profile_and_cdp(&tab_id).await?;
-        self.db
-            .browser()
-            .update_takeover_status(request_id, TAKEOVER_STATUS_ACTIVE, None, actor)
-            .await?;
-
-        let _ = profile
-            .cdp
-            .send(
-                "Page.startScreencast",
-                json!({
-                    "format": "jpeg",
-                    "quality": 75,
-                    "maxWidth": 1280,
-                    "maxHeight": 800,
-                    "everyNthFrame": 1,
-                }),
-                Some(&cdp_sid),
-            )
-            .await?;
-
-        // Forward screencast frames using a Weak CDP handle so shutdown is never kept alive.
-        let mut rx = profile.cdp.subscribe_events();
-        let cdp_weak = Arc::downgrade(&profile.cdp);
-        let frames_tx = self.frames_tx.clone();
-        let req_id = request_id.to_owned();
-        let tid = tab_id.clone();
-        let sid_match = cdp_sid.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        if ev.method == "Page.screencastFrame"
-                            && ev.session_id.as_deref() == Some(sid_match.as_str())
-                        {
-                            let Some(cdp_ack) = cdp_weak.upgrade() else {
-                                break;
-                            };
-                            let Some(data) = ev.params.get("data").and_then(Value::as_str) else {
-                                continue;
-                            };
-                            let meta = ev.params.get("metadata");
-                            let width = meta
-                                .and_then(|m| m.get("deviceWidth"))
-                                .and_then(Value::as_u64)
-                                .unwrap_or(1280) as u32;
-                            let height = meta
-                                .and_then(|m| m.get("deviceHeight"))
-                                .and_then(Value::as_u64)
-                                .unwrap_or(800) as u32;
-                            let (url, _) = committed_url_and_title(&cdp_ack, &sid_match)
-                                .await
-                                .unwrap_or_default();
-                            let _ = frames_tx.send(TakeoverFrame {
-                                request_id: req_id.clone(),
-                                tab_id: tid.clone(),
-                                jpeg_b64: data.to_owned(),
-                                width,
-                                height,
-                                url,
-                            });
-                            if let Some(frame_sid) =
-                                ev.params.get("sessionId").and_then(Value::as_i64)
-                            {
-                                let _ = cdp_ack
-                                    .send(
-                                        "Page.screencastFrameAck",
-                                        json!({ "sessionId": frame_sid }),
-                                        Some(&sid_match),
-                                    )
-                                    .await;
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-
-        let mut guard = self.takeovers.lock().await;
-        if let Some(t) = guard.get_mut(request_id) {
-            if let Some(old) = t.screencast_task.replace(task) {
-                old.abort();
-            }
-            t.is_active = true;
-        } else {
-            task.abort();
-        }
-
-        Ok(tab_id)
+        let frame = capture_takeover_frame(&profile.cdp, &cdp_sid, request_id, &tab_id).await?;
+        *latest_frame.lock().await = Some(frame.clone());
+        Ok(frame)
     }
 
-    /// Forwards one user input event from `core-browser-takeover` into the active takeover tab.
+    /// Forwards one user input event into the active takeover tab.
     pub async fn send_takeover_input(&self, request_id: &str, input: TakeoverInput) -> Result<()> {
         let tab_id = {
             let guard = self.takeovers.lock().await;
@@ -1648,94 +2367,20 @@ impl BrowserManager {
             t.tab_id.clone()
         };
         let (profile, cdp_sid) = self.tab_profile_and_cdp(&tab_id).await?;
-        match input {
-            TakeoverInput::MouseMove { x, y } => {
-                let _ = profile
-                    .cdp
-                    .send(
-                        "Input.dispatchMouseEvent",
-                        json!({ "type": "mouseMoved", "x": x, "y": y }),
-                        Some(&cdp_sid),
-                    )
-                    .await?;
-            }
-            TakeoverInput::MouseDown { x, y, button } => {
-                let _ = profile
-                    .cdp
-                    .send(
-                        "Input.dispatchMouseEvent",
-                        json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 1 }),
-                        Some(&cdp_sid),
-                    )
-                    .await?;
-            }
-            TakeoverInput::MouseUp { x, y, button } => {
-                let _ = profile
-                    .cdp
-                    .send(
-                        "Input.dispatchMouseEvent",
-                        json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 1 }),
-                        Some(&cdp_sid),
-                    )
-                    .await?;
-            }
-            TakeoverInput::Wheel { x, y, delta_x, delta_y } => {
-                let _ = profile
-                    .cdp
-                    .send(
-                        "Input.dispatchMouseEvent",
-                        json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y }),
-                        Some(&cdp_sid),
-                    )
-                    .await?;
-            }
-            TakeoverInput::KeyDown { key, code, text, modifiers } => {
-                let _ = profile
-                    .cdp
-                    .send(
-                        "Input.dispatchKeyEvent",
-                        json!({ "type": "keyDown", "key": key, "code": code, "text": text, "modifiers": modifiers }),
-                        Some(&cdp_sid),
-                    )
-                    .await?;
-            }
-            TakeoverInput::KeyUp { key, code, modifiers } => {
-                let _ = profile
-                    .cdp
-                    .send(
-                        "Input.dispatchKeyEvent",
-                        json!({ "type": "keyUp", "key": key, "code": code, "modifiers": modifiers }),
-                        Some(&cdp_sid),
-                    )
-                    .await?;
-            }
-            TakeoverInput::InsertText { text } => {
-                let _ = profile
-                    .cdp
-                    .send("Input.insertText", json!({ "text": text }), Some(&cdp_sid))
-                    .await?;
-            }
-            TakeoverInput::Navigate { url } => {
-                let valid = validate_navigation_url(&url)?.to_string();
-                let _ = profile
-                    .cdp
-                    .send("Page.navigate", json!({ "url": valid }), Some(&cdp_sid))
-                    .await?;
-            }
-            TakeoverInput::Back => navigate_history(&profile.cdp, &cdp_sid, -1).await?,
-            TakeoverInput::Forward => navigate_history(&profile.cdp, &cdp_sid, 1).await?,
-            TakeoverInput::Reload => {
-                let _ = profile
-                    .cdp
-                    .send("Page.reload", json!({}), Some(&cdp_sid))
-                    .await?;
-            }
+        dispatch_cdp_input(&profile.cdp, &cdp_sid, input).await?;
+        let meta_opt = {
+            let guard = self.tabs.lock().await;
+            guard.get(&tab_id).map(|t| Arc::clone(&t.live_meta))
+        };
+        if let Some(meta) = meta_opt {
+            meta.lock().await.refresh_notify.notify_one();
         }
         Ok(())
     }
 
-    /// Ends temporary user handover, aborts the screencast loop, releases the `Owner::User` lock,
-    /// and resumes the waiting Bot without leaking any keystrokes or intermediate frames.
+    /// Ends temporary user handover, releases the `Owner::User` lock, and resumes the waiting
+    /// Bot without leaking any keystrokes or intermediate frames. Keeps the tab's live render
+    /// stream running while the tab remains open.
     /// When `cancelled` is `true` and the takeover only exists in SQLite (orphaned across a crash),
     /// still marks the DB row cancelled so ghost approval cards can always be dismissed.
     pub async fn finish_takeover(
@@ -1776,19 +2421,26 @@ impl BrowserManager {
 
         let mut current_url = String::new();
         if let Ok((profile, cdp_sid)) = self.tab_profile_and_cdp(&active.tab_id).await {
-            let _ = profile
-                .cdp
-                .send("Page.stopScreencast", json!({}), Some(&cdp_sid))
-                .await;
             if let Ok((u, _)) = committed_url_and_title(&profile.cdp, &cdp_sid).await {
                 current_url = u;
             }
         }
-        {
+        let meta_opt = {
             let mut guard = self.tabs.lock().await;
             if let Some(tab) = guard.get_mut(&active.tab_id) {
                 tab.control = TabControlOwner::Bot;
                 tab.tainted_password_nodes.clear();
+                Some(Arc::clone(&tab.live_meta))
+            } else {
+                None
+            }
+        };
+        if let Some(meta) = meta_opt {
+            let mut m = meta.lock().await;
+            m.control = "bot".to_owned();
+            m.active_takeover = None;
+            if !current_url.is_empty() {
+                m.url = current_url.clone();
             }
         }
 
@@ -1811,6 +2463,7 @@ impl BrowserManager {
         if let Some(tx) = active.waiter {
             let _ = tx.send(resolution.clone());
         }
+        self.emit_live_state().await;
         Ok(resolution)
     }
 
@@ -1852,13 +2505,24 @@ impl BrowserManager {
         }
 
         let running = self.profiles.lock().await.remove(profile_id);
+        let removed_tabs: Vec<ManagedTab> = {
+            let mut guard = self.tabs.lock().await;
+            let ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, tab)| tab.profile_id == profile_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
+        };
+        for tab in removed_tabs {
+            if let Some(task) = tab.live_screencast_task {
+                task.abort();
+            }
+        }
         let Some(running) = running else {
+            self.emit_live_state().await;
             return Ok(());
         };
-        self.tabs
-            .lock()
-            .await
-            .retain(|_, tab| tab.profile_id != profile_id);
         running.cdp.shutdown().await;
 
         if running.scope != BrowserProfileScope::Ephemeral {
@@ -1871,6 +2535,7 @@ impl BrowserManager {
                 .map_err(|e| BrowserError::Envelope(format!("seal join error: {e}")))??;
         }
         let _ = fs::remove_dir_all(&running.active_dir);
+        self.emit_live_state().await;
         Ok(())
     }
 
@@ -2359,4 +3024,227 @@ async fn navigate_history(cdp: &CdpPipeClient, cdp_sid: &str, delta: i64) -> Res
             .await?;
     }
     Ok(())
+}
+
+async fn dispatch_cdp_input(
+    cdp: &CdpPipeClient,
+    cdp_sid: &str,
+    input: TakeoverInput,
+) -> Result<()> {
+    match input {
+        TakeoverInput::MouseMove { x, y } => {
+            let _ = cdp
+                .send(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseMoved", "x": x, "y": y }),
+                    Some(cdp_sid),
+                )
+                .await?;
+        }
+        TakeoverInput::MouseDown { x, y, button } => {
+            let _ = cdp
+                .send(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 1 }),
+                    Some(cdp_sid),
+                )
+                .await?;
+        }
+        TakeoverInput::MouseUp { x, y, button } => {
+            let _ = cdp
+                .send(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 1 }),
+                    Some(cdp_sid),
+                )
+                .await?;
+        }
+        TakeoverInput::Wheel { x, y, delta_x, delta_y } => {
+            let _ = cdp
+                .send(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y }),
+                    Some(cdp_sid),
+                )
+                .await?;
+        }
+        TakeoverInput::KeyDown { key, code, text, modifiers } => {
+            let effective_text = text.or_else(|| (key == "Enter").then(|| "\r".to_owned()));
+            let mut params = json!({
+                "type": "keyDown",
+                "key": key,
+                "code": code,
+                "modifiers": modifiers,
+            });
+            if let Some(t) = effective_text {
+                params["text"] = Value::String(t.clone());
+                params["unmodifiedText"] = Value::String(t);
+            }
+            if let Some(vk) = windows_virtual_key_code(&key) {
+                params["windowsVirtualKeyCode"] = json!(vk);
+                params["nativeVirtualKeyCode"] = json!(vk);
+            }
+            let _ = cdp
+                .send("Input.dispatchKeyEvent", params, Some(cdp_sid))
+                .await?;
+        }
+        TakeoverInput::KeyUp { key, code, modifiers } => {
+            let mut params = json!({
+                "type": "keyUp",
+                "key": key,
+                "code": code,
+                "modifiers": modifiers,
+            });
+            if let Some(vk) = windows_virtual_key_code(&key) {
+                params["windowsVirtualKeyCode"] = json!(vk);
+                params["nativeVirtualKeyCode"] = json!(vk);
+            }
+            let _ = cdp
+                .send("Input.dispatchKeyEvent", params, Some(cdp_sid))
+                .await?;
+        }
+        TakeoverInput::InsertText { text } => {
+            let _ = cdp
+                .send("Input.insertText", json!({ "text": text }), Some(cdp_sid))
+                .await?;
+        }
+        TakeoverInput::Navigate { url } => {
+            let valid = validate_navigation_url(&url)?.to_string();
+            let _ = cdp
+                .send("Page.navigate", json!({ "url": valid }), Some(cdp_sid))
+                .await?;
+        }
+        TakeoverInput::Back => navigate_history(cdp, cdp_sid, -1).await?,
+        TakeoverInput::Forward => navigate_history(cdp, cdp_sid, 1).await?,
+        TakeoverInput::Reload => {
+            let _ = cdp
+                .send("Page.reload", json!({}), Some(cdp_sid))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn capture_live_frame(
+    cdp: &CdpPipeClient,
+    cdp_sid: &str,
+    tab_id: &str,
+    profile_id: &str,
+    control: &str,
+) -> Result<BrowserLiveFrame> {
+    let shot = cdp
+        .send(
+            "Page.captureScreenshot",
+            json!({ "format": "jpeg", "quality": 70 }),
+            Some(cdp_sid),
+        )
+        .await?;
+    let data = shot
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrowserError::Cdp("Page.captureScreenshot missing data".to_owned()))?;
+    let (width, height) = match cdp.send("Page.getLayoutMetrics", json!({}), Some(cdp_sid)).await {
+        Ok(metrics) => {
+            let vp = metrics
+                .get("cssLayoutViewport")
+                .or_else(|| metrics.get("layoutViewport"));
+            let w = vp
+                .and_then(|v| v.get("clientWidth"))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .unwrap_or(1280) as u32;
+            let h = vp
+                .and_then(|v| v.get("clientHeight"))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .unwrap_or(800) as u32;
+            (w, h)
+        }
+        Err(_) => (1280, 800),
+    };
+    let (url, title) = committed_url_and_title(cdp, cdp_sid)
+        .await
+        .unwrap_or_default();
+    Ok(BrowserLiveFrame {
+        tab_id: tab_id.to_owned(),
+        profile_id: profile_id.to_owned(),
+        jpeg_b64: data.to_owned(),
+        width,
+        height,
+        url,
+        title,
+        control: control.to_owned(),
+    })
+}
+
+async fn capture_takeover_frame(
+    cdp: &CdpPipeClient,
+    cdp_sid: &str,
+    request_id: &str,
+    tab_id: &str,
+) -> Result<TakeoverFrame> {
+    let shot = cdp
+        .send(
+            "Page.captureScreenshot",
+            json!({ "format": "jpeg", "quality": 75 }),
+            Some(cdp_sid),
+        )
+        .await?;
+    let data = shot
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrowserError::Cdp("Page.captureScreenshot missing data".to_owned()))?;
+    let (width, height) = match cdp.send("Page.getLayoutMetrics", json!({}), Some(cdp_sid)).await {
+        Ok(metrics) => {
+            let vp = metrics
+                .get("cssLayoutViewport")
+                .or_else(|| metrics.get("layoutViewport"));
+            let w = vp
+                .and_then(|v| v.get("clientWidth"))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .unwrap_or(1280) as u32;
+            let h = vp
+                .and_then(|v| v.get("clientHeight"))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .unwrap_or(800) as u32;
+            (w, h)
+        }
+        Err(_) => (1280, 800),
+    };
+    let (url, _) = committed_url_and_title(cdp, cdp_sid)
+        .await
+        .unwrap_or_default();
+    Ok(TakeoverFrame {
+        request_id: request_id.to_owned(),
+        tab_id: tab_id.to_owned(),
+        jpeg_b64: data.to_owned(),
+        width,
+        height,
+        url,
+    })
+}
+
+fn windows_virtual_key_code(key: &str) -> Option<i64> {
+    match key {
+        "Backspace" => Some(8),
+        "Tab" => Some(9),
+        "Enter" => Some(13),
+        "Shift" => Some(16),
+        "Control" => Some(17),
+        "Alt" => Some(18),
+        "Escape" => Some(27),
+        " " | "Spacebar" => Some(32),
+        "PageUp" => Some(33),
+        "PageDown" => Some(34),
+        "End" => Some(35),
+        "Home" => Some(36),
+        "ArrowLeft" => Some(37),
+        "ArrowUp" => Some(38),
+        "ArrowRight" => Some(39),
+        "ArrowDown" => Some(40),
+        "Delete" => Some(46),
+        _ => None,
+    }
 }

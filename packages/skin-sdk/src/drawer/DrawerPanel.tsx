@@ -8,6 +8,7 @@ import { SessionInspector } from "../components/inspector/SessionInspector.js";
 import { PackageManager } from "../components/packages/PackageManager.js";
 import { PluginSettingsForm } from "../components/PluginSettingsForm.js";
 import { ProjectCreateDialog } from "../components/project-create/ProjectCreateDialog.js";
+import { ProjectDeleteDialog } from "../components/projects/ProjectDeleteDialog.js";
 import type { DrawerRequest } from "./drawer-request.js";
 
 export interface DrawerPanelProps {
@@ -49,6 +50,15 @@ export function DrawerPanel({ request, onDirtyChange, onDone }: DrawerPanelProps
         <ProjectCreateDialog
           onCreated={request.onCreated}
           onDirtyChange={onDirtyChange}
+          onDone={onDone}
+          onCancel={onDone}
+        />
+      );
+    case "project_delete":
+      return (
+        <ProjectDeleteDialog
+          projectId={request.projectId}
+          onDeleted={request.onDeleted}
           onDone={onDone}
           onCancel={onDone}
         />

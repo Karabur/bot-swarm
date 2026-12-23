@@ -1,0 +1,382 @@
+/*
+ * Floating bottom-right live browser render stream and centered 70% expanded popup.
+ * All values come from --bs-* tokens in styles/theme.css.
+ */
+
+/* ---------- Mini bottom-right corner preview ---------- */
+
+.bs-browser-mini {
+  position: fixed;
+  right: var(--bs-space-16);
+  bottom: var(--bs-space-16);
+  z-index: var(--bs-z-floating);
+  width: min(296px, calc(100vw - 32px));
+  background: var(--bs-surface);
+  border: 1px solid var(--bs-border-strong);
+  border-radius: var(--bs-radius-lg);
+  box-shadow: var(--bs-shadow-md);
+  overflow: hidden;
+  user-select: none;
+  animation: bs-browser-enter var(--bs-motion-duration) ease-out;
+}
+
+.bs-browser-mini-viewport {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  background: var(--bs-browser-stage-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.bs-browser-mini-stream {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.bs-browser-placeholder {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--bs-space-6);
+  color: var(--bs-on-scrim);
+  opacity: 0.72;
+  font-size: var(--bs-font-size-sm);
+  padding: var(--bs-space-8);
+}
+
+/* Expand icon in the top-right corner of the render view; revealed on hover/focus without shift. */
+.bs-browser-expand-btn {
+  appearance: none;
+  position: absolute;
+  top: var(--bs-space-8);
+  right: var(--bs-space-8);
+  width: var(--bs-control-height);
+  height: var(--bs-control-height);
+  padding: 0;
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-scrim);
+  color: var(--bs-on-scrim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--bs-motion);
+}
+
+.bs-browser-mini:hover .bs-browser-expand-btn,
+.bs-browser-mini:focus-within .bs-browser-expand-btn {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.bs-browser-expand-btn:hover {
+  background: var(--bs-accent);
+  color: var(--bs-on-accent);
+}
+
+.bs-browser-mini-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--bs-space-8);
+  padding: var(--bs-space-6) var(--bs-space-8);
+  background: var(--bs-surface);
+  border-top: 1px solid var(--bs-divider);
+}
+
+.bs-browser-mini-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-6);
+  min-width: 0;
+  flex: 1;
+}
+
+.bs-browser-mini-host {
+  font-size: var(--bs-font-size-sm);
+  font-weight: 500;
+  color: var(--bs-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bs-browser-mini-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-4);
+  flex: none;
+}
+
+.bs-browser-mini-actions .bs-btn {
+  padding: var(--bs-space-2) var(--bs-space-8);
+  font-size: var(--bs-font-size-xs);
+  min-height: var(--bs-control-height-sm);
+  line-height: 1.2;
+}
+
+/* ---------- Centered 70% expanded popup ---------- */
+
+.bs-browser-popup-host {
+  position: fixed;
+  inset: 0;
+  z-index: var(--bs-z-modal);
+}
+
+.bs-browser-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--bs-overlay);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--bs-space-16);
+  animation: bs-browser-fade var(--bs-motion-duration) ease-out;
+}
+
+.bs-browser-popup {
+  width: 70vw;
+  height: 70vh;
+  min-width: min(560px, calc(100vw - 32px));
+  min-height: min(380px, calc(100vh - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  background: var(--bs-surface);
+  border: 1px solid var(--bs-border-strong);
+  border-radius: var(--bs-radius-xl);
+  box-shadow: var(--bs-shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  outline: none;
+  animation: bs-browser-enter var(--bs-motion-duration) ease-out;
+}
+
+.bs-browser-popup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--bs-space-8);
+  padding: var(--bs-space-8) var(--bs-space-12);
+  background: var(--bs-surface);
+  border-bottom: 1px solid var(--bs-divider);
+  flex: none;
+}
+
+.bs-browser-popup-nav {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-6);
+  min-width: 0;
+  flex: 1;
+}
+
+.bs-browser-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--bs-space-6);
+  padding: var(--bs-space-2) var(--bs-space-8);
+  border-radius: var(--bs-radius-full);
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text);
+  font-size: var(--bs-font-size-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+}
+
+.bs-browser-status-pill[data-state="user"] {
+  background: var(--bs-warning-soft);
+  color: var(--bs-warning);
+}
+
+.bs-browser-status-pill[data-state="pending"] {
+  background: var(--bs-warning-soft);
+  color: var(--bs-warning);
+}
+
+.bs-browser-icon-btn {
+  appearance: none;
+  width: var(--bs-control-height);
+  height: var(--bs-control-height);
+  padding: 0;
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+  transition: background var(--bs-motion), color var(--bs-motion);
+}
+
+.bs-browser-icon-btn:hover:not(:disabled) {
+  background: var(--bs-fill);
+  color: var(--bs-text);
+}
+
+.bs-browser-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.bs-browser-url-input {
+  flex: 1;
+  min-width: 0;
+  height: var(--bs-control-height);
+  font-family: var(--bs-font-mono);
+  font-size: var(--bs-font-size-sm);
+}
+
+.bs-browser-url-text {
+  flex: 1;
+  min-width: 0;
+  padding: var(--bs-space-4) var(--bs-space-8);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-bg);
+  color: var(--bs-text-muted);
+  font-family: var(--bs-font-mono);
+  font-size: var(--bs-font-size-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bs-browser-popup-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-6);
+  flex: none;
+}
+
+.bs-browser-tabs {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-4);
+  padding: var(--bs-space-4) var(--bs-space-12);
+  background: var(--bs-bg);
+  border-bottom: 1px solid var(--bs-divider);
+  overflow-x: auto;
+  flex: none;
+}
+
+.bs-browser-tab {
+  appearance: none;
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  padding: var(--bs-space-4) var(--bs-space-8);
+  background: transparent;
+  color: var(--bs-text-muted);
+  font-family: inherit;
+  font-size: var(--bs-font-size-sm);
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+}
+
+.bs-browser-tab:hover {
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text);
+}
+
+.bs-browser-tab[data-active="true"] {
+  background: var(--bs-selected);
+  color: var(--bs-text);
+  font-weight: 600;
+}
+
+.bs-browser-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--bs-space-10);
+  padding: var(--bs-space-6) var(--bs-space-12);
+  background: var(--bs-warning-soft);
+  color: var(--bs-text);
+  font-size: var(--bs-font-size-sm);
+  border-bottom: 1px solid var(--bs-divider);
+  flex: none;
+}
+
+.bs-browser-banner-text {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bs-browser-note-input {
+  width: 220px;
+  height: var(--bs-control-height);
+  flex: none;
+  font-size: var(--bs-font-size-sm);
+}
+
+.bs-browser-error-bar {
+  padding: var(--bs-space-6) var(--bs-space-12);
+  flex: none;
+}
+
+.bs-browser-stage {
+  flex: 1;
+  min-height: 0;
+  background: var(--bs-browser-stage-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  position: relative;
+}
+
+.bs-browser-viewport {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  outline: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.bs-browser-viewport[data-interactive="true"] {
+  cursor: default;
+}
+
+@keyframes bs-browser-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes bs-browser-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bs-browser-mini,
+  .bs-browser-backdrop,
+  .bs-browser-popup {
+    animation: none;
+  }
+}

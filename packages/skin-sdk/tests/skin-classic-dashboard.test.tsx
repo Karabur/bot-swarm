@@ -284,4 +284,142 @@ describe("skin-classic-dashboard", () => {
       expect(view.container.querySelector('[data-testid="files-overview"]')).not.toBeNull(),
     );
   });
+
+  it("opens the Delete Project drawer from sidebar and side panel, deletes the Project, and leaves view valid", async () => {
+    const sdk = createTestSdk();
+    act(() => sdk.store.loadSnapshot(twoProjectSnapshot()));
+    sdk.transport.onInvoke("project_read_manifest", () => null);
+    sdk.transport.onInvoke("project_delete", (args) => {
+      const id = String(args?.project_id);
+      act(() => sdk.store.applyDelta({ type: "entity_removed", entity_kind: "project", id }));
+      return {
+        project_id: id,
+        name: "Beta Launch",
+        cancelled_sessions: 0,
+        deleted_sessions: 0,
+        workspace_removed: true,
+      };
+    });
+
+    const view = mountDashboard(sdk);
+    // Open Delete Project from the sidebar row.
+    view.click('[data-delete-project="proj_beta"]');
+    expect(view.drawerKind()).toBe("project_delete");
+    fireEvent.click(need(view.container, '[data-action="cancel-delete-project"]'));
+    expect(view.drawerKind()).toBeNull();
+
+    // Open Beta Launch's group chat, then open Delete Project from the right side panel.
+    view.click('[data-project-id="proj_beta"] [data-action="select-project"]');
+    expect(need(view.container, ".dash-side-panel .bs-proj-details-name").textContent).toBe(
+      "Beta Launch",
+    );
+    view.click('.dash-side-panel [data-action="delete-project"]');
+    expect(view.drawerKind()).toBe("project_delete");
+
+    fireEvent.click(need(view.container, '[data-action="confirm-delete-project"]'));
+    await waitFor(() => expect(view.drawerKind()).toBeNull());
+    expect(callsOf(sdk, "project_delete")).toEqual([{ project_id: "proj_beta" }]);
+    expect(view.container.querySelector('[data-project-id="proj_beta"]')).toBeNull();
+    // View fell back cleanly to an existing Bot/Project.
+    expect(need(view.container, ".dash-side-panel .bs-proj-details-name").textContent).toBe(
+      "Acme Billing",
+    );
+  });
+
+  it("shows active sessions in both Project->Bot and Bot->Project sidebar views and keeps them in sync", async () => {
+    const sdk = createTestSdk();
+    act(() => sdk.store.loadSnapshot(twoProjectSnapshot()));
+    let writerChats: Array<{
+      session_id: string;
+      project_id: string | null;
+      title: string;
+      created_at_ms: number;
+      updated_at_ms: number;
+      finished_at_ms?: number | null;
+    }> = [
+      { session_id: "sess_w_beta", project_id: "proj_beta", title: "Launch plan", created_at_ms: 2, updated_at_ms: 20 },
+      { session_id: "sess_w_free", project_id: null, title: "Scratch notes", created_at_ms: 1, updated_at_ms: 10 },
+    ];
+    sdk.transport.onInvoke("chat_list", (args) => {
+      if (args?.bot_id !== "bot_writer") return [];
+      if (args?.all_projects) return writerChats;
+      return writerChats.filter((c) => (c.project_id ?? null) === (args?.project_id ?? null));
+    });
+    sdk.transport.onInvoke("chat_history", (args) => ({ session_id: args?.session_id ?? null, messages: [] }));
+    sdk.transport.onInvoke("chat_command_run", (args) => {
+      const next = {
+        session_id: "sess_w_beta_2",
+        project_id: (args?.project_id as string | null) ?? null,
+        title: "New chat",
+        created_at_ms: 3,
+        updated_at_ms: 30,
+      };
+      writerChats = [next, ...writerChats];
+      return { kind: "new_session", session_id: next.session_id, reused: false };
+    });
+    sdk.transport.onInvoke("chat_finish", (args) => {
+      writerChats = writerChats.map((c) =>
+        c.session_id === args?.session_id ? { ...c, finished_at_ms: 99 } : c,
+      );
+      return null;
+    });
+
+    const view = mountDashboard(sdk);
+    // Both Project->Bot->Session and Bot->Project->Session render the same session, and Bot also renders "No Project".
+    await waitFor(() => {
+      expect(
+        view.container.querySelector('[data-project-group="proj_beta"] [data-project-bot-id="bot_writer"]'),
+      ).not.toBeNull();
+      expect(
+        view.container.querySelector('[data-bot-group="bot_writer"] [data-bot-project-id="proj_beta"]'),
+      ).not.toBeNull();
+      expect(
+        view.container.querySelector('[data-bot-group="bot_writer"] [data-bot-project-id=""]'),
+      ).not.toBeNull();
+    });
+
+    // Clicking the session in ProjectList selects it in BOTH ProjectList and BotRoster.
+    view.click('[data-project-group="proj_beta"] [data-chat-session-id="sess_w_beta"]');
+    await waitFor(() => {
+      expect(
+        need(
+          view.container,
+          '[data-project-group="proj_beta"] [data-chat-session-id="sess_w_beta"]',
+        ).getAttribute("data-selected"),
+      ).toBe("true");
+      expect(
+        need(
+          view.container,
+          '[data-bot-group="bot_writer"] [data-chat-session-id="sess_w_beta"]',
+        ).getAttribute("data-selected"),
+      ).toBe("true");
+    });
+
+    // Starting a new chat from Project->Bot immediately appears in BOTH views.
+    view.click('[data-new-chat-project-bot="proj_beta:bot_writer"]');
+    await waitFor(() => {
+      expect(
+        view.container.querySelector('[data-project-group="proj_beta"] [data-chat-session-id="sess_w_beta_2"]'),
+      ).not.toBeNull();
+      expect(
+        view.container.querySelector('[data-bot-group="bot_writer"] [data-chat-session-id="sess_w_beta_2"]'),
+      ).not.toBeNull();
+    });
+
+    // Finishing both Beta Launch chats hides Writer under Beta Launch and removes Beta Launch under Writer.
+    view.click('[data-project-group="proj_beta"] [data-finish-chat="sess_w_beta_2"]');
+    view.click('[data-project-group="proj_beta"] [data-finish-chat="sess_w_beta"]');
+    await waitFor(() => {
+      expect(
+        view.container.querySelector('[data-project-group="proj_beta"] [data-project-bot-id="bot_writer"]'),
+      ).toBeNull();
+      expect(
+        view.container.querySelector('[data-bot-group="bot_writer"] [data-bot-project-id="proj_beta"]'),
+      ).toBeNull();
+    });
+    // The "No Project" group stays visible under Writer.
+    expect(
+      view.container.querySelector('[data-bot-group="bot_writer"] [data-bot-project-id=""]'),
+    ).not.toBeNull();
+  });
 });

@@ -404,6 +404,20 @@ pub struct ProjectSaveResponse {
     pub pending_reason: Option<String>,
 }
 
+/// Result of `project_delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDeleteResponse {
+    pub project_id: ProjectId,
+    pub name: String,
+    /// Number of active/running sessions cancelled before deleting the Project.
+    pub cancelled_sessions: usize,
+    /// Number of sessions (chats and tasks) removed with the Project.
+    pub deleted_sessions: usize,
+    /// `true` when the Project's internal cloud workspace folder (`<home>/projects/<id>`) was
+    /// removed. Always `false` for repo-backed Projects (user repositories are never deleted).
+    pub workspace_removed: bool,
+}
+
 /// One Bot of this node in `bot_list_all`, whatever Projects it is attached to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotListItem {
@@ -2092,6 +2106,219 @@ pub async fn project_set_icon_as(
     project_update_settings(state, project_id, |settings| settings.icon = icon).await
 }
 
+/// Deletes a Project as Core (used by tests and internal callers).
+pub async fn project_delete_impl(
+    state: &DesktopHostState,
+    project_id: String,
+) -> Result<ProjectDeleteResponse> {
+    let pid = project_id.parse::<ProjectId>()?;
+    project_delete_as(state, &IpcCaller::Core, &pid).await
+}
+
+/// Deletes a Project on behalf of `caller` (Bot Swarm's own UI only, audited with the caller).
+///
+/// Cancels active sessions in the Project, cleans up Bot Swarm's stored data (sessions, group
+/// chat history, recent files, Project-scoped Bots, config trust hashes, and task worktrees),
+/// detaches global Bots (without deleting them), and removes `<home>/projects/<id>` for
+/// cloud-anchored Projects. User repositories and mounted local folders are never deleted.
+pub async fn project_delete_as(
+    state: &DesktopHostState,
+    caller: &IpcCaller,
+    project_id: &ProjectId,
+) -> Result<ProjectDeleteResponse> {
+    guard_package_change(
+        state,
+        caller,
+        caller.is_own_ui(),
+        "project.delete",
+        project_id.as_str(),
+    )
+    .await?;
+
+    let record = state
+        .db
+        .projects()
+        .get_project(project_id)
+        .await?
+        .ok_or_else(|| DesktopError::NotFound(format!("project `{project_id}`")))?;
+
+    // Unregister first so no new sessions or group-chat wakes start while we tear down.
+    state.scheduler.unregister_project(project_id);
+
+    let repo_root =
+        bs_storage::resolve_project_repo_root(&record, bs_storage::os_user_home().as_deref());
+    let sessions = state
+        .db
+        .sessions()
+        .list_sessions(Some(project_id), None)
+        .await?;
+    let mut cancelled_sessions = 0usize;
+    for sess in &sessions {
+        if !sess.state.is_terminal() {
+            match state.scheduler.cancel_session(&sess.session_id).await {
+                Ok(()) => cancelled_sessions += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        project_id = %project_id,
+                        session_id = %sess.session_id,
+                        error = %err,
+                        "could not cancel active session while deleting project"
+                    );
+                }
+            }
+        }
+        if let (Some(repo), Some(wt_path), Some(wt_branch)) = (
+            repo_root.as_ref(),
+            sess.worktree_path.as_ref(),
+            sess.worktree_branch.as_ref(),
+        ) {
+            let bot_id = sess
+                .bot_id
+                .clone()
+                .unwrap_or_else(|| BotId::new("bot_contractor"));
+            if let Ok(wt) = state
+                .worktree_manager
+                .reopen_task_worktree(
+                    repo,
+                    &sess.session_id,
+                    &bot_id,
+                    wt_branch,
+                    Path::new(wt_path),
+                )
+                .await
+            {
+                if let Err(err) = state
+                    .worktree_manager
+                    .cleanup_worktree(repo, &wt, true)
+                    .await
+                {
+                    tracing::warn!(
+                        project_id = %project_id,
+                        session_id = %sess.session_id,
+                        error = %err,
+                        "could not clean up task worktree while deleting project"
+                    );
+                }
+            }
+        }
+    }
+
+    let actor = caller.audit_actor();
+
+    // Remove any Project-scoped Bots (global Bots are never deleted, only detached).
+    let scoped_bots = state.db.bots().list_bots_in_scope(Some(project_id)).await?;
+    for bot in &scoped_bots {
+        state
+            .scheduler
+            .unregister_bot(Some(project_id), &bot.bot_id);
+        let bot_toml = Path::new(&bot.workspace_path).join("bot.toml");
+        let _ = ConfigTrustVerifier::revoke_trust(&state.db, &bot_toml, &actor).await;
+        state
+            .db
+            .bots()
+            .delete_bot(Some(project_id), &bot.bot_id)
+            .await?;
+    }
+
+    // Revoke config trust for this Project's `project.toml`.
+    let project_toml = Path::new(&record.anchor_path).join(bs_proto::PROJECT_TOML);
+    let _ = ConfigTrustVerifier::revoke_trust(&state.db, &project_toml, &actor).await;
+
+    // Clean up stored Project data in SQLite.
+    let deleted_session_ids = state.db.sessions().delete_for_project(project_id).await?;
+    let deleted_sessions = deleted_session_ids.len();
+    let _ = state.db.group_chat().delete_for_project(project_id).await?;
+    let _ = state
+        .db
+        .recent_files()
+        .delete_for_project(project_id)
+        .await?;
+    let _ = state
+        .db
+        .browser()
+        .delete_settings_for_project(project_id.as_str())
+        .await?;
+    state.db.projects().delete_project(project_id).await?;
+
+    // Clear in-memory router state and live World Graph (broadcasts `EntityRemoved` deltas).
+    state.group_chat.remove_project(project_id);
+    state.world_hub.remove_project(project_id);
+
+    // Clean up Bot Swarm-owned directories on disk (never user repositories or mounted folders).
+    for sid in &deleted_session_ids {
+        if let Ok(dir) = state.paths.session_attachments_dir(sid) {
+            if dir.is_dir() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+    let wt_dir = state.paths.project_worktrees_dir(project_id);
+    if wt_dir.is_dir() {
+        let _ = fs::remove_dir_all(&wt_dir);
+    }
+
+    let workspace_removed = if record.repo_path.is_none() {
+        match state.paths.project_dir(project_id) {
+            Ok(expected_dir) if expected_dir.is_dir() => {
+                let canonical_expected = fs::canonicalize(&expected_dir).ok();
+                let canonical_anchor = fs::canonicalize(&record.anchor_path).ok();
+                let canonical_projects = fs::canonicalize(state.paths.projects_dir()).ok();
+                if let (Some(exp), Some(anc), Some(root)) =
+                    (canonical_expected, canonical_anchor, canonical_projects)
+                {
+                    if exp == anc && exp.starts_with(&root) && exp != root {
+                        match fs::remove_dir_all(&exp) {
+                            Ok(()) => true,
+                            Err(err) => {
+                                tracing::warn!(
+                                    project_id = %project_id,
+                                    path = %exp.display(),
+                                    error = %err,
+                                    "could not remove cloud project workspace directory"
+                                );
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+
+    audit_best_effort(
+        state,
+        actor,
+        "project.delete",
+        project_id.as_str().to_owned(),
+        "allow",
+        serde_json::json!({
+            "name": record.name,
+            "anchor_path": record.anchor_path,
+            "repo_path": record.repo_path,
+            "cancelled_sessions": cancelled_sessions,
+            "deleted_sessions": deleted_sessions,
+            "scoped_bots_removed": scoped_bots.len(),
+            "workspace_removed": workspace_removed,
+        }),
+    )
+    .await;
+
+    Ok(ProjectDeleteResponse {
+        project_id: record.project_id,
+        name: record.name,
+        cancelled_sessions,
+        deleted_sessions,
+        workspace_removed,
+    })
+}
+
 /// The manifest of a `project_save_manifest` call. An editor that does not know `bots` or
 /// `icon` (it sends no such field) keeps the Project's current Bots and icon instead of
 /// clearing them.
@@ -3498,6 +3725,18 @@ pub async fn project_set_icon(
         icon,
     )
     .await
+}
+
+/// Deletes a Project and its Bot Swarm state (chats, tasks, recent files); see
+/// [`project_delete_as`]. User repositories and mounted local folders are never deleted.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn project_delete(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    project_id: String,
+) -> Result<ProjectDeleteResponse> {
+    let caller = classify_ipc_caller(state.inner(), window.label());
+    project_delete_as(state.inner(), &caller, &project_id.parse::<ProjectId>()?).await
 }
 
 async fn project_set_bot_attached(

@@ -38,3 +38,40 @@ External bot/agent projects worth revisiting for product, UX, workflow, and pack
 
 7. **Agent-first documentation & distribution:**
    - Publishing `/llms.txt`, `/llms-full.txt`, `.md` twins for every web page, and JSON manifests (`/skills.json`, `/resources.json`) lets agents install workflows and read docs directly without scraping HTML. Worth considering for Bot Swarm's own docs, skins, and workflow catalogs later.
+
+---
+
+## TypingMind Custom (TypingMind for Teams)
+
+- **URL:** <https://custom.typingmind.com/>
+- **What it is:** A white-label, bring-your-own-keys (BYOK) AI chat workspace for teams, enterprises, and agencies (cloud-hosted or self-hosted via Docker) that centralizes multiple LLM providers, custom AI agents, MCP/plugin integrations, knowledge bases, and enterprise governance behind one customizable frontend.
+
+### Ideas worth drawing inspiration from
+
+1. **Multi-provider BYOK workspace without exposing raw keys:**
+   - Connects OpenAI, Anthropic, Google Gemini, Azure OpenAI, AWS Bedrock, OpenRouter, and local endpoints (Ollama/LM Studio) centrally so users get curated models and agents without handling provider API keys directly.
+   - Aligns with Bot Swarm's vault/secret-placeholder design and native API harness, and offers a useful model if Bot Swarm later supports shared or multi-user nodes.
+
+2. **Granular, reusable usage limits & cost controls ("Limit Groups"):**
+   - Caps message counts, message lengths, and token/character spend across four scopes—global, per-model, per-agent, and per-user—paired with token and cost analytics dashboards.
+   - Strong pattern for Bot Swarm budget guardrails on scheduled `automation` and background `task` sessions so a runaway loop cannot silently burn through API quotas.
+
+3. **Multi-mode plugin & MCP model with per-tool toggles:**
+   - Supports plugins implemented as sandboxed JavaScript, declarative HTTP Actions (with JMESPath response filtering and separate admin vs. per-user settings), or MCP servers (both a remote MCP store and a local private connector via `npx`/`uvx`/Docker).
+   - Lets operators toggle individual tools on or off inside an MCP server to block destructive actions—a clean UX pattern for Bot Swarm's QuickJS plugins and MCP tool permissions.
+
+4. **Scoped Projects & Knowledge Bases with clickable citations:**
+   - Projects isolate chat history, custom instructions, files, and model settings per workspace; Knowledge Bases index uploaded documents alongside live connectors (Google Drive, Notion, Confluence, GitHub) and surface clickable source citations in responses.
+   - Good UX benchmark alongside Bot Swarm's composable `project.toml` context mounts (local folders, SSH, Google Drive, Linear) and future retrieval/citation views.
+
+5. **Interactive Artifacts & Canvas editor:**
+   - Moves iterative writing, code, and UI mockup work out of a linear chat stream into a side-by-side interactive Canvas with live rendering and direct edits.
+   - Worth tracking as a Skin SDK surface for reviewing Bot drafts, reports, and generated UI alongside chat.
+
+6. **White-label theming & lightweight UI overrides:**
+   - Offers custom domains, branding, welcome messages, color palettes, and custom CSS/HTML/JS injection so teams and agencies can tailor the interface without maintaining a fork.
+   - Complements Bot Swarm's Skin SDK: full custom skins cover radical layout changes, while lightweight palette/brand/CSS overlays lower the bar for everyday customization.
+
+7. **GitHub-installable Markdown Skills & portable Agent bundles:**
+   - Installs modular Markdown-based AI Skills straight from GitHub repositories and packages custom agents (system instructions, model pairing, scoped knowledge, and plugins) for easy sharing and import/export.
+   - Closely parallels Bot Swarm's portable Bot workspaces (`SOUL.md`, `AGENTS.md`, `bot.toml`) and future skill/template catalog UX.

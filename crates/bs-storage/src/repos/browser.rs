@@ -353,6 +353,20 @@ impl BrowserRepo {
             .await
     }
 
+    /// Removes project-scoped browser settings (`project:<project_id>`), if any exist.
+    pub async fn delete_settings_for_project(&self, project_id: &str) -> Result<bool> {
+        let scope_key = format!("project:{project_id}");
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "DELETE FROM browser_settings WHERE scope_key = ?1",
+                    params![scope_key],
+                )?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
     // --- Profiles ------------------------------------------------------------------------
 
     /// Records or touches a persistent profile when a browser session opens it.

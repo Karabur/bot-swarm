@@ -3,16 +3,19 @@
 
 use anyhow::Result;
 use bs_desktop::ipc_commands::{
-    bot_list_all_impl, bot_save_workspace_impl, project_manifest_from_ipc,
-    project_read_manifest_impl, project_save_manifest_as, project_save_manifest_impl,
-    project_set_bot_attached_as, project_set_icon_as, IpcCaller,
+    bot_list_all_impl, bot_save_workspace_impl, chat_send_message_impl, group_chat_post_impl,
+    project_delete_as, project_delete_impl, project_manifest_from_ipc, project_read_manifest_impl,
+    project_save_manifest_as, project_save_manifest_impl, project_set_bot_attached_as,
+    project_set_icon_as, IpcCaller,
 };
 use bs_desktop::onboarding::{bootstrap_first_run_workspace, HarnessChoice, STARTER_PROJECT_ID};
 use bs_desktop::state::{AckTestExecutor, DesktopHostState};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
 use bs_desktop::DesktopError;
-use bs_proto::{BotId, BotManifest, ContextMountSpec, ProjectId, ProjectManifest};
-use bs_storage::{AppPaths, ConfigTrustVerifier, StoredTrustStatus};
+use bs_proto::{
+    BotId, BotManifest, ContextMountSpec, ProjectId, ProjectManifest, WorldDelta, WorldEntityKind,
+};
+use bs_storage::{AppPaths, ConfigTrustVerifier, RecentFileRecord, StoredTrustStatus};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -420,5 +423,207 @@ async fn settings_saves_never_change_the_trust_of_project_toml() -> Result<()> {
             .is_err_and(|err| err.to_string().contains("changed outside Bot Swarm")),
         "{refused:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_delete_cleans_cloud_project_keeps_global_bots_and_local_mounts() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = new_state(&tmp).await?;
+    let local_mount = tmp.path().join("user-docs");
+    std::fs::create_dir_all(&local_mount)?;
+    let user_file = local_mount.join("important.md");
+    std::fs::write(&user_file, "keep me")?;
+
+    let helper = BotId::new("bot_helper");
+    bot_save_workspace_impl(
+        &state,
+        helper.to_string(),
+        None,
+        bot_manifest("Helper"),
+        "# Soul".to_owned(),
+        "# Agents".to_owned(),
+    )
+    .await?;
+
+    let proj_a = ProjectId::new("proj_alpha");
+    let proj_b = ProjectId::new("proj_beta");
+    project_save_manifest_impl(
+        &state,
+        None,
+        ProjectManifest {
+            icon: Some("rocket".to_owned()),
+            project_id: proj_a.clone(),
+            name: "Alpha".to_owned(),
+            bots: vec![helper.clone()],
+            context: vec![ContextMountSpec::LocalDir {
+                path: local_mount.clone(),
+                label: Some("Docs".to_owned()),
+            }],
+        },
+    )
+    .await?;
+    project_save_manifest_impl(
+        &state,
+        None,
+        ProjectManifest {
+            icon: None,
+            project_id: proj_b.clone(),
+            name: "Beta".to_owned(),
+            bots: vec![helper.clone()],
+            context: Vec::new(),
+        },
+    )
+    .await?;
+
+    // Populate chat session, group chat message, and recent file for proj_alpha.
+    chat_send_message_impl(
+        &state,
+        Some(helper.to_string()),
+        Some(proj_a.to_string()),
+        None,
+        "Hello alpha".to_owned(),
+    )
+    .await?;
+    group_chat_post_impl(
+        &state,
+        "proj:proj_alpha:workspace".to_owned(),
+        Some(proj_a.to_string()),
+        None,
+        "Group note".to_owned(),
+        None,
+    )
+    .await?;
+    state
+        .db
+        .recent_files()
+        .record(&RecentFileRecord {
+            project_id: proj_a.clone(),
+            mount_id: "local_dir".to_owned(),
+            uri: "local://local_dir/important.md".to_owned(),
+            name: "important.md".to_owned(),
+            display_path: "important.md".to_owned(),
+            insert_path: user_file.to_string_lossy().into_owned(),
+            mount_kind: "local_dir".to_owned(),
+            opened_at_ms: 100,
+        })
+        .await?;
+
+    let cloud_dir = state.paths.project_dir(&proj_a)?;
+    assert!(cloud_dir.is_dir());
+
+    // An unknown window is refused and leaves the Project intact.
+    let unknown = IpcCaller::UnknownWindow {
+        label: "popup".to_owned(),
+    };
+    let refused = project_delete_as(&state, &unknown, &proj_a).await;
+    assert!(
+        matches!(refused, Err(DesktopError::UntrustedWindowCaller { .. })),
+        "{refused:?}"
+    );
+    assert!(state.db.projects().get_project(&proj_a).await?.is_some());
+
+    // Delete as the main skin.
+    let skin = IpcCaller::Skin {
+        skin_id: "bundled.skin-classic-dashboard".to_owned(),
+    };
+    let mut rx = state.world_hub.subscribe();
+    let res = project_delete_as(&state, &skin, &proj_a).await?;
+    assert_eq!(res.project_id, proj_a);
+    assert_eq!(res.name, "Alpha");
+    assert!(res.deleted_sessions >= 1);
+    assert!(res.workspace_removed);
+
+    // Project, its sessions, group messages, recent files, and cloud workspace are gone.
+    assert!(state.db.projects().get_project(&proj_a).await?.is_none());
+    assert!(!state.scheduler.is_project_registered(&proj_a));
+    assert!(state
+        .db
+        .sessions()
+        .list_sessions(Some(&proj_a), None)
+        .await?
+        .is_empty());
+    assert!(state
+        .db
+        .group_chat()
+        .list_group_messages_tail("proj:proj_alpha:workspace", None, 10)
+        .await?
+        .is_empty());
+    assert!(state
+        .db
+        .recent_files()
+        .list(Some(&proj_a), 10)
+        .await?
+        .is_empty());
+    assert!(!cloud_dir.exists());
+
+    // Mounted user folder is untouched.
+    assert_eq!(std::fs::read_to_string(&user_file)?, "keep me");
+
+    // Global Bot stays intact and is detached from proj_alpha while staying on proj_beta.
+    let bots = bot_list_all_impl(&state).await?;
+    let helper_item = bots
+        .iter()
+        .find(|b| b.bot_id == helper)
+        .expect("global bot kept");
+    assert_eq!(helper_item.project_ids, vec![proj_b.clone()]);
+
+    // World Graph removed proj_alpha and emitted EntityRemoved.
+    let snap = state.world_hub.snapshot();
+    assert!(!snap.projects.iter().any(|p| p.id == proj_a));
+    assert!(snap.projects.iter().any(|p| p.id == proj_b));
+    let mut saw_removed = false;
+    while let Ok(delta) = rx.try_recv() {
+        if matches!(
+            delta,
+            WorldDelta::EntityRemoved {
+                entity_kind: WorldEntityKind::Project,
+                ref id,
+            } if id == proj_a.as_str()
+        ) {
+            saw_removed = true;
+        }
+    }
+    assert!(saw_removed, "expected EntityRemoved delta for proj_alpha");
+
+    // Deleting again returns NotFound.
+    let again = project_delete_impl(&state, proj_a.to_string()).await;
+    assert!(
+        matches!(again, Err(DesktopError::NotFound(_))),
+        "{again:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_delete_leaves_repo_backed_directory_untouched() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = new_state(&tmp).await?;
+    let repo_dir = tmp.path().join("my-repo");
+    std::fs::create_dir_all(&repo_dir)?;
+    let readme = repo_dir.join("README.md");
+    std::fs::write(&readme, "# My Repo")?;
+
+    let proj = ProjectId::new("proj_repo");
+    project_save_manifest_impl(
+        &state,
+        Some(repo_dir.to_string_lossy().into_owned()),
+        ProjectManifest {
+            icon: None,
+            project_id: proj.clone(),
+            name: "My Repo".to_owned(),
+            bots: Vec::new(),
+            context: Vec::new(),
+        },
+    )
+    .await?;
+    let dot_dir = repo_dir.join(".bot-swarm");
+    assert!(dot_dir.join("project.toml").is_file());
+
+    let res = project_delete_impl(&state, proj.to_string()).await?;
+    assert!(!res.workspace_removed);
+    assert!(state.db.projects().get_project(&proj).await?.is_none());
+    assert!(readme.is_file());
+    assert!(dot_dir.join("project.toml").is_file());
     Ok(())
 }

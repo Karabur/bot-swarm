@@ -510,6 +510,14 @@ async fn run_loop(
                         inner.sync_watches_logged().await;
                     }
                 }
+                Ok(WorldDelta::EntityRemoved {
+                    entity_kind: bs_proto::WorldEntityKind::Project,
+                    id,
+                }) => {
+                    if let Ok(project_id) = id.parse::<ProjectId>() {
+                        inner.forget_project(&project_id);
+                    }
+                }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => inner.sync_watches_logged().await,
                 Err(broadcast::error::RecvError::Closed) => world_open = false,
@@ -574,6 +582,18 @@ impl Inner {
             .unwrap_or_else(|p| p.into_inner())
             .known_projects
             .contains(project_id)
+    }
+
+    fn forget_project(&self, project_id: &ProjectId) {
+        let mut guard = self.watch.lock().unwrap_or_else(|p| p.into_inner());
+        guard.known_projects.remove(project_id);
+        guard.project_files.retain(|_, pid| pid != project_id);
+        guard
+            .known_bots
+            .retain(|(scope, _)| scope.as_ref() != Some(project_id));
+        guard
+            .bot_files
+            .retain(|_, (scope, _)| scope.as_ref() != Some(project_id));
     }
 
     async fn sync_watches_logged(&self) {

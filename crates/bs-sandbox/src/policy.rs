@@ -278,6 +278,43 @@ impl SandboxSpec {
         ]
     }
 
+    /// Returns the standard high-risk user and Bot Swarm paths that must be denied to the
+    /// OS-sandboxed browser sibling process.
+    ///
+    /// Unlike [`Self::default_denied_paths`] (which denies the entire `browsers/` tree to Bots so
+    /// agents can never touch browser storage directly), the browser process needs read-only
+    /// access to its managed runtime under `browsers/runtimes/` and read-write access to its own
+    /// active profile under `browsers/active/<profile_id>/`. Sealed envelopes (`browsers/profiles`)
+    /// and every other Bot Swarm tree remain denied.
+    pub fn default_browser_denied_paths(
+        user_home: Option<&Path>,
+        bot_swarm_home: &Path,
+    ) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(home) = user_home {
+            paths.extend([
+                home.join(".ssh"),
+                home.join(".aws"),
+                home.join(".gnupg"),
+                home.join(".config").join("gh"),
+            ]);
+        }
+        paths.extend([
+            bot_swarm_home.join("packages"),
+            bot_swarm_home.join("vault"),
+            bot_swarm_home.join("state.db"),
+            bot_swarm_home.join("state.db-wal"),
+            bot_swarm_home.join("state.db-shm"),
+            bot_swarm_home.join("node.json"),
+            bot_swarm_home.join("run"),
+            bot_swarm_home.join("bots"),
+            bot_swarm_home.join("projects"),
+            bot_swarm_home.join("workdir"),
+            bot_swarm_home.join("browsers").join("profiles"),
+        ]);
+        paths
+    }
+
     /// Serializes this specification as pretty JSON for diagnostics and audit inspection.
     pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
@@ -598,6 +635,26 @@ mod tests {
         assert!(paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/packages")));
         assert!(paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/vault")));
         assert!(paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/bots")));
+        assert!(paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/browsers")));
+
+        let browser_paths = SandboxSpec::default_browser_denied_paths(
+            Some(Path::new("/Users/tester")),
+            Path::new("/Users/tester/.bot-swarm"),
+        );
+        assert!(browser_paths.contains(&PathBuf::from("/Users/tester/.ssh")));
+        assert!(browser_paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/vault")));
+        assert!(browser_paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/state.db")));
+        assert!(browser_paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/bots")));
+        assert!(browser_paths.contains(&PathBuf::from(
+            "/Users/tester/.bot-swarm/browsers/profiles"
+        )));
+        assert!(!browser_paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/browsers")));
+        assert!(!browser_paths.contains(&PathBuf::from(
+            "/Users/tester/.bot-swarm/browsers/active"
+        )));
+        assert!(!browser_paths.contains(&PathBuf::from(
+            "/Users/tester/.bot-swarm/browsers/runtimes"
+        )));
 
         let spec = SandboxSpec::new("/tmp/workspace");
         let json = spec.to_json_pretty()?;
