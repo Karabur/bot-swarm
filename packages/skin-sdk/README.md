@@ -147,7 +147,7 @@ export function MySkin() {
 5. **Run `npm run build:skins` after each change** and commit `skin.js`. A test fails when a committed `skin.js` is stale.
 6. **Test the root component** in `packages/skin-sdk/tests/skin-<name>.test.tsx` with `renderWithSdk()`.
 
-The build does not put React or the SDK into `skin.js`. It rewrites the imports of `@bot-swarm/skin-sdk`, `react` and `react/jsx-runtime` to `skin://sdk/` URLs, so the page holds one copy of each.
+The build does not put React or the SDK into `skin.js`. It rewrites the imports of `@bot-swarm/skin-sdk`, `react`, `react-dom` (`createPortal`, `flushSync`) and `react/jsx-runtime` to `skin://sdk/` URLs, so the page holds one copy of each. A skin cannot import another library: the build stops with an error.
 
 ## Commands
 

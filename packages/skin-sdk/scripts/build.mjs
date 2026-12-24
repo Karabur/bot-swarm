@@ -11,13 +11,15 @@ const distDir = resolve(pkgRoot, "dist");
 rmSync(distDir, { recursive: true, force: true });
 mkdirSync(distDir, { recursive: true });
 
-// One build with code splitting: `index.js` (the SDK), `react.js` and `jsx-runtime.js` (the
-// React copy that skins import) share React through a common chunk, so a page holds one React.
+// One build with code splitting: `index.js` (the SDK), `react.js`, `react-dom.js` and
+// `jsx-runtime.js` (the React copy that skins import) share React through common chunks, so a
+// page holds one React.
 // CSS imported by the SDK goes to `index.css`.
 await build({
   entryPoints: {
     index: resolve(pkgRoot, "src/index.ts"),
     react: resolve(pkgRoot, "src/vendor/react.ts"),
+    "react-dom": resolve(pkgRoot, "src/vendor/react-dom.ts"),
     "jsx-runtime": resolve(pkgRoot, "src/vendor/jsx-runtime.ts"),
   },
   outdir: distDir,
