@@ -242,6 +242,14 @@ pub async fn pending_approvals(state: &DesktopHostState) -> Result<Vec<PendingAp
             takeover.project_id,
         ));
     }
+    for mcp_req in crate::mcp_commands::mcp_requests_pending_impl(state, label).await? {
+        items.push(PendingApproval::new(
+            format!("mcp-request:{}", mcp_req.request_id),
+            "mcp_request",
+            mcp_req.bot_id,
+            mcp_req.project_id,
+        ));
+    }
     let world = state.world_hub.snapshot();
     let bots = world.bots.iter().map(|bot| bot.id.to_string()).collect();
     let projects = world

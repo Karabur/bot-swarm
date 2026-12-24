@@ -1,0 +1,687 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bot Swarm — MCP Servers</title>
+  <!-- settings-shell:style -->
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f6f8;
+      --panel: #ffffff;
+      --border: #d9dee7;
+      --text: #1b2230;
+      --muted: #5d6b82;
+      --accent: #2f6fe4;
+      --danger: #d93545;
+      --warn: #b7791f;
+      --ok: #1f9d57;
+      --input-bg: #ffffff;
+      --control: #eef1f5;
+      --code-bg: #f3f5f8;
+      --chip: #eef1f5;
+      --primary-bg: #2f6fe4;
+      --accent-soft: rgba(47, 111, 228, 0.10);
+      --accent-line: rgba(47, 111, 228, 0.35);
+      --accent-text: #1f56c0;
+      --danger-text: #b4232f;
+      --danger-soft: rgba(217, 53, 69, 0.08);
+      --danger-line: rgba(217, 53, 69, 0.45);
+      --warn-text: #8a5a00;
+      --warn-soft: rgba(183, 121, 31, 0.10);
+      --ok-text: #157a43;
+      --ok-soft: rgba(31, 157, 87, 0.10);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0f16;
+        --panel: #141925;
+        --border: #273043;
+        --text: #edf2f8;
+        --muted: #93a1b8;
+        --accent: #4f8cff;
+        --danger: #ff5c6c;
+        --warn: #f5a623;
+        --ok: #38c976;
+        --input-bg: #0c1018;
+        --control: #1d2536;
+        --code-bg: #090c12;
+        --chip: #1a2130;
+        --primary-bg: #1f3c78;
+        --accent-soft: rgba(79, 140, 255, 0.16);
+        --accent-line: rgba(79, 140, 255, 0.35);
+        --accent-text: #8bb4ff;
+        --danger-text: #ff9ba5;
+        --danger-soft: rgba(255, 92, 108, 0.14);
+        --danger-line: rgba(255, 92, 108, 0.5);
+        --warn-text: #ffd084;
+        --warn-soft: rgba(245, 166, 35, 0.14);
+        --ok-text: #8ae7b0;
+        --ok-soft: rgba(56, 201, 118, 0.12);
+      }
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 10px; }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .field input, .field select, .field textarea { width: 100%; box-sizing: border-box; }
+    .field textarea { min-height: 62px; font-family: ui-monospace, monospace; font-size: 12px; }
+    .item-row { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 12px; }
+    .item-row:first-child { border-top: none; padding-top: 0; margin-top: 0; }
+    .name { font-weight: 600; }
+    .mono { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); word-break: break-all; }
+    .tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+    .tabs button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent-line); }
+    .actions-box { margin-top: 10px; padding: 10px; background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+    .action-item { padding: 4px 0; border-top: 1px solid var(--border); }
+    .action-item:first-child { border-top: none; padding-top: 0; }
+    .auth-drawer { margin-top: 10px; padding: 10px; background: var(--control); border-radius: 8px; }
+    .quote { margin: 6px 0; padding: 6px 10px; border-left: 3px solid var(--border); color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <!-- settings-shell:nav -->
+  <main class="page">
+    <header>
+      <h1>MCP Servers</h1>
+      <p class="sub">Bot Swarm manages external MCP servers on behalf of your Bots. Credentials and OAuth tokens stay encrypted in Bot Swarm's vault and are never exposed to Bots. Servers can be Global, per Project, or per Bot.</p>
+    </header>
+
+    <section class="group" id="pending-section" hidden>
+      <h2>Waiting for Approval</h2>
+      <div class="card pad" id="pending-list"></div>
+    </section>
+
+    <section class="group">
+      <h2>Configured MCP Servers</h2>
+      <div class="tabs" id="scope-tabs">
+        <button type="button" data-scope="all" aria-pressed="true">All</button>
+        <button type="button" data-scope="global" aria-pressed="false">Global</button>
+        <button type="button" data-scope="project" aria-pressed="false">Per Project</button>
+        <button type="button" data-scope="bot" aria-pressed="false">Per Bot</button>
+      </div>
+      <div class="card pad" id="servers-list"></div>
+    </section>
+
+    <section class="group">
+      <h2>Add MCP Server</h2>
+      <div class="card pad">
+        <div class="grid">
+          <div class="field">
+            <label for="f-name">Name (slug)</label>
+            <input id="f-name" type="text" placeholder="e.g. linear, github, postgres" />
+          </div>
+          <div class="field">
+            <label for="f-display">Display Name</label>
+            <input id="f-display" type="text" placeholder="e.g. Linear MCP" />
+          </div>
+          <div class="field">
+            <label for="f-scope">Scope</label>
+            <select id="f-scope">
+              <option value="global">Global (all Projects &amp; Bots)</option>
+              <option value="project">Per Project</option>
+              <option value="bot">Per Bot</option>
+            </select>
+          </div>
+          <div class="field" id="f-project-wrap" hidden>
+            <label for="f-project">Project</label>
+            <select id="f-project"></select>
+          </div>
+          <div class="field" id="f-bot-wrap" hidden>
+            <label for="f-bot">Bot</label>
+            <select id="f-bot"></select>
+          </div>
+          <div class="field">
+            <label for="f-transport">Transport</label>
+            <select id="f-transport">
+              <option value="http">Remote HTTP (Streamable HTTP / SSE)</option>
+              <option value="stdio">Local Process (Stdio)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field" style="margin-top:10px;">
+          <label for="f-desc">Description (optional)</label>
+          <input id="f-desc" type="text" placeholder="What this MCP server provides" />
+        </div>
+
+        <div id="http-fields" class="grid" style="margin-top:10px;">
+          <div class="field">
+            <label for="f-url">Server URL</label>
+            <input id="f-url" type="text" placeholder="mcp.example.com/mcp" />
+          </div>
+          <div class="field">
+            <label for="f-auth">Authentication</label>
+            <select id="f-auth">
+              <option value="none">None</option>
+              <option value="oauth2">OAuth 2.1 (Browser Sign-in)</option>
+              <option value="bearer_token">Bearer Token</option>
+              <option value="api_key">API Key Header</option>
+              <option value="headers">Custom Secret Headers</option>
+            </select>
+          </div>
+          <div class="field" id="f-header-name-wrap" hidden>
+            <label for="f-header-name">Header Name</label>
+            <input id="f-header-name" type="text" placeholder="X-API-Key" />
+          </div>
+          <div class="field" id="f-token-wrap" hidden>
+            <label for="f-token">Secret Token / API Key (stored in Vault)</label>
+            <input id="f-token" type="password" placeholder="Stored encrypted in vault" />
+          </div>
+        </div>
+
+        <div id="stdio-fields" hidden style="margin-top:10px;">
+          <div class="grid">
+            <div class="field">
+              <label for="f-cmd">Command</label>
+              <input id="f-cmd" type="text" placeholder="e.g. npx, uvx, /usr/local/bin/mcp-server" />
+            </div>
+            <div class="field">
+              <label for="f-args">Arguments (one per line or space-separated)</label>
+              <input id="f-args" type="text" placeholder="e.g. -y @modelcontextprotocol/server-github" />
+            </div>
+            <div class="field">
+              <label for="f-cwd">Working Directory (optional)</label>
+              <input id="f-cwd" type="text" placeholder="Optional folder path" />
+            </div>
+          </div>
+          <div class="grid">
+            <div class="field">
+              <label for="f-env">Environment Variables (KEY=VALUE per line)</label>
+              <textarea id="f-env" placeholder="LOG_LEVEL=info"></textarea>
+            </div>
+            <div class="field">
+              <label for="f-secret-env">Secret Env Variables (KEY=SECRET per line, stored in Vault)</label>
+              <textarea id="f-secret-env" placeholder="GITHUB_TOKEN=ghp_..."></textarea>
+            </div>
+          </div>
+        </div>
+
+        <div class="row" style="margin-top:12px;">
+          <button type="button" id="btn-add" class="primary">Add MCP Server</button>
+          <span id="add-status" class="status"></span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args || {});
+      const el = (tag, attrs, text) => {
+        const node = document.createElement(tag);
+        if (attrs) {
+          for (const [k, v] of Object.entries(attrs)) {
+            if (v === undefined || v === null || v === false) continue;
+            if (k === "class") node.className = v;
+            else if (k === "text") node.textContent = v;
+            else node.setAttribute(k, v === true ? "" : String(v));
+          }
+        }
+        if (text !== undefined) node.textContent = text;
+        return node;
+      };
+      const clear = (node) => { while (node.firstChild) node.removeChild(node.firstChild); };
+
+      let currentView = null;
+      let scopeFilter = "all";
+
+      const scopeLabel = (s) => {
+        if (s.scope === "global") return "Global";
+        if (s.scope === "project") {
+          const p = (currentView?.projects || []).find(([id]) => id === s.project_id);
+          return "Project: " + (p ? p[1] : (s.project_id || ""));
+        }
+        if (s.scope === "bot") {
+          const b = (currentView?.bots || []).find(([id]) => id === s.bot_id);
+          return "Bot: " + (b ? b[1] : (s.bot_id || ""));
+        }
+        return s.scope;
+      };
+
+      const authBadgeClass = (status) => {
+        if (status === "authorized" || status === "not_required") return "badge ok";
+        if (status === "pending" || status === "unauthorized" || status === "expired") return "badge warn";
+        if (status === "error") return "badge danger";
+        return "badge";
+      };
+
+      const parseKvLines = (text) => {
+        const out = {};
+        for (const raw of (text || "").split("\n")) {
+          const line = raw.trim();
+          if (!line || line.startsWith("#")) continue;
+          const eq = line.indexOf("=");
+          if (eq <= 0) continue;
+          out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+        }
+        return out;
+      };
+
+      const parseArgs = (raw) => {
+        const t = (raw || "").trim();
+        if (!t) return [];
+        return t.split(/\s+/).filter(Boolean);
+      };
+
+      const renderPending = () => {
+        const section = document.getElementById("pending-section");
+        const list = document.getElementById("pending-list");
+        clear(list);
+        const pending = currentView?.pending_requests || [];
+        section.hidden = pending.length === 0;
+        for (const req of pending) {
+          const row = el("div", { class: "item-row" });
+          const head = el("div", { class: "row" });
+          head.appendChild(el("span", { class: "badge warn" }, req.kind === "create" ? "Create MCP Server" : "Authorize MCP Server"));
+          head.appendChild(el("span", { class: "name" }, req.server_name));
+          head.appendChild(el("span", { class: "badge" }, req.scope));
+          row.appendChild(head);
+
+          if (req.reason) {
+            row.appendChild(el("div", { class: "quote" }, req.reason));
+          }
+          if (req.kind === "create" && req.payload && req.payload.transport) {
+            const tr = req.payload.transport;
+            const detail = tr.kind === "http"
+              ? "HTTP: " + (tr.url || "")
+              : "Stdio: " + (tr.command || "") + " " + ((tr.args || []).join(" "));
+            row.appendChild(el("div", { class: "mono" }, detail));
+          }
+
+          const controls = el("div", { class: "row" });
+          const statusEl = el("span", { class: "status" });
+
+          if (req.kind === "authorize" && req.payload && req.payload.auth_kind === "oauth2") {
+            const oauthBtn = el("button", { type: "button", class: "primary" }, "Authorize in Browser");
+            oauthBtn.addEventListener("click", async () => {
+              oauthBtn.disabled = true;
+              statusEl.textContent = "Opening browser for OAuth sign-in…";
+              try {
+                await invoke("mcp_request_start_oauth", { request_id: req.request_id });
+                statusEl.textContent = "Waiting for browser callback…";
+              } catch (err) {
+                statusEl.textContent = String(err);
+                oauthBtn.disabled = false;
+              }
+            });
+            controls.appendChild(oauthBtn);
+          } else {
+            let tokenInput = null;
+            if (req.kind === "authorize" && req.payload && req.payload.auth_kind !== "none") {
+              tokenInput = el("input", { type: "password", placeholder: "Enter token / API key" });
+              controls.appendChild(tokenInput);
+            }
+            const approveBtn = el("button", { type: "button", class: "primary" }, "Approve");
+            approveBtn.addEventListener("click", async () => {
+              approveBtn.disabled = true;
+              try {
+                let auth = null;
+                if (tokenInput && tokenInput.value.trim()) {
+                  const ak = req.payload?.auth_kind || "bearer_token";
+                  auth = ak === "api_key"
+                    ? { api_key: tokenInput.value.trim() }
+                    : { bearer_token: tokenInput.value.trim() };
+                }
+                await invoke("mcp_request_resolve", {
+                  payload: { request_id: req.request_id, approve: true, auth }
+                });
+                await load();
+              } catch (err) {
+                statusEl.textContent = String(err);
+                approveBtn.disabled = false;
+              }
+            });
+            controls.appendChild(approveBtn);
+          }
+
+          const denyBtn = el("button", { type: "button" }, "Deny");
+          denyBtn.addEventListener("click", async () => {
+            denyBtn.disabled = true;
+            try {
+              await invoke("mcp_request_resolve", {
+                payload: { request_id: req.request_id, approve: false }
+              });
+              await load();
+            } catch (err) {
+              statusEl.textContent = String(err);
+              denyBtn.disabled = false;
+            }
+          });
+          controls.appendChild(denyBtn);
+          controls.appendChild(statusEl);
+          row.appendChild(controls);
+          list.appendChild(row);
+        }
+      };
+
+      const renderServers = () => {
+        const list = document.getElementById("servers-list");
+        clear(list);
+        const all = currentView?.servers || [];
+        const filtered = scopeFilter === "all" ? all : all.filter((s) => s.scope === scopeFilter);
+        if (filtered.length === 0) {
+          list.appendChild(el("p", { class: "sub" }, "No MCP servers configured in this scope yet."));
+          return;
+        }
+        for (const srv of filtered) {
+          const row = el("div", { class: "item-row" });
+          const head = el("div", { class: "row" });
+          head.appendChild(el("span", { class: "name" }, srv.display_name || srv.name));
+          head.appendChild(el("span", { class: "mono" }, srv.name));
+          head.appendChild(el("span", { class: "badge" }, scopeLabel(srv)));
+          head.appendChild(el("span", { class: authBadgeClass(srv.auth_status) }, srv.auth_status.replaceAll("_", " ")));
+          if (!srv.enabled) head.appendChild(el("span", { class: "badge" }, "disabled"));
+          if (srv.connected) head.appendChild(el("span", { class: "badge ok" }, "connected"));
+          row.appendChild(head);
+
+          if (srv.description) {
+            row.appendChild(el("div", { class: "sub", style: "margin-top:4px;" }, srv.description));
+          }
+          const trSummary = srv.transport?.kind === "http"
+            ? "HTTP · " + (srv.transport.url || "")
+            : "Stdio · " + (srv.transport?.command || "") + " " + ((srv.transport?.args || []).join(" "));
+          row.appendChild(el("div", { class: "mono", style: "margin-top:4px;" }, trSummary));
+          if (srv.last_error) {
+            row.appendChild(el("div", { class: "sub", style: "color:var(--danger-text);margin-top:4px;" }, "Last error: " + srv.last_error));
+          }
+
+          const actionsContainer = el("div");
+          const authContainer = el("div");
+          const statusEl = el("span", { class: "status" });
+
+          const btns = el("div", { class: "row" });
+
+          const inspectBtn = el("button", { type: "button" }, "Inspect Actions");
+          inspectBtn.addEventListener("click", async () => {
+            inspectBtn.disabled = true;
+            statusEl.textContent = "Connecting…";
+            try {
+              const res = await invoke("mcp_server_inspect_actions", { server_id: srv.server_id, refresh: true });
+              statusEl.textContent = "";
+              clear(actionsContainer);
+              const box = el("div", { class: "actions-box" });
+              const tools = res.actions?.tools || [];
+              const resources = res.actions?.resources || [];
+              const prompts = res.actions?.prompts || [];
+              box.appendChild(el("div", { class: "name" },
+                "Actions: " + tools.length + " tools, " + resources.length + " resources, " + prompts.length + " prompts"
+              ));
+              for (const t of tools) {
+                const item = el("div", { class: "action-item" });
+                item.appendChild(el("span", { class: "name" }, t.name));
+                if (t.description) item.appendChild(el("span", { class: "sub" }, " — " + t.description));
+                box.appendChild(item);
+              }
+              for (const r of resources) {
+                const item = el("div", { class: "action-item" });
+                item.appendChild(el("span", { class: "name" }, "[resource] " + (r.name || r.uri)));
+                item.appendChild(el("span", { class: "mono" }, " (" + r.uri + ")"));
+                box.appendChild(item);
+              }
+              for (const p of prompts) {
+                const item = el("div", { class: "action-item" });
+                item.appendChild(el("span", { class: "name" }, "[prompt] " + p.name));
+                if (p.description) item.appendChild(el("span", { class: "sub" }, " — " + p.description));
+                box.appendChild(item);
+              }
+              actionsContainer.appendChild(box);
+            } catch (err) {
+              statusEl.textContent = String(err);
+            } finally {
+              inspectBtn.disabled = false;
+            }
+          });
+          btns.appendChild(inspectBtn);
+
+          if (srv.transport_kind === "http") {
+            const oauthBtn = el("button", { type: "button" }, "OAuth Sign-in");
+            oauthBtn.addEventListener("click", async () => {
+              oauthBtn.disabled = true;
+              statusEl.textContent = "Opening browser…";
+              try {
+                await invoke("mcp_server_start_oauth", { server_id: srv.server_id, scopes: null });
+                statusEl.textContent = "Complete sign-in in your browser, then refresh.";
+                setTimeout(() => void load(), 3000);
+              } catch (err) {
+                statusEl.textContent = String(err);
+              } finally {
+                oauthBtn.disabled = false;
+              }
+            });
+            btns.appendChild(oauthBtn);
+          }
+
+          const credBtn = el("button", { type: "button" }, "Set Credentials");
+          credBtn.addEventListener("click", () => {
+            if (authContainer.firstChild) {
+              clear(authContainer);
+              return;
+            }
+            const drawer = el("div", { class: "auth-drawer" });
+            if (srv.transport_kind === "stdio") {
+              const ta = el("textarea", { placeholder: "SECRET_KEY=value (one per line)" });
+              ta.style.width = "100%";
+              ta.style.minHeight = "56px";
+              drawer.appendChild(el("div", { class: "sub" }, "Store secret environment variables in Bot Swarm Vault:"));
+              drawer.appendChild(ta);
+              const saveBtn = el("button", { type: "button", class: "primary" }, "Save Secret Env");
+              saveBtn.addEventListener("click", async () => {
+                try {
+                  await invoke("mcp_server_set_auth", {
+                    server_id: srv.server_id,
+                    auth: { secret_env: parseKvLines(ta.value) }
+                  });
+                  clear(authContainer);
+                  await load();
+                } catch (err) {
+                  statusEl.textContent = String(err);
+                }
+              });
+              const r = el("div", { class: "row" });
+              r.appendChild(saveBtn);
+              drawer.appendChild(r);
+            } else {
+              const kindSel = el("select");
+              for (const [val, label] of [["bearer_token", "Bearer Token"], ["api_key", "API Key"], ["headers", "Custom Secret Headers"]]) {
+                const o = el("option", { value: val }, label);
+                if (srv.auth_kind === val) o.selected = true;
+                kindSel.appendChild(o);
+              }
+              const hdrInput = el("input", { type: "text", placeholder: "Header name (for API Key, e.g. X-API-Key)", value: srv.auth_metadata?.header_name || "" });
+              const valInput = el("input", { type: "password", placeholder: "Secret token / key (or KEY=VALUE for headers)" });
+              const r1 = el("div", { class: "row" });
+              r1.appendChild(kindSel);
+              r1.appendChild(hdrInput);
+              r1.appendChild(valInput);
+              drawer.appendChild(r1);
+              const saveBtn = el("button", { type: "button", class: "primary" }, "Save to Vault");
+              saveBtn.addEventListener("click", async () => {
+                const k = kindSel.value;
+                const v = valInput.value.trim();
+                const auth = { auth_kind: k };
+                if (k === "bearer_token") auth.bearer_token = v;
+                else if (k === "api_key") {
+                  auth.api_key = v;
+                  if (hdrInput.value.trim()) auth.header_name = hdrInput.value.trim();
+                } else if (k === "headers") {
+                  auth.secret_headers = parseKvLines(v);
+                }
+                try {
+                  await invoke("mcp_server_set_auth", { server_id: srv.server_id, auth });
+                  clear(authContainer);
+                  await load();
+                } catch (err) {
+                  statusEl.textContent = String(err);
+                }
+              });
+              const r2 = el("div", { class: "row" });
+              r2.appendChild(saveBtn);
+              drawer.appendChild(r2);
+            }
+            authContainer.appendChild(drawer);
+          });
+          btns.appendChild(credBtn);
+
+          if (srv.auth_status === "authorized") {
+            const revokeBtn = el("button", { type: "button" }, "Revoke Auth");
+            revokeBtn.addEventListener("click", async () => {
+              try {
+                await invoke("mcp_server_revoke_auth", { server_id: srv.server_id });
+                await load();
+              } catch (err) {
+                statusEl.textContent = String(err);
+              }
+            });
+            btns.appendChild(revokeBtn);
+          }
+
+          const toggleBtn = el("button", { type: "button" }, srv.enabled ? "Disable" : "Enable");
+          toggleBtn.addEventListener("click", async () => {
+            try {
+              await invoke("mcp_server_set_enabled", { server_id: srv.server_id, enabled: !srv.enabled });
+              await load();
+            } catch (err) {
+              statusEl.textContent = String(err);
+            }
+          });
+          btns.appendChild(toggleBtn);
+
+          const delBtn = el("button", { type: "button", class: "danger" }, "Delete");
+          delBtn.addEventListener("click", async () => {
+            try {
+              await invoke("mcp_server_delete", { server_id: srv.server_id });
+              await load();
+            } catch (err) {
+              statusEl.textContent = String(err);
+            }
+          });
+          btns.appendChild(delBtn);
+          btns.appendChild(statusEl);
+
+          row.appendChild(btns);
+          row.appendChild(authContainer);
+          row.appendChild(actionsContainer);
+          list.appendChild(row);
+        }
+      };
+
+      const syncScopeSelects = () => {
+        const pSel = document.getElementById("f-project");
+        const bSel = document.getElementById("f-bot");
+        clear(pSel);
+        clear(bSel);
+        for (const [id, name] of (currentView?.projects || [])) {
+          pSel.appendChild(el("option", { value: id }, name + " (" + id + ")"));
+        }
+        for (const [id, name] of (currentView?.bots || [])) {
+          bSel.appendChild(el("option", { value: id }, name + " (" + id + ")"));
+        }
+      };
+
+      const load = async () => {
+        currentView = await invoke("mcp_settings_view");
+        syncScopeSelects();
+        renderPending();
+        renderServers();
+      };
+
+      // Form visibility toggles
+      const scopeEl = document.getElementById("f-scope");
+      const transportEl = document.getElementById("f-transport");
+      const authEl = document.getElementById("f-auth");
+      const updateFormVisibility = () => {
+        document.getElementById("f-project-wrap").hidden = scopeEl.value !== "project";
+        document.getElementById("f-bot-wrap").hidden = scopeEl.value !== "bot";
+        const isHttp = transportEl.value === "http";
+        document.getElementById("http-fields").hidden = !isHttp;
+        document.getElementById("stdio-fields").hidden = isHttp;
+        const ak = authEl.value;
+        document.getElementById("f-header-name-wrap").hidden = !isHttp || ak !== "api_key";
+        document.getElementById("f-token-wrap").hidden = !isHttp || (ak !== "bearer_token" && ak !== "api_key");
+      };
+      scopeEl.addEventListener("change", updateFormVisibility);
+      transportEl.addEventListener("change", updateFormVisibility);
+      authEl.addEventListener("change", updateFormVisibility);
+      updateFormVisibility();
+
+      // Scope filter tabs
+      document.getElementById("scope-tabs").addEventListener("click", (ev) => {
+        const btn = ev.target.closest("button[data-scope]");
+        if (!btn) return;
+        scopeFilter = btn.getAttribute("data-scope") || "all";
+        for (const b of document.querySelectorAll("#scope-tabs button")) {
+          b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+        }
+        renderServers();
+      });
+
+      // Add server submit
+      document.getElementById("btn-add").addEventListener("click", async () => {
+        const statusEl = document.getElementById("add-status");
+        statusEl.textContent = "Saving…";
+        try {
+          const scope = scopeEl.value;
+          const isHttp = transportEl.value === "http";
+          const secretEnv = parseKvLines(document.getElementById("f-secret-env").value);
+          const transport = isHttp
+            ? { kind: "http", url: document.getElementById("f-url").value.trim(), headers: {} }
+            : {
+                kind: "stdio",
+                command: document.getElementById("f-cmd").value.trim(),
+                args: parseArgs(document.getElementById("f-args").value),
+                cwd: document.getElementById("f-cwd").value.trim() || null,
+                env: parseKvLines(document.getElementById("f-env").value),
+                secret_env_keys: Object.keys(secretEnv),
+              };
+          const authKind = isHttp ? authEl.value : "none";
+          const headerName = document.getElementById("f-header-name").value.trim() || null;
+          const tokenVal = document.getElementById("f-token").value.trim();
+
+          let auth = null;
+          if (isHttp && tokenVal) {
+            auth = authKind === "api_key"
+              ? { auth_kind: authKind, api_key: tokenVal, header_name: headerName }
+              : { auth_kind: authKind, bearer_token: tokenVal };
+          } else if (!isHttp && Object.keys(secretEnv).length > 0) {
+            auth = { secret_env: secretEnv };
+          }
+
+          await invoke("mcp_server_upsert", {
+            payload: {
+              server: {
+                name: document.getElementById("f-name").value.trim(),
+                display_name: document.getElementById("f-display").value.trim() || null,
+                description: document.getElementById("f-desc").value.trim() || null,
+                scope,
+                project_id: scope === "project" ? document.getElementById("f-project").value : null,
+                bot_id: scope === "bot" ? document.getElementById("f-bot").value : null,
+                transport,
+                auth_kind: authKind,
+                auth_metadata: headerName ? { header_name: headerName } : {},
+                enabled: true,
+              },
+              auth,
+            }
+          });
+          document.getElementById("f-name").value = "";
+          document.getElementById("f-display").value = "";
+          document.getElementById("f-desc").value = "";
+          document.getElementById("f-url").value = "";
+          document.getElementById("f-token").value = "";
+          document.getElementById("f-cmd").value = "";
+          document.getElementById("f-args").value = "";
+          document.getElementById("f-env").value = "";
+          document.getElementById("f-secret-env").value = "";
+          statusEl.textContent = "Saved.";
+          await load();
+        } catch (err) {
+          statusEl.textContent = String(err);
+        }
+      });
+
+      void load();
+      setInterval(() => { void load(); }, 5000);
+    })();
+  </script>
+</body>
+</html>

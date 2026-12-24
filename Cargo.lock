@@ -628,7 +628,10 @@ name = "bs-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "bs-proto",
+ "futures-util",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tempfile",
@@ -636,6 +639,7 @@ dependencies = [
  "tokio",
  "tracing",
  "ulid",
+ "url",
 ]
 
 [[package]]
@@ -743,6 +747,7 @@ dependencies = [
  "http",
  "libc",
  "notify",
+ "rand 0.9.5",
  "regex",
  "reqwest 0.12.28",
  "serde",

@@ -8,6 +8,7 @@ pub mod conn_limits;
 pub mod daemon;
 pub mod integration_cmd;
 pub mod logging;
+pub mod mcp_cmd;
 pub mod package_cmd;
 pub mod provider_cli;
 pub mod sandbox_cmd;

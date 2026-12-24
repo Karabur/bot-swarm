@@ -23,6 +23,14 @@ pub const METHOD_PING: &str = "ping";
 pub const METHOD_TOOLS_LIST: &str = "tools/list";
 /// JSON-RPC method invoking a named MCP tool.
 pub const METHOD_TOOLS_CALL: &str = "tools/call";
+/// JSON-RPC method listing available MCP resources.
+pub const METHOD_RESOURCES_LIST: &str = "resources/list";
+/// JSON-RPC method reading a named MCP resource by URI.
+pub const METHOD_RESOURCES_READ: &str = "resources/read";
+/// JSON-RPC method listing available MCP prompts.
+pub const METHOD_PROMPTS_LIST: &str = "prompts/list";
+/// JSON-RPC method fetching a rendered MCP prompt.
+pub const METHOD_PROMPTS_GET: &str = "prompts/get";
 /// Bot Swarm Unix-socket authentication handshake method.
 pub const METHOD_AUTHENTICATE: &str = "bs/authenticate";
 
@@ -150,6 +158,10 @@ pub struct ToolsCapability {
 pub struct ServerCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<ToolsCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompts: Option<serde_json::Value>,
 }
 
 /// Server identity metadata returned in `initialize`.
@@ -176,6 +188,8 @@ impl InitializeResult {
             protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
             capabilities: ServerCapabilities {
                 tools: Some(ToolsCapability::default()),
+                resources: None,
+                prompts: None,
             },
             server_info: ServerInfo {
                 name: SERVER_NAME.to_owned(),
@@ -190,15 +204,78 @@ impl InitializeResult {
 #[serde(rename_all = "camelCase")]
 pub struct McpToolDefinition {
     pub name: String,
+    #[serde(default)]
     pub description: String,
-    #[serde(alias = "input_schema")]
+    #[serde(default = "default_tool_input_schema", alias = "input_schema")]
     pub input_schema: serde_json::Value,
+}
+
+fn default_tool_input_schema() -> serde_json::Value {
+    serde_json::json!({ "type": "object", "properties": {} })
 }
 
 /// Result payload returned by `tools/list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolsListResult {
     pub tools: Vec<McpToolDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Resource descriptor returned by external MCP servers in `resources/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourceDefinition {
+    pub uri: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+/// Result payload returned by `resources/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourcesListResult {
+    #[serde(default)]
+    pub resources: Vec<McpResourceDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Prompt argument descriptor returned in `prompts/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptArgument {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// Prompt descriptor returned by external MCP servers in `prompts/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptDefinition {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub arguments: Vec<McpPromptArgument>,
+}
+
+/// Result payload returned by `prompts/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptsListResult {
+    #[serde(default)]
+    pub prompts: Vec<McpPromptDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Parameters supplied to `tools/call`.

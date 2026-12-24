@@ -782,7 +782,8 @@ export type ApprovalKind =
   | "workflow"
   | "upstream_pr"
   | "access"
-  | "browser_takeover";
+  | "browser_takeover"
+  | "mcp_request";
 
 /**
  * Something that waits for the user's decision: its key, its kind and its owner. Core drops
@@ -1246,4 +1247,41 @@ export interface SelectedProjectFile {
   mount_id: string;
   uri: string;
   name?: string;
+}
+
+/** Secret credential payload passed when approving an MCP create/authorize request. */
+export interface SetMcpAuthInput {
+  auth_kind?: string | null;
+  bearer_token?: string | null;
+  api_key?: string | null;
+  header_name?: string | null;
+  header_prefix?: string | null;
+  secret_headers?: Record<string, string>;
+  secret_env?: Record<string, string>;
+}
+
+/** Pending or resolved Bot request to create or authorize a managed MCP server. */
+export interface McpRequestView {
+  request_id: string;
+  kind: "create" | "authorize" | string;
+  session_id: SessionId;
+  bot_id: BotId | null;
+  project_id: ProjectId | null;
+  server_id: string | null;
+  server_name: string;
+  scope: "global" | "project" | "bot" | string;
+  payload: Record<string, unknown>;
+  /** The Bot's words, not checked: show them as a marked quote of text. */
+  reason: string;
+  status: string;
+  user_note: string | null;
+  created_at_ms: number;
+  resolved_at_ms: number | null;
+}
+
+/** Result returned when launching an OAuth 2.1 browser flow for an MCP server. */
+export interface McpOAuthStartResult {
+  server_id: string;
+  authorize_url: string;
+  redirect_uri: string;
 }

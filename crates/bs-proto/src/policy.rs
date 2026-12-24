@@ -85,6 +85,17 @@ pub enum PolicyAction {
         profile_id: String,
         reason: String,
     },
+    McpServerCall {
+        server_id: String,
+        server_name: String,
+        action_kind: String,
+        action_name: String,
+    },
+    McpServerManage {
+        operation: String,
+        server_name: String,
+        scope: String,
+    },
 }
 
 /// Outcome returned by [`PolicyGate::check`].

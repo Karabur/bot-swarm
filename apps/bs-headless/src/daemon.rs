@@ -210,6 +210,7 @@ pub struct HeadlessNodeRuntime {
     world_hub: Arc<WorldHub>,
     browser: Option<Arc<bs_browser::BrowserManager>>,
     browser_secret_providers: Option<Arc<bs_vault::BrowserSecretProviderRegistry>>,
+    mcp_servers: Arc<bs_runtime::McpServerManager>,
     approval_gate: Arc<ApprovalGate>,
     approval_verifier: Arc<SignedApprovalVerifier>,
     peers_store: PairedPeersStore,
@@ -476,6 +477,7 @@ impl HeadlessNodeRuntime {
         let logic_plugins = agent_runtime.logic_plugins();
         let browser = agent_runtime.browser();
         let browser_secret_providers = agent_runtime.browser_secret_providers();
+        let mcp_servers = agent_runtime.mcp_servers();
         register_workflows_catalog(&extension_registry, vec![workflows_dir])
             .context("failed to register built-in workflows catalog")?;
 
@@ -488,6 +490,7 @@ impl HeadlessNodeRuntime {
             world_hub,
             browser,
             browser_secret_providers,
+            mcp_servers,
             approval_gate,
             approval_verifier,
             peers_store,
@@ -532,6 +535,10 @@ impl HeadlessNodeRuntime {
         &self,
     ) -> Option<&Arc<bs_vault::BrowserSecretProviderRegistry>> {
         self.browser_secret_providers.as_ref()
+    }
+
+    pub fn mcp_servers(&self) -> &Arc<bs_runtime::McpServerManager> {
+        &self.mcp_servers
     }
 
     /// Returns the LAN discovery backend, starting it on first use (`None` when off or when
@@ -1878,7 +1885,12 @@ impl HeadlessNodeRuntime {
             }
         }
 
-        // Seal and shut down any running sandboxed browser profiles before draining/killing agents.
+        // Shut down managed external MCP servers and sandboxed browser profiles before draining/killing agents.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            self.mcp_servers.shutdown_all(),
+        )
+        .await;
         if let Some(browser) = &self.browser {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(6),

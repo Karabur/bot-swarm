@@ -40,6 +40,8 @@ pub mod helper_process;
 pub mod integrations;
 pub mod logic_plugins;
 pub mod mcp_backend;
+pub mod mcp_oauth;
+pub mod mcp_servers;
 mod package_reviewer;
 pub mod project_context;
 pub mod project_settings;
@@ -71,6 +73,10 @@ pub use config_watch::{
 pub use executor::{HarnessSessionExecutor, HARNESS_SESSION_EVENT_ROLE};
 pub use logic_plugins::{LogicPluginHost, LogicPluginInfo, LogicPluginState, MAX_BUDGET_STRIKES};
 pub use mcp_backend::CoreRuntimeMcpBackend;
+pub use mcp_servers::{
+    McpRequestView, McpServerActionsView, McpServerManager, McpServerSummary, OAuthStartResult,
+    SetMcpAuthInput, UpsertMcpServerInput,
+};
 pub use project_context::{
     ContextHit, ContextListOutcome, ContextMountsView, ContextReadOutcome, ContextSearchOutcome,
     ProjectContext, NOTES_MOUNT_ID,

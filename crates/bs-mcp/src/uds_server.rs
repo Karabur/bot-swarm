@@ -242,7 +242,11 @@ impl McpServer {
             METHOD_NOTIFICATIONS_INITIALIZED | METHOD_PING => Ok(serde_json::json!({})),
             METHOD_TOOLS_LIST => {
                 let tools = list_tools_for_principal(self.backend.as_ref(), principal);
-                serde_json::to_value(ToolsListResult { tools }).map_err(|err| {
+                serde_json::to_value(ToolsListResult {
+                    tools,
+                    next_cursor: None,
+                })
+                .map_err(|err| {
                     McpError::Internal(format!("failed to serialize tools/list result: {err}"))
                 })
             }

@@ -36,6 +36,9 @@ pub const TRUSTED_WINDOW_ACCESS: &str = "core-access";
 /// Caller label of the Settings page "Browser & Secrets". No window has this label.
 pub const TRUSTED_WINDOW_BROWSER: &str = "core-browser";
 
+/// Caller label of the Settings page "MCP Servers". No window has this label.
+pub const TRUSTED_WINDOW_MCP: &str = "core-mcp";
+
 /// Trusted window label for the Core-owned interactive Browser Takeover window.
 pub const TRUSTED_WINDOW_BROWSER_TAKEOVER: &str = "core-browser-takeover";
 
@@ -66,6 +69,9 @@ pub const ACCESS_HTML: &str = include_str!("../../trusted-assets/access.html");
 /// Compiled-in Browser & Secrets Settings HTML (never overridable by `packages/local/`).
 pub const BROWSER_HTML: &str = include_str!("../../trusted-assets/browser.html");
 
+/// Compiled-in MCP Servers Settings HTML (never overridable by `packages/local/`).
+pub const MCP_HTML: &str = include_str!("../../trusted-assets/mcp.html");
+
 /// Compiled-in Core Browser Takeover Window HTML (never overridable by `packages/local/`).
 pub const BROWSER_TAKEOVER_HTML: &str = include_str!("../../trusted-assets/browser-takeover.html");
 
@@ -95,6 +101,8 @@ pub enum SettingsSection {
     Sandbox,
     /// Sandboxed browser settings, profiles, and secret providers (native vault + 1Password).
     Browser,
+    /// Managed external MCP servers (global, per-project, per-bot) and auth.
+    Mcp,
     /// Bot Swarm-owned SSH keys.
     SshKeys,
     /// Read-only audit log.
@@ -103,11 +111,12 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every page, in sidebar order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Providers,
         Self::Access,
         Self::Sandbox,
         Self::Browser,
+        Self::Mcp,
         Self::SshKeys,
         Self::Audit,
     ];
@@ -122,6 +131,7 @@ impl SettingsSection {
             Self::Access => "access.html",
             Self::Sandbox => "settings.html",
             Self::Browser => "browser.html",
+            Self::Mcp => "mcp.html",
             Self::SshKeys => "ssh-keys.html",
             Self::Audit => "audit.html",
         }
@@ -134,6 +144,7 @@ impl SettingsSection {
             Self::Access => TRUSTED_WINDOW_ACCESS,
             Self::Sandbox => TRUSTED_WINDOW_SETTINGS,
             Self::Browser => TRUSTED_WINDOW_BROWSER,
+            Self::Mcp => TRUSTED_WINDOW_MCP,
             Self::SshKeys => TRUSTED_WINDOW_SSH_KEYS,
             Self::Audit => TRUSTED_WINDOW_AUDIT,
         }
@@ -171,6 +182,7 @@ impl SettingsSection {
             Self::Access => ACCESS_HTML,
             Self::Sandbox => SETTINGS_HTML,
             Self::Browser => BROWSER_HTML,
+            Self::Mcp => MCP_HTML,
             Self::SshKeys => SSH_KEYS_HTML,
             Self::Audit => AUDIT_HTML,
         }
@@ -232,6 +244,7 @@ pub fn is_trusted_window_label(label: &str) -> bool {
             | TRUSTED_WINDOW_SSH_KEYS
             | TRUSTED_WINDOW_ACCESS
             | TRUSTED_WINDOW_BROWSER
+            | TRUSTED_WINDOW_MCP
             | TRUSTED_WINDOW_BROWSER_TAKEOVER
     )
 }
@@ -385,6 +398,23 @@ mod tests {
             assert!(browser_html.contains(command), "{command}");
         }
         assert!(!browser_html.contains("innerHTML"));
+
+        let mcp_html = settings_page(SettingsSection::Mcp);
+        for command in [
+            "mcp_settings_view",
+            "mcp_server_upsert",
+            "mcp_server_delete",
+            "mcp_server_set_enabled",
+            "mcp_server_set_auth",
+            "mcp_server_revoke_auth",
+            "mcp_server_start_oauth",
+            "mcp_server_inspect_actions",
+            "mcp_request_resolve",
+            "mcp_request_start_oauth",
+        ] {
+            assert!(mcp_html.contains(command), "{command}");
+        }
+        assert!(!mcp_html.contains("innerHTML"));
 
         let takeover =
             resolve_trusted_asset("browser-takeover.html", TRUSTED_WINDOW_BROWSER_TAKEOVER)

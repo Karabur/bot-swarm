@@ -3,8 +3,8 @@
 use crate::error::{Result, StorageError};
 use crate::fs_perms;
 use crate::repos::{
-    AccessRepo, AuditRepo, BotsRepo, BrowserRepo, GroupChatRepo, PackagesRepo, ProjectsRepo,
-    RecentFilesRepo, SandboxPolicyRepo, SessionsRepo, TokenUsageRepo, TriggersRepo,
+    AccessRepo, AuditRepo, BotsRepo, BrowserRepo, GroupChatRepo, McpServersRepo, PackagesRepo,
+    ProjectsRepo, RecentFilesRepo, SandboxPolicyRepo, SessionsRepo, TokenUsageRepo, TriggersRepo,
     VaultSecretsRepo, WorkflowsRepo,
 };
 use rusqlite::{Connection, OpenFlags};
@@ -270,6 +270,11 @@ impl StorageDb {
     /// Returns a handle to the `recent_files` repository.
     pub fn recent_files(&self) -> RecentFilesRepo {
         RecentFilesRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the managed external MCP servers & approval requests repository.
+    pub fn mcp_servers(&self) -> McpServersRepo {
+        McpServersRepo::new(self.clone())
     }
 }
 

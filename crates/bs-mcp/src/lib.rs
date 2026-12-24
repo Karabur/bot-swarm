@@ -1,10 +1,17 @@
 //! Embedded local Core MCP server (`JSON-RPC 2.0` over Unix domain socket / stdio bridge).
 
+pub mod client;
 pub mod error;
 pub mod protocol;
 pub mod stdio_bridge;
 pub mod tools;
 pub mod uds_server;
+
+pub use client::{
+    parse_www_authenticate_resource_metadata, validate_http_mcp_url, ClientResult,
+    ExternalMcpCapabilities, ExternalMcpClient, HttpClientConfig, HttpMcpClient, McpActionsList,
+    McpClientError, StdioClientConfig, StdioMcpClient,
+};
 
 pub use error::{
     McpError, Result, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
@@ -14,9 +21,11 @@ pub use error::{
 pub use protocol::{
     extract_meta_auth_token, AuthenticateParams, AuthenticateResult, CallToolParams,
     CallToolResult, InitializeParams, InitializeResult, JsonRpcError, JsonRpcRequest,
-    JsonRpcResponse, McpContent, McpToolDefinition, ServerCapabilities, ServerInfo,
+    JsonRpcResponse, McpContent, McpPromptArgument, McpPromptDefinition, McpResourceDefinition,
+    McpToolDefinition, PromptsListResult, ResourcesListResult, ServerCapabilities, ServerInfo,
     ToolsCapability, ToolsListResult, MCP_PROTOCOL_VERSION, METHOD_AUTHENTICATE, METHOD_INITIALIZE,
-    METHOD_NOTIFICATIONS_INITIALIZED, METHOD_PING, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+    METHOD_NOTIFICATIONS_INITIALIZED, METHOD_PING, METHOD_PROMPTS_GET, METHOD_PROMPTS_LIST,
+    METHOD_RESOURCES_LIST, METHOD_RESOURCES_READ, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
     SERVER_NAME, SERVER_VERSION,
 };
 pub use stdio_bridge::{
@@ -41,7 +50,9 @@ pub use tools::{
     TOOL_BROWSER_UPLOAD_FILE, TOOL_CONTEXT_DELETE,
     TOOL_CONTEXT_LIST, TOOL_CONTEXT_LIST_MOUNTS, TOOL_CONTEXT_READ, TOOL_CONTEXT_SEARCH,
     TOOL_CONTEXT_WRITE_PROJECT_NOTE, TOOL_GROUP_CHAT_ACK_NO_REPLY, TOOL_GROUP_CHAT_LIST_CHANNELS,
-    TOOL_GROUP_CHAT_POST, TOOL_GROUP_CHAT_READ, TOOL_MEMORY_APPEND, TOOL_MEMORY_DELETE,
+    TOOL_GROUP_CHAT_POST, TOOL_GROUP_CHAT_READ, TOOL_MCP_AUTHORIZE, TOOL_MCP_CALL,
+    TOOL_MCP_CREATE_SERVER, TOOL_MCP_LIST_ACTIONS, TOOL_MCP_LIST_SERVERS, TOOL_MCP_REQUEST_STATUS,
+    TOOL_MEMORY_APPEND, TOOL_MEMORY_DELETE,
     TOOL_MEMORY_SEARCH, TOOL_PACKAGE_LIST, TOOL_SESSION_CANCEL, TOOL_SESSION_GET,
     TOOL_SESSION_LIST, TOOL_SESSION_SPAWN_TASK, TOOL_SESSION_STEER, TOOL_SUBAGENT_CANCEL,
     TOOL_SUBAGENT_SPAWN, TOOL_SUBAGENT_STATUS, TOOL_SWARM_ENVIRONMENT_INFO, TOOL_SWARM_LIST_BOTS,

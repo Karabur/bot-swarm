@@ -318,6 +318,11 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   browser_live_release_control: [{ tab_id: "tab_1", cancelled: false, user_note: "done" }],
   browser_live_input: [{ tab_id: "tab_1", input: { kind: "reload" } }],
   browser_live_stop: [{ profile_id: "prof_bot_bot_main" }],
+  mcp_requests_pending: [],
+  mcp_request_resolve: [
+    { request_id: "mcpreq_1", approve: true, auth: null, user_note: null },
+  ],
+  mcp_request_start_oauth: [{ request_id: "mcpreq_1" }],
 };
 
 describe("Skin SDK ↔ host IPC contract", () => {

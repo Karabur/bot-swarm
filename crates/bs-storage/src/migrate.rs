@@ -53,6 +53,7 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         18,
         include_str!("migrations/018_browser_and_secret_providers.sql"),
     ),
+    (19, include_str!("migrations/019_mcp_servers.sql")),
 ];
 
 /// The last migration allowed to use `CREATE ... IF NOT EXISTS`.

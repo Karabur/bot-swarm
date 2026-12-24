@@ -7,11 +7,13 @@ import type {
   BotId,
   BrowserTakeoverView,
   GrantScope,
+  McpRequestView,
   PackageChangeItem,
   PendingConfigTrustItem,
   PermissionDelta,
   ProjectId,
   SelfUpdateView,
+  SetMcpAuthInput,
   UpstreamPrReview,
   WorkflowApprovalItem,
 } from "../../types.js";
@@ -117,6 +119,7 @@ const KIND_LABELS: Record<ApprovalKind, string> = {
   self_update: "Self-update",
   access: "Access request",
   browser_takeover: "Browser takeover",
+  mcp_request: "MCP server",
   package: "Package change",
   workflow: "Workflow step",
   upstream_pr: "Pull request",
@@ -146,6 +149,10 @@ function entryTitle(entry: ApprovalEntry): string {
       return accessQuestion(entry.item);
     case "browser_takeover":
       return "Can you take over the browser?";
+    case "mcp_request":
+      return entry.item.kind === "create"
+        ? `Add MCP server "${entry.item.server_name}" (${entry.item.scope})`
+        : `Authorize MCP server "${entry.item.server_name}"`;
     case "package":
       return `Change ${entry.item.target_package_id}?`;
     case "workflow":
@@ -273,6 +280,8 @@ function ApprovalCard({
       return <AccessCard item={entry.item} hold={hold} reload={reload} />;
     case "browser_takeover":
       return <BrowserTakeoverCard item={entry.item} hold={hold} reload={reload} />;
+    case "mcp_request":
+      return <McpRequestCard item={entry.item} hold={hold} reload={reload} />;
     case "package":
       return <PackageCard item={entry.item} hold={hold} reload={reload} />;
     case "workflow":
@@ -944,6 +953,170 @@ function BrowserTakeoverCard(props: CardProps<BrowserTakeoverView>) {
         disabled={decision.busy}
         onAnswer={(yes) => (yes ? openTakeover() : cancelTakeover())}
       />
+    </div>
+  );
+}
+
+function asString(val: unknown): string {
+  return typeof val === "string" ? val : "";
+}
+
+function asStringArray(val: unknown): string[] {
+  return Array.isArray(val) ? val.filter((v): v is string => typeof v === "string") : [];
+}
+
+function McpRequestCard(props: CardProps<McpRequestView>) {
+  const item = props.item;
+  const client = useSkinClient();
+  const decision = useDecision(props);
+  const [secretValue, setSecretValue] = useState("");
+  const [envValues, setEnvValues] = useState<Record<string, string>>({});
+  const [note, setNote] = useState("");
+
+  const payload = item.payload ?? {};
+  const isCreate = item.kind === "create";
+  const authKind = asString(payload.auth_kind) || "none";
+  const oauthAvailable = payload.oauth_available === true || authKind === "oauth2";
+  const secretEnvKeys = asStringArray(payload.secret_env_keys);
+  const transportObj =
+    payload.transport && typeof payload.transport === "object"
+      ? (payload.transport as Record<string, unknown>)
+      : null;
+
+  let targetSummary = "";
+  if (transportObj) {
+    if (transportObj.kind === "http") {
+      targetSummary = `HTTP · ${asString(transportObj.url)}`;
+    } else if (transportObj.kind === "stdio") {
+      const cmd = asString(transportObj.command);
+      const args = asStringArray(transportObj.args).join(" ");
+      targetSummary = `Stdio · ${cmd}${args ? ` ${args}` : ""}`;
+    }
+  }
+
+  const needsTokenInput =
+    !isCreate &&
+    (authKind === "bearer_token" || authKind === "api_key") &&
+    secretEnvKeys.length === 0;
+
+  const buildAuth = (): SetMcpAuthInput | null => {
+    if (secretEnvKeys.length > 0) {
+      const cleaned: Record<string, string> = {};
+      for (const k of secretEnvKeys) {
+        const v = (envValues[k] ?? "").trim();
+        if (v) cleaned[k] = v;
+      }
+      if (Object.keys(cleaned).length > 0) return { secret_env: cleaned };
+    }
+    const trimmed = secretValue.trim();
+    if (!trimmed) return null;
+    if (authKind === "api_key") {
+      return { auth_kind: "api_key", api_key: trimmed };
+    }
+    return { auth_kind: "bearer_token", bearer_token: trimmed };
+  };
+
+  const resolve = (approve: boolean) =>
+    decision.run(async () => {
+      await client.mcp_request_resolve({
+        request_id: item.request_id,
+        approve,
+        auth: approve ? buildAuth() : null,
+        user_note: note.trim() || null,
+      });
+    });
+
+  const startOAuth = () =>
+    decision.run(async () => {
+      await client.mcp_request_start_oauth({ request_id: item.request_id });
+      return {
+        text: "Opened your browser for OAuth sign-in. This request completes automatically once you authorize.",
+        failed: false,
+      };
+    });
+
+  const fields: Array<[string, string]> = [
+    ["Request", isCreate ? "Create MCP server" : "Authorize MCP server"],
+    ["Server", item.server_name],
+    ["Scope", item.scope],
+    ["Auth", authKind.replaceAll("_", " ")],
+    ["Asked by", item.bot_id ? `Bot ${item.bot_id}` : `Session ${item.session_id}`],
+  ];
+  if (item.project_id) fields.push(["Project", item.project_id]);
+
+  return (
+    <div className="bs-approval-card">
+      <Meta fields={fields} />
+      {targetSummary ? <div className="bs-approval-sub bs-approval-path">{targetSummary}</div> : null}
+      {item.reason ? (
+        <BotWords
+          label="The Bot's reason. Bot Swarm did not check it."
+          text={item.reason}
+        />
+      ) : null}
+      {needsTokenInput ? (
+        <label className="bs-approval-sub">
+          {authKind === "api_key" ? "API key (stored encrypted in Vault)" : "Bearer token (stored encrypted in Vault)"}
+          <input
+            type="password"
+            className="bs-input"
+            value={secretValue}
+            disabled={decision.busy}
+            placeholder="Paste secret credential"
+            onChange={(event) => setSecretValue(event.target.value)}
+          />
+        </label>
+      ) : null}
+      {!isCreate && secretEnvKeys.length > 0
+        ? secretEnvKeys.map((key) => (
+            <label key={key} className="bs-approval-sub">
+              {key} (stored encrypted in Vault)
+              <input
+                type="password"
+                className="bs-input"
+                value={envValues[key] ?? ""}
+                disabled={decision.busy}
+                placeholder={`Value for ${key}`}
+                onChange={(event) =>
+                  setEnvValues((prev) => ({ ...prev, [key]: event.target.value }))
+                }
+              />
+            </label>
+          ))
+        : null}
+      <Note value={note} onChange={setNote} placeholder="Optional note for the Bot" />
+      {decision.status}
+      <Actions>
+        <button
+          type="button"
+          className="bs-btn"
+          disabled={decision.busy}
+          onClick={() => resolve(false)}
+        >
+          Deny
+        </button>
+        {!isCreate && oauthAvailable ? (
+          <button
+            type="button"
+            className="bs-btn bs-btn-primary"
+            data-action="approve"
+            disabled={decision.busy}
+            onClick={startOAuth}
+          >
+            Authorize in Browser
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="bs-btn bs-btn-primary"
+            data-action="approve"
+            disabled={decision.busy}
+            onClick={() => resolve(true)}
+          >
+            {isCreate ? "Approve & Create" : "Authorize"}
+          </button>
+        )}
+      </Actions>
     </div>
   );
 }

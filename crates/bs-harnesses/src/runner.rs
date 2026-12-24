@@ -265,6 +265,9 @@ pub fn activity_kind_for_tool(
         | "workflow.run_status"
         | "package.list"
         | "access.request_list"
+        | "mcp.list_servers"
+        | "mcp.list_actions"
+        | "mcp.request_status"
         // Antigravity `agy` built-in tools.
         | "read_file"
         | "view_file"
@@ -298,7 +301,9 @@ pub fn activity_kind_for_tool(
         | "group_chat.list_channels" => ActivityKind::Chatting,
 
         // The agent waits for the user's answer in the trusted approval panel.
-        "access.request" | "access.status" => ActivityKind::WaitingHuman,
+        "access.request" | "access.status" | "mcp.create_server" | "mcp.authorize" => {
+            ActivityKind::WaitingHuman
+        }
 
         "session.spawn_task" | "session.steer" | "session.cancel" | "subagent.spawn"
         | "subagent.cancel" | "workflow.run" | "Task" | "invoke_subagent" | "browser_subagent" => {

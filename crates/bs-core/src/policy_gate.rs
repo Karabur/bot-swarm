@@ -161,6 +161,23 @@ fn build_audit_entry(
             "policy.browser_takeover_request",
             format!("{profile_id}:{reason}"),
         ),
+        PolicyAction::McpServerCall {
+            server_name,
+            action_kind,
+            action_name,
+            ..
+        } => (
+            "policy.mcp_server_call",
+            format!("{server_name}:{action_kind}:{action_name}"),
+        ),
+        PolicyAction::McpServerManage {
+            operation,
+            server_name,
+            scope,
+        } => (
+            "policy.mcp_server_manage",
+            format!("{operation}:{scope}:{server_name}"),
+        ),
     };
 
     let decision_str = match decision {

@@ -64,6 +64,12 @@ pub const TOOL_BROWSER_FILL_CREDENTIAL: &str = "browser.fill_credential";
 pub const TOOL_BROWSER_CREATE_AND_FILL_LOGIN: &str = "browser.create_and_fill_login";
 pub const TOOL_BROWSER_CAPTURE_SESSION: &str = "browser.capture_session";
 pub const TOOL_BROWSER_REQUEST_TAKEOVER: &str = "browser.request_takeover";
+pub const TOOL_MCP_LIST_SERVERS: &str = "mcp.list_servers";
+pub const TOOL_MCP_LIST_ACTIONS: &str = "mcp.list_actions";
+pub const TOOL_MCP_CALL: &str = "mcp.call";
+pub const TOOL_MCP_CREATE_SERVER: &str = "mcp.create_server";
+pub const TOOL_MCP_AUTHORIZE: &str = "mcp.authorize";
+pub const TOOL_MCP_REQUEST_STATUS: &str = "mcp.request_status";
 
 /// Exhaustive list of the canonical Core MCP tool names (`FR-U2`, `FR-S7`, `Plan 13`). Plugins
 /// cannot register a tool with one of these names.
@@ -116,6 +122,12 @@ pub const CANONICAL_CORE_TOOL_NAMES: &[&str] = &[
     TOOL_BROWSER_CREATE_AND_FILL_LOGIN,
     TOOL_BROWSER_CAPTURE_SESSION,
     TOOL_BROWSER_REQUEST_TAKEOVER,
+    TOOL_MCP_LIST_SERVERS,
+    TOOL_MCP_LIST_ACTIONS,
+    TOOL_MCP_CALL,
+    TOOL_MCP_CREATE_SERVER,
+    TOOL_MCP_AUTHORIZE,
+    TOOL_MCP_REQUEST_STATUS,
 ];
 
 /// Authenticated session principal bound to each `BS_MCP_TOKEN`.
@@ -747,6 +759,21 @@ pub trait CoreMcpBackend: Send + Sync {
         })
     }
 
+    /// Executes a Core-brokered `mcp.*` tool against Bot Swarm's managed external MCP servers.
+    fn mcp_tool<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        tool_name: &'a str,
+        _arguments: serde_json::Value,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        let name = tool_name.to_owned();
+        Box::pin(async move {
+            Ok(CallToolResult::error(format!(
+                "`{name}` is not available on this node"
+            )))
+        })
+    }
+
     /// Dynamic plugin tools hook merged into `tools/list` (`T5.2`).
     fn extra_tools(&self) -> Vec<McpToolDefinition> {
         Vec::new()
@@ -778,11 +805,11 @@ fn not_supported<'a>(tool: &'static str) -> BoxFuture<'a, Result<CallToolResult>
     })
 }
 
-/// Returns `true` if `name` is in Core's reserved `bot.*` or `browser.*` namespace (`FR-U2`,
-/// `Plan 13`). Only Core's own tools live there: a plugin or backend extra tool with such a
-/// name is never listed or called.
+/// Returns `true` if `name` is in Core's reserved `bot.*`, `browser.*`, or `mcp.*` namespace
+/// (`FR-U2`, `Plan 13`). Only Core's own tools live there: a plugin or backend extra tool with
+/// such a name is never listed or called.
 pub fn is_reserved_tool_name(name: &str) -> bool {
-    name.starts_with("bot.") || name.starts_with("browser.")
+    name.starts_with("bot.") || name.starts_with("browser.") || name.starts_with("mcp.")
 }
 
 /// How a channel id may be written (`group_chat.*`).
@@ -1518,6 +1545,106 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
                 "required": ["tab_id", "reason"]
             }),
         ),
+        tool_def(
+            TOOL_MCP_LIST_SERVERS,
+            "List external MCP servers managed by Bot Swarm that are visible in your current \
+             scope (your Bot's servers, your Project's servers, and Global servers), along with \
+             their scope, transport, enabled state, and authorization status.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["global", "project", "bot"], "description": "Optional scope filter." },
+                    "include_disabled": { "type": "boolean", "default": false }
+                }
+            }),
+        ),
+        tool_def(
+            TOOL_MCP_LIST_ACTIONS,
+            "List the available actions (tools with input schemas, resources, and prompts) exposed \
+             by one managed MCP server (by `server` name or `server_id`) or across all enabled \
+             servers in your scope when `server` is omitted.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Server name or server_id. Omit to inspect all enabled servers in your scope." },
+                    "refresh": { "type": "boolean", "default": false, "description": "Force reconnect/refresh the server's action list." }
+                }
+            }),
+        ),
+        tool_def(
+            TOOL_MCP_CALL,
+            "Run a command/action on a managed MCP server. Supports tools (`kind: \"tool\"`, \
+             default), resources (`kind: \"resource\"`, where `action` is the resource URI), and \
+             prompts (`kind: \"prompt\"`). Bot Swarm injects credentials from its encrypted vault \
+             and scrubs secrets from outputs.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Managed MCP server name or server_id." },
+                    "action": { "type": "string", "description": "Tool name, resource URI, or prompt name." },
+                    "kind": { "type": "string", "enum": ["tool", "resource", "prompt"], "default": "tool" },
+                    "arguments": { "type": "object", "description": "JSON arguments for the tool or prompt." }
+                },
+                "required": ["server", "action"]
+            }),
+        ),
+        tool_def(
+            TOOL_MCP_CREATE_SERVER,
+            "Request registering a new Bot Swarm-managed MCP server at `bot`, `project`, or \
+             `global` scope. The request waits in the user's approval panel (up to 100s) so the \
+             user can review the URL or command and approve or deny it. Check a pending request \
+             later with `mcp.request_status`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Short slug identifier (a-z, 0-9, -, _), e.g. `linear` or `github`." },
+                    "display_name": { "type": "string", "description": "Human-readable name." },
+                    "description": { "type": "string", "description": "What this MCP server provides." },
+                    "scope": { "type": "string", "enum": ["bot", "project", "global"], "default": "bot" },
+                    "transport": { "type": "string", "enum": ["http", "stdio"] },
+                    "url": { "type": "string", "description": "HTTP/HTTPS endpoint URL (required when transport is `http`)." },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional non-secret HTTP headers (never put secrets here)." },
+                    "command": { "type": "string", "description": "Executable name or path (required when transport is `stdio`)." },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Command arguments (when transport is `stdio`)." },
+                    "cwd": { "type": "string", "description": "Optional working directory (when transport is `stdio`)." },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional non-secret environment variables." },
+                    "secret_env_keys": { "type": "array", "items": { "type": "string" }, "description": "Names of secret env vars the user should store in Vault for this stdio server." },
+                    "auth_kind": { "type": "string", "enum": ["none", "bearer_token", "api_key", "headers", "oauth2"], "default": "none" },
+                    "auth_header_name": { "type": "string", "description": "Header name for `api_key` auth (default `Authorization`)." },
+                    "oauth_scopes": { "type": "array", "items": { "type": "string" }, "description": "Optional OAuth 2.1 scopes to request." },
+                    "reason": { "type": "string", "description": "Why you need this MCP server. The user reads this." }
+                },
+                "required": ["name", "transport", "reason"]
+            }),
+        ),
+        tool_def(
+            TOOL_MCP_AUTHORIZE,
+            "Request user authorization for a managed MCP server (OAuth 2.1 browser sign-in, \
+             Bearer token, API key, secret headers, or secret env vars). The request waits in \
+             this chat's approval panel (up to 100s) without interrupting the user; credentials \
+             are stored encrypted in Bot Swarm's vault and never exposed to you.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Managed MCP server name or server_id." },
+                    "reason": { "type": "string", "description": "Why authorization is needed. The user reads this." },
+                    "scopes": { "type": "array", "items": { "type": "string" }, "description": "Optional OAuth scopes override." }
+                },
+                "required": ["server", "reason"]
+            }),
+        ),
+        tool_def(
+            TOOL_MCP_REQUEST_STATUS,
+            "Read the status of an earlier `mcp.create_server` or `mcp.authorize` request \
+             started by this session.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "request_id": { "type": "string" }
+                },
+                "required": ["request_id"]
+            }),
+        ),
     ]);
 
     tools
@@ -1746,6 +1873,16 @@ pub async fn dispatch_tool_call(
         | TOOL_BROWSER_REQUEST_TAKEOVER => {
             backend
                 .browser_tool(principal, params.name.as_str(), params.arguments)
+                .await
+        }
+        TOOL_MCP_LIST_SERVERS
+        | TOOL_MCP_LIST_ACTIONS
+        | TOOL_MCP_CALL
+        | TOOL_MCP_CREATE_SERVER
+        | TOOL_MCP_AUTHORIZE
+        | TOOL_MCP_REQUEST_STATUS => {
+            backend
+                .mcp_tool(principal, params.name.as_str(), params.arguments)
                 .await
         }
         other => {

@@ -147,6 +147,8 @@ pub struct DesktopHostState {
     pub browser: Option<Arc<bs_browser::BrowserManager>>,
     /// Extendable browser secret provider registry (Bot Swarm Vault + 1Password).
     pub browser_secret_providers: Option<Arc<bs_vault::BrowserSecretProviderRegistry>>,
+    /// Managed external MCP servers (global, per-project, per-bot).
+    pub mcp_servers: Arc<bs_runtime::McpServerManager>,
 }
 
 impl std::fmt::Debug for DesktopHostState {
@@ -230,6 +232,7 @@ impl DesktopHostState {
             github_tokens,
             browser,
             browser_secret_providers,
+            mcp_servers,
             scrubber,
         ) = match executor_source {
             ExecutorSource::Injected(executor) => {
@@ -262,6 +265,7 @@ impl DesktopHostState {
                 let project_context = context_runtime.project_context();
                 let browser = context_runtime.browser();
                 let browser_secret_providers = context_runtime.browser_secret_providers();
+                let mcp_servers = context_runtime.mcp_servers();
                 (
                     executor,
                     None,
@@ -271,6 +275,7 @@ impl DesktopHostState {
                     Some(github_tokens),
                     browser,
                     browser_secret_providers,
+                    mcp_servers,
                     tracked as Arc<dyn ScrubberSource>,
                 )
             }
@@ -300,6 +305,7 @@ impl DesktopHostState {
                 let github_tokens = runtime.github_tokens();
                 let browser = runtime.browser();
                 let browser_secret_providers = runtime.browser_secret_providers();
+                let mcp_servers = runtime.mcp_servers();
                 (
                     runtime.executor(),
                     Some(runtime),
@@ -309,6 +315,7 @@ impl DesktopHostState {
                     github_tokens,
                     browser,
                     browser_secret_providers,
+                    mcp_servers,
                     tracked as Arc<dyn ScrubberSource>,
                 )
             }
@@ -477,6 +484,7 @@ impl DesktopHostState {
             github_tokens,
             browser,
             browser_secret_providers,
+            mcp_servers,
         })
     }
 

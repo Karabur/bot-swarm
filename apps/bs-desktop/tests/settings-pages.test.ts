@@ -12,6 +12,7 @@ const PAGES = [
   "access.html",
   "settings.html",
   "browser.html",
+  "mcp.html",
   "ssh-keys.html",
   "audit.html",
 ];

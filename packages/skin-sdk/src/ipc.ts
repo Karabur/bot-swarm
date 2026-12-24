@@ -13,11 +13,14 @@ import type {
   ConfigTrustDecision,
   ConfigTrustResolution,
   GrantScope,
+  McpOAuthStartResult,
+  McpRequestView,
   PackageChangeItem,
   PackageChangeResolution,
   PendingConfigTrustItem,
   SelfUpdateResolution,
   SelfUpdateView,
+  SetMcpAuthInput,
   TakeoverResolution,
   UpstreamPrReview,
   WorkflowApprovalItem,
@@ -991,6 +994,26 @@ export class SkinSdkClient {
   /** Cancels a pending or active browser takeover and resumes the Bot without changes. */
   browser_takeover_cancel(args: { request_id: string }): Promise<TakeoverResolution> {
     return this.transport.invoke<TakeoverResolution>("browser_takeover_cancel", args);
+  }
+
+  /** Bot requests to create or authorize managed MCP servers waiting for approval. */
+  mcp_requests_pending(): Promise<McpRequestView[]> {
+    return this.transport.invoke<McpRequestView[]>("mcp_requests_pending");
+  }
+
+  /** Approves or denies a pending MCP create/authorize request. */
+  mcp_request_resolve(args: {
+    request_id: string;
+    approve: boolean;
+    auth?: SetMcpAuthInput | null;
+    user_note?: string | null;
+  }): Promise<McpRequestView> {
+    return this.transport.invoke<McpRequestView>("mcp_request_resolve", { payload: args });
+  }
+
+  /** Starts an OAuth 2.1 browser authorization flow for a pending MCP authorize request. */
+  mcp_request_start_oauth(args: { request_id: string }): Promise<McpOAuthStartResult> {
+    return this.transport.invoke<McpOAuthStartResult>("mcp_request_start_oauth", args);
   }
 
   /** Current live sandboxed browser tabs and initial JPEG render frame. */

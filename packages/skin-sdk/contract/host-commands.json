@@ -974,6 +974,122 @@
       "file": "integration_commands.rs",
       "returns": "Result<IntegrationsView>"
     },
+    "mcp_request_resolve": {
+      "args": {
+        "payload": {
+          "optional": false,
+          "type": "McpRequestResolvePayload"
+        }
+      },
+      "file": "mcp_commands.rs",
+      "returns": "Result<McpRequestView>"
+    },
+    "mcp_request_start_oauth": {
+      "args": {
+        "request_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "mcp_commands.rs",
+      "returns": "Result<OAuthStartResult>"
+    },
+    "mcp_requests_pending": {
+      "args": {},
+      "file": "mcp_commands.rs",
+      "returns": "Result<Vec<McpRequestView>>"
+    },
+    "mcp_server_delete": {
+      "args": {
+        "server_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "mcp_commands.rs",
+      "returns": "Result<bool>"
+    },
+    "mcp_server_inspect_actions": {
+      "args": {
+        "refresh": {
+          "optional": true,
+          "type": "Option<bool>"
+        },
+        "server_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "mcp_commands.rs",
+      "returns": "Result<McpServerActionsView>"
+    },
+    "mcp_server_revoke_auth": {
+      "args": {
+        "server_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "mcp_commands.rs",
+      "returns": "Result<()>"
+    },
+    "mcp_server_set_auth": {
+      "args": {
+        "auth": {
+          "optional": false,
+          "type": "SetMcpAuthInput"
+        },
+        "server_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "mcp_commands.rs",
+      "returns": "Result<McpServerSummary>"
+    },
+    "mcp_server_set_enabled": {
+      "args": {
+        "enabled": {
+          "optional": false,
+          "type": "bool"
+        },
+        "server_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "mcp_commands.rs",
+      "returns": "Result<bool>"
+    },
+    "mcp_server_start_oauth": {
+      "args": {
+        "scopes": {
+          "optional": true,
+          "type": "Option<Vec<String>>"
+        },
+        "server_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "mcp_commands.rs",
+      "returns": "Result<OAuthStartResult>"
+    },
+    "mcp_server_upsert": {
+      "args": {
+        "payload": {
+          "optional": false,
+          "type": "McpServerUpsertPayload"
+        }
+      },
+      "file": "mcp_commands.rs",
+      "returns": "Result<McpServerSummary>"
+    },
+    "mcp_settings_view": {
+      "args": {},
+      "file": "mcp_commands.rs",
+      "returns": "Result<McpSettingsView>"
+    },
     "onboarding_choose_harness": {
       "args": {
         "harness": {

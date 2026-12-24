@@ -16,6 +16,7 @@ pub mod integration_commands;
 pub mod ipc_commands;
 pub mod live_update;
 pub mod logging;
+pub mod mcp_commands;
 pub mod model_commands;
 pub mod onboarding;
 pub mod project_files_commands;
@@ -362,6 +363,17 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             browser_commands::browser_live_release_control,
             browser_commands::browser_live_input,
             browser_commands::browser_live_stop,
+            mcp_commands::mcp_settings_view,
+            mcp_commands::mcp_server_upsert,
+            mcp_commands::mcp_server_delete,
+            mcp_commands::mcp_server_set_enabled,
+            mcp_commands::mcp_server_set_auth,
+            mcp_commands::mcp_server_revoke_auth,
+            mcp_commands::mcp_server_start_oauth,
+            mcp_commands::mcp_server_inspect_actions,
+            mcp_commands::mcp_requests_pending,
+            mcp_commands::mcp_request_resolve,
+            mcp_commands::mcp_request_start_oauth,
             onboarding::onboarding_status,
             onboarding::onboarding_choose_harness,
             onboarding::onboarding_dismiss,
@@ -611,15 +623,22 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             // down running sandboxed browser profiles before killing remaining process groups.
             tauri::RunEvent::Exit => {
                 if let Some(state) = app.try_state::<DesktopHostState>() {
-                    if let Some(browser) = state.browser.clone() {
-                        let _ = tauri::async_runtime::block_on(async move {
-                            tokio::time::timeout(
+                    let mcp_servers = std::sync::Arc::clone(&state.mcp_servers);
+                    let browser = state.browser.clone();
+                    tauri::async_runtime::block_on(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(4),
+                            mcp_servers.shutdown_all(),
+                        )
+                        .await;
+                        if let Some(browser) = browser {
+                            let _ = tokio::time::timeout(
                                 std::time::Duration::from_secs(6),
                                 browser.shutdown_all(),
                             )
-                            .await
-                        });
-                    }
+                            .await;
+                        }
+                    });
                 }
                 bs_sandbox::kill_all_process_groups();
             }

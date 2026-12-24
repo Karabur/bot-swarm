@@ -135,6 +135,8 @@ pub(crate) struct RuntimeShared {
     pub browser: Option<Arc<bs_browser::BrowserManager>>,
     /// Extendable browser secret provider registry (native vault + 1Password).
     pub browser_secret_providers: Option<Arc<bs_vault::BrowserSecretProviderRegistry>>,
+    /// Managed external MCP servers (global, per-project, per-bot) and bot approval requests.
+    pub mcp_servers: Arc<crate::mcp_servers::McpServerManager>,
     /// Build ID of the running app, if the app named it ([`AgentRuntime::set_build_id`]).
     pub build_id: RwLock<Option<String>>,
 }
@@ -298,10 +300,15 @@ impl AgentRuntime {
             ))),
             _ => None,
         };
+        let mcp_servers = Arc::new(crate::mcp_servers::McpServerManager::new(
+            deps.db.clone(),
+            secret_store.clone(),
+        ));
         let shared = Arc::new_cyclic(|weak: &Weak<RuntimeShared>| RuntimeShared {
             self_update,
             browser,
             browser_secret_providers,
+            mcp_servers,
             subagents: Arc::new(SubagentManager::new(
                 Arc::clone(&deps.policy_gate),
                 Arc::new(crate::subagents::RuntimeSubagentExecutor::new(weak.clone())),
@@ -649,6 +656,11 @@ impl AgentRuntime {
         &self,
     ) -> Option<Arc<bs_vault::BrowserSecretProviderRegistry>> {
         self.shared.browser_secret_providers.clone()
+    }
+
+    /// Managed external MCP servers (global, per-project, per-bot).
+    pub fn mcp_servers(&self) -> Arc<crate::mcp_servers::McpServerManager> {
+        Arc::clone(&self.shared.mcp_servers)
     }
 
     /// Loads the logic plugins of the attached approval gate's packages now (new and changed

@@ -1241,6 +1241,23 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         })
     }
 
+    fn mcp_tool<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        tool_name: &'a str,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move {
+            done(match self.shared() {
+                Ok(shared) => {
+                    crate::mcp_servers::handle_mcp_tool(&shared, principal, tool_name, arguments)
+                        .await
+                }
+                Err(err) => Err(err),
+            })
+        })
+    }
+
     fn call_extra_tool<'a>(
         &'a self,
         principal: &'a McpSessionPrincipal,

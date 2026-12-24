@@ -12,6 +12,7 @@ import type {
   ApprovalKind,
   ApprovalsState,
   BrowserTakeoverView,
+  McpRequestView,
   PackageChangeItem,
   PendingConfigTrustItem,
   SelfUpdateView,
@@ -347,6 +348,83 @@ describe("<ApprovalPanel>", () => {
     fireEvent.click(button(row, "Don't take over"));
     await waitFor(() => expect(callsOf(sdk, "browser_takeover_cancel")).toHaveLength(1));
     expect(callsOf(sdk, "browser_takeover_cancel")[0]).toEqual({ request_id: "bto_1" });
+  });
+
+  it("renders MCP server create and authorize cards and resolves them", async () => {
+    const sdk = createTestSdk();
+    const createReq: McpRequestView = {
+      request_id: "mcpreq_create_1",
+      kind: "create",
+      session_id: "sess_1",
+      bot_id: "bot_main",
+      project_id: "proj_a",
+      server_id: null,
+      server_name: "linear",
+      scope: "project",
+      payload: {
+        transport: { kind: "http", url: "https://mcp.linear.app/mcp" },
+        auth_kind: "oauth2",
+      },
+      reason: "Need Linear issue lookup for this project.",
+      status: "pending",
+      user_note: null,
+      created_at_ms: 1,
+      resolved_at_ms: null,
+    };
+    const authReq: McpRequestView = {
+      request_id: "mcpreq_auth_1",
+      kind: "authorize",
+      session_id: "sess_1",
+      bot_id: "bot_main",
+      project_id: "proj_a",
+      server_id: "mcp_1",
+      server_name: "linear",
+      scope: "project",
+      payload: {
+        auth_kind: "oauth2",
+        oauth_available: true,
+      },
+      reason: "Please sign in to Linear so I can read issues.",
+      status: "pending",
+      user_note: null,
+      created_at_ms: 2,
+      resolved_at_ms: null,
+    };
+    sdk.transport.onInvoke("mcp_requests_pending", () => [createReq, authReq]);
+    sdk.transport.onInvoke("mcp_request_resolve", () => ({ ...createReq, status: "approved" }));
+    sdk.transport.onInvoke("mcp_request_start_oauth", () => ({
+      server_id: "mcp_1",
+      authorize_url: "https://linear.app/oauth/authorize",
+      redirect_uri: "http://127.0.0.1:9999/callback",
+    }));
+
+    const view = renderWithSdk(<ApprovalPanel botId="bot_main" projectId="proj_a" />, sdk);
+    announce(sdk, [
+      waiting("mcp-request:mcpreq_create_1", "mcp_request", "bot_main", "proj_a"),
+      waiting("mcp-request:mcpreq_auth_1", "mcp_request", "bot_main", "proj_a"),
+    ]);
+    await waitFor(() =>
+      expect(view.container.querySelectorAll(".bs-approval-row")).toHaveLength(2),
+    );
+
+    const createRow = openRow(view.container, 0);
+    expect(createRow.querySelector(".bs-approval-kind")?.textContent).toBe("MCP server");
+    expect(need(createRow, ".bs-approval-quote blockquote").textContent).toBe(createReq.reason);
+    fireEvent.click(button(createRow, "Approve & Create"));
+    await waitFor(() => expect(callsOf(sdk, "mcp_request_resolve")).toHaveLength(1));
+    expect(callsOf(sdk, "mcp_request_resolve")[0]).toEqual({
+      payload: {
+        request_id: "mcpreq_create_1",
+        approve: true,
+        auth: null,
+        user_note: null,
+      },
+    });
+
+    const authRow = openRow(view.container, 1);
+    fireEvent.click(button(authRow, "Authorize in Browser"));
+    await waitFor(() => expect(callsOf(sdk, "mcp_request_start_oauth")).toHaveLength(1));
+    expect(callsOf(sdk, "mcp_request_start_oauth")[0]).toEqual({ request_id: "mcpreq_auth_1" });
   });
 
   it("shows the items of the Packages view there", async () => {
