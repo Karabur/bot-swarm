@@ -104,10 +104,48 @@
       "file": "ipc_commands.rs",
       "returns": "Result<AuditLogPage>"
     },
+    "bot_grant_take_back": {
+      "args": {
+        "bot_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "grant_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "access_commands.rs",
+      "returns": "Result<bool>"
+    },
+    "bot_grants_list": {
+      "args": {
+        "bot_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "access_commands.rs",
+      "returns": "Result<Vec<AccessGrantView>>"
+    },
     "bot_list_all": {
       "args": {},
       "file": "ipc_commands.rs",
       "returns": "Result<Vec<BotListItem>>"
+    },
+    "bot_memory_forget": {
+      "args": {
+        "bot_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "file_name": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
     },
     "bot_model_options": {
       "args": {
@@ -642,6 +680,20 @@
       "file": "ipc_commands.rs",
       "returns": "Result<Vec<ChatListItem>>"
     },
+    "chat_rename": {
+      "args": {
+        "session_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "title": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
     "chat_resume": {
       "args": {
         "session_id": {
@@ -696,6 +748,49 @@
       },
       "file": "ipc_commands.rs",
       "returns": "Result<ConfigTrustResolution>"
+    },
+    "crew_search_messages": {
+      "args": {
+        "query": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "crew_commands.rs",
+      "returns": "Result<Vec<MessageHitView>>"
+    },
+    "crew_set_face": {
+      "args": {
+        "bot_id": {
+          "optional": false,
+          "type": "BotId"
+        },
+        "face": {
+          "optional": true,
+          "type": "Option<BotFaceChoice>"
+        }
+      },
+      "file": "crew_commands.rs",
+      "returns": "Result<CrewSettings>"
+    },
+    "crew_set_order": {
+      "args": {
+        "bots": {
+          "optional": true,
+          "type": "Option<Vec<BotId>>"
+        },
+        "projects": {
+          "optional": true,
+          "type": "Option<Vec<ProjectId>>"
+        }
+      },
+      "file": "crew_commands.rs",
+      "returns": "Result<CrewSettings>"
+    },
+    "crew_settings_get": {
+      "args": {},
+      "file": "crew_commands.rs",
+      "returns": "Result<CrewSettings>"
     },
     "default_workdir": {
       "args": {},

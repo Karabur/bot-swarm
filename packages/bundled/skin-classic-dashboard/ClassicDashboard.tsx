@@ -1,22 +1,28 @@
-import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import {
   ActiveSessionsRail,
   ApprovalBadge,
+  BotProfile,
   ChatPane,
   CrewSidebar,
+  DecisionReview,
   Icon,
   NoProjectDetails,
   Overview,
   ProjectDetails,
   ProjectFilesView,
+  ResizeHandle,
   TopicHeader,
   TopicPage,
   useCrewTopics,
   useDrawer,
   useSkinClient,
+  useStoredState,
   useWorld,
   type BotId,
   type CrewPlace,
+  type DecisionRef,
   type IconName,
   type ProjectId,
   type SelectedProjectFile,
@@ -34,10 +40,28 @@ function currentPlace(world: WorldStore, picked: CrewPlace): CrewPlace {
   return exists ? picked : { kind: "overview" };
 }
 
+/** What the right side shows. The user opens it, and it stays until the user closes it. */
+type SideView =
+  /** The Project of the open place, and the Tasks. */
+  | { kind: "work" }
+  | { kind: "bot"; botId: BotId }
+  | { kind: "decision"; decision: DecisionRef };
+
+/** The sides, as the app remembers them. style.css also keeps room for the center. */
+interface Sides {
+  left: number;
+  leftOpen: boolean;
+  right: number;
+}
+const LEFT = { min: 200, max: 420, initial: 256 };
+const RIGHT = { min: 240, max: 640, initial: 320 };
+const FIRST_SIDES: Sides = { left: LEFT.initial, leftOpen: true, right: RIGHT.initial };
+
 /**
  * The default skin: a native split view built only from Skin SDK components. Left: the crew and
  * the Projects, each with its topics. Center: the Overview, one topic, or a page of topics.
- * Right, closed until the user opens it: the Project of the open place and the Tasks.
+ * Right, closed until the user opens it: the Project of the open place and the Tasks, the
+ * profile of a Bot, or a decision with all its details. The user can resize and close both sides.
  */
 export function ClassicDashboard(): ReactNode {
   const world = useWorld();
@@ -50,7 +74,9 @@ export function ClassicDashboard(): ReactNode {
   const [pendingInsert, setPendingInsert] = useState<{ id: number; text: string } | null>(null);
   const insertCount = useRef(0);
   const [quickFiles, setQuickFiles] = useState<{ id: number; projectId: ProjectId } | null>(null);
-  const [panelOpen, setPanelOpen] = useState(false);
+  const [side, setSide] = useState<SideView | null>(null);
+  const [sides, setSides] = useStoredState<Sides>("bs-dash-sides", FIRST_SIDES);
+  const leftRef = useRef<HTMLElement>(null);
 
   const place = currentPlace(world, picked);
   const projectId = "projectId" in place ? (place.projectId ?? undefined) : undefined;
@@ -80,15 +106,40 @@ export function ClassicDashboard(): ReactNode {
     setPendingInsert({ id: insertCount.current, text: insertPath });
   };
 
-  // ⌘P: the files of the open Project. ⌘0: its "Everyone". ⌘1..⌘9: the Bots, from the top.
+  const toggleLeft = (): void => setSides({ ...sides, leftOpen: !sides.leftOpen });
+  const toggleRight = (): void => setSide(side ? null : { kind: "work" });
+  /** The keys of the search and of the files need the left side. */
+  const showLeft = (): void => {
+    if (!sides.leftOpen) flushSync(toggleLeft);
+  };
+
+  // ⌘B and ⌥⌘B: the left and the right side. ⌘K: the search. ⌘P: the files of the open Project.
+  // ⌘0: its "Everyone". ⌘1..⌘9: the Bots, from the top.
   const onKeyDown = useEffectEvent((ev: KeyboardEvent): void => {
-    if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
+    if (!(ev.metaKey || ev.ctrlKey) || ev.shiftKey) return;
+    // With ⌥ the key gives another letter, so this asks for the key itself.
+    if (ev.code === "KeyB") {
+      ev.preventDefault();
+      if (ev.altKey) toggleRight();
+      else toggleLeft();
+      return;
+    }
+    if (ev.altKey) return;
+    if (ev.key.toLowerCase() === "k" && !sides.leftOpen) {
+      ev.preventDefault();
+      showLeft();
+      leftRef.current?.querySelector<HTMLInputElement>('[data-field="crew-search"]')?.focus();
+      return;
+    }
     if (ev.key.toLowerCase() === "p" || ev.key === "0") {
       const id = projectId ?? world.getProjects().at(0)?.id;
       if (!id) return;
       ev.preventDefault();
       if (ev.key === "0") open({ kind: "everyone", projectId: id });
-      else setQuickFiles((prev) => ({ id: (prev?.id ?? 0) + 1, projectId: id }));
+      else {
+        showLeft();
+        setQuickFiles((prev) => ({ id: (prev?.id ?? 0) + 1, projectId: id }));
+      }
       return;
     }
     const index = Number(ev.key) - 1;
@@ -103,7 +154,10 @@ export function ClassicDashboard(): ReactNode {
   }, []);
 
   const taskCount = world.getSessions({ projectId, botId }).filter((s) => s.kind !== "chat").length;
-  const panelLabel = panelOpen ? "Hide side panel" : "Show side panel";
+  const leftLabel = `${sides.leftOpen ? "Hide" : "Show"} the left side (⌘B)`;
+  const rightLabel = `${side ? "Hide" : "Show"} the right side (⌥⌘B)`;
+  const about = (id: BotId): void => setSide({ kind: "bot", botId: id });
+  const review = (decision: DecisionRef): void => setSide({ kind: "decision", decision });
   const inspectSession = (sessionId: SessionId): void =>
     drawer.open({ kind: "session_inspector", sessionId });
   const openContext = (id: ProjectId): void => drawer.open({ kind: "context_manager", projectId: id });
@@ -157,8 +211,9 @@ export function ClassicDashboard(): ReactNode {
           place={place}
           topics={topics}
           onOpen={open}
-          onAboutBot={editBot}
-          onAboutProject={() => setPanelOpen(true)}
+          onAboutBot={about}
+          onAboutProject={() => setSide({ kind: "work" })}
+          onReviewDecision={review}
         />
       );
       break;
@@ -182,12 +237,14 @@ export function ClassicDashboard(): ReactNode {
           projectId={place.projectId}
           botId={botId}
           sessionId={place.kind === "topic" ? place.sessionId : undefined}
-          header={<TopicHeader place={place} topics={topics} onOpen={open} />}
+          header={<TopicHeader place={place} topics={topics} onOpen={open} onAboutBot={about} />}
+          focusMessage={place.message}
+          onReviewDecision={review}
           pendingInsert={pendingInsert}
           onSessionChange={(sessionId) => {
             if (place.kind === "topic") setPicked({ ...place, sessionId });
           }}
-          onTaskSpawned={() => setPanelOpen(true)}
+          onTaskSpawned={() => setSide({ kind: "work" })}
           onInspectSession={inspectSession}
           onOpenBotChat={(id, chatProject) =>
             open({ kind: "page", door: "bot", botId: id, projectId: chatProject })
@@ -196,9 +253,49 @@ export function ClassicDashboard(): ReactNode {
       );
   }
 
+  let sideTitle = "";
+  let sideContent: ReactNode = null;
+  switch (side?.kind) {
+    case "work":
+      sideTitle = "Project and tasks";
+      sideContent = (
+        <>
+          {projectId ? (
+            <ProjectDetails
+              projectId={projectId}
+              onManageContext={openContext}
+              onOpenFiles={(id) => openFiles(id)}
+              onDeleteProject={(id) => drawer.open({ kind: "project_delete", projectId: id })}
+            />
+          ) : (
+            place.kind === "topic" && <NoProjectDetails />
+          )}
+          <ActiveSessionsRail projectId={projectId} botId={botId} onSelectSession={inspectSession} />
+        </>
+      );
+      break;
+    case "bot":
+      sideTitle = `About ${world.getBots().find((b) => b.id === side.botId)?.name ?? "this Bot"}`;
+      sideContent = <BotProfile botId={side.botId} topics={topics} onOpenDetails={editBot} />;
+      break;
+    case "decision": {
+      const { decision } = side;
+      sideTitle = "Your decision";
+      sideContent = (
+        <DecisionReview
+          key={decision.key}
+          subject={decision.subject}
+          decisionKey={decision.key}
+          onDone={() => setSide(null)}
+        />
+      );
+    }
+  }
+  const widths = { "--dash-left": `${sides.left}px`, "--dash-right": `${sides.right}px` } as CSSProperties;
+
   return (
-    <div className="dash-shell">
-      <aside className="dash-sidebar">
+    <div className="dash-shell" style={widths}>
+      <aside className="dash-sidebar" ref={leftRef} data-collapsed={!sides.leftOpen} inert={!sides.leftOpen}>
         <div className="dash-sidebar-scroll">
           <CrewSidebar
             topics={topics}
@@ -231,6 +328,13 @@ export function ClassicDashboard(): ReactNode {
             </button>
           ))}
         </footer>
+        <ResizeHandle
+          label="Left side"
+          side="left"
+          width={sides.left}
+          {...LEFT}
+          onResize={(left) => setSides({ ...sides, left })}
+        />
       </aside>
 
       <main className="dash-stage">
@@ -238,12 +342,24 @@ export function ClassicDashboard(): ReactNode {
           <button
             type="button"
             className="dash-pill-btn"
+            data-action="toggle-left-side"
+            data-active={sides.leftOpen}
+            title={leftLabel}
+            aria-label={leftLabel}
+            aria-pressed={sides.leftOpen}
+            onClick={toggleLeft}
+          >
+            <Icon name="panel-left" className="dash-pill-icon" />
+          </button>
+          <button
+            type="button"
+            className="dash-pill-btn"
             data-action="toggle-side-panel"
-            data-active={panelOpen}
-            title={panelLabel}
-            aria-label={panelLabel}
-            aria-pressed={panelOpen}
-            onClick={() => setPanelOpen(!panelOpen)}
+            data-active={side !== null}
+            title={rightLabel}
+            aria-label={rightLabel}
+            aria-pressed={side !== null}
+            onClick={toggleRight}
           >
             <Icon name="panel-right" className="dash-pill-icon" />
             {taskCount > 0 && <span data-task-count={taskCount}>Tasks · {taskCount}</span>}
@@ -252,18 +368,28 @@ export function ClassicDashboard(): ReactNode {
         {center}
       </main>
 
-      <aside className="dash-side-panel" data-collapsed={!panelOpen} inert={!panelOpen}>
-        {projectId ? (
-          <ProjectDetails
-            projectId={projectId}
-            onManageContext={openContext}
-            onOpenFiles={(id) => openFiles(id)}
-            onDeleteProject={(id) => drawer.open({ kind: "project_delete", projectId: id })}
-          />
-        ) : (
-          place.kind === "topic" && <NoProjectDetails />
-        )}
-        <ActiveSessionsRail projectId={projectId} botId={botId} onSelectSession={inspectSession} />
+      <aside className="dash-side-panel" data-collapsed={!side} data-view={side?.kind} inert={!side}>
+        <header className="dash-side-head">
+          <span>{sideTitle}</span>
+          <button
+            type="button"
+            className="dash-tool-btn"
+            data-action="close-side-panel"
+            title="Close"
+            aria-label="Close"
+            onClick={() => setSide(null)}
+          >
+            <Icon name="x" className="" />
+          </button>
+        </header>
+        <div className="dash-side-content">{sideContent}</div>
+        <ResizeHandle
+          label="Right side"
+          side="right"
+          width={sides.right}
+          {...RIGHT}
+          onResize={(right) => setSides({ ...sides, right })}
+        />
       </aside>
     </div>
   );

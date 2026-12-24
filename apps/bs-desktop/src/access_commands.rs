@@ -16,6 +16,7 @@ use crate::ipc_commands::{ensure_approval_caller, now_ms_i64};
 use crate::ssh_keys_commands::{blocking, known_scope_label, ssh_key_scopes};
 use crate::state::DesktopHostState;
 use crate::trusted_ui::{caller_label, TRUSTED_WINDOW_ACCESS};
+use bs_proto::BotId;
 use bs_runtime::access::{
     add_grant, load_access_view, load_settings, resolve_request, revoke_grant, save_settings,
     AccessGrantView, AccessRequestView, AccessView,
@@ -29,6 +30,7 @@ use bs_security::{
 use bs_storage::{BotRecord, NewAuditLog, ProjectRecord, StorageDb};
 use bs_vault::{GithubTokenStore, SecretStore, SshKeyScope};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{State, WebviewWindow};
@@ -284,6 +286,51 @@ pub async fn access_grant_revoke_for(db: &StorageDb, grant_id: &str) -> Result<b
     revoke_grant(db, grant_id, ACCESS_ACTOR)
         .await
         .map_err(DesktopError::Access)
+}
+
+/// The grants that the Bot `bot_id` has now: its own, those of its sessions, those of the
+/// Projects it works in, and those of every Bot. Newest first.
+pub async fn bot_grants_for(db: &StorageDb, bot_id: &BotId) -> Result<Vec<AccessGrantView>> {
+    let sessions: BTreeSet<String> = db
+        .sessions()
+        .list_sessions(None, Some(bot_id))
+        .await?
+        .into_iter()
+        .map(|session| session.session_id.into_inner())
+        .collect();
+    let mut projects = BTreeSet::new();
+    for bot in db.bots().list_all_bots().await? {
+        if &bot.bot_id == bot_id {
+            projects.extend(bs_runtime::bots::bot_project_ids(db, &bot).await?);
+        }
+    }
+    let applies = |grant: &AccessGrantView| match grant.scope {
+        GrantScope::Global => true,
+        GrantScope::Bot => grant.scope_id == bot_id.as_str(),
+        GrantScope::Project => projects.iter().any(|p| p.as_str() == grant.scope_id),
+        GrantScope::Session | GrantScope::Once => sessions.contains(&grant.scope_id),
+    };
+    let mut grants = load_access_view(db).await?.grants;
+    grants.retain(applies);
+    Ok(grants)
+}
+
+/// Takes back a grant of the Bot `bot_id`: its own, or one of its sessions. A grant of a Project
+/// or of every Bot also concerns others; the Access & Security page removes it.
+pub async fn bot_grant_take_back_for(
+    db: &StorageDb,
+    bot_id: &BotId,
+    grant_id: &str,
+) -> Result<bool> {
+    let own = bot_grants_for(db, bot_id).await?.into_iter().any(|grant| {
+        grant.id == grant_id && !matches!(grant.scope, GrantScope::Global | GrantScope::Project)
+    });
+    if !own {
+        return Err(DesktopError::NotFound(format!(
+            "a permission `{grant_id}` of `{bot_id}` alone"
+        )));
+    }
+    access_grant_revoke_for(db, grant_id).await
 }
 
 // --- Settings of the security layer ---------------------------------------------------------
@@ -806,6 +853,28 @@ pub async fn access_grant_revoke_impl(
     access_grant_revoke_for(&state.db, grant_id).await
 }
 
+/// What the Bot may do now. Bot profile of the main skin only ([`ensure_approval_caller`]).
+pub async fn bot_grants_list_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    bot_id: &str,
+) -> Result<Vec<AccessGrantView>> {
+    ensure_approval_caller(caller_window_label)?;
+    bot_grants_for(&state.db, &bot_id.parse::<BotId>()?).await
+}
+
+/// "Take back" in the Bot profile of the main skin only ([`ensure_approval_caller`]). It can
+/// only make a Bot's access smaller.
+pub async fn bot_grant_take_back_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    bot_id: &str,
+    grant_id: &str,
+) -> Result<bool> {
+    ensure_approval_caller(caller_window_label)?;
+    bot_grant_take_back_for(&state.db, &bot_id.parse::<BotId>()?, grant_id).await
+}
+
 pub async fn security_settings_get_impl(
     state: &DesktopHostState,
     caller_window_label: &str,
@@ -913,6 +982,27 @@ pub async fn access_grant_revoke(
     grant_id: String,
 ) -> Result<bool> {
     access_grant_revoke_impl(state.inner(), &caller_label(&window), &grant_id).await
+}
+
+/// What a Bot may do now; see [`bot_grants_list_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bot_grants_list(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    bot_id: String,
+) -> Result<Vec<AccessGrantView>> {
+    bot_grants_list_impl(state.inner(), window.label(), &bot_id).await
+}
+
+/// Takes back a permission of a Bot; see [`bot_grant_take_back_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bot_grant_take_back(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    bot_id: String,
+    grant_id: String,
+) -> Result<bool> {
+    bot_grant_take_back_impl(state.inner(), window.label(), &bot_id, &grant_id).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

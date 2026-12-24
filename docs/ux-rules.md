@@ -69,6 +69,11 @@ of the Packages view. In other places the user sees only counts: on the Bot row,
 row, on the Overview, on the Packages button and in the tray menu. When the chat is not open, nothing
 shows. The approval is there when the user opens the chat.
 
+A small decision has its answers on the card. A large one (a package change, a settings change, a
+pull request, a self-update) has only **Review** there. Review opens it on the right side with all
+details, and the answers are below them. The right side opens because the user clicked, and never by
+itself.
+
 ### Example: several topics of a Bot
 
 A Bot has several topics; the left side lists them under the Bot and under their Project

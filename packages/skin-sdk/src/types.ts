@@ -980,6 +980,51 @@ export type UpstreamPrReview = {
 /** How far an access grant reaches. */
 export type GrantScope = "once" | "session" | "bot" | "project" | "global";
 
+/** A permission that a Bot has now (`bot_grants_list`). */
+export interface AccessGrantView {
+  id: string;
+  scope: GrantScope;
+  /** The session, Bot or Project of the scope; empty for `global`. */
+  scope_id: string;
+  kind: string;
+  /** Written by Bot Swarm. */
+  summary: string;
+  created_at_ms: number;
+}
+
+/**
+ * The parts of a Bot's face that the user chose: numbers of a shape, a look and a color of
+ * `<BotFace>`.
+ */
+export interface BotFaceChoice {
+  shape: number;
+  look: number;
+  color: number;
+}
+
+/** How the user arranged the crew (`crew_settings_get`). Kept on this computer. */
+export interface CrewSettings {
+  /** The user's order. A Bot or Project that is not in it comes after the others. */
+  bot_order: BotId[];
+  project_order: ProjectId[];
+  /** A Bot without an entry gets a face drawn from its id. */
+  faces: Record<BotId, BotFaceChoice>;
+}
+
+/** The newest message of a conversation that has the words of a search. */
+export interface MessageHit {
+  /** The direct chat; `null`: "Everyone" of `project_id`. */
+  session_id: SessionId | null;
+  bot_id: BotId | null;
+  project_id: ProjectId | null;
+  /** The `msg_id` in the history of the conversation. */
+  msg_id: string;
+  from_user: boolean;
+  /** The text around the first word that was found, in one line. */
+  snippet: string;
+  created_at_ms: number;
+}
+
 /** A request for a folder, a network host or an SSH host (`access_requests_pending`). */
 export interface AccessRequestView {
   id: string;

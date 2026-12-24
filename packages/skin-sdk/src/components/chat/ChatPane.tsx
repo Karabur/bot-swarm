@@ -11,11 +11,18 @@ import { outgoingFromAttachment, outgoingImage, revokeObjectUrl, type OutgoingIm
 import "./ChatPane.css";
 import { activeBot, channelLabel, chatHeading, targetBotId, workingStatus } from "./chat-status.js";
 import { Composer } from "./Composer.js";
-import { groupChannelId, paneKey, type ChatDelivery, type ChatMode, type ChatTarget } from "./conversation.js";
+import {
+  groupChannelId,
+  paneKey,
+  type ChatDelivery,
+  type ChatMode,
+  type ChatTarget,
+  type FocusMessage,
+} from "./conversation.js";
 import { MessageList } from "./MessageList.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { parseSlashCommand } from "./slash-commands.js";
-import { ApprovalPanel } from "../approvals/ApprovalPanel.js";
+import { ApprovalPanel, type DecisionRef } from "../approvals/ApprovalPanel.js";
 import { MentionScopeProvider, type OpenBotChat } from "./BotMention.js";
 import { useChatActions } from "./useChatActions.js";
 import { useChatCommands } from "./useChatCommands.js";
@@ -64,6 +71,10 @@ export interface ChatPaneProps {
   pendingInsert?: { id: number; text: string } | null;
   /** The content of the top bar, in place of the name and role of the Bot. */
   header?: ReactNode;
+  /** A message to scroll to and mark (a result of the search). A new object scrolls again. */
+  focusMessage?: FocusMessage;
+  /** "Review" of a large decision (see `ApprovalPanelProps.onReview`). */
+  onReviewDecision?: (decision: DecisionRef) => void;
 }
 
 /**
@@ -263,6 +274,7 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
             conversation={conversation}
             working={working}
             scroll={scroll}
+            focus={props.focusMessage}
             containerRef={paneRef}
             emptyStage={
               <EmptyStage
@@ -278,7 +290,7 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
           />
         </MentionScopeProvider>
         {/* The approvals that wait in this chat. */}
-        <ApprovalPanel botId={dmBotId} projectId={projectId} />
+        <ApprovalPanel botId={dmBotId} projectId={projectId} onReview={props.onReviewDecision} />
         {finished ? (
           <ResumeBar error={resumeError} onResume={resume} />
         ) : (

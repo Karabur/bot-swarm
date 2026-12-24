@@ -46,14 +46,38 @@ pub struct SessionEventRecord {
     pub created_at_ms: i64,
 }
 
-/// A direct chat of a Bot (a `chat` session without a group channel key), with the text of
-/// its first user message that has text, if any. See [`SessionsRepo::list_direct_chats`].
+/// The newest message of a direct chat that has text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastMessage {
+    /// Event role: `user`, `assistant` or `system_task_callback`.
+    pub role: String,
+    /// The start of its text (at most [`LAST_MESSAGE_CHARS`] characters).
+    pub text: String,
+}
+
+/// Most characters of [`LastMessage::text`].
+pub const LAST_MESSAGE_CHARS: usize = 600;
+
+/// A direct chat of a Bot (a `chat` session without a group channel key), with what a list
+/// shows of it. See [`SessionsRepo::list_direct_chats`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DirectChatRecord {
     pub record: SessionRecord,
+    /// The text of its first user message that has text, if any.
     pub first_user_text: Option<String>,
+    /// The title the user gave it (the newest `chat_title` event); `None`: the automatic one.
+    pub user_title: Option<String>,
+    pub last_message: Option<LastMessage>,
     /// When the user finished the chat; `None` while it is active.
     pub finished_at_ms: Option<i64>,
+}
+
+/// The columns of [`SessionsRepo::list_direct_chats`] after those of the session.
+struct DirectChatExtras {
+    first_user_text: Option<String>,
+    user_title: Option<String>,
+    last_message: Option<LastMessage>,
+    finished_at_ms: Option<i64>,
 }
 
 /// Which direct chats of a Bot [`SessionsRepo::list_direct_chats`] lists.
@@ -213,7 +237,8 @@ impl SessionsRepo {
 
     /// The direct chats of `bot_id` in `scope`: `chat` sessions without a group channel key,
     /// newest activity first (`updated_at_ms`, then `created_at_ms`, then id). Each comes with
-    /// the text of its first user message that has text, for the chat's title.
+    /// the title the user gave it, the text of its first user message that has text (for the
+    /// automatic title) and its last message.
     pub async fn list_direct_chats(
         &self,
         scope: DirectChatScope<'_>,
@@ -241,28 +266,58 @@ impl SessionsRepo {
                                     != ''
                               ORDER BY e.seq ASC
                               LIMIT 1) AS first_user_text,
-                            s.finished_at_ms
+                            s.finished_at_ms,
+                            (SELECT json_extract(e.payload_json, '$.title')
+                               FROM session_events e
+                              WHERE e.session_id = s.session_id AND e.role = 'chat_title'
+                              ORDER BY e.seq DESC
+                              LIMIT 1) AS user_title,
+                            last.role,
+                            substr(json_extract(last.payload_json,
+                                                CASE last.role WHEN 'system_task_callback'
+                                                     THEN '$.summary' ELSE '$.text' END), 1, ?4)
                      FROM sessions s
+                     LEFT JOIN session_events last ON last.id = (
+                            SELECT e.id FROM session_events e
+                             WHERE e.session_id = s.session_id
+                               AND e.role IN ('user', 'assistant', 'system_task_callback')
+                               AND trim(COALESCE(json_extract(e.payload_json,
+                                                CASE e.role WHEN 'system_task_callback'
+                                                     THEN '$.summary' ELSE '$.text' END), ''))
+                                   != ''
+                             ORDER BY e.seq DESC
+                             LIMIT 1)
                      WHERE s.kind = 'chat'
                        AND s.channel_key IS NULL
                        AND s.bot_id = ?2
                        AND (?3 OR s.project_id IS ?1)
                      ORDER BY s.updated_at_ms DESC, s.created_at_ms DESC, s.session_id DESC",
                 )?;
-                let rows = stmt.query_map(params![proj, bot, any_project], |row| {
+                let chars = LAST_MESSAGE_CHARS as i64;
+                let rows = stmt.query_map(params![proj, bot, any_project, chars], |row| {
+                    let role = row.get::<_, Option<String>>(16)?;
+                    let text = row.get::<_, Option<String>>(17)?;
                     Ok((
                         RawSessionRow::from_row(row)?,
-                        row.get::<_, Option<String>>(13)?,
-                        row.get::<_, Option<i64>>(14)?,
+                        DirectChatExtras {
+                            first_user_text: row.get(13)?,
+                            finished_at_ms: row.get(14)?,
+                            user_title: row.get(15)?,
+                            last_message: role
+                                .zip(text)
+                                .map(|(role, text)| LastMessage { role, text }),
+                        },
                     ))
                 })?;
                 let mut out = Vec::new();
                 for row in rows {
-                    let (raw, first_user_text, finished_at_ms) = row?;
+                    let (raw, extras) = row?;
                     out.push(DirectChatRecord {
                         record: raw.into_record()?,
-                        first_user_text,
-                        finished_at_ms,
+                        first_user_text: extras.first_user_text,
+                        user_title: extras.user_title.filter(|title| !title.is_empty()),
+                        last_message: extras.last_message,
+                        finished_at_ms: extras.finished_at_ms,
                     });
                 }
                 Ok(out)

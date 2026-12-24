@@ -48,19 +48,38 @@ body {
 
 .dash-shell {
   display: grid;
-  grid-template-columns: clamp(200px, 22vw, 256px) minmax(0, 1fr) auto;
+  position: relative;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   height: 100vh;
   width: 100vw;
   overflow: hidden;
 }
 
+/* The user sets the widths of the sides. In a small window they leave room for the center. */
 .dash-sidebar {
+  box-sizing: border-box;
+  position: relative;
+  width: clamp(200px, var(--dash-left), 30vw);
   background: var(--bs-bg);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   min-height: 0;
   padding: var(--bs-space-12) var(--bs-space-8) var(--bs-space-10);
+}
+
+/* A closed side has no width, no edge to drag, and nothing in it takes the focus. */
+.dash-sidebar[data-collapsed="true"],
+.dash-side-panel[data-collapsed="true"] {
+  width: 0;
+  padding-left: 0;
+  padding-right: 0;
+  overflow: hidden;
+}
+
+/* The edge follows the pointer at once. */
+[data-bs-resizing] .dash-side-panel {
+  transition: none;
 }
 
 .dash-sidebar-scroll {
@@ -184,34 +203,69 @@ body {
   color: var(--bs-text);
 }
 
-/* The right side panel: the Project of the open chat, then the background Tasks. */
+/* The right side: the Project and its Tasks, the profile of a Bot, or a decision. */
 .dash-side-panel {
   box-sizing: border-box;
-  width: clamp(220px, 25vw, 284px);
+  position: relative;
+  width: clamp(240px, var(--dash-right), 42vw);
   background: var(--bs-bg);
-  padding: var(--bs-space-12);
+  padding: var(--bs-space-10) var(--bs-space-12) var(--bs-space-12);
   min-height: 0;
-  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: var(--bs-space-24);
+  gap: var(--bs-space-8);
+  user-select: text;
   transition: width 160ms ease, padding 160ms ease;
 }
 
-.dash-side-panel > .bs-proj-details {
+.dash-side-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: var(--bs-space-8);
+  font-size: var(--bs-font-size-sm);
+  color: var(--bs-text-muted);
+  white-space: nowrap;
+}
+
+.dash-side-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-24);
+  overflow-y: auto;
+}
+
+.dash-side-content > :is(.bs-profile, .bs-decision-review) {
+  flex: none;
+  padding: 0 var(--bs-space-8) var(--bs-space-16);
+}
+
+.dash-side-content > .bs-proj-details {
   flex: none;
   max-height: 45%;
   overflow-y: auto;
 }
 
-.dash-side-panel > .bs-rail {
+.dash-side-content > .bs-rail {
   flex: 1;
 }
 
-.dash-side-panel[data-collapsed="true"] {
-  width: 0;
-  padding-left: 0;
-  padding-right: 0;
+/* In a narrow window the right side covers the center. */
+@media (max-width: 860px) {
+  .dash-side-panel {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 4;
+    width: clamp(240px, var(--dash-right), 70vw);
+  }
+  .dash-side-panel:not([data-collapsed="true"]) {
+    box-shadow: var(--bs-shadow-lg);
+  }
 }
 
 /* The selected row has a neutral fill and stronger text: the accent is for actions only. */
@@ -248,13 +302,13 @@ body {
   display: none;
 }
 
-/* Keep the chat and Files headings clear of the side panel toggle. */
+/* Keep the chat and Files headings clear of the buttons of the sides. */
 .bs-chat-topbar,
 .bs-files-topbar {
   border: 0;
   min-height: calc(var(--bs-control-height) + 2 * var(--bs-space-10));
   padding-block: var(--bs-space-10);
-  padding-right: 120px;
+  padding-right: 160px;
 }
 
 .bs-files-nav {
@@ -303,8 +357,6 @@ body {
 .bs-diff-box,
 .bs-dag-wrap,
 .bs-pkg-card,
-.bs-approval-panel,
-.bs-approval-row,
 .bs-approval-tag,
 .bs-banner,
 .bs-error,
@@ -357,11 +409,8 @@ body {
   width: calc(100% - 2 * var(--bs-space-24));
   max-width: var(--bs-content-width);
   margin-inline: auto;
-  padding: 0;
-  background: transparent;
 }
 
-.bs-approval-row,
 .bs-mount-card,
 .bs-trigger-row,
 .bs-pkg-card {

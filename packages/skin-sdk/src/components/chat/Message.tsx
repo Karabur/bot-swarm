@@ -13,6 +13,8 @@ export interface MessageProps {
   message: ChatMessage;
   mode: ChatMode;
   delivery?: ChatDelivery;
+  /** The search brought the user to this message: it is marked for a moment. */
+  found?: boolean;
   /** The direct chat session of the message (its stored images are read from it). */
   sessionId?: SessionId;
   retryDisabled: boolean;
@@ -73,6 +75,7 @@ export function Message(props: MessageProps): ReactNode {
       data-msg-id={message.msg_id}
       data-sender-kind={message.sender_kind}
       data-failed={message.failed ? "true" : undefined}
+      data-found={props.found || undefined}
       tabIndex={menuable ? 0 : undefined}
       aria-haspopup={menuable ? "menu" : undefined}
       onContextMenu={menuable ? onContextMenu : undefined}

@@ -201,6 +201,30 @@
   color: var(--bs-text-muted);
 }
 
+/* The user drags an entry to another place. A line shows where it goes; nothing moves before. */
+.bs-crew-entry {
+  position: relative;
+}
+.bs-crew-entry[data-dragging] {
+  opacity: 0.45;
+}
+.bs-crew-entry[data-drop]::before {
+  content: "";
+  position: absolute;
+  left: var(--bs-space-8);
+  right: 22px;
+  z-index: 1;
+  height: 2px;
+  border-radius: var(--bs-radius-full);
+  background: var(--bs-text);
+}
+.bs-crew-entry[data-drop="before"]::before {
+  top: -2px;
+}
+.bs-crew-entry[data-drop="after"]::before {
+  bottom: -2px;
+}
+
 /* Topics: indented one time, whatever their Project or Bot. */
 .bs-crew-topics {
   display: flex;
@@ -383,6 +407,42 @@
 .bs-crew-head-top > .bs-crew-text {
   flex: 0 1 auto;
 }
+/* The title looks like text. A click makes it a field of the same size. */
+.bs-topic-title {
+  appearance: none;
+  display: block;
+  max-width: 100%;
+  margin-left: calc(-1 * var(--bs-space-4));
+  padding: 0 var(--bs-space-4);
+  overflow: hidden;
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: text;
+}
+.bs-topic-title:hover {
+  background: var(--bs-fill);
+}
+.bs-topic-title-input {
+  flex: 1;
+  min-width: 120px;
+  margin-left: calc(-1 * var(--bs-space-4));
+  padding: 0 calc(var(--bs-space-4) - 1px);
+  border: 1px solid var(--bs-focus-border);
+  border-radius: var(--bs-radius-sm);
+  outline: none;
+  background: var(--bs-surface);
+  color: var(--bs-text);
+  font-family: inherit;
+  font-size: var(--bs-font-size-2xl);
+  font-weight: 600;
+  line-height: 1.3;
+}
 .bs-crew-action,
 .bs-crew-chip,
 .bs-crew-face-btn,
@@ -464,4 +524,55 @@
   .bs-crew-head-top {
     flex-wrap: wrap;
   }
+}
+
+/* ---------- The face of a Bot ---------- */
+
+.bs-face-picker {
+  width: 332px;
+  gap: var(--bs-space-8);
+  padding: var(--bs-space-12);
+}
+.bs-face-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--bs-space-4);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+.bs-face-row > legend {
+  padding: 0 0 var(--bs-space-4);
+  font-size: var(--bs-font-size-sm);
+  color: var(--bs-text-muted);
+}
+.bs-face-option {
+  position: relative;
+  display: inline-flex;
+  padding: var(--bs-space-4);
+  border-radius: var(--bs-radius-sm);
+  cursor: pointer;
+}
+.bs-face-option > input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.bs-face-option:hover {
+  background: var(--bs-fill);
+}
+.bs-face-option:has(:checked) {
+  background: var(--bs-selected);
+  box-shadow: inset 0 0 0 2px var(--bs-text-muted);
+}
+.bs-face-option:has(:focus-visible) {
+  outline: 2px solid var(--bs-focus-border);
+  outline-offset: 1px;
+}
+.bs-face-foot {
+  display: flex;
+  justify-content: flex-end;
 }

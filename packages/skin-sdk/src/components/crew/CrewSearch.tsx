@@ -2,9 +2,11 @@ import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 
 import { useWorld } from "../../sdk-context.js";
 import { ProjectMark, projectName } from "../../ui/ProjectIcon.js";
 import { Icon } from "../../ui/Icon.js";
+import type { MessageHit } from "../../types.js";
 import type { WorldStore } from "../../world-store.js";
 import { CrewRow, Face, Where, botName } from "./parts.js";
-import { crewProjects, leadBot, placeOfTopic, type CrewPlace, type OpenPlace, type Topic } from "./topics.js";
+import { crewProjects, placeOfTopic, type CrewPlace, type OpenPlace, type Topic } from "./topics.js";
+import { useMessageSearch } from "./useMessageSearch.js";
 import "./crew.css";
 
 /** Results of one kind at most. */
@@ -31,8 +33,41 @@ function byStart<T>(items: T[], name: (item: T) => string, query: string): T[] {
   return [...items].sort((a, b) => starts(a) - starts(b));
 }
 
-/** People first, then Projects and topics. The last row asks Crewmate, so there is always one. */
-function searchCrew(world: WorldStore, topics: Topic[], query: string): Hit[] {
+/** A message that was found, with the conversation it is in. `null` when that is gone. */
+function messageHit(world: WorldStore, topics: Topic[], hit: MessageHit): Hit | null {
+  const message = { msgId: hit.msg_id };
+  const topic = topics.find((t) => t.sessionId === hit.session_id);
+  if (topic) {
+    return {
+      key: `message:${hit.msg_id}`,
+      heading: "Messages",
+      mark: <Face botId={topic.botId} size={22} />,
+      title: hit.snippet,
+      sub: (
+        <>
+          {topic.title} · <Where botId={topic.botId} projectId={topic.projectId} />
+        </>
+      ),
+      place: { ...placeOfTopic(topic, "bot"), message } as CrewPlace,
+    };
+  }
+  const { project_id: projectId } = hit;
+  if (hit.session_id || !projectId || !world.getProjects().some((p) => p.id === projectId)) return null;
+  return {
+    key: `message:${hit.msg_id}`,
+    heading: "Messages",
+    mark: <Face botId={null} size={22} />,
+    title: hit.snippet,
+    sub: <Where botId={null} projectId={projectId} />,
+    place: { kind: "everyone", projectId, message },
+  };
+}
+
+/**
+ * People first, then Projects, topics and messages. The last row asks Crewmate, so there is
+ * always one.
+ */
+function searchCrew(world: WorldStore, topics: Topic[], messages: MessageHit[], query: string): Hit[] {
   const bots = byStart(
     world.getBots().filter((b) => matches(`${b.name} ${b.role ?? ""}`, query)),
     (b) => b.name,
@@ -43,7 +78,7 @@ function searchCrew(world: WorldStore, topics: Topic[], query: string): Hit[] {
     matches(`${t.title} ${botName(world, t.botId)} ${projectName(world, t.projectId)}`, query),
   );
   const inTitle = byStart(found, (t) => (matches(t.title, query) ? query : ""), query);
-  const lead = leadBot(world);
+  const lead = world.getLeadBot();
   return [
     ...bots.slice(0, LIMIT).map((bot): Hit => ({
       key: `bot:${bot.id}`,
@@ -73,6 +108,10 @@ function searchCrew(world: WorldStore, topics: Topic[], query: string): Hit[] {
       ),
       place: placeOfTopic(topic, "bot"),
     })),
+    ...messages
+      .map((hit) => messageHit(world, topics, hit))
+      .filter((hit): hit is Hit => hit !== null)
+      .slice(0, LIMIT),
     ...(lead
       ? [
           {
@@ -98,7 +137,8 @@ export function CrewSearch(props: { topics: Topic[]; onOpen: OpenPlace; children
   const [text, setText] = useState("");
   const [active, setActive] = useState(0);
   const query = text.trim();
-  const hits = query ? searchCrew(world, props.topics, query) : [];
+  const messages = useMessageSearch(query);
+  const hits = query ? searchCrew(world, props.topics, messages, query) : [];
   const activeIndex = Math.min(active, hits.length - 1);
 
   useEffect(() => {

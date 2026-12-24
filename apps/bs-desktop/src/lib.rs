@@ -9,6 +9,7 @@ pub mod approval_inbox;
 pub mod browser_commands;
 pub mod chat_attachments;
 pub mod chat_commands;
+pub mod crew_commands;
 pub mod error;
 pub mod hit_test;
 pub mod integration_commands;
@@ -235,6 +236,11 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::default_workdir,
             ipc_commands::chat_finish,
             ipc_commands::chat_resume,
+            ipc_commands::chat_rename,
+            crew_commands::crew_settings_get,
+            crew_commands::crew_set_order,
+            crew_commands::crew_set_face,
+            crew_commands::crew_search_messages,
             ipc_commands::chat_attachment_get,
             chat_commands::chat_commands_list,
             chat_commands::chat_command_run,
@@ -249,6 +255,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::catalog_launch,
             ipc_commands::bot_read_workspace,
             ipc_commands::bot_save_workspace,
+            ipc_commands::bot_memory_forget,
             model_commands::bot_model_options,
             model_commands::bot_set_model,
             ipc_commands::project_read_manifest,
@@ -312,6 +319,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             access_commands::access_resolve,
             access_commands::access_grant_add,
             access_commands::access_grant_revoke,
+            access_commands::bot_grants_list,
+            access_commands::bot_grant_take_back,
             access_commands::security_settings_get,
             access_commands::security_settings_set,
             access_commands::github_tokens_list,

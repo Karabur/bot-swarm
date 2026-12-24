@@ -391,7 +391,7 @@ function RpgIslands({ mountsByProject }) {
   const engineRef = useRef(null);
   const projects = world.getProjects();
   const projectId = projects.find((project) => project.id === pickedProjectId)?.id ?? projects.at(0)?.id;
-  const leadBotId = world.getBots(projectId).at(0)?.id ?? "bot_main";
+  const leadBotId = world.getLeadBot(projectId)?.id ?? "bot_main";
   const mounts = projectId ? mountsByProject?.[projectId] : void 0;
   const targetFps = world.getPowerThrottle().target_fps;
   const worldVersion = world.getVersion();

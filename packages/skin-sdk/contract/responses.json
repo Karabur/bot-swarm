@@ -60,6 +60,16 @@
         }
       ]
     },
+    "bot_grants_list": [
+      {
+        "created_at_ms": 1,
+        "id": "grant_1",
+        "kind": "path",
+        "scope": "bot",
+        "scope_id": "bot_main",
+        "summary": "Read the folder /Users/me/finance-export"
+      }
+    ],
     "bot_list_all": [
       {
         "bot_id": "bot_main",
@@ -387,6 +397,8 @@
       {
         "created_at_ms": 3,
         "finished_at_ms": null,
+        "last_from_user": false,
+        "last_text": null,
         "project_id": null,
         "session_id": "sess_new_1",
         "title": "New chat",
@@ -395,6 +407,8 @@
       {
         "created_at_ms": 1,
         "finished_at_ms": 2,
+        "last_from_user": false,
+        "last_text": "The plan is ready. Shall I start?",
         "project_id": "proj_contract",
         "session_id": "sess_contract_1",
         "title": "Plan the release",
@@ -422,6 +436,41 @@
         "trigger_count": 1
       }
     ],
+    "crew_search_messages": [
+      {
+        "bot_id": "bot_main",
+        "created_at_ms": 2,
+        "from_user": false,
+        "msg_id": "ev_7",
+        "project_id": "proj_contract",
+        "session_id": "sess_contract_1",
+        "snippet": "The plan is ready."
+      },
+      {
+        "bot_id": null,
+        "created_at_ms": 1,
+        "from_user": true,
+        "msg_id": "msg_1",
+        "project_id": "proj_contract",
+        "session_id": null,
+        "snippet": "Who has the plan?"
+      }
+    ],
+    "crew_settings_get": {
+      "bot_order": [
+        "bot_main"
+      ],
+      "faces": {
+        "bot_main": {
+          "color": 3,
+          "look": 2,
+          "shape": 1
+        }
+      },
+      "project_order": [
+        "proj_contract"
+      ]
+    },
     "group_chat_history": [
       {
         "attachments": [],

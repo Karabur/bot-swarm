@@ -97,7 +97,7 @@ export function RpgIslands({ mountsByProject }: RpgIslandsProps): ReactNode {
   const projects = world.getProjects();
   const projectId =
     projects.find((project) => project.id === pickedProjectId)?.id ?? projects.at(0)?.id;
-  const leadBotId: BotId = world.getBots(projectId).at(0)?.id ?? "bot_main";
+  const leadBotId: BotId = world.getLeadBot(projectId)?.id ?? "bot_main";
   const mounts = projectId ? mountsByProject?.[projectId] : undefined;
   const targetFps = world.getPowerThrottle().target_fps;
   const worldVersion = world.getVersion();

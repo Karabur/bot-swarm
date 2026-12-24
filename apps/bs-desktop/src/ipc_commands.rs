@@ -240,8 +240,13 @@ pub struct ChatListItem {
     pub session_id: SessionId,
     /// The Project the chat belongs to; `None` for a chat outside any Project.
     pub project_id: Option<ProjectId>,
-    /// The first user message, shortened to one line; `New chat` until there is one.
+    /// The title the user gave it (`chat_rename`), else the first user message, shortened to
+    /// one line; `New chat` until there is one.
     pub title: String,
+    /// The start of the last message, in one line of plain text; `None` without a message.
+    pub last_text: Option<String>,
+    /// `true` when the user wrote the last message.
+    pub last_from_user: bool,
     pub created_at_ms: i64,
     /// Last activity (a turn started or ended, the chat was finished or resumed).
     pub updated_at_ms: i64,
@@ -1072,6 +1077,8 @@ pub async fn chat_list_impl(
             session_id: chat.session_id,
             project_id: chat.project_id,
             title: chat.title,
+            last_text: chat.last_text,
+            last_from_user: chat.last_from_user,
             created_at_ms: chat.created_at_ms,
             updated_at_ms: chat.updated_at_ms,
             finished_at_ms: chat.finished_at_ms,
@@ -1093,6 +1100,18 @@ pub async fn chat_set_finished_impl(
     } else {
         state.scheduler.resume_direct_chat(&id).await?;
     }
+    Ok(())
+}
+
+/// Gives the direct chat `session_id` the title `title`. An empty title brings back the
+/// automatic one (the first message).
+pub async fn chat_rename_impl(
+    state: &DesktopHostState,
+    session_id: String,
+    title: String,
+) -> Result<()> {
+    let id = session_id.parse::<SessionId>()?;
+    state.scheduler.rename_direct_chat(&id, &title).await?;
     Ok(())
 }
 
@@ -1648,6 +1667,9 @@ pub(crate) async fn find_bot_record(
     Ok((bid, rec.scope_project_id.clone(), rec))
 }
 
+/// Newest entries of a Bot's memory that its profile and its editor show.
+const SHOWN_MEMORY_ENTRIES: usize = 200;
+
 pub async fn bot_read_workspace_impl(
     state: &DesktopHostState,
     bot_id: String,
@@ -1656,7 +1678,7 @@ pub async fn bot_read_workspace_impl(
     let (bid, pid, rec) = find_bot_record(state, &bot_id, project_id.as_deref()).await?;
 
     let workspace = PathBuf::from(&rec.workspace_path);
-    let ctx = load_bot_context(&workspace, 10).await?;
+    let ctx = load_bot_context(&workspace, SHOWN_MEMORY_ENTRIES).await?;
     let bot_toml = tokio::fs::read_to_string(workspace.join("bot.toml")).await?;
     Ok(BotWorkspaceView {
         bot_id: bid,
@@ -1676,6 +1698,29 @@ pub async fn bot_read_workspace_impl(
             })
             .collect(),
     })
+}
+
+/// Deletes one entry of a Bot's memory (a `file_name` of [`bot_read_workspace_impl`]). Only the
+/// main skin, where the user looks at the Bot's profile, may do it. Audited.
+pub async fn bot_memory_forget_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    bot_id: String,
+    file_name: String,
+) -> Result<()> {
+    ensure_approval_caller(caller_window_label)?;
+    let (bid, _, rec) = find_bot_record(state, &bot_id, None).await?;
+    bs_storage::delete_memory_entry(Path::new(&rec.workspace_path), &file_name).await?;
+    audit_best_effort(
+        state,
+        classify_ipc_caller(state, caller_window_label).audit_actor(),
+        "memory.forget",
+        bid.to_string(),
+        "applied",
+        serde_json::json!({ "entry": file_name }),
+    )
+    .await;
+    Ok(())
 }
 
 /// Saves a Bot workspace as Core (always auto-trusts `bot.toml`). Used by first-run bootstrap.
@@ -3468,6 +3513,16 @@ pub async fn chat_resume(state: State<'_, DesktopHostState>, session_id: String)
     chat_set_finished_impl(state.inner(), session_id, false).await
 }
 
+/// Gives a direct chat another title; see [`chat_rename_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn chat_rename(
+    state: State<'_, DesktopHostState>,
+    session_id: String,
+    title: String,
+) -> Result<()> {
+    chat_rename_impl(state.inner(), session_id, title).await
+}
+
 /// Stored messages of a group chat channel; see [`group_chat_history_impl`].
 #[tauri::command(rename_all = "snake_case")]
 pub async fn group_chat_history(
@@ -3612,6 +3667,17 @@ pub async fn bot_read_workspace(
     project_id: Option<String>,
 ) -> Result<BotWorkspaceView> {
     bot_read_workspace_impl(state.inner(), bot_id, project_id).await
+}
+
+/// Deletes one entry of a Bot's memory; see [`bot_memory_forget_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bot_memory_forget(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    bot_id: String,
+    file_name: String,
+) -> Result<()> {
+    bot_memory_forget_impl(state.inner(), window.label(), bot_id, file_name).await
 }
 
 /// `bot_save_workspace` takes the manifest either parsed (`manifest`) or as the raw text the

@@ -1,25 +1,32 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useWorld } from "../../sdk-context.js";
+import type { BotId } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import { GENERAL_LABEL, ProjectMark, projectName } from "../../ui/ProjectIcon.js";
 import { EVERYONE_LABEL } from "../../utils/channels.js";
 import { Face, botName } from "./parts.js";
+import { TopicTitle } from "./TopicTitle.js";
 import { NEW_TOPIC_LABEL, countLabel, type CrewPlace, type OpenPlace, type Topic } from "./topics.js";
 import { useFinishTopic } from "./useCrewTopics.js";
 import "./crew.css";
 
 /**
- * The top of a conversation (`header` of `<ChatPane>`): its title, and under it the Bot, the
- * Project and the number of topics here. Each is a link to its page, one step wider.
+ * The top of a conversation (`header` of `<ChatPane>`): its title, which a click changes, and
+ * under it the Bot, the Project and the number of topics here. Each is a link to its page, one
+ * step wider.
  */
 export function TopicHeader(props: {
   place: Extract<CrewPlace, { kind: "topic" | "everyone" }>;
   topics: Topic[];
   onOpen: OpenPlace;
+  /** A click on the face of the Bot: who they are and how they work. */
+  onAboutBot?: (botId: BotId) => void;
 }): ReactNode {
-  const { place, topics, onOpen } = props;
+  const { place, topics, onOpen, onAboutBot } = props;
   const world = useWorld();
-  const { finish, error } = useFinishTopic();
+  const { finish, error: finishError } = useFinishTopic();
+  const [titleError, setTitleError] = useState<string | null>(null);
+  const error = titleError ?? finishError;
   const { projectId } = place;
   const projectLink =
     projectId === null ? (
@@ -60,9 +67,11 @@ export function TopicHeader(props: {
   return (
     <div className="bs-crew-head">
       <div className="bs-crew-head-top">
-        <h3 className="bs-chat-heading" title={topic?.title}>
-          {topic?.title ?? NEW_TOPIC_LABEL}
-        </h3>
+        {topic ? (
+          <TopicTitle key={topic.sessionId} topic={topic} onError={setTitleError} />
+        ) : (
+          <h3 className="bs-chat-heading">{NEW_TOPIC_LABEL}</h3>
+        )}
         <button type="button" className="bs-crew-action" data-action="new-topic" onClick={openPair}>
           <Icon name="plus" />
           {NEW_TOPIC_LABEL}
@@ -82,13 +91,25 @@ export function TopicHeader(props: {
         )}
       </div>
       <div className="bs-crew-links">
+        {onAboutBot && (
+          <button
+            type="button"
+            className="bs-crew-face-btn"
+            data-action="about-bot"
+            title={`About ${botName(world, botId)}`}
+            aria-label={`About ${botName(world, botId)}`}
+            onClick={() => onAboutBot(botId)}
+          >
+            <Face botId={botId} size={20} />
+          </button>
+        )}
         <button
           type="button"
           className="bs-crew-chip"
           data-action="open-bot-page"
           onClick={() => onOpen({ kind: "page", door: "bot", botId })}
         >
-          <Face botId={botId} size={20} />
+          {!onAboutBot && <Face botId={botId} size={20} />}
           <span className="bs-cut">{botName(world, botId)}</span>
         </button>
         {projectLink}

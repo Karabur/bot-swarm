@@ -119,6 +119,14 @@
   text-align: right;
   color: var(--bs-text-muted);
 }
+/* The message that the search found: a quiet fill that goes away. */
+.bs-msg[data-found] {
+  animation: bs-msg-found 2.4s ease-out;
+}
+@keyframes bs-msg-found {
+  0%, 60% { background: var(--bs-selected); }
+}
+
 /* The divider that opens a session started by `/new` of an older build. */
 .bs-msg-divider {
   display: flex;

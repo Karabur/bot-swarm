@@ -30,8 +30,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 
 mod new_chat;
 pub use new_chat::{
-    direct_chat_title, DirectChatSummary, NewDirectChat, CHAT_SESSION_STARTED_EVENT_ROLE,
-    CHAT_TITLE_MAX_CHARS, NEW_CHAT_TITLE,
+    direct_chat_title, message_preview, DirectChatSummary, NewDirectChat,
+    CHAT_SESSION_STARTED_EVENT_ROLE, CHAT_TITLE_MAX_CHARS, NEW_CHAT_TITLE,
 };
 
 /// Boxed `Send` future returned by [`SessionExecutor`].

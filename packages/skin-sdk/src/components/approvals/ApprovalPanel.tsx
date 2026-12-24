@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from "react";
-import { useSkinClient } from "../../sdk-context.js";
+import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
+import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type {
   AccessRequestView,
   ApprovalKind,
+  ApprovalSubject,
   BotId,
   BrowserTakeoverView,
   GrantScope,
@@ -14,8 +15,17 @@ import type {
   UpstreamPrReview,
   WorkflowApprovalItem,
 } from "../../types.js";
+import { Icon } from "../../ui/Icon.js";
+import { projectName } from "../../ui/ProjectIcon.js";
+import { Face, botName } from "../crew/parts.js";
 import "./Approvals.css";
-import { useApprovalPanel, type ApprovalEntry } from "./use-approval-panel.js";
+import { useApprovalPanel, type ApprovalEntry, type ApprovalPanelState } from "./use-approval-panel.js";
+
+/** One decision that waits: the place it belongs to, and the key that Core gave it. */
+export interface DecisionRef {
+  subject: ApprovalSubject;
+  key: string;
+}
 
 export interface ApprovalPanelProps {
   /** The Bot of the chat that is open here. */
@@ -24,12 +34,19 @@ export interface ApprovalPanelProps {
   projectId?: ProjectId | null;
   /** `true` in the Packages view. */
   packages?: boolean;
+  /**
+   * "Review" of a large decision: show `<DecisionReview {...decision}>` beside the
+   * conversation. Without it the card opens in place.
+   */
+  onReview?: (decision: DecisionRef) => void;
 }
 
 /**
- * The approvals that wait in this view: the chat of a Bot (and its Project), a Project, or the
- * Packages view. Nothing shows while nothing waits here. Each item opens to its full content,
- * and the user approves or rejects it in place.
+ * The decisions that wait for the user in this view: the chat of a Bot (and its Project), a
+ * Project, or the Packages view. Nothing shows while nothing waits here. Each one is a question
+ * from a person: who asks, what they want, why, and the answers. The first answer is the
+ * narrowest permission. A large or risky one (new code, new settings, a pull request) shows a
+ * summary: its answers are in the review, with all details.
  *
  * Put it where it does not scroll away: above a composer, at the top of a view. It never takes
  * the focus and never opens a window (docs/ux-rules.md, "One context, no interruptions").
@@ -38,41 +55,62 @@ export interface ApprovalPanelProps {
  * text, never as HTML. Core checks each decision again: the exact reviewed content, a hash that
  * changed since the item was read, and Touch ID for a sensitive approval.
  */
-export function ApprovalPanel({ botId, projectId, packages }: ApprovalPanelProps): ReactNode {
-  const panel = useApprovalPanel({
-    bot_id: botId ?? null,
-    project_id: projectId ?? null,
-    packages: packages === true,
-  });
+export function ApprovalPanel({ botId, projectId, packages, onReview }: ApprovalPanelProps): ReactNode {
+  const subject = { bot_id: botId ?? null, project_id: projectId ?? null, packages: packages === true };
+  const panel = useApprovalPanel(subject);
   if (panel.entries.length === 0 && panel.errors.length === 0) return null;
   return (
-    <section className="bs-approval-panel" aria-label="Waiting for your approval">
-      <div className="bs-approval-panel-head">
-        <span>Waiting for your approval</span>
-        <span className="bs-approval-panel-count">{panel.entries.length}</span>
-      </div>
-      {panel.errors.map(({ kind, message }) => (
-        <div key={kind} className="bs-approval-error" role="alert">
-          {KIND_LABELS[kind]}: {message}
-        </div>
-      ))}
+    <section className="bs-approval-panel" aria-label="Waiting for your decision">
+      <PanelErrors panel={panel} />
       <div className="bs-approval-list">
         {panel.entries.map((entry) => (
-          <details key={entry.key} className="bs-approval-row" data-kind={entry.kind}>
-            <summary>
-              <span className="bs-approval-kind">{KIND_LABELS[entry.kind]}</span>
-              <span className="bs-approval-title">{entryTitle(entry)}</span>
-            </summary>
-            <ApprovalCard
-              entry={entry}
-              hold={(on) => panel.hold(entry, on)}
-              reload={panel.reload}
-            />
-          </details>
+          <DecisionCard
+            key={entry.key}
+            entry={entry}
+            panel={panel}
+            onReview={onReview && (() => onReview({ subject, key: entry.key }))}
+          />
         ))}
       </div>
     </section>
   );
+}
+
+/**
+ * One large decision with all its details and its answers, for the right side. `onDone` runs
+ * when it no longer waits: the user decided, or it went away.
+ */
+export function DecisionReview({
+  subject,
+  decisionKey,
+  onDone,
+}: {
+  subject: ApprovalSubject;
+  decisionKey: string;
+  onDone: () => void;
+}): ReactNode {
+  const panel = useApprovalPanel(subject);
+  const entry = panel.entries.find((e) => e.key === decisionKey);
+  const shown = useRef(false);
+  const done = useEffectEvent(onDone);
+  useEffect(() => {
+    if (entry) shown.current = true;
+    else if (shown.current) done();
+  }, [entry]);
+  return (
+    <div className="bs-root bs-decision-review">
+      <PanelErrors panel={panel} />
+      {entry && <DecisionCard entry={entry} panel={panel} open />}
+    </div>
+  );
+}
+
+function PanelErrors({ panel }: { panel: ApprovalPanelState }): ReactNode {
+  return panel.errors.map(({ kind, message }) => (
+    <div key={kind} className="bs-approval-error" role="alert">
+      {KIND_LABELS[kind]}: {message}
+    </div>
+  ));
 }
 
 const KIND_LABELS: Record<ApprovalKind, string> = {
@@ -82,25 +120,134 @@ const KIND_LABELS: Record<ApprovalKind, string> = {
   package: "Package change",
   workflow: "Workflow step",
   upstream_pr: "Pull request",
-  config: "Config change",
+  config: "Settings change",
 };
 
+/** Large or risky: the user sees all details before the answers work. */
+const REVIEW_KINDS: ReadonlySet<ApprovalKind> = new Set<ApprovalKind>([
+  "self_update",
+  "package",
+  "upstream_pr",
+  "config",
+]);
+
+/** The Bot that asks, when Core knows it. */
+function askingBot(entry: ApprovalEntry): BotId | null {
+  if (entry.kind === "self_update") return entry.item.request.bot_id ?? null;
+  return "bot_id" in entry.item ? (entry.item.bot_id ?? null) : null;
+}
+
+/** The question, in the words of Bot Swarm. */
 function entryTitle(entry: ApprovalEntry): string {
   switch (entry.kind) {
     case "self_update":
-      return entry.item.request.summary;
+      return "Install a new version of Bot Swarm?";
     case "access":
-      return entry.item.summary;
+      return accessQuestion(entry.item);
     case "browser_takeover":
-      return `${entry.item.url || "Sandboxed browser"} — ${entry.item.reason}`;
+      return "Can you take over the browser?";
     case "package":
-      return `${entry.item.target_package_id}: ${entry.item.rationale}`;
+      return `Change ${entry.item.target_package_id}?`;
     case "workflow":
-      return `${entry.item.workflow_id} · ${entry.item.step_id}`;
+      return `Continue the workflow ${entry.item.workflow_id}?`;
     case "upstream_pr":
-      return entry.item.request.title;
+      return `Publish a pull request to ${entry.item.request.upstream_owner}/${entry.item.request.upstream_repo}?`;
     case "config":
-      return `${configFile(entry.item)} of ${entry.item.name}`;
+      return `Use the ${entry.item.previously_trusted ? "changed" : "new"} settings of ${entry.item.name}?`;
+  }
+}
+
+/** "Read files in /notes" of Core as a question of the Bot. */
+function accessQuestion(request: AccessRequestView): string {
+  const { summary } = request;
+  // The words of an extension need not fit after "May I".
+  if (!request.bot_id || request.kind === "extension") return `Allow this? ${summary}`;
+  return `May I ${summary.charAt(0).toLowerCase()}${summary.slice(1).replace(/^se its /, "se my ")}?`;
+}
+
+/** One decision: who asks and what, then why and the answers. */
+function DecisionCard({
+  entry,
+  panel,
+  open: startOpen = false,
+  onReview,
+}: {
+  entry: ApprovalEntry;
+  panel: ApprovalPanelState;
+  open?: boolean;
+  onReview?: () => void;
+}): ReactNode {
+  const world = useWorld();
+  const [open, setOpen] = useState(startOpen || !REVIEW_KINDS.has(entry.kind));
+  const botId = askingBot(entry);
+  return (
+    <article className="bs-approval-row" data-kind={entry.kind}>
+      <header className="bs-approval-head">
+        {botId && <Face botId={botId} size={30} />}
+        <div className="bs-approval-ask">
+          <div className="bs-approval-who">
+            <span>
+              <strong>{botId ? botName(world, botId) : "Bot Swarm"}</strong>{" "}
+              <span className="bs-approval-needs">needs you</span>
+            </span>
+            <span className="bs-approval-kind">{KIND_LABELS[entry.kind]}</span>
+          </div>
+          <div className="bs-approval-title">{entryTitle(entry)}</div>
+        </div>
+      </header>
+      {open ? (
+        <ApprovalCard entry={entry} hold={(on) => panel.hold(entry, on)} reload={panel.reload} />
+      ) : (
+        <div className="bs-approval-card">
+          <Brief entry={entry} />
+          <Actions>
+            <button
+              type="button"
+              className="bs-btn bs-btn-primary"
+              data-action="review"
+              onClick={onReview ?? (() => setOpen(true))}
+            >
+              Review
+            </button>
+            <span className="bs-approval-sub">Read the details, then decide.</span>
+          </Actions>
+        </div>
+      )}
+    </article>
+  );
+}
+
+/** What a large decision is about, in a few lines. */
+function Brief({ entry }: { entry: ApprovalEntry }): ReactNode {
+  switch (entry.kind) {
+    case "self_update": {
+      const { summary, flags } = entry.item.request;
+      return (
+        <>
+          <BotWords label={UNCHECKED} text={summary} />
+          {flags.length > 0 && (
+            <div className="bs-approval-box" data-tone="risk">
+              Changes sensitive areas: {flags.map((flag) => flag.title).join(", ")}
+            </div>
+          )}
+        </>
+      );
+    }
+    case "package":
+      return (
+        <>
+          <BotWords label={UNCHECKED} text={entry.item.rationale} />
+          <PermissionBadges delta={entry.item.permission_delta} />
+        </>
+      );
+    case "upstream_pr":
+      return <div>{entry.item.request.title}</div>;
+    case "config":
+      return entry.item.parse_error == null ? null : (
+        <div className="bs-approval-error">Cannot use them as they are: {entry.item.parse_error}</div>
+      );
+    default:
+      return null;
   }
 }
 
@@ -216,18 +363,24 @@ function useDecision({ hold, reload }: Pick<CardProps<unknown>, "hold" | "reload
   return { busy: busy || result != null, run, status };
 }
 
+/** Ids and other technical facts, one click away. */
 function Meta({ fields }: { fields: Array<[string, string | number | null | undefined]> }) {
   return (
-    <dl className="bs-approval-meta">
-      {fields.map(([name, value]) => (
-        <div key={name}>
-          <dt>{name}</dt>
-          <dd>{String(value ?? "")}</dd>
-        </div>
-      ))}
-    </dl>
+    <details className="bs-approval-more">
+      <summary>Details</summary>
+      <dl className="bs-approval-meta">
+        {fields.map(([name, value]) => (
+          <div key={name}>
+            <dt>{name}</dt>
+            <dd>{String(value ?? "")}</dd>
+          </div>
+        ))}
+      </dl>
+    </details>
   );
 }
+
+const UNCHECKED = "In the Bot's own words. Bot Swarm did not check them.";
 
 /** Words of the Bot: a marked quote of plain text. */
 function BotWords({ label, text }: { label: string; text: string }) {
@@ -252,7 +405,7 @@ function Note({
     <textarea
       className="bs-textarea bs-approval-note"
       value={value}
-      placeholder={placeholder ?? "Optional reviewer note..."}
+      placeholder={placeholder ?? "Note for the Bot (optional)"}
       aria-label="Note"
       onChange={(event) => onChange(event.target.value)}
     />
@@ -315,6 +468,39 @@ function Actions({ children }: { children: ReactNode }) {
   return <div className="bs-approval-actions">{children}</div>;
 }
 
+/** The two answers of a decision. The button that goes on is first and filled. */
+function Answers(props: {
+  yes: string;
+  no: string;
+  disabled: boolean;
+  /** `yes` cannot be chosen; `no` can. */
+  blocked?: boolean;
+  onAnswer: (yes: boolean) => void;
+}) {
+  return (
+    <Actions>
+      <button
+        type="button"
+        className="bs-btn bs-btn-primary"
+        data-action="approve"
+        disabled={props.disabled || props.blocked}
+        onClick={() => props.onAnswer(true)}
+      >
+        {props.yes}
+      </button>
+      <button
+        type="button"
+        className="bs-btn"
+        data-action="reject"
+        disabled={props.disabled}
+        onClick={() => props.onAnswer(false)}
+      >
+        {props.no}
+      </button>
+    </Actions>
+  );
+}
+
 function PackageCard(props: CardProps<PackageChangeItem>) {
   const { item } = props;
   const client = useSkinClient();
@@ -326,6 +512,9 @@ function PackageCard(props: CardProps<PackageChangeItem>) {
     });
   return (
     <div className="bs-approval-card">
+      <BotWords label={UNCHECKED} text={item.rationale} />
+      <PermissionBadges delta={item.permission_delta} />
+      <DiffText text={item.diff_text} />
       <Meta
         fields={[
           ["Package", item.target_package_id],
@@ -334,30 +523,14 @@ function PackageCard(props: CardProps<PackageChangeItem>) {
           ["Session", item.session_id ?? "n/a"],
         ]}
       />
-      <BotWords label="The Bot's reason. Bot Swarm did not check it." text={item.rationale} />
-      <PermissionBadges delta={item.permission_delta} />
-      <DiffText text={item.diff_text} />
       <Note value={note} onChange={setNote} />
       {decision.status}
-      <Actions>
-        <button
-          type="button"
-          className="bs-btn"
-          disabled={decision.busy}
-          onClick={() => resolve(false)}
-        >
-          Reject
-        </button>
-        <button
-          type="button"
-          className="bs-btn bs-btn-primary"
-          data-action="approve"
-          disabled={decision.busy}
-          onClick={() => resolve(true)}
-        >
-          {item.requires_touchid ? "Approve (Touch ID)" : "Approve"}
-        </button>
-      </Actions>
+      <Answers
+        yes={item.requires_touchid ? "Allow this change (Touch ID)" : "Allow this change"}
+        no="Don't allow"
+        disabled={decision.busy}
+        onAnswer={resolve}
+      />
     </div>
   );
 }
@@ -391,7 +564,6 @@ function ConfigCard(props: CardProps<PendingConfigTrustItem>) {
   const count = item.kind === "bot" ? item.trigger_count : item.context_mount_count;
   return (
     <div className="bs-approval-card">
-      <Meta fields={fields} />
       <div className="bs-approval-sub bs-approval-path">{item.config_path}</div>
       <div className="bs-approval-tags">
         <span className="bs-approval-tag" data-tone={count > 0 ? "risk" : "safe"}>
@@ -402,29 +574,18 @@ function ConfigCard(props: CardProps<PendingConfigTrustItem>) {
       </div>
       <pre className="bs-approval-text">{item.content}</pre>
       {item.parse_error != null && (
-        <div className="bs-approval-error">Cannot activate as-is: {item.parse_error}</div>
+        <div className="bs-approval-error">Cannot use them as they are: {item.parse_error}</div>
       )}
+      <Meta fields={fields} />
       <Note value={note} onChange={setNote} />
       {decision.status}
-      <Actions>
-        <button
-          type="button"
-          className="bs-btn"
-          disabled={decision.busy}
-          onClick={() => resolve(false)}
-        >
-          Keep untrusted
-        </button>
-        <button
-          type="button"
-          className="bs-btn bs-btn-primary"
-          data-action="approve"
-          disabled={decision.busy || item.parse_error != null}
-          onClick={() => resolve(true)}
-        >
-          Trust this exact content
-        </button>
-      </Actions>
+      <Answers
+        yes="Use these settings"
+        no="Don't use them"
+        disabled={decision.busy}
+        blocked={item.parse_error != null}
+        onAnswer={resolve}
+      />
     </div>
   );
 }
@@ -450,29 +611,11 @@ function WorkflowCard(props: CardProps<WorkflowApprovalItem>) {
   if (item.bot_id) fields.push(["Bot", item.bot_id]);
   return (
     <div className="bs-approval-card">
-      <Meta fields={fields} />
       {/* The question comes from the workflow file: text only. */}
       <pre className="bs-approval-text">{item.prompt}</pre>
+      <Meta fields={fields} />
       {decision.status}
-      <Actions>
-        <button
-          type="button"
-          className="bs-btn"
-          disabled={decision.busy}
-          onClick={() => resolve(false)}
-        >
-          Deny (stop the workflow)
-        </button>
-        <button
-          type="button"
-          className="bs-btn bs-btn-primary"
-          data-action="approve"
-          disabled={decision.busy}
-          onClick={() => resolve(true)}
-        >
-          Approve and continue
-        </button>
-      </Actions>
+      <Answers yes="Continue" no="Stop the workflow" disabled={decision.busy} onAnswer={resolve} />
     </div>
   );
 }
@@ -491,16 +634,7 @@ function PullRequestCard(props: CardProps<UpstreamPrReview>) {
     });
   return (
     <div className="bs-approval-card">
-      <Meta
-        fields={[
-          ["Package", item.package_id],
-          ["Upstream", `${req.upstream_owner}/${req.upstream_repo} (${req.base_branch})`],
-          ["Branch", req.branch_name],
-          ["Title", req.title],
-          ["Files", req.files.length],
-          ["Redacted", item.redactions.length],
-        ]}
-      />
+      <strong>{req.title}</strong>
       <div className="bs-approval-sub">
         This is published on GitHub under your account. Everything below is exactly what is
         sent; secrets, keys, tokens, passwords, e-mail addresses and home paths were replaced.
@@ -512,26 +646,18 @@ function PullRequestCard(props: CardProps<UpstreamPrReview>) {
           <pre className="bs-approval-text">{content}</pre>
         </details>
       ))}
+      <Meta
+        fields={[
+          ["Package", item.package_id],
+          ["Upstream", `${req.upstream_owner}/${req.upstream_repo} (${req.base_branch})`],
+          ["Branch", req.branch_name],
+          ["Title", req.title],
+          ["Files", req.files.length],
+          ["Redacted", item.redactions.length],
+        ]}
+      />
       {decision.status}
-      <Actions>
-        <button
-          type="button"
-          className="bs-btn"
-          disabled={decision.busy}
-          onClick={() => resolve(false)}
-        >
-          Discard
-        </button>
-        <button
-          type="button"
-          className="bs-btn bs-btn-primary"
-          data-action="approve"
-          disabled={decision.busy}
-          onClick={() => resolve(true)}
-        >
-          Submit pull request
-        </button>
-      </Actions>
+      <Answers yes="Publish" no="Discard" disabled={decision.busy} onAnswer={resolve} />
     </div>
   );
 }
@@ -593,21 +719,7 @@ function SelfUpdateCard(props: CardProps<SelfUpdateView>) {
     });
   return (
     <div className="bs-approval-card">
-      <Meta
-        fields={[
-          ["Request", req.id],
-          ["Bot", req.bot_id ?? "unknown"],
-          ["Branch", req.branch ?? "n/a"],
-          ["Commit", req.commit.slice(0, 12)],
-          ["Running build", req.base_build_id ?? "unknown"],
-          ["New build", req.build_id ?? "n/a"],
-          [
-            "Build",
-            `passed in Core's sandbox${req.build_seconds != null ? ` (${req.build_seconds} s)` : ""}`,
-          ],
-        ]}
-      />
-      <BotWords label="The Bot says. Bot Swarm did not check it." text={req.summary} />
+      <BotWords label={UNCHECKED} text={req.summary} />
       {req.flags.length > 0 && (
         <div className="bs-approval-box" data-tone="risk">
           <strong>
@@ -667,6 +779,20 @@ function SelfUpdateCard(props: CardProps<SelfUpdateView>) {
         <summary>End of the build log</summary>
         <pre className="bs-approval-text">{view.log_tail}</pre>
       </details>
+      <Meta
+        fields={[
+          ["Request", req.id],
+          ["Bot", req.bot_id ?? "unknown"],
+          ["Branch", req.branch ?? "n/a"],
+          ["Commit", req.commit.slice(0, 12)],
+          ["Running build", req.base_build_id ?? "unknown"],
+          ["New build", req.build_id ?? "n/a"],
+          [
+            "Build",
+            `passed in Core's sandbox${req.build_seconds != null ? ` (${req.build_seconds} s)` : ""}`,
+          ],
+        ]}
+      />
       <Note
         value={note}
         onChange={setNote}
@@ -676,38 +802,12 @@ function SelfUpdateCard(props: CardProps<SelfUpdateView>) {
       <div className="bs-approval-sub">
         {installing
           ? "Installing… Bot Swarm restarts when the install is done."
-          : "Approve installs this build and restarts Bot Swarm. Running tasks are stopped. If the new build does not start, the previous build starts again."}
+          : "This installs the new build and restarts Bot Swarm. Running tasks are stopped. If the new build does not start, the previous build starts again."}
       </div>
-      <Actions>
-        <button
-          type="button"
-          className="bs-btn"
-          disabled={decision.busy}
-          onClick={() => resolve(false)}
-        >
-          Reject
-        </button>
-        <button
-          type="button"
-          className="bs-btn bs-btn-primary"
-          data-action="approve"
-          disabled={decision.busy}
-          onClick={() => resolve(true)}
-        >
-          Approve, install and restart
-        </button>
-      </Actions>
+      <Answers yes="Install and restart" no="Don't install" disabled={decision.busy} onAnswer={resolve} />
     </div>
   );
 }
-
-const SCOPE_LABELS: Record<GrantScope, string> = {
-  once: "This time only",
-  session: "This session",
-  bot: "This Bot",
-  project: "This project",
-  global: "Every Bot",
-};
 
 const ACCESS_SOURCES: Record<string, string> = {
   bot: "Asked by the Bot",
@@ -715,19 +815,31 @@ const ACCESS_SOURCES: Record<string, string> = {
   ssh_agent: "SSH agent",
 };
 
+/** What each scope of a permission means here, as the text of its button. */
+function useScopeLabels(request: AccessRequestView): Record<GrantScope, string> {
+  const world = useWorld();
+  const session = world.getSession(request.session_id);
+  return {
+    once: "Allow once",
+    session: session && session.kind !== "chat" ? "Allow for this task" : "Allow in this topic",
+    bot: `Always for ${botName(world, request.bot_id)}`,
+    project: `For all Bots in ${projectName(world, request.project_id)}`,
+    global: "For every Bot",
+  };
+}
+
 function AccessCard(props: CardProps<AccessRequestView>) {
   const request = props.item;
   const client = useSkinClient();
-  const [scope, setScope] = useState<GrantScope | "">(request.scopes[0] ?? "");
+  const labels = useScopeLabels(request);
+  const [more, setMore] = useState(false);
   const decision = useDecision(props);
-  const answer = (approve: boolean) =>
+  const answer = (scope: GrantScope | null) =>
     decision.run(async () => {
-      await client.access_resolve({
-        request_id: request.id,
-        approve,
-        scope: approve && scope ? scope : null,
-      });
+      await client.access_resolve({ request_id: request.id, approve: scope !== null, scope });
     });
+  // Core lists the narrowest scope first. Without one the request can only be denied.
+  const [narrowest, ...wider] = request.scopes;
   const fields: Array<[string, string]> = [
     ["Asked by", request.bot_id ? `Bot ${request.bot_id}` : `Session ${request.session_id}`],
     ["Source", ACCESS_SOURCES[request.source] ?? request.source],
@@ -735,52 +847,65 @@ function AccessCard(props: CardProps<AccessRequestView>) {
   if (request.project_id) fields.push(["Project", request.project_id]);
   return (
     <div className="bs-approval-card">
-      <Meta fields={fields} />
-      {/* Written by Bot Swarm. */}
-      <div>{request.summary}</div>
       {request.reason ? (
-        <BotWords
-          label="Reason in the Bot's own words. Bot Swarm did not check it."
-          text={request.reason}
-        />
+        <BotWords label={UNCHECKED} text={request.reason} />
       ) : request.source === "bot" ? (
         <div className="bs-approval-sub">The Bot gave no reason.</div>
       ) : null}
+      {!narrowest && <div className="bs-approval-sub">Bot Swarm cannot allow this. You can only refuse it.</div>}
+      <Meta fields={fields} />
       {decision.status}
       <Actions>
-        <span className="bs-approval-sub">Allow for</span>
-        <select
-          className="bs-select bs-approval-scope"
-          aria-label="How far the permission reaches"
-          value={scope}
-          disabled={decision.busy || request.scopes.length === 0}
-          onChange={(event) => setScope(event.target.value as GrantScope)}
-        >
-          {request.scopes.map((s) => (
-            <option key={s} value={s}>
-              {SCOPE_LABELS[s] ?? s}
-            </option>
-          ))}
-        </select>
+        {narrowest && (
+          <button
+            type="button"
+            className="bs-btn bs-btn-primary"
+            data-action="approve"
+            data-scope={narrowest}
+            disabled={decision.busy}
+            onClick={() => answer(narrowest)}
+          >
+            {labels[narrowest]}
+          </button>
+        )}
         <button
           type="button"
           className="bs-btn"
+          data-action="reject"
           disabled={decision.busy}
-          onClick={() => answer(false)}
+          onClick={() => answer(null)}
         >
-          Deny
+          Don't allow
         </button>
-        {/* A request with no possible scope can only be denied. */}
-        <button
-          type="button"
-          className="bs-btn bs-btn-primary"
-          data-action="approve"
-          disabled={decision.busy || request.scopes.length === 0}
-          onClick={() => answer(true)}
-        >
-          Allow
-        </button>
+        {wider.length > 0 && (
+          <button
+            type="button"
+            className="bs-approval-link"
+            data-action="more-choices"
+            aria-expanded={more}
+            onClick={() => setMore(!more)}
+          >
+            More choices
+            <Icon name={more ? "chevron-down" : "chevron-right"} />
+          </button>
+        )}
       </Actions>
+      {more && (
+        <Actions>
+          {wider.map((scope) => (
+            <button
+              key={scope}
+              type="button"
+              className="bs-btn"
+              data-scope={scope}
+              disabled={decision.busy}
+              onClick={() => answer(scope)}
+            >
+              {labels[scope]}
+            </button>
+          ))}
+        </Actions>
+      )}
     </div>
   );
 }
@@ -805,35 +930,20 @@ function BrowserTakeoverCard(props: CardProps<BrowserTakeoverView>) {
   if (item.project_id) fields.push(["Project", item.project_id]);
   return (
     <div className="bs-approval-card">
-      <Meta fields={fields} />
-      <BotWords
-        label="The Bot's reason. Bot Swarm did not check it."
-        text={item.reason}
-      />
+      <div className="bs-approval-sub bs-approval-path">{item.url || "(blank page)"}</div>
+      <BotWords label={UNCHECKED} text={item.reason} />
       <div className="bs-approval-sub">
-        Expands the browser view inside this window so you can take control. While you have
-        control, the Bot is paused and cannot see your screen or keystrokes.
+        The browser opens in this window. While you have it, the Bot waits and cannot see your
+        screen or what you type.
       </div>
+      <Meta fields={fields} />
       {decision.status}
-      <Actions>
-        <button
-          type="button"
-          className="bs-btn"
-          disabled={decision.busy}
-          onClick={cancelTakeover}
-        >
-          Cancel
-        </button>
-        <button
-          type="button"
-          className="bs-btn bs-btn-primary"
-          data-action="approve"
-          disabled={decision.busy}
-          onClick={openTakeover}
-        >
-          {item.status === "active" ? "Open Browser View" : "Take Control"}
-        </button>
-      </Actions>
+      <Answers
+        yes={item.status === "active" ? "Open the browser" : "Take over"}
+        no="Don't take over"
+        disabled={decision.busy}
+        onAnswer={(yes) => (yes ? openTakeover() : cancelTakeover())}
+      />
     </div>
   );
 }

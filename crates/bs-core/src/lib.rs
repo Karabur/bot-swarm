@@ -64,7 +64,7 @@ pub use restart_notice::{
     RESTART_NOTICE_MARKER, RESTART_NOTICE_SESSION_EVENT,
 };
 pub use scheduler::{
-    direct_chat_title, task_callback_prompt, DirectChatSummary, NewDirectChat,
+    direct_chat_title, message_preview, task_callback_prompt, DirectChatSummary, NewDirectChat,
     BOT_SWARM_NOTICE_SESSION_EVENT, CHAT_SESSION_STARTED_EVENT_ROLE, CHAT_TITLE_MAX_CHARS,
     NEW_CHAT_TITLE, TASK_CALLBACK_EVENT_ROLE,
 };

@@ -1,4 +1,5 @@
 import type {
+  AccessGrantView,
   AccessRequestView,
   ApprovalsState,
   BotId,
@@ -21,11 +22,14 @@ import type {
   UpstreamPrReview,
   WorkflowApprovalItem,
   BotListItem,
+  BotFaceChoice,
   BotManifest,
   BotModelOptions,
   BotWorkspaceFiles,
   CatalogWithItems,
   ChatMessage,
+  CrewSettings,
+  MessageHit,
   PluginSettingsPayload,
   PowerThrottleEvent,
   ProjectFileContentView,
@@ -268,8 +272,15 @@ export interface ChatListItem {
   session_id: SessionId;
   /** The Project of the chat; `null` for a chat outside any Project. */
   project_id?: ProjectId | null;
-  /** The first user message, shortened to one line; `New chat` until there is one. */
+  /**
+   * The title the user gave it (`chat_rename`), else the first user message, shortened to one
+   * line; `New chat` until there is one.
+   */
   title: string;
+  /** The start of the last message, in one line of plain text. */
+  last_text?: string | null;
+  /** The user wrote the last message. */
+  last_from_user?: boolean;
   created_at_ms: number;
   /** Last activity (a turn started or ended, the chat was finished or resumed). */
   updated_at_ms: number;
@@ -457,6 +468,34 @@ export class SkinSdkClient {
     return this.transport.invoke<void>("chat_resume", { ...args });
   }
 
+  /** Gives a direct chat another title. An empty one brings back the automatic title. */
+  chat_rename(args: { session_id: SessionId; title: string }): Promise<void> {
+    return this.transport.invoke<void>("chat_rename", { ...args });
+  }
+
+  /** The user's order of the Bots and Projects, and the faces the user chose. */
+  crew_settings_get(): Promise<CrewSettings> {
+    return this.transport.invoke<CrewSettings>("crew_settings_get");
+  }
+
+  /** Stores the order of the Bots, of the Projects, or both. Use `WorldStore.setOrder`. */
+  crew_set_order(args: { bots?: BotId[]; projects?: ProjectId[] }): Promise<CrewSettings> {
+    return this.transport.invoke<CrewSettings>("crew_set_order", { ...args });
+  }
+
+  /** Stores the face of a Bot; `null` brings back the drawn one. Use `WorldStore.setFace`. */
+  crew_set_face(args: { bot_id: BotId; face: BotFaceChoice | null }): Promise<CrewSettings> {
+    return this.transport.invoke<CrewSettings>("crew_set_face", { ...args });
+  }
+
+  /**
+   * The conversations that have a message with every word of `query`, newest first, each with
+   * its newest such message.
+   */
+  crew_search_messages(args: { query: string }): Promise<MessageHit[]> {
+    return this.transport.invoke<MessageHit[]>("crew_search_messages", { ...args });
+  }
+
   /** The default working folder, where a chat without a Project runs: its absolute path. */
   default_workdir(): Promise<string> {
     return this.transport.invoke<string>("default_workdir");
@@ -549,6 +588,24 @@ export class SkinSdkClient {
     return this.transport.invoke<BotSaveResult>("bot_save_workspace", {
       ...args,
     });
+  }
+
+  /** Deletes one entry of a Bot's memory for good. Main skin window only. */
+  bot_memory_forget(args: { bot_id: BotId; file_name: string }): Promise<void> {
+    return this.transport.invoke<void>("bot_memory_forget", { ...args });
+  }
+
+  /** What a Bot may do now, newest first. Main skin window only. */
+  bot_grants_list(args: { bot_id: BotId }): Promise<AccessGrantView[]> {
+    return this.transport.invoke<AccessGrantView[]>("bot_grants_list", { ...args });
+  }
+
+  /**
+   * Takes back a permission of the Bot itself or of one of its sessions. One of a Project or of
+   * every Bot is refused: Settings removes it. Main skin window only.
+   */
+  bot_grant_take_back(args: { bot_id: BotId; grant_id: string }): Promise<boolean> {
+    return this.transport.invoke<boolean>("bot_grant_take_back", { ...args });
   }
 
   /** What a Bot runs (provider, model, reasoning level) and what it can run. */

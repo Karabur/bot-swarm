@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useReorder, type Reorder } from "../../hooks/useReorder.js";
 import { useStoredState } from "../../hooks/useStoredState.js";
 import { useWorld } from "../../sdk-context.js";
 import type { BotId, ProjectId, SelectedProjectFile, WorldBot, WorldProject } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
+import { errorMessage } from "../../utils/errors.js";
 import { ProjectMark, projectName } from "../../ui/ProjectIcon.js";
 import { EVERYONE_LABEL } from "../../utils/channels.js";
 import { ApprovalBadge } from "../approvals/ApprovalBadge.js";
@@ -68,6 +70,7 @@ function ownerOf(place: CrewPlace): { door: Door; id: string } | null {
  * is one flat list of its open topics. Topics of the same Project (or Bot) stay together and can
  * become one line. The two doors show the same topics; a row is selected only on the side it was
  * opened from. A list opens when the user opens something in it, and never closes by itself.
+ * The user drags a Bot or a Project to another place (or ⌥↑, ⌥↓); activity never moves them.
  */
 export function CrewSidebar(props: CrewSidebarProps): ReactNode {
   const { place, onOpen, topics } = props;
@@ -75,7 +78,9 @@ export function CrewSidebar(props: CrewSidebarProps): ReactNode {
   const approvals = useApprovals();
   const [state, setState] = useStoredState<ListState>("bs-crew-lists", {});
   const lists: Lists = { state, set: (key, value) => setState({ ...state, [key]: value }) };
-  const { finish, error } = useFinishTopic();
+  const { finish, error: finishError } = useFinishTopic();
+  const [orderError, setOrderError] = useState<string | null>(null);
+  const error = finishError ?? orderError;
 
   const owner = ownerOf(place);
   const placeKey = JSON.stringify(place);
@@ -86,6 +91,15 @@ export function CrewSidebar(props: CrewSidebarProps): ReactNode {
   const open = topics.filter((t) => !t.finished);
   const waiting = openWork(world, topics, approvals).waitingCount;
   const common = { place, onOpen, lists, onFinish: finish };
+
+  const bots = world.getBots();
+  const projects = crewProjects(world);
+  const saveOrder = (order: { bots?: BotId[]; projects?: ProjectId[] }): void => {
+    setOrderError(null);
+    world.setOrder(order).catch((err: unknown) => setOrderError(`Cannot save the order: ${errorMessage(err)}`));
+  };
+  const botOrder = useReorder(bots.map((b) => b.id), (ids) => saveOrder({ bots: ids }));
+  const projectOrder = useReorder(projects.map((p) => p.id), (ids) => saveOrder({ projects: ids }));
 
   return (
     <nav className="bs-root bs-crew" aria-label="Crew and Projects">
@@ -110,9 +124,15 @@ export function CrewSidebar(props: CrewSidebarProps): ReactNode {
         </button>
 
         <div className="bs-crew-label">Crew</div>
-        {world.getBots().length === 0 && <div className="bs-crew-empty">Nobody here yet.</div>}
-        {world.getBots().map((bot) => (
-          <BotEntry key={bot.id} bot={bot} topics={open.filter((t) => t.botId === bot.id)} {...common} />
+        {bots.length === 0 && <div className="bs-crew-empty">Nobody here yet.</div>}
+        {bots.map((bot) => (
+          <BotEntry
+            key={bot.id}
+            bot={bot}
+            topics={open.filter((t) => t.botId === bot.id)}
+            order={botOrder}
+            {...common}
+          />
         ))}
 
         <div className="bs-crew-label">
@@ -130,8 +150,8 @@ export function CrewSidebar(props: CrewSidebarProps): ReactNode {
             </button>
           )}
         </div>
-        {crewProjects(world).length === 0 && <div className="bs-crew-empty">No Projects yet.</div>}
-        {crewProjects(world).map((project) => (
+        {projects.length === 0 && <div className="bs-crew-empty">No Projects yet.</div>}
+        {projects.map((project) => (
           <ProjectEntry
             key={project.id}
             project={project}
@@ -139,6 +159,7 @@ export function CrewSidebar(props: CrewSidebarProps): ReactNode {
             quickFilesId={props.quickFiles?.projectId === project.id ? props.quickFiles.id : undefined}
             onInsertFilePath={props.onInsertFilePath}
             onManageContext={props.onManageContext}
+            order={projectOrder}
             {...common}
           />
         ))}
@@ -173,13 +194,14 @@ function entrySelected(place: CrewPlace, door: Door, id: string, topics: Topic[]
   return place.kind === "page" && (door === "bot" ? place.projectId === undefined : !place.botId);
 }
 
-function BotEntry({ bot, ...props }: EntryProps & { bot: WorldBot }): ReactNode {
+function BotEntry({ bot, order, ...props }: EntryProps & { bot: WorldBot; order: Reorder }): ReactNode {
   const { topics } = props;
   const open = isListOpen(props.lists, "bot", bot.id);
   const shown = open && topics.length > 0;
   return (
-    <div className="bs-crew-entry" data-bot-group={bot.id}>
+    <div className="bs-crew-entry" data-bot-group={bot.id} {...order.entryProps(bot.id)}>
       <EntryRow
+        order={order}
         door="bot"
         id={bot.id}
         name={bot.name}
@@ -212,9 +234,11 @@ function BotStatus({ bot, topics }: { bot: WorldBot; topics: Topic[] }): ReactNo
 function ProjectEntry({
   project,
   quickFilesId,
+  order,
   ...props
 }: EntryProps & {
   project: WorldProject;
+  order: Reorder;
   quickFilesId?: number;
   onInsertFilePath?: CrewSidebarProps["onInsertFilePath"];
   onManageContext?: CrewSidebarProps["onManageContext"];
@@ -232,8 +256,9 @@ function ProjectEntry({
   const open = isListOpen(props.lists, "project", project.id);
   const everyone = place.kind === "everyone" && place.projectId === project.id;
   return (
-    <div className="bs-crew-entry" data-project-group={project.id}>
+    <div className="bs-crew-entry" data-project-group={project.id} {...order.entryProps(project.id)}>
       <EntryRow
+        order={order}
         door="project"
         id={project.id}
         name={project.name}
@@ -304,6 +329,7 @@ function EntryRow(props: {
   hasList: boolean;
   open: boolean;
   rowRef?: RefObject<HTMLButtonElement | null>;
+  order: Reorder;
   onToggle: () => void;
   onOpen: () => void;
 }): ReactNode {
@@ -318,6 +344,7 @@ function EntryRow(props: {
         aria-current={props.selected ? "page" : undefined}
         title={props.name}
         onClick={props.onOpen}
+        {...props.order.rowProps(props.id)}
       >
         {props.mark}
         <span className="bs-crew-text">

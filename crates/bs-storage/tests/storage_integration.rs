@@ -1817,6 +1817,111 @@ async fn list_direct_chats_lists_a_bots_chats_newest_first() -> Result<()> {
     Ok(())
 }
 
+/// The list gives the title the user gave a chat (the newest one; an empty one means none) and
+/// the last message with text. Retention keeps the title. The search finds the words in the
+/// messages of direct and group chats, one hit for each conversation.
+#[tokio::test]
+async fn direct_chat_titles_last_messages_and_search() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+    let bot = BotId::new("bot_a");
+    let id = SessionId::new("sess_chat");
+    db.sessions()
+        .upsert_session(&SessionRecord {
+            session_id: id.clone(),
+            project_id: None,
+            bot_id: Some(bot.clone()),
+            kind: SessionKind::Chat,
+            channel_key: None,
+            origin_session_id: None,
+            title: "Chat".to_owned(),
+            state: SessionState::Completed,
+            worktree_path: None,
+            worktree_branch: None,
+            trigger_provenance: None,
+            created_at_ms: 10,
+            updated_at_ms: 10,
+        })
+        .await?;
+    let add = |role: &str, payload: serde_json::Value| {
+        let event = NewSessionEvent {
+            session_id: id.clone(),
+            seq: None,
+            role: role.to_owned(),
+            payload,
+            created_at_ms: 10,
+        };
+        let sessions = db.sessions();
+        async move { sessions.append_session_event(&event).await }
+    };
+    let listed = || async {
+        let mut chats = db
+            .sessions()
+            .list_direct_chats(DirectChatScope::AnyProject, &bot)
+            .await?;
+        anyhow::Ok(chats.remove(0))
+    };
+
+    let blank = listed().await?;
+    assert_eq!(blank.user_title, None);
+    assert_eq!(blank.last_message, None);
+
+    add("user", serde_json::json!({ "text": "Check the Rounding" })).await?;
+    add("chat_title", serde_json::json!({ "title": "Old name" })).await?;
+    add("chat_title", serde_json::json!({ "title": "Tax" })).await?;
+    add(
+        "assistant",
+        serde_json::json!({ "text": "The ROUNDING is fixed.", "summary": "short" }),
+    )
+    .await?;
+    add(
+        "tool",
+        serde_json::json!({ "text": "rounding in a tool call" }),
+    )
+    .await?;
+    let chat = listed().await?;
+    assert_eq!(chat.user_title.as_deref(), Some("Tax"));
+    let last = chat.last_message.context("last message")?;
+    assert_eq!(last.role, "assistant");
+    assert_eq!(last.text, "The ROUNDING is fixed.");
+
+    add(
+        "system_task_callback",
+        serde_json::json!({ "text": "prompt", "summary": "The task is done" }),
+    )
+    .await?;
+    let last = listed().await?.last_message.context("last message")?;
+    assert_eq!(last.text, "The task is done");
+
+    let hits = db.search_messages("fixed rounding", 10).await?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id.as_ref(), Some(&id));
+    assert_eq!(hits[0].snippet, "The ROUNDING is fixed.");
+    assert!(!hits[0].from_user);
+    // Two messages have the word: the newest one of the conversation is the hit.
+    assert_eq!(db.search_messages("rounding", 10).await?, hits);
+    assert!(db.search_messages("tool call", 10).await?.is_empty());
+    assert!(db.search_messages("  ", 10).await?.is_empty());
+
+    // Old events go, but not the title the user gave.
+    db.apply_retention(
+        &bs_storage::RetentionPolicy {
+            session_events_days: 1,
+            session_events_keep_tail: 0,
+            ..Default::default()
+        },
+        10 * 24 * 60 * 60 * 1000,
+    )
+    .await?;
+    let chat = listed().await?;
+    assert_eq!(chat.first_user_text, None);
+    assert_eq!(chat.user_title.as_deref(), Some("Tax"));
+
+    add("chat_title", serde_json::json!({ "title": "" })).await?;
+    assert_eq!(listed().await?.user_title, None);
+    Ok(())
+}
+
 /// A direct chat can be finished and resumed; the list says when it was finished, and a later
 /// upsert of the session (a turn) keeps the mark. Group chats and tasks cannot be finished.
 #[tokio::test]

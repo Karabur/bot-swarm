@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import type { WorldBot } from "../types.js";
+import { useWorld } from "../sdk-context.js";
+import type { BotFaceChoice, WorldBot } from "../types.js";
 import { Icon } from "./Icon.js";
 import "./BotFace.css";
 
@@ -69,28 +70,52 @@ function hash(text: string): number {
   return (h ^ (h >>> 16)) >>> 0;
 }
 
-/**
- * The face of a Bot: the main way to recognize it. It is drawn from the Bot's id, so a Bot has
- * the same face everywhere, without a set-up. The coordinator (Crewmate) always has its cap.
- */
-export function BotFace({
-  bot,
-  size = 20,
-}: {
-  bot: Pick<WorldBot, "id" | "coordinator">;
-  size?: number;
-}): ReactNode {
+/** How many of each part a face can have. The look 0, the cap, is only for the coordinator. */
+export const FACE_PARTS = { shape: SHAPES.length, look: FEATURES.length, color: COLORS } as const;
+
+type FaceOwner = Pick<WorldBot, "id" | "coordinator">;
+
+/** The face that the app draws from the id of a Bot: the same one everywhere, without a set-up. */
+export function drawnFace(bot: FaceOwner): BotFaceChoice {
+  if (bot.coordinator === true) return { shape: 0, look: 0, color: 0 };
   const h = hash(bot.id);
-  const lead = bot.coordinator === true;
-  const shape = lead ? 0 : h % SHAPES.length;
-  const feature = lead ? 0 : 1 + ((h >>> 5) % (FEATURES.length - 1));
-  const color = lead ? 0 : 1 + ((h >>> 13) % (COLORS - 1));
+  return {
+    shape: h % SHAPES.length,
+    look: 1 + ((h >>> 5) % (FEATURES.length - 1)),
+    color: 1 + ((h >>> 13) % (COLORS - 1)),
+  };
+}
+
+/** The face the user chose, if this SDK knows each part of it; else the drawn one. */
+export function faceOf(bot: FaceOwner, chosen: BotFaceChoice | undefined): BotFaceChoice {
+  if (!chosen) return drawnFace(bot);
+  // The coordinator always has its cap, and nobody else has it.
+  const look = bot.coordinator === true ? 0 : chosen.look;
+  const known =
+    chosen.shape in SHAPES && look in FEATURES && chosen.color < COLORS && (look > 0 || bot.coordinator === true);
+  return known ? { ...chosen, look } : drawnFace(bot);
+}
+
+/** A face from its parts. */
+export function FaceDrawing({ face, size, id }: { face: BotFaceChoice; size: number; id?: string }): ReactNode {
+  const color = `var(--bs-face-${face.color})`;
   return (
-    <svg className="bs-face" data-face={bot.id} width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
-      <path d={SHAPES[shape]} style={{ fill: `var(--bs-face-${color})` }} />
-      {FEATURES[feature]}
+    <svg className="bs-face" data-face={id} width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
+      {/* A rim behind the head: hair and hats that go past it also show on a dark background. */}
+      <g className="bs-face-rim" style={{ stroke: color }}>{FEATURES[face.look]}</g>
+      <path d={SHAPES[face.shape]} data-head="" style={{ fill: color }} />
+      {FEATURES[face.look]}
     </svg>
   );
+}
+
+/**
+ * The face of a Bot: the main way to recognize it. The user can choose it in the Bot's profile;
+ * else it is drawn from the Bot's id. The coordinator (Crewmate) always has its cap.
+ */
+export function BotFace({ bot, size = 20 }: { bot: FaceOwner; size?: number }): ReactNode {
+  const chosen = useWorld().getCrewSettings().faces[bot.id];
+  return <FaceDrawing face={faceOf(bot, chosen)} size={size} id={bot.id} />;
 }
 
 /** The mark of "Everyone": all Bots of a Project together. */

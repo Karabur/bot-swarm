@@ -6,11 +6,11 @@ import type {
   SelectedProjectFile,
   SessionId,
   SessionState,
-  WorldBot,
   WorldProject,
   WorldSession,
 } from "../../types.js";
 import type { WorldStore } from "../../world-store.js";
+import type { FocusMessage } from "../chat/conversation.js";
 
 /** The side the user came from: a Bot, or a Project. Both lead to the same topics. */
 export type Door = "bot" | "project";
@@ -22,8 +22,15 @@ export type Door = "bot" | "project";
 export type CrewPlace =
   | { kind: "overview"; draft?: string }
   | { kind: "page"; door: Door; botId?: BotId; projectId?: ProjectId | null }
-  | { kind: "topic"; door: Door; botId: BotId; projectId: ProjectId | null; sessionId: SessionId }
-  | { kind: "everyone"; projectId: ProjectId }
+  | {
+      kind: "topic";
+      door: Door;
+      botId: BotId;
+      projectId: ProjectId | null;
+      sessionId: SessionId;
+      message?: FocusMessage;
+    }
+  | { kind: "everyone"; projectId: ProjectId; message?: FocusMessage }
   | { kind: "files"; projectId: ProjectId; file?: SelectedProjectFile | null };
 
 export type OpenPlace = (place: CrewPlace) => void;
@@ -38,6 +45,9 @@ export interface Topic {
   projectId: ProjectId | null;
   sessionId: SessionId;
   title: string;
+  /** The start of the last message; `null` without one. */
+  lastText: string | null;
+  lastFromUser: boolean;
   sign: TopicSign;
   /** The Bot works or waits in it: it cannot be finished before that stops. */
   busy: boolean;
@@ -94,6 +104,8 @@ export function crewTopics(
         projectId: chat.project_id ?? null,
         sessionId: chat.session_id,
         title: chat.title === BLANK_TITLE ? NEW_TOPIC_LABEL : chat.title,
+        lastText: chat.last_text ?? null,
+        lastFromUser: chat.last_from_user === true,
         sign: finished ? null : (own ?? signOf(taskStates.get(chat.session_id) ?? [])),
         busy: own !== null,
         updatedAt: chat.updated_at_ms,
@@ -183,11 +195,6 @@ export function openWork(world: WorldStore, topics: Topic[], approvals: Approval
 /** The Projects of this computer, in the order of the left side. */
 export function crewProjects(world: WorldStore): WorldProject[] {
   return world.getProjects(world.getNodes().find((node) => node.is_local)?.id);
-}
-
-/** The Bot that the user asks when they do not know whom: Crewmate, else the first Bot. */
-export function leadBot(world: WorldStore): WorldBot | undefined {
-  return world.getBots().at(0);
 }
 
 /**

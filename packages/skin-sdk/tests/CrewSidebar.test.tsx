@@ -147,6 +147,87 @@ describe("<CrewSidebar>", () => {
   });
 });
 
+/** The places of the entries of a list, 100 px each, as happy-dom has no layout. */
+function layOut(root: ParentNode, ids: string[]): void {
+  ids.forEach((id, index) => {
+    need<HTMLElement>(root, `[data-reorder-id="${id}"]`).getBoundingClientRect = () =>
+      new DOMRect(0, index * 100, 200, 100);
+  });
+}
+
+describe("the user's order", () => {
+  const BOTS = ["bot_main", "bot_reviewer", "bot_writer"];
+  const orderOf = (root: ParentNode) =>
+    Array.from(root.querySelectorAll("[data-bot-group]")).map((el) => el.getAttribute("data-bot-group"));
+
+  it("moves a Bot with a drag, shows where it goes, and does not open it", async () => {
+    const sdk = crewSdk();
+    const onOpen = vi.fn();
+    const side = await renderSide(sdk, { onOpen });
+    expect(orderOf(side.container)).toEqual(BOTS);
+    layOut(side.container, BOTS);
+    const row = need(side.container, '[data-bot-id="bot_main"]');
+    fireEvent.pointerDown(row, { button: 0, clientY: 20 });
+    // A small movement is still a click.
+    fireEvent.pointerMove(window, { clientY: 23 });
+    expect(side.row("[data-dragging]")).toBeNull();
+    fireEvent.pointerMove(window, { clientY: 170 });
+    expect(side.row("[data-dragging]")?.getAttribute("data-bot-group")).toBe("bot_main");
+    expect(side.row('[data-drop="before"]')?.getAttribute("data-bot-group")).toBe("bot_writer");
+    fireEvent.pointerUp(window, { clientY: 170 });
+    fireEvent.click(row);
+    expect(onOpen).not.toHaveBeenCalled();
+    const next = ["bot_reviewer", "bot_main", "bot_writer"];
+    expect(orderOf(side.container)).toEqual(next);
+    expect(callsOf(sdk, "crew_set_order")).toEqual([{ bots: next }]);
+
+    await waitFor(() => {
+      fireEvent.click(row);
+      expect(onOpen).toHaveBeenLastCalledWith({ kind: "page", door: "bot", botId: "bot_main" });
+    });
+  });
+
+  it("stops a drag with Esc", async () => {
+    const sdk = crewSdk();
+    const side = await renderSide(sdk);
+    layOut(side.container, BOTS);
+    fireEvent.pointerDown(need(side.container, '[data-bot-id="bot_main"]'), { button: 0, clientY: 20 });
+    fireEvent.pointerMove(window, { clientY: 290 });
+    expect(side.row('[data-drop="after"]')?.getAttribute("data-bot-group")).toBe("bot_writer");
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.pointerUp(window, { clientY: 290 });
+    expect(orderOf(side.container)).toEqual(BOTS);
+    expect(callsOf(sdk, "crew_set_order")).toEqual([]);
+  });
+
+  it("moves a Project with the keyboard, and shows Core's order again when it is not saved", async () => {
+    const sdk = crewSdk();
+    const side = await renderSide(sdk);
+    const projects = () =>
+      Array.from(side.container.querySelectorAll("[data-project-group]")).map((el) =>
+        el.getAttribute("data-project-group"),
+      );
+    const row = need<HTMLElement>(side.container, '[data-project-id="proj_acme"]');
+    fireEvent.keyDown(row, { key: "ArrowUp", altKey: true });
+    expect(callsOf(sdk, "crew_set_order")).toEqual([]);
+    fireEvent.keyDown(row, { key: "ArrowDown", altKey: true });
+    expect(projects()).toEqual(["proj_beta", "proj_acme"]);
+    expect(callsOf(sdk, "crew_set_order")).toEqual([{ projects: ["proj_beta", "proj_acme"] }]);
+
+    sdk.transport.onInvoke("crew_set_order", () => {
+      throw new Error("disk full");
+    });
+    sdk.transport.onInvoke("crew_settings_get", () => ({
+      bot_order: [],
+      project_order: ["proj_beta", "proj_acme"],
+      faces: {},
+    }));
+    fireEvent.keyDown(row, { key: "ArrowUp", altKey: true });
+    await waitFor(() => expect(side.getByRole("alert").textContent).toBe("Cannot save the order: disk full"));
+    expect(projects()).toEqual(["proj_beta", "proj_acme"]);
+  });
+});
+
 describe("the search of the left side", () => {
   it("takes the place of the lists, finds people, Projects and topics, and returns with Esc", async () => {
     const side = await renderSide(crewSdk());
@@ -192,5 +273,51 @@ describe("the search of the left side", () => {
     expect(need(side.container, '[data-hit="ask"]').textContent).toContain("Ask Main: “find a film”");
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onOpen).toHaveBeenLastCalledWith({ kind: "overview", draft: "find a film" });
+  });
+
+  it("finds words in messages, and opens the topic at the message", async () => {
+    const sdk = crewSdk();
+    const hit = {
+      session_id: "sess_sdk",
+      bot_id: "bot_main",
+      project_id: "proj_acme",
+      msg_id: "ev_7",
+      from_user: false,
+      snippet: "…the invoice number is wrong",
+      created_at_ms: 9,
+    };
+    sdk.transport.onInvoke("crew_search_messages", () => [
+      hit,
+      { ...hit, session_id: null, bot_id: null, msg_id: "msg_3", snippet: "Who has the invoice?" },
+      // Its topic is gone.
+      { ...hit, session_id: "sess_gone", msg_id: "ev_9" },
+    ]);
+    const onOpen = vi.fn();
+    const side = await renderSide(sdk, { onOpen });
+    const input = need<HTMLInputElement>(side.container, '[data-field="crew-search"]');
+    fireEvent.change(input, { target: { value: "in" } });
+    fireEvent.change(input, { target: { value: "invoice" } });
+    await waitFor(() => expect(side.row('[data-hit="message:ev_7"]')).not.toBeNull());
+    // It waits until the user stops typing.
+    expect(callsOf(sdk, "crew_search_messages")).toEqual([{ query: "invoice" }]);
+    expect(side.row('[data-hit="message:ev_9"]')).toBeNull();
+    expect(need(side.container, '[data-hit="message:ev_7"]').textContent).toContain("Upgrade the SDK");
+
+    side.click('[data-hit="message:ev_7"]');
+    expect(onOpen).toHaveBeenLastCalledWith({
+      kind: "topic",
+      door: "bot",
+      botId: "bot_main",
+      projectId: "proj_acme",
+      sessionId: "sess_sdk",
+      message: { msgId: "ev_7" },
+    });
+    fireEvent.change(input, { target: { value: "invoice" } });
+    side.click('[data-hit="message:msg_3"]');
+    expect(onOpen).toHaveBeenLastCalledWith({
+      kind: "everyone",
+      projectId: "proj_acme",
+      message: { msgId: "msg_3" },
+    });
   });
 });

@@ -57,9 +57,13 @@ describe("skin-classic-dashboard", () => {
     expect(view.drawerKind()).toBe("package_manager");
 
     view.click('[data-bot-id="bot_main"]');
-    view.click('.dash-stage [data-edit-bot="bot_main"]');
+    view.click('.dash-stage [data-about-bot="bot_main"]');
+    expect(need(view.container, ".dash-side-head").textContent).toContain("About Main");
+    view.click('.dash-side-panel [data-action="open-bot-details"]');
     expect(view.drawerKind()).toBe("bot_editor");
 
+    view.click('[data-action="close-side-panel"]');
+    view.click('[data-action="toggle-side-panel"]');
     view.click('.dash-side-panel [data-session-id="sess_task_1"]');
     expect(view.drawerKind()).toBe("session_inspector");
 
@@ -142,6 +146,53 @@ describe("skin-classic-dashboard", () => {
     // "About" on the page of the Project opens it too.
     view.click('[data-action="about-project"]');
     expect(panel.getAttribute("data-collapsed")).toBe("false");
+  });
+
+  it("opens the profile from the face in a topic, and keeps it while the user works on", async () => {
+    const view = mountDashboard(crewSdk());
+    await waitFor(() => expect(view.container.querySelector('[data-chat-session-id="sess_post"]')).not.toBeNull());
+    view.click('[data-chat-session-id="sess_post"]');
+    view.click('.dash-stage [data-action="about-bot"]');
+    expect(view.container.querySelector('[data-profile="bot_writer"]')).not.toBeNull();
+    view.click('[data-chat-session-id="sess_tax"]');
+    expect(view.container.querySelector('[data-profile="bot_writer"]')).not.toBeNull();
+  });
+
+  it("closes and resizes the sides, and remembers it", () => {
+    const sdk = createTestSdk();
+    const view = mountDashboard(sdk);
+    const left = () => need(view.container, ".dash-sidebar");
+    const width = (name: string) =>
+      need<HTMLElement>(view.container, ".dash-shell").style.getPropertyValue(`--dash-${name}`);
+    const handle = need(view.container, ".dash-sidebar .bs-resize-handle");
+    expect(width("left")).toBe("256px");
+    fireEvent.pointerDown(handle, { button: 0, clientX: 256 });
+    fireEvent.pointerMove(window, { clientX: 300 });
+    expect(width("left")).toBe("300px");
+    fireEvent.pointerMove(window, { clientX: 900 });
+    fireEvent.pointerUp(window);
+    fireEvent.pointerMove(window, { clientX: 210 });
+    expect(width("left")).toBe("420px");
+    fireEvent.keyDown(handle, { key: "ArrowLeft" });
+    expect(width("left")).toBe("404px");
+    // The right side gets wider to the left.
+    fireEvent.keyDown(need(view.container, ".dash-side-panel .bs-resize-handle"), { key: "ArrowLeft" });
+    expect(width("right")).toBe("336px");
+
+    fireEvent.keyDown(window, { key: "b", code: "KeyB", metaKey: true });
+    expect(left().hasAttribute("inert")).toBe(true);
+    fireEvent.keyDown(window, { key: "∫", code: "KeyB", metaKey: true, altKey: true });
+    expect(need(view.container, ".dash-side-panel").hasAttribute("inert")).toBe(false);
+
+    view.unmount();
+    const again = mountDashboard(sdk);
+    expect(need(again.container, ".dash-sidebar").hasAttribute("inert")).toBe(true);
+    // ⌘K opens the left side again and goes to the search.
+    fireEvent.keyDown(window, { key: "k", code: "KeyK", metaKey: true });
+    expect(need(again.container, ".dash-sidebar").hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(need(again.container, '[data-field="crew-search"]'));
+    fireEvent.doubleClick(need(again.container, ".dash-sidebar .bs-resize-handle"));
+    expect(need<HTMLElement>(again.container, ".dash-shell").style.getPropertyValue("--dash-left")).toBe("256px");
   });
 
   it("shows the crew when the World arrives", async () => {

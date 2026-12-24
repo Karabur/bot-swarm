@@ -4,7 +4,7 @@ import type { BotId, ProjectId } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import { GENERAL_LABEL, ProjectMark, projectName } from "../../ui/ProjectIcon.js";
 import { EVERYONE_LABEL } from "../../utils/channels.js";
-import { ApprovalPanel } from "../approvals/ApprovalPanel.js";
+import { ApprovalPanel, type DecisionRef } from "../approvals/ApprovalPanel.js";
 import { formatRecentTime } from "../files/files-utils.js";
 import { ProjectIconPicker } from "../projects/ProjectIconPicker.js";
 import { CrewRow, Face, SignText, botName } from "./parts.js";
@@ -30,6 +30,8 @@ export interface TopicPageProps {
   onAboutBot?: (botId: BotId) => void;
   /** "About" of a Project: its context. */
   onAboutProject?: (projectId: ProjectId) => void;
+  /** "Review" of a large decision (see `ApprovalPanelProps.onReview`). */
+  onReviewDecision?: (decision: DecisionRef) => void;
 }
 
 const SIGN_ORDER: Record<string, number> = { needs: 0, working: 1 };
@@ -56,6 +58,7 @@ export function TopicPage(props: TopicPageProps): ReactNode {
       key={topic.sessionId}
       mark={where && (door === "bot" ? <ProjectMark projectId={topic.projectId} /> : <Face botId={topic.botId} />)}
       title={topic.title}
+      sub={topic.lastText && `${topic.lastFromUser ? "You: " : ""}${topic.lastText}`}
       right={<SignText sign={topic.sign} idle={formatRecentTime(topic.updatedAt)} />}
       onOpen={() => onOpen(placeOfTopic(topic, door))}
       attrs={{ "data-topic": topic.sessionId }}
@@ -107,7 +110,7 @@ export function TopicPage(props: TopicPageProps): ReactNode {
         </div>
       </div>
       {/* What waits for the user here, also when no topic shows it. */}
-      <ApprovalPanel botId={botId} projectId={projectId} />
+      <ApprovalPanel botId={botId} projectId={projectId} onReview={props.onReviewDecision} />
       <StartBox
         key={`${botId ?? ""}|${projectId === null ? "general" : (projectId ?? "")}`}
         botId={botId}
@@ -126,7 +129,20 @@ function BotHead({ botId, place, ...props }: TopicPageProps & { botId: BotId }):
   return (
     <div className="bs-crew-head">
       <div className="bs-crew-head-top">
-        <Face botId={botId} size={34} />
+        {props.onAboutBot ? (
+          <button
+            type="button"
+            className="bs-crew-icon-btn"
+            data-action="about-bot"
+            title={`About ${botName(world, botId)}`}
+            aria-label={`About ${botName(world, botId)}`}
+            onClick={() => props.onAboutBot?.(botId)}
+          >
+            <Face botId={botId} size={34} />
+          </button>
+        ) : (
+          <Face botId={botId} size={34} />
+        )}
         <div className="bs-crew-text">
           <h3 className="bs-chat-heading">{botName(world, botId)}</h3>
           {projectId === undefined ? (
@@ -164,7 +180,7 @@ function BotHead({ botId, place, ...props }: TopicPageProps & { botId: BotId }):
           <button
             type="button"
             className="bs-crew-action"
-            data-edit-bot={botId}
+            data-about-bot={botId}
             onClick={() => props.onAboutBot?.(botId)}
           >
             About {botName(world, botId)}

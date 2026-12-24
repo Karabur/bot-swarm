@@ -1,0 +1,134 @@
+/* The profile of a Bot: a page about a person, for the right side. Space makes the groups. */
+.bs-profile {
+  gap: var(--bs-space-24);
+  overflow-wrap: anywhere;
+}
+/* The page is long: it scrolls, and never squeezes its parts. */
+.bs-profile > * {
+  flex: none;
+}
+.bs-profile-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--bs-space-12);
+}
+.bs-profile-face {
+  appearance: none;
+  flex: none;
+  padding: var(--bs-space-4);
+  border: none;
+  border-radius: var(--bs-radius-md);
+  background: transparent;
+  cursor: pointer;
+}
+.bs-profile-face:hover {
+  background: var(--bs-fill);
+}
+.bs-profile-names {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--bs-space-4);
+  min-width: 140px;
+}
+.bs-profile-name {
+  margin: 0;
+  font-size: var(--bs-font-size-2xl);
+  font-weight: 600;
+  line-height: 1.3;
+}
+.bs-profile-sub {
+  display: block;
+  font-size: var(--bs-font-size-sm);
+  color: var(--bs-text-muted);
+}
+.bs-profile-part {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-4);
+}
+.bs-profile-part-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 28px;
+}
+.bs-profile-part-head h4 {
+  margin: 0;
+  font-size: var(--bs-font-size-base);
+  font-weight: 600;
+}
+.bs-profile-empty {
+  margin: 0;
+  color: var(--bs-text-muted);
+}
+/* The headings of the files are small here: the part has its own title. */
+.bs-profile-prose :is(h1, h2, h3, h4, h5, h6) {
+  margin: var(--bs-space-8) 0 var(--bs-space-4);
+  font-size: var(--bs-font-size-base);
+  font-weight: 600;
+  line-height: 1.4;
+}
+.bs-profile-prose > :first-child {
+  margin-top: 0;
+}
+.bs-profile-item {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--bs-space-8);
+  min-height: 28px;
+  padding: var(--bs-space-4) 0;
+}
+.bs-profile-text {
+  flex: 1;
+  min-width: 0;
+}
+.bs-profile-text > summary {
+  cursor: pointer;
+}
+.bs-profile-link {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: var(--bs-space-4);
+  min-height: 28px;
+  margin: calc(-1 * var(--bs-space-4)) 0;
+  padding: 0 var(--bs-space-8);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-accent);
+  font-family: inherit;
+  font-size: var(--bs-font-size-sm);
+  cursor: pointer;
+}
+.bs-profile-names > .bs-profile-link,
+.bs-profile-part > .bs-profile-link {
+  margin: 0 0 0 calc(-1 * var(--bs-space-8));
+}
+.bs-profile-link:hover:not(:disabled) {
+  background: var(--bs-fill);
+}
+.bs-profile-link:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.bs-profile-link[data-confirming] {
+  color: var(--bs-danger);
+}
+.bs-profile-actions {
+  display: flex;
+  gap: var(--bs-space-6);
+}
+.bs-profile-area {
+  min-height: 220px;
+  font-family: inherit;
+  line-height: var(--bs-line-height);
+}
+.bs-profile-menu {
+  padding-top: var(--bs-space-6);
+}

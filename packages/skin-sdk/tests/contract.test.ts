@@ -22,6 +22,7 @@ import hostCommandsJson from "../contract/host-commands.json";
 import responsesJson from "../contract/responses.json";
 import { SkinSdkClient } from "../src/index.js";
 import type {
+  AccessGrantView,
   AccessRequestView,
   ApprovalsState,
   BotListItem,
@@ -43,8 +44,10 @@ import type {
   ChatListItem,
   ChatMessage,
   ChatSendResult,
+  CrewSettings,
   GroupChatPostResult,
   MemoryEntrySummary,
+  MessageHit,
   ModelProvider,
   PackageChangeItem,
   PackageExportResult,
@@ -152,6 +155,11 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   chat_list: [{ bot_id: "bot_main", project_id: "proj_a", all_projects: true }],
   chat_finish: [{ session_id: "sess_1" }],
   chat_resume: [{ session_id: "sess_1" }],
+  chat_rename: [{ session_id: "sess_1", title: "Tax" }],
+  crew_settings_get: [],
+  crew_set_order: [{ bots: ["bot_main"], projects: ["proj_a"] }],
+  crew_set_face: [{ bot_id: "bot_main", face: { shape: 1, look: 2, color: 3 } }],
+  crew_search_messages: [{ query: "tax" }],
   default_workdir: [],
   chat_commands_list: [
     { bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", context: "direct" },
@@ -195,6 +203,9 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
       manifest: SAMPLE_MANIFEST,
     },
   ],
+  bot_memory_forget: [{ bot_id: "bot_main", file_name: "1-style.md" }],
+  bot_grants_list: [{ bot_id: "bot_main" }],
+  bot_grant_take_back: [{ bot_id: "bot_main", grant_id: "grant_1" }],
   bot_model_options: [{ bot_id: "bot_main", project_id: "proj_a" }],
   bot_set_model: [
     {
@@ -573,10 +584,38 @@ const RESULT_SPECS: Record<
       session_id: "required",
       project_id: "optional",
       title: "required",
+      last_text: "optional",
+      last_from_user: "optional",
       created_at_ms: "required",
       updated_at_ms: "required",
       finished_at_ms: "optional",
     } satisfies Spec<ChatListItem>,
+  },
+  crew_settings_get: {
+    spec: { bot_order: "required", project_order: "required", faces: "required" } satisfies Spec<CrewSettings>,
+  },
+  crew_search_messages: {
+    many: true,
+    spec: {
+      session_id: "required",
+      bot_id: "required",
+      project_id: "required",
+      msg_id: "required",
+      from_user: "required",
+      snippet: "required",
+      created_at_ms: "required",
+    } satisfies Spec<MessageHit>,
+  },
+  bot_grants_list: {
+    many: true,
+    spec: {
+      id: "required",
+      scope: "required",
+      scope_id: "required",
+      kind: "required",
+      summary: "required",
+      created_at_ms: "required",
+    } satisfies Spec<AccessGrantView>,
   },
   chat_attachment_get: {
     spec: { mime: "required", data_url: "required", size: "required" } satisfies Spec<ChatAttachmentData>,

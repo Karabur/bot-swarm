@@ -2,8 +2,10 @@ import { getDefaultSkinClient, type SkinSdkClient } from "./ipc.js";
 import type {
   ApprovalRequestState,
   BotAggregateState,
+  BotFaceChoice,
   BotId,
   BotState,
+  CrewSettings,
   FlowEdge,
   FlowKind,
   NodeId,
@@ -53,6 +55,16 @@ export function botWorksInProject(bot: WorldBot, projectId: ProjectId): boolean 
   return bot.project_id === projectId || !bot.project_id;
 }
 
+const NO_CREW_SETTINGS: CrewSettings = { bot_order: [], project_order: [], faces: {} };
+
+/** `items` in the order of `ids`. An item that is not in `ids` comes after them, as it was. */
+function inOrder<T extends { id: string }>(items: T[], ids: string[]): T[] {
+  if (ids.length === 0) return items;
+  const rank = new Map(ids.map((id, index) => [id, index]));
+  const rankOf = (item: T): number => rank.get(item.id) ?? ids.length;
+  return items.sort((a, b) => rankOf(a) - rankOf(b));
+}
+
 /** Reactive client-side World Graph store hydrated via IPC and patched by `WorldDelta`. */
 export class WorldStore {
   private readonly client: SkinSdkClient;
@@ -64,6 +76,7 @@ export class WorldStore {
   private recentFlows: FlowEdge[] = [];
   private approvals = new Map<string, ApprovalRequestState>();
   private turns = new Map<SessionId, SessionTurnView[]>();
+  private crew = NO_CREW_SETTINGS;
   private powerThrottle: PowerThrottleEvent = { target_fps: 60 };
   private generatedAtMs = 0;
   private listeners = new Set<() => void>();
@@ -96,11 +109,59 @@ export class WorldStore {
     }
   }
 
-  /** Fetches a fresh `WorldSnapshot` from Core and replaces current state. */
+  /** Fetches a fresh `WorldSnapshot` and the crew settings from Core and replaces the state. */
   async hydrate(): Promise<WorldSnapshot> {
-    const snapshot = await this.client.world_get_snapshot();
+    const [snapshot, crew] = await Promise.all([
+      this.client.world_get_snapshot(),
+      // The crew shows without them too: in the order it arrived, with drawn faces.
+      this.client.crew_settings_get().catch(() => undefined),
+    ]);
+    if (crew) this.crew = crew;
     this.loadSnapshot(snapshot);
     return snapshot;
+  }
+
+  /** The user's order and faces. `setOrder` and `setFace` change them. */
+  getCrewSettings(): CrewSettings {
+    return this.crew;
+  }
+
+  loadCrewSettings(crew: CrewSettings): void {
+    this.crew = crew;
+    this.emit();
+  }
+
+  /** Stores the user's order of the Bots or the Projects. It shows at once. */
+  setOrder(order: { bots?: BotId[]; projects?: ProjectId[] }): Promise<void> {
+    return this.changeCrew(
+      {
+        ...this.crew,
+        bot_order: order.bots ?? this.crew.bot_order,
+        project_order: order.projects ?? this.crew.project_order,
+      },
+      () => this.client.crew_set_order(order),
+    );
+  }
+
+  /** Stores the face the user chose for a Bot; `null` brings back the drawn one. */
+  setFace(botId: BotId, face: BotFaceChoice | null): Promise<void> {
+    const { [botId]: _old, ...faces } = this.crew.faces;
+    return this.changeCrew(
+      { ...this.crew, faces: face ? { ...faces, [botId]: face } : faces },
+      () => this.client.crew_set_face({ bot_id: botId, face }),
+    );
+  }
+
+  /** Shows `next` before Core stored it. After a failure Core's settings show again. */
+  private async changeCrew(next: CrewSettings, save: () => Promise<CrewSettings>): Promise<void> {
+    this.loadCrewSettings(next);
+    try {
+      await save();
+    } catch (err) {
+      const stored = await this.client.crew_settings_get().catch(() => undefined);
+      if (stored) this.loadCrewSettings(stored);
+      throw err;
+    }
   }
 
   /** Replaces store state directly from a `WorldSnapshot` (useful in tests/previews). */
@@ -344,19 +405,24 @@ export class WorldStore {
     return Array.from(this.nodes.values());
   }
 
+  /** The Projects, in the user's order. */
   getProjects(nodeId?: NodeId): WorldProject[] {
-    const all = Array.from(this.projects.values());
+    const all = inOrder(Array.from(this.projects.values()), this.crew.project_order);
     if (!nodeId) {
       return all;
     }
     return all.filter((p) => p.node_id === nodeId);
   }
 
-  /** The Bots, the coordinator (Crewmate) first, the others in the order they arrived. */
+  /**
+   * The Bots, in the user's order. Before the user sets one, the coordinator (Crewmate) is
+   * first and the others are in the order they arrived.
+   */
   getBots(projectId?: ProjectId | null): WorldBot[] {
-    const all = Array.from(this.bots.values()).sort(
+    const arrived = Array.from(this.bots.values()).sort(
       (a, b) => Number(b.coordinator === true) - Number(a.coordinator === true),
     );
+    const all = inOrder(arrived, this.crew.bot_order);
     if (projectId === undefined) {
       return all;
     }
@@ -364,6 +430,12 @@ export class WorldStore {
       return all.filter((b) => !b.project_id);
     }
     return all.filter((b) => botWorksInProject(b, projectId));
+  }
+
+  /** The Bot to ask when the user does not know whom: the coordinator, else the first Bot. */
+  getLeadBot(projectId?: ProjectId | null): WorldBot | undefined {
+    const bots = this.getBots(projectId);
+    return bots.find((b) => b.coordinator === true) ?? bots[0];
   }
 
   getBotAggregateState(botId: BotId): BotAggregateState {

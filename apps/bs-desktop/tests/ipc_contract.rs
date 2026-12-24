@@ -396,6 +396,8 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
                 session_id: SessionId::new("sess_new_1"),
                 project_id: None,
                 title: "New chat".to_owned(),
+                last_text: None,
+                last_from_user: false,
                 created_at_ms: 3,
                 updated_at_ms: 3,
                 finished_at_ms: None,
@@ -404,11 +406,62 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
                 session_id: sid(),
                 project_id: Some(ProjectId::new("proj_contract")),
                 title: "Plan the release".to_owned(),
+                last_text: Some("The plan is ready. Shall I start?".to_owned()),
+                last_from_user: false,
                 created_at_ms: 1,
                 updated_at_ms: 2,
                 finished_at_ms: Some(2),
             },
         ])?,
+    );
+    r.insert(
+        "crew_settings_get",
+        wire(bs_desktop::crew_commands::CrewSettings {
+            bot_order: vec![BotId::new("bot_main")],
+            project_order: vec![ProjectId::new("proj_contract")],
+            faces: BTreeMap::from([(
+                BotId::new("bot_main"),
+                bs_desktop::crew_commands::BotFaceChoice {
+                    shape: 1,
+                    look: 2,
+                    color: 3,
+                },
+            )]),
+        })?,
+    );
+    r.insert(
+        "crew_search_messages",
+        wire(vec![
+            bs_desktop::crew_commands::MessageHitView {
+                session_id: Some(sid()),
+                bot_id: Some(BotId::new("bot_main")),
+                project_id: Some(ProjectId::new("proj_contract")),
+                msg_id: "ev_7".to_owned(),
+                from_user: false,
+                snippet: "The plan is ready.".to_owned(),
+                created_at_ms: 2,
+            },
+            bs_desktop::crew_commands::MessageHitView {
+                session_id: None,
+                bot_id: None,
+                project_id: Some(ProjectId::new("proj_contract")),
+                msg_id: "msg_1".to_owned(),
+                from_user: true,
+                snippet: "Who has the plan?".to_owned(),
+                created_at_ms: 1,
+            },
+        ])?,
+    );
+    r.insert(
+        "bot_grants_list",
+        wire(vec![bs_runtime::access::AccessGrantView {
+            id: "grant_1".to_owned(),
+            scope: bs_security::GrantScope::Bot,
+            scope_id: "bot_main".to_owned(),
+            kind: "path".to_owned(),
+            summary: "Read the folder /Users/me/finance-export".to_owned(),
+            created_at_ms: 1,
+        }])?,
     );
     r.insert(
         "chat_commands_list",

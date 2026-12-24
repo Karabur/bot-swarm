@@ -41,6 +41,9 @@ describe("<TopicPage>", () => {
   it("lists the topics of a Bot by Project, with the finished ones at the end", async () => {
     const page = await renderPage(crewSdk(), { kind: "page", door: "bot", botId: "bot_main" });
     expect(listed(page.container)).toEqual(["sess_tax", "sess_sdk", "sess_free", "sess_old"]);
+    // Each row has the last sentence.
+    expect(need(page.container, '[data-topic="sess_tax"] .bs-crew-sub').textContent).toBe("The rounding is fixed.");
+    expect(need(page.container, '[data-topic="sess_sdk"] .bs-crew-sub').textContent).toBe("You: Use the new version");
     page.click('[data-open-pair="bot_main|proj_acme"]');
     expect(page.onOpen).toHaveBeenLastCalledWith({
       kind: "page",
@@ -258,5 +261,50 @@ describe("<TopicHeader>", () => {
       expect(view.container.querySelector('[data-action="finish-topic"]')).toBeNull(),
     );
     expect(callsOf(sdk, "chat_finish")).toEqual([{ session_id: "sess_tax" }]);
+  });
+
+  it("changes the title with a click: Enter saves, Esc does not, and empty is automatic", async () => {
+    const sdk = crewSdk();
+    const place = {
+      kind: "topic",
+      door: "bot",
+      botId: "bot_main",
+      projectId: "proj_acme",
+      sessionId: "sess_tax",
+    } as const;
+    function Head(): ReactNode {
+      return <TopicHeader place={place} topics={useCrewTopics()} onOpen={() => {}} />;
+    }
+    const view = renderWithSdk(<Head />, sdk);
+    const title = () => view.container.querySelector("h3")?.textContent;
+    await waitFor(() => expect(title()).toBe("Fix the tax rounding"));
+    const edit = (text: string, key: string) => {
+      fireEvent.click(need(view.container, '[data-action="rename-topic"]'));
+      const input = need<HTMLInputElement>(view.container, '[data-field="topic-title"]');
+      fireEvent.change(input, { target: { value: text } });
+      fireEvent.keyDown(input, { key });
+    };
+    edit("Other", "Escape");
+    expect(title()).toBe("Fix the tax rounding");
+    expect(callsOf(sdk, "chat_rename")).toEqual([]);
+
+    edit(" Tax ", "Enter");
+    // It shows at once, and stays when the list has it.
+    expect(title()).toBe("Tax");
+    expect(callsOf(sdk, "chat_rename")).toEqual([{ session_id: "sess_tax", title: "Tax" }]);
+    await waitFor(() => expect(callsOf(sdk, "chat_list").length).toBeGreaterThan(3));
+    expect(title()).toBe("Tax");
+
+    edit("", "Enter");
+    await waitFor(() => expect(title()).toBe("Automatic title"));
+
+    sdk.transport.onInvoke("chat_rename", () => {
+      throw new Error("no such chat");
+    });
+    edit("Again", "Enter");
+    await waitFor(() =>
+      expect(view.getByRole("alert").textContent).toBe("Cannot change the title: no such chat"),
+    );
+    expect(title()).toBe("Automatic title");
   });
 });

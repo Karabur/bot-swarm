@@ -183,7 +183,7 @@ Ids, branches, file names and tool names show only under **Details**. A button s
   Projects they are on, what they remember, what they may do, their routines. The user corrects a
   sentence directly, or tells the Bot: "Always write to me in short lists."
 - Tasks live in the conversation where the user asked, as one card that updates in place.
-- The left and right sides can be resized and closed. The app remembers this. In a narrow window the
+- The left and right sides can be resized and closed (⌘B and ⌥⌘B). The app remembers this. In a narrow window the
   left side becomes a row of faces first, then the right side covers the center.
 
 ## 8. Search and filters
@@ -201,6 +201,9 @@ Ids, branches, file names and tool names show only under **Details**. A button s
 **A person or a Project is the filter.** Open Developer, and you see Developer's work. Open Acme
 Billing, and you see its Bots and work. Groups that become one line keep the list short. So the left
 side needs no filter buttons.
+
+**The order is the user's.** Drag a Bot or a Project, or move it with ⌥↑ and ⌥↓. The first Bot keeps
+⌘1. The app never sorts them again.
 
 - Lists that can become long (files, finished work, a big crew) have one text field that filters while
   the user types, and at most three choices: "By Developer", "This week", "Failed".
@@ -375,11 +378,13 @@ Bots first, has both doors, and keeps the words, states, decisions and steps.
 | A topic knows its Project | Ready: the session gets the context of its Project |
 | "Everyone" in a Project | Ready with one group topic for each Project |
 | Project icons | Ready (`project.settings.toml`, `icon`). Without one, two letters |
-| Faces | The app draws one from the id of the Bot. Missing: choosing one in the Bot profile |
-| The last sentence of a topic in a list | Missing: a new field in `chat_list` |
-| Changing the title of a topic | Missing: a new command |
-| The user's own order of Bots and Projects | Missing: a new setting |
-| Search inside messages | Missing: a new index |
+| Faces | Ready: the app draws one from the id of the Bot, and the user can choose another in the profile |
+| The last sentence of a topic in a list | Ready (`chat_list`, `last_text`) |
+| Changing the title of a topic | Ready (`chat_rename`). An empty title is automatic again |
+| The user's own order of Bots and Projects | Ready (`crew_set_order`) |
+| Search inside messages | Ready (`crew_search_messages`). It reads the newest messages, without an index |
+| What a Bot remembers and may do, for the profile | Ready (`bot_memory_forget`, `bot_grants_list`, `bot_grant_take_back`) |
+| A recommendation in a decision | Missing: a Bot can ask for permission, but it cannot send choices |
 
 **Later, not now:**
 
@@ -392,11 +397,14 @@ Bots first, has both doors, and keeps the words, states, decisions and steps.
 1. **Crew first.** Left side with topics under people and Projects, one-line groups, the page and the
    topic view, Overview, new words. Interface only.
    **Built** in the Classic Dashboard, 2026-12-23 (task `T6.13` in the
-   [plan](plan/06-macos-host-and-skin-sdk.md)). Not in it yet, because the Core must change first: the
-   last sentence of a topic, changing a title, the user's own order. Also not yet: "what was finished
-   since the last visit" on the Overview, sides that the user can resize, and the row of faces in a
-   narrow window.
-2. **Persons, not settings.** Choosing a face, the Bot profile, adding a person, names on all work.
-3. **Decisions.** The decision card, recommendations, states.
-4. **Look closer and find.** Right side with task history, popups become pages, one search.
+   [plan](plan/06-macos-host-and-skin-sdk.md)). Task `T6.14` added the last sentence of a topic,
+   changing a title, the user's own order, and sides that the user can resize and close. Not yet:
+   "what was finished since the last visit" on the Overview, and the row of faces in a narrow window.
+2. **Persons, not settings.** **Built** (`T6.14`): choosing a face, the Bot profile. Not yet: adding a
+   person in two steps, names on all work.
+3. **Decisions.** **Built** (`T6.14`): the decision card, and the review of a large decision on the
+   right side. Not yet: recommendations and choices, **Stop access** after "Allow once".
+4. **Look closer and find.** **Built** (`T6.14`): search inside messages. Not yet: files and actions in
+   the search, small typing errors, ⌘F in a conversation, task history on the right side, popups
+   become pages.
 5. **Newcomer test,** then correct what failed. Do a small one after step 1 also.

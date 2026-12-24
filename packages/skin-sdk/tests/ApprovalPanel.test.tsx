@@ -1,9 +1,9 @@
 // The approval panel and the badges. The panel shows the items that wait in its context and
 // answers them with the approval calls; Core checks each decision again.
 import { act, fireEvent, waitFor } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ApprovalBadge } from "../src/components/approvals/ApprovalBadge.js";
-import { ApprovalPanel } from "../src/components/approvals/ApprovalPanel.js";
+import { ApprovalPanel, DecisionReview, type DecisionRef } from "../src/components/approvals/ApprovalPanel.js";
 import { approvalBelongsTo } from "../src/components/approvals/approvals-store.js";
 import { approvalKey } from "../src/components/approvals/use-approval-panel.js";
 import { CrewSidebar } from "../src/components/crew/CrewSidebar.js";
@@ -50,12 +50,12 @@ function announce(sdk: TestSdk, items: WaitingApproval[]): void {
   act(() => sdk.transport.emitEvent("bs://approvals", { waiting: items } satisfies ApprovalsState));
 }
 
-/** Opens the row of the panel with `key`. */
-function openRow(container: HTMLElement, index = 0): HTMLDetailsElement {
-  const rows = container.querySelectorAll<HTMLDetailsElement>(".bs-approval-row");
-  const row = rows[index];
-  if (!row) throw new Error(`no row ${index}`);
-  row.open = true;
+/** The card `index` of the panel. A large decision first shows a summary: this opens it. */
+function openRow(container: HTMLElement, index = 0): HTMLElement {
+  const row = container.querySelectorAll<HTMLElement>(".bs-approval-row")[index];
+  if (!row) throw new Error(`no card ${index}`);
+  const review = row.querySelector('[data-action="review"]');
+  if (review) fireEvent.click(review);
   return row;
 }
 
@@ -130,7 +130,7 @@ describe("<ApprovalPanel>", () => {
     expect(row.querySelector("img")).toBeNull();
     expect(row.querySelector("b")).toBeNull();
     expect(need(row, ".bs-approval-quote blockquote").textContent).toBe(mine.rationale);
-    expect(need(row, ".bs-approval-quote").textContent).toContain("Bot Swarm did not check it");
+    expect(need(row, ".bs-approval-quote").textContent).toContain("Bot Swarm did not check them");
     expect(need(row, '[data-line="add"]').textContent).toBe("+<b>new</b>\n");
     expect(need(row, '[data-line="del"]').textContent).toBe("-old\n");
     expect(need(row, '.bs-approval-tag[data-tone="risk"]').textContent).toBe(
@@ -156,7 +156,7 @@ describe("<ApprovalPanel>", () => {
     const row = openRow(view.container);
 
     fireEvent.change(need(row, "textarea"), { target: { value: " looks fine " } });
-    const approve = button(row, "Approve (Touch ID)");
+    const approve = button(row, "Allow this change (Touch ID)");
     fireEvent.click(approve);
     await waitFor(() => expect(callsOf(sdk, "approval_resolve")).toHaveLength(1));
     expect(callsOf(sdk, "approval_resolve")[0]).toEqual({
@@ -165,7 +165,7 @@ describe("<ApprovalPanel>", () => {
       note: "looks fine",
     });
     expect(approve.disabled).toBe(true);
-    expect(button(row, "Reject").disabled).toBe(true);
+    expect(button(row, "Don't allow").disabled).toBe(true);
 
     // Core's event comes first: the card stays while the decision runs.
     list = [];
@@ -189,7 +189,7 @@ describe("<ApprovalPanel>", () => {
     announce(sdk, [waiting("config:/p/bot.toml:aa", "config", "bot_main", "proj_a")]);
     await waitFor(() => expect(view.container.querySelector(".bs-approval-row")).not.toBeNull());
     const row = openRow(view.container);
-    fireEvent.click(button(row, "Trust this exact content"));
+    fireEvent.click(button(row, "Use these settings"));
     await waitFor(() => expect(row.querySelector('[role="alert"]')).not.toBeNull());
     expect(callsOf(sdk, "config_trust_resolve")[0]).toEqual({
       decision: {
@@ -203,7 +203,7 @@ describe("<ApprovalPanel>", () => {
     });
     expect(need(row, '[role="alert"]').textContent).toContain("changed after it was reviewed");
     expect(need(row, '[role="alert"]').textContent).toContain("Nothing was decided");
-    expect(button(row, "Trust this exact content").disabled).toBe(false);
+    expect(button(row, "Use these settings").disabled).toBe(false);
 
     // The file changed: a new hash is a new key. The old card waits for "Review again".
     list = [configItem({ sha256: "bb" })];
@@ -224,8 +224,8 @@ describe("<ApprovalPanel>", () => {
     announce(sdk, [waiting("config:/p/bot.toml:ab12", "config", "bot_main", "proj_a")]);
     await waitFor(() => expect(view.container.querySelector(".bs-approval-row")).not.toBeNull());
     const row = openRow(view.container);
-    expect(button(row, "Trust this exact content").disabled).toBe(true);
-    expect(row.textContent).toContain("Cannot activate as-is: expected `=`");
+    expect(button(row, "Use these settings").disabled).toBe(true);
+    expect(row.textContent).toContain("Cannot use them as they are: expected `=`");
   });
 
   it("allows an access request for the chosen scope, and only denies one with no scope", async () => {
@@ -240,12 +240,16 @@ describe("<ApprovalPanel>", () => {
       waiting("access:acc_2", "access", "bot_main", "proj_a"),
     ]);
     await waitFor(() => expect(view.container.querySelectorAll(".bs-approval-row")).toHaveLength(2));
-    const first = openRow(view.container, 0);
-    expect(need(first, ".bs-approval-quote").textContent).toContain(
-      "Reason in the Bot's own words",
-    );
-    fireEvent.change(need(first, "select"), { target: { value: "bot" } });
-    fireEvent.click(button(first, "Allow"));
+    // The answers show at once. The first one is the narrowest permission.
+    const [first, second] = view.container.querySelectorAll<HTMLElement>(".bs-approval-row");
+    expect(need(first!, ".bs-approval-who").textContent).toContain("Main needs you");
+    expect(need(first!, ".bs-approval-title").textContent).toBe("May I read ~/Documents?");
+    expect(need(first!, ".bs-approval-quote").textContent).toContain("In the Bot's own words");
+    expect(need(first!, ".bs-approval-actions button").textContent).toBe("Allow once");
+    expect(first!.querySelector('[data-scope="bot"]')).toBeNull();
+    fireEvent.click(button(first!, "More choices"));
+    expect(button(first!, "Allow in this topic").disabled).toBe(false);
+    fireEvent.click(button(first!, "Always for Main"));
     await waitFor(() => expect(callsOf(sdk, "access_resolve")).toHaveLength(1));
     expect(callsOf(sdk, "access_resolve")[0]).toEqual({
       request_id: "acc_1",
@@ -253,15 +257,40 @@ describe("<ApprovalPanel>", () => {
       scope: "bot",
     });
 
-    const second = openRow(view.container, 1);
-    expect(button(second, "Allow").disabled).toBe(true);
-    fireEvent.click(button(second, "Deny"));
+    expect(second!.querySelector('[data-action="approve"]')).toBeNull();
+    fireEvent.click(button(second!, "Don't allow"));
     await waitFor(() => expect(callsOf(sdk, "access_resolve")).toHaveLength(2));
     expect(callsOf(sdk, "access_resolve")[1]).toEqual({
       request_id: "acc_2",
       approve: false,
       scope: null,
     });
+  });
+
+  it("gives a large decision to the review, which shows all details and ends with the answer", async () => {
+    const sdk = createTestSdk();
+    let list = [packageItem({ req_id: "chg_1" })];
+    sdk.transport.onInvoke("approval_list_pending", () => list);
+    const onReview = vi.fn();
+    const onDone = vi.fn();
+    const view = renderWithSdk(<ApprovalPanel botId="bot_main" onReview={onReview} />, sdk);
+    announce(sdk, [waiting("package:chg_1", "package", "bot_main", null)]);
+    await waitFor(() => expect(view.container.querySelector(".bs-approval-row")).not.toBeNull());
+    // The summary has the Bot's words, but no answer and no diff.
+    expect(view.container.querySelector('[data-action="approve"]')).toBeNull();
+    expect(view.container.querySelector(".bs-approval-diff")).toBeNull();
+    fireEvent.click(need(view.container, '[data-action="review"]'));
+    const decision = onReview.mock.calls[0]![0] as DecisionRef;
+    expect(decision.key).toBe("package:chg_1");
+    expect(view.container.querySelector(".bs-approval-diff")).toBeNull();
+
+    view.rerender(<DecisionReview subject={decision.subject} decisionKey={decision.key} onDone={onDone} />);
+    await waitFor(() => expect(view.container.querySelector(".bs-approval-diff")).not.toBeNull());
+    list = [];
+    fireEvent.click(button(view.container, "Allow this change (Touch ID)"));
+    await waitFor(() => expect(callsOf(sdk, "approval_resolve")).toHaveLength(1));
+    announce(sdk, []);
+    await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
   });
 
   it("keeps an approved self-update on the panel with the result until the app restarts", async () => {
@@ -279,14 +308,14 @@ describe("<ApprovalPanel>", () => {
     await waitFor(() => expect(view.container.querySelector(".bs-approval-row")).not.toBeNull());
     const row = openRow(view.container);
     expect(row.textContent).toContain("This update changes sensitive areas");
-    fireEvent.click(button(row, "Approve, install and restart"));
+    fireEvent.click(button(row, "Install and restart"));
     await waitFor(() => expect(row.querySelector('[role="status"]')).not.toBeNull());
     expect(need(row, '[role="status"]').textContent).toContain("Bot Swarm restarts now");
     // The request no longer waits, but the card stays with the result.
     announce(sdk, []);
     await act(async () => {});
     expect(view.container.querySelector(".bs-approval-row")).not.toBeNull();
-    expect(button(row, "Approve, install and restart").disabled).toBe(true);
+    expect(button(row, "Install and restart").disabled).toBe(true);
   });
 
   it("shows a browser takeover request, opens Core's takeover window, or cancels it", async () => {
@@ -311,11 +340,11 @@ describe("<ApprovalPanel>", () => {
     expect(row.querySelector(".bs-approval-kind")?.textContent).toBe("Browser takeover");
     expect(need(row, ".bs-approval-quote blockquote").textContent).toBe(pending.reason);
 
-    fireEvent.click(button(row, "Take Control"));
+    fireEvent.click(button(row, "Take over"));
     await waitFor(() => expect(callsOf(sdk, "browser_takeover_open")).toHaveLength(1));
     expect(callsOf(sdk, "browser_takeover_open")[0]).toEqual({ request_id: "bto_1" });
 
-    fireEvent.click(button(row, "Cancel"));
+    fireEvent.click(button(row, "Don't take over"));
     await waitFor(() => expect(callsOf(sdk, "browser_takeover_cancel")).toHaveLength(1));
     expect(callsOf(sdk, "browser_takeover_cancel")[0]).toEqual({ request_id: "bto_1" });
   });

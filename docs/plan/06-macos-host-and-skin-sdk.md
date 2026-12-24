@@ -240,3 +240,24 @@
   6. **Skin** (`skin-classic-dashboard`): starts on the Overview. The right side is closed until the user opens it or starts a Task. ⌘1..⌘9 open the pages of the Bots, ⌘0 "Everyone", ⌘P the files of the open Project.
 - **Not done:** see "Order of work" in the design principles.
 - **Verification:** `npm test` (`CrewSidebar.test.tsx`, `crew-pages.test.tsx`, `projects.test.tsx`, `ChatPane.*.test.tsx`, `skin-classic-dashboard.test.tsx`), `npm run typecheck`.
+
+---
+
+## Task `T6.14`: The crew, step 2: titles, order, search, profiles, decision cards, sides (`bs-storage`, `bs-core`, `bs-desktop`, `packages/skin-sdk`, `skin-classic-dashboard`)
+
+> **Status (2026-12-23): Built.** Steps 2 to 4 of the "Order of work" in [`docs/design-principles.md`](../design-principles.md), as far as that list says. No database migration. The dashboard was also checked in WebKit with mock data (light, dark, 800 px wide); the real app was not clicked through.
+
+- **Depends On:** `T6.13`.
+- **What the Core got:**
+  1. **Titles:** `chat_rename` writes a `chat_title` event into the session. An empty title makes it automatic again. `chat_list` also returns `last_text` (one line, without Markdown marks) and `last_from_user`.
+  2. **Crew settings:** `crew_settings_get`, `crew_set_order` and `crew_set_face` keep one JSON value in the settings table: the order of the Bots, the order of the Projects, and the chosen faces.
+  3. **Search:** `crew_search_messages` reads the newest messages of all topics and of "Everyone" (`bs-storage` `message_search.rs`). There is no index.
+  4. **Profile:** `bot_memory_forget` deletes one memory of a Bot, `bot_grants_list` lists the permissions that apply to it, and `bot_grant_take_back` deletes one of its own.
+- **What the interface got:**
+  1. **Order** (`useReorder`): drag, or ⌥↑ and ⌥↓. `WorldStore.getBots()` and `getProjects()` return the user's order in each skin; `getLeadBot()` returns the coordinator.
+  2. **Search** (`useMessageSearch`): the group "Messages" from two letters on. A result opens its topic at the message and marks it for a moment.
+  3. **Profile** (`<BotProfile>`, `<FacePicker>`): opens on the right side from the face or from "About <Bot>". Name, job and both texts change in place. "Bot details" opens the full editor.
+  4. **Decisions** (`<ApprovalPanel>`, `<DecisionReview>`): the face, the question, the reason, the answers. The narrowest permission is the first button, and the wider ones are under "More choices". Package, settings, pull-request and self-update decisions open in a review with all details.
+  5. **Sides** (`<ResizeHandle>`): the widths and what is open are in `localStorage` (`bs-dash-sides`). A double click on the edge brings the normal width back.
+- **Not done:** see "Order of work" in the design principles.
+- **Verification:** `cargo test -p bs-storage -p bs-core -p bs-desktop` (`tests/crew.rs`, `tests/ipc_contract.rs`), `npm test` (`BotProfile.test.tsx`, `ApprovalPanel.test.tsx`, `CrewSidebar.test.tsx`, `crew-pages.test.tsx`, `skin-classic-dashboard.test.tsx`), `npm run typecheck`.

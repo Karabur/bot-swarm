@@ -11,7 +11,7 @@ import { useDraft } from "../chat/useDraft.js";
 import { botName } from "./parts.js";
 import { startTopic, type TargetSubject, type TopicTarget } from "./start-topic.js";
 import { TargetMenu } from "./TargetMenu.js";
-import { leadBot, type Door, type OpenPlace } from "./topics.js";
+import { type Door, type OpenPlace } from "./topics.js";
 
 /** `@developer check the taxes`: the Bot, and the text without its name. */
 function addressed(world: WorldStore, text: string): { botId: BotId; body: string } | undefined {
@@ -51,7 +51,7 @@ export function StartBox(props: {
   const overview = !botId && projectId === undefined;
   const named = overview ? addressed(world, draft.text) : undefined;
   const target: TopicTarget = {
-    botId: botId ?? named?.botId ?? (choice ? choice.botId : overview ? (leadBot(world)?.id ?? null) : null),
+    botId: botId ?? named?.botId ?? (choice ? choice.botId : overview ? (world.getLeadBot()?.id ?? null) : null),
     projectId: projectId ?? (botId ? (choice?.projectId ?? null) : null),
   };
   const subject: TargetSubject | null = !botId

@@ -11,6 +11,11 @@
   stroke-width: 1.7;
   stroke-linecap: round;
 }
+.bs-face-rim > * {
+  stroke: inherit;
+  stroke-width: 3.6;
+  stroke-linejoin: round;
+}
 .bs-face-everyone {
   display: inline-flex;
   align-items: center;

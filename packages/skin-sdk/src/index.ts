@@ -32,6 +32,7 @@ export {
 export { BotFace, EveryoneFace } from "./ui/BotFace.js";
 export { AnchoredPopover } from "./ui/AnchoredPopover.js";
 export { Markdown, type RenderMention } from "./ui/Markdown.js";
+export { ResizeHandle } from "./ui/ResizeHandle.js";
 export { StatusDot } from "./ui/StatusDot.js";
 export { ICONS, PROVIDER_LOGOS, type IconName, type IconNode } from "./utils/icons.js";
 export {
@@ -51,6 +52,7 @@ export { Overview } from "./components/crew/Overview.js";
 export { TopicPage, type TopicPageProps } from "./components/crew/TopicPage.js";
 export { TopicHeader } from "./components/crew/TopicHeader.js";
 export { StartBox } from "./components/crew/StartBox.js";
+export { BotProfile, type BotProfileProps } from "./components/crew/BotProfile.js";
 export { useCrewTopics } from "./components/crew/useCrewTopics.js";
 export type { CrewPlace, Door, OpenPlace, Topic, TopicSign } from "./components/crew/topics.js";
 export {
@@ -113,7 +115,12 @@ export {
 export { ChatPane, type ChatPaneProps } from "./components/chat/ChatPane.js";
 export { BrowserLiveOverlay } from "./components/browser/BrowserLiveOverlay.js";
 export { botForMention, type OpenBotChat } from "./components/chat/BotMention.js";
-export { ApprovalPanel, type ApprovalPanelProps } from "./components/approvals/ApprovalPanel.js";
+export {
+  ApprovalPanel,
+  DecisionReview,
+  type ApprovalPanelProps,
+  type DecisionRef,
+} from "./components/approvals/ApprovalPanel.js";
 export {
   approvalKey,
   useApprovalPanel,
@@ -126,4 +133,4 @@ export {
   countWaitingApprovals,
   useApprovals,
 } from "./components/approvals/approvals-store.js";
-export type { ChatDelivery, ChatMode } from "./components/chat/conversation.js";
+export type { ChatDelivery, ChatMode, FocusMessage } from "./components/chat/conversation.js";

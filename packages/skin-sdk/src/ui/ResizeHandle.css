@@ -1,0 +1,40 @@
+/* The edge between two places of the window. It shows under the pointer and with the focus. */
+.bs-resize-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 3;
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+.bs-resize-handle[data-side="left"] {
+  right: -4px;
+}
+.bs-resize-handle[data-side="right"] {
+  left: -4px;
+}
+.bs-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 1px;
+  background: transparent;
+  transition: background var(--bs-motion);
+}
+.bs-resize-handle:hover::after {
+  background: var(--bs-border-strong);
+}
+.bs-resize-handle:focus-visible::after {
+  width: 2px;
+  background: var(--bs-focus-border);
+}
+/* While the user drags, the pointer keeps its form, and text is not selected. */
+[data-bs-resizing],
+[data-bs-resizing] * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}

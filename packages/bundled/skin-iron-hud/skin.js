@@ -138,7 +138,7 @@ function IronHud() {
     const task = world.getSessions({ kind: "task" }).at(0) ?? world.getSessions().at(0);
     if (task) drawer.open({ kind: "session_inspector", sessionId: task.id });
   };
-  const chatBotId = world.getBots().at(0)?.id ?? "bot_main";
+  const chatBotId = world.getLeadBot()?.id ?? "bot_main";
   const actions = [
     {
       label: "Chat",

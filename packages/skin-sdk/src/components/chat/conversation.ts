@@ -18,6 +18,14 @@ export function isSessionDivider(message: ChatMessage): boolean {
   return message.sender_kind === "system" && message.sender_id === SESSION_DIVIDER_SENDER_ID;
 }
 
+/**
+ * A message to show in a conversation (a result of the search). Give a new object each time the
+ * user asks for it: the list scrolls one time for each object.
+ */
+export interface FocusMessage {
+  msgId: string;
+}
+
 /** How a message sent while the Bot is working is delivered. */
 export type ChatDelivery = "queue" | "steer";
 

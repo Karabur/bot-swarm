@@ -10,6 +10,7 @@ pub mod error;
 pub mod fs_perms;
 pub mod home_lock;
 pub mod maintenance;
+pub mod message_search;
 pub mod migrate;
 pub mod repos;
 pub mod retention;
@@ -29,6 +30,7 @@ pub use db::StorageDb;
 pub use error::{Result, StorageError};
 pub use home_lock::{HomeLock, HOME_LOCK_FILE};
 pub use maintenance::{run_maintenance_loop, StoragePolicy};
+pub use message_search::{MessageHit, MESSAGE_SEARCH_MAX_ROWS};
 pub use repos::{
     bot_secret_vault_name, normalize_secret_domain, validate_bot_secret_name, VaultSecretRecord,
     VaultSecretsRepo, BOT_SECRET_NAME_PREFIX,
@@ -43,13 +45,13 @@ pub use repos::{
 pub use repos::{
     default_user_deny_seed, normalize_deny_path, AuditLogQuery, AuditLogRecord, AuditRepo,
     BotRecord, BotsRepo, ChangeRequestRecord, ChangeRequestStatus, DefaultDenyEntry, DenyUpsert,
-    DirectChatRecord, DirectChatScope, GroupChatRepo, GroupMessageRecord, NewAuditLog,
+    DirectChatRecord, DirectChatScope, GroupChatRepo, GroupMessageRecord, LastMessage, NewAuditLog,
     NewSessionEvent, PackageReviewRecord, PackageSnapshotRecord, PackagesRepo,
     PeerSyncCursorRecord, PendingChatTurnRecord, PluginKvQuota, PluginKvRecord, ProjectRecord,
     ProjectsRepo, RecentFileRecord, RecentFilesRepo, SandboxDenyRecord, SandboxPolicyRepo,
-    SessionEventRecord, SessionRecord, MAX_RECENT_PER_PROJECT,
-    SessionsRepo, StoredTrustStatus, TimerCursorRecord, WorkflowRunRecord, WorkflowStepRecord,
-    WorkflowsRepo, DENY_ORIGIN_SEED, DENY_ORIGIN_USER, MAX_AUDIT_PAGE_SIZE,
+    SessionEventRecord, SessionRecord, SessionsRepo, StoredTrustStatus, TimerCursorRecord,
+    WorkflowRunRecord, WorkflowStepRecord, WorkflowsRepo, DENY_ORIGIN_SEED, DENY_ORIGIN_USER,
+    MAX_AUDIT_PAGE_SIZE, MAX_RECENT_PER_PROJECT,
 };
 pub use repos::{
     AccessGrantRecord, AccessRepo, AccessRequestRecord, NewAccessGrant, NewAccessRequest,

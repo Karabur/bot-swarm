@@ -12,7 +12,8 @@
 //!   when it is not among the newest [`RetentionPolicy::session_events_keep_tail`] events
 //!   of its session. Never deleted: the `task_seed` event (resume and recovery rebuild a
 //!   task from it) and the newest `harness_session` event per harness (the next turn
-//!   resumes the agent CLI's own session from it). So a chat that is continued after a
+//!   resumes the agent CLI's own session from it), and the newest `chat_title` event (the
+//!   title that the user gave the chat). So a chat that is continued after a
 //!   long pause still has its recent history.
 //! - `group_messages` (default 365 days): an old message is deleted unless it is the
 //!   newest message of its origin node in its channel. The federation sync frontier
@@ -39,6 +40,9 @@ use tracing::{info, warn};
 pub const TASK_SEED_EVENT_ROLE: &str = "task_seed";
 /// Session event role that records the agent CLI's external session id per harness.
 pub const HARNESS_SESSION_EVENT_ROLE: &str = "harness_session";
+/// Session event role that records the title the user gave a chat (`{"title": "…"}`). The
+/// newest one counts; an empty title means the automatic one.
+pub const CHAT_TITLE_EVENT_ROLE: &str = "chat_title";
 
 /// Rows deleted per write job.
 const DELETE_BATCH: i64 = 2_000;
@@ -111,6 +115,9 @@ const SESSION_EVENTS_SQL: &str = "
                 WHERE h.session_id = e.session_id AND h.role = 'harness_session'
                   AND json_extract(h.payload_json, '$.harness')
                       IS json_extract(e.payload_json, '$.harness')))
+          AND NOT (e.role = 'chat_title' AND e.seq = (
+                SELECT MAX(t.seq) FROM session_events t
+                WHERE t.session_id = e.session_id AND t.role = 'chat_title'))
         LIMIT ?3)";
 
 const GROUP_MESSAGES_SQL: &str = "

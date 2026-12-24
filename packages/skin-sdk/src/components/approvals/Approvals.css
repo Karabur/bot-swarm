@@ -13,92 +13,83 @@
 }
 
 /*
- * The approvals of this view. Accent is only on the actions (Approve): the panel itself, the
- * rows and the open row stay neutral (docs/ux-rules.md).
+ * The decisions of this view. Each one is a card: a quiet fill, "needs you" in amber, and the
+ * accent only on the answer that goes on (docs/design-principles.md, sections 9 and 11).
  */
 .bs-approval-panel {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--bs-space-6);
-  max-height: min(55vh, 560px);
+  gap: var(--bs-space-8);
+  max-height: min(60vh, 560px);
   min-width: 0;
   margin: var(--bs-space-6) 0;
-  padding: var(--bs-space-8);
-  border: 1px solid var(--bs-border-strong);
-  border-radius: var(--bs-radius-md);
-  background: var(--bs-surface);
   color: var(--bs-text);
   font-size: var(--bs-font-size-base);
-}
-.bs-approval-panel-head {
-  display: flex;
-  align-items: center;
-  gap: var(--bs-space-6);
-  font-weight: 600;
-}
-.bs-approval-panel-count {
-  min-width: 18px;
-  padding: 0 var(--bs-space-6);
-  border-radius: var(--bs-radius-full);
-  font-size: var(--bs-font-size-sm);
-  line-height: 18px;
-  text-align: center;
-  color: var(--bs-on-warning);
-  background: var(--bs-warning);
 }
 .bs-approval-list {
   display: flex;
   flex-direction: column;
-  gap: var(--bs-space-4);
+  gap: var(--bs-space-8);
   min-height: 0;
   overflow: auto;
 }
 .bs-approval-row {
-  border: 1px solid var(--bs-border);
-  border-radius: var(--bs-radius-sm);
-  background: var(--bs-canvas);
+  flex: none;
+  padding: var(--bs-space-12);
+  border-radius: var(--bs-radius-md);
+  background: var(--bs-surface-elevated);
 }
-.bs-approval-row > summary {
+.bs-approval-head {
   display: flex;
+  align-items: flex-start;
+  gap: var(--bs-space-10);
+}
+.bs-approval-ask {
+  flex: 1;
+  min-width: 0;
+}
+.bs-approval-who {
+  display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: var(--bs-space-8);
-  padding: var(--bs-space-6) var(--bs-space-8);
-  cursor: pointer;
-  list-style: none;
+  justify-content: space-between;
+  gap: 0 var(--bs-space-8);
 }
-.bs-approval-row > summary::-webkit-details-marker {
-  display: none;
-}
-.bs-approval-row > summary:hover {
-  background: var(--bs-fill-subtle);
-}
-.bs-approval-row[open] > summary {
-  background: var(--bs-fill);
+.bs-approval-needs {
+  font-weight: 600;
+  color: var(--bs-warning);
 }
 .bs-approval-kind {
-  flex-shrink: 0;
   font-size: var(--bs-font-size-sm);
-  font-weight: 600;
   color: var(--bs-text-muted);
 }
 .bs-approval-title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: var(--bs-font-size-lg);
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+/* The review on the right side: the details scroll with the page. */
+.bs-decision-review .bs-approval-row {
+  padding: 0;
+  background: transparent;
+}
+.bs-decision-review .bs-approval-diff,
+.bs-decision-review .bs-approval-text {
+  max-height: none;
 }
 .bs-approval-card {
   display: flex;
   flex-direction: column;
   gap: var(--bs-space-8);
-  padding: var(--bs-space-8);
+  padding-top: var(--bs-space-8);
 }
 .bs-approval-meta {
   display: flex;
   flex-wrap: wrap;
   gap: var(--bs-space-4) var(--bs-space-12);
-  margin: 0;
+  margin: var(--bs-space-4) 0 0;
   font-size: var(--bs-font-size-md);
 }
 .bs-approval-meta > div {
@@ -194,7 +185,8 @@
 }
 .bs-approval-more > summary {
   cursor: pointer;
-  font-size: var(--bs-font-size-md);
+  font-size: var(--bs-font-size-sm);
+  color: var(--bs-text-muted);
 }
 .bs-approval-note {
   min-height: 48px;
@@ -220,9 +212,24 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-end;
   gap: var(--bs-space-6);
 }
-.bs-approval-scope {
-  width: auto;
+.bs-approval-link {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--bs-space-4);
+  min-height: 28px;
+  padding: 0 var(--bs-space-8);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  font-family: inherit;
+  font-size: var(--bs-font-size-md);
+  cursor: pointer;
+}
+.bs-approval-link:hover {
+  background: var(--bs-fill);
+  color: var(--bs-text);
 }

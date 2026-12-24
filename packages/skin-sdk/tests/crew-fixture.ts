@@ -7,6 +7,8 @@ export interface ChatRow {
   session_id: string;
   project_id: string | null;
   title: string;
+  last_text?: string | null;
+  last_from_user?: boolean;
   created_at_ms: number;
   updated_at_ms: number;
   finished_at_ms?: number | null;
@@ -26,7 +28,7 @@ export function chat(session_id: string, project_id: string | null, title: strin
 /**
  * Two Projects, three Bots and no running work. Main has two topics in Acme Billing, one in
  * General and a finished one; Writer has one in Beta Launch and one in Acme Billing.
- * `chat_command_run` (`/new`) and `chat_finish` change the lists as the host does.
+ * `chat_command_run` (`/new`), `chat_finish` and `chat_rename` change the lists as the host does.
  */
 export function crewSdk(): TestSdk {
   const sdk = createTestSdk();
@@ -43,6 +45,8 @@ export function crewSdk(): TestSdk {
       chat("sess_doc", "proj_acme", "Billing guide", 30),
     ],
   };
+  Object.assign(chats.bot_main![0]!, { last_text: "The rounding is fixed.", last_from_user: false });
+  Object.assign(chats.bot_main![1]!, { last_text: "Use the new version", last_from_user: true });
   sdk.transport.onInvoke("chat_list", (args) => chats[String(args?.bot_id)] ?? []);
   sdk.transport.onInvoke("chat_history", (args) => ({ session_id: args?.session_id ?? null, messages: [] }));
   sdk.transport.onInvoke("chat_command_run", (args) => {
@@ -54,6 +58,12 @@ export function crewSdk(): TestSdk {
   sdk.transport.onInvoke("chat_finish", (args) => {
     for (const row of Object.values(chats).flat()) {
       if (row.session_id === args?.session_id) row.finished_at_ms = 100;
+    }
+    return null;
+  });
+  sdk.transport.onInvoke("chat_rename", (args) => {
+    for (const row of Object.values(chats).flat()) {
+      if (row.session_id === args?.session_id) row.title = String(args.title) || "Automatic title";
     }
     return null;
   });

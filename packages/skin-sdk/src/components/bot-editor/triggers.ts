@@ -69,6 +69,41 @@ export function triggerFromDraft(draft: TriggerDraft): TriggerSpec {
   }
 }
 
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/** The days of the last field of a cron expression, or `null` when they are not simple. */
+function cronDays(field: string): string | null {
+  if (field === "*") return "Every day";
+  if (field === "1-5") return "Every weekday";
+  if (field === "0,6" || field === "6,0") return "Every weekend";
+  const days = field.split(",").map((day) => (/^[0-7]$/.test(day) ? DAYS[Number(day) % 7] : undefined));
+  if (days.includes(undefined)) return null;
+  const last = days.pop();
+  return `Every ${days.length > 0 ? `${days.join(", ")} and ` : ""}${last}`;
+}
+
+/** A trigger in plain words: "Every weekday at 9:00". */
+export function describeRoutine(trigger: TriggerSpec): string {
+  switch (trigger.kind) {
+    case "timer": {
+      if (!trigger.cron) {
+        const minutes = Math.round((trigger.interval_sec ?? 0) / 60);
+        if (minutes < 1) return `Every ${trigger.interval_sec ?? 0} seconds`;
+        if (minutes % 60 !== 0) return minutes === 1 ? "Every minute" : `Every ${minutes} minutes`;
+        return minutes === 60 ? "Every hour" : `Every ${minutes / 60} hours`;
+      }
+      const [minute = "", hour = "", day, month, weekday = ""] = trigger.cron.trim().split(/\s+/);
+      const days = day === "*" && month === "*" ? cronDays(weekday) : null;
+      if (!days || !/^\d+$/.test(minute) || !/^\d+$/.test(hour)) return `On the schedule ${trigger.cron}`;
+      return `${days} at ${hour}:${minute.padStart(2, "0")}`;
+    }
+    case "environment":
+      return `When this happens: ${trigger.event.replaceAll(/[._]/g, " ")}`;
+    case "integration":
+      return `When ${trigger.connector} sends: ${trigger.event.replaceAll(/[._]/g, " ")}`;
+  }
+}
+
 /** One line of text for a trigger in the list. */
 export function summarizeTrigger(trigger: TriggerSpec): string {
   switch (trigger.kind) {

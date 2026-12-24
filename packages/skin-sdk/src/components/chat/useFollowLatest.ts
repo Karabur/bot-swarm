@@ -7,6 +7,8 @@ export interface FollowLatest {
   ref: RefObject<HTMLDivElement | null>;
   onScroll: () => void;
   follow: () => void;
+  /** Stops at the message `msgId`. `false`: the list does not have it. */
+  showMessage: (msgId: string) => boolean;
 }
 
 /**
@@ -40,5 +42,16 @@ export function useFollowLatest(conversationKey: string, contentSignal: string):
     if (list) list.scrollTop = list.scrollHeight;
   };
 
-  return { ref, onScroll, follow };
+  const showMessage = (msgId: string): boolean => {
+    const list = ref.current;
+    const message = list?.querySelector(`[data-msg-id="${CSS.escape(msgId)}"]`);
+    if (!list || !message) return false;
+    following.current = false;
+    // A message higher than the list shows its start.
+    const fits = message.getBoundingClientRect().height < list.clientHeight;
+    message.scrollIntoView({ block: fits ? "center" : "start" });
+    return true;
+  };
+
+  return { ref, onScroll, follow, showMessage };
 }

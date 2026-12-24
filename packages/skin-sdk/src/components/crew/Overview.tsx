@@ -6,7 +6,6 @@ import { formatRecentTime } from "../files/files-utils.js";
 import { CrewRow, Face, SignText, Where, botName } from "./parts.js";
 import { StartBox } from "./StartBox.js";
 import {
-  leadBot,
   openWork,
   placeOfTopic,
   type OpenPlace,
@@ -45,7 +44,7 @@ export function Overview(props: {
   const work = openWork(world, topics, approvals);
   const latest = work.quiet.slice(0, LATEST);
   const workingCount = work.working.length + work.otherWorking.length;
-  const lead = leadBot(world);
+  const lead = world.getLeadBot();
 
   const topicRow = (topic: Topic): ReactNode => (
     <CrewRow

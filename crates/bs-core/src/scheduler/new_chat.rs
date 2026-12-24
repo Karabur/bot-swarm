@@ -22,7 +22,9 @@
 //! once cannot both create a chat.
 //!
 //! A chat's title is its first user message, shortened to one line ([`direct_chat_title`]);
-//! [`NEW_CHAT_TITLE`] until there is one.
+//! [`NEW_CHAT_TITLE`] until there is one. The user can give it another title
+//! ([`SessionScheduler::rename_direct_chat`]). A list also shows the start of the last message
+//! ([`message_preview`]).
 //!
 //! Chats that an older build ended with `/new` (one chat per Bot) carry a `chat_session_ended`
 //! event. It is ignored now: they are listed and can be reopened like any other chat.
@@ -33,7 +35,8 @@ use super::{
 };
 use crate::error::{CoreError, Result};
 use bs_proto::{ActivityKind, BotId, ProjectId, SessionId, SessionKind};
-use bs_storage::{DirectChatScope, NewSessionEvent, SessionRecord, StorageDb};
+use bs_storage::retention::CHAT_TITLE_EVENT_ROLE;
+use bs_storage::{DirectChatRecord, DirectChatScope, NewSessionEvent, SessionRecord, StorageDb};
 use std::sync::Arc;
 
 /// Session event role of the first event of a session that an older build's `/new` started.
@@ -45,6 +48,12 @@ pub const NEW_CHAT_TITLE: &str = "New chat";
 
 /// Most characters of a chat title made from the first user message (an ellipsis follows).
 pub const CHAT_TITLE_MAX_CHARS: usize = 60;
+
+/// Most characters of a title that the user gives a chat.
+pub const USER_TITLE_MAX_CHARS: usize = 120;
+
+/// Most characters of [`message_preview`] (an ellipsis follows).
+const PREVIEW_MAX_CHARS: usize = 160;
 
 /// Roles of the events that make a chat session non-blank: something was said in it, or an
 /// agent conversation exists for it.
@@ -71,8 +80,13 @@ pub struct DirectChatSummary {
     pub session_id: SessionId,
     /// The Project the chat belongs to; `None` for a chat outside any Project.
     pub project_id: Option<ProjectId>,
-    /// The first user message, shortened to one line; [`NEW_CHAT_TITLE`] until there is one.
+    /// The title the user gave it, else the first user message, shortened to one line;
+    /// [`NEW_CHAT_TITLE`] until there is one.
     pub title: String,
+    /// The start of the last message, in one line of plain text.
+    pub last_text: Option<String>,
+    /// `true` when the user wrote the last message.
+    pub last_from_user: bool,
     pub created_at_ms: i64,
     /// Last activity (a turn started or ended, the chat was finished or resumed).
     pub updated_at_ms: i64,
@@ -92,12 +106,62 @@ pub fn direct_chat_title(first_user_text: Option<&str>) -> String {
     let Some(line) = line else {
         return NEW_CHAT_TITLE.to_owned();
     };
+    shorten(&line, CHAT_TITLE_MAX_CHARS)
+}
+
+/// `line` cut at `max` characters, with an ellipsis when something is cut.
+fn shorten(line: &str, max: usize) -> String {
     let mut chars = line.chars();
-    let head: String = chars.by_ref().take(CHAT_TITLE_MAX_CHARS).collect();
+    let head: String = chars.by_ref().take(max).collect();
     if chars.next().is_some() {
         format!("{}…", head.trim_end())
     } else {
         head
+    }
+}
+
+/// The start of a message as one line of plain text for a list: without Markdown marks and
+/// code blocks. `None` when nothing is left.
+pub fn message_preview(text: &str) -> Option<String> {
+    let mut in_code = false;
+    let mut words: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        let line = line.trim_start_matches(['#', '>']).trim_start();
+        let line = ["- ", "* ", "+ "]
+            .iter()
+            .find_map(|mark| line.strip_prefix(mark))
+            .unwrap_or(line);
+        words.extend(
+            line.replace("**", "")
+                .replace('`', "")
+                .split_whitespace()
+                .map(str::to_owned),
+        );
+    }
+    (!words.is_empty()).then(|| shorten(&words.join(" "), PREVIEW_MAX_CHARS))
+}
+
+fn summary_of(chat: DirectChatRecord) -> DirectChatSummary {
+    let last = chat.last_message;
+    DirectChatSummary {
+        title: chat
+            .user_title
+            .unwrap_or_else(|| direct_chat_title(chat.first_user_text.as_deref())),
+        last_from_user: last.as_ref().is_some_and(|m| m.role == "user"),
+        last_text: last.and_then(|m| message_preview(&m.text)),
+        session_id: chat.record.session_id,
+        project_id: chat.record.project_id,
+        created_at_ms: chat.record.created_at_ms,
+        updated_at_ms: chat.record.updated_at_ms,
+        finished_at_ms: chat.finished_at_ms,
     }
 }
 
@@ -112,14 +176,7 @@ pub(super) async fn list_direct_chats(
         .list_direct_chats(scope, bot_id)
         .await?
         .into_iter()
-        .map(|chat| DirectChatSummary {
-            title: direct_chat_title(chat.first_user_text.as_deref()),
-            session_id: chat.record.session_id,
-            project_id: chat.record.project_id,
-            created_at_ms: chat.record.created_at_ms,
-            updated_at_ms: chat.record.updated_at_ms,
-            finished_at_ms: chat.finished_at_ms,
-        })
+        .map(summary_of)
         .collect())
 }
 
@@ -252,9 +309,11 @@ impl SessionScheduler {
             .list_direct_chats(DirectChatScope::Project(project_id.as_ref()), &bot_id)
             .await?
         {
-            // A chat with a user message is not blank; skip the other queries.
+            // A chat with a user message is not blank; skip the other queries. A chat that the
+            // user gave a title is not blank either: it is about something.
             if chat.finished_at_ms.is_none()
                 && chat.first_user_text.is_none()
+                && chat.user_title.is_none()
                 && chat_is_blank(&self.db, &chat.record).await?
             {
                 return Ok(NewDirectChat {
@@ -290,6 +349,30 @@ impl SessionScheduler {
     /// used chat of its Bot.
     pub async fn resume_direct_chat(&self, session_id: &SessionId) -> Result<()> {
         self.set_direct_chat_finished(session_id, false).await
+    }
+
+    /// Gives the direct chat `session_id` the title `title`, in one line of at most
+    /// [`USER_TITLE_MAX_CHARS`] characters. An empty title brings the automatic one back. The
+    /// chat does not move in the list: its last activity stays as it is.
+    pub async fn rename_direct_chat(&self, session_id: &SessionId, title: &str) -> Result<()> {
+        let record = self.db.sessions().get_session(session_id).await?;
+        if !record.is_some_and(|r| r.kind == SessionKind::Chat && r.channel_key.is_none()) {
+            return Err(CoreError::InvalidOperation(format!(
+                "session `{session_id}` is not a direct chat"
+            )));
+        }
+        let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.db
+            .sessions()
+            .append_session_event(&NewSessionEvent {
+                session_id: session_id.clone(),
+                seq: None,
+                role: CHAT_TITLE_EVENT_ROLE.to_owned(),
+                payload: serde_json::json!({ "title": shorten(&line, USER_TITLE_MAX_CHARS) }),
+                created_at_ms: now_ms_i64(),
+            })
+            .await?;
+        Ok(())
     }
 
     async fn set_direct_chat_finished(&self, session_id: &SessionId, finished: bool) -> Result<()> {
@@ -364,5 +447,19 @@ mod tests {
         assert!(title.ends_with('…'), "{title}");
         assert_eq!(title.chars().count(), CHAT_TITLE_MAX_CHARS);
         assert_eq!(direct_chat_title(Some(&"é".repeat(70))).chars().count(), 61);
+    }
+
+    #[test]
+    fn a_preview_is_one_line_of_plain_text() {
+        assert_eq!(message_preview(" \n```\nlet x = 1;\n```\n"), None);
+        assert_eq!(
+            message_preview(
+                "## Done\n\n- **Rounding** is fixed in `tax.rs`\n```\ncode\n```\nMerge it?"
+            )
+            .as_deref(),
+            Some("Done Rounding is fixed in tax.rs Merge it?")
+        );
+        let long = message_preview(&"word ".repeat(100)).unwrap_or_default();
+        assert!(long.ends_with('…'), "{long}");
     }
 }

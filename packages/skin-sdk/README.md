@@ -141,6 +141,8 @@ export function MySkin() {
 2. **Open a panel in the drawer with `useDrawer().open(request)`.** The request is data: `{ kind: "bot_chat", botId }`, `{ kind: "session_inspector", sessionId }`. `DrawerRequest` in `src/drawer/drawer-request.ts` lists each kind.
 3. **Keep the skin state in the root component** and pass it down as props. For the crew this is one `CrewPlace` (the Overview, a page, a topic, Everyone or Files) and the topics of `useCrewTopics()`. `ClassicDashboard.tsx` is the example.
    Show a Project with `<ProjectMark>` (its icon, else two letters) and a Bot with `<BotFace>`: never draw your own.
+   `useWorld().getBots()` and `getProjects()` are already in the user's order: do not sort them.
+   Beside the chat, show `<BotProfile>` for `onAboutBot`, and `<DecisionReview>` for `onReviewDecision`. `<ResizeHandle>` is the edge of a side.
 4. **Follow the component rules above** for the skin's own code: keep a small skin flat rather than splitting single-use sub-components and hooks into separate files.
 5. **Run `npm run build:skins` after each change** and commit `skin.js`. A test fails when a committed `skin.js` is stale.
 6. **Test the root component** in `packages/skin-sdk/tests/skin-<name>.test.tsx` with `renderWithSdk()`.
