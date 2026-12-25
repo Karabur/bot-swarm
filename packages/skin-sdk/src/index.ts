@@ -51,7 +51,7 @@ export { CrewSidebar, type CrewSidebarProps } from "./components/crew/CrewSideba
 export { Overview } from "./components/crew/Overview.js";
 export { TopicPage, type TopicPageProps } from "./components/crew/TopicPage.js";
 export { TopicHeader } from "./components/crew/TopicHeader.js";
-export { StartBox } from "./components/crew/StartBox.js";
+export { StartBox, type StartBoxProps } from "./components/crew/StartBox.js";
 export { BotProfile, type BotProfileProps } from "./components/crew/BotProfile.js";
 export { useCrewTopics } from "./components/crew/useCrewTopics.js";
 export type { CrewPlace, Door, OpenPlace, Topic, TopicSign } from "./components/crew/topics.js";

@@ -404,8 +404,7 @@ body {
 }
 
 /* Align pending decisions with the message box, including in a wide window. */
-.bs-chat-shell > .bs-approval-panel,
-.bs-crew-page > .bs-approval-panel {
+.bs-chat-shell > .bs-approval-panel {
   width: calc(100% - 2 * var(--bs-space-24));
   max-width: var(--bs-content-width);
   margin-inline: auto;

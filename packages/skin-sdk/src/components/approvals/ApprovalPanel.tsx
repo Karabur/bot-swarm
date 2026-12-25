@@ -150,9 +150,7 @@ function entryTitle(entry: ApprovalEntry): string {
     case "browser_takeover":
       return "Can you take over the browser?";
     case "mcp_request":
-      return entry.item.kind === "create"
-        ? `Add MCP server "${entry.item.server_name}" (${entry.item.scope})`
-        : `Authorize MCP server "${entry.item.server_name}"`;
+      return mcpRequestTitle(entry.item);
     case "package":
       return `Change ${entry.item.target_package_id}?`;
     case "workflow":
@@ -161,6 +159,24 @@ function entryTitle(entry: ApprovalEntry): string {
       return `Publish a pull request to ${entry.item.request.upstream_owner}/${entry.item.request.upstream_repo}?`;
     case "config":
       return `Use the ${entry.item.previously_trusted ? "changed" : "new"} settings of ${entry.item.name}?`;
+  }
+}
+
+function mcpRequestTitle(item: McpRequestView): string {
+  const payload = item.payload ?? {};
+  switch (item.kind) {
+    case "create":
+      return `Add MCP server "${item.server_name}" (${item.scope})`;
+    case "update":
+      return `Update MCP server "${item.server_name}" (${item.scope})`;
+    case "set_enabled":
+      return `${payload.enabled === true ? "Enable" : "Disable"} MCP server "${item.server_name}"`;
+    case "delete":
+      return `Delete MCP server "${item.server_name}" (${item.scope})`;
+    case "revoke_auth":
+      return `Revoke credentials for MCP server "${item.server_name}"`;
+    default:
+      return `Authorize MCP server "${item.server_name}"`;
   }
 }
 
@@ -965,6 +981,10 @@ function asStringArray(val: unknown): string[] {
   return Array.isArray(val) ? val.filter((v): v is string => typeof v === "string") : [];
 }
 
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === "object" && !Array.isArray(val) ? (val as Record<string, unknown>) : null;
+}
+
 function McpRequestCard(props: CardProps<McpRequestView>) {
   const item = props.item;
   const client = useSkinClient();
@@ -972,16 +992,20 @@ function McpRequestCard(props: CardProps<McpRequestView>) {
   const [secretValue, setSecretValue] = useState("");
   const [envValues, setEnvValues] = useState<Record<string, string>>({});
   const [note, setNote] = useState("");
+  const [oauthOpening, setOauthOpening] = useState(false);
+  const [oauthWaiting, setOauthWaiting] = useState(false);
+  const [oauthError, setOauthError] = useState<string | null>(null);
 
   const payload = item.payload ?? {};
-  const isCreate = item.kind === "create";
-  const authKind = asString(payload.auth_kind) || "none";
+  const isAuthorize = item.kind === "authorize";
+  const proposed = asRecord(payload.proposed);
+  const authKind = asString(payload.auth_kind) || asString(proposed?.auth_kind) || "none";
   const oauthAvailable = payload.oauth_available === true || authKind === "oauth2";
   const secretEnvKeys = asStringArray(payload.secret_env_keys);
-  const transportObj =
-    payload.transport && typeof payload.transport === "object"
-      ? (payload.transport as Record<string, unknown>)
-      : null;
+  const changes = asStringArray(payload.changes);
+  const transportObj = asRecord(payload.transport) ?? asRecord(proposed?.transport);
+  const targetBotId = asString(payload.bot_id) || asString(proposed?.bot_id);
+  const targetProjectId = asString(payload.project_id) || asString(proposed?.project_id);
 
   let targetSummary = "";
   if (transportObj) {
@@ -995,11 +1019,12 @@ function McpRequestCard(props: CardProps<McpRequestView>) {
   }
 
   const needsTokenInput =
-    !isCreate &&
+    isAuthorize &&
     (authKind === "bearer_token" || authKind === "api_key") &&
     secretEnvKeys.length === 0;
 
   const buildAuth = (): SetMcpAuthInput | null => {
+    if (!isAuthorize) return null;
     if (secretEnvKeys.length > 0) {
       const cleaned: Record<string, string> = {};
       for (const k of secretEnvKeys) {
@@ -1026,28 +1051,88 @@ function McpRequestCard(props: CardProps<McpRequestView>) {
       });
     });
 
-  const startOAuth = () =>
-    decision.run(async () => {
+  // Start OAuth without holding the card on the panel, so it disappears automatically
+  // as soon as Core receives the browser callback and resolves the request.
+  const startOAuth = async () => {
+    setOauthOpening(true);
+    setOauthError(null);
+    try {
       await client.mcp_request_start_oauth({ request_id: item.request_id });
-      return {
-        text: "Opened your browser for OAuth sign-in. This request completes automatically once you authorize.",
-        failed: false,
-      };
-    });
+      setOauthWaiting(true);
+    } catch (err) {
+      setOauthError(String(err));
+    } finally {
+      setOauthOpening(false);
+    }
+  };
+
+  const requestLabel = (() => {
+    switch (item.kind) {
+      case "create":
+        return "Create MCP server";
+      case "update":
+        return "Update MCP server";
+      case "set_enabled":
+        return payload.enabled === true ? "Enable MCP server" : "Disable MCP server";
+      case "delete":
+        return "Delete MCP server";
+      case "revoke_auth":
+        return "Revoke MCP credentials";
+      default:
+        return "Authorize MCP server";
+    }
+  })();
+
+  const approveLabel = (() => {
+    switch (item.kind) {
+      case "create":
+        return "Approve & Create";
+      case "update":
+        return "Approve & Update";
+      case "set_enabled":
+        return payload.enabled === true ? "Approve & Enable" : "Approve & Disable";
+      case "delete":
+        return "Approve & Delete";
+      case "revoke_auth":
+        return "Approve & Revoke";
+      default:
+        return "Authorize";
+    }
+  })();
+
+  const scopeTarget = (() => {
+    if (item.scope === "bot" && targetBotId) return `bot (${targetBotId})`;
+    if (item.scope === "project" && targetProjectId) return `project (${targetProjectId})`;
+    return item.scope;
+  })();
 
   const fields: Array<[string, string]> = [
-    ["Request", isCreate ? "Create MCP server" : "Authorize MCP server"],
+    ["Request", requestLabel],
     ["Server", item.server_name],
-    ["Scope", item.scope],
-    ["Auth", authKind.replaceAll("_", " ")],
+    ["Scope", scopeTarget],
     ["Asked by", item.bot_id ? `Bot ${item.bot_id}` : `Session ${item.session_id}`],
   ];
+  if (item.kind === "create" || item.kind === "update" || item.kind === "authorize" || item.kind === "revoke_auth") {
+    fields.push(["Auth", authKind.replaceAll("_", " ")]);
+  }
   if (item.project_id) fields.push(["Project", item.project_id]);
 
   return (
     <div className="bs-approval-card">
       <Meta fields={fields} />
       {targetSummary ? <div className="bs-approval-sub bs-approval-path">{targetSummary}</div> : null}
+      {changes.length > 0 ? (
+        <ul className="bs-approval-sub">
+          {changes.map((line, i) => (
+            <li key={i}>{line}</li>
+          ))}
+        </ul>
+      ) : null}
+      {item.kind === "delete" ? (
+        <div className="bs-approval-box" data-tone="risk">
+          Removes this MCP server and deletes any credentials stored for it in Bot Swarm&apos;s vault.
+        </div>
+      ) : null}
       {item.reason ? (
         <BotWords
           label="The Bot's reason. Bot Swarm did not check it."
@@ -1067,7 +1152,7 @@ function McpRequestCard(props: CardProps<McpRequestView>) {
           />
         </label>
       ) : null}
-      {!isCreate && secretEnvKeys.length > 0
+      {isAuthorize && secretEnvKeys.length > 0
         ? secretEnvKeys.map((key) => (
             <label key={key} className="bs-approval-sub">
               {key} (stored encrypted in Vault)
@@ -1085,25 +1170,27 @@ function McpRequestCard(props: CardProps<McpRequestView>) {
           ))
         : null}
       <Note value={note} onChange={setNote} placeholder="Optional note for the Bot" />
+      {oauthError != null && (
+        <div className="bs-approval-error" role="alert">
+          Error: {oauthError}
+        </div>
+      )}
+      {oauthWaiting && (
+        <div className="bs-approval-status" role="status">
+          Opened your browser for OAuth sign-in. This request completes automatically once you authorize.
+        </div>
+      )}
       {decision.status}
       <Actions>
-        <button
-          type="button"
-          className="bs-btn"
-          disabled={decision.busy}
-          onClick={() => resolve(false)}
-        >
-          Deny
-        </button>
-        {!isCreate && oauthAvailable ? (
+        {isAuthorize && oauthAvailable ? (
           <button
             type="button"
             className="bs-btn bs-btn-primary"
             data-action="approve"
-            disabled={decision.busy}
-            onClick={startOAuth}
+            disabled={decision.busy || oauthOpening}
+            onClick={() => void startOAuth()}
           >
-            Authorize in Browser
+            {oauthWaiting ? "Open Browser Again" : "Authorize in Browser"}
           </button>
         ) : (
           <button
@@ -1113,9 +1200,18 @@ function McpRequestCard(props: CardProps<McpRequestView>) {
             disabled={decision.busy}
             onClick={() => resolve(true)}
           >
-            {isCreate ? "Approve & Create" : "Authorize"}
+            {approveLabel}
           </button>
         )}
+        <button
+          type="button"
+          className="bs-btn"
+          data-action="reject"
+          disabled={decision.busy || oauthOpening}
+          onClick={() => resolve(false)}
+        >
+          Deny
+        </button>
       </Actions>
     </div>
   );

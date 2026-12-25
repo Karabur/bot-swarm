@@ -3,19 +3,29 @@ import { fireEvent, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { Overview } from "../src/components/crew/Overview.js";
+import { StartBox } from "../src/components/crew/StartBox.js";
 import { targetOptions } from "../src/components/crew/start-topic.js";
 import { TopicHeader } from "../src/components/crew/TopicHeader.js";
 import { TopicPage } from "../src/components/crew/TopicPage.js";
 import type { CrewPlace, OpenPlace } from "../src/components/crew/topics.js";
 import { useCrewTopics } from "../src/components/crew/useCrewTopics.js";
 import type { ProjectSaveResult } from "../src/ipc.js";
+import type { BotId, BotModelOptions, ModelProvider, ReasoningEffort } from "../src/types.js";
 import { announceWaiting, crewSdk } from "./crew-fixture.js";
 import { callsOf, createTestSdk, hostResult, need, renderWithSdk, type TestSdk } from "./harness.js";
 
 type Page = Extract<CrewPlace, { kind: "page" }>;
 
-function PageOf({ place, onOpen }: { place: Page; onOpen: OpenPlace }): ReactNode {
-  return <TopicPage place={place} topics={useCrewTopics()} onOpen={onOpen} />;
+function PageOf({
+  place,
+  onOpen,
+  onAboutBot,
+}: {
+  place: Page;
+  onOpen: OpenPlace;
+  onAboutBot?: (botId: BotId) => void;
+}): ReactNode {
+  return <TopicPage place={place} topics={useCrewTopics()} onOpen={onOpen} onAboutBot={onAboutBot} />;
 }
 function OverviewOf({ onOpen, draft }: { onOpen: OpenPlace; draft?: string }): ReactNode {
   return <Overview topics={useCrewTopics()} onOpen={onOpen} draft={draft} />;
@@ -30,6 +40,59 @@ function write(root: ParentNode, text: string): void {
   fireEvent.keyDown(box(root), { key: "Enter" });
 }
 
+const MODEL_PROVIDERS: ModelProvider[] = [
+  {
+    id: "claude",
+    label: "Claude",
+    installed: true,
+    custom_models: true,
+    models: [
+      { id: "claude-fable-5-2", label: "Claude Fable 5.2", efforts: ["low", "medium", "high"] },
+      { id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: ["low", "medium", "high"] },
+    ],
+  },
+  {
+    id: "agy",
+    label: "Antigravity",
+    installed: true,
+    custom_models: true,
+    models: [{ id: "gemini-4-carbon", label: "Gemini 4 Carbon", efforts: ["low", "high"] }],
+  },
+];
+
+function stubModels(
+  sdk: TestSdk,
+  initial: Record<string, { provider: string; model: string | null; effort: ReasoningEffort | null }>,
+): void {
+  const byBot = new Map(Object.entries(initial).map(([k, v]) => [k, { ...v }]));
+  const view = (botId: string, projectId: string | null): BotModelOptions | undefined => {
+    const state = byBot.get(botId);
+    if (!state) return undefined;
+    return {
+      bot_id: botId,
+      project_id: projectId,
+      provider: state.provider,
+      model: state.model,
+      effort: state.effort,
+      pending_config_trust: false,
+      pending_reason: null,
+      providers: MODEL_PROVIDERS,
+    };
+  };
+  sdk.transport.onInvoke("bot_model_options", (args) =>
+    view(String(args?.bot_id ?? ""), (args?.project_id as string | null) ?? null),
+  );
+  sdk.transport.onInvoke("bot_set_model", (args) => {
+    const botId = String(args?.bot_id ?? "");
+    byBot.set(botId, {
+      provider: String(args?.provider ?? "claude"),
+      model: (args?.model as string | null) ?? null,
+      effort: (args?.effort as ReasoningEffort | null) ?? null,
+    });
+    return view(botId, (args?.project_id as string | null) ?? null);
+  });
+}
+
 async function renderPage(sdk: TestSdk, place: Page) {
   const onOpen = vi.fn();
   const view = renderWithSdk(<PageOf place={place} onOpen={onOpen} />, sdk);
@@ -38,8 +101,16 @@ async function renderPage(sdk: TestSdk, place: Page) {
 }
 
 describe("<TopicPage>", () => {
-  it("lists the topics of a Bot by Project, with the finished ones at the end", async () => {
+  it("collapses current and finished topics, and lists them when opened", async () => {
     const page = await renderPage(crewSdk(), { kind: "page", door: "bot", botId: "bot_main" });
+    const current = need<HTMLDetailsElement>(page.container, '[data-topic-section="current-chats"]');
+    const finished = need<HTMLDetailsElement>(page.container, '[data-topic-section="finished-work"]');
+    expect(current.open).toBe(false);
+    expect(finished.open).toBe(false);
+    fireEvent.click(need(current, "summary"));
+    fireEvent.click(need(finished, "summary"));
+    expect(current.open).toBe(true);
+    expect(finished.open).toBe(true);
     expect(listed(page.container)).toEqual(["sess_tax", "sess_sdk", "sess_free", "sess_old"]);
     // Each row has the last sentence.
     expect(need(page.container, '[data-topic="sess_tax"] .bs-crew-sub').textContent).toBe("The rounding is fixed.");
@@ -61,8 +132,40 @@ describe("<TopicPage>", () => {
     });
   });
 
+  it("opens Bot info from its title and chooses a Project for a new topic", async () => {
+    const sdk = crewSdk();
+    const onOpen = vi.fn();
+    const onAboutBot = vi.fn();
+    const view = renderWithSdk(
+      <PageOf
+        place={{ kind: "page", door: "bot", botId: "bot_main" }}
+        onOpen={onOpen}
+        onAboutBot={onAboutBot}
+      />,
+      sdk,
+    );
+    await waitFor(() => expect(listed(view.container).length).toBeGreaterThan(0));
+
+    const title = need<HTMLButtonElement>(view.container, '[data-about-bot="bot_main"]');
+    expect(title.textContent).toBe("Main");
+    expect(view.container.querySelector(".bs-crew-action[data-about-bot]")).toBeNull();
+    fireEvent.click(title);
+    expect(onAboutBot).toHaveBeenCalledWith("bot_main");
+
+    fireEvent.click(need(view.container, '[data-action="new-topic"]'));
+    const menu = view.getByRole("dialog", { name: "Choose a Project" });
+    fireEvent.click(need(menu, '[data-target-project="proj_acme"]'));
+    expect(onOpen).toHaveBeenLastCalledWith({
+      kind: "page",
+      door: "bot",
+      botId: "bot_main",
+      projectId: "proj_acme",
+    });
+  });
+
   it("lists the topics of a Project by person, with Everyone first", async () => {
     const page = await renderPage(crewSdk(), { kind: "page", door: "project", projectId: "proj_acme" });
+    fireEvent.click(need(page.container, '[data-topic-section="current-chats"] summary'));
     expect(listed(page.container)).toEqual(["sess_tax", "sess_sdk", "sess_doc", "sess_old"]);
     page.click('[data-action="open-everyone"]');
     expect(page.onOpen).toHaveBeenLastCalledWith({ kind: "everyone", projectId: "proj_acme" });
@@ -146,17 +249,72 @@ describe("<TopicPage>", () => {
     expect(page.queryByRole("dialog")).toBeNull();
   });
 
-  it("asks what a topic with a Bot is about: General at first", async () => {
+  it("shows only the Project name in the selector, starting with General", async () => {
     const page = await renderPage(crewSdk(), { kind: "page", door: "bot", botId: "bot_writer" });
     const target = need(page.container, '[data-action="choose-target"]');
-    expect(target.textContent).toBe("About: General");
+    expect(target.textContent).toBe("General");
     fireEvent.click(target);
     const menu = page.getByRole("dialog", { name: "What is it about?" });
     const search = need(menu, '[data-field="target-search"]');
     expect(document.activeElement).toBe(search);
     fireEvent.keyDown(search, { key: "ArrowDown" });
     fireEvent.keyDown(search, { key: "Enter" });
-    expect(target.textContent).toBe("About: Beta Launch");
+    expect(target.textContent).toBe("Beta Launch");
+  });
+
+  it("lets the user select provider and model before starting a new topic", async () => {
+    const sdk = crewSdk();
+    stubModels(sdk, {
+      bot_main: { provider: "claude", model: "claude-fable-5-2", effort: "high" },
+    });
+    const page = await renderPage(sdk, {
+      kind: "page",
+      door: "bot",
+      botId: "bot_main",
+      projectId: "proj_acme",
+    });
+
+    const indicator = await waitFor(() =>
+      need<HTMLButtonElement>(page.container, '[data-action="open-model-menu"]'),
+    );
+    expect(indicator.textContent).toContain("Fable 5.2");
+
+    fireEvent.click(indicator);
+    const menu = need(page.container, '[data-testid="model-menu"]');
+    fireEvent.click(need(menu, '[data-model-provider="agy"]'));
+    fireEvent.click(need(menu, '[data-model-id="gemini-4-carbon"]'));
+    await waitFor(() => expect(indicator.textContent).toContain("Gemini 4 Carbon"));
+
+    expect(callsOf(sdk, "bot_set_model")).toEqual([
+      {
+        bot_id: "bot_main",
+        project_id: "proj_acme",
+        provider: "agy",
+        model: "gemini-4-carbon",
+        effort: "high",
+      },
+    ]);
+
+    write(page.container, "Investigate billing");
+    await waitFor(() => expect(page.onOpen).toHaveBeenCalledTimes(1));
+  });
+
+  it("shows model selection on a Project page only after choosing a Bot instead of Everyone", async () => {
+    const sdk = crewSdk();
+    stubModels(sdk, {
+      bot_main: { provider: "claude", model: "claude-fable-5-2", effort: null },
+    });
+    const page = await renderPage(sdk, { kind: "page", door: "project", projectId: "proj_acme" });
+    expect(page.container.querySelector('[data-action="open-model-menu"]')).toBeNull();
+
+    fireEvent.click(need(page.container, '[data-action="choose-target"]'));
+    const targetMenu = page.getByRole("dialog", { name: "Whom do you want to ask?" });
+    fireEvent.click(need(targetMenu, '[data-target-bot="bot_main"]'));
+
+    const indicator = await waitFor(() =>
+      need<HTMLButtonElement>(page.container, '[data-action="open-model-menu"]'),
+    );
+    expect(indicator.textContent).toContain("Fable 5.2");
   });
 });
 
@@ -225,6 +383,59 @@ describe("<Overview>", () => {
   it("puts the question of the search in the box", async () => {
     const view = renderWithSdk(<OverviewOf onOpen={() => {}} draft="find a film" />, crewSdk());
     await waitFor(() => expect(box(view.container).value).toBe("find a film"));
+  });
+
+  it("shows and switches the model selector as the target Bot changes", async () => {
+    const sdk = crewSdk();
+    stubModels(sdk, {
+      bot_main: { provider: "claude", model: "claude-fable-5-2", effort: null },
+      bot_writer: { provider: "agy", model: "gemini-4-carbon", effort: "low" },
+    });
+    const view = renderWithSdk(<OverviewOf onOpen={() => {}} />, sdk);
+
+    const indicator = await waitFor(() =>
+      need<HTMLButtonElement>(view.container, '[data-action="open-model-menu"]'),
+    );
+    expect(indicator.textContent).toContain("Fable 5.2");
+
+    fireEvent.change(box(view.container), { target: { value: "@writer draft notes" } });
+    await waitFor(() =>
+      expect(need(view.container, '[data-action="open-model-menu"]').textContent).toContain("Gemini 4 Carbon"),
+    );
+
+    fireEvent.click(need(view.container, '[data-action="open-model-menu"]'));
+    const menu = need(view.container, '[data-testid="model-menu"]');
+    fireEvent.click(need(menu, '[data-model-provider="claude"]'));
+    fireEvent.click(need(menu, '[data-model-id="claude-opus-5-5"]'));
+    await waitFor(() =>
+      expect(need(view.container, '[data-action="open-model-menu"]').textContent).toContain("Opus 5.5"),
+    );
+    expect(callsOf(sdk, "bot_set_model")[0]).toMatchObject({
+      bot_id: "bot_writer",
+      project_id: null,
+      provider: "claude",
+      model: "claude-opus-5-5",
+    });
+  });
+});
+
+describe("<StartBox> standalone", () => {
+  it("opens the model menu without a containerRef", async () => {
+    const sdk = crewSdk();
+    stubModels(sdk, {
+      bot_main: { provider: "claude", model: "claude-fable-5-2", effort: null },
+    });
+    const view = renderWithSdk(
+      <StartBox botId="bot_main" projectId="proj_acme" door="bot" onOpen={() => {}} />,
+      sdk,
+    );
+    const indicator = await waitFor(() =>
+      need<HTMLButtonElement>(view.container, '[data-action="open-model-menu"]'),
+    );
+    fireEvent.click(indicator);
+    const menu = need(document.body, '[data-testid="model-menu"]');
+    fireEvent.click(need(menu, '[data-model-id="claude-opus-5-5"]'));
+    await waitFor(() => expect(indicator.textContent).toContain("Opus 5.5"));
   });
 });
 

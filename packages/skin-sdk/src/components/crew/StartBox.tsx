@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type { BotId, ProjectId } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
@@ -7,6 +7,7 @@ import { errorMessage } from "../../utils/errors.js";
 import type { WorldStore } from "../../world-store.js";
 import { outgoingImage, revokeObjectUrl } from "../chat/attachments.js";
 import { botSlug, Composer } from "../chat/Composer.js";
+import { ModelPicker } from "../chat/ModelPicker.js";
 import { useDraft } from "../chat/useDraft.js";
 import { botName } from "./parts.js";
 import { startTopic, type TargetSubject, type TopicTarget } from "./start-topic.js";
@@ -20,13 +21,7 @@ function addressed(world: WorldStore, text: string): { botId: BotId; body: strin
   return bot && match ? { botId: bot.id, body: text.slice(match[0].length).trim() } : undefined;
 }
 
-/**
- * The message box of a page and of the Overview. It always starts a new topic, and opens it.
- * What the page does not say, the user chooses beside the box: on the page of a Bot "About"
- * (General at first), on the page of a Project "To" (Everyone at first), on the Overview "To"
- * (Crewmate at first, or `@name` at the start of the text).
- */
-export function StartBox(props: {
+export interface StartBoxProps {
   /** The Bot of the page. */
   botId?: BotId;
   /** The Project of the page; `null`: General. */
@@ -35,7 +30,17 @@ export function StartBox(props: {
   onOpen: OpenPlace;
   /** Text to put in the box. Change `id` for each text. */
   insert?: { id: number; text: string } | null;
-}): ReactNode {
+  /** The page that holds the box. When given, the model popover is placed against it. */
+  containerRef?: RefObject<HTMLDivElement | null>;
+}
+
+/**
+ * The message box of a page and of the Overview. It always starts a new topic, and opens it.
+ * What the page does not say, the user chooses beside the box: on the page of a Bot the Project
+ * name (General at first), on the page of a Project "To" (Everyone at first), on the Overview "To"
+ * (Crewmate at first, or `@name` at the start of the text).
+ */
+export function StartBox(props: StartBoxProps): ReactNode {
   const { botId, projectId } = props;
   const world = useWorld();
   const client = useSkinClient();
@@ -103,7 +108,7 @@ export function StartBox(props: {
             >
               <span className="bs-cut">
                 {"botId" in subject
-                  ? `About: ${projectName(world, target.projectId)}`
+                  ? projectName(world, target.projectId)
                   : `To: ${botName(world, target.botId)}`}
               </span>
               <Icon name="chevron-down" />
@@ -124,6 +129,13 @@ export function StartBox(props: {
         imageError={draft.imageError}
         error={error}
         pendingInsert={props.insert}
+        modelPicker={
+          <ModelPicker
+            botId={target.botId ?? undefined}
+            projectId={target.projectId ?? undefined}
+            containerRef={props.containerRef}
+          />
+        }
       />
       {menuOpen && subject && (
         <TargetMenu

@@ -221,6 +221,33 @@ export function groupTopics(world: WorldStore, topics: Topic[], door: Door): Top
   return Array.from(groups.values()).sort((a, b) => rank(a) - rank(b));
 }
 
+/**
+ * Every Bot of `projectId` in the user's order, with its open topics in that Project. A Bot
+ * that has no open topic here still has a group (with an empty list), and a detached Bot with
+ * an open topic here stays visible until its topics finish.
+ */
+export function projectBotGroups(
+  world: WorldStore,
+  projectId: ProjectId,
+  topics: Topic[],
+): TopicGroup[] {
+  const byBot = new Map<BotId, TopicGroup>();
+  for (const bot of world.getBots(projectId)) {
+    byBot.set(bot.id, { botId: bot.id, projectId, topics: [] });
+  }
+  for (const topic of topics) {
+    const group = byBot.get(topic.botId);
+    if (group) group.topics.push(topic);
+    else byBot.set(topic.botId, { botId: topic.botId, projectId, topics: [topic] });
+  }
+  const order = world.getBots().map((b) => b.id);
+  const rank = (group: TopicGroup): number => {
+    const index = order.indexOf(group.botId);
+    return index < 0 ? order.length : index;
+  };
+  return Array.from(byBot.values()).sort((a, b) => rank(a) - rank(b));
+}
+
 /** The one sign for a list of topics: "needs you" wins. */
 export function bestSign(topics: Topic[]): TopicSign {
   if (topics.some((t) => t.sign === "needs")) return "needs";

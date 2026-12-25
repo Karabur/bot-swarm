@@ -11,7 +11,8 @@ use crate::pairing::PairedPeersStore;
 use crate::transport::{PeerConnection, PeerRpcMessage};
 #[cfg(feature = "server")]
 use bs_core::{
-    parse_mentions, project_from_channel_id, slug_from_bot_id, GroupChatParticipant, NodeClock,
+    is_broadcast_mention, parse_mentions, project_from_channel_id, slug_from_bot_id,
+    GroupChatParticipant, NodeClock,
 };
 use bs_proto::{BotId, HlcTimestamp, NodeId, ProjectId};
 #[cfg(feature = "server")]
@@ -1132,7 +1133,7 @@ impl CausalSyncEngine {
         let mut seen = HashSet::new();
 
         for mention in &mentions {
-            if mention.eq_ignore_ascii_case("all") {
+            if is_broadcast_mention(mention) {
                 for p in &scoped {
                     if exclude_sender.is_some_and(|s| s == p.bot_id.as_str()) {
                         continue;
@@ -1738,16 +1739,18 @@ mod tests {
             }));
         let mut ping = wire("ping", &b.id, 1_000);
         ping.mentions = vec!["bot_scout".to_owned()];
+        let mut broadcast = wire("broadcast", &b.id, 1_050);
+        broadcast.body = "@everyone check in".to_owned();
         let plain = wire("plain", &b.id, 1_100);
         let mut elsewhere = wire("elsewhere", &b.id, 1_200);
         elsewhere.channel_id = "global:random".to_owned();
-        let page = vec![plain.clone(), elsewhere, ping];
+        let page = vec![plain.clone(), elsewhere, ping, broadcast];
 
         let first = a
             .sync
             .ingest_remote_messages(&b.id, CHANNEL, &page, 10_000)
             .await?;
-        assert_eq!((first.received_count, first.inserted_count), (3, 2));
+        assert_eq!((first.received_count, first.inserted_count), (4, 3));
         assert_eq!(first.woken_bots, vec![BotId::new("bot_scout")]);
         assert_eq!(first.new_cursor_hlc, Some(plain.hlc.clone()));
 
@@ -1766,9 +1769,9 @@ mod tests {
         assert!(second.woken_bots.is_empty());
         assert_eq!(
             woken.lock().map(|l| l.clone()).unwrap_or_default(),
-            vec!["ping"]
+            vec!["ping", "broadcast"]
         );
-        assert_eq!(msg_ids(&a).await?, vec!["ping", "plain"]);
+        assert_eq!(msg_ids(&a).await?, vec!["ping", "broadcast", "plain"]);
         assert!(a
             .db
             .group_chat()

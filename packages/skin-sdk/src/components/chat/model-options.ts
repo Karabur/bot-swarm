@@ -26,7 +26,7 @@ export function effortName(effort: ReasoningEffort): string {
   return EFFORT_NAMES[effort] ?? effort;
 }
 
-/** What the user chose in the popover. `null` means the provider's own default. */
+/** What the user chose in the popover. */
 export interface ModelPick {
   provider: string;
   model: string | null;
@@ -44,15 +44,47 @@ function findModel(
   return id ? provider?.models.find((m) => m.id === id) : undefined;
 }
 
+/** The concrete default model id of `provider`, if it lists any. */
+export function defaultModelFor(provider: ModelProvider | undefined): string | null {
+  return provider?.models[0]?.id ?? null;
+}
+
+/** The Bot's concrete model id: its configured model, or its provider's first listed model. */
+export function resolvedModel(options: BotModelOptions): string | null {
+  return options.model ?? defaultModelFor(findProvider(options, options.provider));
+}
+
 /** The reasoning levels the user can pick for `model` of `provider`. */
 export function effortsFor(provider: ModelProvider, model: string | null): ReasoningEffort[] {
   if (provider.id.startsWith("api:")) return [];
   const listed = findModel(provider, model);
-  // The provider's default model, or a model the user typed: every level, the CLI decides.
+  // A model the user typed: every level, the CLI decides.
   return listed ? listed.efforts : ALL_EFFORTS;
 }
 
-/** The texts of the indicator: `Fable 5.2` + `High`, or `Claude default` + nothing. */
+/** The default reasoning level for `model` of `provider`, or `null` when it has no levels. */
+export function defaultEffortFor(
+  provider: ModelProvider | undefined,
+  model: string | null,
+): ReasoningEffort | null {
+  const levels = provider ? effortsFor(provider, model) : [];
+  if (levels.length === 0) return null;
+  return levels.includes("medium") ? "medium" : (levels[0] ?? null);
+}
+
+/** The active reasoning level for `options`: the Bot's valid level, or the model's default level. */
+export function resolvedEffort(
+  options: BotModelOptions,
+  provider: ModelProvider | undefined,
+  model: string | null,
+): ReasoningEffort | null {
+  const levels = provider ? effortsFor(provider, model) : [];
+  if (levels.length === 0) return null;
+  if (options.effort && levels.includes(options.effort)) return options.effort;
+  return defaultEffortFor(provider, model);
+}
+
+/** The texts of the indicator: `Fable 5.2` + `High`, or `Opus 5.5` + `Med`. */
 export function modelIndicatorParts(options: BotModelOptions): {
   providerId: string;
   model: string;
@@ -61,20 +93,22 @@ export function modelIndicatorParts(options: BotModelOptions): {
 } {
   const provider = findProvider(options, options.provider);
   const providerLabel = provider?.label ?? options.provider;
-  const listed = findModel(provider, options.model);
+  const modelId = resolvedModel(options);
+  const listed = findModel(provider, modelId);
   let model: string;
-  if (!options.model) {
-    model = `${providerLabel} default`;
+  if (!modelId) {
+    model = providerLabel;
   } else if (listed) {
     // "Claude Fable 5.2" on the Claude provider reads "Fable 5.2".
     const prefix = `${providerLabel} `;
     model = listed.label.startsWith(prefix) ? listed.label.slice(prefix.length) : listed.label;
   } else {
-    model = options.model;
+    model = modelId;
   }
-  const effort = options.effort ? effortLabel(options.effort) : null;
-  const full = options.model ? (listed?.label ?? options.model) : `${providerLabel} default`;
-  const effortText = options.effort ? `, effort ${effortName(options.effort).toLowerCase()}` : "";
+  const activeEffort = resolvedEffort(options, provider, modelId);
+  const effort = activeEffort ? effortLabel(activeEffort) : null;
+  const full = modelId ? (listed?.label ?? modelId) : providerLabel;
+  const effortText = activeEffort ? `, effort ${effortName(activeEffort).toLowerCase()}` : "";
   return {
     providerId: options.provider,
     model,
@@ -85,13 +119,10 @@ export function modelIndicatorParts(options: BotModelOptions): {
 
 /** One row of the model list. */
 export interface ModelRow {
-  /** `null`: the provider's own default model. */
-  model: string | null;
+  model: string;
   label: string;
   /** The Bot runs this model now. */
   checked: boolean;
-  /** The row of the provider default. */
-  muted?: boolean;
   /** The row that takes the model name the user typed in the search. */
   custom?: boolean;
 }
@@ -99,12 +130,13 @@ export interface ModelRow {
 /** The index in `provider.models` of the model the Bot runs, or 0. */
 export function currentModelIndex(options: BotModelOptions, provider: ModelProvider): number {
   if (options.provider !== provider.id) return 0;
-  return Math.max(0, provider.models.findIndex((m) => m.id === options.model));
+  const active = resolvedModel(options);
+  return Math.max(0, provider.models.findIndex((m) => m.id === active));
 }
 
 /**
  * The rows of the model list of `provider`, for the search text `query`: the models that
- * match, then the typed name as a model of its own, or the provider default.
+ * match, then the typed name as a model of its own.
  */
 export function modelRows(
   options: BotModelOptions,
@@ -113,7 +145,7 @@ export function modelRows(
 ): ModelRow[] {
   // The Bot's model is checked when the open tab is the Bot's provider; else nothing is
   // chosen there.
-  const current = options.provider === provider.id ? (options.model ?? null) : undefined;
+  const current = options.provider === provider.id ? resolvedModel(options) : undefined;
   const typed = query.trim();
   const needle = typed.toLowerCase();
   const rows: ModelRow[] = provider.models
@@ -127,15 +159,9 @@ export function modelRows(
     if (provider.custom_models && !known) {
       rows.push({ model: typed, label: `Use “${typed}”`, checked: false, custom: true });
     }
-  } else {
-    if (!provider.id.startsWith("api:")) {
-      const label = `${provider.label} default`;
-      rows.push({ model: null, label, checked: current === null, muted: true });
-    }
-    if (current && !findModel(provider, current)) {
-      // The Bot runs a model the user typed earlier: show it, checked.
-      rows.push({ model: current, label: current, checked: true });
-    }
+  } else if (current && !findModel(provider, current)) {
+    // The Bot runs a model the user typed earlier: show it, checked.
+    rows.push({ model: current, label: current, checked: true });
   }
   return rows;
 }

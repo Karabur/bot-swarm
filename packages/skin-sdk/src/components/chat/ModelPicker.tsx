@@ -19,8 +19,8 @@ export interface ModelPickerProps {
   /** The Bot whose model shows. Without a Bot (a group chat) nothing shows. */
   botId?: BotId;
   projectId?: ProjectId;
-  /** The chat pane. The model popover goes into it and is placed against it. */
-  containerRef: RefObject<HTMLDivElement | null>;
+  /** The pane that holds the composer. When given, the popover goes into it and is placed against it. */
+  containerRef?: RefObject<HTMLDivElement | null>;
 }
 
 interface MenuPlace {
@@ -36,6 +36,16 @@ function placeAbove(pane: HTMLElement, indicator: HTMLElement, menu: HTMLElement
   return {
     right: Math.max(8, Math.round(right)),
     bottom: Math.max(8, Math.round(paneBox.bottom - anchor.top + 6)),
+  };
+}
+
+function placeAboveViewport(indicator: HTMLElement, menu: HTMLElement): MenuPlace {
+  const anchor = indicator.getBoundingClientRect();
+  const room = window.innerWidth - menu.offsetWidth - 8;
+  const right = Math.min(window.innerWidth - anchor.right, room);
+  return {
+    right: Math.max(8, Math.round(right)),
+    bottom: Math.max(8, Math.round(window.innerHeight - anchor.top + 6)),
   };
 }
 
@@ -96,7 +106,7 @@ function ModelIndicator({
   onPick,
 }: {
   options: BotModelOptions;
-  containerRef: RefObject<HTMLDivElement | null>;
+  containerRef?: RefObject<HTMLDivElement | null>;
   onOpen: () => void;
   onPick: (choice: ModelPick) => Promise<BotModelOptions | null>;
 }): ReactNode {
@@ -127,23 +137,31 @@ function ModelIndicator({
 
   useLayoutEffect(() => {
     if (!open) return;
-    const container = containerRef.current;
+    const container = containerRef?.current ?? null;
     const button = buttonRef.current;
     const menu = menuRef.current;
-    if (!container || !button || !menu) return;
+    if (!button || !menu) return;
     const update = (): void => {
-      const next = placeAbove(container, button, menu);
+      const next = container ? placeAbove(container, button, menu) : placeAboveViewport(button, menu);
       setPlace((prev) => (prev?.right === next.right && prev.bottom === next.bottom ? prev : next));
     };
     update();
-    if (typeof ResizeObserver === "undefined") return;
+    if (!container) window.addEventListener("resize", update);
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        if (!container) window.removeEventListener("resize", update);
+      };
+    }
     const observer = new ResizeObserver(update);
-    observer.observe(container);
+    if (container) observer.observe(container);
     observer.observe(button);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (!container) window.removeEventListener("resize", update);
+    };
   }, [open, containerRef, options]);
 
-  const container = containerRef.current;
+  const container = containerRef?.current ?? null;
   return (
     <>
       <button
@@ -162,10 +180,15 @@ function ModelIndicator({
         {parts.effort && <span className="bs-model-indicator-effort">{parts.effort}</span>}
       </button>
       {open &&
-        container &&
         createPortal(
-          <ModelMenu ref={menuRef} options={options} onPick={onPick} style={place} />,
-          container,
+          <ModelMenu
+            ref={menuRef}
+            options={options}
+            onPick={onPick}
+            className={container ? undefined : "bs-root bs-model-menu-fixed"}
+            style={place}
+          />,
+          container ?? document.body,
         )}
     </>
   );

@@ -47,10 +47,10 @@ pub use context::{
 };
 pub use error::{CoreError, Result};
 pub use group_chat::{
-    canonical_channel_id, global_channel_id, group_session_channel_key, parse_mentions,
-    project_channel_id, project_from_channel_id, project_workspace_channel_id, slug_from_bot_id,
-    wake_prompt, GroupChatParticipant, GroupChatPauseBanner, GroupChatPost, GroupChatRouteOutcome,
-    GroupChatRouter, PostOptions, SenderKind, DEFAULT_MAX_AUTONOMOUS_TURNS,
+    canonical_channel_id, global_channel_id, group_session_channel_key, is_broadcast_mention,
+    parse_mentions, project_channel_id, project_from_channel_id, project_workspace_channel_id,
+    slug_from_bot_id, wake_prompt, GroupChatParticipant, GroupChatPauseBanner, GroupChatPost,
+    GroupChatRouteOutcome, GroupChatRouter, PostOptions, SenderKind, DEFAULT_MAX_AUTONOMOUS_TURNS,
     LEGACY_PROJECT_CHANNEL_ALIASES, MAIN_BOT_ID, NO_REPLY_SENTINEL, PROJECT_WORKSPACE_TOPIC,
     WAKE_CONTEXT_MESSAGES,
 };

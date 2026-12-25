@@ -65,14 +65,17 @@ pub use repos::{
     HOLD_REASON_UNVERIFIED_ORIGIN,
 };
 pub use repos::{
-    new_mcp_request_id, new_mcp_server_id, validate_mcp_auth_kind, validate_mcp_server_name,
-    McpAuthMetadata, McpServerRecord, McpServerRequestRecord, McpServerScope, McpServersRepo,
-    McpTransportConfig, MCP_AUTH_API_KEY, MCP_AUTH_BEARER_TOKEN, MCP_AUTH_HEADERS, MCP_AUTH_NONE,
-    MCP_AUTH_OAUTH2, MCP_AUTH_STATUS_AUTHORIZED, MCP_AUTH_STATUS_ERROR, MCP_AUTH_STATUS_EXPIRED,
+    is_reserved_swarm_mcp_name, new_mcp_request_id, new_mcp_server_id, validate_mcp_auth_kind,
+    validate_mcp_server_name, validate_mcp_transport_not_swarm_own, McpAuthMetadata,
+    McpServerRecord, McpServerRequestRecord, McpServerScope, McpServersRepo, McpTransportConfig,
+    MCP_AUTH_API_KEY, MCP_AUTH_BEARER_TOKEN, MCP_AUTH_HEADERS, MCP_AUTH_NONE, MCP_AUTH_OAUTH2,
+    MCP_AUTH_STATUS_AUTHORIZED, MCP_AUTH_STATUS_ERROR, MCP_AUTH_STATUS_EXPIRED,
     MCP_AUTH_STATUS_NOT_REQUIRED, MCP_AUTH_STATUS_PENDING, MCP_AUTH_STATUS_UNAUTHORIZED,
-    MCP_REQ_KIND_AUTHORIZE, MCP_REQ_KIND_CREATE, MCP_REQ_STATUS_APPROVED, MCP_REQ_STATUS_DENIED,
+    MCP_REQ_KIND_AUTHORIZE, MCP_REQ_KIND_CREATE, MCP_REQ_KIND_DELETE, MCP_REQ_KIND_REVOKE_AUTH,
+    MCP_REQ_KIND_SET_ENABLED, MCP_REQ_KIND_UPDATE, MCP_REQ_STATUS_APPROVED, MCP_REQ_STATUS_DENIED,
     MCP_REQ_STATUS_EXPIRED, MCP_REQ_STATUS_PENDING, MCP_SCOPE_BOT, MCP_SCOPE_GLOBAL,
-    MCP_SCOPE_PROJECT, MCP_TRANSPORT_HTTP, MCP_TRANSPORT_STDIO,
+    MCP_SCOPE_PROJECT, MCP_TRANSPORT_HTTP, MCP_TRANSPORT_STDIO, RESERVED_SWARM_MCP_NAMES,
+    SWARM_OWN_MCP_RESTRICTED_MSG,
 };
 pub use repos::{
     NewTokenUsage, TokenUsageQuery, TokenUsageRecord, TokenUsageRepo, TokenUsageTotal,

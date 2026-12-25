@@ -86,6 +86,7 @@ describe("skin-classic-dashboard", () => {
 
     view.click('.dash-stage [data-action="open-project-page"]');
     expect(view.isSelected('[data-project-id="proj_beta"]')).toBe(true);
+    view.click('.dash-stage [data-topic-section="current-chats"] summary');
     view.click('.dash-stage [data-topic="sess_post"]');
     // The same topic, now from the Project: only its row there is selected.
     expect(view.isSelected('[data-project-group="proj_beta"] [data-chat-session-id="sess_post"]')).toBe(true);
@@ -113,6 +114,24 @@ describe("skin-classic-dashboard", () => {
     // The user stays in the topic; its Bot is selected now.
     expect(view.isSelected('[data-bot-id="bot_main"]')).toBe(true);
     await waitFor(() => expect(view.container.textContent).toContain("This topic is finished."));
+  });
+
+  it("asks a Bot in a Project directly from the Project sidebar without opening the Project page first", async () => {
+    const view = mountDashboard(crewSdk());
+    await waitFor(() => expect(view.container.querySelector('[data-chat-session-id="sess_tax"]')).not.toBeNull());
+    view.click('[data-toggle-list="project:proj_acme"]');
+    view.click('[data-project-group="proj_acme"] [data-project-bot="bot_reviewer"]');
+    expect(view.isSelected('[data-project-group="proj_acme"] [data-project-bot="bot_reviewer"]')).toBe(true);
+    const input = need<HTMLTextAreaElement>(view.container, '[data-field="chat-input"]');
+    expect(input.placeholder).toBe("Start a new topic with Reviewer about Acme Billing…");
+    fireEvent.change(input, { target: { value: "Audit the billing changes" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(view.isSelected('[data-project-group="proj_acme"] [data-chat-session-id="sess_new"]')).toBe(true),
+    );
+    expect(callsOf(view.sdk, "chat_send_message")).toEqual([
+      { bot_id: "bot_reviewer", project_id: "proj_acme", session_id: "sess_new", body: "Audit the billing changes" },
+    ]);
   });
 
   it("opens Bots with ⌘1..⌘9 and Everyone with ⌘0", () => {

@@ -114,8 +114,8 @@ Developer                    ⌄
 - Each row on a page shows the title, the last sentence, and the state or the time.
 - **The box on a page always starts a new topic. The box in a topic always continues it.** The user
   never has to think about which one it is: the text in the box says it.
-- On the page of a Bot, the box has "About: General ⌄". On the page of a Project, "To: Everyone ⌄". On
-  the page of both, there is nothing to choose.
+- On the page of a Bot, the box has "General ⌄" (or the selected Project name). On the page of a Project,
+  "To: Everyone ⌄". On the page of both, there is nothing to choose.
 - The app names the topic from the first message. A click on the title changes it.
 - In a topic, the Bot, the Project and "3 topics here" are links to the three pages, so the user can
   always go one step wider.

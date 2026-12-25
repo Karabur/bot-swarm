@@ -301,9 +301,14 @@ pub fn activity_kind_for_tool(
         | "group_chat.list_channels" => ActivityKind::Chatting,
 
         // The agent waits for the user's answer in the trusted approval panel.
-        "access.request" | "access.status" | "mcp.create_server" | "mcp.authorize" => {
-            ActivityKind::WaitingHuman
-        }
+        "access.request"
+        | "access.status"
+        | "mcp.create_server"
+        | "mcp.update_server"
+        | "mcp.set_enabled"
+        | "mcp.delete_server"
+        | "mcp.authorize"
+        | "mcp.revoke_auth" => ActivityKind::WaitingHuman,
 
         "session.spawn_task" | "session.steer" | "session.cancel" | "subagent.spawn"
         | "subagent.cancel" | "workflow.run" | "Task" | "invoke_subagent" | "browser_subagent" => {

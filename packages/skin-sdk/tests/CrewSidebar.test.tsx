@@ -25,6 +25,8 @@ async function renderSide(sdk: TestSdk, props: { place?: CrewPlace; onOpen?: Ope
     row: (selector: string) => view.container.querySelector(selector),
     /** The topics under a Bot or a Project, from the top. */
     topics: (group: string) => all(`${group} [data-chat-session-id]`, "data-chat-session-id"),
+    /** The Bots listed under a Project, from the top. */
+    projectBots: (group: string) => all(`${group} [data-project-bot]`, "data-project-bot"),
     selected: () => all('[data-selected="true"]', "title"),
   };
 }
@@ -47,19 +49,37 @@ describe("<CrewSidebar>", () => {
     expect(need(side.container, '[data-bot-id="bot_reviewer"]').textContent).toContain("Free");
   });
 
-  it("opens the list of a Project with its toggle, with Everyone first and a face on each topic", async () => {
+  it("opens a Project with Everyone, all Bots in the Project, and their topics underneath", async () => {
     const sdk = crewSdk();
     const onOpen = vi.fn();
     const side = await renderSide(sdk, { onOpen });
     expect(side.topics(ACME)).toEqual([]);
+    expect(side.projectBots(ACME)).toEqual([]);
     expect(need(side.container, `${ACME} .bs-crew-count`).textContent).toBe("3");
     side.click('[data-toggle-list="project:proj_acme"]');
+    // Reviewer has no open topic in Acme Billing yet, and still shows up under it.
+    expect(side.projectBots(ACME)).toEqual(["bot_main", "bot_reviewer", "bot_writer"]);
     expect(side.topics(ACME)).toEqual(["sess_tax", "sess_sdk", "sess_doc"]);
-    expect(side.row(`${ACME} [data-chat-session-id="sess_doc"] .bs-face`)).not.toBeNull();
+    expect(side.row(`${ACME} [data-project-bot="bot_reviewer"] .bs-face`)).not.toBeNull();
+    expect(side.row('[data-toggle-group="project:proj_acme/bot_reviewer"]')).toBeNull();
     expect(onOpen).not.toHaveBeenCalled();
 
     side.click(`${ACME} [data-action="open-everyone"]`);
     expect(onOpen).toHaveBeenLastCalledWith({ kind: "everyone", projectId: "proj_acme" });
+    side.click(`${ACME} [data-project-bot="bot_reviewer"]`);
+    expect(onOpen).toHaveBeenLastCalledWith({
+      kind: "page",
+      door: "project",
+      botId: "bot_reviewer",
+      projectId: "proj_acme",
+    });
+    side.click(`${ACME} [data-project-bot="bot_main"]`);
+    expect(onOpen).toHaveBeenLastCalledWith({
+      kind: "page",
+      door: "project",
+      botId: "bot_main",
+      projectId: "proj_acme",
+    });
     side.click(`${ACME} [data-chat-session-id="sess_doc"]`);
     expect(onOpen).toHaveBeenLastCalledWith({
       kind: "topic",
@@ -68,6 +88,44 @@ describe("<CrewSidebar>", () => {
       projectId: "proj_acme",
       sessionId: "sess_doc",
     });
+  });
+
+  it("folds a Bot's topics under a Project, selects the Bot row, and unfolds when a topic opens", async () => {
+    const sdk = crewSdk();
+    const onOpen = vi.fn();
+    const side = await renderSide(sdk, { onOpen });
+    side.click('[data-toggle-list="project:proj_acme"]');
+    side.click('[data-toggle-group="project:proj_acme/bot_main"]');
+    expect(side.topics(ACME)).toEqual(["sess_doc"]);
+    const botRow = need(side.container, `${ACME} [data-project-bot="bot_main"]`);
+    expect(botRow.textContent).toBe("Main2");
+
+    // Clicking the Bot row opens its page in the Project and does not unfold its topics.
+    fireEvent.click(botRow);
+    expect(onOpen).toHaveBeenLastCalledWith({
+      kind: "page",
+      door: "project",
+      botId: "bot_main",
+      projectId: "proj_acme",
+    });
+    side.rerender(<Side place={{ kind: "page", door: "project", botId: "bot_main", projectId: "proj_acme" }} onOpen={onOpen} />);
+    expect(side.topics(ACME)).toEqual(["sess_doc"]);
+    expect(side.selected()).toEqual(["Main: 2 topics"]);
+
+    // Opening one of its topics via the Project door unfolds it and selects the topic.
+    const topic = { kind: "topic", door: "project", botId: "bot_main", projectId: "proj_acme", sessionId: "sess_tax" } as const;
+    side.rerender(<Side place={topic} onOpen={onOpen} />);
+    expect(side.topics(ACME)).toEqual(["sess_tax", "sess_sdk", "sess_doc"]);
+    expect(side.selected()).toEqual(["Fix the tax rounding · Main"]);
+
+    // Folding again keeps the Bot row selected while the topic stays open.
+    side.click('[data-toggle-group="project:proj_acme/bot_main"]');
+    expect(side.topics(ACME)).toEqual(["sess_doc"]);
+    expect(side.selected()).toEqual(["Main: 2 topics"]);
+
+    // Selecting a Bot with no open topics highlights its row under the Project.
+    side.rerender(<Side place={{ kind: "page", door: "project", botId: "bot_reviewer", projectId: "proj_acme" }} onOpen={onOpen} />);
+    expect(side.selected()).toEqual(["Reviewer"]);
   });
 
   it("makes the topics of one Project one line that opens the Bot in the Project, and remembers it", async () => {
@@ -124,6 +182,9 @@ describe("<CrewSidebar>", () => {
     expect(side.row('[data-chat-session-id="sess_tax"] [data-sign="needs"]')).not.toBeNull();
     expect(side.row('[data-chat-session-id="sess_sdk"] [data-sign]')).toBeNull();
     expect(side.row(`${ACME} [data-sign="needs"]`)).not.toBeNull();
+    // Expanding the Project marks the 0-topic Bot whose approval is waiting there.
+    side.click('[data-toggle-list="project:proj_acme"]');
+    expect(side.row(`${ACME} [data-project-bot="bot_reviewer"] [data-sign="needs"]`)).not.toBeNull();
   });
 
   it("finishes a topic from its row", async () => {

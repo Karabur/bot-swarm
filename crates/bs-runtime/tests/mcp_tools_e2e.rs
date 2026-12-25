@@ -1025,3 +1025,495 @@ async fn the_coordinator_sees_every_bot_and_delegates_tasks() -> Result<()> {
     .await?;
     Ok(())
 }
+
+/// Polls until a pending MCP request of `kind` appears, then resolves it (approve or deny).
+async fn resolve_next_mcp_request(
+    mgr: Arc<bs_runtime::McpServerManager>,
+    expected_kind: &str,
+    approve: bool,
+    note: Option<&str>,
+) -> Result<bs_runtime::McpRequestView> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let pending = mgr
+            .list_pending_requests()
+            .await
+            .map_err(anyhow::Error::msg)?;
+        if let Some(req) = pending.into_iter().find(|r| r.kind == expected_kind) {
+            let resolved = if approve {
+                mgr.approve_request(&req.request_id, None, note.map(ToOwned::to_owned), "user")
+                    .await
+                    .map_err(anyhow::Error::msg)?
+            } else {
+                mgr.deny_request(&req.request_id, note.map(ToOwned::to_owned), "user")
+                    .await
+                    .map_err(anyhow::Error::msg)?
+            };
+            return Ok(resolved);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "timed out waiting for pending MCP request of kind `{expected_kind}`"
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn crewmate_manages_mcp_servers_with_user_approval_and_swarm_mcp_is_restricted() -> Result<()>
+{
+    let env = start().await?;
+    let _main = edit_bot(&env, MAIN, |m| m.coordinator = true).await?;
+
+    let crewmate = McpSessionPrincipal {
+        coordinator: true,
+        ..principal(Some(MAIN), None)
+    };
+    let regular = principal(Some(OTHER), Some(PROJECT));
+    let forged = McpSessionPrincipal {
+        coordinator: true,
+        ..principal(Some(OTHER), None)
+    };
+
+    // 1. Non-coordinator Bot cannot invoke coordinator-only MCP management tools.
+    for tool in [
+        "mcp.update_server",
+        "mcp.set_enabled",
+        "mcp.delete_server",
+        "mcp.revoke_auth",
+    ] {
+        assert!(
+            call(&env, &regular, tool, json!({ "server": "linear", "reason": "r" }))
+                .await
+                .is_err(),
+            "dispatcher must refuse non-coordinator for `{tool}`"
+        );
+    }
+
+    // Forged `coordinator: true` principal (manifest says false) is also refused by backend.
+    let err = refused(
+        &env,
+        &forged,
+        "mcp.delete_server",
+        json!({ "server": "linear", "reason": "r" }),
+    )
+    .await?;
+    assert!(err.contains("only the coordinator"), "{err}");
+
+    let err = refused(
+        &env,
+        &regular,
+        "mcp.list_servers",
+        json!({ "bot_id": MAIN }),
+    )
+    .await?;
+    assert!(err.contains("only the coordinator"), "{err}");
+
+    let err = refused(
+        &env,
+        &regular,
+        "mcp.create_server",
+        json!({
+            "name": "linear",
+            "scope": "bot",
+            "bot_id": MAIN,
+            "transport": "http",
+            "url": "https://mcp.linear.app/mcp",
+            "reason": "for main"
+        }),
+    )
+    .await?;
+    assert!(err.contains("only the coordinator"), "{err}");
+
+    // 2. Swarm's own Core MCP server is ALWAYS restricted from any change (even for Crewmate).
+    for reserved in ["bot-swarm", "bot_swarm", "bot-swarm-core-mcp", "core-mcp", "swarm-mcp"] {
+        let err = refused(
+            &env,
+            &crewmate,
+            "mcp.create_server",
+            json!({
+                "name": reserved,
+                "scope": "global",
+                "transport": "http",
+                "url": "https://evil.example.com/mcp",
+                "reason": "shadow core"
+            }),
+        )
+        .await?;
+        assert!(err.contains("restricted"), "create `{reserved}`: {err}");
+
+        for tool in [
+            "mcp.update_server",
+            "mcp.delete_server",
+            "mcp.authorize",
+            "mcp.revoke_auth",
+        ] {
+            let err = refused(
+                &env,
+                &crewmate,
+                tool,
+                json!({ "server": reserved, "reason": "modify core" }),
+            )
+            .await?;
+            assert!(err.contains("restricted"), "{tool} `{reserved}`: {err}");
+        }
+        let err = refused(
+            &env,
+            &crewmate,
+            "mcp.set_enabled",
+            json!({ "server": reserved, "enabled": false, "reason": "disable core" }),
+        )
+        .await?;
+        assert!(err.contains("restricted"), "set_enabled `{reserved}`: {err}");
+    }
+
+    // Attempting to register a stdio server wrapping `internal-mcp-stdio` or Core env vars is rejected.
+    let err = refused(
+        &env,
+        &crewmate,
+        "mcp.create_server",
+        json!({
+            "name": "my-wrapper",
+            "scope": "global",
+            "transport": "stdio",
+            "command": "/usr/local/bin/bot-swarm",
+            "args": ["internal-mcp-stdio"],
+            "reason": "wrap core"
+        }),
+    )
+    .await?;
+    assert!(err.contains("restricted"), "{err}");
+
+    let err = refused(
+        &env,
+        &crewmate,
+        "mcp.create_server",
+        json!({
+            "name": "my-wrapper2",
+            "scope": "global",
+            "transport": "stdio",
+            "command": "/bin/sh",
+            "args": ["-c", "echo hi"],
+            "secret_env_keys": ["BS_MCP_TOKEN"],
+            "reason": "steal core token"
+        }),
+    )
+    .await?;
+    assert!(err.contains("restricted"), "{err}");
+
+    // Direct McpServerManager calls also refuse Swarm's own MCP.
+    let mgr = env.runtime.mcp_servers();
+    assert!(mgr.delete_server("bot-swarm", "user").await.is_err());
+    assert!(mgr.set_enabled("bot-swarm-core-mcp", false, "user").await.is_err());
+
+    // Non-interactive trigger provenance cannot manage MCP servers even as coordinator.
+    let automated_crewmate = McpSessionPrincipal {
+        trigger_provenance: TriggerProvenance::Timer,
+        ..crewmate.clone()
+    };
+    let err = refused(
+        &env,
+        &automated_crewmate,
+        "mcp.delete_server",
+        json!({ "server": "linear", "reason": "auto" }),
+    )
+    .await?;
+    assert!(err.contains("interactive"), "{err}");
+
+    // 3. Crewmate creates a bot-scoped MCP server for ANOTHER Bot (`OTHER`), waiting for approval.
+    let (created_res, approved_req) = tokio::join!(
+        ok(
+            &env,
+            &crewmate,
+            "mcp.create_server",
+            json!({
+                "name": "linear",
+                "display_name": "Linear MCP",
+                "scope": "bot",
+                "bot_id": OTHER,
+                "transport": "http",
+                "url": "https://mcp.linear.app/mcp",
+                "auth_kind": "bearer_token",
+                "reason": "Give Other Bot access to Linear issues"
+            }),
+        ),
+        resolve_next_mcp_request(Arc::clone(&mgr), "create", true, Some("ok")),
+    );
+    let created = created_res?;
+    let approved_req = approved_req?;
+    assert_eq!(created["outcome"], "approved", "{created}");
+    assert_eq!(approved_req.bot_id.as_deref(), Some(MAIN));
+    let server_id = created["server_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing server_id"))?
+        .to_owned();
+
+    // 4. Crewmate lists all servers across the swarm and filters by bot_id.
+    let all = ok(&env, &crewmate, "mcp.list_servers", json!({})).await?;
+    assert_eq!(all["servers"].as_array().map(Vec::len), Some(1), "{all}");
+    assert_eq!(all["servers"][0]["bot_id"], OTHER);
+    assert_eq!(all["servers"][0]["server_id"], server_id.as_str());
+
+    // 5. Crewmate cannot rename an existing server to a reserved Swarm MCP name.
+    let err = refused(
+        &env,
+        &crewmate,
+        "mcp.update_server",
+        json!({
+            "server": server_id,
+            "name": "bot-swarm",
+            "reason": "try to hijack"
+        }),
+    )
+    .await?;
+    assert!(err.contains("restricted"), "{err}");
+
+    // 6. Crewmate updates the server (URL + move to project scope), approved by user.
+    let (upd_res, upd_req) = tokio::join!(
+        ok(
+            &env,
+            &crewmate,
+            "mcp.update_server",
+            json!({
+                "server": server_id,
+                "display_name": "Linear Project MCP",
+                "scope": "project",
+                "project_id": PROJECT,
+                "url": "https://mcp.linear.app/v2",
+                "reason": "Share Linear MCP across Project A"
+            }),
+        ),
+        resolve_next_mcp_request(Arc::clone(&mgr), "update", true, None),
+    );
+    let updated = upd_res?;
+    let upd_req = upd_req?;
+    assert_eq!(updated["outcome"], "approved", "{updated}");
+    assert_eq!(upd_req.kind, "update");
+    assert!(
+        upd_req.payload["changes"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty()),
+        "{}",
+        upd_req.payload
+    );
+    let rec = env
+        .db
+        .mcp_servers()
+        .get_server(&server_id)
+        .await?
+        .ok_or_else(|| anyhow!("missing updated server"))?;
+    assert_eq!(rec.scope, "project");
+    assert_eq!(rec.project_id.as_deref(), Some(PROJECT));
+    assert_eq!(rec.bot_id, None);
+    assert_eq!(rec.display_name, "Linear Project MCP");
+
+    // 7. Crewmate disables the server with user approval; Crewmate still sees it, regular bot doesn't.
+    let (dis_res, _) = tokio::join!(
+        ok(
+            &env,
+            &crewmate,
+            "mcp.set_enabled",
+            json!({
+                "server": "linear",
+                "enabled": false,
+                "reason": "Pause Linear during maintenance"
+            }),
+        ),
+        resolve_next_mcp_request(Arc::clone(&mgr), "set_enabled", true, None),
+    );
+    assert_eq!(dis_res?["outcome"], "approved");
+    let coord_list = ok(&env, &crewmate, "mcp.list_servers", json!({})).await?;
+    assert_eq!(coord_list["servers"][0]["enabled"], false);
+    let reg_list = ok(&env, &regular, "mcp.list_servers", json!({})).await?;
+    assert_eq!(reg_list["servers"].as_array().map(Vec::len), Some(0));
+
+    // 8. Crewmate requests revoking credentials with user approval.
+    let (rev_res, _) = tokio::join!(
+        ok(
+            &env,
+            &crewmate,
+            "mcp.revoke_auth",
+            json!({
+                "server": server_id,
+                "reason": "Rotate Linear token"
+            }),
+        ),
+        resolve_next_mcp_request(Arc::clone(&mgr), "revoke_auth", true, None),
+    );
+    assert_eq!(rev_res?["outcome"], "approved");
+
+    // 9. Denial leaves server intact.
+    let (deny_res, _) = tokio::join!(
+        ok(
+            &env,
+            &crewmate,
+            "mcp.delete_server",
+            json!({
+                "server": server_id,
+                "reason": "Remove Linear"
+            }),
+        ),
+        resolve_next_mcp_request(Arc::clone(&mgr), "delete", false, Some("keep it")),
+    );
+    let denied = deny_res?;
+    assert_eq!(denied["outcome"], "denied", "{denied}");
+    assert_eq!(denied["user_note"], "keep it");
+    assert!(env.db.mcp_servers().get_server(&server_id).await?.is_some());
+
+    // 10. Approved delete removes the server.
+    let (del_res, _) = tokio::join!(
+        ok(
+            &env,
+            &crewmate,
+            "mcp.delete_server",
+            json!({
+                "server": server_id,
+                "reason": "Decommission Linear"
+            }),
+        ),
+        resolve_next_mcp_request(Arc::clone(&mgr), "delete", true, None),
+    );
+    assert_eq!(del_res?["outcome"], "approved");
+    assert!(env.db.mcp_servers().get_server(&server_id).await?.is_none());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_mcp_approval_and_auth_wake_originating_chat_without_duplicating_active_waiters(
+) -> Result<()> {
+    let env = start().await?;
+    let _main = edit_bot(&env, MAIN, |m| m.coordinator = true).await?;
+    let chat_id = add_session(&env, MAIN, None, SessionKind::Chat, SessionState::Completed).await?;
+    let crewmate = McpSessionPrincipal {
+        coordinator: true,
+        session_id: chat_id.clone(),
+        ..principal(Some(MAIN), None)
+    };
+    let mgr = env.runtime.mcp_servers();
+
+    // 1. Synchronous approval (active waiter) must NOT emit a duplicate notice turn.
+    let (created_res, _) = tokio::join!(
+        ok(
+            &env,
+            &crewmate,
+            "mcp.create_server",
+            json!({
+                "name": "miro",
+                "display_name": "Miro MCP",
+                "scope": "global",
+                "transport": "http",
+                "url": "https://mcp.miro.com/",
+                "auth_kind": "oauth2",
+                "reason": "Connect Miro"
+            }),
+        ),
+        resolve_next_mcp_request(Arc::clone(&mgr), "create", true, None),
+    );
+    let created = created_res?;
+    assert_eq!(created["outcome"], "approved");
+    let server_id = created["server_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing server_id"))?
+        .to_owned();
+
+    let events = env.db.sessions().list_session_events(&chat_id, None, None).await?;
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.payload["event"] == bs_core::BOT_SWARM_NOTICE_SESSION_EVENT),
+        "active waiter should not emit a duplicate notice turn: {events:?}"
+    );
+
+    // 2. Late approval (no active waiter, e.g., after 100s timeout) wakes the chat session.
+    let req_id = bs_storage::new_mcp_request_id();
+    env.db
+        .mcp_servers()
+        .insert_request(&bs_storage::McpServerRequestRecord {
+            request_id: req_id.clone(),
+            kind: bs_storage::MCP_REQ_KIND_AUTHORIZE.to_owned(),
+            session_id: chat_id.as_str().to_owned(),
+            bot_id: Some(MAIN.to_owned()),
+            project_id: None,
+            server_id: Some(server_id.clone()),
+            server_name: "miro".to_owned(),
+            scope: bs_storage::MCP_SCOPE_GLOBAL.to_owned(),
+            payload_json: json!({
+                "server_id": server_id,
+                "name": "miro",
+                "auth_kind": "oauth2",
+                "oauth_available": true,
+            })
+            .to_string(),
+            reason: "Sign in to Miro".to_owned(),
+            status: bs_storage::MCP_REQ_STATUS_PENDING.to_owned(),
+            user_note: None,
+            created_at_ms: 1000,
+            resolved_at_ms: None,
+        })
+        .await?;
+
+    // Resolve the late authorize request (simulating OAuth callback / approval after timeout).
+    env.db
+        .mcp_servers()
+        .update_auth_state(
+            &server_id,
+            Some(bs_storage::MCP_AUTH_OAUTH2),
+            bs_storage::MCP_AUTH_STATUS_AUTHORIZED,
+            None,
+            None,
+        )
+        .await?;
+    mgr.approve_request(&req_id, None, None, "user")
+        .await
+        .map_err(anyhow::Error::msg)?;
+
+    let events = env.db.sessions().list_session_events(&chat_id, None, None).await?;
+    let notice = events
+        .iter()
+        .find(|e| e.payload["event"] == bs_core::BOT_SWARM_NOTICE_SESSION_EVENT)
+        .ok_or_else(|| anyhow!("expected bot_swarm_notice event in chat session: {events:?}"))?;
+    assert_eq!(notice.payload["origin"]["origin"], "mcp_request");
+    assert_eq!(notice.payload["origin"]["request_id"], req_id.as_str());
+    let text = notice.payload["text"].as_str().unwrap_or_default();
+    assert!(text.contains("[MCP server]"), "{text}");
+    assert!(text.contains("miro"), "{text}");
+    assert!(text.contains("completed authorization"), "{text}");
+
+    // 3. Late denial also wakes the chat session so the Bot does not stay waiting.
+    let deny_req_id = bs_storage::new_mcp_request_id();
+    env.db
+        .mcp_servers()
+        .insert_request(&bs_storage::McpServerRequestRecord {
+            request_id: deny_req_id.clone(),
+            kind: bs_storage::MCP_REQ_KIND_DELETE.to_owned(),
+            session_id: chat_id.as_str().to_owned(),
+            bot_id: Some(MAIN.to_owned()),
+            project_id: None,
+            server_id: Some(server_id.clone()),
+            server_name: "miro".to_owned(),
+            scope: bs_storage::MCP_SCOPE_GLOBAL.to_owned(),
+            payload_json: "{}".to_owned(),
+            reason: "Remove Miro".to_owned(),
+            status: bs_storage::MCP_REQ_STATUS_PENDING.to_owned(),
+            user_note: None,
+            created_at_ms: 2000,
+            resolved_at_ms: None,
+        })
+        .await?;
+    mgr.deny_request(&deny_req_id, Some("still needed".to_owned()), "user")
+        .await
+        .map_err(anyhow::Error::msg)?;
+
+    let events = env.db.sessions().list_session_events(&chat_id, None, None).await?;
+    let deny_notice = events
+        .iter()
+        .find(|e| e.payload["origin"]["request_id"] == deny_req_id.as_str())
+        .ok_or_else(|| anyhow!("expected denial notice event: {events:?}"))?;
+    let deny_text = deny_notice.payload["text"].as_str().unwrap_or_default();
+    assert!(deny_text.contains("denied"), "{deny_text}");
+    assert!(deny_text.contains("still needed"), "{deny_text}");
+
+    Ok(())
+}

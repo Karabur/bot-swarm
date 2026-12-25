@@ -272,7 +272,16 @@
         for (const req of pending) {
           const row = el("div", { class: "item-row" });
           const head = el("div", { class: "row" });
-          head.appendChild(el("span", { class: "badge warn" }, req.kind === "create" ? "Create MCP Server" : "Authorize MCP Server"));
+          const kindLabel = (() => {
+            if (req.kind === "create") return "Create MCP Server";
+            if (req.kind === "update") return "Update MCP Server";
+            if (req.kind === "set_enabled") return req.payload?.enabled ? "Enable MCP Server" : "Disable MCP Server";
+            if (req.kind === "delete") return "Delete MCP Server";
+            if (req.kind === "revoke_auth") return "Revoke MCP Credentials";
+            return "Authorize MCP Server";
+          })();
+          const badgeClass = req.kind === "delete" ? "badge danger" : "badge warn";
+          head.appendChild(el("span", { class: badgeClass }, kindLabel));
           head.appendChild(el("span", { class: "name" }, req.server_name));
           head.appendChild(el("span", { class: "badge" }, req.scope));
           row.appendChild(head);
@@ -280,12 +289,15 @@
           if (req.reason) {
             row.appendChild(el("div", { class: "quote" }, req.reason));
           }
-          if (req.kind === "create" && req.payload && req.payload.transport) {
-            const tr = req.payload.transport;
+          const tr = req.payload?.transport || req.payload?.proposed?.transport;
+          if ((req.kind === "create" || req.kind === "update" || req.kind === "delete") && tr) {
             const detail = tr.kind === "http"
               ? "HTTP: " + (tr.url || "")
               : "Stdio: " + (tr.command || "") + " " + ((tr.args || []).join(" "));
             row.appendChild(el("div", { class: "mono" }, detail));
+          }
+          if (req.kind === "update" && Array.isArray(req.payload?.changes) && req.payload.changes.length > 0) {
+            row.appendChild(el("div", { class: "mono" }, "Changes: " + req.payload.changes.join("; ")));
           }
 
           const controls = el("div", { class: "row" });

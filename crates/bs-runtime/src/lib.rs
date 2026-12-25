@@ -74,8 +74,9 @@ pub use executor::{HarnessSessionExecutor, HARNESS_SESSION_EVENT_ROLE};
 pub use logic_plugins::{LogicPluginHost, LogicPluginInfo, LogicPluginState, MAX_BUDGET_STRIKES};
 pub use mcp_backend::CoreRuntimeMcpBackend;
 pub use mcp_servers::{
-    McpRequestView, McpServerActionsView, McpServerManager, McpServerSummary, OAuthStartResult,
-    SetMcpAuthInput, UpsertMcpServerInput,
+    McpDeleteRequestPayload, McpRequestView, McpRevokeAuthRequestPayload, McpServerActionsView,
+    McpServerManager, McpServerSummary, McpSetEnabledRequestPayload, McpUpdateRequestPayload,
+    OAuthStartResult, SetMcpAuthInput, UpsertMcpServerInput,
 };
 pub use project_context::{
     ContextHit, ContextListOutcome, ContextMountsView, ContextReadOutcome, ContextSearchOutcome,

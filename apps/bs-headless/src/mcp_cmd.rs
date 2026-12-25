@@ -131,7 +131,7 @@ pub enum McpCommand {
         #[arg(long, default_value = "{}")]
         args: String,
     },
-    /// List pending Bot MCP create/authorize requests.
+    /// List pending Bot MCP management and authorization requests.
     Requests {
         #[arg(long)]
         json: bool,

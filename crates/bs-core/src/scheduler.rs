@@ -342,6 +342,9 @@ pub enum ChatTurnOrigin {
     /// A self-update that this chat asked for (or whose task it started) reached an outcome
     /// the Bot must tell the user (see [`SessionScheduler::deliver_notice_turn`]).
     SelfUpdate { request_id: String },
+    /// A pending MCP server approval or OAuth sign-in that this chat asked for completed after
+    /// the tool call returned `pending` (see [`SessionScheduler::deliver_notice_turn`]).
+    McpRequest { request_id: String },
 }
 
 impl ChatTurnOrigin {
@@ -351,6 +354,7 @@ impl ChatTurnOrigin {
             Self::GroupWake { .. } => "group_wake",
             Self::TaskCallback { .. } => "task_callback",
             Self::SelfUpdate { .. } => "self_update",
+            Self::McpRequest { .. } => "mcp_request",
         }
     }
 }

@@ -128,15 +128,22 @@ describe("<ChatPane> model indicator and selector", () => {
     expect(indicator()).toBeNull();
   });
 
-  it("saves model and effort changes, keeping compatible effort and falling back to defaults", async () => {
+  it("saves model and effort changes, keeps compatible effort, and shows concrete defaults without Default options", async () => {
+    hostState = options({ model: null, effort: null });
     await mount();
-    expect(indicator()!.textContent).toContain("Fable 5.2");
-    expect(indicator()!.textContent).toContain("High");
+    // Unset model and effort resolve to the provider's concrete default model and effort.
+    expect(indicator()!.textContent).toContain("Opus 5.5");
+    expect(indicator()!.textContent).toContain("Med");
+    expect(indicator()!.textContent).not.toContain("default");
     open();
     expect(document.activeElement).toBe(search());
     expect(note()).toBeNull();
+    expect(rowTexts()).not.toContain("Claude default");
+    expect(checked(modelRows())).toEqual(["Claude Opus 5.5"]);
+    expect(effortRows().map((r) => r.dataset.effort)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(checked(effortRows())).toEqual(["Med"]);
 
-    await pick(modelRows().find((r) => r.dataset.modelId === "claude-opus-5-5")!);
+    await pick(effortRows().find((r) => r.dataset.effort === "high")!);
     expect(setCalls()[0]).toEqual({
       bot_id: "bot_main",
       project_id: "proj_acme",
@@ -144,21 +151,24 @@ describe("<ChatPane> model indicator and selector", () => {
       model: "claude-opus-5-5",
       effort: "high",
     });
+
+    await pick(modelRows().find((r) => r.dataset.modelId === "claude-fable-5-2")!);
+    expect(setCalls()[1]).toEqual({
+      bot_id: "bot_main",
+      project_id: "proj_acme",
+      provider: "claude",
+      model: "claude-fable-5-2",
+      effort: "high",
+    });
     // Popover stays open so the user can adjust effort next.
     expect(menu()).toBeTruthy();
-    expect(checked(modelRows())).toEqual(["Claude Opus 5.5"]);
+    expect(checked(modelRows())).toEqual(["Claude Fable 5.2"]);
 
     await pick(effortRows().find((r) => r.dataset.effort === "max")!);
-    expect(setCalls()[1]).toMatchObject({ model: "claude-opus-5-5", effort: "max" });
-
-    // Default model & effort.
-    await pick(effortRows()[0]);
-    await pick(modelRows().find((r) => r.dataset.modelId === "")!);
-    expect(setCalls()[3]).toMatchObject({ provider: "claude", model: null, effort: null });
-    expect(indicator()!.textContent).toBe("Claude default");
+    expect(setCalls()[2]).toMatchObject({ model: "claude-fable-5-2", effort: "max" });
   });
 
-  it("switches providers, drops unsupported effort levels, and disables uninstalled CLIs", async () => {
+  it("switches providers, falls back unsupported effort to default level, and disables uninstalled CLIs", async () => {
     hostState = options({ effort: "max" });
     await mount();
     open();
@@ -172,16 +182,22 @@ describe("<ChatPane> model indicator and selector", () => {
     await key({ key: "1", metaKey: true });
     expect(setCalls()).toEqual([]);
 
-    // Installed provider without matching effort drops effort to null.
+    // Installed provider without matching effort falls back to that model's default level (medium).
     fireEvent.click(menu()!.querySelector<HTMLElement>('[data-model-provider="agy"]')!);
     expect(effortBar()).toBeNull();
     await pick(modelRows().find((r) => r.dataset.modelId === "gemini-4-carbon")!);
-    expect(setCalls()[0]).toMatchObject({ provider: "agy", model: "gemini-4-carbon", effort: null });
-    expect(effortRows().map((r) => r.dataset.effort)).toEqual(["", "low", "medium", "high"]);
+    expect(setCalls()[0]).toMatchObject({ provider: "agy", model: "gemini-4-carbon", effort: "medium" });
+    expect(effortRows().map((r) => r.dataset.effort)).toEqual(["low", "medium", "high"]);
+    expect(checked(effortRows())).toEqual(["Med"]);
 
-    // Model with no efforts hides the effort bar.
+    // Model with no efforts hides the effort bar and clears effort.
     await pick(modelRows().find((r) => r.dataset.modelId === "gemini-pro-orchestrator")!);
+    expect(setCalls()[1]).toMatchObject({ provider: "agy", model: "gemini-pro-orchestrator", effort: null });
     expect(effortBar()).toBeNull();
+
+    // Switching back from a no-effort model picks the target model's default effort.
+    await pick(modelRows().find((r) => r.dataset.modelId === "gemini-4-carbon")!);
+    expect(setCalls()[2]).toMatchObject({ provider: "agy", model: "gemini-4-carbon", effort: "medium" });
   });
 
   it("filters models, allows custom typed models, and supports keyboard navigation and ⌘+digit", async () => {

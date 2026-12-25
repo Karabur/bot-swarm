@@ -7,12 +7,14 @@ import { Face, botName } from "./parts.js";
 import { targetOptions, type TargetOption, type TargetSubject, type TopicTarget } from "./start-topic.js";
 
 /**
- * The menu behind "To: …" and "About: …" of a start box. A choice that is not together yet (a
+ * The menu behind "To: …" and the Project name of a start box. A choice that is not together yet (a
  * Bot that is not in the Project) asks first, inline, to add the Bot to the Project.
  */
 export function TargetMenu(props: {
   subject: TargetSubject;
   anchorRef: RefObject<HTMLElement | null>;
+  /** An optional context-specific title for the choices. */
+  label?: string;
   onPick: (target: TopicTarget) => void;
   onClose: () => void;
 }): ReactNode {
@@ -31,7 +33,7 @@ export function TargetMenu(props: {
   const options = targetOptions(world, subject, query);
   const activeIndex = Math.max(0, Math.min(active, options.length - 1));
   const firstOther = options.findIndex((o) => !o.member);
-  const label = people ? "Whom do you want to ask?" : "What is it about?";
+  const label = props.label ?? (people ? "Whom do you want to ask?" : "What is it about?");
 
   function pick(option: TargetOption): void {
     setError(null);

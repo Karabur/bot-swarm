@@ -19,6 +19,7 @@ import {
   groupTopics,
   openWork,
   placeOfTopic,
+  projectBotGroups,
   type CrewPlace,
   type Door,
   type OpenPlace,
@@ -66,11 +67,13 @@ function ownerOf(place: CrewPlace): { door: Door; id: string } | null {
 }
 
 /**
- * The left side: search, the Overview, the crew and the Projects. Under each Bot and each Project
- * is one flat list of its open topics. Topics of the same Project (or Bot) stay together and can
- * become one line. The two doors show the same topics; a row is selected only on the side it was
- * opened from. A list opens when the user opens something in it, and never closes by itself.
- * The user drags a Bot or a Project to another place (or ⌥↑, ⌥↓); activity never moves them.
+ * The left side: search, the Overview, the crew and the Projects. Under each Bot is one flat list
+ * of its open topics (topics of the same Project stay together and can become one line). Under
+ * each Project are Everyone and every Bot in that Project (each opens that Bot in the Project,
+ * with its open topics underneath). The two doors show the same topics; a row is selected only on
+ * the side it was opened from. A list opens when the user opens something in it, and never closes
+ * by itself. The user drags a Bot or a Project to another place (or ⌥↑, ⌥↓); activity never moves
+ * them.
  */
 export function CrewSidebar(props: CrewSidebarProps): ReactNode {
   const { place, onOpen, topics } = props;
@@ -85,7 +88,13 @@ export function CrewSidebar(props: CrewSidebarProps): ReactNode {
   const owner = ownerOf(place);
   const placeKey = JSON.stringify(place);
   useEffect(() => {
-    if (owner && !isListOpen(lists, owner.door, owner.id)) lists.set(`${owner.door}:${owner.id}`, true);
+    const next: Record<string, boolean> = {};
+    if (owner && !isListOpen(lists, owner.door, owner.id)) next[`${owner.door}:${owner.id}`] = true;
+    if (place.kind === "topic" && place.door === "project" && place.projectId) {
+      const foldKey = `project:${place.projectId}/${place.botId}`;
+      if (lists.state[foldKey] === true) next[foldKey] = false;
+    }
+    if (Object.keys(next).length > 0) setState({ ...state, ...next });
   }, [placeKey]);
 
   const open = topics.filter((t) => !t.finished);
@@ -182,16 +191,33 @@ interface EntryProps {
 }
 
 /**
- * Whether the row of a Bot or a Project is selected: its page is open, or something of it is open
- * that has no row of its own in the list now (a closed list, a finished topic).
+ * Whether the row of a Bot is selected: its page is open, or something of it is open that has
+ * no row of its own in the list now (a closed list, a finished topic).
  */
-function entrySelected(place: CrewPlace, door: Door, id: string, topics: Topic[], listOpen: boolean): boolean {
+function botEntrySelected(place: CrewPlace, id: BotId, topics: Topic[], listOpen: boolean): boolean {
   const owner = ownerOf(place);
-  if (owner?.door !== door || owner.id !== id) return false;
+  if (owner?.door !== "bot" || owner.id !== id) return false;
+  if (!listOpen) return true;
+  if (place.kind === "topic") return !topics.some((t) => t.sessionId === place.sessionId);
+  return place.kind === "page" && place.projectId === undefined;
+}
+
+/**
+ * Whether the row of a Project is selected: its page or Files is open, its list is closed, or
+ * its active Bot is not listed under the Project.
+ */
+function projectEntrySelected(
+  place: CrewPlace,
+  id: ProjectId,
+  botIds: ReadonlySet<BotId>,
+  listOpen: boolean,
+): boolean {
+  const owner = ownerOf(place);
+  if (owner?.door !== "project" || owner.id !== id) return false;
   if (!listOpen || place.kind === "files") return true;
   if (place.kind === "everyone") return false;
-  if (place.kind === "topic") return !topics.some((t) => t.sessionId === place.sessionId);
-  return place.kind === "page" && (door === "bot" ? place.projectId === undefined : !place.botId);
+  if (place.kind === "topic") return !botIds.has(place.botId);
+  return place.kind === "page" && (!place.botId || !botIds.has(place.botId));
 }
 
 function BotEntry({ bot, order, ...props }: EntryProps & { bot: WorldBot; order: Reorder }): ReactNode {
@@ -208,13 +234,13 @@ function BotEntry({ bot, order, ...props }: EntryProps & { bot: WorldBot; order:
         mark={<Face botId={bot.id} size={26} />}
         status={shown ? undefined : <BotStatus bot={bot} topics={topics} />}
         right={<ApprovalBadge bot_id={bot.id} />}
-        selected={entrySelected(props.place, "bot", bot.id, topics, open)}
+        selected={botEntrySelected(props.place, bot.id, topics, open)}
         hasList={topics.length > 0}
         open={open}
         onToggle={() => props.lists.set(`bot:${bot.id}`, !open)}
         onOpen={() => props.onOpen({ kind: "page", door: "bot", botId: bot.id })}
       />
-      {shown && <TopicLines door="bot" ownerId={bot.id} label={`Topics with ${bot.name}`} {...props} />}
+      {shown && <BotTopicLines botId={bot.id} label={`Topics with ${bot.name}`} {...props} />}
     </div>
   );
 }
@@ -244,6 +270,7 @@ function ProjectEntry({
   onManageContext?: CrewSidebarProps["onManageContext"];
 }): ReactNode {
   const { topics, place, onOpen } = props;
+  const world = useWorld();
   const rowRef = useRef<HTMLButtonElement>(null);
   const lastQuickFiles = useRef<number | undefined>(undefined);
   const [filesOpen, setFilesOpen] = useState(false);
@@ -255,6 +282,8 @@ function ProjectEntry({
 
   const open = isListOpen(props.lists, "project", project.id);
   const everyone = place.kind === "everyone" && place.projectId === project.id;
+  const botGroups = projectBotGroups(world, project.id, topics);
+  const botIds = new Set(botGroups.map((g) => g.botId));
   return (
     <div className="bs-crew-entry" data-project-group={project.id} {...order.entryProps(project.id)}>
       <EntryRow
@@ -275,7 +304,7 @@ function ProjectEntry({
             <ApprovalBadge project_id={project.id} />
           </>
         }
-        selected={entrySelected(place, "project", project.id, topics, open)}
+        selected={projectEntrySelected(place, project.id, botIds, open)}
         hasList
         open={open}
         rowRef={rowRef}
@@ -283,7 +312,7 @@ function ProjectEntry({
         onOpen={() => onOpen({ kind: "page", door: "project", projectId: project.id })}
       />
       {open && (
-        <TopicLines door="project" ownerId={project.id} label={`Topics of ${project.name}`} {...props}>
+        <div className="bs-crew-topics" role="group" aria-label={`Bots and topics of ${project.name}`}>
           <div className="bs-crew-line">
             <button
               type="button"
@@ -300,7 +329,10 @@ function ProjectEntry({
             </button>
             <span className="bs-crew-toggle-space" />
           </div>
-        </TopicLines>
+          {botGroups.map((group) => (
+            <ProjectBotLines key={group.botId} projectId={project.id} group={group} {...props} />
+          ))}
+        </div>
       )}
       {filesOpen && (
         <ProjectFilesPopover
@@ -356,7 +388,7 @@ function EntryRow(props: {
       {props.hasList ? (
         <Toggle
           open={props.open}
-          label={`${props.open ? "Hide" : "Show"} the topics of ${props.name}`}
+          label={`${props.open ? "Hide" : "Show"} ${props.door === "project" ? "the Bots and topics" : "the topics"} of ${props.name}`}
           attrs={{ "data-toggle-list": `${props.door}:${props.id}` }}
           onToggle={props.onToggle}
         />
@@ -388,38 +420,128 @@ function Toggle(props: {
   );
 }
 
-/** The flat list of topics under a Bot or a Project. `children` come first ("Everyone"). */
-function TopicLines(
-  props: EntryProps & { door: Door; ownerId: BotId | ProjectId; label: string; children?: ReactNode },
-): ReactNode {
+/**
+ * One Bot under a Project: always a clickable row that opens that Bot in the Project, with its
+ * open topics underneath (foldable when there are any).
+ */
+function ProjectBotLines(props: EntryProps & { projectId: ProjectId; group: TopicGroup }): ReactNode {
+  const { group, projectId, place, onOpen, lists } = props;
+  const { botId, topics } = group;
+  const world = useWorld();
+  const approvals = useApprovals();
+  const name = botName(world, botId);
+  const foldKey = `project:${projectId}/${botId}`;
+  const hasTopics = topics.length > 0;
+  const folded = hasTopics && lists.state[foldKey] === true;
+  const looseNeeds =
+    !hasTopics &&
+    approvals.waiting.some((item) => item.bot_id === botId && (!item.project_id || item.project_id === projectId));
+  const botSign = bestSign(topics) ?? (looseNeeds ? "needs" : null);
+  const openTopicId =
+    place.kind === "topic" && place.door === "project" && place.projectId === projectId && place.botId === botId
+      ? place.sessionId
+      : undefined;
+  const topicShown = openTopicId !== undefined && !folded && topics.some((t) => t.sessionId === openTopicId);
+  const botSelected =
+    (place.kind === "page" && place.door === "project" && place.projectId === projectId && place.botId === botId) ||
+    (openTopicId !== undefined && !topicShown);
+
+  return (
+    <>
+      <div className="bs-crew-line">
+        <button
+          type="button"
+          className="bs-crew-line-btn bs-crew-sub-line"
+          data-project-bot={botId}
+          data-selected={botSelected}
+          aria-current={botSelected ? "page" : undefined}
+          title={hasTopics ? `${name}: ${countLabel(topics.length, "topic")}` : name}
+          onClick={() => onOpen({ kind: "page", door: "project", botId, projectId })}
+        >
+          <span className="bs-crew-mark">
+            <Face botId={botId} size={18} />
+          </span>
+          <span className="bs-crew-name">{name}</span>
+          {folded && <span className="bs-crew-count">{topics.length}</span>}
+          {(folded || !hasTopics) && <Sign sign={botSign} />}
+        </button>
+        {hasTopics ? (
+          <Toggle
+            open={!folded}
+            label={folded ? `Show ${countLabel(topics.length, "topic")}: ${name}` : `Hide the topics of ${name}`}
+            attrs={{ "data-toggle-group": foldKey }}
+            onToggle={() => lists.set(foldKey, !folded)}
+          />
+        ) : (
+          <span className="bs-crew-toggle-space" />
+        )}
+      </div>
+      {!folded &&
+        topics.map((topic) => (
+          <div key={topic.sessionId} className="bs-crew-line">
+            <button
+              type="button"
+              className="bs-crew-line-btn bs-crew-nested-line"
+              data-chat-session-id={topic.sessionId}
+              data-selected={topic.sessionId === openTopicId}
+              aria-current={topic.sessionId === openTopicId ? "page" : undefined}
+              title={`${topic.title} · ${name}`}
+              onClick={() => onOpen(placeOfTopic(topic, "project"))}
+            >
+              <span className="bs-crew-name">{topic.title}</span>
+              <Sign sign={topic.sign} />
+            </button>
+            <FinishTopicButton topic={topic} onFinish={props.onFinish} />
+            <span className="bs-crew-toggle-space" />
+          </div>
+        ))}
+    </>
+  );
+}
+
+function FinishTopicButton({ topic, onFinish }: { topic: Topic; onFinish: (topic: Topic) => void }): ReactNode {
+  if (topic.busy || topic.sign) return null;
+  return (
+    <button
+      type="button"
+      className="bs-crew-toggle bs-crew-finish"
+      data-finish-chat={topic.sessionId}
+      title="Finish topic"
+      aria-label={`Finish topic: ${topic.title}`}
+      onClick={() => onFinish(topic)}
+    >
+      <Icon name="circle-check" />
+    </button>
+  );
+}
+
+/** The flat list of topics under a Bot. */
+function BotTopicLines(props: EntryProps & { botId: BotId; label: string }): ReactNode {
   const world = useWorld();
   return (
     <div className="bs-crew-topics" role="group" aria-label={props.label}>
-      {props.children}
-      {groupTopics(world, props.topics, props.door).map((group) => (
-        <GroupLines key={`${group.botId}|${group.projectId}`} group={group} {...props} />
+      {groupTopics(world, props.topics, "bot").map((group) => (
+        <BotGroupLines key={`${group.botId}|${group.projectId}`} group={group} {...props} />
       ))}
     </div>
   );
 }
 
 /** The topics of one Bot in one Project: a row for each, or one line for all of them. */
-function GroupLines(
-  props: EntryProps & { door: Door; ownerId: BotId | ProjectId; group: TopicGroup },
-): ReactNode {
-  const { group, door, place, onOpen, lists } = props;
+function BotGroupLines(props: EntryProps & { botId: BotId; group: TopicGroup }): ReactNode {
+  const { group, place, onOpen, lists } = props;
   const { botId, projectId, topics } = group;
   const world = useWorld();
-  const name = door === "bot" ? projectName(world, projectId) : botName(world, botId);
+  const name = projectName(world, projectId);
   const mark = (
     <span className="bs-crew-mark">
-      {door === "bot" ? <ProjectMark projectId={projectId} /> : <Face botId={botId} size={18} />}
+      <ProjectMark projectId={projectId} />
     </span>
   );
-  const foldKey = `${door}:${props.ownerId}/${door === "bot" ? (projectId ?? "") : botId}`;
+  const foldKey = `bot:${props.botId}/${projectId ?? ""}`;
   const many = topics.length > 1;
   const folded = many && lists.state[foldKey] === true;
-  const openId = place.kind === "topic" && place.door === door ? place.sessionId : undefined;
+  const openId = place.kind === "topic" && place.door === "bot" ? place.sessionId : undefined;
   const toggle = many ? (
     <Toggle
       open={!folded}
@@ -434,7 +556,7 @@ function GroupLines(
   if (folded) {
     const selected =
       topics.some((t) => t.sessionId === openId) ||
-      (place.kind === "page" && place.door === door && place.botId === botId && place.projectId === projectId);
+      (place.kind === "page" && place.door === "bot" && place.botId === botId && place.projectId === projectId);
     return (
       <div className="bs-crew-line">
         <button
@@ -444,7 +566,7 @@ function GroupLines(
           data-selected={selected}
           aria-current={selected ? "page" : undefined}
           title={`${name}: ${countLabel(topics.length, "topic")}`}
-          onClick={() => onOpen({ kind: "page", door, botId, projectId })}
+          onClick={() => onOpen({ kind: "page", door: "bot", botId, projectId })}
         >
           {mark}
           <span className="bs-crew-name">{name}</span>
@@ -464,24 +586,13 @@ function GroupLines(
         data-selected={topic.sessionId === openId}
         aria-current={topic.sessionId === openId ? "page" : undefined}
         title={`${topic.title} · ${name}`}
-        onClick={() => onOpen(placeOfTopic(topic, door))}
+        onClick={() => onOpen(placeOfTopic(topic, "bot"))}
       >
         {mark}
         <span className="bs-crew-name">{topic.title}</span>
         <Sign sign={topic.sign} />
       </button>
-      {!topic.busy && !topic.sign && (
-        <button
-          type="button"
-          className="bs-crew-toggle bs-crew-finish"
-          data-finish-chat={topic.sessionId}
-          title="Finish topic"
-          aria-label={`Finish topic: ${topic.title}`}
-          onClick={() => props.onFinish(topic)}
-        >
-          <Icon name="circle-check" />
-        </button>
-      )}
+      <FinishTopicButton topic={topic} onFinish={props.onFinish} />
       {index === 0 ? toggle : <span className="bs-crew-toggle-space" />}
     </div>
   ));

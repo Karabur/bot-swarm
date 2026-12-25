@@ -104,9 +104,26 @@ pub const fn cli_models(kind: CliHarnessKind) -> &'static [CliModel] {
     }
 }
 
+/// The default concrete model for a CLI harness (first listed model).
+pub const fn default_cli_model(kind: CliHarnessKind) -> &'static CliModel {
+    &cli_models(kind)[0]
+}
+
 /// The listed model with this `id`, if any.
 pub fn find_cli_model(kind: CliHarnessKind, id: &str) -> Option<&'static CliModel> {
     cli_models(kind).iter().find(|m| m.id == id)
+}
+
+/// The default reasoning level for `model` on `kind`, or `None` when the model has no levels.
+pub fn default_cli_effort(kind: CliHarnessKind, model: &str) -> Option<ReasoningEffort> {
+    match find_cli_model(kind, model) {
+        Some(listed) if listed.efforts.is_empty() => None,
+        Some(listed) => listed
+            .effort_in_id
+            .or_else(|| listed.efforts.contains(&Medium).then_some(Medium))
+            .or_else(|| listed.efforts.first().copied()),
+        None => Some(Medium),
+    }
 }
 
 /// Checks a model name from `bot.toml` or from the selector, and returns it trimmed.
@@ -148,7 +165,9 @@ pub struct CliModelArgs {
 
 /// Turns a Bot's `model` and `effort` into the values `kind` takes.
 ///
-/// - A listed model takes only its own levels; another level is dropped.
+/// - Without a model, uses [`default_cli_model`] for `kind`.
+/// - A listed model takes only its own levels; an unset or unsupported level uses
+///   [`default_cli_effort`].
 /// - A model whose level is part of its name becomes `<id>-<level>`.
 /// - A model that is not listed (typed by the user) is passed as it is, with the level.
 pub fn cli_model_args(
@@ -156,19 +175,22 @@ pub fn cli_model_args(
     model: Option<&str>,
     effort: Option<ReasoningEffort>,
 ) -> CliModelArgs {
-    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
-        return CliModelArgs {
-            model: None,
-            effort,
-        };
+    let raw = model.map(str::trim).filter(|m| !m.is_empty());
+    let listed = match raw {
+        Some(id) => match find_cli_model(kind, id) {
+            Some(found) => found,
+            None => {
+                return CliModelArgs {
+                    model: Some(id.to_owned()),
+                    effort,
+                };
+            }
+        },
+        None => default_cli_model(kind),
     };
-    let Some(listed) = find_cli_model(kind, model) else {
-        return CliModelArgs {
-            model: Some(model.to_owned()),
-            effort,
-        };
-    };
-    let effort = effort.filter(|level| listed.efforts.contains(level));
+    let effort = effort
+        .filter(|level| listed.efforts.contains(level))
+        .or_else(|| default_cli_effort(kind, listed.id));
     match listed.effort_in_id {
         Some(default) => CliModelArgs {
             model: Some(format!(
@@ -250,22 +272,43 @@ mod tests {
     }
 
     #[test]
-    fn no_settings_pass_no_options() {
-        for kind in KINDS {
-            assert_eq!(cli_model_args(kind, None, None), CliModelArgs::default());
-            assert_eq!(
-                cli_model_args(kind, Some("  "), None),
-                CliModelArgs::default()
-            );
-        }
+    fn no_settings_resolve_to_concrete_defaults() {
+        assert_eq!(
+            cli_model_args(CliHarnessKind::Claude, None, None),
+            CliModelArgs {
+                model: Some("claude-opus-5-5".to_owned()),
+                effort: Some(Medium),
+            }
+        );
+        assert_eq!(
+            cli_model_args(CliHarnessKind::Claude, Some("  "), None),
+            CliModelArgs {
+                model: Some("claude-opus-5-5".to_owned()),
+                effort: Some(Medium),
+            }
+        );
+        assert_eq!(
+            cli_model_args(CliHarnessKind::Codex, None, None),
+            CliModelArgs {
+                model: Some("gpt-6.2-sol".to_owned()),
+                effort: Some(Medium),
+            }
+        );
+        assert_eq!(
+            cli_model_args(CliHarnessKind::Agy, None, None),
+            CliModelArgs {
+                model: Some("gemini-4-neon-medium".to_owned()),
+                effort: None,
+            }
+        );
     }
 
     #[test]
-    fn a_level_without_a_model_is_passed_alone() {
+    fn a_level_without_a_model_uses_the_default_model_with_that_level() {
         assert_eq!(
             cli_model_args(CliHarnessKind::Claude, None, Some(High)),
             CliModelArgs {
-                model: None,
+                model: Some("claude-opus-5-5".to_owned()),
                 effort: Some(High)
             }
         );
@@ -356,20 +399,22 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_without_settings_runs_the_cli_defaults() {
+    fn a_bot_without_settings_runs_the_concrete_defaults() {
         use crate::cli_runner::{agy, claude, codex};
         let path = std::path::Path::new("/tmp/m.json");
         let req = request(None, None);
-        for args in [
-            claude::build_claude_args(&req, path),
-            codex::build_codex_args(&req, path),
-            agy::build_agy_args(&req, path),
-        ] {
-            for flag in ["--model", "-m", "--effort"] {
-                assert!(!args.iter().any(|a| a == flag), "{flag} in {args:?}");
-            }
-            assert!(!args.iter().any(|a| a.contains("model_reasoning_effort")));
-        }
+
+        let claude_args = claude::build_claude_args(&req, path);
+        assert!(has_pair(&claude_args, "--model", "claude-opus-5-5"));
+        assert!(has_pair(&claude_args, "--effort", "medium"));
+
+        let codex_args = codex::build_codex_args(&req, path);
+        assert!(has_pair(&codex_args, "-m", "gpt-6.2-sol"));
+        assert!(has_pair(&codex_args, "-c", "model_reasoning_effort=\"medium\""));
+
+        let agy_args = agy::build_agy_args(&req, path);
+        assert!(has_pair(&agy_args, "--model", "gemini-4-neon-medium"));
+        assert!(!agy_args.iter().any(|a| a == "--effort"));
     }
 
     #[test]

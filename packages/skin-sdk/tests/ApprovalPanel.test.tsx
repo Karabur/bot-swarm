@@ -425,6 +425,136 @@ describe("<ApprovalPanel>", () => {
     fireEvent.click(button(authRow, "Authorize in Browser"));
     await waitFor(() => expect(callsOf(sdk, "mcp_request_start_oauth")).toHaveLength(1));
     expect(callsOf(sdk, "mcp_request_start_oauth")[0]).toEqual({ request_id: "mcpreq_auth_1" });
+    await waitFor(() => expect(authRow.querySelector('[role="status"]')?.textContent).toContain("Opened your browser"));
+
+    // Once the OAuth callback finishes and Core removes the waiting item, the card dismisses automatically.
+    sdk.transport.onInvoke("mcp_requests_pending", () => []);
+    announce(sdk, []);
+    await waitFor(() => expect(view.container.querySelector(".bs-approval-panel")).toBeNull());
+  });
+
+  it("renders Crewmate MCP update, set_enabled, delete, and revoke_auth cards and resolves them", async () => {
+    const sdk = createTestSdk();
+    const updateReq: McpRequestView = {
+      request_id: "mcpreq_upd_1",
+      kind: "update",
+      session_id: "sess_crew",
+      bot_id: "bot_crewmate",
+      project_id: null,
+      server_id: "mcp_1",
+      server_name: "linear",
+      scope: "project",
+      payload: {
+        proposed: {
+          transport: { kind: "http", url: "https://mcp.linear.app/v2" },
+          auth_kind: "oauth2",
+          project_id: "proj_a",
+        },
+        changes: ["url: https://mcp.linear.app/mcp -> https://mcp.linear.app/v2"],
+      },
+      reason: "Upgrade Linear endpoint to v2.",
+      status: "pending",
+      user_note: null,
+      created_at_ms: 1,
+      resolved_at_ms: null,
+    };
+    const disableReq: McpRequestView = {
+      request_id: "mcpreq_dis_1",
+      kind: "set_enabled",
+      session_id: "sess_crew",
+      bot_id: "bot_crewmate",
+      project_id: null,
+      server_id: "mcp_1",
+      server_name: "linear",
+      scope: "project",
+      payload: { enabled: false },
+      reason: "Pause Linear during maintenance.",
+      status: "pending",
+      user_note: null,
+      created_at_ms: 2,
+      resolved_at_ms: null,
+    };
+    const deleteReq: McpRequestView = {
+      request_id: "mcpreq_del_1",
+      kind: "delete",
+      session_id: "sess_crew",
+      bot_id: "bot_crewmate",
+      project_id: null,
+      server_id: "mcp_2",
+      server_name: "old-tool",
+      scope: "global",
+      payload: {
+        transport: { kind: "stdio", command: "npx", args: ["-y", "old-mcp"] },
+      },
+      reason: "No longer used.",
+      status: "pending",
+      user_note: null,
+      created_at_ms: 3,
+      resolved_at_ms: null,
+    };
+    const revokeReq: McpRequestView = {
+      request_id: "mcpreq_rev_1",
+      kind: "revoke_auth",
+      session_id: "sess_crew",
+      bot_id: "bot_crewmate",
+      project_id: null,
+      server_id: "mcp_1",
+      server_name: "linear",
+      scope: "project",
+      payload: { auth_kind: "bearer_token" },
+      reason: "Rotate credentials.",
+      status: "pending",
+      user_note: null,
+      created_at_ms: 4,
+      resolved_at_ms: null,
+    };
+
+    sdk.transport.onInvoke("mcp_requests_pending", () => [updateReq, disableReq, deleteReq, revokeReq]);
+    sdk.transport.onInvoke("mcp_request_resolve", (args) => {
+      const payload = args?.payload;
+      if (typeof payload !== "object" || payload === null || !("request_id" in payload)) {
+        throw new Error("Missing MCP request id");
+      }
+      if (typeof payload.request_id !== "string") throw new Error("Invalid MCP request id");
+      return {
+        ...updateReq,
+        request_id: payload.request_id,
+        status: "approved",
+      };
+    });
+
+    const view = renderWithSdk(<ApprovalPanel botId="bot_crewmate" />, sdk);
+    announce(sdk, [
+      waiting("mcp-request:mcpreq_upd_1", "mcp_request", "bot_crewmate", null),
+      waiting("mcp-request:mcpreq_dis_1", "mcp_request", "bot_crewmate", null),
+      waiting("mcp-request:mcpreq_del_1", "mcp_request", "bot_crewmate", null),
+      waiting("mcp-request:mcpreq_rev_1", "mcp_request", "bot_crewmate", null),
+    ]);
+    await waitFor(() =>
+      expect(view.container.querySelectorAll(".bs-approval-row")).toHaveLength(4),
+    );
+
+    const updRow = openRow(view.container, 0);
+    expect(need(updRow, ".bs-approval-title").textContent).toBe('Update MCP server "linear" (project)');
+    expect(updRow.textContent).toContain("url: https://mcp.linear.app/mcp -> https://mcp.linear.app/v2");
+    fireEvent.click(button(updRow, "Approve & Update"));
+    await waitFor(() => expect(callsOf(sdk, "mcp_request_resolve")).toHaveLength(1));
+
+    const disRow = openRow(view.container, 1);
+    expect(need(disRow, ".bs-approval-title").textContent).toBe('Disable MCP server "linear"');
+    fireEvent.click(button(disRow, "Approve & Disable"));
+    await waitFor(() => expect(callsOf(sdk, "mcp_request_resolve")).toHaveLength(2));
+
+    const delRow = openRow(view.container, 2);
+    expect(need(delRow, ".bs-approval-title").textContent).toBe('Delete MCP server "old-tool" (global)');
+    expect(delRow.textContent).toContain("deletes any credentials stored for it");
+    fireEvent.click(button(delRow, "Approve & Delete"));
+    await waitFor(() => expect(callsOf(sdk, "mcp_request_resolve")).toHaveLength(3));
+
+    const revRow = openRow(view.container, 3);
+    expect(need(revRow, ".bs-approval-title").textContent).toBe('Revoke credentials for MCP server "linear"');
+    fireEvent.click(button(revRow, "Approve & Revoke"));
+    await waitFor(() => expect(callsOf(sdk, "mcp_request_resolve")).toHaveLength(4));
   });
 
   it("shows the items of the Packages view there", async () => {

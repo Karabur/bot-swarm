@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { useWorld } from "../../sdk-context.js";
 import type { SessionId, WorldSession } from "../../types.js";
 import { useApprovals } from "../approvals/approvals-store.js";
@@ -38,6 +38,7 @@ export function Overview(props: {
   const { topics, onOpen } = props;
   const world = useWorld();
   const approvals = useApprovals();
+  const pageRef = useRef<HTMLDivElement>(null);
   const [example, setExample] = useState<{ id: number; text: string } | null>(null);
   const insert = example ?? (props.draft ? { id: 0, text: props.draft } : null);
 
@@ -70,7 +71,7 @@ export function Overview(props: {
   );
 
   return (
-    <div className="bs-root bs-crew-page" data-testid="overview">
+    <div className="bs-root bs-crew-page" ref={pageRef} data-testid="overview">
       <div className="bs-crew-scroll">
         <div className="bs-crew-column">
           {topics.length === 0 && work.waitingCount + workingCount === 0 && lead ? (
@@ -116,7 +117,7 @@ export function Overview(props: {
         </div>
       </div>
       {/* A question from the search starts a new box with its text. */}
-      <StartBox key={props.draft ?? ""} door="bot" onOpen={onOpen} insert={insert} />
+      <StartBox key={props.draft ?? ""} door="bot" onOpen={onOpen} insert={insert} containerRef={pageRef} />
     </div>
   );
 }

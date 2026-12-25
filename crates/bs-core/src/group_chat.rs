@@ -200,7 +200,7 @@ struct ChannelRoutingState {
     paused: bool,
 }
 
-/// Parses `@<slug>` and `@all` mentions from a message body while ignoring email addresses.
+/// Parses `@<slug>`, `@all`, and `@everyone` mentions from a message body while ignoring email addresses.
 pub fn parse_mentions(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -238,6 +238,11 @@ fn is_mention_boundary_char(b: u8) -> bool {
 
 fn is_mention_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Returns `true` when `mention` addresses everyone in the channel (`@all` or `@everyone`).
+pub fn is_broadcast_mention(mention: &str) -> bool {
+    mention.eq_ignore_ascii_case("all") || mention.eq_ignore_ascii_case("everyone")
 }
 
 /// Coordinates many-to-many group chat persistence, HLC causal ordering, `@mention` wakeups,
@@ -673,8 +678,8 @@ impl GroupChatRouter {
     /// Routes a message that another paired node wrote and that federation sync already stored
     /// in `group_messages` (`T8.5`). The message is not stored again.
     ///
-    /// Only Bots the message `@mentions` wake: an unmentioned user message stays with the
-    /// origin node's Main Bot. A Bot message counts as a bot-to-bot turn on this node too, goes
+    /// Only Bots the message `@mentions` wake: an unmentioned user message stays on the
+    /// origin node. A Bot message counts as a bot-to-bot turn on this node too, goes
     /// through the `PolicyGate` check, and pauses the channel at `max_autonomous_turns`, so two
     /// nodes cannot loop forever. A user message resets the count.
     pub async fn route_synced_message(
@@ -920,25 +925,11 @@ impl GroupChatRouter {
             return explicitly_woken;
         }
 
-        // On a Project channel, unmentioned user messages route to the Project's Main Bot, else to
-        // the coordinator (Crewmate) when the Project attaches it (`FR-U2`).
+        // On a Project channel ("Everyone"), an unmentioned user message wakes every Bot in
+        // the Project. Each Bot decides from its role and the channel whether to answer or
+        // stay silent (`NO_REPLY`).
         if project_id.is_some() {
-            if let Some(main) = scoped
-                .iter()
-                .find(|p| p.is_main)
-                .or_else(|| scoped.iter().find(|p| p.bot_id.as_str() == MAIN_BOT_ID))
-            {
-                return vec![main.bot_id.clone()];
-            }
-            if let Some((_, scheduler)) = self.scheduler() {
-                if let Some(coordinator) = scheduler
-                    .project_bots(project_id)
-                    .into_iter()
-                    .find(|b| b.coordinator)
-                {
-                    return vec![coordinator.bot_id];
-                }
-            }
+            return scoped.into_iter().map(|p| p.bot_id).collect();
         }
 
         Vec::new()
@@ -1211,13 +1202,19 @@ fn finish_wake(
     })
 }
 
+fn is_no_reply_sentinel(text: &str) -> bool {
+    let trimmed = text.trim().trim_matches('`').trim();
+    let trimmed = trimmed.strip_suffix('.').unwrap_or(trimmed).trim();
+    trimmed.eq_ignore_ascii_case(NO_REPLY_SENTINEL)
+}
+
 /// The text a completed wake turn posts to the channel, if any.
 fn reply_body(result: &SessionTurnResult) -> Option<String> {
     if result.final_state != SessionState::Completed {
         return None;
     }
     let text = result.output_text.trim();
-    if text.is_empty() || text.eq_ignore_ascii_case(NO_REPLY_SENTINEL) {
+    if text.is_empty() || is_no_reply_sentinel(text) {
         return None;
     }
     Some(text.to_owned())
@@ -1237,19 +1234,29 @@ pub fn wake_prompt(
         recent.push(trigger);
     }
     let skip = recent.len().saturating_sub(WAKE_CONTEXT_MESSAGES);
-    let mut lines = vec![
+    let bot_slug = slug_from_bot_id(bot_id);
+    let directly_mentioned = trigger.mentions.iter().any(|m| {
+        !is_broadcast_mention(m)
+            && (m.eq_ignore_ascii_case(&bot_slug) || m.eq_ignore_ascii_case(bot_id.as_str()))
+    });
+    let sender_label = if trigger.sender_kind == SenderKind::Bot.as_str() {
+        "Bot"
+    } else {
+        "User"
+    };
+    let opening = if directly_mentioned {
         format!(
-            "You are `@{}` in group chat channel `{}`. {} `{}` woke you with message `{}`.",
-            slug_from_bot_id(bot_id),
-            trigger.channel_id,
-            if trigger.sender_kind == SenderKind::Bot.as_str() {
-                "Bot"
-            } else {
-                "User"
-            },
-            trigger.sender_id,
-            trigger.msg_id
-        ),
+            "You are `@{bot_slug}` in group chat channel `{}`. {sender_label} `{}` woke you with message `{}`.",
+            trigger.channel_id, trigger.sender_id, trigger.msg_id
+        )
+    } else {
+        format!(
+            "You are `@{bot_slug}` in group chat channel `{}`. {sender_label} `{}` posted message `{}` to everyone in this channel.",
+            trigger.channel_id, trigger.sender_id, trigger.msg_id
+        )
+    };
+    let mut lines = vec![
+        opening,
         String::new(),
         "Recent messages (oldest first):".to_owned(),
     ];
@@ -1260,12 +1267,25 @@ pub fn wake_prompt(
         ));
     }
     lines.push(String::new());
-    lines.push(format!(
-        "Your final answer is posted to `{}` as your message. Mention another Bot with \
-         `@<slug>` only when it must act; every Bot-to-Bot turn counts toward the pause limit. \
-         To stay silent, answer exactly `{NO_REPLY_SENTINEL}` or call `group_chat.ack_no_reply`.",
-        trigger.channel_id
-    ));
+    if directly_mentioned {
+        lines.push(format!(
+            "Your final answer is posted to `{}` as your message. Mention another Bot with \
+             `@<slug>` only when it must act; every Bot-to-Bot turn counts toward the pause limit. \
+             To stay silent, answer exactly `{NO_REPLY_SENTINEL}` or call `group_chat.ack_no_reply`.",
+            trigger.channel_id
+        ));
+    } else {
+        lines.push(format!(
+            "Every Bot in this Project received this message (see Sibling Bots in Scope). \
+             Answer if your role fits the request, if everyone was asked to respond, or if you \
+             have something distinct to add. If another sibling Bot is a much better fit and \
+             you have nothing to add, stay silent by answering exactly `{NO_REPLY_SENTINEL}` or \
+             calling `group_chat.ack_no_reply`. Your final answer is posted to `{}` as your \
+             message. Mention another Bot with `@<slug>` only when it must act; every \
+             Bot-to-Bot turn counts toward the pause limit.",
+            trigger.channel_id
+        ));
+    }
     lines.join("\n")
 }
 
@@ -1278,7 +1298,7 @@ fn match_mentions(
     let mut seen = HashSet::new();
 
     for mention in mentions {
-        if mention == "all" {
+        if is_broadcast_mention(mention) {
             for p in scoped {
                 if exclude_sender_id.is_some_and(|s| s == p.bot_id.as_str()) {
                     continue;
@@ -1414,7 +1434,7 @@ mod tests {
         let channel_id = project_channel_id(&proj_id, "general");
         let mut banner_rx = router.subscribe_pause_banners();
 
-        // Unmentioned user message on project channel routes to Main Bot.
+        // Unmentioned user message on project channel ("Everyone") wakes all Project Bots.
         let user_unmentioned = router
             .post_message(GroupChatPost {
                 channel_id: channel_id.clone(),
@@ -1425,7 +1445,10 @@ mod tests {
                 reply_to_msg_id: None,
             })
             .await?;
-        assert_eq!(user_unmentioned.woken_bots, vec![main.clone()]);
+        assert_eq!(
+            user_unmentioned.woken_bots,
+            vec![main.clone(), alice.clone(), bob.clone()]
+        );
         assert_eq!(user_unmentioned.consecutive_bot_turns, 0);
 
         // User wakes @alice -> starts autonomous ping-pong with @bob.
@@ -1756,7 +1779,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheduler_bots_join_project_channels_and_main_bot_answers_unmentioned_posts(
+    async fn scheduler_bots_join_project_channels_and_everyone_wakes_on_unmentioned_posts(
     ) -> Result<()> {
         let dir = TempDir::new()?;
         let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
@@ -1805,7 +1828,7 @@ mod tests {
         assert_eq!(slugs(Some(&proj)), vec!["main", "qa"]);
         assert_eq!(slugs(None), vec!["personal"]);
 
-        // Project inferred from the channel; unmentioned user post goes to the Main Bot.
+        // Project inferred from the channel; unmentioned user post wakes every Project Bot.
         let channel_id = project_channel_id(&proj, "general");
         let outcome = router
             .post_message(GroupChatPost {
@@ -1818,27 +1841,34 @@ mod tests {
             })
             .await?;
         assert_eq!(outcome.message.project_id.as_ref(), Some(&proj));
-        assert_eq!(outcome.woken_bots, vec![BotId::new("bot_main")]);
-        assert_eq!(outcome.woken_sessions.len(), 1);
+        assert_eq!(
+            outcome.woken_bots,
+            vec![BotId::new("bot_main"), BotId::new("bot_qa")]
+        );
+        assert_eq!(outcome.woken_sessions.len(), 2);
 
-        // Main's answer is posted back as a Bot message replying to the user's post.
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // Both Bots' answers are posted back as Bot messages replying to the user's post.
+        let replies = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let msgs = db
                     .group_chat()
                     .list_group_messages_since_hlc(&channel_id, None, None)
                     .await?;
-                if msgs.len() >= 2 {
-                    return Ok::<_, anyhow::Error>(msgs[1].clone());
+                if msgs.len() >= 3 {
+                    return Ok::<_, anyhow::Error>(msgs[1..].to_vec());
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await??;
-        assert_eq!(reply.sender_id, "bot_main");
-        assert_eq!(reply.body, "On it.");
-        assert_eq!(reply.reply_to_msg_id, Some(outcome.message.msg_id.clone()));
-        assert_eq!(router.channel_turn_count(&channel_id), 1);
+        let mut reply_senders: Vec<String> = replies.iter().map(|r| r.sender_id.clone()).collect();
+        reply_senders.sort();
+        assert_eq!(reply_senders, vec!["bot_main", "bot_qa"]);
+        for reply in &replies {
+            assert_eq!(reply.body, "On it.");
+            assert_eq!(reply.reply_to_msg_id, Some(outcome.message.msg_id.clone()));
+        }
+        assert_eq!(router.channel_turn_count(&channel_id), 2);
 
         let session = db
             .sessions()
@@ -1850,18 +1880,171 @@ mod tests {
             Some(group_session_channel_key(&channel_id, &BotId::new("bot_main")).as_str())
         );
 
-        // The chat turn got the PromptBuilder preamble: siblings and the hygiene rule.
-        let (bot, prompt, system) =
-            executor.prompts.lock().unwrap_or_else(|p| p.into_inner())[0].clone();
-        assert_eq!(bot, Some(BotId::new("bot_main")));
-        assert!(prompt.contains("What is the status?"));
-        assert!(system.contains("`@qa`"));
-        assert!(!system.contains("`@personal`"));
-        assert!(system.contains(crate::prompt_builder::PROJECT_STATE_HYGIENE_RULE));
+        // The chat turn got the PromptBuilder preamble (siblings + hygiene rule) and the broadcast wake prompt.
+        let prompts = executor
+            .prompts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (_, main_prompt, main_system) = prompts
+            .iter()
+            .find(|(bot, _, _)| *bot == Some(BotId::new("bot_main")))
+            .ok_or_else(|| anyhow::anyhow!("main prompt missing"))?;
+        assert!(main_prompt.contains("What is the status?"));
+        assert!(main_prompt.contains("to everyone in this channel"));
+        assert!(main_prompt.contains("Every Bot in this Project received this message"));
+        assert!(main_system.contains("`@qa`"));
+        assert!(!main_system.contains("`@personal`"));
+        assert!(main_system.contains(crate::prompt_builder::PROJECT_STATE_HYGIENE_RULE));
+
+        // Explicit @qa wakes only QA, with a direct wake prompt.
+        let direct = router
+            .post_message(GroupChatPost {
+                channel_id: channel_id.clone(),
+                project_id: Some(proj.clone()),
+                sender_kind: SenderKind::User,
+                sender_id: "user".to_owned(),
+                body: "@qa run the smoke suite".to_owned(),
+                reply_to_msg_id: None,
+            })
+            .await?;
+        assert_eq!(direct.woken_bots, vec![BotId::new("bot_qa")]);
 
         // Unregistered Bots leave the channel at once.
         assert!(scheduler.unregister_bot(Some(&proj), &BotId::new("bot_qa")));
         assert_eq!(slugs(Some(&proj)), vec!["main"]);
+        Ok(())
+    }
+
+    /// Executor whose reply depends on which Bot is running.
+    struct PerBotExecutor {
+        replies: HashMap<BotId, String>,
+    }
+
+    impl crate::scheduler::SessionExecutor for PerBotExecutor {
+        fn execute_turn(
+            &self,
+            ctx: crate::scheduler::SessionTurnContext,
+            _cancel: crate::scheduler::CancellationToken,
+        ) -> BoxFuture<'_, crate::error::Result<SessionTurnResult>> {
+            let answer = ctx
+                .bot_id
+                .as_ref()
+                .and_then(|id| self.replies.get(id))
+                .cloned()
+                .unwrap_or_else(|| NO_REPLY_SENTINEL.to_owned());
+            Box::pin(async move { Ok(SessionTurnResult::completed(answer)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn everyone_channel_wakes_all_project_bots_and_silences_no_reply() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = StorageDb::open_and_migrate(dir.path().join("state.db")).await?;
+        let node_id = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node_id.clone()));
+        let gate: Arc<dyn PolicyGate> = Arc::new(AllowAllV1PolicyGate::new(db.clone()));
+        let mut replies = HashMap::new();
+        replies.insert(BotId::new("bot_crewmate"), "`NO_REPLY`".to_owned());
+        replies.insert(BotId::new("bot_reviewer"), "Looks solid.".to_owned());
+        replies.insert(BotId::new("bot_designer"), "NO_REPLY.".to_owned());
+        let executor = Arc::new(PerBotExecutor { replies });
+        let scheduler = Arc::new(SessionScheduler::new(
+            node_id.clone(),
+            db.clone(),
+            Arc::clone(&hub),
+            Arc::clone(&gate),
+            executor as Arc<dyn crate::scheduler::SessionExecutor>,
+            Arc::new(bs_sandbox::WorktreeManager::new()),
+        ));
+        let proj = ProjectId::new("proj_acme");
+        let mut coord = manifest("Crewmate");
+        coord.coordinator = true;
+        scheduler.register_bot(Some(proj.clone()), BotId::new("bot_crewmate"), coord, None);
+        scheduler.register_bot(
+            Some(proj.clone()),
+            BotId::new("bot_reviewer"),
+            manifest("Reviewer"),
+            None,
+        );
+        scheduler.register_bot(
+            Some(proj.clone()),
+            BotId::new("bot_designer"),
+            manifest("Designer"),
+            None,
+        );
+
+        let router = Arc::new(GroupChatRouter::new(node_id, db.clone(), hub, gate));
+        router.attach_scheduler(&scheduler);
+        let channel_id = project_workspace_channel_id(&proj);
+
+        // Unmentioned message in Everyone wakes all three Bots; only Reviewer posts, while
+        // Crewmate (`NO_REPLY`) and Designer (NO_REPLY.) stay silent.
+        let outcome = router
+            .post_message(GroupChatPost {
+                channel_id: channel_id.clone(),
+                project_id: Some(proj.clone()),
+                sender_kind: SenderKind::User,
+                sender_id: "user".to_owned(),
+                body: "Can someone review the auth diff?".to_owned(),
+                reply_to_msg_id: None,
+            })
+            .await?;
+        assert_eq!(
+            outcome.woken_bots,
+            vec![
+                BotId::new("bot_crewmate"),
+                BotId::new("bot_designer"),
+                BotId::new("bot_reviewer"),
+            ]
+        );
+
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let msgs = db
+                    .group_chat()
+                    .list_group_messages_since_hlc(&channel_id, None, None)
+                    .await?;
+                if msgs.len() >= 2 && scheduler.running_turn_count() == 0 {
+                    return Ok::<_, anyhow::Error>(msgs);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert_eq!(reply.len(), 2);
+        assert_eq!(reply[1].sender_id, "bot_reviewer");
+        assert_eq!(reply[1].body, "Looks solid.");
+        assert_eq!(router.channel_turn_count(&channel_id), 1);
+
+        // `@everyone` also broadcasts to all Project Bots (excluding the sender for Bot posts).
+        let broadcast = router
+            .post_message(GroupChatPost {
+                channel_id: channel_id.clone(),
+                project_id: Some(proj.clone()),
+                sender_kind: SenderKind::Bot,
+                sender_id: "bot_crewmate".to_owned(),
+                body: "@everyone sync up please".to_owned(),
+                reply_to_msg_id: None,
+            })
+            .await?;
+        assert_eq!(
+            broadcast.woken_bots,
+            vec![BotId::new("bot_designer"), BotId::new("bot_reviewer")]
+        );
+
+        // Unmentioned post on a global channel still wakes nobody.
+        let global = router
+            .post_message(GroupChatPost {
+                channel_id: global_channel_id("general"),
+                project_id: None,
+                sender_kind: SenderKind::User,
+                sender_id: "user".to_owned(),
+                body: "hello".to_owned(),
+                reply_to_msg_id: None,
+            })
+            .await?;
+        assert!(global.woken_bots.is_empty());
         Ok(())
     }
 
@@ -1981,12 +2164,21 @@ mod tests {
         let prompt = wake_prompt(trigger, &bot, &msgs);
         assert_eq!(prompt, wake_prompt(trigger, &bot, &msgs));
         assert!(prompt.starts_with("You are `@bob` in group chat channel `global:general`."));
+        assert!(prompt.contains("to everyone in this channel"));
+        assert!(prompt.contains("Every Bot in this Project received this message"));
         // Messages after the trigger are left out; only the last 20 up to it are kept.
         assert!(prompt.contains("body 25"));
         assert!(!prompt.contains("body 26"));
         assert!(prompt.contains("body 6"));
         assert!(!prompt.contains("body 5\n"));
         assert_eq!(prompt.matches("- [msg_").count(), WAKE_CONTEXT_MESSAGES);
+
+        // Direct @mention uses the focused prompt instead of the broadcast guidance.
+        let mut direct_trigger = trigger.clone();
+        direct_trigger.mentions = vec!["bob".to_owned()];
+        let direct_prompt = wake_prompt(&direct_trigger, &bot, &msgs);
+        assert!(direct_prompt.contains("woke you with message `msg_25`"));
+        assert!(!direct_prompt.contains("Every Bot in this Project received this message"));
     }
 
     #[test]

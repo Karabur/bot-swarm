@@ -355,7 +355,9 @@ mod tests {
         let bin = Path::new("/opt/Bot Swarm/bot-swarm");
         let mut req = request(true, Some("thread_1"));
         // No socket: no MCP server.
-        assert!(!build_codex_args(&req, bin).iter().any(|a| a == "-c"));
+        assert!(!build_codex_args(&req, bin)
+            .iter()
+            .any(|a| a.starts_with("mcp_servers.")));
 
         req.mcp_sock_path = Some("/run/bs/mcp.sock".into());
         req.mcp_token = Some("secret-token-123".to_owned());

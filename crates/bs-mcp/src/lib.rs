@@ -51,7 +51,8 @@ pub use tools::{
     TOOL_CONTEXT_LIST, TOOL_CONTEXT_LIST_MOUNTS, TOOL_CONTEXT_READ, TOOL_CONTEXT_SEARCH,
     TOOL_CONTEXT_WRITE_PROJECT_NOTE, TOOL_GROUP_CHAT_ACK_NO_REPLY, TOOL_GROUP_CHAT_LIST_CHANNELS,
     TOOL_GROUP_CHAT_POST, TOOL_GROUP_CHAT_READ, TOOL_MCP_AUTHORIZE, TOOL_MCP_CALL,
-    TOOL_MCP_CREATE_SERVER, TOOL_MCP_LIST_ACTIONS, TOOL_MCP_LIST_SERVERS, TOOL_MCP_REQUEST_STATUS,
+    TOOL_MCP_CREATE_SERVER, TOOL_MCP_DELETE_SERVER, TOOL_MCP_LIST_ACTIONS, TOOL_MCP_LIST_SERVERS,
+    TOOL_MCP_REQUEST_STATUS, TOOL_MCP_REVOKE_AUTH, TOOL_MCP_SET_ENABLED, TOOL_MCP_UPDATE_SERVER,
     TOOL_MEMORY_APPEND, TOOL_MEMORY_DELETE,
     TOOL_MEMORY_SEARCH, TOOL_PACKAGE_LIST, TOOL_SESSION_CANCEL, TOOL_SESSION_GET,
     TOOL_SESSION_LIST, TOOL_SESSION_SPAWN_TASK, TOOL_SESSION_STEER, TOOL_SUBAGENT_CANCEL,
@@ -636,19 +637,28 @@ mod tests {
         let list_result: ToolsListResult =
             serde_json::from_value(list_resp.result.ok_or_else(|| anyhow::anyhow!("missing"))?)?;
         let tool_names: Vec<&str> = list_result.tools.iter().map(|t| t.name.as_str()).collect();
+        let coordinator_only = [
+            TOOL_BOT_DELEGATE_TASK,
+            TOOL_MCP_UPDATE_SERVER,
+            TOOL_MCP_SET_ENABLED,
+            TOOL_MCP_DELETE_SERVER,
+            TOOL_MCP_REVOKE_AUTH,
+        ];
         for canonical in CANONICAL_CORE_TOOL_NAMES
             .iter()
-            .filter(|name| **name != TOOL_BOT_DELEGATE_TASK)
+            .filter(|name| !coordinator_only.contains(name))
         {
             assert!(
                 tool_names.contains(canonical),
                 "missing canonical tool {canonical}"
             );
         }
-        assert!(
-            !tool_names.contains(&TOOL_BOT_DELEGATE_TASK),
-            "only the coordinator delegates"
-        );
+        for restricted in coordinator_only {
+            assert!(
+                !tool_names.contains(&restricted),
+                "only the coordinator may see `{restricted}`"
+            );
+        }
         assert_eq!(
             tool_names
                 .iter()
@@ -1788,6 +1798,107 @@ mod tests {
         assert_eq!(second.id, json!(2));
         tokio::time::timeout(IO_TIMEOUT, bridge).await???;
         assert_eq!(backend.recorded_calls().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_management_tools_are_restricted_to_coordinator_sessions() -> Result<()> {
+        let backend = Arc::new(MockBackend::new(vec![]));
+        let gate = Arc::new(ConfigurablePolicyGate::allow_all());
+        let server = Arc::new(McpServer::new(backend, gate));
+
+        let mgmt_tools = [
+            TOOL_MCP_UPDATE_SERVER,
+            TOOL_MCP_SET_ENABLED,
+            TOOL_MCP_DELETE_SERVER,
+            TOOL_MCP_REVOKE_AUTH,
+        ];
+
+        // Non-coordinator bot does not see or call management tools.
+        let regular = make_principal(SessionKind::Chat, Some("bot_dev"));
+        let mut reg_tok = Some(server.register_session_token(regular));
+        let list_resp = server
+            .handle_request(
+                &mut reg_tok,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(1)),
+                    method: METHOD_TOOLS_LIST.to_owned(),
+                    params: None,
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing tools/list response"))?;
+        let list_result: ToolsListResult =
+            serde_json::from_value(list_resp.result.ok_or_else(|| anyhow::anyhow!("missing"))?)?;
+        for tool in mgmt_tools {
+            assert!(!list_result.tools.iter().any(|t| t.name == tool));
+            let call_resp = server
+                .handle_request(
+                    &mut reg_tok,
+                    JsonRpcRequest {
+                        jsonrpc: "2.0".to_owned(),
+                        id: Some(json!(2)),
+                        method: METHOD_TOOLS_CALL.to_owned(),
+                        params: Some(json!({
+                            "name": tool,
+                            "arguments": { "server": "linear", "reason": "test" }
+                        })),
+                    },
+                )
+                .await
+                .ok_or_else(|| anyhow::anyhow!("missing call response"))?;
+            assert_eq!(
+                call_resp.error.as_ref().map(|e| e.code),
+                Some(MCP_ERR_INVALID_SESSION_KIND),
+                "expected InvalidSessionKind for `{tool}`"
+            );
+        }
+
+        // Coordinator sees all 4 management tools and dispatches to backend.
+        let mut coord = make_principal(SessionKind::Chat, Some("bot_crewmate"));
+        coord.coordinator = true;
+        let mut coord_tok = Some(server.register_session_token(coord));
+        let list_resp = server
+            .handle_request(
+                &mut coord_tok,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(3)),
+                    method: METHOD_TOOLS_LIST.to_owned(),
+                    params: None,
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing tools/list response"))?;
+        let list_result: ToolsListResult =
+            serde_json::from_value(list_resp.result.ok_or_else(|| anyhow::anyhow!("missing"))?)?;
+        for tool in mgmt_tools {
+            assert!(
+                list_result.tools.iter().any(|t| t.name == tool),
+                "coordinator missing `{tool}`"
+            );
+            let call_resp = server
+                .handle_request(
+                    &mut coord_tok,
+                    JsonRpcRequest {
+                        jsonrpc: "2.0".to_owned(),
+                        id: Some(json!(4)),
+                        method: METHOD_TOOLS_CALL.to_owned(),
+                        params: Some(json!({
+                            "name": tool,
+                            "arguments": { "server": "linear", "reason": "test" }
+                        })),
+                    },
+                )
+                .await
+                .ok_or_else(|| anyhow::anyhow!("missing call response"))?;
+            assert!(
+                call_resp.error.is_none(),
+                "coordinator should dispatch `{tool}`, got {:?}",
+                call_resp.error
+            );
+        }
         Ok(())
     }
 }

@@ -579,6 +579,8 @@ impl AgentRuntime {
 
         // A self-update outcome wakes the chat that asked for it.
         self.shared.self_update.attach_scheduler(scheduler);
+        // Late MCP server approval / OAuth completion wakes the chat that asked for it.
+        self.shared.mcp_servers.attach_scheduler(scheduler);
         // Hydrate any persisted 1Password / external browser secret providers from state.db,
         // and clean up orphaned browser takeovers / stale unsealed active dirs from prior runs.
         if let (Some(store), Some(providers)) = (

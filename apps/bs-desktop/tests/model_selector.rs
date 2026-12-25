@@ -97,8 +97,8 @@ async fn options_show_the_bot_choice_and_every_cli_provider() -> Result<()> {
     let view = bot_model_options_impl(&state, BOT, None, &installed(&["claude"])).await?;
     assert_eq!(view.bot_id, BotId::new(BOT));
     assert_eq!(view.provider, "claude");
-    assert_eq!(view.model, None);
-    assert_eq!(view.effort, None);
+    assert_eq!(view.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(view.effort, Some(ReasoningEffort::Medium));
     assert!(!view.pending_config_trust);
     let ids: Vec<&str> = view.providers.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(ids, ["claude", "codex", "agy"]);
@@ -173,7 +173,7 @@ async fn a_choice_is_saved_in_bot_toml_and_keeps_the_other_settings() -> Result<
         view
     );
 
-    // Back to the provider's defaults: the keys leave the file.
+    // Passing `None` resolves to the provider's concrete default model and effort.
     let view = bot_set_model_impl(
         &state,
         &first_party(),
@@ -185,10 +185,13 @@ async fn a_choice_is_saved_in_bot_toml_and_keeps_the_other_settings() -> Result<
         &clis,
     )
     .await?;
-    assert_eq!((view.model, view.effort), (None, None));
+    assert_eq!(
+        (view.model.as_deref(), view.effort),
+        (Some("claude-opus-5-5"), Some(ReasoningEffort::Medium))
+    );
     let text = fs::read_to_string(&bot_toml)?;
-    assert!(!text.contains("model ="), "{text}");
-    assert!(!text.contains("effort ="), "{text}");
+    assert!(text.contains("model = \"claude-opus-5-5\""), "{text}");
+    assert!(text.contains("effort = \"medium\""), "{text}");
     Ok(())
 }
 
@@ -216,9 +219,13 @@ async fn a_listed_model_takes_only_its_own_levels_and_a_typed_model_any() -> Res
         }
     };
 
-    // Gemini 4 Carbon has no `max` level.
+    // Gemini 4 Carbon has no `max` level: falls back to its default level (`medium`).
     let view = set("gemini-4-carbon", Some(ReasoningEffort::Max)).await?;
     assert_eq!(view.model.as_deref(), Some("gemini-4-carbon"));
+    assert_eq!(view.effort, Some(ReasoningEffort::Medium));
+    // Orchestrator has no effort levels at all.
+    let view = set("gemini-pro-orchestrator", Some(ReasoningEffort::High)).await?;
+    assert_eq!(view.model.as_deref(), Some("gemini-pro-orchestrator"));
     assert_eq!(view.effort, None);
     let view = set("gemini-4-carbon", Some(ReasoningEffort::High)).await?;
     assert_eq!(view.effort, Some(ReasoningEffort::High));

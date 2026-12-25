@@ -16,8 +16,8 @@ use crate::ipc_commands::{
 };
 use crate::state::DesktopHostState;
 use bs_harnesses::{
-    cli_models, find_cli_model, parse_api_harness_spec, parse_cli_harness_spec, validate_model_id,
-    CliHarnessKind,
+    cli_models, default_cli_effort, default_cli_model, find_cli_model, parse_api_harness_spec,
+    parse_cli_harness_spec, validate_model_id, CliHarnessKind,
 };
 use bs_proto::{BotId, BotManifest, ProjectId, ReasoningEffort};
 use bs_storage::{ConfigTrustVerifier, StoredTrustStatus, TrustStatus};
@@ -179,8 +179,23 @@ fn view_of(
                 .collect(),
         })
         .collect();
-    let model = match &current {
-        BotProvider::Cli(_) => manifest.model.clone(),
+    let (model, effort) = match &current {
+        BotProvider::Cli(kind) => {
+            let model = manifest
+                .model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| default_cli_model(*kind).id.to_owned());
+            let effort = match manifest.effort {
+                Some(level) => match find_cli_model(*kind, &model) {
+                    Some(listed) if listed.efforts.contains(&level) => Some(level),
+                    Some(_) => default_cli_effort(*kind, &model),
+                    None => Some(level),
+                },
+                None => default_cli_effort(*kind, &model),
+            };
+            (Some(model), effort)
+        }
         BotProvider::Api { provider, model } => {
             // The API provider the Bot is on, with its one known model.
             providers.push(ModelProviderView {
@@ -194,19 +209,16 @@ fn view_of(
                     efforts: Vec::new(),
                 }],
             });
-            Some(model.clone())
+            (Some(model.clone()), None)
         }
-        BotProvider::Other(_) => None,
+        BotProvider::Other(_) => (None, None),
     };
     BotModelView {
         bot_id,
         project_id,
         provider: current.id(),
         model,
-        effort: match current {
-            BotProvider::Cli(_) => manifest.effort,
-            _ => None,
-        },
+        effort,
         pending_config_trust: false,
         pending_reason: None,
         providers,
@@ -275,12 +287,15 @@ fn apply_choice(
         }
         next.harness = provider.to_owned();
     }
-    // A listed model takes only its own levels.
-    let effort = match model.as_deref().and_then(|m| find_cli_model(kind, m)) {
-        Some(listed) => effort.filter(|level| listed.efforts.contains(level)),
-        None => effort,
+    let resolved_model = model.unwrap_or_else(|| default_cli_model(kind).id.to_owned());
+    // A listed model takes only its own levels; unset or unsupported levels fall back to its default.
+    let effort = match find_cli_model(kind, &resolved_model) {
+        Some(listed) => effort
+            .filter(|level| listed.efforts.contains(level))
+            .or_else(|| default_cli_effort(kind, &resolved_model)),
+        None => effort.or_else(|| default_cli_effort(kind, &resolved_model)),
     };
-    next.model = model;
+    next.model = Some(resolved_model);
     next.effort = effort;
     Ok(next)
 }

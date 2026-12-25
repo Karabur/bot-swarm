@@ -237,6 +237,11 @@
   padding-left: 22px;
   font-size: var(--bs-font-size-md);
 }
+.bs-crew-nested-line {
+  min-height: 28px;
+  padding-left: calc(44px + var(--bs-space-8));
+  font-size: var(--bs-font-size-md);
+}
 .bs-crew-mark {
   flex: none;
   display: inline-flex;
@@ -322,9 +327,92 @@
 
 /* ---------- Center ---------- */
 
+/* The model popover is placed against the page. */
 .bs-crew-page {
+  position: relative;
   height: 100%;
 }
+
+/* A Bot or Project page starts with the box in the middle. Its topic groups wait at the bottom. */
+.bs-crew-page-topics {
+  overflow: hidden;
+}
+.bs-crew-page-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.bs-crew-compose {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  padding: var(--bs-space-24);
+}
+/* Auto margins center the box, but become zero when a decision or a small window needs scrolling. */
+.bs-crew-compose-inner {
+  flex: none;
+  width: 100%;
+  margin-block: auto;
+}
+.bs-crew-compose-inner > .bs-composer-dock {
+  padding: 0;
+}
+.bs-crew-compose-inner > .bs-approval-panel {
+  width: 100%;
+  max-width: var(--bs-content-width);
+  margin: 0 auto var(--bs-space-8);
+}
+/* The padding is included in the width so the collapsed rows align with the composer. */
+.bs-crew-page-bottom {
+  flex: none;
+  width: 100%;
+  max-width: calc(var(--bs-content-width) + 2 * var(--bs-space-24));
+  max-height: 50vh;
+  margin: 0 auto;
+  padding: 0 var(--bs-space-24) var(--bs-space-16);
+  overflow-y: auto;
+}
+.bs-crew-topic-section {
+  flex: none;
+}
+.bs-crew-topic-section-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-8);
+  min-height: 32px;
+  padding: var(--bs-space-4) var(--bs-space-8);
+  border-radius: var(--bs-radius-sm);
+  color: var(--bs-text-muted);
+  font-size: var(--bs-font-size-md);
+  list-style: none;
+  cursor: pointer;
+}
+.bs-crew-topic-section-summary::-webkit-details-marker {
+  display: none;
+}
+.bs-crew-topic-section-summary::marker {
+  content: "";
+}
+.bs-crew-topic-section-summary:hover {
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text);
+}
+.bs-crew-topic-section-icon {
+  transition: transform var(--bs-motion);
+}
+.bs-crew-topic-section[open] .bs-crew-topic-section-icon {
+  transform: rotate(90deg);
+}
+.bs-crew-topic-section-summary > .bs-crew-count {
+  margin-left: auto;
+}
+.bs-crew-topic-section-body {
+  padding-top: var(--bs-space-4);
+}
+
 .bs-crew-scroll {
   flex: 1;
   min-height: 0;
@@ -407,8 +495,9 @@
 .bs-crew-head-top > .bs-crew-text {
   flex: 0 1 auto;
 }
-/* The title looks like text. A click makes it a field of the same size. */
-.bs-topic-title {
+/* The topic title looks like text; the Bot title is a button that opens its profile. */
+.bs-topic-title,
+.bs-bot-title {
   appearance: none;
   display: block;
   max-width: 100%;
@@ -425,8 +514,12 @@
   white-space: nowrap;
   cursor: text;
 }
-.bs-topic-title:hover {
+.bs-topic-title:hover,
+.bs-bot-title:hover {
   background: var(--bs-fill);
+}
+.bs-bot-title {
+  cursor: pointer;
 }
 .bs-topic-title-input {
   flex: 1;

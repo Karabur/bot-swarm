@@ -96,7 +96,7 @@ All of this goes through Core MCP tools. A Bot never writes another Bot's files.
   - `swarm.list_bots` gives the coordinator every Bot of the node, its Projects and its running sessions. `session.list` (with `bot_id`) and `session.get` read the sessions of every Bot.
   - **`bot.delegate_task`** (coordinator chat sessions only) starts a `task` session of another Bot, in a Project that the Bot is attached to or without a Project. The brief is the task's prompt; the Bot does not see the coordinator's chat. The task's callback comes back to the coordinator's chat ("The task … that you gave to @bot …"; `TaskCallbackEvent.delegated_to`).
   - Any Bot may steer or cancel the tasks that its own chats gave to other Bots. Reading a session does not give control of it.
-  - On a Project channel, a user message without a mention goes to `bot_main`, else to the coordinator when the Project attaches it.
+  - On a Project channel ("Everyone"), a user message without a mention (or with `@everyone` / `@all`) wakes every Bot attached to the Project; each Bot answers if its role fits or it has something distinct to add, else stays silent (`NO_REPLY`). Mentioning `@<slug>` wakes only that Bot.
 - **`bot.*` is Core's namespace.** Plugins cannot register a tool there, and an extra tool with such a name is never listed or called.
 
 ### 2.2 Dual-Backend Harness Runner (`FR-U2`, `FR-S7`)

@@ -1,34 +1,37 @@
 //! Managed external MCP server lifecycle, vault-backed credentials, OAuth 2.1 orchestration,
 //! and Core MCP `mcp.*` tool handlers (`global` / `project` / `bot` scopes).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock, Weak};
 use std::time::Duration;
 
-use bs_core::CancellationToken;
+use bs_core::{CancellationToken, ChatTurnOrigin, SessionScheduler};
 use bs_mcp::{
     validate_http_mcp_url, CallToolResult, ExternalMcpCapabilities, ExternalMcpClient,
     HttpClientConfig, McpActionsList, McpClientError, McpSessionPrincipal, StdioClientConfig,
-    TOOL_MCP_AUTHORIZE, TOOL_MCP_CALL, TOOL_MCP_CREATE_SERVER, TOOL_MCP_LIST_ACTIONS,
-    TOOL_MCP_LIST_SERVERS, TOOL_MCP_REQUEST_STATUS,
+    TOOL_MCP_AUTHORIZE, TOOL_MCP_CALL, TOOL_MCP_CREATE_SERVER, TOOL_MCP_DELETE_SERVER,
+    TOOL_MCP_LIST_ACTIONS, TOOL_MCP_LIST_SERVERS, TOOL_MCP_REQUEST_STATUS, TOOL_MCP_REVOKE_AUTH,
+    TOOL_MCP_SET_ENABLED, TOOL_MCP_UPDATE_SERVER,
 };
-use bs_proto::{PolicyAction, PolicyDecision, TriggerProvenance};
+use bs_proto::{BotId, PolicyAction, PolicyDecision, ProjectId, SessionId, SessionKind, TriggerProvenance};
 use bs_storage::{
-    new_mcp_request_id, new_mcp_server_id, validate_mcp_auth_kind, validate_mcp_server_name,
-    McpAuthMetadata, McpServerRecord, McpServerRequestRecord, McpServerScope, McpTransportConfig,
-    NewAuditLog, StorageDb, MCP_AUTH_API_KEY, MCP_AUTH_BEARER_TOKEN, MCP_AUTH_HEADERS,
+    is_reserved_swarm_mcp_name, new_mcp_request_id, new_mcp_server_id, validate_mcp_auth_kind,
+    validate_mcp_server_name, validate_mcp_transport_not_swarm_own, McpAuthMetadata,
+    McpServerRecord, McpServerRequestRecord, McpServerScope, McpTransportConfig, NewAuditLog,
+    StorageDb, StoredTrustStatus, MCP_AUTH_API_KEY, MCP_AUTH_BEARER_TOKEN, MCP_AUTH_HEADERS,
     MCP_AUTH_NONE, MCP_AUTH_OAUTH2, MCP_AUTH_STATUS_AUTHORIZED, MCP_AUTH_STATUS_ERROR,
     MCP_AUTH_STATUS_EXPIRED, MCP_AUTH_STATUS_NOT_REQUIRED, MCP_AUTH_STATUS_PENDING,
-    MCP_AUTH_STATUS_UNAUTHORIZED, MCP_REQ_KIND_AUTHORIZE, MCP_REQ_KIND_CREATE,
+    MCP_AUTH_STATUS_UNAUTHORIZED, MCP_REQ_KIND_AUTHORIZE, MCP_REQ_KIND_CREATE, MCP_REQ_KIND_DELETE,
+    MCP_REQ_KIND_REVOKE_AUTH, MCP_REQ_KIND_SET_ENABLED, MCP_REQ_KIND_UPDATE,
     MCP_REQ_STATUS_APPROVED, MCP_REQ_STATUS_DENIED, MCP_REQ_STATUS_PENDING, MCP_SCOPE_BOT,
-    MCP_TRANSPORT_HTTP, MCP_TRANSPORT_STDIO,
+    MCP_TRANSPORT_HTTP, MCP_TRANSPORT_STDIO, SWARM_OWN_MCP_RESTRICTED_MSG,
 };
 use bs_vault::SecretStore;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::mcp_backend::{fail, json_result, parse_args};
@@ -218,6 +221,71 @@ impl From<McpServerRequestRecord> for McpRequestView {
     }
 }
 
+fn ensure_not_swarm_own_mcp_ref(server_ref: &str) -> Result<(), String> {
+    if is_reserved_swarm_mcp_name(server_ref) {
+        return Err(SWARM_OWN_MCP_RESTRICTED_MSG.to_owned());
+    }
+    Ok(())
+}
+
+fn ensure_not_swarm_own_record(record: &McpServerRecord) -> Result<(), String> {
+    if is_reserved_swarm_mcp_name(&record.name) || is_reserved_swarm_mcp_name(&record.server_id) {
+        return Err(SWARM_OWN_MCP_RESTRICTED_MSG.to_owned());
+    }
+    if let Ok(transport) = record.parsed_transport() {
+        validate_mcp_transport_not_swarm_own(&transport).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Non-secret payload stored for a pending `update` MCP server request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpUpdateRequestPayload {
+    pub proposed: UpsertMcpServerInput,
+    #[serde(default)]
+    pub changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_name: Option<String>,
+}
+
+/// Non-secret payload stored for a pending `set_enabled` MCP server request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpSetEnabledRequestPayload {
+    pub server_id: String,
+    pub enabled: bool,
+    pub display_name: String,
+    pub transport_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+}
+
+/// Non-secret payload stored for a pending `delete` MCP server request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpDeleteRequestPayload {
+    pub server_id: String,
+    pub display_name: String,
+    pub transport_kind: String,
+    pub transport: McpTransportConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+}
+
+/// Non-secret payload stored for a pending `revoke_auth` MCP server request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpRevokeAuthRequestPayload {
+    pub server_id: String,
+    pub display_name: String,
+    pub auth_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+}
+
 /// Result returned when starting an OAuth 2.1 browser authorization flow.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthStartResult {
@@ -238,6 +306,13 @@ pub struct McpServerManager {
     connections: RwLock<HashMap<String, Arc<ConnectedServer>>>,
     /// Active OAuth flow abort handles keyed by `server_id`, so re-starting cancels the prior one.
     active_oauth: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// Session scheduler used to wake the originating chat when an approval or OAuth callback
+    /// finishes after the synchronous tool wait timed out.
+    scheduler: StdRwLock<Option<Weak<SessionScheduler>>>,
+    /// `request_id`s currently being synchronously awaited inside `wait_for_request_resolution`.
+    active_waiters: Mutex<HashSet<String>>,
+    /// Instant wakeup signal fired whenever any MCP request is resolved.
+    request_notify: Arc<Notify>,
 }
 
 impl McpServerManager {
@@ -247,7 +322,27 @@ impl McpServerManager {
             secret_store,
             connections: RwLock::new(HashMap::new()),
             active_oauth: Mutex::new(HashMap::new()),
+            scheduler: StdRwLock::new(None),
+            active_waiters: Mutex::new(HashSet::new()),
+            request_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Attaches the node's [`SessionScheduler`] so MCP approvals and OAuth callbacks that finish
+    /// after the synchronous tool wait wake the Bot's chat session automatically.
+    pub fn attach_scheduler(&self, scheduler: &Arc<SessionScheduler>) {
+        *self
+            .scheduler
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(scheduler));
+    }
+
+    fn scheduler(&self) -> Option<Arc<SessionScheduler>> {
+        self.scheduler
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 
     pub fn db(&self) -> &StorageDb {
@@ -326,6 +421,7 @@ impl McpServerManager {
     }
 
     fn validate_transport(transport: &McpTransportConfig) -> Result<(), String> {
+        validate_mcp_transport_not_swarm_own(transport).map_err(|e| e.to_string())?;
         match transport {
             McpTransportConfig::Http { url, .. } => {
                 validate_http_mcp_url(url).map_err(|e| e.to_string())?;
@@ -346,6 +442,10 @@ impl McpServerManager {
         input: UpsertMcpServerInput,
         actor: &str,
     ) -> Result<McpServerSummary, String> {
+        ensure_not_swarm_own_mcp_ref(&input.name)?;
+        if let Some(ref sid) = input.server_id {
+            ensure_not_swarm_own_mcp_ref(sid)?;
+        }
         Self::validate_transport(&input.transport)?;
         let name = validate_mcp_server_name(&input.name).map_err(|e| e.to_string())?;
         let scope = McpServerScope::parse(&input.scope).map_err(|e| e.to_string())?;
@@ -360,6 +460,9 @@ impl McpServerManager {
                 .map_err(|e| e.to_string())?,
             None => None,
         };
+        if let Some(ref ex) = existing {
+            ensure_not_swarm_own_record(ex)?;
+        }
         let server_id = existing
             .as_ref()
             .map(|r| r.server_id.clone())
@@ -441,6 +544,16 @@ impl McpServerManager {
     }
 
     pub async fn delete_server(&self, server_id: &str, actor: &str) -> Result<bool, String> {
+        ensure_not_swarm_own_mcp_ref(server_id)?;
+        if let Some(rec) = self
+            .db
+            .mcp_servers()
+            .get_server(server_id)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            ensure_not_swarm_own_record(&rec)?;
+        }
         self.disconnect_server(server_id).await;
         if let Some(handle) = self.active_oauth.lock().await.remove(server_id) {
             handle.abort();
@@ -465,6 +578,16 @@ impl McpServerManager {
         enabled: bool,
         actor: &str,
     ) -> Result<bool, String> {
+        ensure_not_swarm_own_mcp_ref(server_id)?;
+        if let Some(rec) = self
+            .db
+            .mcp_servers()
+            .get_server(server_id)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            ensure_not_swarm_own_record(&rec)?;
+        }
         let updated = self
             .db
             .mcp_servers()
@@ -494,6 +617,18 @@ impl McpServerManager {
         input: SetMcpAuthInput,
         actor: &str,
     ) -> Result<McpServerSummary, String> {
+        self.set_server_auth_inner(server_id, input, actor, true)
+            .await
+    }
+
+    async fn set_server_auth_inner(
+        &self,
+        server_id: &str,
+        input: SetMcpAuthInput,
+        actor: &str,
+        auto_resolve_authorize_requests: bool,
+    ) -> Result<McpServerSummary, String> {
+        ensure_not_swarm_own_mcp_ref(server_id)?;
         let mut record = self
             .db
             .mcp_servers()
@@ -501,6 +636,7 @@ impl McpServerManager {
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("MCP server `{server_id}` not found"))?;
+        ensure_not_swarm_own_record(&record)?;
 
         let auth_kind = match input.auth_kind.as_deref() {
             Some(raw) => validate_mcp_auth_kind(raw)
@@ -646,6 +782,16 @@ impl McpServerManager {
         )
         .await;
 
+        if auto_resolve_authorize_requests && new_status == MCP_AUTH_STATUS_AUTHORIZED {
+            self.resolve_pending_authorize_requests_for_server(
+                server_id,
+                None,
+                MCP_REQ_STATUS_APPROVED,
+                None,
+            )
+            .await;
+        }
+
         let updated = self
             .db
             .mcp_servers()
@@ -657,6 +803,7 @@ impl McpServerManager {
     }
 
     pub async fn revoke_server_auth(&self, server_id: &str, actor: &str) -> Result<(), String> {
+        ensure_not_swarm_own_mcp_ref(server_id)?;
         let record = self
             .db
             .mcp_servers()
@@ -664,6 +811,7 @@ impl McpServerManager {
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("MCP server `{server_id}` not found"))?;
+        ensure_not_swarm_own_record(&record)?;
         self.delete_all_server_secrets(server_id);
         let status = if record.auth_kind == MCP_AUTH_NONE {
             MCP_AUTH_STATUS_NOT_REQUIRED
@@ -692,6 +840,7 @@ impl McpServerManager {
         resolve_request_id: Option<String>,
         actor: &str,
     ) -> Result<OAuthStartResult, String> {
+        ensure_not_swarm_own_mcp_ref(server_id)?;
         let record = self
             .db
             .mcp_servers()
@@ -699,6 +848,7 @@ impl McpServerManager {
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("MCP server `{server_id}` not found"))?;
+        ensure_not_swarm_own_record(&record)?;
         let McpTransportConfig::Http { url, .. } =
             record.parsed_transport().map_err(|e| e.to_string())?
         else {
@@ -788,6 +938,18 @@ impl McpServerManager {
                                 Some(Some(&err)),
                             )
                             .await;
+                        if let Some(req_id) = resolve_request_id.as_deref() {
+                            let note = format!("OAuth authorization failed: {err}");
+                            manager
+                                .resolve_and_notify_request(
+                                    req_id,
+                                    MCP_REQ_STATUS_DENIED,
+                                    Some(&sid),
+                                    Some(&note),
+                                )
+                                .await;
+                        }
+                        manager.active_oauth.lock().await.remove(&sid);
                         return;
                     }
                     let mut updated_meta = meta_for_bg;
@@ -805,13 +967,14 @@ impl McpServerManager {
                         )
                         .await;
                     manager.disconnect_server(&sid).await;
-                    if let Some(req_id) = resolve_request_id.as_deref() {
-                        let _ = manager
-                            .db
-                            .mcp_servers()
-                            .resolve_request(req_id, MCP_REQ_STATUS_APPROVED, Some(&sid), None)
-                            .await;
-                    }
+                    manager
+                        .resolve_pending_authorize_requests_for_server(
+                            &sid,
+                            resolve_request_id.as_deref(),
+                            MCP_REQ_STATUS_APPROVED,
+                            None,
+                        )
+                        .await;
                     manager
                         .audit(
                             &actor_owned,
@@ -834,6 +997,17 @@ impl McpServerManager {
                             Some(Some(&err)),
                         )
                         .await;
+                    if let Some(req_id) = resolve_request_id.as_deref() {
+                        let note = format!("OAuth authorization failed: {err}");
+                        manager
+                            .resolve_and_notify_request(
+                                req_id,
+                                MCP_REQ_STATUS_DENIED,
+                                Some(&sid),
+                                Some(&note),
+                            )
+                            .await;
+                    }
                 }
                 Err(_) => {
                     let _ = manager
@@ -1367,7 +1541,7 @@ impl McpServerManager {
         Ok(rows.into_iter().map(McpRequestView::from).collect())
     }
 
-    /// Approves a pending bot `create` or `authorize` request.
+    /// Approves a pending bot MCP management or authorization request.
     pub async fn approve_request(
         &self,
         request_id: &str,
@@ -1388,6 +1562,10 @@ impl McpServerManager {
                 req.status
             ));
         }
+        ensure_not_swarm_own_mcp_ref(&req.server_name)?;
+        if let Some(ref sid) = req.server_id {
+            ensure_not_swarm_own_mcp_ref(sid)?;
+        }
 
         let target_server_id = match req.kind.as_str() {
             MCP_REQ_KIND_CREATE => {
@@ -1395,32 +1573,108 @@ impl McpServerManager {
                     .map_err(|e| format!("invalid proposed MCP server payload: {e}"))?;
                 let created = self.upsert_server(input, actor).await?;
                 if let Some(auth) = auth_input {
-                    let _ = self.set_server_auth(&created.server_id, auth, actor).await?;
+                    let _ = self
+                        .set_server_auth_inner(&created.server_id, auth, actor, false)
+                        .await?;
                 }
                 created.server_id
+            }
+            MCP_REQ_KIND_UPDATE => {
+                let sid = req
+                    .server_id
+                    .clone()
+                    .ok_or_else(|| "update request is missing `server_id`".to_owned())?;
+                let existing = self
+                    .db
+                    .mcp_servers()
+                    .get_server(&sid)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("MCP server `{sid}` no longer exists"))?;
+                ensure_not_swarm_own_record(&existing)?;
+                let mut payload: McpUpdateRequestPayload = serde_json::from_str(&req.payload_json)
+                    .map_err(|e| format!("invalid MCP update payload: {e}"))?;
+                payload.proposed.server_id = Some(sid.clone());
+                let updated = self.upsert_server(payload.proposed, actor).await?;
+                if let Some(auth) = auth_input {
+                    let _ = self
+                        .set_server_auth_inner(&updated.server_id, auth, actor, false)
+                        .await?;
+                }
+                updated.server_id
+            }
+            MCP_REQ_KIND_SET_ENABLED => {
+                let sid = req
+                    .server_id
+                    .clone()
+                    .ok_or_else(|| "set_enabled request is missing `server_id`".to_owned())?;
+                let existing = self
+                    .db
+                    .mcp_servers()
+                    .get_server(&sid)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("MCP server `{sid}` no longer exists"))?;
+                ensure_not_swarm_own_record(&existing)?;
+                let payload: McpSetEnabledRequestPayload = serde_json::from_str(&req.payload_json)
+                    .map_err(|e| format!("invalid MCP set_enabled payload: {e}"))?;
+                self.set_enabled(&sid, payload.enabled, actor).await?;
+                sid
+            }
+            MCP_REQ_KIND_DELETE => {
+                let sid = req
+                    .server_id
+                    .clone()
+                    .ok_or_else(|| "delete request is missing `server_id`".to_owned())?;
+                let existing = self
+                    .db
+                    .mcp_servers()
+                    .get_server(&sid)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("MCP server `{sid}` no longer exists"))?;
+                ensure_not_swarm_own_record(&existing)?;
+                self.delete_server(&sid, actor).await?;
+                sid
+            }
+            MCP_REQ_KIND_REVOKE_AUTH => {
+                let sid = req
+                    .server_id
+                    .clone()
+                    .ok_or_else(|| "revoke_auth request is missing `server_id`".to_owned())?;
+                let existing = self
+                    .db
+                    .mcp_servers()
+                    .get_server(&sid)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("MCP server `{sid}` no longer exists"))?;
+                ensure_not_swarm_own_record(&existing)?;
+                self.revoke_server_auth(&sid, actor).await?;
+                sid
             }
             MCP_REQ_KIND_AUTHORIZE => {
                 let sid = req
                     .server_id
                     .clone()
                     .ok_or_else(|| "authorize request is missing `server_id`".to_owned())?;
+                let srv = self
+                    .db
+                    .mcp_servers()
+                    .get_server(&sid)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("MCP server `{sid}` no longer exists"))?;
+                ensure_not_swarm_own_record(&srv)?;
                 if let Some(auth) = auth_input {
-                    let _ = self.set_server_auth(&sid, auth, actor).await?;
-                } else {
-                    let srv = self
-                        .db
-                        .mcp_servers()
-                        .get_server(&sid)
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("MCP server `{sid}` no longer exists"))?;
-                    if srv.auth_kind != MCP_AUTH_NONE && srv.auth_status != MCP_AUTH_STATUS_AUTHORIZED
-                    {
-                        return Err(
-                            "provide credentials or complete OAuth sign-in before approving authorization"
-                                .to_owned(),
-                        );
-                    }
+                    let _ = self.set_server_auth_inner(&sid, auth, actor, false).await?;
+                } else if srv.auth_kind != MCP_AUTH_NONE
+                    && srv.auth_status != MCP_AUTH_STATUS_AUTHORIZED
+                {
+                    return Err(
+                        "provide credentials or complete OAuth sign-in before approving authorization"
+                            .to_owned(),
+                    );
                 }
                 sid
             }
@@ -1458,6 +1712,7 @@ impl McpServerManager {
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("MCP request `{request_id}` not found"))?;
+        self.notify_request_resolved(&updated).await;
         Ok(McpRequestView::from(updated))
     }
 
@@ -1510,7 +1765,105 @@ impl McpServerManager {
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("MCP request `{request_id}` not found"))?;
+        self.notify_request_resolved(&updated).await;
         Ok(McpRequestView::from(updated))
+    }
+
+    /// Resolves `request_id` (if still pending) and wakes any synchronous waiter or the
+    /// originating chat session.
+    async fn resolve_and_notify_request(
+        &self,
+        request_id: &str,
+        status: &str,
+        server_id: Option<&str>,
+        user_note: Option<&str>,
+    ) {
+        let Ok(true) = self
+            .db
+            .mcp_servers()
+            .resolve_request(request_id, status, server_id, user_note)
+            .await
+        else {
+            return;
+        };
+        if let Ok(Some(updated)) = self.db.mcp_servers().get_request(request_id).await {
+            self.notify_request_resolved(&updated).await;
+        }
+    }
+
+    /// Resolves `explicit_request_id` (if any) and every other pending `authorize` request
+    /// targeting `server_id`, waking each waiter or originating chat session.
+    async fn resolve_pending_authorize_requests_for_server(
+        &self,
+        server_id: &str,
+        explicit_request_id: Option<&str>,
+        status: &str,
+        user_note: Option<&str>,
+    ) {
+        let mut to_resolve: Vec<String> = Vec::new();
+        if let Some(req_id) = explicit_request_id {
+            to_resolve.push(req_id.to_owned());
+        }
+        if let Ok(pending) = self.db.mcp_servers().list_pending_requests().await {
+            for req in pending {
+                if req.kind == MCP_REQ_KIND_AUTHORIZE
+                    && req.server_id.as_deref() == Some(server_id)
+                    && !to_resolve.iter().any(|id| id == &req.request_id)
+                {
+                    to_resolve.push(req.request_id);
+                }
+            }
+        }
+        for req_id in to_resolve {
+            self.resolve_and_notify_request(&req_id, status, Some(server_id), user_note)
+                .await;
+        }
+    }
+
+    /// Wakes an active synchronous waiter for `req`, or — when the tool call already timed out
+    /// and returned `pending` — queues a notice turn on the originating chat session so the Bot
+    /// resumes automatically.
+    async fn notify_request_resolved(&self, req: &McpServerRequestRecord) {
+        self.request_notify.notify_waiters();
+        let has_active_waiter = self.active_waiters.lock().await.contains(&req.request_id);
+        if has_active_waiter {
+            return;
+        }
+        let Some(scheduler) = self.scheduler() else {
+            return;
+        };
+        let session_id = SessionId::new(req.session_id.clone());
+        let chat_id = match self.db.sessions().get_session(&session_id).await {
+            Ok(Some(rec)) if rec.kind == SessionKind::Chat => rec.session_id,
+            Ok(Some(rec)) => match rec.origin_session_id {
+                Some(origin) => origin,
+                None => return,
+            },
+            _ => return,
+        };
+        let origin = ChatTurnOrigin::McpRequest {
+            request_id: req.request_id.clone(),
+        };
+        let prompt = mcp_request_callback_prompt(req);
+        match scheduler.deliver_notice_turn(&chat_id, origin, prompt).await {
+            Ok(true) => {
+                tracing::info!(
+                    request_id = %req.request_id,
+                    session_id = %chat_id,
+                    status = %req.status,
+                    "MCP request outcome delivered to chat session"
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    request_id = %req.request_id,
+                    session_id = %chat_id,
+                    error = %err,
+                    "could not wake chat session with MCP request outcome"
+                );
+            }
+        }
     }
 
     async fn wait_for_request_resolution(
@@ -1519,8 +1872,37 @@ impl McpServerManager {
         cancel: Option<CancellationToken>,
         wait: Duration,
     ) -> Result<McpServerRequestRecord, String> {
+        self.active_waiters
+            .lock()
+            .await
+            .insert(request_id.to_owned());
+        let res = self
+            .wait_for_request_resolution_inner(request_id, cancel, wait)
+            .await;
+        // Remove from `active_waiters` BEFORE the final DB check so no resolution racing with
+        // the deadline can skip both the waiter and `deliver_notice_turn`.
+        self.active_waiters.lock().await.remove(request_id);
+        match res {
+            Ok(rec) if rec.status == MCP_REQ_STATUS_PENDING => self
+                .db
+                .mcp_servers()
+                .get_request(request_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("MCP request `{request_id}` disappeared")),
+            other => other,
+        }
+    }
+
+    async fn wait_for_request_resolution_inner(
+        &self,
+        request_id: &str,
+        cancel: Option<CancellationToken>,
+        wait: Duration,
+    ) -> Result<McpServerRequestRecord, String> {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
+            let notified = self.request_notify.notified();
             let rec = self
                 .db
                 .mcp_servers()
@@ -1531,9 +1913,11 @@ impl McpServerManager {
             if rec.status != MCP_REQ_STATUS_PENDING {
                 return Ok(rec);
             }
-            if tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 return Ok(rec);
             }
+            let sleep_for = (deadline - now).min(MCP_REQUEST_POLL_INTERVAL);
             if let Some(ref token) = cancel {
                 if token.is_cancelled() {
                     let _ = self
@@ -1551,12 +1935,85 @@ impl McpServerManager {
                 }
                 tokio::select! {
                     _ = token.cancelled() => continue,
-                    _ = tokio::time::sleep(MCP_REQUEST_POLL_INTERVAL) => {}
+                    _ = notified => {}
+                    _ = tokio::time::sleep(sleep_for) => {}
                 }
             } else {
-                tokio::time::sleep(MCP_REQUEST_POLL_INTERVAL).await;
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
             }
         }
+    }
+}
+
+/// First words of the callback notice turn that wakes a chat when a pending MCP request resolves
+/// after the synchronous tool wait returned `pending`.
+pub const MCP_REQUEST_CALLBACK_MARKER: &str = "[MCP server]";
+
+/// Builds the system notice prompt delivered to the Bot's chat when `req` resolves asynchronously.
+pub fn mcp_request_callback_prompt(req: &McpServerRequestRecord) -> String {
+    let name = &req.server_name;
+    let id_suffix = req
+        .server_id
+        .as_deref()
+        .map(|id| format!(" (`{id}`)"))
+        .unwrap_or_default();
+    let note_suffix = req
+        .user_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| format!(" Note: {n}"))
+        .unwrap_or_default();
+
+    if req.status == MCP_REQ_STATUS_APPROVED {
+        match req.kind.as_str() {
+            MCP_REQ_KIND_AUTHORIZE => format!(
+                "{MCP_REQUEST_CALLBACK_MARKER} The user completed authorization for MCP server `{name}`{id_suffix} (request `{}`). You can call `mcp.list_actions` and `mcp.call` on `{name}` now. Continue where you left off and tell the user.{note_suffix}",
+                req.request_id
+            ),
+            MCP_REQ_KIND_CREATE => format!(
+                "{MCP_REQUEST_CALLBACK_MARKER} The user approved creating MCP server `{name}`{id_suffix} (scope: `{}`, request `{}`). Continue where you left off (inspect its actions or request authorization if needed) and tell the user.{note_suffix}",
+                req.scope, req.request_id
+            ),
+            MCP_REQ_KIND_UPDATE => format!(
+                "{MCP_REQUEST_CALLBACK_MARKER} The user approved updating MCP server `{name}`{id_suffix} (request `{}`). Continue where you left off and tell the user.{note_suffix}",
+                req.request_id
+            ),
+            MCP_REQ_KIND_SET_ENABLED => {
+                let enabled = serde_json::from_str::<Value>(&req.payload_json)
+                    .ok()
+                    .and_then(|v| v.get("enabled").and_then(Value::as_bool));
+                let verb = match enabled {
+                    Some(true) => "enabling",
+                    Some(false) => "disabling",
+                    None => "toggling",
+                };
+                format!(
+                    "{MCP_REQUEST_CALLBACK_MARKER} The user approved {verb} MCP server `{name}`{id_suffix} (request `{}`). Continue where you left off and tell the user.{note_suffix}",
+                    req.request_id
+                )
+            }
+            MCP_REQ_KIND_DELETE => format!(
+                "{MCP_REQUEST_CALLBACK_MARKER} The user approved deleting MCP server `{name}`{id_suffix} (request `{}`). Tell the user it has been removed.{note_suffix}",
+                req.request_id
+            ),
+            MCP_REQ_KIND_REVOKE_AUTH => format!(
+                "{MCP_REQUEST_CALLBACK_MARKER} The user approved revoking stored credentials for MCP server `{name}`{id_suffix} (request `{}`). Tell the user.{note_suffix}",
+                req.request_id
+            ),
+            _ => format!(
+                "{MCP_REQUEST_CALLBACK_MARKER} The user approved your `{}` request for MCP server `{name}`{id_suffix} (request `{}`). Continue where you left off and tell the user.{note_suffix}",
+                req.kind, req.request_id
+            ),
+        }
+    } else {
+        format!(
+            "{MCP_REQUEST_CALLBACK_MARKER} Your `{}` request for MCP server `{name}`{id_suffix} (request `{}`) ended with status `{}`.{note_suffix} Tell the user and adjust accordingly.",
+            req.kind, req.request_id, req.status
+        )
     }
 }
 
@@ -1564,12 +2021,24 @@ impl McpServerManager {
 // Core MCP `mcp.*` tool dispatch
 // ============================================================================
 
+fn deserialize_some<'de, T, D>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ListServersArgs {
     #[serde(default)]
     scope: Option<String>,
     #[serde(default)]
-    include_disabled: bool,
+    bot_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    include_disabled: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1603,6 +2072,10 @@ struct CreateServerArgs {
     description: Option<String>,
     #[serde(default = "default_bot_scope")]
     scope: String,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    bot_id: Option<String>,
     transport: String,
     #[serde(default)]
     url: Option<String>,
@@ -1624,6 +2097,67 @@ struct CreateServerArgs {
     auth_header_name: Option<String>,
     #[serde(default)]
     oauth_scopes: Vec<String>,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateServerArgs {
+    server: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    bot_id: Option<String>,
+    #[serde(default)]
+    transport: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    cwd: Option<Option<String>>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    secret_env_keys: Option<Vec<String>>,
+    #[serde(default)]
+    auth_kind: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    auth_header_name: Option<Option<String>>,
+    #[serde(default)]
+    oauth_scopes: Option<Vec<String>>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetEnabledArgs {
+    server: String,
+    enabled: bool,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteServerArgs {
+    server: String,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeAuthArgs {
+    server: String,
     reason: String,
 }
 
@@ -1661,6 +2195,139 @@ fn check_policy(
     }
 }
 
+/// Verifies both the session principal AND the stored trusted Bot manifest agree the caller is
+/// the swarm's coordinator (Crewmate).
+async fn is_verified_coordinator(
+    shared: &RuntimeShared,
+    principal: &McpSessionPrincipal,
+) -> Result<bool, CallToolResult> {
+    if !principal.coordinator {
+        return Ok(false);
+    }
+    let Some(bot_id) = &principal.bot_id else {
+        return Ok(false);
+    };
+    let rec = shared
+        .db
+        .bots()
+        .find_bot(principal.project_id.as_ref(), bot_id)
+        .await
+        .map_err(fail)?;
+    Ok(rec.is_some_and(|b| {
+        b.manifest.coordinator && b.trust_status == StoredTrustStatus::Trusted
+    }))
+}
+
+async fn require_coordinator(
+    shared: &RuntimeShared,
+    principal: &McpSessionPrincipal,
+    action_desc: &str,
+) -> Result<(), CallToolResult> {
+    if !is_verified_coordinator(shared, principal).await? {
+        return Err(fail(format!(
+            "only the coordinator Bot (Crewmate) may {action_desc}"
+        )));
+    }
+    Ok(())
+}
+
+async fn ensure_project_exists(
+    shared: &RuntimeShared,
+    project_id: &str,
+) -> Result<String, CallToolResult> {
+    let pid = project_id.trim();
+    if pid.is_empty() {
+        return Err(fail("`project_id` must not be empty"));
+    }
+    let exists = shared
+        .db
+        .projects()
+        .get_project(&ProjectId::new(pid))
+        .await
+        .map_err(fail)?
+        .is_some();
+    if !exists {
+        return Err(fail(format!("Project `{pid}` does not exist on this node")));
+    }
+    Ok(pid.to_owned())
+}
+
+async fn ensure_bot_exists(
+    shared: &RuntimeShared,
+    bot_id: &str,
+) -> Result<String, CallToolResult> {
+    let bid = bot_id.trim();
+    if bid.is_empty() {
+        return Err(fail("`bot_id` must not be empty"));
+    }
+    let target = BotId::new(bid);
+    let bots = shared.db.bots().list_all_bots().await.map_err(fail)?;
+    if !bots.iter().any(|b| b.bot_id == target) {
+        return Err(fail(format!("Bot `{bid}` does not exist on this node")));
+    }
+    Ok(bid.to_owned())
+}
+
+/// Resolves an existing managed MCP server across the entire node for the coordinator,
+/// rejecting Bot Swarm's own Core MCP server and flagging ambiguous names across scopes.
+async fn resolve_coordinator_server(
+    shared: &RuntimeShared,
+    server_ref: &str,
+) -> Result<McpServerRecord, CallToolResult> {
+    ensure_not_swarm_own_mcp_ref(server_ref).map_err(fail)?;
+    let needle = server_ref.trim();
+    if needle.is_empty() {
+        return Err(fail("`server` must not be empty"));
+    }
+    let all = shared
+        .db
+        .mcp_servers()
+        .list_all_servers()
+        .await
+        .map_err(fail)?;
+    if let Some(exact) = all.iter().find(|s| s.server_id == needle) {
+        ensure_not_swarm_own_record(exact).map_err(fail)?;
+        return Ok(exact.clone());
+    }
+    let lower = needle.to_ascii_lowercase();
+    let matches: Vec<McpServerRecord> = all.into_iter().filter(|s| s.name == lower).collect();
+    match matches.len() {
+        0 => Err(fail(format!(
+            "MCP server `{server_ref}` not found (check `mcp.list_servers`)"
+        ))),
+        1 => {
+            let rec = matches.into_iter().next().expect("checked len == 1");
+            ensure_not_swarm_own_record(&rec).map_err(fail)?;
+            Ok(rec)
+        }
+        _ => {
+            let choices: Vec<String> = matches
+                .iter()
+                .map(|m| {
+                    let target = match m.scope.as_str() {
+                        "project" => format!("project:{}", m.project_id.as_deref().unwrap_or("?")),
+                        "bot" => format!("bot:{}", m.bot_id.as_deref().unwrap_or("?")),
+                        other => other.to_owned(),
+                    };
+                    format!("`{}` ({target})", m.server_id)
+                })
+                .collect();
+            Err(fail(format!(
+                "multiple MCP servers are named `{server_ref}` across scopes: {}; pass the exact `server_id`",
+                choices.join(", ")
+            )))
+        }
+    }
+}
+
+fn scope_display(scope: &str, project_id: Option<&str>, bot_id: Option<&str>) -> String {
+    match scope {
+        "project" => format!("project({})", project_id.unwrap_or("?")),
+        "bot" => format!("bot({})", bot_id.unwrap_or("?")),
+        other => other.to_owned(),
+    }
+}
+
 /// Dispatches any reserved `mcp.*` Core MCP tool call on behalf of a Bot session.
 pub(crate) async fn handle_mcp_tool(
     shared: &Arc<RuntimeShared>,
@@ -1671,6 +2338,7 @@ pub(crate) async fn handle_mcp_tool(
     let mgr = &shared.mcp_servers;
     let bot_id = principal.bot_id.as_ref().map(|b| b.as_str());
     let project_id = principal.project_id.as_ref().map(|p| p.as_str());
+    let is_coord = is_verified_coordinator(shared, principal).await?;
 
     let res = match tool_name {
         TOOL_MCP_LIST_SERVERS => {
@@ -1678,26 +2346,73 @@ pub(crate) async fn handle_mcp_tool(
             if let Some(ref s) = args.scope {
                 McpServerScope::parse(s).map_err(fail)?;
             }
-            let servers = mgr
-                .list_visible_servers(bot_id, project_id, args.scope.as_deref(), args.include_disabled)
-                .await
-                .map_err(fail)?;
-            json_result(&json!({ "servers": servers }))
+            if is_coord {
+                let include_disabled = args.include_disabled.unwrap_or(true);
+                let mut servers = mgr.list_all_servers().await.map_err(fail)?;
+                if !include_disabled {
+                    servers.retain(|s| s.enabled);
+                }
+                if let Some(ref sf) = args.scope {
+                    let sf = sf.trim().to_ascii_lowercase();
+                    servers.retain(|s| s.scope == sf);
+                }
+                if let Some(ref bid) = args.bot_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    servers.retain(|s| s.bot_id.as_deref() == Some(*bid));
+                }
+                if let Some(ref pid) = args.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    servers.retain(|s| s.project_id.as_deref() == Some(*pid));
+                }
+                json_result(&json!({ "servers": servers }))
+            } else {
+                if let Some(req_bid) = args.bot_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if bot_id != Some(req_bid) {
+                        return Err(fail(
+                            "only the coordinator Bot (Crewmate) may list MCP servers of another Bot",
+                        ));
+                    }
+                }
+                if let Some(req_pid) = args.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if project_id != Some(req_pid) {
+                        return Err(fail(
+                            "only the coordinator Bot (Crewmate) may list MCP servers of another Project",
+                        ));
+                    }
+                }
+                let servers = mgr
+                    .list_visible_servers(
+                        bot_id,
+                        project_id,
+                        args.scope.as_deref(),
+                        args.include_disabled.unwrap_or(false),
+                    )
+                    .await
+                    .map_err(fail)?;
+                json_result(&json!({ "servers": servers }))
+            }
         }
         TOOL_MCP_LIST_ACTIONS => {
             let args: ListActionsArgs = parse_args(arguments)?;
             if let Some(server_ref) = args.server.as_deref().filter(|s| !s.trim().is_empty()) {
-                let record = shared
-                    .db
-                    .mcp_servers()
-                    .resolve_visible_server(server_ref, bot_id, project_id)
-                    .await
-                    .map_err(fail)?
-                    .ok_or_else(|| {
-                        fail(format!(
-                            "MCP server `{server_ref}` not found in your scope (check `mcp.list_servers`)"
-                        ))
-                    })?;
+                if is_reserved_swarm_mcp_name(server_ref) {
+                    return Err(fail(
+                        "Bot Swarm's built-in Core MCP server is already connected directly to your session; call its tools directly",
+                    ));
+                }
+                let record = if is_coord {
+                    resolve_coordinator_server(shared, server_ref).await?
+                } else {
+                    shared
+                        .db
+                        .mcp_servers()
+                        .resolve_visible_server(server_ref, bot_id, project_id)
+                        .await
+                        .map_err(fail)?
+                        .ok_or_else(|| {
+                            fail(format!(
+                                "MCP server `{server_ref}` not found in your scope (check `mcp.list_servers`)"
+                            ))
+                        })?
+                };
                 let view = mgr
                     .inspect_record_actions(&record, args.refresh)
                     .await
@@ -1728,6 +2443,11 @@ pub(crate) async fn handle_mcp_tool(
         }
         TOOL_MCP_CALL => {
             let args: CallActionArgs = parse_args(arguments)?;
+            if is_reserved_swarm_mcp_name(&args.server) {
+                return Err(fail(
+                    "Bot Swarm's built-in Core MCP server is already connected directly to your session; call its tools directly",
+                ));
+            }
             let record = shared
                 .db
                 .mcp_servers()
@@ -1785,21 +2505,82 @@ pub(crate) async fn handle_mcp_tool(
                     "only interactive user-started sessions may request creating a new MCP server",
                 ));
             }
+            ensure_not_swarm_own_mcp_ref(&args.name).map_err(fail)?;
             let name = validate_mcp_server_name(&args.name).map_err(fail)?;
             let scope = McpServerScope::parse(&args.scope).map_err(fail)?;
+            let requested_project = args
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let requested_bot = args
+                .bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
             let (req_project_id, req_bot_id) = match scope {
-                McpServerScope::Global => (None, None),
+                McpServerScope::Global => {
+                    if requested_project.is_some() || requested_bot.is_some() {
+                        return Err(fail(
+                            "`global`-scoped MCP servers must not specify `project_id` or `bot_id`",
+                        ));
+                    }
+                    (None, None)
+                }
                 McpServerScope::Project => {
-                    let pid = project_id.ok_or_else(|| {
-                        fail("cannot create a `project`-scoped MCP server outside a Project")
-                    })?;
-                    (Some(pid.to_owned()), None)
+                    if requested_bot.is_some() {
+                        return Err(fail(
+                            "`project`-scoped MCP servers must not specify `bot_id`",
+                        ));
+                    }
+                    let pid = match requested_project {
+                        Some(target) if project_id != Some(target) => {
+                            require_coordinator(
+                                shared,
+                                principal,
+                                "create MCP servers for another Project",
+                            )
+                            .await?;
+                            ensure_project_exists(shared, target).await?
+                        }
+                        Some(target) => target.to_owned(),
+                        None => project_id
+                            .ok_or_else(|| {
+                                fail(
+                                    "cannot create a `project`-scoped MCP server outside a Project (coordinator may pass `project_id`)",
+                                )
+                            })?
+                            .to_owned(),
+                    };
+                    (Some(pid), None)
                 }
                 McpServerScope::Bot => {
-                    let bid = bot_id.ok_or_else(|| {
-                        fail("cannot create a `bot`-scoped MCP server in a session without a Bot")
-                    })?;
-                    (None, Some(bid.to_owned()))
+                    if requested_project.is_some() {
+                        return Err(fail(
+                            "`bot`-scoped MCP servers must not specify `project_id`",
+                        ));
+                    }
+                    let bid = match requested_bot {
+                        Some(target) if bot_id != Some(target) => {
+                            require_coordinator(
+                                shared,
+                                principal,
+                                "create MCP servers for another Bot",
+                            )
+                            .await?;
+                            ensure_bot_exists(shared, target).await?
+                        }
+                        Some(target) => target.to_owned(),
+                        None => bot_id
+                            .ok_or_else(|| {
+                                fail(
+                                    "cannot create a `bot`-scoped MCP server in a session without a Bot",
+                                )
+                            })?
+                            .to_owned(),
+                    };
+                    (None, Some(bid))
                 }
             };
             let transport = match args.transport.trim().to_ascii_lowercase().as_str() {
@@ -1837,6 +2618,7 @@ pub(crate) async fn handle_mcp_tool(
                     )));
                 }
             };
+            validate_mcp_transport_not_swarm_own(&transport).map_err(fail)?;
             let auth_kind = validate_mcp_auth_kind(&args.auth_kind).map_err(fail)?;
             check_policy(
                 shared,
@@ -1895,7 +2677,12 @@ pub(crate) async fn handle_mcp_tool(
                 "mcp.request.create",
                 &req_id,
                 "pending",
-                json!({ "name": name, "scope": scope.as_str() }),
+                json!({
+                    "name": name,
+                    "scope": scope.as_str(),
+                    "target_project_id": proposed.project_id,
+                    "target_bot_id": proposed.bot_id,
+                }),
             )
             .await;
 
@@ -1936,6 +2723,783 @@ pub(crate) async fn handle_mcp_tool(
                 "message": message,
             }))
         }
+        TOOL_MCP_UPDATE_SERVER => {
+            let args: UpdateServerArgs = parse_args(arguments)?;
+            require_coordinator(shared, principal, "update MCP servers").await?;
+            if !matches!(principal.trigger_provenance, TriggerProvenance::UserInteractive) {
+                return Err(fail(
+                    "only interactive user-started sessions may request updating an MCP server",
+                ));
+            }
+            let existing = resolve_coordinator_server(shared, &args.server).await?;
+            let existing_transport = existing.parsed_transport().map_err(fail)?;
+            let existing_meta = existing.parsed_auth_metadata();
+            let mut changes = Vec::new();
+
+            // Name
+            let new_name = match args.name.as_deref() {
+                Some(raw) => {
+                    ensure_not_swarm_own_mcp_ref(raw).map_err(fail)?;
+                    let validated = validate_mcp_server_name(raw).map_err(fail)?;
+                    if validated != existing.name {
+                        changes.push(format!("name: {} -> {}", existing.name, validated));
+                    }
+                    validated
+                }
+                None => existing.name.clone(),
+            };
+
+            // Display name & description
+            let new_display_name = match args.display_name.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_owned();
+                    let effective = if trimmed.is_empty() {
+                        new_name.clone()
+                    } else {
+                        trimmed
+                    };
+                    if effective != existing.display_name {
+                        changes.push(format!(
+                            "display_name: {} -> {}",
+                            existing.display_name, effective
+                        ));
+                    }
+                    effective
+                }
+                None => existing.display_name.clone(),
+            };
+            let new_description = match args.description.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_owned();
+                    if trimmed != existing.description {
+                        changes.push("description updated".to_owned());
+                    }
+                    trimmed
+                }
+                None => existing.description.clone(),
+            };
+
+            // Scope + target project/bot
+            let new_scope = match args.scope.as_deref() {
+                Some(raw) => McpServerScope::parse(raw).map_err(fail)?,
+                None => existing.parsed_scope().map_err(fail)?,
+            };
+            let arg_project = args
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let arg_bot = args
+                .bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (new_project_id, new_bot_id) = match new_scope {
+                McpServerScope::Global => {
+                    if arg_project.is_some() || arg_bot.is_some() {
+                        return Err(fail(
+                            "`global`-scoped MCP servers must not specify `project_id` or `bot_id`",
+                        ));
+                    }
+                    (None, None)
+                }
+                McpServerScope::Project => {
+                    if arg_bot.is_some() {
+                        return Err(fail(
+                            "`project`-scoped MCP servers must not specify `bot_id`",
+                        ));
+                    }
+                    let pid = match arg_project {
+                        Some(p) => ensure_project_exists(shared, p).await?,
+                        None => existing.project_id.clone().ok_or_else(|| {
+                            fail("changing scope to `project` requires `project_id`")
+                        })?,
+                    };
+                    (Some(pid), None)
+                }
+                McpServerScope::Bot => {
+                    if arg_project.is_some() {
+                        return Err(fail(
+                            "`bot`-scoped MCP servers must not specify `project_id`",
+                        ));
+                    }
+                    let bid = match arg_bot {
+                        Some(b) => ensure_bot_exists(shared, b).await?,
+                        None => existing
+                            .bot_id
+                            .clone()
+                            .ok_or_else(|| fail("changing scope to `bot` requires `bot_id`"))?,
+                    };
+                    (None, Some(bid))
+                }
+            };
+            if new_scope.as_str() != existing.scope
+                || new_project_id != existing.project_id
+                || new_bot_id != existing.bot_id
+            {
+                changes.push(format!(
+                    "scope: {} -> {}",
+                    scope_display(
+                        &existing.scope,
+                        existing.project_id.as_deref(),
+                        existing.bot_id.as_deref(),
+                    ),
+                    scope_display(
+                        new_scope.as_str(),
+                        new_project_id.as_deref(),
+                        new_bot_id.as_deref(),
+                    ),
+                ));
+            }
+
+            // Transport
+            let target_transport_kind = match args.transport.as_deref() {
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    MCP_TRANSPORT_HTTP => MCP_TRANSPORT_HTTP,
+                    MCP_TRANSPORT_STDIO => MCP_TRANSPORT_STDIO,
+                    other => {
+                        return Err(fail(format!(
+                            "unsupported transport `{other}` (use `http` or `stdio`)"
+                        )));
+                    }
+                },
+                None => existing.transport_kind.as_str(),
+            };
+            let new_transport = match target_transport_kind {
+                MCP_TRANSPORT_HTTP => {
+                    if args.command.is_some()
+                        || args.args.is_some()
+                        || args.cwd.is_some()
+                        || args.env.is_some()
+                        || args.secret_env_keys.is_some()
+                    {
+                        return Err(fail(
+                            "stdio fields (`command`, `args`, `cwd`, `env`, `secret_env_keys`) cannot be used with `http` transport",
+                        ));
+                    }
+                    let (base_url, base_headers) = match &existing_transport {
+                        McpTransportConfig::Http { url, headers } => (url.clone(), headers.clone()),
+                        McpTransportConfig::Stdio { .. } => (String::new(), BTreeMap::new()),
+                    };
+                    let url = match args.url.as_deref() {
+                        Some(u) => {
+                            let trimmed = u.trim();
+                            if trimmed.is_empty() {
+                                return Err(fail("transport `http` requires a non-empty `url`"));
+                            }
+                            trimmed.to_owned()
+                        }
+                        None => {
+                            if base_url.is_empty() {
+                                return Err(fail("switching transport to `http` requires `url`"));
+                            }
+                            base_url
+                        }
+                    };
+                    validate_http_mcp_url(&url).map_err(fail)?;
+                    let headers = args.headers.unwrap_or(base_headers);
+                    McpTransportConfig::Http { url, headers }
+                }
+                MCP_TRANSPORT_STDIO => {
+                    if args.url.is_some() || args.headers.is_some() {
+                        return Err(fail(
+                            "http fields (`url`, `headers`) cannot be used with `stdio` transport",
+                        ));
+                    }
+                    let (base_cmd, base_args, base_cwd, base_env, base_secret_keys) =
+                        match &existing_transport {
+                            McpTransportConfig::Stdio {
+                                command,
+                                args,
+                                cwd,
+                                env,
+                                secret_env_keys,
+                            } => (
+                                command.clone(),
+                                args.clone(),
+                                cwd.clone(),
+                                env.clone(),
+                                secret_env_keys.clone(),
+                            ),
+                            McpTransportConfig::Http { .. } => (
+                                String::new(),
+                                Vec::new(),
+                                None,
+                                BTreeMap::new(),
+                                Vec::new(),
+                            ),
+                        };
+                    let command = match args.command.as_deref() {
+                        Some(c) => {
+                            let trimmed = c.trim();
+                            if trimmed.is_empty() {
+                                return Err(fail("transport `stdio` requires a non-empty `command`"));
+                            }
+                            trimmed.to_owned()
+                        }
+                        None => {
+                            if base_cmd.is_empty() {
+                                return Err(fail(
+                                    "switching transport to `stdio` requires `command`",
+                                ));
+                            }
+                            base_cmd
+                        }
+                    };
+                    let new_args = args.args.unwrap_or(base_args);
+                    let new_cwd = match args.cwd {
+                        Some(Some(c)) => {
+                            let t = c.trim().to_owned();
+                            if t.is_empty() { None } else { Some(t) }
+                        }
+                        Some(None) => None,
+                        None => base_cwd,
+                    };
+                    let new_env = args.env.unwrap_or(base_env);
+                    let new_secret_keys = args.secret_env_keys.unwrap_or(base_secret_keys);
+                    McpTransportConfig::Stdio {
+                        command,
+                        args: new_args,
+                        cwd: new_cwd,
+                        env: new_env,
+                        secret_env_keys: new_secret_keys,
+                    }
+                }
+                other => return Err(fail(format!("unsupported transport `{other}`"))),
+            };
+            validate_mcp_transport_not_swarm_own(&new_transport).map_err(fail)?;
+            if new_transport != existing_transport {
+                match (&existing_transport, &new_transport) {
+                    (
+                        McpTransportConfig::Http {
+                            url: old_url,
+                            headers: old_h,
+                        },
+                        McpTransportConfig::Http {
+                            url: new_url,
+                            headers: new_h,
+                        },
+                    ) => {
+                        if old_url != new_url {
+                            changes.push(format!("url: {old_url} -> {new_url}"));
+                        }
+                        if old_h != new_h {
+                            changes.push("headers updated".to_owned());
+                        }
+                    }
+                    (
+                        McpTransportConfig::Stdio {
+                            command: old_c,
+                            args: old_a,
+                            cwd: old_cwd,
+                            env: old_env,
+                            secret_env_keys: old_sk,
+                        },
+                        McpTransportConfig::Stdio {
+                            command: new_c,
+                            args: new_a,
+                            cwd: new_cwd,
+                            env: new_env,
+                            secret_env_keys: new_sk,
+                        },
+                    ) => {
+                        if old_c != new_c {
+                            changes.push(format!("command: {old_c} -> {new_c}"));
+                        }
+                        if old_a != new_a {
+                            changes.push("args updated".to_owned());
+                        }
+                        if old_cwd != new_cwd {
+                            changes.push("cwd updated".to_owned());
+                        }
+                        if old_env != new_env {
+                            changes.push("env updated".to_owned());
+                        }
+                        if old_sk != new_sk {
+                            changes.push("secret_env_keys updated".to_owned());
+                        }
+                    }
+                    _ => {
+                        changes.push(format!(
+                            "transport: {} -> {}",
+                            existing_transport.kind_str(),
+                            new_transport.kind_str()
+                        ));
+                    }
+                }
+            }
+
+            // Auth kind & metadata
+            let new_auth_kind = match args.auth_kind.as_deref() {
+                Some(raw) => {
+                    let k = validate_mcp_auth_kind(raw).map_err(fail)?.to_owned();
+                    if k != existing.auth_kind {
+                        changes.push(format!("auth_kind: {} -> {}", existing.auth_kind, k));
+                    }
+                    k
+                }
+                None => existing.auth_kind.clone(),
+            };
+            let mut new_meta = existing_meta.clone();
+            if let Some(hdr_opt) = args.auth_header_name {
+                let next_hdr = hdr_opt
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if next_hdr != new_meta.header_name {
+                    new_meta.header_name = next_hdr;
+                    changes.push("auth_header_name updated".to_owned());
+                }
+            }
+            if let Some(scopes) = args.oauth_scopes {
+                if scopes != new_meta.scopes {
+                    new_meta.scopes = scopes;
+                    changes.push("oauth_scopes updated".to_owned());
+                }
+            }
+
+            // Enabled
+            let new_enabled = args.enabled.unwrap_or(existing.enabled);
+            if new_enabled != existing.enabled {
+                changes.push(format!("enabled: {} -> {}", existing.enabled, new_enabled));
+            }
+
+            if changes.is_empty() {
+                return Err(fail(format!(
+                    "no changes specified for MCP server `{}`",
+                    existing.name
+                )));
+            }
+
+            check_policy(
+                shared,
+                principal,
+                PolicyAction::McpServerManage {
+                    operation: "update".to_owned(),
+                    server_name: new_name.clone(),
+                    scope: new_scope.as_str().to_owned(),
+                },
+            )?;
+
+            let proposed = UpsertMcpServerInput {
+                server_id: Some(existing.server_id.clone()),
+                name: new_name.clone(),
+                display_name: Some(new_display_name),
+                description: Some(new_description),
+                scope: new_scope.as_str().to_owned(),
+                project_id: new_project_id,
+                bot_id: new_bot_id,
+                transport: new_transport,
+                auth_kind: new_auth_kind,
+                auth_metadata: new_meta,
+                enabled: new_enabled,
+            };
+            let payload = McpUpdateRequestPayload {
+                proposed,
+                changes: changes.clone(),
+                previous_name: (new_name != existing.name).then(|| existing.name.clone()),
+            };
+            let req_id = new_mcp_request_id();
+            let req = McpServerRequestRecord {
+                request_id: req_id.clone(),
+                kind: MCP_REQ_KIND_UPDATE.to_owned(),
+                session_id: principal.session_id.as_str().to_owned(),
+                bot_id: bot_id.map(ToOwned::to_owned),
+                project_id: project_id.map(ToOwned::to_owned),
+                server_id: Some(existing.server_id.clone()),
+                server_name: new_name.clone(),
+                scope: new_scope.as_str().to_owned(),
+                payload_json: serde_json::to_string(&payload).map_err(fail)?,
+                reason: args.reason.trim().to_owned(),
+                status: MCP_REQ_STATUS_PENDING.to_owned(),
+                user_note: None,
+                created_at_ms: Utc::now().timestamp_millis(),
+                resolved_at_ms: None,
+            };
+            shared
+                .db
+                .mcp_servers()
+                .insert_request(&req)
+                .await
+                .map_err(fail)?;
+            mgr.audit(
+                &bot_id
+                    .map(|b| format!("bot:{b}"))
+                    .unwrap_or_else(|| format!("session:{}", principal.session_id)),
+                "mcp.request.update",
+                &req_id,
+                "pending",
+                json!({
+                    "server_id": existing.server_id,
+                    "server_name": new_name,
+                    "scope": new_scope.as_str(),
+                    "changes": changes,
+                }),
+            )
+            .await;
+
+            let resolved = mgr
+                .wait_for_request_resolution(
+                    &req_id,
+                    shared.turn_cancel(&principal.session_id),
+                    MCP_REQUEST_WAIT_BUDGET,
+                )
+                .await
+                .map_err(fail)?;
+
+            let message = match resolved.status.as_str() {
+                MCP_REQ_STATUS_APPROVED => format!(
+                    "Approved! MCP server `{}` ({}) has been updated.",
+                    resolved.server_name, existing.server_id
+                ),
+                MCP_REQ_STATUS_DENIED => format!(
+                    "The user denied updating MCP server `{}`{}",
+                    existing.name,
+                    resolved
+                        .user_note
+                        .as_deref()
+                        .filter(|n| !n.is_empty())
+                        .map(|n| format!(": {n}"))
+                        .unwrap_or_default()
+                ),
+                _ => format!(
+                    "Waiting for the user to approve updating MCP server `{}` in this chat's approval panel (or Settings -> MCP Servers). Check later with `mcp.request_status` using request_id `{req_id}`.",
+                    existing.name
+                ),
+            };
+            json_result(&json!({
+                "outcome": resolved.status,
+                "request_id": resolved.request_id,
+                "server_id": existing.server_id,
+                "server_name": resolved.server_name,
+                "scope": resolved.scope,
+                "changes": changes,
+                "user_note": resolved.user_note,
+                "message": message,
+            }))
+        }
+        TOOL_MCP_SET_ENABLED => {
+            let args: SetEnabledArgs = parse_args(arguments)?;
+            require_coordinator(shared, principal, "enable or disable MCP servers").await?;
+            if !matches!(principal.trigger_provenance, TriggerProvenance::UserInteractive) {
+                return Err(fail(
+                    "only interactive user-started sessions may request enabling or disabling an MCP server",
+                ));
+            }
+            let existing = resolve_coordinator_server(shared, &args.server).await?;
+            if existing.enabled == args.enabled {
+                return json_result(&json!({
+                    "outcome": "unchanged",
+                    "server_id": existing.server_id,
+                    "server_name": existing.name,
+                    "enabled": existing.enabled,
+                    "message": format!(
+                        "MCP server `{}` is already {}.",
+                        existing.name,
+                        if existing.enabled { "enabled" } else { "disabled" }
+                    ),
+                }));
+            }
+            let op = if args.enabled { "enable" } else { "disable" };
+            check_policy(
+                shared,
+                principal,
+                PolicyAction::McpServerManage {
+                    operation: op.to_owned(),
+                    server_name: existing.name.clone(),
+                    scope: existing.scope.clone(),
+                },
+            )?;
+            let payload = McpSetEnabledRequestPayload {
+                server_id: existing.server_id.clone(),
+                enabled: args.enabled,
+                display_name: existing.display_name.clone(),
+                transport_kind: existing.transport_kind.clone(),
+                project_id: existing.project_id.clone(),
+                bot_id: existing.bot_id.clone(),
+            };
+            let req_id = new_mcp_request_id();
+            let req = McpServerRequestRecord {
+                request_id: req_id.clone(),
+                kind: MCP_REQ_KIND_SET_ENABLED.to_owned(),
+                session_id: principal.session_id.as_str().to_owned(),
+                bot_id: bot_id.map(ToOwned::to_owned),
+                project_id: project_id.map(ToOwned::to_owned),
+                server_id: Some(existing.server_id.clone()),
+                server_name: existing.name.clone(),
+                scope: existing.scope.clone(),
+                payload_json: serde_json::to_string(&payload).map_err(fail)?,
+                reason: args.reason.trim().to_owned(),
+                status: MCP_REQ_STATUS_PENDING.to_owned(),
+                user_note: None,
+                created_at_ms: Utc::now().timestamp_millis(),
+                resolved_at_ms: None,
+            };
+            shared
+                .db
+                .mcp_servers()
+                .insert_request(&req)
+                .await
+                .map_err(fail)?;
+            mgr.audit(
+                &bot_id
+                    .map(|b| format!("bot:{b}"))
+                    .unwrap_or_else(|| format!("session:{}", principal.session_id)),
+                "mcp.request.set_enabled",
+                &req_id,
+                "pending",
+                json!({
+                    "server_id": existing.server_id,
+                    "server_name": existing.name,
+                    "enabled": args.enabled,
+                }),
+            )
+            .await;
+
+            let resolved = mgr
+                .wait_for_request_resolution(
+                    &req_id,
+                    shared.turn_cancel(&principal.session_id),
+                    MCP_REQUEST_WAIT_BUDGET,
+                )
+                .await
+                .map_err(fail)?;
+
+            let verb = if args.enabled { "enabled" } else { "disabled" };
+            let verb_ing = if args.enabled { "enabling" } else { "disabling" };
+            let message = match resolved.status.as_str() {
+                MCP_REQ_STATUS_APPROVED => format!(
+                    "Approved! MCP server `{}` is now {verb}.",
+                    existing.name
+                ),
+                MCP_REQ_STATUS_DENIED => format!(
+                    "The user denied {verb_ing} MCP server `{}`{}",
+                    existing.name,
+                    resolved
+                        .user_note
+                        .as_deref()
+                        .filter(|n| !n.is_empty())
+                        .map(|n| format!(": {n}"))
+                        .unwrap_or_default()
+                ),
+                _ => format!(
+                    "Waiting for the user to approve {verb_ing} MCP server `{}` in this chat's approval panel (or Settings -> MCP Servers). Check later with `mcp.request_status` using request_id `{req_id}`.",
+                    existing.name
+                ),
+            };
+            json_result(&json!({
+                "outcome": resolved.status,
+                "request_id": resolved.request_id,
+                "server_id": existing.server_id,
+                "server_name": existing.name,
+                "enabled": args.enabled,
+                "user_note": resolved.user_note,
+                "message": message,
+            }))
+        }
+        TOOL_MCP_DELETE_SERVER => {
+            let args: DeleteServerArgs = parse_args(arguments)?;
+            require_coordinator(shared, principal, "delete MCP servers").await?;
+            if !matches!(principal.trigger_provenance, TriggerProvenance::UserInteractive) {
+                return Err(fail(
+                    "only interactive user-started sessions may request deleting an MCP server",
+                ));
+            }
+            let existing = resolve_coordinator_server(shared, &args.server).await?;
+            let transport = existing.parsed_transport().map_err(fail)?;
+            check_policy(
+                shared,
+                principal,
+                PolicyAction::McpServerManage {
+                    operation: "delete".to_owned(),
+                    server_name: existing.name.clone(),
+                    scope: existing.scope.clone(),
+                },
+            )?;
+            let payload = McpDeleteRequestPayload {
+                server_id: existing.server_id.clone(),
+                display_name: existing.display_name.clone(),
+                transport_kind: existing.transport_kind.clone(),
+                transport,
+                project_id: existing.project_id.clone(),
+                bot_id: existing.bot_id.clone(),
+            };
+            let req_id = new_mcp_request_id();
+            let req = McpServerRequestRecord {
+                request_id: req_id.clone(),
+                kind: MCP_REQ_KIND_DELETE.to_owned(),
+                session_id: principal.session_id.as_str().to_owned(),
+                bot_id: bot_id.map(ToOwned::to_owned),
+                project_id: project_id.map(ToOwned::to_owned),
+                server_id: Some(existing.server_id.clone()),
+                server_name: existing.name.clone(),
+                scope: existing.scope.clone(),
+                payload_json: serde_json::to_string(&payload).map_err(fail)?,
+                reason: args.reason.trim().to_owned(),
+                status: MCP_REQ_STATUS_PENDING.to_owned(),
+                user_note: None,
+                created_at_ms: Utc::now().timestamp_millis(),
+                resolved_at_ms: None,
+            };
+            shared
+                .db
+                .mcp_servers()
+                .insert_request(&req)
+                .await
+                .map_err(fail)?;
+            mgr.audit(
+                &bot_id
+                    .map(|b| format!("bot:{b}"))
+                    .unwrap_or_else(|| format!("session:{}", principal.session_id)),
+                "mcp.request.delete",
+                &req_id,
+                "pending",
+                json!({
+                    "server_id": existing.server_id,
+                    "server_name": existing.name,
+                    "scope": existing.scope,
+                }),
+            )
+            .await;
+
+            let resolved = mgr
+                .wait_for_request_resolution(
+                    &req_id,
+                    shared.turn_cancel(&principal.session_id),
+                    MCP_REQUEST_WAIT_BUDGET,
+                )
+                .await
+                .map_err(fail)?;
+
+            let message = match resolved.status.as_str() {
+                MCP_REQ_STATUS_APPROVED => format!(
+                    "Approved! MCP server `{}` ({}) has been deleted.",
+                    existing.name, existing.server_id
+                ),
+                MCP_REQ_STATUS_DENIED => format!(
+                    "The user denied deleting MCP server `{}`{}",
+                    existing.name,
+                    resolved
+                        .user_note
+                        .as_deref()
+                        .filter(|n| !n.is_empty())
+                        .map(|n| format!(": {n}"))
+                        .unwrap_or_default()
+                ),
+                _ => format!(
+                    "Waiting for the user to approve deleting MCP server `{}` in this chat's approval panel (or Settings -> MCP Servers). Check later with `mcp.request_status` using request_id `{req_id}`.",
+                    existing.name
+                ),
+            };
+            json_result(&json!({
+                "outcome": resolved.status,
+                "request_id": resolved.request_id,
+                "server_id": existing.server_id,
+                "server_name": existing.name,
+                "scope": existing.scope,
+                "user_note": resolved.user_note,
+                "message": message,
+            }))
+        }
+        TOOL_MCP_REVOKE_AUTH => {
+            let args: RevokeAuthArgs = parse_args(arguments)?;
+            require_coordinator(shared, principal, "revoke MCP server credentials").await?;
+            if !matches!(principal.trigger_provenance, TriggerProvenance::UserInteractive) {
+                return Err(fail(
+                    "only interactive user-started sessions may request revoking MCP server credentials",
+                ));
+            }
+            let existing = resolve_coordinator_server(shared, &args.server).await?;
+            check_policy(
+                shared,
+                principal,
+                PolicyAction::McpServerManage {
+                    operation: "revoke_auth".to_owned(),
+                    server_name: existing.name.clone(),
+                    scope: existing.scope.clone(),
+                },
+            )?;
+            let payload = McpRevokeAuthRequestPayload {
+                server_id: existing.server_id.clone(),
+                display_name: existing.display_name.clone(),
+                auth_kind: existing.auth_kind.clone(),
+                project_id: existing.project_id.clone(),
+                bot_id: existing.bot_id.clone(),
+            };
+            let req_id = new_mcp_request_id();
+            let req = McpServerRequestRecord {
+                request_id: req_id.clone(),
+                kind: MCP_REQ_KIND_REVOKE_AUTH.to_owned(),
+                session_id: principal.session_id.as_str().to_owned(),
+                bot_id: bot_id.map(ToOwned::to_owned),
+                project_id: project_id.map(ToOwned::to_owned),
+                server_id: Some(existing.server_id.clone()),
+                server_name: existing.name.clone(),
+                scope: existing.scope.clone(),
+                payload_json: serde_json::to_string(&payload).map_err(fail)?,
+                reason: args.reason.trim().to_owned(),
+                status: MCP_REQ_STATUS_PENDING.to_owned(),
+                user_note: None,
+                created_at_ms: Utc::now().timestamp_millis(),
+                resolved_at_ms: None,
+            };
+            shared
+                .db
+                .mcp_servers()
+                .insert_request(&req)
+                .await
+                .map_err(fail)?;
+            mgr.audit(
+                &bot_id
+                    .map(|b| format!("bot:{b}"))
+                    .unwrap_or_else(|| format!("session:{}", principal.session_id)),
+                "mcp.request.revoke_auth",
+                &req_id,
+                "pending",
+                json!({
+                    "server_id": existing.server_id,
+                    "server_name": existing.name,
+                }),
+            )
+            .await;
+
+            let resolved = mgr
+                .wait_for_request_resolution(
+                    &req_id,
+                    shared.turn_cancel(&principal.session_id),
+                    MCP_REQUEST_WAIT_BUDGET,
+                )
+                .await
+                .map_err(fail)?;
+
+            let message = match resolved.status.as_str() {
+                MCP_REQ_STATUS_APPROVED => format!(
+                    "Approved! Stored credentials for MCP server `{}` have been revoked.",
+                    existing.name
+                ),
+                MCP_REQ_STATUS_DENIED => format!(
+                    "The user denied revoking credentials for MCP server `{}`{}",
+                    existing.name,
+                    resolved
+                        .user_note
+                        .as_deref()
+                        .filter(|n| !n.is_empty())
+                        .map(|n| format!(": {n}"))
+                        .unwrap_or_default()
+                ),
+                _ => format!(
+                    "Waiting for the user to approve revoking credentials for MCP server `{}` in this chat's approval panel (or Settings -> MCP Servers). Check later with `mcp.request_status` using request_id `{req_id}`.",
+                    existing.name
+                ),
+            };
+            json_result(&json!({
+                "outcome": resolved.status,
+                "request_id": resolved.request_id,
+                "server_id": existing.server_id,
+                "server_name": existing.name,
+                "user_note": resolved.user_note,
+                "message": message,
+            }))
+        }
         TOOL_MCP_AUTHORIZE => {
             let args: AuthorizeServerArgs = parse_args(arguments)?;
             if !matches!(principal.trigger_provenance, TriggerProvenance::UserInteractive) {
@@ -1943,18 +3507,24 @@ pub(crate) async fn handle_mcp_tool(
                     "only interactive user-started sessions may request MCP server authorization",
                 ));
             }
-            let record = shared
-                .db
-                .mcp_servers()
-                .resolve_visible_server(&args.server, bot_id, project_id)
-                .await
-                .map_err(fail)?
-                .ok_or_else(|| {
-                    fail(format!(
-                        "MCP server `{}` not found in your scope (check `mcp.list_servers`)",
-                        args.server
-                    ))
-                })?;
+            ensure_not_swarm_own_mcp_ref(&args.server).map_err(fail)?;
+            let record = if is_coord {
+                resolve_coordinator_server(shared, &args.server).await?
+            } else {
+                shared
+                    .db
+                    .mcp_servers()
+                    .resolve_visible_server(&args.server, bot_id, project_id)
+                    .await
+                    .map_err(fail)?
+                    .ok_or_else(|| {
+                        fail(format!(
+                            "MCP server `{}` not found in your scope (check `mcp.list_servers`)",
+                            args.server
+                        ))
+                    })?
+            };
+            ensure_not_swarm_own_record(&record).map_err(fail)?;
 
             check_policy(
                 shared,
@@ -2019,6 +3589,8 @@ pub(crate) async fn handle_mcp_tool(
                 "secret_env_keys": secret_env_keys,
                 "oauth_available": meta.authorization_endpoint.is_some(),
                 "scopes": if args.scopes.is_empty() { meta.scopes } else { args.scopes },
+                "project_id": record.project_id,
+                "bot_id": record.bot_id,
             });
             let req = McpServerRequestRecord {
                 request_id: req_id.clone(),

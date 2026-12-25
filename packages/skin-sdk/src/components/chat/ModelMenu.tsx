@@ -13,12 +13,15 @@ import { Icon, ProviderLogo } from "../../ui/Icon.js";
 import { errorMessage } from "../../utils/errors.js";
 import {
   currentModelIndex,
+  defaultEffortFor,
   effortLabel,
   effortName,
   effortsFor,
   findProvider,
   modelRows,
   providerNote,
+  resolvedEffort,
+  resolvedModel,
   type ModelNote,
   type ModelPick,
   type ModelRow,
@@ -27,6 +30,7 @@ import {
 export interface ModelMenuProps {
   options: BotModelOptions;
   onPick: (choice: ModelPick) => Promise<BotModelOptions | null>;
+  className?: string;
   style?: CSSProperties;
   ref?: Ref<HTMLDivElement>;
 }
@@ -35,7 +39,7 @@ export interface ModelMenuProps {
  * The model popover of the chat composer: provider row, model search, model list, note, and
  * reasoning levels. Stays open after a choice so the user can pick both model and effort.
  */
-export function ModelMenu({ options, onPick, style, ref }: ModelMenuProps): ReactNode {
+export function ModelMenu({ options, onPick, className, style, ref }: ModelMenuProps): ReactNode {
   const searchRef = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState(options.provider);
   const [query, setQuery] = useState("");
@@ -46,8 +50,10 @@ export function ModelMenu({ options, onPick, style, ref }: ModelMenuProps): Reac
     findProvider(options, tab) ?? findProvider(options, options.provider) ?? options.providers[0];
   const onBotProvider = provider?.id === options.provider;
   const usable = !!provider && (provider.installed || onBotProvider);
+  const activeModel = resolvedModel(options);
+  const activeEffort = resolvedEffort(options, provider, activeModel);
   const rows = provider ? modelRows(options, provider, query) : [];
-  const levels = provider && onBotProvider ? effortsFor(provider, options.model ?? null) : [];
+  const levels = provider && onBotProvider ? effortsFor(provider, activeModel) : [];
   const note = saveNote ?? (provider ? providerNote(options, provider) : null);
 
   const [active, setActive] = useState(() => (provider ? currentModelIndex(options, provider) : 0));
@@ -70,15 +76,20 @@ export function ModelMenu({ options, onPick, style, ref }: ModelMenuProps): Reac
     }
   }
 
-  function pickModel(model: string | null): void {
+  function pickModel(model: string): void {
     if (!provider || !usable || busy) return;
-    const kept = options.effort ?? null;
-    const effort = kept && effortsFor(provider, model).includes(kept) ? kept : null;
+    const supported = effortsFor(provider, model);
+    const effort =
+      supported.length === 0
+        ? null
+        : activeEffort && supported.includes(activeEffort)
+          ? activeEffort
+          : defaultEffortFor(provider, model);
     void save({ provider: provider.id, model, effort });
   }
 
-  function pickEffort(effort: ReasoningEffort | null): void {
-    if (provider) void save({ provider: provider.id, model: options.model ?? null, effort });
+  function pickEffort(effort: ReasoningEffort): void {
+    if (provider) void save({ provider: provider.id, model: activeModel, effort });
   }
 
   function openTab(next: ModelProvider): void {
@@ -113,7 +124,7 @@ export function ModelMenu({ options, onPick, style, ref }: ModelMenuProps): Reac
   return (
     <div
       ref={ref}
-      className="bs-model-menu"
+      className={className ? `bs-model-menu ${className}` : "bs-model-menu"}
       role="dialog"
       aria-label="Model and reasoning"
       data-testid="model-menu"
@@ -170,8 +181,7 @@ export function ModelMenu({ options, onPick, style, ref }: ModelMenuProps): Reac
       {levels.length > 0 && (
         <EffortBar
           levels={levels}
-          current={options.effort ?? null}
-          providerLabel={provider?.label ?? ""}
+          current={activeEffort}
           disabled={busy}
           onPick={pickEffort}
         />
@@ -189,22 +199,21 @@ function ModelList({
   rows: ModelRow[];
   activeIndex: number;
   disabled: boolean;
-  onPick: (model: string | null) => void;
+  onPick: (model: string) => void;
 }): ReactNode {
   return (
     <div className="bs-model-list" role="group" aria-label="Model">
       {rows.map((row, index) => {
         const id = row.custom
-          ? { "data-model-custom": row.model ?? "" }
-          : { "data-model-id": row.model ?? "" };
+          ? { "data-model-custom": row.model }
+          : { "data-model-id": row.model };
         return (
           <button
-            key={`${row.custom ? "typed" : "model"}:${row.model ?? ""}`}
+            key={`${row.custom ? "typed" : "model"}:${row.model}`}
             type="button"
             className="bs-model-row"
             aria-pressed={row.checked}
             data-active={index === activeIndex}
-            data-muted={row.muted ? "true" : undefined}
             {...id}
             disabled={disabled}
             onClick={() => onPick(row.model)}
@@ -223,38 +232,36 @@ function ModelList({
 function EffortBar({
   levels,
   current,
-  providerLabel,
   disabled,
   onPick,
 }: {
   levels: ReasoningEffort[];
   current: ReasoningEffort | null;
-  providerLabel: string;
   disabled: boolean;
-  onPick: (effort: ReasoningEffort | null) => void;
+  onPick: (effort: ReasoningEffort) => void;
 }): ReactNode {
-  const level = (effort: ReasoningEffort | null, label: string, name: string): ReactNode => (
-    <button
-      key={effort ?? ""}
-      type="button"
-      className="bs-model-effort"
-      title={name}
-      aria-label={name}
-      aria-pressed={current === effort}
-      data-effort={effort ?? ""}
-      disabled={disabled}
-      onClick={() => onPick(effort)}
-    >
-      {label}
-    </button>
-  );
-
   return (
     <div className="bs-model-efforts" role="group" aria-label="Effort">
       <span className="bs-model-efforts-title">Effort</span>
       <div className="bs-model-effort-row">
-        {level(null, "Default", `${providerLabel} default effort`)}
-        {levels.map((effort) => level(effort, effortLabel(effort), `${effortName(effort)} effort`))}
+        {levels.map((effort) => {
+          const name = `${effortName(effort)} effort`;
+          return (
+            <button
+              key={effort}
+              type="button"
+              className="bs-model-effort"
+              title={name}
+              aria-label={name}
+              aria-pressed={current === effort}
+              data-effort={effort}
+              disabled={disabled}
+              onClick={() => onPick(effort)}
+            >
+              {effortLabel(effort)}
+            </button>
+          );
+        })}
       </div>
     </div>
   );

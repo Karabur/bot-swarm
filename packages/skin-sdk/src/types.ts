@@ -1260,10 +1260,10 @@ export interface SetMcpAuthInput {
   secret_env?: Record<string, string>;
 }
 
-/** Pending or resolved Bot request to create or authorize a managed MCP server. */
+/** Pending or resolved Bot request to manage or authorize a managed MCP server. */
 export interface McpRequestView {
   request_id: string;
-  kind: "create" | "authorize" | string;
+  kind: "create" | "update" | "set_enabled" | "delete" | "revoke_auth" | "authorize" | string;
   session_id: SessionId;
   bot_id: BotId | null;
   project_id: ProjectId | null;

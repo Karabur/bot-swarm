@@ -68,7 +68,11 @@ pub const TOOL_MCP_LIST_SERVERS: &str = "mcp.list_servers";
 pub const TOOL_MCP_LIST_ACTIONS: &str = "mcp.list_actions";
 pub const TOOL_MCP_CALL: &str = "mcp.call";
 pub const TOOL_MCP_CREATE_SERVER: &str = "mcp.create_server";
+pub const TOOL_MCP_UPDATE_SERVER: &str = "mcp.update_server";
+pub const TOOL_MCP_SET_ENABLED: &str = "mcp.set_enabled";
+pub const TOOL_MCP_DELETE_SERVER: &str = "mcp.delete_server";
 pub const TOOL_MCP_AUTHORIZE: &str = "mcp.authorize";
+pub const TOOL_MCP_REVOKE_AUTH: &str = "mcp.revoke_auth";
 pub const TOOL_MCP_REQUEST_STATUS: &str = "mcp.request_status";
 
 /// Exhaustive list of the canonical Core MCP tool names (`FR-U2`, `FR-S7`, `Plan 13`). Plugins
@@ -126,7 +130,11 @@ pub const CANONICAL_CORE_TOOL_NAMES: &[&str] = &[
     TOOL_MCP_LIST_ACTIONS,
     TOOL_MCP_CALL,
     TOOL_MCP_CREATE_SERVER,
+    TOOL_MCP_UPDATE_SERVER,
+    TOOL_MCP_SET_ENABLED,
+    TOOL_MCP_DELETE_SERVER,
     TOOL_MCP_AUTHORIZE,
+    TOOL_MCP_REVOKE_AUTH,
     TOOL_MCP_REQUEST_STATUS,
 ];
 
@@ -178,6 +186,14 @@ impl McpSessionPrincipal {
     /// coordinator Bot (the tasks report back to that chat).
     pub fn can_delegate_task(&self) -> bool {
         self.coordinator && self.can_spawn_task()
+    }
+
+    /// Returns `true` only when coordinator-level MCP server management tools
+    /// (`mcp.update_server`, `mcp.set_enabled`, `mcp.delete_server`, `mcp.revoke_auth`) are
+    /// allowed: a session bound to the coordinator Bot (Crewmate). Every change still requires
+    /// user approval, and Bot Swarm's own Core MCP server is always restricted.
+    pub fn can_manage_mcp_servers(&self) -> bool {
+        self.coordinator && self.bot_id.is_some()
     }
 }
 
@@ -1547,14 +1563,19 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_MCP_LIST_SERVERS,
-            "List external MCP servers managed by Bot Swarm that are visible in your current \
-             scope (your Bot's servers, your Project's servers, and Global servers), along with \
-             their scope, transport, enabled state, and authorization status.",
+            "List external MCP servers managed by Bot Swarm, along with their scope, transport, \
+             enabled state, and authorization status. Regular Bots see servers in their own \
+             scope (their Bot, their Project, and Global). The coordinator (Crewmate) sees every \
+             managed MCP server across all Bots, Projects, and Global scope (including disabled \
+             ones unless `include_disabled: false`), and may filter by `bot_id` or `project_id`. \
+             Bot Swarm's own built-in Core MCP server is never listed here and cannot be modified.",
             json!({
                 "type": "object",
                 "properties": {
                     "scope": { "type": "string", "enum": ["global", "project", "bot"], "description": "Optional scope filter." },
-                    "include_disabled": { "type": "boolean", "default": false }
+                    "bot_id": { "type": "string", "description": "Coordinator only: filter to servers belonging to a specific Bot." },
+                    "project_id": { "type": "string", "description": "Coordinator only: filter to servers belonging to a specific Project." },
+                    "include_disabled": { "type": "boolean", "description": "Include disabled servers (default `false` for regular Bots, `true` for the coordinator)." }
                 }
             }),
         ),
@@ -1562,7 +1583,8 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
             TOOL_MCP_LIST_ACTIONS,
             "List the available actions (tools with input schemas, resources, and prompts) exposed \
              by one managed MCP server (by `server` name or `server_id`) or across all enabled \
-             servers in your scope when `server` is omitted.",
+             servers in your scope when `server` is omitted. The coordinator may inspect any \
+             managed MCP server by `server_id` or unambiguous name.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1591,9 +1613,11 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         tool_def(
             TOOL_MCP_CREATE_SERVER,
             "Request registering a new Bot Swarm-managed MCP server at `bot`, `project`, or \
-             `global` scope. The request waits in the user's approval panel (up to 100s) so the \
-             user can review the URL or command and approve or deny it. Check a pending request \
-             later with `mcp.request_status`.",
+             `global` scope. The coordinator (Crewmate) may target any Bot (`bot_id`) or any \
+             Project (`project_id`). Bot Swarm's own built-in Core MCP server is always \
+             restricted and cannot be shadowed or modified. The request waits in the user's \
+             approval panel (up to 100s) so the user can review the URL or command and approve \
+             or deny it. Check a pending request later with `mcp.request_status`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1601,6 +1625,8 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
                     "display_name": { "type": "string", "description": "Human-readable name." },
                     "description": { "type": "string", "description": "What this MCP server provides." },
                     "scope": { "type": "string", "enum": ["bot", "project", "global"], "default": "bot" },
+                    "project_id": { "type": "string", "description": "Coordinator only (when scope is `project`): target Project ID. Defaults to the current Project." },
+                    "bot_id": { "type": "string", "description": "Coordinator only (when scope is `bot`): target Bot ID. Defaults to the calling Bot." },
                     "transport": { "type": "string", "enum": ["http", "stdio"] },
                     "url": { "type": "string", "description": "HTTP/HTTPS endpoint URL (required when transport is `http`)." },
                     "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional non-secret HTTP headers (never put secrets here)." },
@@ -1620,9 +1646,11 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         tool_def(
             TOOL_MCP_AUTHORIZE,
             "Request user authorization for a managed MCP server (OAuth 2.1 browser sign-in, \
-             Bearer token, API key, secret headers, or secret env vars). The request waits in \
-             this chat's approval panel (up to 100s) without interrupting the user; credentials \
-             are stored encrypted in Bot Swarm's vault and never exposed to you.",
+             Bearer token, API key, secret headers, or secret env vars). The coordinator may \
+             target any managed MCP server on the node. Bot Swarm's own built-in Core MCP server \
+             is always restricted. The request waits in this chat's approval panel (up to 100s) \
+             without interrupting the user; credentials are stored encrypted in Bot Swarm's \
+             vault and never exposed to you.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1635,8 +1663,9 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
         ),
         tool_def(
             TOOL_MCP_REQUEST_STATUS,
-            "Read the status of an earlier `mcp.create_server` or `mcp.authorize` request \
-             started by this session.",
+            "Read the status of an earlier MCP management or authorization request \
+             (`mcp.create_server`, `mcp.update_server`, `mcp.set_enabled`, `mcp.delete_server`, \
+             `mcp.revoke_auth`, or `mcp.authorize`) started by this session.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1646,6 +1675,91 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
             }),
         ),
     ]);
+
+    if principal.can_manage_mcp_servers() {
+        tools.extend([
+            tool_def(
+                TOOL_MCP_UPDATE_SERVER,
+                "Coordinator only. Request updating an existing Bot Swarm-managed MCP server \
+                 (its name, display name, description, scope/target Bot or Project, transport \
+                 settings, auth configuration, or enabled state). Bot Swarm's own built-in Core \
+                 MCP server is always restricted and cannot be changed. The request waits in \
+                 the user's approval panel (up to 100s); check later with `mcp.request_status`.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "string", "description": "Existing managed MCP server_id or unambiguous slug name." },
+                        "name": { "type": "string", "description": "Optional new slug name." },
+                        "display_name": { "type": "string", "description": "Optional new display name." },
+                        "description": { "type": "string", "description": "Optional new description." },
+                        "scope": { "type": "string", "enum": ["bot", "project", "global"], "description": "Optional new scope." },
+                        "project_id": { "type": "string", "description": "Target Project ID when scope is `project`." },
+                        "bot_id": { "type": "string", "description": "Target Bot ID when scope is `bot`." },
+                        "transport": { "type": "string", "enum": ["http", "stdio"], "description": "Optional transport kind change." },
+                        "url": { "type": "string", "description": "New HTTP/HTTPS URL (for `http` transport)." },
+                        "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Replacement non-secret HTTP headers (for `http` transport)." },
+                        "command": { "type": "string", "description": "New executable command (for `stdio` transport)." },
+                        "args": { "type": "array", "items": { "type": "string" }, "description": "Replacement command arguments (for `stdio` transport)." },
+                        "cwd": { "type": ["string", "null"], "description": "New working directory or null to clear (for `stdio` transport)." },
+                        "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Replacement non-secret environment variables (for `stdio` transport)." },
+                        "secret_env_keys": { "type": "array", "items": { "type": "string" }, "description": "Replacement list of secret env var names in Vault (for `stdio` transport)." },
+                        "auth_kind": { "type": "string", "enum": ["none", "bearer_token", "api_key", "headers", "oauth2"] },
+                        "auth_header_name": { "type": ["string", "null"], "description": "Header name for `api_key` auth, or null to clear." },
+                        "oauth_scopes": { "type": "array", "items": { "type": "string" }, "description": "Replacement OAuth 2.1 scopes." },
+                        "enabled": { "type": "boolean", "description": "Optional enabled state." },
+                        "reason": { "type": "string", "description": "Why this change is needed. The user reads this." }
+                    },
+                    "required": ["server", "reason"]
+                }),
+            ),
+            tool_def(
+                TOOL_MCP_SET_ENABLED,
+                "Coordinator only. Request enabling or disabling a Bot Swarm-managed MCP server. \
+                 Bot Swarm's own built-in Core MCP server is always restricted and cannot be \
+                 disabled or changed. The request waits in the user's approval panel (up to \
+                 100s); check later with `mcp.request_status`.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "string", "description": "Managed MCP server_id or unambiguous slug name." },
+                        "enabled": { "type": "boolean", "description": "`true` to enable, `false` to disable." },
+                        "reason": { "type": "string", "description": "Why this change is needed. The user reads this." }
+                    },
+                    "required": ["server", "enabled", "reason"]
+                }),
+            ),
+            tool_def(
+                TOOL_MCP_DELETE_SERVER,
+                "Coordinator only. Request deleting a Bot Swarm-managed MCP server and removing \
+                 its stored Vault credentials. Bot Swarm's own built-in Core MCP server is \
+                 always restricted and cannot be removed or changed. The request waits in the \
+                 user's approval panel (up to 100s); check later with `mcp.request_status`.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "string", "description": "Managed MCP server_id or unambiguous slug name." },
+                        "reason": { "type": "string", "description": "Why this server should be removed. The user reads this." }
+                    },
+                    "required": ["server", "reason"]
+                }),
+            ),
+            tool_def(
+                TOOL_MCP_REVOKE_AUTH,
+                "Coordinator only. Request revoking stored credentials and OAuth tokens for a \
+                 Bot Swarm-managed MCP server. Bot Swarm's own built-in Core MCP server is \
+                 always restricted and cannot be changed. The request waits in the user's \
+                 approval panel (up to 100s); check later with `mcp.request_status`.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "string", "description": "Managed MCP server_id or unambiguous slug name." },
+                        "reason": { "type": "string", "description": "Why credentials should be revoked. The user reads this." }
+                    },
+                    "required": ["server", "reason"]
+                }),
+            ),
+        ]);
+    }
 
     tools
 }
@@ -1881,6 +1995,20 @@ pub async fn dispatch_tool_call(
         | TOOL_MCP_CREATE_SERVER
         | TOOL_MCP_AUTHORIZE
         | TOOL_MCP_REQUEST_STATUS => {
+            backend
+                .mcp_tool(principal, params.name.as_str(), params.arguments)
+                .await
+        }
+        TOOL_MCP_UPDATE_SERVER
+        | TOOL_MCP_SET_ENABLED
+        | TOOL_MCP_DELETE_SERVER
+        | TOOL_MCP_REVOKE_AUTH => {
+            if !principal.can_manage_mcp_servers() {
+                return Err(McpError::InvalidSessionKind(format!(
+                    "{} requires a session of the coordinator Bot",
+                    params.name
+                )));
+            }
             backend
                 .mcp_tool(principal, params.name.as_str(), params.arguments)
                 .await

@@ -36,6 +36,92 @@ pub const MCP_AUTH_STATUS_ERROR: &str = "error";
 
 pub const MCP_REQ_KIND_CREATE: &str = "create";
 pub const MCP_REQ_KIND_AUTHORIZE: &str = "authorize";
+pub const MCP_REQ_KIND_UPDATE: &str = "update";
+pub const MCP_REQ_KIND_SET_ENABLED: &str = "set_enabled";
+pub const MCP_REQ_KIND_DELETE: &str = "delete";
+pub const MCP_REQ_KIND_REVOKE_AUTH: &str = "revoke_auth";
+
+/// Canonical message returned whenever any caller attempts to create, modify, disable,
+/// authorize, revoke credentials for, or delete Bot Swarm's own built-in Core MCP server.
+pub const SWARM_OWN_MCP_RESTRICTED_MSG: &str = "Bot Swarm's built-in Core MCP server is restricted and cannot be created, modified, disabled, authorized, or removed";
+
+/// Reserved names that refer to Bot Swarm's own built-in Core MCP server.
+pub const RESERVED_SWARM_MCP_NAMES: &[&str] = &[
+    "bot-swarm",
+    "bot_swarm",
+    "botswarm",
+    "bot-swarm-core",
+    "bot_swarm_core",
+    "botswarm-core",
+    "botswarm_core",
+    "bot-swarm-core-mcp",
+    "bot_swarm_core_mcp",
+    "botswarm-core-mcp",
+    "botswarm_core_mcp",
+    "bot-swarm-mcp",
+    "bot_swarm_mcp",
+    "botswarm-mcp",
+    "botswarm_mcp",
+    "core-mcp",
+    "core_mcp",
+    "swarm-core",
+    "swarm_core",
+    "swarm-core-mcp",
+    "swarm_core_mcp",
+    "swarm-mcp",
+    "swarm_mcp",
+    "internal-mcp-stdio",
+    "internal_mcp_stdio",
+];
+
+/// Returns `true` when `raw` names or shadows Bot Swarm's own built-in Core MCP server.
+pub fn is_reserved_swarm_mcp_name(raw: &str) -> bool {
+    let normalized = raw.trim().to_ascii_lowercase();
+    RESERVED_SWARM_MCP_NAMES.contains(&normalized.as_str())
+}
+
+/// Rejects any transport configuration that wraps, bridges, or passes credentials for
+/// Bot Swarm's own built-in Core MCP server (`internal-mcp-stdio`, `BS_MCP_SOCK`, `BS_MCP_TOKEN`).
+pub fn validate_mcp_transport_not_swarm_own(transport: &McpTransportConfig) -> Result<()> {
+    if let McpTransportConfig::Stdio {
+        command,
+        args,
+        env,
+        secret_env_keys,
+        ..
+    } = transport
+    {
+        let cmd_base = std::path::Path::new(command.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(command.trim())
+            .to_ascii_lowercase();
+        if cmd_base == "bot-swarm-core-mcp" {
+            return Err(StorageError::InvalidArgument(
+                SWARM_OWN_MCP_RESTRICTED_MSG.to_owned(),
+            ));
+        }
+        if args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains("internal-mcp-stdio"))
+        {
+            return Err(StorageError::InvalidArgument(format!(
+                "{SWARM_OWN_MCP_RESTRICTED_MSG} (`internal-mcp-stdio` bridge is reserved for Core)"
+            )));
+        }
+        let has_core_env = env.keys().chain(secret_env_keys.iter()).any(|k| {
+            let trimmed = k.trim();
+            trimmed.eq_ignore_ascii_case("BS_MCP_SOCK")
+                || trimmed.eq_ignore_ascii_case("BS_MCP_TOKEN")
+        });
+        if has_core_env {
+            return Err(StorageError::InvalidArgument(format!(
+                "{SWARM_OWN_MCP_RESTRICTED_MSG} (`BS_MCP_SOCK` / `BS_MCP_TOKEN` are reserved for Core)"
+            )));
+        }
+    }
+    Ok(())
+}
 
 pub const MCP_REQ_STATUS_PENDING: &str = "pending";
 pub const MCP_REQ_STATUS_APPROVED: &str = "approved";
@@ -198,9 +284,15 @@ pub struct McpServerRequestRecord {
     pub resolved_at_ms: Option<i64>,
 }
 
-/// Validates a managed MCP server slug name: 1..=64 ASCII `[a-z0-9_-]`, starting with `[a-z0-9]`.
+/// Validates a managed MCP server slug name: 1..=64 ASCII `[a-z0-9_-]`, starting with `[a-z0-9]`,
+/// and never shadowing Bot Swarm's own built-in Core MCP server.
 pub fn validate_mcp_server_name(raw: &str) -> Result<String> {
     let normalized = raw.trim().to_ascii_lowercase();
+    if is_reserved_swarm_mcp_name(&normalized) {
+        return Err(StorageError::InvalidArgument(format!(
+            "{SWARM_OWN_MCP_RESTRICTED_MSG} (reserved name `{normalized}`)"
+        )));
+    }
     let valid = (1..=64).contains(&normalized.len())
         && normalized
             .bytes()
@@ -302,6 +394,8 @@ impl McpServersRepo {
     pub async fn upsert_server(&self, mut record: McpServerRecord) -> Result<McpServerRecord> {
         self.db.ensure_migrated().await?;
         record.name = validate_mcp_server_name(&record.name)?;
+        let parsed_transport = record.parsed_transport()?;
+        validate_mcp_transport_not_swarm_own(&parsed_transport)?;
         let scope = McpServerScope::parse(&record.scope)?;
         record.scope = scope.as_str().to_owned();
         record.auth_kind = validate_mcp_auth_kind(&record.auth_kind)?.to_owned();
@@ -893,6 +987,60 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("missing"))?;
         assert_eq!(fetched.status, MCP_REQ_STATUS_APPROVED);
         assert_eq!(fetched.server_id.as_deref(), Some("mcp_123"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn swarm_own_mcp_names_and_transports_are_always_rejected() -> Result<()> {
+        for reserved in [
+            "bot-swarm",
+            "BOT_SWARM",
+            "bot-swarm-core-mcp",
+            "core-mcp",
+            "swarm-mcp",
+            "internal-mcp-stdio",
+        ] {
+            assert!(
+                is_reserved_swarm_mcp_name(reserved),
+                "expected `{reserved}` to be reserved"
+            );
+            assert!(
+                validate_mcp_server_name(reserved).is_err(),
+                "expected `{reserved}` to be rejected"
+            );
+        }
+        assert!(!is_reserved_swarm_mcp_name("linear"));
+        assert!(!is_reserved_swarm_mcp_name("github"));
+
+        let db = StorageDb::open_in_memory().await?;
+        let repo = db.mcp_servers();
+
+        assert!(repo
+            .upsert_server(sample_server("bot-swarm", MCP_SCOPE_GLOBAL, None, None))
+            .await
+            .is_err());
+
+        let mut bridge_rec = sample_server("helper", MCP_SCOPE_GLOBAL, None, None);
+        bridge_rec.transport_kind = MCP_TRANSPORT_STDIO.to_owned();
+        bridge_rec.transport_config_json = serde_json::to_string(&McpTransportConfig::Stdio {
+            command: "/usr/local/bin/bot-swarm".to_owned(),
+            args: vec!["internal-mcp-stdio".to_owned()],
+            cwd: None,
+            env: BTreeMap::new(),
+            secret_env_keys: Vec::new(),
+        })?;
+        assert!(repo.upsert_server(bridge_rec).await.is_err());
+
+        let mut token_rec = sample_server("helper2", MCP_SCOPE_GLOBAL, None, None);
+        token_rec.transport_kind = MCP_TRANSPORT_STDIO.to_owned();
+        token_rec.transport_config_json = serde_json::to_string(&McpTransportConfig::Stdio {
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "echo hi".to_owned()],
+            cwd: None,
+            env: BTreeMap::from([("BS_MCP_SOCK".to_owned(), "/tmp/s.sock".to_owned())]),
+            secret_env_keys: Vec::new(),
+        })?;
+        assert!(repo.upsert_server(token_rec).await.is_err());
         Ok(())
     }
 }
