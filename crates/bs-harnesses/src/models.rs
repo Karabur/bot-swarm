@@ -1,26 +1,31 @@
 //! Models and reasoning levels of the CLI harnesses.
 //!
-//! A Bot's `bot.toml` can name a `model` and an `effort`. This module holds the list the model
-//! selector shows for each CLI, checks a model name before it goes on a command line, and turns
-//! the two settings into the values each CLI takes.
+//! A Bot's `bot.toml` can name a `model` and an `effort`. This module holds the built-in fallback
+//! list for each CLI, a process-wide live catalog updated from the installed CLIs on startup and
+//! on user refresh, checks a model name before it goes on a command line, and turns the two
+//! settings into the values each CLI takes.
 //!
-//! The lists are a snapshot (2026-12-03): `claude --help` (2.1.336), `codex debug models`
-//! (codex-cli 0.170.0) and `agy models` (agy 1.5.21). A CLI can know more models than its list;
-//! the selector therefore also takes a model name the user types.
+//! The built-in lists are a fallback snapshot: `bs-runtime` reloads live models from the installed
+//! CLIs (`claude`, `codex`, `agy`) and caches them on disk. A CLI can still know more models than
+//! its list; the selector therefore also takes a model name the user types.
 
 use crate::cli_runner::CliHarnessKind;
 use bs_proto::ReasoningEffort;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 
 use ReasoningEffort::{High, Low, Max, Medium, Xhigh};
 
 /// Longest model name accepted in `bot.toml`.
 pub const MAX_MODEL_ID_LEN: usize = 128;
 
+/// All five reasoning levels, lowest first.
+pub const LOW_TO_MAX: &[ReasoningEffort] = &[Low, Medium, High, Xhigh, Max];
 const LOW_TO_HIGH: &[ReasoningEffort] = &[Low, Medium, High];
 const LOW_TO_XHIGH: &[ReasoningEffort] = &[Low, Medium, High, Xhigh];
-const LOW_TO_MAX: &[ReasoningEffort] = &[Low, Medium, High, Xhigh, Max];
 
-/// One model a CLI harness can run.
+/// One model a CLI harness can run (built-in static entry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CliModel {
     /// The name in `bot.toml` (`model = "…"`).
@@ -33,6 +38,82 @@ pub struct CliModel {
     /// for example `gemini-4-neon-high`), and `default` is used when the Bot sets no level.
     /// `None`: the CLI takes the level as its own flag.
     pub effort_in_id: Option<ReasoningEffort>,
+}
+
+impl CliModel {
+    /// Converts this static built-in definition into an owned [`CliModelEntry`].
+    pub fn to_entry(&self) -> CliModelEntry {
+        CliModelEntry {
+            id: self.id.to_owned(),
+            label: self.label.to_owned(),
+            efforts: self.efforts.to_vec(),
+            effort_in_id: self.effort_in_id,
+        }
+    }
+}
+
+/// Owned, serializable model definition used by the live catalog and on-disk cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliModelEntry {
+    /// The name in `bot.toml` (`model = "…"`).
+    pub id: String,
+    /// The name the selector shows.
+    pub label: String,
+    /// Reasoning levels the model takes, lowest first. Empty: the model has no levels.
+    #[serde(default)]
+    pub efforts: Vec<ReasoningEffort>,
+    /// `Some(default)`: the CLI takes the level as part of the model name (`<id>-<level>`),
+    /// and `default` is used when the Bot sets no level.
+    /// `None`: the CLI takes the level as its own flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_in_id: Option<ReasoningEffort>,
+}
+
+impl From<&CliModel> for CliModelEntry {
+    fn from(model: &CliModel) -> Self {
+        model.to_entry()
+    }
+}
+
+fn live_catalog() -> &'static RwLock<HashMap<CliHarnessKind, Vec<CliModelEntry>>> {
+    static CATALOG: OnceLock<RwLock<HashMap<CliHarnessKind, Vec<CliModelEntry>>>> = OnceLock::new();
+    CATALOG.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Updates the process-wide live model list for `kind`, used by CLI runners when resolving
+/// defaults and reasoning levels. Empty lists are ignored so a harness keeps its fallback.
+pub fn set_live_cli_models(kind: CliHarnessKind, models: Vec<CliModelEntry>) {
+    if models.is_empty() {
+        return;
+    }
+    let mut guard = live_catalog()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(kind, models);
+}
+
+/// Clears any live model override for `kind`, reverting to the built-in fallback list.
+pub fn clear_live_cli_models(kind: CliHarnessKind) {
+    let mut guard = live_catalog()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.remove(&kind);
+}
+
+/// Built-in fallback models for `kind` as owned entries.
+pub fn builtin_cli_models(kind: CliHarnessKind) -> Vec<CliModelEntry> {
+    cli_models(kind).iter().map(CliModel::to_entry).collect()
+}
+
+/// Active model list for `kind`: live discovered models when loaded, else built-in fallback.
+pub fn active_cli_models(kind: CliHarnessKind) -> Vec<CliModelEntry> {
+    let guard = live_catalog()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match guard.get(&kind) {
+        Some(models) if !models.is_empty() => models.clone(),
+        _ => builtin_cli_models(kind),
+    }
 }
 
 const fn flag_model(id: &'static str, label: &'static str) -> CliModel {
@@ -87,12 +168,10 @@ const CODEX_MODELS: &[CliModel] = &[
 const AGY_MODELS: &[CliModel] = &[
     suffix_model("gemini-4-neon", "Gemini 4 Neon", LOW_TO_XHIGH),
     suffix_model("gemini-4-carbon", "Gemini 4 Carbon", LOW_TO_HIGH),
+    suffix_model("gemini-4-helium", "Gemini 4 Helium", LOW_TO_XHIGH),
     suffix_model("gemini-4-hydrogen", "Gemini 4 Hydrogen", LOW_TO_XHIGH),
     plain_model("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
     plain_model("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
-    plain_model("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
-    suffix_model("claude-opus-5-5", "Claude Opus 5.5", LOW_TO_HIGH),
-    suffix_model("claude-sonnet-5-5", "Claude Sonnet 5.5", LOW_TO_HIGH),
 ];
 
 /// The models the selector lists for a CLI harness, best first.
@@ -114,9 +193,14 @@ pub fn find_cli_model(kind: CliHarnessKind, id: &str) -> Option<&'static CliMode
     cli_models(kind).iter().find(|m| m.id == id)
 }
 
-/// The default reasoning level for `model` on `kind`, or `None` when the model has no levels.
-pub fn default_cli_effort(kind: CliHarnessKind, model: &str) -> Option<ReasoningEffort> {
-    match find_cli_model(kind, model) {
+/// The listed model with this `id` inside `models`, if any.
+pub fn find_cli_model_in<'a>(models: &'a [CliModelEntry], id: &str) -> Option<&'a CliModelEntry> {
+    models.iter().find(|m| m.id == id)
+}
+
+/// The default reasoning level for `model` within `models`, or `None` when the model has no levels.
+pub fn default_cli_effort_in(models: &[CliModelEntry], model: &str) -> Option<ReasoningEffort> {
+    match find_cli_model_in(models, model) {
         Some(listed) if listed.efforts.is_empty() => None,
         Some(listed) => listed
             .effort_in_id
@@ -124,6 +208,12 @@ pub fn default_cli_effort(kind: CliHarnessKind, model: &str) -> Option<Reasoning
             .or_else(|| listed.efforts.first().copied()),
         None => Some(Medium),
     }
+}
+
+/// The default reasoning level for `model` on `kind`, or `None` when the model has no levels.
+pub fn default_cli_effort(kind: CliHarnessKind, model: &str) -> Option<ReasoningEffort> {
+    let models = active_cli_models(kind);
+    default_cli_effort_in(&models, model)
 }
 
 /// Checks a model name from `bot.toml` or from the selector, and returns it trimmed.
@@ -163,21 +253,15 @@ pub struct CliModelArgs {
     pub effort: Option<ReasoningEffort>,
 }
 
-/// Turns a Bot's `model` and `effort` into the values `kind` takes.
-///
-/// - Without a model, uses [`default_cli_model`] for `kind`.
-/// - A listed model takes only its own levels; an unset or unsupported level uses
-///   [`default_cli_effort`].
-/// - A model whose level is part of its name becomes `<id>-<level>`.
-/// - A model that is not listed (typed by the user) is passed as it is, with the level.
-pub fn cli_model_args(
-    kind: CliHarnessKind,
+/// Turns a Bot's `model` and `effort` into CLI arguments against an explicit `models` list.
+pub fn cli_model_args_in(
+    models: &[CliModelEntry],
     model: Option<&str>,
     effort: Option<ReasoningEffort>,
 ) -> CliModelArgs {
     let raw = model.map(str::trim).filter(|m| !m.is_empty());
     let listed = match raw {
-        Some(id) => match find_cli_model(kind, id) {
+        Some(id) => match find_cli_model_in(models, id) {
             Some(found) => found,
             None => {
                 return CliModelArgs {
@@ -186,11 +270,19 @@ pub fn cli_model_args(
                 };
             }
         },
-        None => default_cli_model(kind),
+        None => match models.first() {
+            Some(first) => first,
+            None => {
+                return CliModelArgs {
+                    model: None,
+                    effort,
+                }
+            }
+        },
     };
     let effort = effort
         .filter(|level| listed.efforts.contains(level))
-        .or_else(|| default_cli_effort(kind, listed.id));
+        .or_else(|| default_cli_effort_in(models, &listed.id));
     match listed.effort_in_id {
         Some(default) => CliModelArgs {
             model: Some(format!(
@@ -201,10 +293,26 @@ pub fn cli_model_args(
             effort: None,
         },
         None => CliModelArgs {
-            model: Some(listed.id.to_owned()),
+            model: Some(listed.id.clone()),
             effort,
         },
     }
+}
+
+/// Turns a Bot's `model` and `effort` into the values `kind` takes.
+///
+/// - Without a model, uses the first model of [`active_cli_models`] for `kind`.
+/// - A listed model takes only its own levels; an unset or unsupported level uses
+///   [`default_cli_effort`].
+/// - A model whose level is part of its name becomes `<id>-<level>`.
+/// - A model that is not listed (typed by the user) is passed as it is, with the level.
+pub fn cli_model_args(
+    kind: CliHarnessKind,
+    model: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> CliModelArgs {
+    let models = active_cli_models(kind);
+    cli_model_args_in(&models, model, effort)
 }
 
 #[cfg(test)]
@@ -410,7 +518,11 @@ mod tests {
 
         let codex_args = codex::build_codex_args(&req, path);
         assert!(has_pair(&codex_args, "-m", "gpt-6.2-sol"));
-        assert!(has_pair(&codex_args, "-c", "model_reasoning_effort=\"medium\""));
+        assert!(has_pair(
+            &codex_args,
+            "-c",
+            "model_reasoning_effort=\"medium\""
+        ));
 
         let agy_args = agy::build_agy_args(&req, path);
         assert!(has_pair(&agy_args, "--model", "gemini-4-neon-medium"));

@@ -31,7 +31,7 @@ export {
 } from "./ui/ProjectIcon.js";
 export { BotFace, EveryoneFace } from "./ui/BotFace.js";
 export { AnchoredPopover } from "./ui/AnchoredPopover.js";
-export { Markdown, type RenderMention } from "./ui/Markdown.js";
+export { Markdown, type MarkdownProps, type RenderMention } from "./ui/Markdown.js";
 export { ResizeHandle } from "./ui/ResizeHandle.js";
 export { StatusDot } from "./ui/StatusDot.js";
 export { ICONS, PROVIDER_LOGOS, type IconName, type IconNode } from "./utils/icons.js";
@@ -113,7 +113,7 @@ export {
   type ActiveSessionsRailProps,
 } from "./components/rail/ActiveSessionsRail.js";
 export { ChatPane, type ChatPaneProps } from "./components/chat/ChatPane.js";
-export { BrowserLiveOverlay } from "./components/browser/BrowserLiveOverlay.js";
+export { BrowserLiveOverlay, BrowserMinimizedDock } from "./components/browser/BrowserLiveOverlay.js";
 export { botForMention, type OpenBotChat } from "./components/chat/BotMention.js";
 export {
   ApprovalPanel,

@@ -87,8 +87,9 @@ pub use project_settings::{
     validate_project_settings, ProjectSettingsError,
 };
 pub use providers::{
-    CliCredential, ProviderAuth, ProviderAuthConfig, ProviderError, ProviderId, ProviderStatus,
-    SignInEvent, SignInMethod, SignInStep, StepSink,
+    CliCredential, ModelCatalog, ModelCatalogStatus, ModelSource, ProviderAuth, ProviderAuthConfig,
+    ProviderError, ProviderId, ProviderModelsStatus, ProviderStatus, SignInEvent, SignInMethod,
+    SignInStep, StepSink,
 };
 pub use runtime::{
     agent_process_journal, shutdown_agents, AgentRuntime, ApiHarnessDeps, RuntimeDeps,

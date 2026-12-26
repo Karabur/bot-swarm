@@ -196,6 +196,26 @@
           "profile_id": "prof_bot_bot_main",
           "project_id": "proj_a",
           "session_id": "sess_1",
+          "suspended": false,
+          "tab_id": "tab_1",
+          "takeover_reason": null,
+          "takeover_request_id": null,
+          "takeover_status": null,
+          "title": "Acme Login",
+          "url": "https://staging.acme.com/login"
+        }
+      ]
+    },
+    "browser_live_resume": {
+      "active_tab_id": "tab_1",
+      "tabs": [
+        {
+          "bot_id": "bot_main",
+          "control": "bot",
+          "profile_id": "prof_bot_bot_main",
+          "project_id": "proj_a",
+          "session_id": "sess_1",
+          "suspended": false,
           "tab_id": "tab_1",
           "takeover_reason": null,
           "takeover_request_id": null,
@@ -224,6 +244,7 @@
           "profile_id": "prof_bot_bot_main",
           "project_id": "proj_a",
           "session_id": "sess_1",
+          "suspended": false,
           "tab_id": "tab_1",
           "takeover_reason": null,
           "takeover_request_id": null,
@@ -243,6 +264,7 @@
       "profile_id": "prof_bot_bot_main",
       "project_id": "proj_a",
       "session_id": "sess_1",
+      "suspended": false,
       "tab_id": "tab_1",
       "takeover_reason": null,
       "takeover_request_id": null,
@@ -392,6 +414,11 @@
         }
       ],
       "session_id": "sess_contract_1"
+    },
+    "chat_image_get": {
+      "data_url": "data:image/png;base64,iVBORw0KGgo=",
+      "mime": "image/png",
+      "size": 8
     },
     "chat_list": [
       {

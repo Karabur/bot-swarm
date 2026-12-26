@@ -1,5 +1,5 @@
 import { memo, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
-import type { ChatMessage, SessionId, TaskCallbackEvent } from "../../types.js";
+import type { ChatMessage, ProjectId, SessionId, TaskCallbackEvent } from "../../types.js";
 import { useWorld } from "../../sdk-context.js";
 import { BotFace } from "../../ui/BotFace.js";
 import { Icon } from "../../ui/Icon.js";
@@ -15,6 +15,8 @@ export interface MessageProps {
   delivery?: ChatDelivery;
   /** The search brought the user to this message: it is marked for a moment. */
   found?: boolean;
+  /** The Project of the conversation (used to resolve relative local Markdown images). */
+  projectId?: ProjectId;
   /** The direct chat session of the message (its stored images are read from it). */
   sessionId?: SessionId;
   retryDisabled: boolean;
@@ -23,10 +25,23 @@ export interface MessageProps {
   onInspectSession?: (sessionId: SessionId) => void;
 }
 
-const MessageBody = memo(function MessageBody({ text }: { text: string }): ReactNode {
+const MessageBody = memo(function MessageBody({
+  text,
+  projectId,
+  sessionId,
+}: {
+  text: string;
+  projectId?: ProjectId;
+  sessionId?: SessionId;
+}): ReactNode {
   return (
     <div className="bs-msg-body">
-      <Markdown text={text} renderMention={renderBotMention} />
+      <Markdown
+        text={text}
+        renderMention={renderBotMention}
+        projectId={projectId}
+        sessionId={sessionId}
+      />
     </div>
   );
 });
@@ -87,7 +102,9 @@ export function Message(props: MessageProps): ReactNode {
           <span className="bs-msg-author">{message.sender_name ?? message.sender_id}</span>
         </div>
       )}
-      {(message.body || !message.attachments?.length) && <MessageBody text={message.body} />}
+      {(message.body || !message.attachments?.length) && (
+        <MessageBody text={message.body} projectId={props.projectId} sessionId={props.sessionId} />
+      )}
       {message.attachments && message.attachments.length > 0 && (
         <MessageAttachments attachments={message.attachments} sessionId={props.sessionId} />
       )}

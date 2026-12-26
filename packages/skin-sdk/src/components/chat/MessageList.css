@@ -267,29 +267,6 @@
   font-size: var(--bs-font-size-sm);
   color: var(--bs-text-muted);
 }
-.bs-image-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: var(--bs-z-modal);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--bs-space-8);
-  padding: var(--bs-space-24);
-  background: var(--bs-scrim);
-  cursor: zoom-out;
-}
-.bs-image-overlay img {
-  max-width: 100%;
-  max-height: calc(100% - 32px);
-  object-fit: contain;
-  border-radius: var(--bs-radius-sm);
-}
-.bs-image-overlay-caption {
-  font-size: var(--bs-font-size-md);
-  color: var(--bs-on-scrim);
-}
 
 /* A Bot's `@mention` in a message: a click opens its card (BotMention). */
 .bs-mention {

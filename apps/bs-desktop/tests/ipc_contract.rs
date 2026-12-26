@@ -496,6 +496,14 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
         })?,
     );
     r.insert(
+        "chat_image_get",
+        wire(bs_desktop::chat_attachments::ChatAttachmentData {
+            mime: "image/png".to_owned(),
+            data_url: "data:image/png;base64,iVBORw0KGgo=".to_owned(),
+            size: 8,
+        })?,
+    );
+    r.insert(
         "session_spawn_task",
         wire(SpawnTaskResponse { session_id: sid() })?,
     );
@@ -823,6 +831,7 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
             takeover_request_id: None,
             takeover_reason: None,
             takeover_status: None,
+            suspended: false,
         };
         let live_frame = bs_browser::BrowserLiveFrame {
             tab_id: "tab_1".to_owned(),
@@ -851,6 +860,13 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
         );
         r.insert(
             "browser_live_release_control",
+            wire(bs_browser::BrowserLiveState {
+                tabs: vec![live_tab.clone()],
+                active_tab_id: Some("tab_1".to_owned()),
+            })?,
+        );
+        r.insert(
+            "browser_live_resume",
             wire(bs_browser::BrowserLiveState {
                 tabs: vec![live_tab],
                 active_tab_id: Some("tab_1".to_owned()),

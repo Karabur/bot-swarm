@@ -288,6 +288,16 @@
       "file": "browser_commands.rs",
       "returns": "Result<BrowserLiveState>"
     },
+    "browser_live_resume": {
+      "args": {
+        "tab_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "browser_commands.rs",
+      "returns": "Result<BrowserLiveState>"
+    },
     "browser_live_state": {
       "args": {},
       "file": "browser_commands.rs",
@@ -661,6 +671,24 @@
       },
       "file": "ipc_commands.rs",
       "returns": "Result<ChatHistoryResponse>"
+    },
+    "chat_image_get": {
+      "args": {
+        "path": {
+          "optional": false,
+          "type": "String"
+        },
+        "project_id": {
+          "optional": true,
+          "type": "Option<String>"
+        },
+        "session_id": {
+          "optional": true,
+          "type": "Option<String>"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<ChatAttachmentData>"
     },
     "chat_list": {
       "args": {
@@ -1110,6 +1138,16 @@
       "file": "onboarding.rs",
       "returns": "Result<OnboardingView>"
     },
+    "open_external_url": {
+      "args": {
+        "url": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "ipc_commands.rs",
+      "returns": "Result<()>"
+    },
     "package_export_zip": {
       "args": {
         "out_path": {
@@ -1486,6 +1524,11 @@
       "file": "ipc_commands.rs",
       "returns": "Result<()>"
     },
+    "providers_models_status": {
+      "args": {},
+      "file": "model_commands.rs",
+      "returns": "Result<ModelCatalogStatus>"
+    },
     "providers_open_url": {
       "args": {
         "url": {
@@ -1500,6 +1543,11 @@
       "args": {},
       "file": "ipc_commands.rs",
       "returns": "Result<()>"
+    },
+    "providers_refresh_models": {
+      "args": {},
+      "file": "model_commands.rs",
+      "returns": "Result<ModelCatalogStatus>"
     },
     "providers_sign_out": {
       "args": {

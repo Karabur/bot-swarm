@@ -9,14 +9,14 @@ import {
   type ReactNode,
 } from "react";
 import { useSkinClient } from "../../sdk-context.js";
-import type {
-  BrowserLiveFrame,
-  BrowserLiveState,
-  BrowserLiveTab,
-  BrowserTakeoverInput,
-} from "../../types.js";
+import type { BrowserLiveTab, BrowserTakeoverInput } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import { errorMessage } from "../../utils/errors.js";
+import {
+  useBrowserLiveConnection,
+  useBrowserLiveState,
+  useBrowserMinimizedDockSlot,
+} from "./browser-live-store.js";
 import "./BrowserLiveOverlay.css";
 
 function displayHost(url: string, title: string): string {
@@ -45,20 +45,83 @@ function keyModifiers(ev: ReactKeyboardEvent<HTMLImageElement>): number {
   );
 }
 
+function tabControlState(tab: BrowserLiveTab): "user" | "pending" | "bot" {
+  if (tab.takeover_status === "pending") return "pending";
+  return tab.control === "user" ? "user" : "bot";
+}
+
+function BrowserMinimizedButton({
+  tab,
+  onRestore,
+}: {
+  tab: BrowserLiveTab;
+  onRestore: () => void;
+}): ReactNode {
+  const suspended = Boolean(tab.suspended);
+  const control = tabControlState(tab);
+  const hostLabel = displayHost(tab.url, tab.title);
+  const label = suspended
+    ? `Browser paused (session saved · ${hostLabel}) — click to resume`
+    : control === "user"
+      ? `Restore browser preview (you have control · ${hostLabel})`
+      : control === "pending"
+        ? `Restore browser preview (control requested · ${hostLabel})`
+        : `Restore browser preview (${hostLabel})`;
+  return (
+    <button
+      type="button"
+      className="bs-browser-minimized-btn"
+      data-testid="browser-live-minimized"
+      data-action="restore-browser"
+      data-control={control}
+      data-suspended={suspended ? "true" : "false"}
+      title={label}
+      aria-label={label}
+      onClick={onRestore}
+    >
+      <span className="bs-browser-minimized-ring" aria-hidden="true" />
+      <Icon name="globe" className="bs-icon bs-browser-minimized-icon" />
+    </button>
+  );
+}
+
+/**
+ * Inline slot placed above the chat input on the right. When the live browser preview is
+ * minimized (manually or automatically after the Bot finishes browsing), renders only a compact
+ * browser icon in normal flow (not floating, with no preview stream): animated and colored while
+ * actively browsing, or grayed out when suspended with saved session state. Clicking restores
+ * (or resumes) the browser preview.
+ */
+export function BrowserMinimizedDock(): ReactNode {
+  const { store, state } = useBrowserLiveState();
+  useBrowserMinimizedDockSlot(store);
+  if (state.viewMode !== "minimized") return null;
+  const activeTab =
+    state.tabs.find((t) => t.tab_id === state.selectedTabId) ?? state.tabs[0] ?? null;
+  if (!activeTab) return null;
+  return (
+    <div className="bs-browser-dock" data-testid="browser-live-minimized-dock">
+      <BrowserMinimizedButton tab={activeTab} onRestore={() => store.restoreByUser()} />
+    </div>
+  );
+}
+
 /**
  * In-window live browser render stream.
  *
  * When a sandboxed browser starts, renders a compact live preview in the bottom-right corner
- * of the main window. Hovering reveals an expand icon in the top-right corner of the stream;
+ * of the main window with minimize and expand controls. Minimizing stops the preview stream
+ * and moves an animated colored browser icon inline above the chat input on the right;
  * expanding opens a centered popup taking ~70% of the main window (never a separate OS window).
- * Both views provide "Take control" (or "Hand back" while controlling) and "Stop" controls.
+ * Both stream views provide "Take control" (or "Hand back" while controlling) and "Stop" controls.
  */
 export function BrowserLiveOverlay(): ReactNode {
   const client = useSkinClient();
-  const [tabs, setTabs] = useState<BrowserLiveTab[]>([]);
-  const [selectedTabId, setSelectedTabId] = useState<string | null>(null);
-  const [framesByTab, setFramesByTab] = useState<Record<string, BrowserLiveFrame>>({});
-  const [expanded, setExpanded] = useState(false);
+  const { store, state } = useBrowserLiveState();
+  useBrowserLiveConnection(store);
+
+  const { tabs, selectedTabId, framesByTab, viewMode, dockCount } = state;
+  const expanded = viewMode === "expanded";
   const [busy, setBusy] = useState<"control" | "stop" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [urlDraft, setUrlDraft] = useState("");
@@ -67,95 +130,6 @@ export function BrowserLiveOverlay(): ReactNode {
 
   const viewportRef = useRef<HTMLImageElement>(null);
   const lastMouseMoveAt = useRef(0);
-
-  const applyLiveState = useCallback((state: BrowserLiveState | undefined | null): void => {
-    if (!state || !Array.isArray(state.tabs)) return;
-    setTabs(state.tabs);
-    if (state.tabs.length === 0) {
-      setSelectedTabId(null);
-      setExpanded(false);
-      setFramesByTab({});
-      setError(null);
-      setUserNote("");
-      return;
-    }
-    setSelectedTabId((prev) => {
-      if (prev && state.tabs.some((t) => t.tab_id === prev)) return prev;
-      return state.active_tab_id ?? state.tabs[0]?.tab_id ?? null;
-    });
-    setFramesByTab((prev) => {
-      const activeIds = new Set(state.tabs.map((t) => t.tab_id));
-      let changed = false;
-      const next: Record<string, BrowserLiveFrame> = {};
-      for (const [id, frame] of Object.entries(prev)) {
-        if (activeIds.has(id)) next[id] = frame;
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, []);
-
-  const hydrate = useCallback(async (): Promise<void> => {
-    try {
-      const snap = await client.browser_live_state();
-      if (!snap || !Array.isArray(snap.tabs)) return;
-      applyLiveState({ tabs: snap.tabs, active_tab_id: snap.active_tab_id });
-      if (snap.initial_frame) {
-        const frame = snap.initial_frame;
-        setFramesByTab((prev) => ({ ...prev, [frame.tab_id]: frame }));
-      }
-    } catch {
-      // Ignore on hosts without browser support or during teardown.
-    }
-  }, [applyLiveState, client]);
-
-  useEffect(() => {
-    let active = true;
-    const unsubs: Array<() => void> = [];
-
-    const setup = async (): Promise<void> => {
-      const [uState, uFrame, uExpand] = await Promise.all([
-        client.onBrowserLiveState((state) => {
-          if (active) applyLiveState(state);
-        }),
-        client.onBrowserLiveFrame((frame) => {
-          if (!active || !frame?.tab_id || !frame.jpeg_b64) return;
-          setFramesByTab((prev) => ({ ...prev, [frame.tab_id]: frame }));
-          setTabs((prev) =>
-            prev.map((t) =>
-              t.tab_id === frame.tab_id
-                ? {
-                    ...t,
-                    url: frame.url || t.url,
-                    title: frame.title || t.title,
-                  }
-                : t,
-            ),
-          );
-        }),
-        client.onBrowserLiveExpand((ev) => {
-          if (!active) return;
-          if (ev?.tab_id) setSelectedTabId(ev.tab_id);
-          setExpanded(true);
-          void hydrate();
-        }),
-      ]);
-      if (!active) {
-        uState();
-        uFrame();
-        uExpand();
-        return;
-      }
-      unsubs.push(uState, uFrame, uExpand);
-      await hydrate();
-    };
-
-    void setup();
-    return () => {
-      active = false;
-      for (const u of unsubs) u();
-    };
-  }, [applyLiveState, client, hydrate]);
 
   const activeTab = tabs.find((t) => t.tab_id === selectedTabId) ?? tabs[0] ?? null;
   const activeFrame = activeTab ? framesByTab[activeTab.tab_id] ?? null : null;
@@ -168,6 +142,13 @@ export function BrowserLiveOverlay(): ReactNode {
   const liveTitle = activeFrame?.title || activeTab?.title || "";
   const frameWidth = activeFrame?.width || 1280;
   const frameHeight = activeFrame?.height || 800;
+
+  useEffect(() => {
+    if (!activeTab) {
+      setError(null);
+      setUserNote("");
+    }
+  }, [activeTab]);
 
   useEffect(() => {
     if (!urlFocused) {
@@ -188,11 +169,11 @@ export function BrowserLiveOverlay(): ReactNode {
     const onKeyDown = (ev: KeyboardEvent): void => {
       if (ev.key !== "Escape") return;
       if (isUserControl && document.activeElement === viewportRef.current) return;
-      setExpanded(false);
+      store.collapseToMini();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [expanded, isUserControl]);
+  }, [expanded, isUserControl, store]);
 
   const sendInput = useCallback(
     (input: BrowserTakeoverInput): void => {
@@ -228,6 +209,20 @@ export function BrowserLiveOverlay(): ReactNode {
 
   if (!activeTab) return null;
 
+  if (viewMode === "minimized") {
+    // When an inline composer dock is mounted, it renders the icon above the input instead.
+    if (dockCount > 0) return null;
+    return (
+      <aside
+        className="bs-root bs-browser-minimized-fallback"
+        aria-label="Minimized browser"
+        data-testid="browser-live-minimized-fallback"
+      >
+        <BrowserMinimizedButton tab={activeTab} onRestore={() => store.restoreByUser()} />
+      </aside>
+    );
+  }
+
   const coords = (ev: MouseEvent<HTMLImageElement>): { x: number; y: number } => {
     const img = viewportRef.current;
     if (!img) return { x: 0, y: 0 };
@@ -243,12 +238,10 @@ export function BrowserLiveOverlay(): ReactNode {
   const handleTakeControl = async (): Promise<void> => {
     setBusy("control");
     setError(null);
-    setExpanded(true);
+    store.expandByUser();
     try {
       const updated = await client.browser_live_take_control({ tab_id: activeTab.tab_id });
-      if (updated) {
-        setTabs((prev) => prev.map((t) => (t.tab_id === updated.tab_id ? updated : t)));
-      }
+      if (updated) store.updateTab(updated);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -266,7 +259,7 @@ export function BrowserLiveOverlay(): ReactNode {
         user_note: userNote.trim() || null,
       });
       setUserNote("");
-      applyLiveState(next);
+      store.applyLiveState(next);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -279,7 +272,7 @@ export function BrowserLiveOverlay(): ReactNode {
     setError(null);
     try {
       const next = await client.browser_live_stop({ profile_id: activeTab.profile_id });
-      applyLiveState(next);
+      store.applyLiveState(next);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -368,7 +361,7 @@ export function BrowserLiveOverlay(): ReactNode {
       >
         <div
           className="bs-browser-mini-viewport"
-          onClick={() => setExpanded(true)}
+          onClick={() => store.expandByUser()}
         >
           {streamSrc ? (
             <img
@@ -383,19 +376,34 @@ export function BrowserLiveOverlay(): ReactNode {
               <span>Starting browser…</span>
             </div>
           )}
-          <button
-            type="button"
-            className="bs-browser-expand-btn"
-            data-action="expand-browser"
-            title="Expand browser view"
-            aria-label="Expand browser view"
-            onClick={(ev) => {
-              ev.stopPropagation();
-              setExpanded(true);
-            }}
-          >
-            <Icon name="maximize-2" />
-          </button>
+          <div className="bs-browser-mini-controls">
+            <button
+              type="button"
+              className="bs-browser-mini-ctrl-btn"
+              data-action="minimize-browser"
+              title="Minimize browser preview"
+              aria-label="Minimize browser preview"
+              onClick={(ev) => {
+                ev.stopPropagation();
+                store.minimizeByUser();
+              }}
+            >
+              <Icon name="minus" />
+            </button>
+            <button
+              type="button"
+              className="bs-browser-mini-ctrl-btn bs-browser-expand-btn"
+              data-action="expand-browser"
+              title="Expand browser view"
+              aria-label="Expand browser view"
+              onClick={(ev) => {
+                ev.stopPropagation();
+                store.expandByUser();
+              }}
+            >
+              <Icon name="maximize-2" />
+            </button>
+          </div>
         </div>
         <div className="bs-browser-mini-bar">
           <div className="bs-browser-mini-meta" title={liveUrl || hostLabel}>
@@ -445,7 +453,7 @@ export function BrowserLiveOverlay(): ReactNode {
         className="bs-browser-backdrop"
         data-testid="browser-live-backdrop"
         onClick={(ev) => {
-          if (ev.target === ev.currentTarget) setExpanded(false);
+          if (ev.target === ev.currentTarget) store.collapseToMini();
         }}
       >
         <section
@@ -560,10 +568,20 @@ export function BrowserLiveOverlay(): ReactNode {
               <button
                 type="button"
                 className="bs-browser-icon-btn"
+                data-action="minimize-browser"
+                title="Minimize browser"
+                aria-label="Minimize browser"
+                onClick={() => store.minimizeByUser()}
+              >
+                <Icon name="minus" />
+              </button>
+              <button
+                type="button"
+                className="bs-browser-icon-btn"
                 data-action="collapse-browser"
-                title="Minimize to corner"
-                aria-label="Minimize browser view"
-                onClick={() => setExpanded(false)}
+                title="Back to preview"
+                aria-label="Back to preview"
+                onClick={() => store.collapseToMini()}
               >
                 <Icon name="minimize-2" />
               </button>
@@ -580,7 +598,7 @@ export function BrowserLiveOverlay(): ReactNode {
                   className="bs-browser-tab"
                   aria-selected={tab.tab_id === activeTab.tab_id}
                   data-active={tab.tab_id === activeTab.tab_id}
-                  onClick={() => setSelectedTabId(tab.tab_id)}
+                  onClick={() => store.selectTab(tab.tab_id)}
                 >
                   {displayHost(tab.url, tab.title)}
                 </button>

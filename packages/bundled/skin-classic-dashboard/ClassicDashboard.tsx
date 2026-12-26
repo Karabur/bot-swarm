@@ -295,6 +295,39 @@ export function ClassicDashboard(): ReactNode {
 
   return (
     <div className="dash-shell" style={widths}>
+      <header className="dash-titlebar" data-tauri-drag-region="deep">
+        <div className="dash-titlebar-left">
+          <button
+            type="button"
+            className="dash-pill-btn"
+            data-action="toggle-left-side"
+            data-active={sides.leftOpen}
+            title={leftLabel}
+            aria-label={leftLabel}
+            aria-pressed={sides.leftOpen}
+            onClick={toggleLeft}
+          >
+            <Icon name="panel-left" className="dash-pill-icon" />
+          </button>
+        </div>
+        <span className="dash-titlebar-title">Bot Swarm</span>
+        <div className="dash-titlebar-right">
+          <button
+            type="button"
+            className="dash-pill-btn"
+            data-action="toggle-side-panel"
+            data-active={side !== null}
+            title={rightLabel}
+            aria-label={rightLabel}
+            aria-pressed={side !== null}
+            onClick={toggleRight}
+          >
+            {taskCount > 0 && <span data-task-count={taskCount}>Tasks · {taskCount}</span>}
+            <Icon name="panel-right" className="dash-pill-icon" />
+          </button>
+        </div>
+      </header>
+
       <aside className="dash-sidebar" ref={leftRef} data-collapsed={!sides.leftOpen} inert={!sides.leftOpen}>
         <div className="dash-sidebar-scroll">
           <CrewSidebar
@@ -338,33 +371,6 @@ export function ClassicDashboard(): ReactNode {
       </aside>
 
       <main className="dash-stage">
-        <div className="dash-stage-actions">
-          <button
-            type="button"
-            className="dash-pill-btn"
-            data-action="toggle-left-side"
-            data-active={sides.leftOpen}
-            title={leftLabel}
-            aria-label={leftLabel}
-            aria-pressed={sides.leftOpen}
-            onClick={toggleLeft}
-          >
-            <Icon name="panel-left" className="dash-pill-icon" />
-          </button>
-          <button
-            type="button"
-            className="dash-pill-btn"
-            data-action="toggle-side-panel"
-            data-active={side !== null}
-            title={rightLabel}
-            aria-label={rightLabel}
-            aria-pressed={side !== null}
-            onClick={toggleRight}
-          >
-            <Icon name="panel-right" className="dash-pill-icon" />
-            {taskCount > 0 && <span data-task-count={taskCount}>Tasks · {taskCount}</span>}
-          </button>
-        </div>
         {center}
       </main>
 

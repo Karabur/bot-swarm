@@ -371,6 +371,46 @@ fn resolve_host_window_behavior(win_cfg: &WindowConfig) -> EffectiveWindowBehavi
     }
 }
 
+/// Logical `(x, y)` inset for the macOS traffic-light window controls, vertically centered in
+/// the 38px integrated app title bar shared by `"main-skin"` and `"core-settings"`.
+#[cfg(target_os = "macos")]
+pub const MACOS_TRAFFIC_LIGHT_INSET: (f64, f64) = (14.0, 18.0);
+
+/// Resolves the window title for `"main-skin"`: explicit `[window].title` when non-empty,
+/// otherwise `"Bot Swarm"`.
+pub fn resolve_main_window_title(win_cfg: &WindowConfig) -> String {
+    win_cfg
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("Bot Swarm")
+        .to_owned()
+}
+
+/// Returns `true` when a top-level WebView navigation stays inside Bot Swarm's own `skin://`
+/// pages (or `about:blank`). External URLs must never replace the app UI.
+pub fn should_allow_webview_navigation(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "skin" => true,
+        "about" => url.as_str() == "about:blank",
+        "http" | "https" => url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("skin.localhost")),
+        _ => false,
+    }
+}
+
+/// Opens an external WebView link (`http://`, `https://`, `mailto:`) in the user's default
+/// browser. Unsafe schemes are silently ignored.
+pub fn handle_webview_external_url(url: &tauri::Url) {
+    if let Ok(validated) = crate::ipc_commands::validate_external_url(url.as_str()) {
+        if let Err(err) = crate::ipc_commands::spawn_default_browser(&validated) {
+            tracing::warn!(url = %validated, error = %err, "could not open external link in browser");
+        }
+    }
+}
+
 /// Opens, focuses, or recreates `"main-skin"` for `manifest` (applying `WindowConfig` and hit-test state).
 pub fn open_or_recreate_main_skin_window(
     app: &AppHandle,
@@ -389,11 +429,7 @@ pub fn open_or_recreate_main_skin_window(
         .cloned()
         .unwrap_or_default();
     let behavior = resolve_host_window_behavior(&win_cfg);
-    let title = win_cfg
-        .title
-        .clone()
-        .or_else(|| manifest.and_then(|m| m.name.clone()))
-        .unwrap_or_else(|| "Bot Swarm".to_owned());
+    let title = resolve_main_window_title(&win_cfg);
     let width = f64::from(win_cfg.width.unwrap_or(1180));
     let height = f64::from(win_cfg.height.unwrap_or(780));
     // `skin://active/` serves the active skin: that is what the window shows after this call.
@@ -417,6 +453,10 @@ pub fn open_or_recreate_main_skin_window(
     if let Some(existing) = app.get_webview_window("main-skin") {
         let _ = existing.set_title(&title);
         let _ = existing.set_decorations(behavior.decorations);
+        #[cfg(target_os = "macos")]
+        if behavior.decorations {
+            let _ = existing.set_title_bar_style(tauri::TitleBarStyle::Overlay);
+        }
         let _ = existing.set_always_on_top(win_cfg.always_on_top);
         let _ = existing.set_size(LogicalSize::new(width, height));
         if !behavior.click_through_enabled {
@@ -441,7 +481,29 @@ pub fn open_or_recreate_main_skin_window(
         .inner_size(width, height)
         .decorations(behavior.decorations)
         .transparent(behavior.transparent)
-        .always_on_top(win_cfg.always_on_top);
+        .always_on_top(win_cfg.always_on_top)
+        .on_navigation(|target_url| {
+            if should_allow_webview_navigation(target_url) {
+                return true;
+            }
+            handle_webview_external_url(target_url);
+            false
+        })
+        .on_new_window(|target_url, _features| {
+            handle_webview_external_url(&target_url);
+            tauri::webview::NewWindowResponse::Deny
+        });
+
+    #[cfg(target_os = "macos")]
+    if behavior.decorations {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(LogicalPosition::new(
+                MACOS_TRAFFIC_LIGHT_INSET.0,
+                MACOS_TRAFFIC_LIGHT_INSET.1,
+            ));
+    }
 
     if let (Some(mw), Some(mh)) = (win_cfg.min_width, win_cfg.min_height) {
         builder = builder.min_inner_size(f64::from(mw), f64::from(mh));
@@ -458,6 +520,28 @@ pub fn open_or_recreate_main_skin_window(
 #[cfg(test)]
 mod tests {
     use super::main_window_needs_reload;
+
+    #[test]
+    fn main_window_title_defaults_to_bot_swarm() {
+        assert_eq!(
+            resolve_main_window_title(&WindowConfig::default()),
+            "Bot Swarm"
+        );
+        assert_eq!(
+            resolve_main_window_title(&WindowConfig {
+                title: Some("   ".to_owned()),
+                ..WindowConfig::default()
+            }),
+            "Bot Swarm"
+        );
+        assert_eq!(
+            resolve_main_window_title(&WindowConfig {
+                title: Some("Bot Swarm".to_owned()),
+                ..WindowConfig::default()
+            }),
+            "Bot Swarm"
+        );
+    }
 
     #[test]
     fn show_reloads_only_for_another_skin() {
@@ -554,5 +638,18 @@ mod tests {
         assert!(!wayland_behavior.click_through_enabled);
         assert!(wayland_behavior.decorations);
         assert!(!wayland_behavior.transparent);
+    }
+
+    #[test]
+    fn webview_navigation_only_allows_internal_skin_pages() {
+        let allow = |raw: &str| should_allow_webview_navigation(&tauri::Url::parse(raw).unwrap());
+        assert!(allow("skin://active/index.html"));
+        assert!(allow("skin://core-trusted/settings.html"));
+        assert!(allow("http://skin.localhost/active/index.html"));
+        assert!(allow("about:blank"));
+        assert!(!allow("https://example.com/docs"));
+        assert!(!allow("http://localhost:3000/"));
+        assert!(!allow("mailto:user@example.com"));
+        assert!(!allow("file:///etc/passwd"));
     }
 }

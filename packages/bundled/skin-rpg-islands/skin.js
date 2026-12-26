@@ -497,7 +497,7 @@ function RpgIslands({ mountsByProject }) {
     }
   ];
   return /* @__PURE__ */ jsxs("div", { className: "rpg-shell", children: [
-    /* @__PURE__ */ jsxs("header", { className: "rpg-island-bar", children: [
+    /* @__PURE__ */ jsxs("header", { className: "rpg-island-bar", "data-tauri-drag-region": "deep", children: [
       /* @__PURE__ */ jsx("div", { className: "rpg-islands-tabs", role: "group", "aria-label": "Projects", children: projects.map((project) => {
         const active = project.id === projectId;
         return /* @__PURE__ */ jsx(

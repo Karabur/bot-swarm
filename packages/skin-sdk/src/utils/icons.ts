@@ -37,6 +37,7 @@ import Maximize2 from "lucide/dist/esm/icons/maximize-2.mjs";
 import MessageSquare from "lucide/dist/esm/icons/message-square.mjs";
 import MessageSquarePlus from "lucide/dist/esm/icons/message-square-plus.mjs";
 import Minimize2 from "lucide/dist/esm/icons/minimize-2.mjs";
+import Minus from "lucide/dist/esm/icons/minus.mjs";
 import PanelLeft from "lucide/dist/esm/icons/panel-left.mjs";
 import PanelRight from "lucide/dist/esm/icons/panel-right.mjs";
 import Pencil from "lucide/dist/esm/icons/pencil.mjs";
@@ -103,6 +104,7 @@ const ICON_NODES = {
   "message-square": MessageSquare,
   "message-square-plus": MessageSquarePlus,
   "minimize-2": Minimize2,
+  minus: Minus,
   "panel-left": PanelLeft,
   "panel-right": PanelRight,
   pencil: Pencil,

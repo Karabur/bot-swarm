@@ -13,6 +13,7 @@ import type { ChatCommandSpec } from "../../ipc.js";
 import { useWorld } from "../../sdk-context.js";
 import type { ProjectId, WorldBot } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
+import { BrowserMinimizedDock } from "../browser/BrowserLiveOverlay.js";
 import { imageFilesOf, insertAtSelection, type DraftImage } from "./attachments.js";
 import "./Composer.css";
 import type { ChatDelivery, ChatMode } from "./conversation.js";
@@ -346,6 +347,7 @@ export function Composer(props: ComposerProps): ReactNode {
           the drop before the page sees it, and turning it off would let the web view open a
           dropped file in the skin window.
         */}
+        <BrowserMinimizedDock />
         <div className="bs-composer-box">
           {images.length > 0 && (
             <div className="bs-composer-attachments" data-testid="composer-attachments">

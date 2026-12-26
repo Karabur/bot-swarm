@@ -19,6 +19,7 @@
 //! personal CLI state (`~/.claude`, `~/.codex`, `~/.gemini`, …) or the Keychain.
 
 mod drivers;
+pub mod models;
 mod process;
 mod text;
 
@@ -35,6 +36,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 pub use drivers::looks_like_claude_auth_failure;
+pub use models::{ModelCatalog, ModelCatalogStatus, ModelSource, ProviderModelsStatus};
 
 /// Where to point users who need to sign in.
 pub const SIGN_IN_HINT: &str = "Bot Swarm → Providers & Sign-in";
@@ -622,6 +624,10 @@ impl ProviderAuth {
                 .any(|n| self.secret_exists(n))
                 .then_some(SignInMethod::ApiKey),
         }
+    }
+
+    pub(crate) fn has_signin_record(&self, provider: ProviderId) -> bool {
+        self.read_record(provider).is_some()
     }
 
     fn read_record(&self, provider: ProviderId) -> Option<SignInRecord> {

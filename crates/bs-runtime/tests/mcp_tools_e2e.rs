@@ -1084,9 +1084,14 @@ async fn crewmate_manages_mcp_servers_with_user_approval_and_swarm_mcp_is_restri
         "mcp.revoke_auth",
     ] {
         assert!(
-            call(&env, &regular, tool, json!({ "server": "linear", "reason": "r" }))
-                .await
-                .is_err(),
+            call(
+                &env,
+                &regular,
+                tool,
+                json!({ "server": "linear", "reason": "r" })
+            )
+            .await
+            .is_err(),
             "dispatcher must refuse non-coordinator for `{tool}`"
         );
     }
@@ -1127,7 +1132,13 @@ async fn crewmate_manages_mcp_servers_with_user_approval_and_swarm_mcp_is_restri
     assert!(err.contains("only the coordinator"), "{err}");
 
     // 2. Swarm's own Core MCP server is ALWAYS restricted from any change (even for Crewmate).
-    for reserved in ["bot-swarm", "bot_swarm", "bot-swarm-core-mcp", "core-mcp", "swarm-mcp"] {
+    for reserved in [
+        "bot-swarm",
+        "bot_swarm",
+        "bot-swarm-core-mcp",
+        "core-mcp",
+        "swarm-mcp",
+    ] {
         let err = refused(
             &env,
             &crewmate,
@@ -1165,7 +1176,10 @@ async fn crewmate_manages_mcp_servers_with_user_approval_and_swarm_mcp_is_restri
             json!({ "server": reserved, "enabled": false, "reason": "disable core" }),
         )
         .await?;
-        assert!(err.contains("restricted"), "set_enabled `{reserved}`: {err}");
+        assert!(
+            err.contains("restricted"),
+            "set_enabled `{reserved}`: {err}"
+        );
     }
 
     // Attempting to register a stdio server wrapping `internal-mcp-stdio` or Core env vars is rejected.
@@ -1205,7 +1219,10 @@ async fn crewmate_manages_mcp_servers_with_user_approval_and_swarm_mcp_is_restri
     // Direct McpServerManager calls also refuse Swarm's own MCP.
     let mgr = env.runtime.mcp_servers();
     assert!(mgr.delete_server("bot-swarm", "user").await.is_err());
-    assert!(mgr.set_enabled("bot-swarm-core-mcp", false, "user").await.is_err());
+    assert!(mgr
+        .set_enabled("bot-swarm-core-mcp", false, "user")
+        .await
+        .is_err());
 
     // Non-interactive trigger provenance cannot manage MCP servers even as coordinator.
     let automated_crewmate = McpSessionPrincipal {
@@ -1418,7 +1435,11 @@ async fn late_mcp_approval_and_auth_wake_originating_chat_without_duplicating_ac
         .ok_or_else(|| anyhow!("missing server_id"))?
         .to_owned();
 
-    let events = env.db.sessions().list_session_events(&chat_id, None, None).await?;
+    let events = env
+        .db
+        .sessions()
+        .list_session_events(&chat_id, None, None)
+        .await?;
     assert!(
         !events
             .iter()
@@ -1469,7 +1490,11 @@ async fn late_mcp_approval_and_auth_wake_originating_chat_without_duplicating_ac
         .await
         .map_err(anyhow::Error::msg)?;
 
-    let events = env.db.sessions().list_session_events(&chat_id, None, None).await?;
+    let events = env
+        .db
+        .sessions()
+        .list_session_events(&chat_id, None, None)
+        .await?;
     let notice = events
         .iter()
         .find(|e| e.payload["event"] == bs_core::BOT_SWARM_NOTICE_SESSION_EVENT)
@@ -1506,7 +1531,11 @@ async fn late_mcp_approval_and_auth_wake_originating_chat_without_duplicating_ac
         .await
         .map_err(anyhow::Error::msg)?;
 
-    let events = env.db.sessions().list_session_events(&chat_id, None, None).await?;
+    let events = env
+        .db
+        .sessions()
+        .list_session_events(&chat_id, None, None)
+        .await?;
     let deny_notice = events
         .iter()
         .find(|e| e.payload["origin"]["request_id"] == deny_req_id.as_str())
@@ -1514,6 +1543,297 @@ async fn late_mcp_approval_and_auth_wake_originating_chat_without_duplicating_ac
     let deny_text = deny_notice.payload["text"].as_str().unwrap_or_default();
     assert!(deny_text.contains("denied"), "{deny_text}");
     assert!(deny_text.contains("still needed"), "{deny_text}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn crewmate_can_read_and_update_non_security_project_settings_only() -> Result<()> {
+    let env = start().await?;
+    let main = edit_bot(&env, MAIN, |m| m.coordinator = true).await?;
+    env.scheduler
+        .register_bot(None, BotId::new(MAIN), main.manifest.clone(), None);
+    attach(&env, &[MAIN]).await?;
+
+    // Register a second Project (`proj_b`) that Crewmate is NOT attached to, with a pending
+    // `project.toml` trust state and a context mount, to prove Crewmate can read/update its
+    // non-security settings (`name`, `icon`) without altering `bots`, `context`, or trust.
+    let anchor_b = env._tmp.path().join("proj_b");
+    std::fs::create_dir_all(&anchor_b)?;
+    let mut manifest_b: ProjectManifest =
+        toml::from_str("project_id = \"proj_b\"\nname = \"Secret Vault App\"\n")?;
+    manifest_b.icon = Some("shield".to_owned());
+    manifest_b.bots = vec![BotId::new(OTHER)];
+    manifest_b.context = vec![bs_proto::ContextMountSpec::LocalDir {
+        path: anchor_b.clone(),
+        label: Some("root".to_owned()),
+    }];
+    env.db
+        .projects()
+        .upsert_project(&ProjectRecord {
+            project_id: ProjectId::new("proj_b"),
+            name: "Secret Vault App".to_owned(),
+            anchor_path: anchor_b.to_string_lossy().into_owned(),
+            repo_path: None,
+            manifest: manifest_b.clone(),
+            trust_status: StoredTrustStatus::PendingConfigTrust,
+            updated_at_ms: 1,
+        })
+        .await?;
+
+    // Register `proj_a` with the scheduler too so we can check scheduler sync on rename.
+    let proj_a_rec = env
+        .db
+        .projects()
+        .get_project(&ProjectId::new(PROJECT))
+        .await?
+        .ok_or_else(|| anyhow!("missing proj_a"))?;
+    env.scheduler.register_project(bs_core::RegisteredProject {
+        project_id: proj_a_rec.project_id.clone(),
+        name: proj_a_rec.name.clone(),
+        repo_root: proj_a_rec.repo_path.as_ref().map(PathBuf::from),
+        worktrees_base_dir: None,
+        manifest: proj_a_rec.manifest.clone(),
+    });
+
+    // Crewmate running in global chat (no Project scope).
+    let crewmate = McpSessionPrincipal {
+        coordinator: true,
+        ..principal(Some(MAIN), None)
+    };
+
+    // 1. `project.list` returns every Project with its title, icon, bots, and trust flag.
+    let listed = ok(&env, &crewmate, "project.list", json!({})).await?;
+    let projects = listed["projects"].as_array().cloned().unwrap_or_default();
+    assert_eq!(projects.len(), 2, "{listed}");
+    let row_a = projects
+        .iter()
+        .find(|p| p["project_id"] == PROJECT)
+        .ok_or_else(|| anyhow!("missing proj_a: {listed}"))?;
+    assert_eq!(row_a["name"], "A");
+    assert_eq!(row_a["icon"], json!(null));
+    assert_eq!(row_a["bots"], json!([MAIN]));
+    assert_eq!(row_a["pending_config_trust"], false);
+    let row_b = projects
+        .iter()
+        .find(|p| p["project_id"] == "proj_b")
+        .ok_or_else(|| anyhow!("missing proj_b: {listed}"))?;
+    assert_eq!(row_b["name"], "Secret Vault App");
+    assert_eq!(row_b["icon"], "shield");
+    assert_eq!(row_b["bots"], json!([OTHER]));
+    assert_eq!(row_b["pending_config_trust"], true);
+
+    // 2. `swarm.list_bots` for coordinator includes project names alongside `project_ids`.
+    let bots_list = ok(&env, &crewmate, "swarm.list_bots", json!({})).await?;
+    let main_bot = bots_list["bots"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|b| b["bot_id"] == MAIN))
+        .ok_or_else(|| anyhow!("missing main bot: {bots_list}"))?;
+    assert_eq!(
+        main_bot["projects"],
+        json!([{ "project_id": PROJECT, "name": "A" }])
+    );
+
+    // 3. `project.get_settings` reads any Project's settings; omits `project_id` error outside a Project.
+    let err = refused(&env, &crewmate, "project.get_settings", json!({})).await?;
+    assert!(err.contains("project_id"), "{err}");
+    let got_b = ok(
+        &env,
+        &crewmate,
+        "project.get_settings",
+        json!({ "project_id": "proj_b" }),
+    )
+    .await?;
+    assert_eq!(got_b["name"], "Secret Vault App");
+    assert_eq!(got_b["icon"], "shield");
+
+    // 4. `project.update_settings` changes title and icon, preserves `bots`, `context`, and trust.
+    let updated_b = ok(
+        &env,
+        &crewmate,
+        "project.update_settings",
+        json!({ "project_id": "proj_b", "name": "Security Portal" }),
+    )
+    .await?;
+    assert_eq!(updated_b["name"], "Security Portal");
+    assert_eq!(updated_b["icon"], "shield", "omitted icon must stay intact");
+    assert_eq!(updated_b["bots"], json!([OTHER]));
+    assert_eq!(updated_b["pending_config_trust"], true);
+
+    // Clear icon with `null`, then set a new Lucide icon.
+    let cleared_b = ok(
+        &env,
+        &crewmate,
+        "project.update_settings",
+        json!({ "project_id": "proj_b", "icon": null }),
+    )
+    .await?;
+    assert_eq!(cleared_b["name"], "Security Portal");
+    assert_eq!(cleared_b["icon"], json!(null));
+
+    let reiconed_b = ok(
+        &env,
+        &crewmate,
+        "project.update_settings",
+        json!({ "project_id": "proj_b", "icon": "rocket" }),
+    )
+    .await?;
+    assert_eq!(reiconed_b["icon"], "rocket");
+
+    // Verify DB + project.settings.toml on disk + untouched security fields + audit log.
+    let stored_b = env
+        .db
+        .projects()
+        .get_project(&ProjectId::new("proj_b"))
+        .await?
+        .ok_or_else(|| anyhow!("missing proj_b"))?;
+    assert_eq!(stored_b.name, "Security Portal");
+    assert_eq!(stored_b.manifest.icon.as_deref(), Some("rocket"));
+    assert_eq!(stored_b.manifest.bots, vec![BotId::new(OTHER)]);
+    assert_eq!(stored_b.manifest.context, manifest_b.context);
+    assert_eq!(stored_b.trust_status, StoredTrustStatus::PendingConfigTrust);
+    let settings_file = std::fs::read_to_string(anchor_b.join("project.settings.toml"))?;
+    assert!(
+        settings_file.contains("name = \"Security Portal\""),
+        "{settings_file}"
+    );
+    assert!(
+        settings_file.contains("icon = \"rocket\""),
+        "{settings_file}"
+    );
+    assert!(settings_file.contains(OTHER), "{settings_file}");
+    assert!(!settings_file.contains(MAIN), "{settings_file}");
+
+    let audit = env
+        .db
+        .audit()
+        .list_audit_logs(Some(10), Some("project.update_settings"))
+        .await?;
+    assert!(
+        audit
+            .iter()
+            .any(|row| row.actor == "bot:bot_main" && row.target == "proj_b"),
+        "{audit:?}"
+    );
+
+    // 5. Validation & security-boundary enforcement.
+    // Unknown / security-boundary fields (`bots`, `context`) are rejected at parse time.
+    assert!(call(
+        &env,
+        &crewmate,
+        "project.update_settings",
+        json!({ "project_id": "proj_b", "bots": [MAIN, OTHER] })
+    )
+    .await
+    .is_err());
+    assert!(call(
+        &env,
+        &crewmate,
+        "project.update_settings",
+        json!({ "project_id": "proj_b", "context": [] })
+    )
+    .await
+    .is_err());
+    // Empty update or invalid values are refused.
+    let err = refused(
+        &env,
+        &crewmate,
+        "project.update_settings",
+        json!({ "project_id": "proj_b" }),
+    )
+    .await?;
+    assert!(err.contains("at least one"), "{err}");
+    let err = refused(
+        &env,
+        &crewmate,
+        "project.update_settings",
+        json!({ "project_id": "proj_b", "name": "   " }),
+    )
+    .await?;
+    assert!(err.contains("empty"), "{err}");
+    let err = refused(
+        &env,
+        &crewmate,
+        "project.update_settings",
+        json!({ "project_id": "proj_b", "icon": "Bad_Icon!" }),
+    )
+    .await?;
+    assert!(err.contains("invalid icon"), "{err}");
+
+    // 6. `swarm.environment_info` includes `project_name` and `project_icon` inside a Project.
+    let updated_a = ok(
+        &env,
+        &crewmate,
+        "project.update_settings",
+        json!({ "project_id": PROJECT, "name": "Alpha", "icon": "folder" }),
+    )
+    .await?;
+    assert_eq!(updated_a["name"], "Alpha");
+    let env_in_proj = ok(
+        &env,
+        &principal(Some(PROJECT_BOT), Some(PROJECT)),
+        "swarm.environment_info",
+        json!({}),
+    )
+    .await?;
+    assert_eq!(env_in_proj["project_name"], "Alpha");
+    assert_eq!(env_in_proj["project_icon"], "folder");
+    let env_outside = ok(&env, &crewmate, "swarm.environment_info", json!({})).await?;
+    assert_eq!(env_outside["project_name"], json!(null));
+    assert_eq!(env_outside["project_icon"], json!(null));
+
+    // 7. Non-coordinator Bot scoping & forged coordinator claim rejection.
+    let regular_in_a = principal(Some(PROJECT_BOT), Some(PROJECT));
+    let reg_list = ok(&env, &regular_in_a, "project.list", json!({})).await?;
+    assert_eq!(reg_list["projects"].as_array().map(Vec::len), Some(1));
+    assert_eq!(reg_list["projects"][0]["project_id"], PROJECT);
+    // Regular Bot in proj_a can read/update proj_a, but NOT proj_b.
+    let reg_get = ok(&env, &regular_in_a, "project.get_settings", json!({})).await?;
+    assert_eq!(reg_get["name"], "Alpha");
+    let reg_upd = ok(
+        &env,
+        &regular_in_a,
+        "project.update_settings",
+        json!({ "name": "Alpha Renamed" }),
+    )
+    .await?;
+    assert_eq!(reg_upd["name"], "Alpha Renamed");
+    let err = refused(
+        &env,
+        &regular_in_a,
+        "project.get_settings",
+        json!({ "project_id": "proj_b" }),
+    )
+    .await?;
+    assert!(err.contains("outside this session's scope"), "{err}");
+    let err = refused(
+        &env,
+        &regular_in_a,
+        "project.update_settings",
+        json!({ "project_id": "proj_b", "name": "Hijacked" }),
+    )
+    .await?;
+    assert!(err.contains("only the coordinator"), "{err}");
+
+    // Forged coordinator claim (manifest.coordinator == false) cannot read/update other Projects.
+    let forged = McpSessionPrincipal {
+        coordinator: true,
+        ..principal(Some(OTHER), None)
+    };
+    let forged_list = ok(&env, &forged, "project.list", json!({})).await?;
+    assert_eq!(
+        forged_list["projects"].as_array().map(Vec::len),
+        Some(0),
+        "forged coordinator must not see pending or unattached projects: {forged_list}"
+    );
+    let err = refused(
+        &env,
+        &forged,
+        "project.update_settings",
+        json!({ "project_id": PROJECT, "name": "Forged" }),
+    )
+    .await?;
+    assert!(err.contains("only the coordinator"), "{err}");
 
     Ok(())
 }

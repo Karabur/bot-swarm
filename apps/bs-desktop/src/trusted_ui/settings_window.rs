@@ -59,12 +59,32 @@ fn open(app: &AppHandle, section: Option<SettingsSection>, on_other: OnOtherPage
     }
 
     let url = section.unwrap_or(SettingsSection::DEFAULT).url()?;
-    WebviewWindowBuilder::new(app, TRUSTED_WINDOW_SETTINGS, WebviewUrl::External(url))
-        .title("Bot Swarm — Settings")
-        .inner_size(1040.0, 720.0)
-        .min_inner_size(760.0, 480.0)
-        .center()
-        .build()?;
+    let mut builder =
+        WebviewWindowBuilder::new(app, TRUSTED_WINDOW_SETTINGS, WebviewUrl::External(url))
+            .title("Bot Swarm — Settings")
+            .inner_size(1040.0, 720.0)
+            .min_inner_size(760.0, 480.0)
+            .center()
+            .on_navigation(|target_url| {
+                if crate::window_manager::should_allow_webview_navigation(target_url) {
+                    return true;
+                }
+                crate::window_manager::handle_webview_external_url(target_url);
+                false
+            })
+            .on_new_window(|target_url, _features| {
+                crate::window_manager::handle_webview_external_url(&target_url);
+                tauri::webview::NewWindowResponse::Deny
+            });
+    #[cfg(target_os = "macos")]
+    {
+        let (x, y) = crate::window_manager::MACOS_TRAFFIC_LIGHT_INSET;
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(x, y));
+    }
+    builder.build()?;
     Ok(())
 }
 

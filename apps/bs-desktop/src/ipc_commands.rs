@@ -2,8 +2,8 @@
 
 use crate::approval_inbox::{build_approval_queue_item, ApprovalQueueItem};
 use crate::chat_attachments::{
-    read_chat_attachment, remove_stored_attachments, store_chat_attachments,
-    validate_chat_attachments, ChatAttachmentData, ChatAttachmentUpload,
+    parse_local_image_path, read_chat_attachment, read_local_chat_image, remove_stored_attachments,
+    store_chat_attachments, validate_chat_attachments, ChatAttachmentData, ChatAttachmentUpload,
 };
 use crate::error::{DesktopError, Result};
 use crate::state::DesktopHostState;
@@ -1134,6 +1134,129 @@ pub async fn chat_attachment_get_impl(
     tokio::task::spawn_blocking(move || read_chat_attachment(&paths, &id, &attachment_id))
         .await
         .map_err(|e| DesktopError::InvalidArgument(format!("cannot read attachment: {e}")))?
+}
+
+/// Resolves and reads a local image referenced in a chat message (e.g. `![alt](/path/to/shot.png)`,
+/// `file:///...`, `~/...`, or a relative path inside the Project / default workdir / session tmp).
+///
+/// Only Bot Swarm's own UI (`main-skin` and trusted Core windows) may call this. Enforces the
+/// sandbox deny list (allowing explicit workspace carve-outs inside Bot Swarm home), size limits,
+/// and raster image magic-byte validation (`PNG`, `JPEG`, `GIF`, `WebP`).
+pub async fn chat_image_get_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    path: String,
+    project_id: Option<String>,
+    session_id: Option<String>,
+) -> Result<ChatAttachmentData> {
+    let caller = classify_ipc_caller(state, caller_window_label);
+    if !caller.is_own_ui() {
+        return Err(DesktopError::UntrustedWindowCaller {
+            label: caller_window_label.to_owned(),
+        });
+    }
+
+    let user_home = bs_storage::os_user_home();
+    let parsed_path = parse_local_image_path(&path, user_home.as_deref())?;
+    let parsed_project = project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::parse::<ProjectId>)
+        .transpose()?;
+    let parsed_session = session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::parse::<SessionId>)
+        .transpose()?;
+
+    let candidate_path = if parsed_path.is_absolute() {
+        parsed_path
+    } else {
+        let mut bases: Vec<PathBuf> = Vec::new();
+        if let Some(pid) = &parsed_project {
+            if let Ok(Some(record)) = state.db.projects().get_project(pid).await {
+                if let Some(repo_root) =
+                    bs_storage::resolve_project_repo_root(&record, user_home.as_deref())
+                {
+                    bases.push(repo_root);
+                }
+                let mount_base = bs_storage::local_mount_base(&record, user_home.as_deref());
+                for mount in &record.manifest.context {
+                    if let bs_proto::ContextMountSpec::LocalDir {
+                        path: mount_path, ..
+                    } = mount
+                    {
+                        if let Ok(root) = bs_storage::resolve_local_mount_root(
+                            mount_path,
+                            &mount_base,
+                            user_home.as_deref(),
+                        ) {
+                            bases.push(root);
+                        }
+                    }
+                }
+            }
+            if let Ok(project_dir) = state.paths.project_dir(pid) {
+                bases.push(project_dir.join("context"));
+            }
+        }
+        bases.push(state.paths.default_workdir());
+        if let Some(sid) = &parsed_session {
+            bases.push(
+                bs_runtime::RuntimeConfig::for_app_paths(&state.paths)
+                    .session_tmp_root
+                    .join(sid.as_str()),
+            );
+        }
+
+        bases
+            .iter()
+            .map(|base| base.join(&parsed_path))
+            .find(|p| p.is_file())
+            .or_else(|| bases.first().map(|base| base.join(&parsed_path)))
+            .ok_or_else(|| DesktopError::NotFound(format!("image `{path}` not found")))?
+    };
+
+    let canonical = tokio::fs::canonicalize(&candidate_path)
+        .await
+        .map_err(|_| DesktopError::NotFound(format!("image `{path}` not found")))?;
+
+    let policy_paths = bs_runtime::sandbox_policy::SandboxPolicyPaths::for_app_paths(&state.paths);
+    let deny_rules = bs_runtime::sandbox_policy::DenyRules::load(&state.db, &policy_paths).await?;
+    if let Some(rule) = deny_rules.covering(&canonical) {
+        let mut allowed_carveouts = vec![
+            bs_sandbox::canonicalize_best_effort(&state.paths.default_workdir()),
+            bs_sandbox::canonicalize_best_effort(&state.paths.worktrees_dir()),
+        ];
+        if let Some(pid) = &parsed_project {
+            if let Ok(project_dir) = state.paths.project_dir(pid) {
+                allowed_carveouts.push(bs_sandbox::canonicalize_best_effort(
+                    &project_dir.join("context"),
+                ));
+            }
+        }
+        if let Some(sid) = &parsed_session {
+            if let Ok(att_dir) = state.paths.session_attachments_dir(sid) {
+                allowed_carveouts.push(bs_sandbox::canonicalize_best_effort(&att_dir));
+            }
+        }
+        let carved_out = rule.source == bs_runtime::sandbox_policy::DenySource::Core
+            && allowed_carveouts
+                .iter()
+                .any(|root| canonical.starts_with(root));
+        if !carved_out {
+            return Err(DesktopError::ForbiddenPath(format!(
+                "image path `{}` is blocked by sandbox policy",
+                canonical.display()
+            )));
+        }
+    }
+
+    tokio::task::spawn_blocking(move || read_local_chat_image(&canonical))
+        .await
+        .map_err(|e| DesktopError::InvalidArgument(format!("cannot read image: {e}")))?
 }
 
 /// Stored messages of a group chat channel in one Project (or in none), oldest first, including
@@ -3447,6 +3570,26 @@ pub async fn chat_attachment_get(
     chat_attachment_get_impl(state.inner(), session_id, attachment_id).await
 }
 
+/// One local image file referenced in a chat message, returned as a `data:` URL; see
+/// [`chat_image_get_impl`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn chat_image_get(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    path: String,
+    project_id: Option<String>,
+    session_id: Option<String>,
+) -> Result<ChatAttachmentData> {
+    chat_image_get_impl(
+        state.inner(),
+        &caller_label(&window),
+        path,
+        project_id,
+        session_id,
+    )
+    .await
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn group_chat_post(
     state: State<'_, DesktopHostState>,
@@ -4172,10 +4315,49 @@ pub fn validate_sign_in_url(raw: &str) -> Result<url::Url> {
     Ok(parsed)
 }
 
-/// Opens a sign-in URL in the user's default browser (host `open`, never a WebView).
-pub fn providers_open_url_impl(caller_window_label: &str, raw: &str) -> Result<()> {
-    ensure_trusted_providers_caller(caller_window_label)?;
-    let url = validate_sign_in_url(raw)?;
+/// Validates an external link URL before the host opens it in the user's default browser.
+/// Allows `http://`, `https://` (excluding internal `skin.localhost` / `ipc.localhost`), and
+/// `mailto:` with no control characters.
+pub fn validate_external_url(raw: &str) -> Result<url::Url> {
+    if raw.chars().any(char::is_control) {
+        return Err(DesktopError::InvalidArgument(
+            "URL contains control characters".to_owned(),
+        ));
+    }
+    let parsed = url::Url::parse(raw.trim())
+        .map_err(|e| DesktopError::InvalidArgument(format!("invalid URL: {e}")))?;
+    match parsed.scheme() {
+        "http" | "https" => {
+            let Some(host) = parsed.host_str() else {
+                return Err(DesktopError::InvalidArgument(
+                    "external URL must include a host".to_owned(),
+                ));
+            };
+            if host.eq_ignore_ascii_case("skin.localhost")
+                || host.eq_ignore_ascii_case("ipc.localhost")
+            {
+                return Err(DesktopError::InvalidArgument(
+                    "internal app URLs cannot be opened externally".to_owned(),
+                ));
+            }
+            Ok(parsed)
+        }
+        "mailto" => {
+            if parsed.path().trim().is_empty() {
+                return Err(DesktopError::InvalidArgument(
+                    "mailto URL must include an address".to_owned(),
+                ));
+            }
+            Ok(parsed)
+        }
+        _ => Err(DesktopError::InvalidArgument(
+            "only http://, https://, and mailto: URLs can be opened in the browser".to_owned(),
+        )),
+    }
+}
+
+/// Spawns the OS default browser/handler for an already-validated external URL.
+pub fn spawn_default_browser(url: &url::Url) -> Result<()> {
     let opener = if cfg!(target_os = "macos") {
         "/usr/bin/open"
     } else {
@@ -4188,6 +4370,29 @@ pub fn providers_open_url_impl(caller_window_label: &str, raw: &str) -> Result<(
         .stderr(std::process::Stdio::null())
         .spawn()?;
     Ok(())
+}
+
+/// Opens an external link (`http://`, `https://`, `mailto:`) in the user's default browser.
+/// Only Bot Swarm's own UI (`main-skin` and trusted Core windows) may call this.
+pub fn open_external_url_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+    raw: &str,
+) -> Result<()> {
+    if !classify_ipc_caller(state, caller_window_label).is_own_ui() {
+        return Err(DesktopError::UntrustedWindowCaller {
+            label: caller_window_label.to_owned(),
+        });
+    }
+    let url = validate_external_url(raw)?;
+    spawn_default_browser(&url)
+}
+
+/// Opens a sign-in URL in the user's default browser (host `open`, never a WebView).
+pub fn providers_open_url_impl(caller_window_label: &str, raw: &str) -> Result<()> {
+    ensure_trusted_providers_caller(caller_window_label)?;
+    let url = validate_sign_in_url(raw)?;
+    spawn_default_browser(&url)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -4247,6 +4452,16 @@ pub async fn providers_sign_out(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn providers_open_url(window: WebviewWindow, url: String) -> Result<()> {
     providers_open_url_impl(&caller_label(&window), &url)
+}
+
+/// Opens an external link (`http://`, `https://`, `mailto:`) in the user's default browser.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_external_url(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    url: String,
+) -> Result<()> {
+    open_external_url_impl(state.inner(), &caller_label(&window), &url)
 }
 
 /// Skin-callable: only opens (or focuses) the trusted Providers & Sign-in window. Returns no

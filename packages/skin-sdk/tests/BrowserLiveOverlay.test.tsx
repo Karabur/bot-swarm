@@ -1,6 +1,7 @@
 import { act, fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { BrowserLiveOverlay } from "../src/components/browser/BrowserLiveOverlay.js";
+import { ChatPane } from "../src/components/chat/ChatPane.js";
 import type {
   BrowserLiveFrame,
   BrowserLiveSnapshot,
@@ -177,5 +178,277 @@ describe("<BrowserLiveOverlay>", () => {
     expect(need(popup, '[data-testid="browser-takeover-banner"]').textContent).toContain(
       "Complete MFA verification",
     );
+  });
+
+  it("minimizes to an inline icon above the chat input without streaming, and restores on click", async () => {
+    const sdk = createTestSdk();
+    sdk.transport.onInvoke("browser_live_state", () => sampleSnapshot());
+
+    const view = renderWithSdk(
+      <>
+        <ChatPane botId="bot_main" projectId="proj_acme" />
+        <BrowserLiveOverlay />
+      </>,
+      sdk,
+    );
+
+    const mini = await view.findByTestId("browser-live-mini");
+    expect(view.queryByTestId("browser-live-minimized-dock")).toBeNull();
+
+    // Minimize from the floating preview.
+    fireEvent.click(need<HTMLButtonElement>(mini, '[data-action="minimize-browser"]'));
+
+    await waitFor(() => expect(view.queryByTestId("browser-live-mini")).toBeNull());
+    expect(view.queryByTestId("browser-live-popup")).toBeNull();
+    expect(view.queryByTestId("browser-live-minimized-fallback")).toBeNull();
+
+    const dock = await view.findByTestId("browser-live-minimized-dock");
+    const restoreBtn = need<HTMLButtonElement>(dock, '[data-action="restore-browser"]');
+    expect(restoreBtn.getAttribute("data-control")).toBe("bot");
+    expect(dock.querySelector("img")).toBeNull();
+
+    // The minimized icon sits before (above) the chat input in DOM order.
+    const input = need<HTMLTextAreaElement>(view.container, '[data-field="chat-input"]');
+    expect(dock.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // Frames emitted while minimized do not restore the preview or render an image.
+    act(() => {
+      sdk.transport.emitEvent(
+        "bs://browser-live-frame",
+        sampleFrame({ jpeg_b64: "IGNORED_WHILE_MINIMIZED" }),
+      );
+    });
+    expect(view.queryByTestId("browser-live-mini")).toBeNull();
+    expect(dock.querySelector("img")).toBeNull();
+
+    // Clicking the minimized icon restores the live preview and resumes frame updates.
+    fireEvent.click(restoreBtn);
+    const restored = await view.findByTestId("browser-live-mini");
+    expect(view.queryByTestId("browser-live-minimized-dock")).toBeNull();
+
+    act(() => {
+      sdk.transport.emitEvent(
+        "bs://browser-live-frame",
+        sampleFrame({ jpeg_b64: "RESUMED_FRAME" }),
+      );
+    });
+    await waitFor(() =>
+      expect(need<HTMLImageElement>(restored, "img").src).toBe(
+        "data:image/jpeg;base64,RESUMED_FRAME",
+      ),
+    );
+  });
+
+  it("can minimize from expanded popup, expand on Core event, and reset when browser stops", async () => {
+    const sdk = createTestSdk();
+    const tab = sampleTab({ control: "user" });
+    sdk.transport.onInvoke("browser_live_state", () =>
+      sampleSnapshot({ tabs: [tab], active_tab_id: tab.tab_id }),
+    );
+
+    const view = renderWithSdk(
+      <>
+        <ChatPane botId="bot_main" projectId="proj_acme" />
+        <BrowserLiveOverlay />
+      </>,
+      sdk,
+    );
+
+    const mini = await view.findByTestId("browser-live-mini");
+    fireEvent.click(need<HTMLButtonElement>(mini, '[data-action="expand-browser"]'));
+    const popup = await view.findByTestId("browser-live-popup");
+
+    // Minimize directly from expanded popup.
+    fireEvent.click(need<HTMLButtonElement>(popup, '[data-action="minimize-browser"]'));
+    const dock = await view.findByTestId("browser-live-minimized-dock");
+    expect(need(dock, '[data-action="restore-browser"]').getAttribute("data-control")).toBe("user");
+    expect(view.queryByTestId("browser-live-popup")).toBeNull();
+
+    // Core expand event overrides minimized state and opens the popup.
+    act(() => {
+      sdk.transport.emitEvent("bs://browser-live-expand", {
+        tab_id: tab.tab_id,
+        request_id: null,
+      });
+    });
+    await view.findByTestId("browser-live-popup");
+    expect(view.queryByTestId("browser-live-minimized-dock")).toBeNull();
+
+    // Minimize again, then stop the browser via state event -> resets back to mini next time.
+    fireEvent.click(need<HTMLButtonElement>(view.container, '[data-action="minimize-browser"]'));
+    await view.findByTestId("browser-live-minimized-dock");
+
+    act(() => {
+      sdk.transport.emitEvent("bs://browser-live-state", {
+        tabs: [],
+        active_tab_id: null,
+      } satisfies BrowserLiveState);
+    });
+    await waitFor(() => expect(view.queryByTestId("browser-live-minimized-dock")).toBeNull());
+
+    act(() => {
+      sdk.transport.emitEvent("bs://browser-live-state", {
+        tabs: [tab],
+        active_tab_id: tab.tab_id,
+      } satisfies BrowserLiveState);
+    });
+    await view.findByTestId("browser-live-mini");
+  });
+
+  it("renders a minimized icon fallback when no composer dock is mounted", async () => {
+    const sdk = createTestSdk();
+    sdk.transport.onInvoke("browser_live_state", () => sampleSnapshot());
+
+    const view = renderWithSdk(<BrowserLiveOverlay />, sdk);
+    const mini = await view.findByTestId("browser-live-mini");
+
+    fireEvent.click(need<HTMLButtonElement>(mini, '[data-action="minimize-browser"]'));
+    const fallback = await view.findByTestId("browser-live-minimized-fallback");
+    expect(fallback.querySelector("img")).toBeNull();
+
+    fireEvent.click(need<HTMLButtonElement>(fallback, '[data-action="restore-browser"]'));
+    await view.findByTestId("browser-live-mini");
+    expect(view.queryByTestId("browser-live-minimized-fallback")).toBeNull();
+  });
+
+  it("follows newly active tabs when the Bot does more browsing instead of staying frozen on the old tab", async () => {
+    const sdk = createTestSdk();
+    const tab1 = sampleTab({ tab_id: "tab_1", url: "https://site-a.example", title: "Site A" });
+    const tab2 = sampleTab({ tab_id: "tab_2", url: "https://site-b.example", title: "Site B" });
+    sdk.transport.onInvoke("browser_live_state", () =>
+      sampleSnapshot({
+        tabs: [tab1],
+        active_tab_id: tab1.tab_id,
+        initial_frame: sampleFrame({ tab_id: "tab_1", jpeg_b64: "FRAME_A", url: tab1.url }),
+      }),
+    );
+
+    const view = renderWithSdk(<BrowserLiveOverlay />, sdk);
+    const mini = await view.findByTestId("browser-live-mini");
+    expect(mini.textContent).toContain("site-a.example");
+    expect(need<HTMLImageElement>(mini, "img").src).toBe("data:image/jpeg;base64,FRAME_A");
+
+    // Bot opens a second tab while the first tab is still open: preview must switch to tab_2.
+    act(() => {
+      sdk.transport.emitEvent("bs://browser-live-state", {
+        tabs: [tab1, tab2],
+        active_tab_id: tab2.tab_id,
+      } satisfies BrowserLiveState);
+      sdk.transport.emitEvent(
+        "bs://browser-live-frame",
+        sampleFrame({ tab_id: "tab_2", jpeg_b64: "FRAME_B", url: tab2.url, title: tab2.title }),
+      );
+    });
+
+    await waitFor(() => expect(mini.textContent).toContain("site-b.example"));
+    await waitFor(() =>
+      expect(need<HTMLImageElement>(mini, "img").src).toBe("data:image/jpeg;base64,FRAME_B"),
+    );
+  });
+
+  it("auto-minimizes to a grayed-out icon when suspended and auto-expands on new browsing unless manually minimized", async () => {
+    const sdk = createTestSdk();
+    const runningTab = sampleTab({
+      tab_id: "tab_1",
+      url: "https://docs.example",
+      suspended: false,
+    });
+    const suspendedTab = sampleTab({
+      tab_id: "tab_1",
+      url: "https://docs.example",
+      suspended: true,
+    });
+    sdk.transport.onInvoke("browser_live_state", () =>
+      sampleSnapshot({ tabs: [runningTab], active_tab_id: runningTab.tab_id }),
+    );
+    sdk.transport.onInvoke("browser_live_resume", () => ({
+      tabs: [runningTab],
+      active_tab_id: runningTab.tab_id,
+    }));
+
+    const view = renderWithSdk(
+      <>
+        <ChatPane botId="bot_main" projectId="proj_acme" />
+        <BrowserLiveOverlay />
+      </>,
+      sdk,
+    );
+
+    // 1. Active browsing shows preview.
+    await view.findByTestId("browser-live-mini");
+
+    // 2. Bot finishes browsing -> suspended state auto-minimizes to grayed-out icon above input.
+    act(() => {
+      sdk.transport.emitEvent("bs://browser-live-state", {
+        tabs: [suspendedTab],
+        active_tab_id: suspendedTab.tab_id,
+      } satisfies BrowserLiveState);
+    });
+    await waitFor(() => expect(view.queryByTestId("browser-live-mini")).toBeNull());
+    const dock = await view.findByTestId("browser-live-minimized-dock");
+    const btn = need<HTMLButtonElement>(dock, '[data-action="restore-browser"]');
+    expect(btn.getAttribute("data-suspended")).toBe("true");
+    expect(dock.querySelector("img")).toBeNull();
+
+    // 3. Bot starts new browsing -> auto-expands back to preview because user did NOT manually minimize.
+    act(() => {
+      sdk.transport.emitEvent("bs://browser-live-state", {
+        tabs: [runningTab],
+        active_tab_id: runningTab.tab_id,
+      } satisfies BrowserLiveState);
+    });
+    const autoExpanded = await view.findByTestId("browser-live-mini");
+    expect(view.queryByTestId("browser-live-minimized-dock")).toBeNull();
+
+    // 4. User manually minimizes -> stays minimized across suspend and subsequent new browsing.
+    fireEvent.click(need<HTMLButtonElement>(autoExpanded, '[data-action="minimize-browser"]'));
+    const manualDock = await view.findByTestId("browser-live-minimized-dock");
+    expect(need(manualDock, '[data-action="restore-browser"]').getAttribute("data-suspended")).toBe(
+      "false",
+    );
+
+    act(() => {
+      sdk.transport.emitEvent("bs://browser-live-state", {
+        tabs: [suspendedTab],
+        active_tab_id: suspendedTab.tab_id,
+      } satisfies BrowserLiveState);
+    });
+    await waitFor(() =>
+      expect(need(manualDock, '[data-action="restore-browser"]').getAttribute("data-suspended")).toBe(
+        "true",
+      ),
+    );
+
+    // Bot starts new browsing again: MUST stay minimized (animated colored icon), NOT auto-expand!
+    act(() => {
+      sdk.transport.emitEvent("bs://browser-live-state", {
+        tabs: [runningTab],
+        active_tab_id: runningTab.tab_id,
+      } satisfies BrowserLiveState);
+    });
+    await waitFor(() =>
+      expect(need(manualDock, '[data-action="restore-browser"]').getAttribute("data-suspended")).toBe(
+        "false",
+      ),
+    );
+    expect(view.queryByTestId("browser-live-mini")).toBeNull();
+
+    // 5. Clicking the grayed-out suspended icon resumes the browser via IPC and restores preview.
+    act(() => {
+      sdk.transport.emitEvent("bs://browser-live-state", {
+        tabs: [suspendedTab],
+        active_tab_id: suspendedTab.tab_id,
+      } satisfies BrowserLiveState);
+    });
+    await waitFor(() =>
+      expect(need(manualDock, '[data-action="restore-browser"]').getAttribute("data-suspended")).toBe(
+        "true",
+      ),
+    );
+    fireEvent.click(need<HTMLButtonElement>(manualDock, '[data-action="restore-browser"]'));
+    await waitFor(() =>
+      expect(callsOf(sdk, "browser_live_resume")).toEqual([{ tab_id: "tab_1" }]),
+    );
+    await view.findByTestId("browser-live-mini");
   });
 });

@@ -447,10 +447,76 @@ h4.bs-md-h, h5.bs-md-h, h6.bs-md-h { font-size: 1em; }
   font: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 .bs-md-link:hover {
   opacity: 0.82;
+}
+.bs-md-img-btn {
+  appearance: none;
+  display: inline-flex;
+  padding: 0;
+  margin: var(--bs-space-4) 0;
+  border: 1px solid var(--bs-border);
+  border-radius: var(--bs-radius-md);
+  background: var(--bs-fill-subtle);
+  overflow: hidden;
+  cursor: zoom-in;
+  max-width: 100%;
+  vertical-align: middle;
+  transition: border-color var(--bs-motion);
+}
+.bs-md-img-btn:hover {
+  border-color: var(--bs-border-strong);
+}
+.bs-md-img {
+  display: block;
+  max-width: 100%;
+  max-height: 360px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: var(--bs-radius-md);
+}
+.bs-md-img-btn .bs-md-img {
+  border-radius: 0;
+}
+.bs-md-img-placeholder,
+.bs-md-img-fallback {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--bs-space-4) var(--bs-space-8);
+  margin: var(--bs-space-2) 0;
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text-muted);
+  font-size: var(--bs-font-size-sm);
+}
+
+/* Full-size image lightbox shared by chat attachments and Markdown images. */
+.bs-image-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--bs-z-modal);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--bs-space-8);
+  padding: var(--bs-space-24);
+  background: var(--bs-scrim);
+  cursor: zoom-out;
+}
+.bs-image-overlay img {
+  max-width: 100%;
+  max-height: calc(100% - 32px);
+  object-fit: contain;
+  border-radius: var(--bs-radius-sm);
+}
+.bs-image-overlay-caption {
+  font-size: var(--bs-font-size-md);
+  color: var(--bs-on-scrim);
 }
 
 /* ---------- Accessibility ---------- */

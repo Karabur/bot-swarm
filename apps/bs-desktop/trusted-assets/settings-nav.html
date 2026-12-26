@@ -1,5 +1,11 @@
-<nav class="settings-nav" aria-label="Settings">
-    <div class="nav-title">Settings</div>
+<header class="settings-titlebar" data-tauri-drag-region="deep">
+    <div class="settings-titlebar-left"></div>
+    <div class="settings-titlebar-title">Bot Swarm — Settings</div>
+    <div class="settings-titlebar-right">
+      <span class="trust-pill" title="Bot Swarm itself draws this window. A skin cannot read or change it."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg><span>Core-owned window</span></span>
+    </div>
+  </header>
+  <nav class="settings-nav" aria-label="Settings">
     <div class="nav-group">Accounts</div>
     <a href="providers.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 17 5-5-5-5"/><path d="M15 12H3"/><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/></svg><span>Providers &amp; Sign-in</span></a>
     <div class="nav-group">Security</div>
@@ -10,7 +16,6 @@
     <a href="ssh-keys.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span>SSH Keys</span></a>
     <div class="nav-group">Activity</div>
     <a href="audit.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg><span>Audit Log</span></a>
-    <div class="nav-foot"><span class="trust-pill" title="Bot Swarm itself draws this window. A skin cannot read or change it.">Core-owned window</span></div>
   </nav>
   <script>
     // Sidebar marks. Core sends "bs://settings-attention" when a page needs the user while

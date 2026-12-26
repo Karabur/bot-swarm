@@ -125,14 +125,24 @@
     .welcome dd { margin: 0 0 6px 0; color: var(--muted); }
     .welcome .actions { margin-top: 8px; }
     .harness-choice { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+    .page-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+    .page-head-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; flex: none; }
+    .provider-models { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .provider-models-note { font-size: 12px; color: var(--warn-text); margin-top: 2px; }
   </style>
 </head>
 <body>
   <!-- settings-shell:nav -->
   <main class="page">
-    <header>
-      <h1>Providers &amp; Sign-in</h1>
-      <p class="sub">Bot Swarm keeps its own credential for each provider and gives only that credential to sandboxed agents. Your personal CLI logins and Keychain stay private.</p>
+    <header class="page-head">
+      <div>
+        <h1>Providers &amp; Sign-in</h1>
+        <p class="sub">Bot Swarm keeps its own credential for each provider and gives only that credential to sandboxed agents. Your personal CLI logins and Keychain stay private.</p>
+      </div>
+      <div class="page-head-actions">
+        <button id="refresh-models" type="button" data-action="refresh-models">Refresh models</button>
+        <div id="models-status" class="meta" role="status" aria-live="polite"></div>
+      </div>
     </header>
 
     <section id="welcome" class="welcome" aria-labelledby="welcome-title" hidden>
@@ -167,9 +177,14 @@
     const invoke = tauri?.core?.invoke;
     const listen = tauri?.event?.listen;
     const statusEl = document.getElementById("status");
+    const refreshModelsBtn = document.getElementById("refresh-models");
+    const modelsStatusEl = document.getElementById("models-status");
     // provider -> { flowId, steps: [] }
     const flows = new Map();
     let providers = [];
+    let modelCatalog = null;
+    let refreshingModels = false;
+    let modelsError = "";
 
     function el(tag, opts = {}, ...children) {
       const node = document.createElement(tag);
@@ -204,6 +219,7 @@
         render();
         // Sign-in state changes what the welcome view offers.
         void refreshWelcome();
+        void loadModelCatalog();
       } catch (err) {
         statusEl.hidden = false;
         statusEl.className = "status error";
@@ -211,6 +227,99 @@
         void refreshWelcome();
       }
     }
+
+    function modelEntryForProvider(p) {
+      if (!modelCatalog || !Array.isArray(modelCatalog.providers)) return null;
+      const key = p.kind === "api" ? "api:" + p.provider : p.provider;
+      return modelCatalog.providers.find((entry) => entry.provider === key) || null;
+    }
+
+    function formatModelSummary(entry) {
+      if (!entry || !Array.isArray(entry.models) || entry.models.length === 0) return "";
+      const names = entry.models.map((m) => m.label || m.id);
+      const shown = names.slice(0, 5);
+      const extra = names.length - shown.length;
+      const list = extra > 0 ? shown.join(", ") + " +" + extra + " more" : shown.join(", ");
+      const source = entry.source === "builtin" ? " (built-in)" : "";
+      return "Models: " + list + source;
+    }
+
+    function renderModelStatus() {
+      const busy = refreshingModels || Boolean(modelCatalog && modelCatalog.refreshing);
+      if (refreshModelsBtn) {
+        refreshModelsBtn.disabled = busy || !invoke;
+        refreshModelsBtn.textContent = busy ? "Refreshing models…" : "Refresh models";
+      }
+      if (modelsStatusEl) {
+        if (busy) {
+          modelsStatusEl.textContent = "Reloading models from installed CLIs…";
+          modelsStatusEl.className = "meta";
+        } else if (modelsError) {
+          modelsStatusEl.textContent = "Error: " + modelsError;
+          modelsStatusEl.className = "meta error";
+        } else if (modelCatalog && modelCatalog.refreshed_at_ms) {
+          modelsStatusEl.textContent = "Updated " + formatTime(modelCatalog.refreshed_at_ms);
+          modelsStatusEl.className = "meta";
+        } else {
+          modelsStatusEl.textContent = "";
+          modelsStatusEl.className = "meta";
+        }
+      }
+      // Update each card's model line in place so open sign-in inputs keep focus.
+      for (const p of providers) {
+        const card = document.querySelector(`.card[data-provider="${p.provider}"]`);
+        if (!card) continue;
+        const slot = card.querySelector(".provider-models-slot");
+        if (!slot) continue;
+        slot.replaceChildren();
+        const entry = modelEntryForProvider(p);
+        if (!entry) continue;
+        const summary = formatModelSummary(entry);
+        if (summary) {
+          const line = el("div", { className: "provider-models", text: summary });
+          line.title = entry.models.map((m) => `${m.label} (${m.id})`).join(", ");
+          slot.appendChild(line);
+        }
+        if (entry.error) {
+          slot.appendChild(el("div", { className: "provider-models-note", text: entry.error }));
+        }
+      }
+    }
+
+    async function loadModelCatalog() {
+      if (!invoke) return;
+      try {
+        const res = await invoke("providers_models_status");
+        if (res && Array.isArray(res.providers)) {
+          modelCatalog = res;
+          renderModelStatus();
+        }
+      } catch (_) {
+        // Older host or test harness without models status.
+      }
+    }
+
+    async function refreshModels() {
+      if (!invoke || refreshingModels) return;
+      refreshingModels = true;
+      modelsError = "";
+      renderModelStatus();
+      try {
+        const res = await invoke("providers_refresh_models");
+        if (res && Array.isArray(res.providers)) {
+          modelCatalog = res;
+        }
+      } catch (err) {
+        modelsError = String(err);
+      } finally {
+        refreshingModels = false;
+        renderModelStatus();
+      }
+    }
+
+    refreshModelsBtn?.addEventListener("click", () => {
+      void refreshModels();
+    });
 
     function render() {
       const cli = document.getElementById("cli");
@@ -222,6 +331,7 @@
       }
       document.getElementById("cli-title").hidden = cli.children.length === 0;
       document.getElementById("api-title").hidden = api.children.length === 0;
+      renderModelStatus();
     }
 
     function renderProvider(p) {
@@ -244,6 +354,7 @@
       if (p.signed_in_at_ms) metaBits.push("since " + formatTime(p.signed_in_at_ms));
       const left = el("div", {}, title, el("div", { className: "meta", text: metaBits.join(" · ") }));
       if (p.detail) left.appendChild(el("div", { className: "meta error", text: p.detail }));
+      left.appendChild(el("div", { className: "provider-models-slot" }));
 
       const actions = el("div", { className: "actions" });
       const flow = flows.get(p.provider);
@@ -410,9 +521,17 @@
         if (step.kind === "done" || step.kind === "failed") {
           flow.finished = true;
           refresh();
+          if (step.kind === "done") void refreshModels();
           return;
         }
         render();
+      });
+      listen("bs://models-updated", (event) => {
+        const next = event?.payload;
+        if (next && Array.isArray(next.providers)) {
+          modelCatalog = next;
+          renderModelStatus();
+        }
       });
     }
 

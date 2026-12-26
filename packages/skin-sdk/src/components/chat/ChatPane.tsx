@@ -23,6 +23,7 @@ import { MessageList } from "./MessageList.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { parseSlashCommand } from "./slash-commands.js";
 import { ApprovalPanel, type DecisionRef } from "../approvals/ApprovalPanel.js";
+import { BrowserMinimizedDock } from "../browser/BrowserLiveOverlay.js";
 import { MentionScopeProvider, type OpenBotChat } from "./BotMention.js";
 import { useChatActions } from "./useChatActions.js";
 import { useChatCommands } from "./useChatCommands.js";
@@ -271,6 +272,7 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
         <MentionScopeProvider projectId={projectId ?? null} onOpenBotChat={props.onOpenBotChat}>
           <MessageList
             mode={mode}
+            projectId={projectId}
             conversation={conversation}
             working={working}
             scroll={scroll}
@@ -329,6 +331,7 @@ function ResumeBar({ error, onResume }: { error: string | null; onResume: () => 
   return (
     <div className="bs-composer-dock">
       <div className="bs-composer-wrap bs-resume-bar" data-chat-finished="true">
+        <BrowserMinimizedDock />
         <div className="bs-resume-row">
           <span className="bs-muted">This topic is finished.</span>
           <button

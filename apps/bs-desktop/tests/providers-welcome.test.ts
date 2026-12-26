@@ -77,4 +77,66 @@ describe("providers welcome view", () => {
     expect(invoke).toHaveBeenCalledWith("onboarding_choose_harness", { harness: "codex" });
     expect(document.getElementById("welcome")?.hidden).toBe(true);
   });
+
+  it("shows loaded models and refreshes them on click", async () => {
+    const initialCatalog = {
+      refreshed_at_ms: null as number | null,
+      refreshing: false,
+      providers: [
+        {
+          provider: "claude",
+          label: "Claude Code (claude)",
+          source: "builtin",
+          refreshed_at_ms: null,
+          error: null,
+          models: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: ["low", "medium", "high"] }],
+        },
+      ],
+    };
+    const refreshedCatalog = {
+      refreshed_at_ms: 1766670000000,
+      refreshing: false,
+      providers: [
+        {
+          provider: "claude",
+          label: "Claude Code (claude)",
+          source: "live",
+          refreshed_at_ms: 1766670000000,
+          error: null,
+          models: [
+            { id: "claude-opus-5-6", label: "Claude Opus 5.6", efforts: ["low", "medium", "high"] },
+            { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", efforts: ["low", "medium", "high"] },
+          ],
+        },
+      ],
+    };
+    const invoke = loadPage({
+      providers_status: () => [
+        {
+          provider: "claude",
+          display_name: "Claude Code (claude)",
+          kind: "cli",
+          installed: true,
+          signed_in: true,
+          methods: [{ id: "setup_token", label: "Sign in with Claude (subscription)" }],
+        },
+      ],
+      onboarding_status: () => ({ show_welcome: false, record: { completed: true }, harnesses: [] }),
+      providers_models_status: () => initialCatalog,
+      providers_refresh_models: () => refreshedCatalog,
+    });
+    await flush();
+
+    const card = document.querySelector<HTMLElement>('.card[data-provider="claude"]');
+    expect(card?.textContent).toContain("Claude Opus 5.5");
+
+    const refreshBtn = document.querySelector<HTMLButtonElement>('[data-action="refresh-models"]');
+    expect(refreshBtn).toBeTruthy();
+    refreshBtn?.click();
+    await flush();
+
+    expect(invoke).toHaveBeenCalledWith("providers_refresh_models");
+    expect(card?.textContent).toContain("Claude Opus 5.6");
+    expect(card?.textContent).toContain("Claude Sonnet 5.5");
+  });
 });

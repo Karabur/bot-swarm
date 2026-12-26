@@ -511,8 +511,8 @@ pub async fn browser_provider_connect_1password(
     let caps = provider.capabilities();
     reg.register(provider);
 
-    let cfg_json = serde_json::to_string(&cfg)
-        .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?;
+    let cfg_json =
+        serde_json::to_string(&cfg).map_err(|e| DesktopError::InvalidArgument(e.to_string()))?;
     state
         .db
         .browser()
@@ -620,8 +620,7 @@ pub async fn browser_provider_sync(
             bot_access: existing_policy
                 .map(|p| p.bot_access.clone())
                 .unwrap_or_else(|| BOT_ACCESS_USE_ONLY.to_owned()),
-            require_per_use_approval: existing_policy
-                .is_some_and(|p| p.require_per_use_approval),
+            require_per_use_approval: existing_policy.is_some_and(|p| p.require_per_use_approval),
             expires_at_ms: item.expires_at_ms,
             last_used_at_ms: existing_policy.and_then(|p| p.last_used_at_ms),
             last_used_by_bot: existing_policy.and_then(|p| p.last_used_by_bot.clone()),
@@ -1015,7 +1014,12 @@ pub async fn browser_takeover_cancel(
         .as_ref()
         .ok_or_else(|| DesktopError::InvalidArgument("browser manager unavailable".to_owned()))?;
     let res = browser
-        .finish_takeover(&request_id, true, Some("Cancelled by user".to_owned()), "user")
+        .finish_takeover(
+            &request_id,
+            true,
+            Some("Cancelled by user".to_owned()),
+            "user",
+        )
         .await
         .map_err(|e| DesktopError::InvalidArgument(e.to_string()))?;
     if tracker.active().as_deref() == Some(request_id.as_str()) {
@@ -1136,6 +1140,24 @@ pub async fn browser_live_input(
         .ok_or_else(|| DesktopError::InvalidArgument("browser manager unavailable".to_owned()))?;
     browser
         .send_tab_input(&tab_id, input)
+        .await
+        .map_err(|e| DesktopError::InvalidArgument(e.to_string()))
+}
+
+/// Wakes a suspended browser tab (user clicked the grayed-out minimized browser icon).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn browser_live_resume(
+    state: State<'_, DesktopHostState>,
+    window: WebviewWindow,
+    tab_id: String,
+) -> Result<BrowserLiveState> {
+    ensure_approval_caller(window.label())?;
+    let browser = state
+        .browser
+        .as_ref()
+        .ok_or_else(|| DesktopError::InvalidArgument("browser manager unavailable".to_owned()))?;
+    browser
+        .resume_tab(&tab_id)
         .await
         .map_err(|e| DesktopError::InvalidArgument(e.to_string()))
 }

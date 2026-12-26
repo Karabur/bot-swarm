@@ -243,6 +243,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             crew_commands::crew_set_face,
             crew_commands::crew_search_messages,
             ipc_commands::chat_attachment_get,
+            ipc_commands::chat_image_get,
             chat_commands::chat_commands_list,
             chat_commands::chat_command_run,
             ipc_commands::group_chat_history,
@@ -259,6 +260,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::bot_memory_forget,
             model_commands::bot_model_options,
             model_commands::bot_set_model,
+            model_commands::providers_models_status,
+            model_commands::providers_refresh_models,
             ipc_commands::project_read_manifest,
             ipc_commands::project_save_manifest,
             ipc_commands::project_attach_bot,
@@ -304,6 +307,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::providers_cancel,
             ipc_commands::providers_sign_out,
             ipc_commands::providers_open_url,
+            ipc_commands::open_external_url,
             ipc_commands::providers_open_window,
             ipc_commands::palette_hide,
             settings_commands::settings_open_window,
@@ -362,6 +366,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             browser_commands::browser_live_take_control,
             browser_commands::browser_live_release_control,
             browser_commands::browser_live_input,
+            browser_commands::browser_live_resume,
             browser_commands::browser_live_stop,
             mcp_commands::mcp_settings_view,
             mcp_commands::mcp_server_upsert,
@@ -491,6 +496,22 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             approval_inbox::spawn_approval_inbox_watcher(&app_handle);
             // Forward live sandboxed browser state and render frames to the main skin window.
             browser_commands::spawn_browser_live_forwarders(&app_handle);
+            // Reload available models from installed CLIs and signed-in APIs in the background
+            // on startup so newly released models show up without blocking window creation.
+            {
+                let state = app_handle.state::<DesktopHostState>();
+                let catalog = std::sync::Arc::clone(&state.model_catalog);
+                let providers = std::sync::Arc::clone(&state.providers);
+                let models_app = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let status = catalog.refresh_all(&providers, true).await;
+                    tracing::info!(
+                        providers = status.providers.len(),
+                        "reloaded available models on startup"
+                    );
+                    model_commands::emit_models_updated(&models_app, &status);
+                });
+            }
 
             let _poller =
                 hit_test::spawn_cursor_hit_test_poller(app_handle.clone(), hit_test_state.clone());

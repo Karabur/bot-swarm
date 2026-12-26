@@ -16,19 +16,25 @@ use bs_mcp::{
     ContextDeleteParams, ContextListMountsParams, ContextListParams, ContextReadParams,
     ContextSearchParams, CoreMcpBackend, GroupChatAckParams, GroupChatListChannelsParams,
     GroupChatPostParams, GroupChatReadParams, ListBotsParams, McpError, McpSessionPrincipal,
-    McpToolDefinition, MemoryAppendParams, MemoryDeleteParams, MemorySearchParams,
-    PackageListParams, Result, SessionCancelParams, SessionGetParams, SessionListParams,
-    SessionSteerParams, SpawnTaskParams, SubagentCancelParams, SubagentSpawnParams,
-    SubagentStatusParams, WorkflowDefineParams, WorkflowDeleteParams, WorkflowGetParams,
-    WorkflowListParams, WorkflowRunParams, WorkflowRunStatusParams, WriteProjectNoteParams,
+    McpToolDefinition, MemoryAppendParams, MemoryDeleteParams, MemorySearchParams, OptionalPatch,
+    PackageListParams, ProjectGetSettingsParams, ProjectListParams, ProjectUpdateSettingsParams,
+    Result, SessionCancelParams, SessionGetParams, SessionListParams, SessionSteerParams,
+    SpawnTaskParams, SubagentCancelParams, SubagentSpawnParams, SubagentStatusParams,
+    WorkflowDefineParams, WorkflowDeleteParams, WorkflowGetParams, WorkflowListParams,
+    WorkflowRunParams, WorkflowRunStatusParams, WriteProjectNoteParams,
 };
 use bs_proto::{BotId, HlcTimestamp, ProjectId, SessionState};
 use bs_storage::{
-    append_memory_entry, delete_memory_entry, search_memory, BotRecord, SessionRecord,
+    append_memory_entry, delete_memory_entry, search_memory, BotRecord, NewAuditLog, ProjectRecord,
+    SessionRecord, StoredTrustStatus,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
+
+/// Serializes read-modify-write updates to `project.settings.toml` from MCP tool calls.
+static PROJECT_SETTINGS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const DEFAULT_GROUP_READ_LIMIT: usize = 50;
 const MAX_GROUP_READ_LIMIT: usize = 200;
@@ -277,6 +283,16 @@ fn session_json(rec: &SessionRecord) -> Value {
     })
 }
 
+fn project_settings_json(project: &ProjectRecord) -> Value {
+    json!({
+        "project_id": project.project_id,
+        "name": project.name,
+        "icon": project.manifest.icon,
+        "bots": project.manifest.bots,
+        "pending_config_trust": project.trust_status != StoredTrustStatus::Trusted,
+    })
+}
+
 fn is_finished(state: SessionState) -> bool {
     matches!(
         state,
@@ -300,6 +316,19 @@ impl CoreRuntimeMcpBackend {
             .await
             .map_err(fail)?;
         found.ok_or_else(|| fail(format!("Bot `{bot_id}` is not registered on this node")))
+    }
+
+    /// Returns `true` only when both the session principal and the stored, trusted Bot manifest
+    /// confirm that the caller is the swarm's coordinator.
+    async fn is_verified_coordinator(
+        &self,
+        principal: &McpSessionPrincipal,
+    ) -> std::result::Result<bool, CallToolResult> {
+        if !principal.coordinator || principal.bot_id.is_none() {
+            return Ok(false);
+        }
+        let bot = self.own_bot(principal).await?;
+        Ok(bot.manifest.coordinator && bot.trust_status == StoredTrustStatus::Trusted)
     }
 
     /// Loads `session_id` and checks that the caller may use it: a session of the caller's own
@@ -403,19 +432,60 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
         principal: &'a McpSessionPrincipal,
     ) -> BoxFuture<'a, Result<CallToolResult>> {
         Box::pin(async move {
-            done(json_result(&json!({
-                "node_id": principal.node_id,
-                "os": std::env::consts::OS,
-                "project_id": principal.project_id,
-                "bot_id": principal.bot_id,
-                "session_id": principal.session_id,
-                "session_kind": principal.session_kind,
-                "default_channel_id": principal
-                    .project_id
-                    .as_ref()
-                    .map(project_workspace_channel_id),
-            })))
+            done(
+                async {
+                    let project = match &principal.project_id {
+                        Some(pid) => self
+                            .shared()?
+                            .db
+                            .projects()
+                            .get_project(pid)
+                            .await
+                            .map_err(fail)?,
+                        None => None,
+                    };
+                    json_result(&json!({
+                        "node_id": principal.node_id,
+                        "os": std::env::consts::OS,
+                        "project_id": principal.project_id,
+                        "project_name": project.as_ref().map(|p| &p.name),
+                        "project_icon": project.as_ref().and_then(|p| p.manifest.icon.as_ref()),
+                        "bot_id": principal.bot_id,
+                        "session_id": principal.session_id,
+                        "session_kind": principal.session_kind,
+                        "default_channel_id": principal
+                            .project_id
+                            .as_ref()
+                            .map(project_workspace_channel_id),
+                    }))
+                }
+                .await,
+            )
         })
+    }
+
+    fn project_list<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        _params: ProjectListParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { done(self.list_projects(principal).await) })
+    }
+
+    fn project_get_settings<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: ProjectGetSettingsParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { done(self.get_project_settings(principal, params).await) })
+    }
+
+    fn project_update_settings<'a>(
+        &'a self,
+        principal: &'a McpSessionPrincipal,
+        params: ProjectUpdateSettingsParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        Box::pin(async move { done(self.update_project_settings(principal, params).await) })
     }
 
     fn list_bots<'a>(
@@ -427,7 +497,7 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
             done(
                 async {
                     let shared = self.shared()?;
-                    if principal.coordinator {
+                    if self.is_verified_coordinator(principal).await? {
                         return self.list_all_bots().await;
                     }
                     let bots_repo = shared.db.bots();
@@ -1229,10 +1299,7 @@ impl CoreMcpBackend for CoreRuntimeMcpBackend {
             done(match self.shared() {
                 Ok(shared) => {
                     crate::browser_tools::handle_browser_tool(
-                        &shared,
-                        principal,
-                        tool_name,
-                        arguments,
+                        &shared, principal, tool_name, arguments,
                     )
                     .await
                 }
@@ -1430,6 +1497,11 @@ impl CoreRuntimeMcpBackend {
     async fn list_all_bots(&self) -> std::result::Result<CallToolResult, CallToolResult> {
         let shared = self.shared()?;
         let bots = shared.db.bots().list_all_bots().await.map_err(fail)?;
+        let all_projects = shared.db.projects().list_projects().await.map_err(fail)?;
+        let project_names: HashMap<&ProjectId, &str> = all_projects
+            .iter()
+            .map(|p| (&p.project_id, p.name.as_str()))
+            .collect();
         let sessions = shared
             .db
             .sessions()
@@ -1438,9 +1510,24 @@ impl CoreRuntimeMcpBackend {
             .map_err(fail)?;
         let mut items = Vec::with_capacity(bots.len());
         for bot in &bots {
-            let projects = crate::bots::bot_project_ids(&shared.db, bot)
-                .await
-                .map_err(fail)?;
+            let mut project_ids: Vec<ProjectId> = bot.scope_project_id.iter().cloned().collect();
+            for project in &all_projects {
+                if project.trust_status == StoredTrustStatus::Trusted
+                    && project.manifest.has_bot(&bot.bot_id)
+                    && !project_ids.contains(&project.project_id)
+                {
+                    project_ids.push(project.project_id.clone());
+                }
+            }
+            let projects: Vec<Value> = project_ids
+                .iter()
+                .map(|pid| {
+                    json!({
+                        "project_id": pid,
+                        "name": project_names.get(pid).copied().unwrap_or_else(|| pid.as_str()),
+                    })
+                })
+                .collect();
             let active: Vec<Value> = sessions
                 .iter()
                 .filter(|s| s.bot_id.as_ref() == Some(&bot.bot_id) && !is_finished(s.state))
@@ -1452,13 +1539,203 @@ impl CoreRuntimeMcpBackend {
                 "name": bot.manifest.name,
                 "role": bot.manifest.role,
                 "coordinator": bot.manifest.coordinator,
-                "project_ids": projects,
+                "project_ids": project_ids,
+                "projects": projects,
                 "paused": bot.paused,
-                "ready": bot.trust_status == bs_storage::StoredTrustStatus::Trusted,
+                "ready": bot.trust_status == StoredTrustStatus::Trusted,
                 "active_sessions": active,
             }));
         }
         json_result(&json!({ "bots": items }))
+    }
+
+    /// `project.list`: every Project on this node for the coordinator; otherwise the caller's
+    /// current Project (or, outside any Project, the trusted Projects the Bot is attached to).
+    async fn list_projects(
+        &self,
+        principal: &McpSessionPrincipal,
+    ) -> std::result::Result<CallToolResult, CallToolResult> {
+        let shared = self.shared()?;
+        let projects = if self.is_verified_coordinator(principal).await? {
+            shared.db.projects().list_projects().await.map_err(fail)?
+        } else if let Some(pid) = &principal.project_id {
+            shared
+                .db
+                .projects()
+                .get_project(pid)
+                .await
+                .map_err(fail)?
+                .into_iter()
+                .collect()
+        } else if principal.bot_id.is_some() {
+            let bot = self.own_bot(principal).await?;
+            let attached = crate::bots::bot_project_ids(&shared.db, &bot)
+                .await
+                .map_err(fail)?;
+            shared
+                .db
+                .projects()
+                .list_projects()
+                .await
+                .map_err(fail)?
+                .into_iter()
+                .filter(|p| attached.contains(&p.project_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let items: Vec<Value> = projects.iter().map(project_settings_json).collect();
+        json_result(&json!({ "projects": items }))
+    }
+
+    /// `project.get_settings`: reads non-security settings (`name`, `icon`) and read-only
+    /// metadata (`bots`, `pending_config_trust`) of a Project visible to the caller.
+    async fn get_project_settings(
+        &self,
+        principal: &McpSessionPrincipal,
+        params: ProjectGetSettingsParams,
+    ) -> std::result::Result<CallToolResult, CallToolResult> {
+        let shared = self.shared()?;
+        let project_id = params
+            .project_id
+            .filter(|p| !p.as_str().trim().is_empty())
+            .or_else(|| principal.project_id.clone())
+            .ok_or_else(|| {
+                fail(
+                    "specify `project_id` (this session is not in a Project; call `project.list` \
+                     to see available Projects)",
+                )
+            })?;
+        let is_coordinator = self.is_verified_coordinator(principal).await?;
+        if !is_coordinator {
+            let visible = if let Some(current) = &principal.project_id {
+                current == &project_id
+            } else if principal.bot_id.is_some() {
+                let bot = self.own_bot(principal).await?;
+                crate::bots::bot_project_ids(&shared.db, &bot)
+                    .await
+                    .map_err(fail)?
+                    .contains(&project_id)
+            } else {
+                false
+            };
+            if !visible {
+                return Err(fail(format!(
+                    "Project `{project_id}` is outside this session's scope"
+                )));
+            }
+        }
+        let project = shared
+            .db
+            .projects()
+            .get_project(&project_id)
+            .await
+            .map_err(fail)?
+            .ok_or_else(|| fail(format!("Project `{project_id}` not found")))?;
+        json_result(&project_settings_json(&project))
+    }
+
+    /// `project.update_settings`: updates non-security settings (`name` and/or `icon`) in
+    /// `project.settings.toml`. Never modifies `bots`, `[[context]]` mounts, or `project.toml`
+    /// trust status.
+    async fn update_project_settings(
+        &self,
+        principal: &McpSessionPrincipal,
+        params: ProjectUpdateSettingsParams,
+    ) -> std::result::Result<CallToolResult, CallToolResult> {
+        if params.name.is_none() && params.icon.is_unchanged() {
+            return Err(fail(
+                "specify at least one setting to change (`name` or `icon`)",
+            ));
+        }
+        let project_id = params
+            .project_id
+            .filter(|p| !p.as_str().trim().is_empty())
+            .or_else(|| principal.project_id.clone())
+            .ok_or_else(|| {
+                fail(
+                    "specify `project_id` (this session is not in a Project; call `project.list` \
+                     to see available Projects)",
+                )
+            })?;
+
+        let shared = self.shared()?;
+        let scheduler = self.scheduler()?;
+        let own_bot = self.own_bot(principal).await?;
+        if own_bot.trust_status != StoredTrustStatus::Trusted {
+            return Err(fail("your bot.toml waits for the user's approval"));
+        }
+        let is_coordinator = principal.coordinator && own_bot.manifest.coordinator;
+        if !is_coordinator && principal.project_id.as_ref() != Some(&project_id) {
+            return Err(fail(format!(
+                "only the coordinator may change settings of Project `{project_id}`"
+            )));
+        }
+
+        let _guard = PROJECT_SETTINGS_LOCK.lock().await;
+        let record = shared
+            .db
+            .projects()
+            .get_project(&project_id)
+            .await
+            .map_err(fail)?
+            .ok_or_else(|| fail(format!("Project `{project_id}` not found")))?;
+        if !is_coordinator {
+            if record.trust_status != StoredTrustStatus::Trusted {
+                return Err(fail(format!(
+                    "Project `{project_id}` waits for the user's approval"
+                )));
+            }
+            let attached = own_bot.scope_project_id.as_ref() == Some(&project_id)
+                || record.manifest.has_bot(&own_bot.bot_id);
+            if !attached {
+                return Err(fail(format!(
+                    "Bot `{}` is not attached to Project `{project_id}`",
+                    own_bot.bot_id
+                )));
+            }
+        }
+
+        let previous_name = record.name.clone();
+        let previous_icon = record.manifest.icon.clone();
+        let mut settings = record.manifest.settings();
+        if let Some(name) = params.name {
+            settings.name = name;
+        }
+        if let OptionalPatch::Set(icon) = params.icon {
+            settings.icon = icon;
+        }
+        let saved = crate::project_settings::save_project_settings(
+            &shared.db,
+            &shared.world_hub,
+            &scheduler,
+            &project_id,
+            settings,
+        )
+        .await
+        .map_err(fail)?;
+
+        let entry = NewAuditLog {
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            actor: format!("bot:{}", own_bot.bot_id),
+            action_kind: "project.update_settings".to_owned(),
+            target: project_id.as_str().to_owned(),
+            decision: "allow".to_owned(),
+            details: json!({
+                "name": saved.name,
+                "icon": saved.manifest.icon,
+                "previous_name": previous_name,
+                "previous_icon": previous_icon,
+            }),
+        };
+        if let Err(err) = shared.db.audit().insert_audit_log(&entry).await {
+            tracing::warn!(
+                error = %err,
+                project_id = %project_id,
+                "failed to write audit log for project.update_settings"
+            );
+        }
+        json_result(&project_settings_json(&saved))
     }
 
     /// `group_chat.list_channels`: the caller's Project channels (its default channel always,

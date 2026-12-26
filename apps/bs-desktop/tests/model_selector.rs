@@ -486,3 +486,36 @@ async fn an_outside_edit_is_never_approved_together_with_a_model_change() -> Res
     assert_eq!(fs::read_to_string(&bot_toml)?, edited);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reloaded_models_in_catalog_update_options_and_default_model() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = new_state(&tmp).await?;
+    seed_bot(&state, "claude").await?;
+
+    state.model_catalog.set_cli_models(
+        bs_harnesses::CliHarnessKind::Claude,
+        vec![
+            bs_harnesses::CliModelEntry {
+                id: "claude-opus-5-6".to_owned(),
+                label: "Claude Opus 5.6".to_owned(),
+                efforts: ReasoningEffort::ALL.to_vec(),
+                effort_in_id: None,
+            },
+            bs_harnesses::CliModelEntry {
+                id: "claude-sonnet-5-5".to_owned(),
+                label: "Claude Sonnet 5.5".to_owned(),
+                efforts: ReasoningEffort::ALL.to_vec(),
+                effort_in_id: None,
+            },
+        ],
+        bs_runtime::ModelSource::Live,
+        None,
+    );
+
+    let view = bot_model_options_impl(&state, BOT, None, &installed(&["claude"])).await?;
+    assert_eq!(view.model.as_deref(), Some("claude-opus-5-6"));
+    assert_eq!(view.providers[0].models[0].id, "claude-opus-5-6");
+    assert_eq!(view.providers[0].models[0].label, "Claude Opus 5.6");
+    Ok(())
+}

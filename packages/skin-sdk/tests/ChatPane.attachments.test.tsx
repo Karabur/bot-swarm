@@ -224,4 +224,39 @@ describe("<ChatPane> images", () => {
       "what is [image 1]?",
     );
   });
+
+  it("displays Markdown images and opens links in Bot messages", async () => {
+    const sdk = createTestSdk();
+    const botReply: ChatMessage = {
+      msg_id: "ev_8",
+      sender_kind: "bot",
+      sender_id: "bot_main",
+      sender_name: "Developer",
+      body: "Here is the chart ![Chart](./out/chart.png) and [docs](https://example.com/docs).",
+      created_at_ms: 2,
+    };
+    sdk.transport.onInvoke("chat_history", () => ({ session_id: "sess_chat_10", messages: [botReply] }));
+    sdk.transport.onInvoke("chat_image_get", () => ({
+      mime: "image/png",
+      data_url: "data:image/png;base64,BBBB",
+      size: 4,
+    }));
+    const chat = mountChat(sdk, DM);
+    await settle();
+
+    await waitFor(() =>
+      expect(
+        chat.container.querySelector('[data-msg-id="ev_8"] [data-testid="md-image"] img')?.getAttribute("src"),
+      ).toBe("data:image/png;base64,BBBB"),
+    );
+    expect(chat.callsOf("chat_image_get")[0]).toEqual({
+      path: "./out/chart.png",
+      project_id: "proj_acme",
+      session_id: "sess_chat_10",
+    });
+
+    const link = chat.container.querySelector('[data-msg-id="ev_8"] a[href="https://example.com/docs"]')!;
+    fireEvent.click(link);
+    expect(chat.callsOf("open_external_url")).toEqual([{ url: "https://example.com/docs" }]);
+  });
 });

@@ -238,6 +238,43 @@ function ClassicDashboard() {
   }
   const widths = { "--dash-left": `${sides.left}px`, "--dash-right": `${sides.right}px` };
   return /* @__PURE__ */ jsxs("div", { className: "dash-shell", style: widths, children: [
+    /* @__PURE__ */ jsxs("header", { className: "dash-titlebar", "data-tauri-drag-region": "deep", children: [
+      /* @__PURE__ */ jsx("div", { className: "dash-titlebar-left", children: /* @__PURE__ */ jsx(
+        "button",
+        {
+          type: "button",
+          className: "dash-pill-btn",
+          "data-action": "toggle-left-side",
+          "data-active": sides.leftOpen,
+          title: leftLabel,
+          "aria-label": leftLabel,
+          "aria-pressed": sides.leftOpen,
+          onClick: toggleLeft,
+          children: /* @__PURE__ */ jsx(Icon, { name: "panel-left", className: "dash-pill-icon" })
+        }
+      ) }),
+      /* @__PURE__ */ jsx("span", { className: "dash-titlebar-title", children: "Bot Swarm" }),
+      /* @__PURE__ */ jsx("div", { className: "dash-titlebar-right", children: /* @__PURE__ */ jsxs(
+        "button",
+        {
+          type: "button",
+          className: "dash-pill-btn",
+          "data-action": "toggle-side-panel",
+          "data-active": side !== null,
+          title: rightLabel,
+          "aria-label": rightLabel,
+          "aria-pressed": side !== null,
+          onClick: toggleRight,
+          children: [
+            taskCount > 0 && /* @__PURE__ */ jsxs("span", { "data-task-count": taskCount, children: [
+              "Tasks \xB7 ",
+              taskCount
+            ] }),
+            /* @__PURE__ */ jsx(Icon, { name: "panel-right", className: "dash-pill-icon" })
+          ]
+        }
+      ) })
+    ] }),
     /* @__PURE__ */ jsxs("aside", { className: "dash-sidebar", ref: leftRef, "data-collapsed": !sides.leftOpen, inert: !sides.leftOpen, children: [
       /* @__PURE__ */ jsx("div", { className: "dash-sidebar-scroll", children: /* @__PURE__ */ jsx(
         CrewSidebar,
@@ -281,45 +318,7 @@ function ClassicDashboard() {
         }
       )
     ] }),
-    /* @__PURE__ */ jsxs("main", { className: "dash-stage", children: [
-      /* @__PURE__ */ jsxs("div", { className: "dash-stage-actions", children: [
-        /* @__PURE__ */ jsx(
-          "button",
-          {
-            type: "button",
-            className: "dash-pill-btn",
-            "data-action": "toggle-left-side",
-            "data-active": sides.leftOpen,
-            title: leftLabel,
-            "aria-label": leftLabel,
-            "aria-pressed": sides.leftOpen,
-            onClick: toggleLeft,
-            children: /* @__PURE__ */ jsx(Icon, { name: "panel-left", className: "dash-pill-icon" })
-          }
-        ),
-        /* @__PURE__ */ jsxs(
-          "button",
-          {
-            type: "button",
-            className: "dash-pill-btn",
-            "data-action": "toggle-side-panel",
-            "data-active": side !== null,
-            title: rightLabel,
-            "aria-label": rightLabel,
-            "aria-pressed": side !== null,
-            onClick: toggleRight,
-            children: [
-              /* @__PURE__ */ jsx(Icon, { name: "panel-right", className: "dash-pill-icon" }),
-              taskCount > 0 && /* @__PURE__ */ jsxs("span", { "data-task-count": taskCount, children: [
-                "Tasks \xB7 ",
-                taskCount
-              ] })
-            ]
-          }
-        )
-      ] }),
-      center
-    ] }),
+    /* @__PURE__ */ jsx("main", { className: "dash-stage", children: center }),
     /* @__PURE__ */ jsxs("aside", { className: "dash-side-panel", "data-collapsed": !side, "data-view": side?.kind, inert: !side, children: [
       /* @__PURE__ */ jsxs("header", { className: "dash-side-head", children: [
         /* @__PURE__ */ jsx("span", { children: sideTitle }),

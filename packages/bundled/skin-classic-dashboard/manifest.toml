@@ -10,6 +10,7 @@ form_factors = ["desktop"]
 [window]
 transparent = false
 decorations = true
+title = "Bot Swarm"
 width = 1280
 height = 820
 default_size = [1280, 820]

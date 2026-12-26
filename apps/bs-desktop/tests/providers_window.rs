@@ -9,6 +9,7 @@ use bs_desktop::ipc_commands::{
     providers_open_url_impl, providers_sign_out_impl, providers_status_impl,
     providers_submit_input_impl, validate_sign_in_url, IpcCaller,
 };
+use bs_desktop::model_commands::{providers_models_status_impl, providers_refresh_models_impl};
 use bs_desktop::state::{AckTestExecutor, DesktopHostState};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
 use bs_desktop::trusted_ui::{TRUSTED_WINDOW_AUDIT, TRUSTED_WINDOW_PROVIDERS};
@@ -90,7 +91,18 @@ async fn provider_commands_are_trusted_window_only() -> Result<()> {
         assert!(untrusted(
             providers_open_url_impl(label, "https://claude.ai/").expect_err("open")
         ));
+        assert!(untrusted(
+            providers_models_status_impl(&state, label).expect_err("models status")
+        ));
+        assert!(untrusted(
+            providers_refresh_models_impl(&state, label)
+                .await
+                .expect_err("refresh models")
+        ));
     }
+    let status = providers_models_status_impl(&state, TRUSTED_WINDOW_PROVIDERS)?;
+    assert!(!status.providers.is_empty());
+    assert!(!status.refreshing);
     assert_eq!(
         classify_ipc_caller(&state, TRUSTED_WINDOW_PROVIDERS),
         IpcCaller::TrustedWindow {

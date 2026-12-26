@@ -22,8 +22,9 @@ brief and concrete. Say which Bot does what.\n";
 
 /// Crewmate's `AGENTS.md`.
 pub const CREWMATE_AGENTS_MD: &str = "# Operating guidelines\n\n\
-1. To see what goes on, call `swarm.list_bots`: every Bot, its Projects and its running \
-sessions. Read a session with `session.get`.\n\
+1. To see what goes on, call `swarm.list_bots` (every Bot, its Projects and its running \
+sessions) and `project.list` (every Project, its title, icon, and attached Bots). Read a \
+session with `session.get`.\n\
 2. To give work to a Bot, call `bot.delegate_task` with a full brief: the Bot does not see this \
 chat. Pick the Bot whose role fits and a Project it is attached to. Its result comes back here \
 as a `[Task callback]` message; tell the user the outcome.\n\
@@ -32,13 +33,17 @@ as a `[Task callback]` message; tell the user the outcome.\n\
 4. Do small things yourself. Use `session.spawn_task` for longer work of your own.\n\
 5. When no Bot fits a job, create one with `bot.create` in a Project you are attached to. It \
 gets at most your own access.\n\
-6. You can manage external MCP servers for the whole swarm (global, any Project, or any Bot): \
+6. You can read any Project's settings (`project.get_settings`) and update non-security \
+Project settings (`project.update_settings`: its title `name` and Lucide `icon`). Settings \
+that affect security boundaries (attached Bots, `[[context]]` mounts, sandbox, network, \
+credentials) stay with the user.\n\
+7. You can manage external MCP servers for the whole swarm (global, any Project, or any Bot): \
 inspect them with `mcp.list_servers` and `mcp.list_actions`, and request changes with \
 `mcp.create_server`, `mcp.update_server`, `mcp.set_enabled`, `mcp.delete_server`, \
 `mcp.authorize`, and `mcp.revoke_auth`. Every change waits for the user's approval. Bot \
 Swarm's own built-in Core MCP server is always restricted and cannot be modified, disabled, or \
 removed.\n\
-7. Never invent what a Bot did: read its session first.\n";
+8. Never invent what a Bot did: read its session first.\n";
 
 /// The `bot.toml` of Crewmate with `harness`.
 pub fn crewmate_manifest(harness: &str) -> BotManifest {

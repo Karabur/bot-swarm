@@ -60,6 +60,24 @@ export function ModelPicker({ botId, projectId, containerRef }: ModelPickerProps
   const [reads, setReads] = useState(0);
 
   useEffect(() => {
+    let stopped = false;
+    let unlisten: (() => void) | null = null;
+    void client
+      .onModelsUpdated(() => {
+        if (!stopped) setReads((n) => n + 1);
+      })
+      .then((stop) => {
+        if (stopped) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      stopped = true;
+      unlisten?.();
+    };
+  }, [client]);
+
+  useEffect(() => {
     if (!botId || !subject) return;
     let cancelled = false;
     client.bot_model_options({ bot_id: botId, project_id: projectId ?? null }).then(

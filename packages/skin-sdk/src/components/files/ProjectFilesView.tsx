@@ -1062,7 +1062,11 @@ function ProjectFilesInner(props: ProjectFilesViewProps): ReactNode {
 
               {fileView.content_kind === "markdown" && mdMode === "preview" && (
                 <article className="bs-files-prose" data-testid="files-markdown-preview">
-                  <Markdown text={fileView.content} onOpenLink={handleRelativeLink} />
+                  <Markdown
+                    text={fileView.content}
+                    onOpenLink={handleRelativeLink}
+                    projectId={projectId}
+                  />
                 </article>
               )}
 

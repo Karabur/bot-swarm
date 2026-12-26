@@ -12,18 +12,24 @@
 
 use crate::error::{DesktopError, Result};
 use crate::ipc_commands::{
-    bot_read_workspace_impl, bot_save_workspace_as, classify_ipc_caller, find_bot_record, IpcCaller,
+    bot_read_workspace_impl, bot_save_workspace_as, classify_ipc_caller,
+    ensure_trusted_providers_caller, find_bot_record, IpcCaller, MAIN_SKIN_WINDOW_LABEL,
 };
 use crate::state::DesktopHostState;
+use crate::trusted_ui::{caller_label, TRUSTED_WINDOW_SETTINGS};
 use bs_harnesses::{
-    cli_models, default_cli_effort, default_cli_model, find_cli_model, parse_api_harness_spec,
-    parse_cli_harness_spec, validate_model_id, CliHarnessKind,
+    default_cli_effort_in, find_cli_model_in, parse_api_harness_spec, parse_cli_harness_spec,
+    validate_model_id, CliHarnessKind,
 };
 use bs_proto::{BotId, BotManifest, ProjectId, ReasoningEffort};
+use bs_runtime::{ModelCatalog, ModelCatalogStatus};
 use bs_storage::{ConfigTrustVerifier, StoredTrustStatus, TrustStatus};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tauri::{State, WebviewWindow};
+use tauri::{AppHandle, Emitter, EventTarget, State, WebviewWindow};
+
+/// Event emitted to the main skin and Settings windows when the model catalog reloads.
+pub const EVENT_MODELS_UPDATED: &str = "bs://models-updated";
 
 /// The CLI providers the selector offers, in the order of its row of providers.
 const CLI_KINDS: [CliHarnessKind; 3] = [
@@ -160,6 +166,7 @@ fn view_of(
     project_id: Option<ProjectId>,
     manifest: &BotManifest,
     installed: &[String],
+    catalog: &ModelCatalog,
 ) -> BotModelView {
     let current = BotProvider::of(manifest);
     let mut providers: Vec<ModelProviderView> = CLI_KINDS
@@ -169,45 +176,62 @@ fn view_of(
             label: cli_label(kind).to_owned(),
             installed: installed.iter().any(|name| name == cli_id(kind)),
             custom_models: true,
-            models: cli_models(kind)
-                .iter()
+            models: catalog
+                .models_for_cli(kind)
+                .into_iter()
                 .map(|m| ModelChoiceView {
-                    id: m.id.to_owned(),
-                    label: m.label.to_owned(),
-                    efforts: m.efforts.to_vec(),
+                    id: m.id,
+                    label: m.label,
+                    efforts: m.efforts,
                 })
                 .collect(),
         })
         .collect();
     let (model, effort) = match &current {
         BotProvider::Cli(kind) => {
+            let cli_list = catalog.models_for_cli(*kind);
             let model = manifest
                 .model
                 .clone()
                 .filter(|m| !m.trim().is_empty())
-                .unwrap_or_else(|| default_cli_model(*kind).id.to_owned());
-            let effort = match manifest.effort {
-                Some(level) => match find_cli_model(*kind, &model) {
+                .or_else(|| cli_list.first().map(|m| m.id.clone()));
+            let effort = match (manifest.effort, model.as_deref()) {
+                (Some(level), Some(model_id)) => match find_cli_model_in(&cli_list, model_id) {
                     Some(listed) if listed.efforts.contains(&level) => Some(level),
-                    Some(_) => default_cli_effort(*kind, &model),
+                    Some(_) => default_cli_effort_in(&cli_list, model_id),
                     None => Some(level),
                 },
-                None => default_cli_effort(*kind, &model),
+                (None, Some(model_id)) => default_cli_effort_in(&cli_list, model_id),
+                (level, None) => level,
             };
-            (Some(model), effort)
+            (model, effort)
         }
         BotProvider::Api { provider, model } => {
-            // The API provider the Bot is on, with its one known model.
+            let mut api_models: Vec<ModelChoiceView> = catalog
+                .models_for_api(provider)
+                .into_iter()
+                .map(|m| ModelChoiceView {
+                    id: m.id,
+                    label: m.label,
+                    efforts: Vec::new(),
+                })
+                .collect();
+            if !api_models.iter().any(|m| m.id == *model) {
+                api_models.insert(
+                    0,
+                    ModelChoiceView {
+                        id: model.clone(),
+                        label: model.clone(),
+                        efforts: Vec::new(),
+                    },
+                );
+            }
             providers.push(ModelProviderView {
                 id: format!("api:{provider}"),
                 label: api_label(provider),
                 installed: true,
                 custom_models: true,
-                models: vec![ModelChoiceView {
-                    id: model.clone(),
-                    label: model.clone(),
-                    efforts: Vec::new(),
-                }],
+                models: api_models,
             });
             (Some(model.clone()), None)
         }
@@ -233,7 +257,7 @@ pub async fn bot_model_options_impl(
     installed: &[String],
 ) -> Result<BotModelView> {
     let (bid, pid, rec) = find_bot_record(state, bot_id, project_id).await?;
-    let mut view = view_of(bid, pid, &rec.manifest, installed);
+    let mut view = view_of(bid, pid, &rec.manifest, installed, &state.model_catalog);
     view.pending_config_trust = rec.trust_status == StoredTrustStatus::PendingConfigTrust;
     Ok(view)
 }
@@ -245,6 +269,7 @@ fn apply_choice(
     model: Option<&str>,
     effort: Option<ReasoningEffort>,
     installed: &[String],
+    catalog: &ModelCatalog,
 ) -> Result<BotManifest> {
     let invalid = |msg: String| DesktopError::InvalidArgument(msg);
     let model = model
@@ -287,13 +312,16 @@ fn apply_choice(
         }
         next.harness = provider.to_owned();
     }
-    let resolved_model = model.unwrap_or_else(|| default_cli_model(kind).id.to_owned());
+    let cli_list = catalog.models_for_cli(kind);
+    let resolved_model = model
+        .or_else(|| cli_list.first().map(|m| m.id.clone()))
+        .ok_or_else(|| invalid(format!("no models available for `{provider}`")))?;
     // A listed model takes only its own levels; unset or unsupported levels fall back to its default.
-    let effort = match find_cli_model(kind, &resolved_model) {
+    let effort = match find_cli_model_in(&cli_list, &resolved_model) {
         Some(listed) => effort
             .filter(|level| listed.efforts.contains(level))
-            .or_else(|| default_cli_effort(kind, &resolved_model)),
-        None => effort.or_else(|| default_cli_effort(kind, &resolved_model)),
+            .or_else(|| default_cli_effort_in(&cli_list, &resolved_model)),
+        None => effort.or_else(|| default_cli_effort_in(&cli_list, &resolved_model)),
     };
     next.model = Some(resolved_model);
     next.effort = effort;
@@ -341,9 +369,16 @@ pub async fn bot_set_model_impl(
         pid.as_ref().map(|p| p.as_str().to_owned()),
     )
     .await?;
-    let next = apply_choice(&files.manifest, provider, model, effort, installed)?;
+    let next = apply_choice(
+        &files.manifest,
+        provider,
+        model,
+        effort,
+        installed,
+        &state.model_catalog,
+    )?;
     if next == files.manifest {
-        return Ok(view_of(bid, pid, &next, installed));
+        return Ok(view_of(bid, pid, &next, installed, &state.model_catalog));
     }
 
     let saved = bot_save_workspace_as(
@@ -356,10 +391,68 @@ pub async fn bot_set_model_impl(
         files.agents_md,
     )
     .await?;
-    let mut view = view_of(bid, pid, &next, installed);
+    let mut view = view_of(bid, pid, &next, installed, &state.model_catalog);
     view.pending_config_trust = saved.pending_config_trust;
     view.pending_reason = saved.pending_reason;
     Ok(view)
+}
+
+/// Current model catalog status (Providers & Sign-in settings page only).
+pub fn providers_models_status_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+) -> Result<ModelCatalogStatus> {
+    ensure_trusted_providers_caller(caller_window_label)?;
+    Ok(state.model_catalog.status())
+}
+
+/// Reloads available models from all installed agent CLIs and signed-in API providers
+/// (Providers & Sign-in settings page only).
+pub async fn providers_refresh_models_impl(
+    state: &DesktopHostState,
+    caller_window_label: &str,
+) -> Result<ModelCatalogStatus> {
+    ensure_trusted_providers_caller(caller_window_label)?;
+    let sync_global = state.agent_runtime.is_some();
+    Ok(state
+        .model_catalog
+        .refresh_all(&state.providers, sync_global)
+        .await)
+}
+
+/// Emits [`EVENT_MODELS_UPDATED`] to the main skin window and Settings window.
+pub fn emit_models_updated(app: &AppHandle, status: &ModelCatalogStatus) {
+    let _ = app.emit_to(
+        EventTarget::webview_window(MAIN_SKIN_WINDOW_LABEL),
+        EVENT_MODELS_UPDATED,
+        status,
+    );
+    let _ = app.emit_to(
+        EventTarget::webview_window(TRUSTED_WINDOW_SETTINGS),
+        EVENT_MODELS_UPDATED,
+        status,
+    );
+}
+
+/// Current model catalog status (Providers & Sign-in settings page only).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn providers_models_status(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+) -> Result<ModelCatalogStatus> {
+    providers_models_status_impl(state.inner(), &caller_label(&window))
+}
+
+/// Reloads available models from installed CLIs and signed-in APIs (Providers & Sign-in only).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn providers_refresh_models(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, DesktopHostState>,
+) -> Result<ModelCatalogStatus> {
+    let status = providers_refresh_models_impl(state.inner(), &caller_label(&window)).await?;
+    emit_models_updated(&app, &status);
+    Ok(status)
 }
 
 /// What a Bot runs and what it can run (the chat composer's model selector).

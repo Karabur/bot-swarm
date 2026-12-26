@@ -151,6 +151,8 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
     },
   ],
   chat_attachment_get: [{ session_id: "sess_1", attachment_id: "att_01jz0000000000000000000000" }],
+  chat_image_get: [{ path: "/tmp/chart.png", project_id: "proj_a", session_id: "sess_1" }],
+  open_external_url: [{ url: "https://example.com/docs" }],
   chat_history: [{ bot_id: "bot_main", project_id: "proj_a", session_id: "sess_1", limit: 50 }],
   chat_list: [{ bot_id: "bot_main", project_id: "proj_a", all_projects: true }],
   chat_finish: [{ session_id: "sess_1" }],
@@ -317,6 +319,7 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   browser_live_take_control: [{ tab_id: "tab_1" }],
   browser_live_release_control: [{ tab_id: "tab_1", cancelled: false, user_note: "done" }],
   browser_live_input: [{ tab_id: "tab_1", input: { kind: "reload" } }],
+  browser_live_resume: [{ tab_id: "tab_1" }],
   browser_live_stop: [{ profile_id: "prof_bot_bot_main" }],
   mcp_requests_pending: [],
   mcp_request_resolve: [
@@ -623,6 +626,9 @@ const RESULT_SPECS: Record<
     } satisfies Spec<AccessGrantView>,
   },
   chat_attachment_get: {
+    spec: { mime: "required", data_url: "required", size: "required" } satisfies Spec<ChatAttachmentData>,
+  },
+  chat_image_get: {
     spec: { mime: "required", data_url: "required", size: "required" } satisfies Spec<ChatAttachmentData>,
   },
   group_chat_post: {
@@ -1003,6 +1009,7 @@ const RESULT_SPECS: Record<
           takeover_request_id: "required",
           takeover_reason: "required",
           takeover_status: "required",
+          suspended: "optional",
         } satisfies Spec<BrowserLiveTab>,
       },
       initial_frame: {
@@ -1032,9 +1039,16 @@ const RESULT_SPECS: Record<
       takeover_request_id: "required",
       takeover_reason: "required",
       takeover_status: "required",
+      suspended: "optional",
     } satisfies Spec<BrowserLiveTab>,
   },
   browser_live_release_control: {
+    spec: {
+      tabs: "required",
+      active_tab_id: "required",
+    } satisfies Spec<BrowserLiveState>,
+  },
+  browser_live_resume: {
     spec: {
       tabs: "required",
       active_tab_id: "required",

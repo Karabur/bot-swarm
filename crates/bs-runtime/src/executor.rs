@@ -315,6 +315,23 @@ async fn run_turn(
     cancel: CancellationToken,
     harness_override: Option<String>,
 ) -> bs_core::Result<SessionTurnResult> {
+    let session_id = ctx.session_id.clone();
+    let result = run_turn_inner(Arc::clone(&shared), ctx, cancel, harness_override).await;
+    // When the Bot finishes its turn, suspend any sandboxed browser tabs owned by this session
+    // (sealing cookies/storage and shutting down Chromium to free resources; profiles in user
+    // takeover or shared with another active turn are left running).
+    if let Some(browser) = shared.browser.as_ref() {
+        browser.suspend_session(session_id.as_str()).await;
+    }
+    result
+}
+
+async fn run_turn_inner(
+    shared: Arc<RuntimeShared>,
+    ctx: SessionTurnContext,
+    cancel: CancellationToken,
+    harness_override: Option<String>,
+) -> bs_core::Result<SessionTurnResult> {
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }

@@ -47,12 +47,53 @@ body {
 }
 
 .dash-shell {
+  --dash-titlebar-height: 38px;
   display: grid;
   position: relative;
+  grid-template-rows: var(--dash-titlebar-height) minmax(0, 1fr);
   grid-template-columns: auto minmax(0, 1fr) auto;
   height: 100vh;
   width: 100vw;
   overflow: hidden;
+}
+
+/* Integrated app title bar: macOS traffic lights sit on the left, and the rest is app chrome. */
+.dash-titlebar {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  height: var(--dash-titlebar-height);
+  padding: 0 var(--bs-space-10);
+  background: var(--bs-bg);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.dash-titlebar-left {
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-6);
+  padding-left: 70px;
+  min-width: 0;
+}
+
+.dash-titlebar-title {
+  font-size: var(--bs-font-size-md);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--bs-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dash-titlebar-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--bs-space-6);
+  min-width: 0;
 }
 
 /* The user sets the widths of the sides. In a small window they leave room for the center. */
@@ -65,7 +106,7 @@ body {
   flex-direction: column;
   justify-content: space-between;
   min-height: 0;
-  padding: var(--bs-space-12) var(--bs-space-8) var(--bs-space-10);
+  padding: var(--bs-space-4) var(--bs-space-8) var(--bs-space-10);
 }
 
 /* A closed side has no width, no edge to drag, and nothing in it takes the focus. */
@@ -161,29 +202,21 @@ body {
   user-select: text;
 }
 
-.dash-stage-actions {
-  position: absolute;
-  top: var(--bs-space-10);
-  right: var(--bs-space-16);
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  gap: var(--bs-space-6);
-}
-
 .dash-pill-btn {
   appearance: none;
   background: transparent;
   color: var(--bs-text-muted);
   border: none;
+  min-width: var(--bs-control-height);
   min-height: var(--bs-control-height);
   border-radius: var(--bs-radius-sm);
-  padding: var(--bs-space-4) var(--bs-space-10);
+  padding: 0 var(--bs-space-8);
   font-size: var(--bs-font-size-sm);
   font-family: inherit;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: var(--bs-space-6);
   transition: background var(--bs-motion), color var(--bs-motion);
 }
@@ -253,11 +286,11 @@ body {
   flex: 1;
 }
 
-/* In a narrow window the right side covers the center. */
+/* In a narrow window the right side covers the center, below the title bar. */
 @media (max-width: 860px) {
   .dash-side-panel {
     position: absolute;
-    top: 0;
+    top: var(--dash-titlebar-height);
     right: 0;
     bottom: 0;
     z-index: 4;
@@ -302,13 +335,11 @@ body {
   display: none;
 }
 
-/* Keep the chat and Files headings clear of the buttons of the sides. */
 .bs-chat-topbar,
 .bs-files-topbar {
   border: 0;
   min-height: calc(var(--bs-control-height) + 2 * var(--bs-space-10));
   padding-block: var(--bs-space-10);
-  padding-right: 160px;
 }
 
 .bs-files-nav {

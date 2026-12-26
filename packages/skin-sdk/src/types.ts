@@ -1189,6 +1189,8 @@ export interface BrowserLiveTab {
   takeover_request_id: string | null;
   takeover_reason: string | null;
   takeover_status: string | null;
+  /** `true` when the browser process is suspended (resources freed, session saved on disk). */
+  suspended?: boolean;
 }
 
 /** Live state of all running sandboxed browser tabs (`bs://browser-live-state`). */

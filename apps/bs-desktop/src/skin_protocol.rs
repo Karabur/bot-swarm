@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 /// Strict Content-Security-Policy injected into every `skin://` response.
-pub const SKIN_CSP: &str = "default-src 'self' skin: data: blob:; script-src 'self' 'unsafe-inline' skin: blob:; style-src 'self' 'unsafe-inline' skin:; img-src 'self' skin: data: blob:; font-src 'self' skin: data:; connect-src 'self' skin: ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'";
+pub const SKIN_CSP: &str = "default-src 'self' skin: data: blob:; script-src 'self' 'unsafe-inline' skin: blob:; style-src 'self' 'unsafe-inline' skin:; img-src 'self' skin: data: blob: https: http:; font-src 'self' skin: data:; connect-src 'self' skin: ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'";
 
 /// Content-Security-Policy for compiled-in Core trusted windows (`core-palette`, `core-settings`).
 pub const TRUSTED_CORE_CSP: &str = "default-src 'self' skin: data: blob:; script-src 'self' 'unsafe-inline' skin:; style-src 'self' 'unsafe-inline' skin:; connect-src 'self' skin: ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'";

@@ -42,6 +42,11 @@ export function useSkinClient(): SkinSdkClient {
   return useSdk().client;
 }
 
+/** The IPC client to Core, or `null` when rendered outside `<SkinProvider>` (e.g. unit tests). */
+export function useOptionalSkinClient(): SkinSdkClient | null {
+  return useContext(SdkContext)?.client ?? null;
+}
+
 /**
  * The World store. The component that calls this hook renders again after each change of the
  * World, so read what you need from the store during render:

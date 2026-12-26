@@ -138,6 +138,8 @@ pub struct DesktopHostState {
     pub project_context: bs_runtime::ProjectContext,
     /// App-owned provider credentials and sign-in flows (Providers & Sign-in window).
     pub providers: Arc<ProviderAuth>,
+    /// Live & cached available models for CLI and API providers (`<home>/models-cache.json`).
+    pub model_catalog: Arc<bs_runtime::ModelCatalog>,
     /// Bot Swarm-owned SSH keys (SSH Keys window). `None` when no secret store is available.
     pub ssh_keys: Option<Arc<bs_vault::SshKeyStore>>,
     /// GitHub tokens stored for Bots (Access & Security window). `None` when no secret store
@@ -452,6 +454,12 @@ impl DesktopHostState {
         integrations.apply().await;
 
         let saved_positions = load_window_positions(&paths.home_dir().join(WINDOW_POSITIONS_FILE));
+        let model_catalog = Arc::new(bs_runtime::ModelCatalog::load(
+            paths.home_dir().join("models-cache.json"),
+        ));
+        if agent_runtime.is_some() {
+            model_catalog.sync_to_harnesses();
+        }
         Ok(Self {
             _home_lock: home_lock,
             paths,
@@ -480,6 +488,7 @@ impl DesktopHostState {
             agent_runtime,
             project_context,
             providers,
+            model_catalog,
             ssh_keys,
             github_tokens,
             browser,

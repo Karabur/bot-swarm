@@ -37,6 +37,11 @@ describe("skin-classic-dashboard", () => {
     const view = mountDashboard();
     expect(view.container.querySelector('[data-testid="overview"]')).not.toBeNull();
     expect(view.isSelected('[data-action="open-overview"]')).toBe(true);
+    const titlebar = need(view.container, ".dash-titlebar");
+    expect(titlebar.getAttribute("data-tauri-drag-region")).toBe("deep");
+    expect(titlebar.textContent).toContain("Bot Swarm");
+    expect(titlebar.querySelector('[data-action="toggle-left-side"]')).not.toBeNull();
+    expect(titlebar.querySelector('[data-action="toggle-side-panel"]')).not.toBeNull();
     const panel = need(view.container, ".dash-side-panel");
     expect(panel.getAttribute("data-collapsed")).toBe("true");
     expect(panel.hasAttribute("inert")).toBe(true);

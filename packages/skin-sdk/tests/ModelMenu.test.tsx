@@ -258,4 +258,28 @@ describe("<ChatPane> model indicator and selector", () => {
     expect(note()?.textContent).toContain("waits for your approval");
     expect(modelRows().some((r) => r.disabled)).toBe(false);
   });
+
+  it("reloads model options when Core emits bs://models-updated", async () => {
+    hostState = options({ model: null, effort: null });
+    await mount();
+    expect(indicator()!.textContent).toContain("Opus 5.5");
+
+    hostState = options({
+      model: null,
+      effort: null,
+      providers: [
+        {
+          ...PROVIDERS[0],
+          models: [
+            { id: "claude-opus-5-6", label: "Claude Opus 5.6", efforts: ALL },
+            ...PROVIDERS[0].models,
+          ],
+        },
+        ...PROVIDERS.slice(1),
+      ],
+    });
+    sdk.transport.emitEvent("bs://models-updated", { providers: [], refreshed_at_ms: 1, refreshing: false });
+    await settle();
+    expect(indicator()!.textContent).toContain("Opus 5.6");
+  });
 });

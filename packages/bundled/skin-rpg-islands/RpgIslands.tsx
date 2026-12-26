@@ -221,7 +221,7 @@ export function RpgIslands({ mountsByProject }: RpgIslandsProps): ReactNode {
 
   return (
     <div className="rpg-shell">
-      <header className="rpg-island-bar">
+      <header className="rpg-island-bar" data-tauri-drag-region="deep">
         <div className="rpg-islands-tabs" role="group" aria-label="Projects">
           {projects.map((project) => {
             const active = project.id === projectId;

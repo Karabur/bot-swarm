@@ -18,6 +18,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub const TOOL_SWARM_ENVIRONMENT_INFO: &str = "swarm.environment_info";
 pub const TOOL_SWARM_LIST_BOTS: &str = "swarm.list_bots";
+pub const TOOL_PROJECT_LIST: &str = "project.list";
+pub const TOOL_PROJECT_GET_SETTINGS: &str = "project.get_settings";
+pub const TOOL_PROJECT_UPDATE_SETTINGS: &str = "project.update_settings";
 pub const TOOL_GROUP_CHAT_READ: &str = "group_chat.read";
 pub const TOOL_GROUP_CHAT_POST: &str = "group_chat.post";
 pub const TOOL_GROUP_CHAT_ACK_NO_REPLY: &str = "group_chat.ack_no_reply";
@@ -56,6 +59,7 @@ pub const TOOL_BROWSER_SCREENSHOT: &str = "browser.screenshot";
 pub const TOOL_BROWSER_ACT: &str = "browser.act";
 pub const TOOL_BROWSER_TABS: &str = "browser.tabs";
 pub const TOOL_BROWSER_CLOSE_TAB: &str = "browser.close_tab";
+pub const TOOL_BROWSER_STOP: &str = "browser.stop";
 pub const TOOL_BROWSER_UPLOAD_FILE: &str = "browser.upload_file";
 pub const TOOL_BROWSER_LIST_DOWNLOADS: &str = "browser.list_downloads";
 pub const TOOL_BROWSER_SAVE_DOWNLOAD: &str = "browser.save_download";
@@ -80,6 +84,9 @@ pub const TOOL_MCP_REQUEST_STATUS: &str = "mcp.request_status";
 pub const CANONICAL_CORE_TOOL_NAMES: &[&str] = &[
     TOOL_SWARM_ENVIRONMENT_INFO,
     TOOL_SWARM_LIST_BOTS,
+    TOOL_PROJECT_LIST,
+    TOOL_PROJECT_GET_SETTINGS,
+    TOOL_PROJECT_UPDATE_SETTINGS,
     TOOL_GROUP_CHAT_READ,
     TOOL_GROUP_CHAT_POST,
     TOOL_GROUP_CHAT_ACK_NO_REPLY,
@@ -118,6 +125,7 @@ pub const CANONICAL_CORE_TOOL_NAMES: &[&str] = &[
     TOOL_BROWSER_ACT,
     TOOL_BROWSER_TABS,
     TOOL_BROWSER_CLOSE_TAB,
+    TOOL_BROWSER_STOP,
     TOOL_BROWSER_UPLOAD_FILE,
     TOOL_BROWSER_LIST_DOWNLOADS,
     TOOL_BROWSER_SAVE_DOWNLOAD,
@@ -195,6 +203,90 @@ impl McpSessionPrincipal {
     pub fn can_manage_mcp_servers(&self) -> bool {
         self.coordinator && self.bot_id.is_some()
     }
+
+    /// Returns `true` when `project.update_settings` (non-security display settings: `name` and
+    /// `icon`) is allowed: a session of the coordinator Bot (any Project on the node) or a Bot
+    /// session inside a Project (its own current Project only).
+    pub fn can_update_project_settings(&self) -> bool {
+        self.bot_id.is_some() && (self.coordinator || self.project_id.is_some())
+    }
+}
+
+/// Tri-state patch field for optional nullable properties (e.g. `icon` in
+/// `project.update_settings`): omitted leaves the value unchanged, `null` clears it, and a
+/// value sets it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum OptionalPatch<T> {
+    #[default]
+    Unchanged,
+    Set(Option<T>),
+}
+
+impl<T> OptionalPatch<T> {
+    pub fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged)
+    }
+}
+
+impl<T: Serialize> Serialize for OptionalPatch<T> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Unchanged => serializer.serialize_none(),
+            Self::Set(val) => val.serialize(serializer),
+        }
+    }
+}
+
+fn deserialize_optional_patch<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<OptionalPatch<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(OptionalPatch::Set)
+}
+
+/// Parameters for `project.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectListParams {}
+
+/// Parameters for `project.get_settings`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectGetSettingsParams {
+    /// Target Project ID. Optional inside a Project session (defaults to the current Project);
+    /// required when outside any Project.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+}
+
+/// Parameters for `project.update_settings`.
+///
+/// Only non-security display settings (`name` and `icon`) may be changed here; `bots`,
+/// `[[context]]` mounts, trust state, and sandbox/network security settings affect security
+/// boundaries and are rejected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectUpdateSettingsParams {
+    /// Target Project ID. Optional inside a Project session (defaults to the current Project);
+    /// required when outside any Project.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    /// New human-readable display name (title) of the Project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// New Lucide icon name (kebab-case), or `null` / `""` to clear the icon and show letters.
+    #[serde(
+        default,
+        skip_serializing_if = "OptionalPatch::is_unchanged",
+        deserialize_with = "deserialize_optional_patch"
+    )]
+    pub icon: OptionalPatch<String>,
 }
 
 /// Parameters for `swarm.list_bots`.
@@ -751,6 +843,35 @@ pub trait CoreMcpBackend: Send + Sync {
         not_supported(TOOL_BOT_DELEGATE_TASK)
     }
 
+    /// Lists Projects visible to the caller (every Project on the node for the coordinator;
+    /// the caller's own Project(s) for regular Bots).
+    fn project_list<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: ProjectListParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_PROJECT_LIST)
+    }
+
+    /// Reads non-security settings (`name`, `icon`) and read-only metadata (`bots`,
+    /// `pending_config_trust`) of a Project visible to the caller.
+    fn project_get_settings<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: ProjectGetSettingsParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_PROJECT_GET_SETTINGS)
+    }
+
+    /// Updates non-security settings (`name`, `icon`) of a Project (`project.settings.toml`).
+    fn project_update_settings<'a>(
+        &'a self,
+        _principal: &'a McpSessionPrincipal,
+        _params: ProjectUpdateSettingsParams,
+    ) -> BoxFuture<'a, Result<CallToolResult>> {
+        not_supported(TOOL_PROJECT_UPDATE_SETTINGS)
+    }
+
     /// Lists the installed packages (targets of `app.request_change`).
     fn package_list<'a>(
         &'a self,
@@ -821,11 +942,14 @@ fn not_supported<'a>(tool: &'static str) -> BoxFuture<'a, Result<CallToolResult>
     })
 }
 
-/// Returns `true` if `name` is in Core's reserved `bot.*`, `browser.*`, or `mcp.*` namespace
-/// (`FR-U2`, `Plan 13`). Only Core's own tools live there: a plugin or backend extra tool with
-/// such a name is never listed or called.
+/// Returns `true` if `name` is in Core's reserved `bot.*`, `browser.*`, `mcp.*`, or `project.*`
+/// namespace (`FR-U2`, `Plan 13`). Only Core's own tools live there: a plugin or backend extra
+/// tool with such a name is never listed or called.
 pub fn is_reserved_tool_name(name: &str) -> bool {
-    name.starts_with("bot.") || name.starts_with("browser.") || name.starts_with("mcp.")
+    name.starts_with("bot.")
+        || name.starts_with("browser.")
+        || name.starts_with("mcp.")
+        || name.starts_with("project.")
 }
 
 /// How a channel id may be written (`group_chat.*`).
@@ -906,6 +1030,34 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
             }),
         ),
         tool_def(
+            TOOL_PROJECT_LIST,
+            "List Projects visible to this session, with each Project's `project_id`, `name` \
+             (title), `icon` (Lucide icon name or null), attached `bots`, and \
+             `pending_config_trust`. For the coordinator (Crewmate): every Project on this node. \
+             For other sessions: only the current Project (or, outside a Project, trusted Projects \
+             the Bot is attached to).",
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        ),
+        tool_def(
+            TOOL_PROJECT_GET_SETTINGS,
+            "Read a Project's non-security settings (`name` title and `icon` Lucide icon name) \
+             along with read-only metadata (`project_id`, attached `bots`, `pending_config_trust`). \
+             The coordinator (Crewmate) may read any Project on this node; other sessions may read \
+             only their own Project. Omit `project_id` inside a Project session to read the \
+             current Project.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string", "description": "Target Project ID (see `project.list`). Optional inside a Project session; required outside a Project." }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool_def(
             TOOL_GROUP_CHAT_READ,
             "Read messages from a Group Chat channel. Without `after_hlc`, returns the newest \
              `limit` messages. With `after_hlc`, returns the oldest `limit` messages after it; \
@@ -960,6 +1112,26 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
             }),
         ),
     ];
+
+    if principal.can_update_project_settings() {
+        tools.push(tool_def(
+            TOOL_PROJECT_UPDATE_SETTINGS,
+            "Change a Project's non-security settings (`name` title and/or `icon` Lucide icon \
+             name) in `project.settings.toml`. Applies immediately without changing `project.toml` \
+             trust. Security-boundary settings (attached `bots`, `[[context]]` mounts, sandbox, \
+             network, credentials) cannot be modified here. The coordinator (Crewmate) may update \
+             any Project on this node; other Bots may update only their current Project.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string", "description": "Target Project ID (see `project.list`). Optional inside a Project session; required outside a Project." },
+                    "name": { "type": "string", "description": "New Project title (1 to 200 characters, no control characters)." },
+                    "icon": { "type": ["string", "null"], "description": "New Lucide icon name (1 to 64 chars of a-z, 0-9, `-`, not starting/ending with `-`), or `null` / `\"\"` to clear and show letters." }
+                },
+                "additionalProperties": false
+            }),
+        ));
+    }
 
     if principal.can_spawn_task() {
         tools.push(tool_def(
@@ -1450,6 +1622,13 @@ pub fn canonical_tool_definitions(principal: &McpSessionPrincipal) -> Vec<McpToo
             }),
         ),
         tool_def(
+            TOOL_BROWSER_STOP,
+            "Stop and close your sandboxed browser completely when you no longer need it. \
+             Saves persistent session state (cookies/storage), closes all tabs owned by this \
+             session, frees browser resources, and dismisses the browser indicator.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        tool_def(
             TOOL_BROWSER_UPLOAD_FILE,
             "Upload a file from your own authorized workspace into a `<input type=\"file\">` \
              element (`ref_id`). Core validates the path against your sandbox policy and stages \
@@ -1826,6 +2005,24 @@ pub async fn dispatch_tool_call(
             let args: ListBotsParams = parse_tool_args(params.arguments)?;
             backend.list_bots(principal, args).await
         }
+        TOOL_PROJECT_LIST => {
+            let args: ProjectListParams = parse_tool_args(params.arguments)?;
+            backend.project_list(principal, args).await
+        }
+        TOOL_PROJECT_GET_SETTINGS => {
+            let args: ProjectGetSettingsParams = parse_tool_args(params.arguments)?;
+            backend.project_get_settings(principal, args).await
+        }
+        TOOL_PROJECT_UPDATE_SETTINGS => {
+            if !principal.can_update_project_settings() {
+                return Err(McpError::InvalidSessionKind(
+                    "project.update_settings requires the coordinator Bot or a Bot session inside a Project"
+                        .to_owned(),
+                ));
+            }
+            let args: ProjectUpdateSettingsParams = parse_tool_args(params.arguments)?;
+            backend.project_update_settings(principal, args).await
+        }
         TOOL_GROUP_CHAT_READ => {
             let args: GroupChatReadParams = parse_tool_args(params.arguments)?;
             backend.group_chat_read(principal, args).await
@@ -1977,6 +2174,7 @@ pub async fn dispatch_tool_call(
         | TOOL_BROWSER_ACT
         | TOOL_BROWSER_TABS
         | TOOL_BROWSER_CLOSE_TAB
+        | TOOL_BROWSER_STOP
         | TOOL_BROWSER_UPLOAD_FILE
         | TOOL_BROWSER_LIST_DOWNLOADS
         | TOOL_BROWSER_SAVE_DOWNLOAD

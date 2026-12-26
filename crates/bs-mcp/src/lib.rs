@@ -37,24 +37,25 @@ pub use tools::{
     BoxFuture, ContextDeleteParams, ContextListMountsParams, ContextListParams, ContextReadParams,
     ContextSearchParams, CoreMcpBackend, GroupChatAckParams, GroupChatListChannelsParams,
     GroupChatPostParams, GroupChatReadParams, ListBotsParams, McpSessionPrincipal,
-    MemoryAppendParams, MemoryDeleteParams, MemorySearchParams, PackageListParams,
-    SessionCancelParams, SessionGetParams, SessionListParams, SessionSteerParams, SpawnTaskParams,
-    SubagentCancelParams, SubagentSpawnParams, SubagentStatusParams, WorkflowDefineParams,
-    WorkflowDeleteParams, WorkflowGetParams, WorkflowListParams, WorkflowRunParams,
-    WorkflowRunStatusParams, WriteProjectNoteParams, CANONICAL_CORE_TOOL_NAMES,
-    TOOL_APP_REQUEST_CHANGE, TOOL_BOT_CREATE, TOOL_BOT_DELEGATE_TASK, TOOL_BROWSER_ACT,
-    TOOL_BROWSER_CAPTURE_SESSION, TOOL_BROWSER_CLOSE_TAB, TOOL_BROWSER_CREATE_AND_FILL_LOGIN,
-    TOOL_BROWSER_FILL_CREDENTIAL, TOOL_BROWSER_LIST_CREDENTIALS, TOOL_BROWSER_LIST_DOWNLOADS,
-    TOOL_BROWSER_NAVIGATE, TOOL_BROWSER_OPEN, TOOL_BROWSER_REQUEST_TAKEOVER,
-    TOOL_BROWSER_SAVE_DOWNLOAD, TOOL_BROWSER_SCREENSHOT, TOOL_BROWSER_SNAPSHOT, TOOL_BROWSER_TABS,
-    TOOL_BROWSER_UPLOAD_FILE, TOOL_CONTEXT_DELETE,
-    TOOL_CONTEXT_LIST, TOOL_CONTEXT_LIST_MOUNTS, TOOL_CONTEXT_READ, TOOL_CONTEXT_SEARCH,
-    TOOL_CONTEXT_WRITE_PROJECT_NOTE, TOOL_GROUP_CHAT_ACK_NO_REPLY, TOOL_GROUP_CHAT_LIST_CHANNELS,
-    TOOL_GROUP_CHAT_POST, TOOL_GROUP_CHAT_READ, TOOL_MCP_AUTHORIZE, TOOL_MCP_CALL,
-    TOOL_MCP_CREATE_SERVER, TOOL_MCP_DELETE_SERVER, TOOL_MCP_LIST_ACTIONS, TOOL_MCP_LIST_SERVERS,
-    TOOL_MCP_REQUEST_STATUS, TOOL_MCP_REVOKE_AUTH, TOOL_MCP_SET_ENABLED, TOOL_MCP_UPDATE_SERVER,
-    TOOL_MEMORY_APPEND, TOOL_MEMORY_DELETE,
-    TOOL_MEMORY_SEARCH, TOOL_PACKAGE_LIST, TOOL_SESSION_CANCEL, TOOL_SESSION_GET,
+    MemoryAppendParams, MemoryDeleteParams, MemorySearchParams, OptionalPatch, PackageListParams,
+    ProjectGetSettingsParams, ProjectListParams, ProjectUpdateSettingsParams, SessionCancelParams,
+    SessionGetParams, SessionListParams, SessionSteerParams, SpawnTaskParams, SubagentCancelParams,
+    SubagentSpawnParams, SubagentStatusParams, WorkflowDefineParams, WorkflowDeleteParams,
+    WorkflowGetParams, WorkflowListParams, WorkflowRunParams, WorkflowRunStatusParams,
+    WriteProjectNoteParams, CANONICAL_CORE_TOOL_NAMES, TOOL_APP_REQUEST_CHANGE, TOOL_BOT_CREATE,
+    TOOL_BOT_DELEGATE_TASK, TOOL_BROWSER_ACT, TOOL_BROWSER_CAPTURE_SESSION, TOOL_BROWSER_CLOSE_TAB,
+    TOOL_BROWSER_CREATE_AND_FILL_LOGIN, TOOL_BROWSER_FILL_CREDENTIAL,
+    TOOL_BROWSER_LIST_CREDENTIALS, TOOL_BROWSER_LIST_DOWNLOADS, TOOL_BROWSER_NAVIGATE,
+    TOOL_BROWSER_OPEN, TOOL_BROWSER_REQUEST_TAKEOVER, TOOL_BROWSER_SAVE_DOWNLOAD,
+    TOOL_BROWSER_SCREENSHOT, TOOL_BROWSER_SNAPSHOT, TOOL_BROWSER_STOP, TOOL_BROWSER_TABS,
+    TOOL_BROWSER_UPLOAD_FILE, TOOL_CONTEXT_DELETE, TOOL_CONTEXT_LIST, TOOL_CONTEXT_LIST_MOUNTS,
+    TOOL_CONTEXT_READ, TOOL_CONTEXT_SEARCH, TOOL_CONTEXT_WRITE_PROJECT_NOTE,
+    TOOL_GROUP_CHAT_ACK_NO_REPLY, TOOL_GROUP_CHAT_LIST_CHANNELS, TOOL_GROUP_CHAT_POST,
+    TOOL_GROUP_CHAT_READ, TOOL_MCP_AUTHORIZE, TOOL_MCP_CALL, TOOL_MCP_CREATE_SERVER,
+    TOOL_MCP_DELETE_SERVER, TOOL_MCP_LIST_ACTIONS, TOOL_MCP_LIST_SERVERS, TOOL_MCP_REQUEST_STATUS,
+    TOOL_MCP_REVOKE_AUTH, TOOL_MCP_SET_ENABLED, TOOL_MCP_UPDATE_SERVER, TOOL_MEMORY_APPEND,
+    TOOL_MEMORY_DELETE, TOOL_MEMORY_SEARCH, TOOL_PACKAGE_LIST, TOOL_PROJECT_GET_SETTINGS,
+    TOOL_PROJECT_LIST, TOOL_PROJECT_UPDATE_SETTINGS, TOOL_SESSION_CANCEL, TOOL_SESSION_GET,
     TOOL_SESSION_LIST, TOOL_SESSION_SPAWN_TASK, TOOL_SESSION_STEER, TOOL_SUBAGENT_CANCEL,
     TOOL_SUBAGENT_SPAWN, TOOL_SUBAGENT_STATUS, TOOL_SWARM_ENVIRONMENT_INFO, TOOL_SWARM_LIST_BOTS,
     TOOL_WORKFLOW_DEFINE, TOOL_WORKFLOW_DELETE, TOOL_WORKFLOW_GET, TOOL_WORKFLOW_LIST,
@@ -164,6 +165,66 @@ mod tests {
                     serde_json::to_value(&params).unwrap_or_default(),
                 );
                 CallToolResult::json(&json!({ "bots": [] }))
+            })
+        }
+
+        fn project_list<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: ProjectListParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(
+                    TOOL_PROJECT_LIST,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
+                CallToolResult::json(&json!({ "projects": [] }))
+            })
+        }
+
+        fn project_get_settings<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: ProjectGetSettingsParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(
+                    TOOL_PROJECT_GET_SETTINGS,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
+                CallToolResult::json(&json!({
+                    "project_id": params.project_id.or_else(|| principal.project_id.clone()),
+                    "name": "Acme",
+                    "icon": null,
+                    "bots": [],
+                    "pending_config_trust": false,
+                }))
+            })
+        }
+
+        fn project_update_settings<'a>(
+            &'a self,
+            principal: &'a McpSessionPrincipal,
+            params: ProjectUpdateSettingsParams,
+        ) -> BoxFuture<'a, crate::Result<CallToolResult>> {
+            Box::pin(async move {
+                self.record(
+                    TOOL_PROJECT_UPDATE_SETTINGS,
+                    principal,
+                    serde_json::to_value(&params).unwrap_or_default(),
+                );
+                CallToolResult::json(&json!({
+                    "project_id": params.project_id.or_else(|| principal.project_id.clone()),
+                    "name": params.name.unwrap_or_else(|| "Acme".to_owned()),
+                    "icon": match params.icon {
+                        OptionalPatch::Unchanged => None,
+                        OptionalPatch::Set(v) => v,
+                    },
+                    "bots": [],
+                    "pending_config_trust": false,
+                }))
             })
         }
 
@@ -1899,6 +1960,150 @@ mod tests {
                 call_resp.error
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_tools_visibility_gating_and_schema_enforcement() -> Result<()> {
+        let extra = vec![McpToolDefinition {
+            name: "project.delete".to_owned(),
+            description: "Attempted plugin smuggling in reserved project.* namespace".to_owned(),
+            input_schema: json!({ "type": "object" }),
+        }];
+        let backend = Arc::new(MockBackend::new(extra));
+        let gate = Arc::new(ConfigurablePolicyGate::allow_all());
+        let server = Arc::new(McpServer::new(backend.clone(), gate));
+
+        // 1. Regular Bot outside a Project: sees project.list & project.get_settings,
+        //    NOT project.update_settings (and never plugin-smuggled project.delete).
+        let mut outside_bot = make_principal(SessionKind::Chat, Some("bot_main"));
+        outside_bot.project_id = None;
+        let mut tok = Some(server.register_session_token(outside_bot));
+        let list_resp = server
+            .handle_request(
+                &mut tok,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(1)),
+                    method: METHOD_TOOLS_LIST.to_owned(),
+                    params: None,
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing tools/list response"))?;
+        let list_res: ToolsListResult =
+            serde_json::from_value(list_resp.result.ok_or_else(|| anyhow::anyhow!("missing"))?)?;
+        let names: Vec<&str> = list_res.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&TOOL_PROJECT_LIST));
+        assert!(names.contains(&TOOL_PROJECT_GET_SETTINGS));
+        assert!(!names.contains(&TOOL_PROJECT_UPDATE_SETTINGS));
+        assert!(!names.contains(&"project.delete"));
+
+        let call_resp = server
+            .handle_request(
+                &mut tok,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(2)),
+                    method: METHOD_TOOLS_CALL.to_owned(),
+                    params: Some(json!({
+                        "name": TOOL_PROJECT_UPDATE_SETTINGS,
+                        "arguments": { "project_id": "proj_acme", "name": "Nope" }
+                    })),
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing call response"))?;
+        assert_eq!(
+            call_resp.error.as_ref().map(|e| e.code),
+            Some(MCP_ERR_INVALID_SESSION_KIND)
+        );
+
+        // 2. Coordinator outside a Project: sees project.update_settings, rejects security fields
+        //    (`bots`, `context`), and preserves tri-state `icon` (omitted vs null vs value).
+        let mut coord = make_principal(SessionKind::Chat, Some("bot_crewmate"));
+        coord.project_id = None;
+        coord.coordinator = true;
+        let mut coord_tok = Some(server.register_session_token(coord));
+        let list_resp = server
+            .handle_request(
+                &mut coord_tok,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: Some(json!(3)),
+                    method: METHOD_TOOLS_LIST.to_owned(),
+                    params: None,
+                },
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing tools/list response"))?;
+        let list_res: ToolsListResult =
+            serde_json::from_value(list_resp.result.ok_or_else(|| anyhow::anyhow!("missing"))?)?;
+        assert!(list_res
+            .tools
+            .iter()
+            .any(|t| t.name == TOOL_PROJECT_UPDATE_SETTINGS));
+
+        // Security-boundary fields are rejected at schema parse time (`deny_unknown_fields`).
+        for bad_args in [
+            json!({ "project_id": "proj_acme", "bots": ["bot_crewmate"] }),
+            json!({ "project_id": "proj_acme", "context": [] }),
+        ] {
+            let resp = server
+                .handle_request(
+                    &mut coord_tok,
+                    JsonRpcRequest {
+                        jsonrpc: "2.0".to_owned(),
+                        id: Some(json!(4)),
+                        method: METHOD_TOOLS_CALL.to_owned(),
+                        params: Some(json!({
+                            "name": TOOL_PROJECT_UPDATE_SETTINGS,
+                            "arguments": bad_args
+                        })),
+                    },
+                )
+                .await
+                .ok_or_else(|| anyhow::anyhow!("missing call response"))?;
+            assert_eq!(
+                resp.error.as_ref().map(|e| e.code),
+                Some(JSONRPC_INVALID_PARAMS)
+            );
+        }
+
+        // Valid calls: name-only (icon omitted -> Unchanged), icon clear (icon: null -> Set(None)),
+        // icon set (icon: "rocket" -> Set(Some("rocket"))).
+        for (id, args) in [
+            (5, json!({ "project_id": "proj_acme", "name": "Renamed" })),
+            (6, json!({ "project_id": "proj_acme", "icon": null })),
+            (7, json!({ "project_id": "proj_acme", "icon": "rocket" })),
+        ] {
+            let resp = server
+                .handle_request(
+                    &mut coord_tok,
+                    JsonRpcRequest {
+                        jsonrpc: "2.0".to_owned(),
+                        id: Some(json!(id)),
+                        method: METHOD_TOOLS_CALL.to_owned(),
+                        params: Some(json!({
+                            "name": TOOL_PROJECT_UPDATE_SETTINGS,
+                            "arguments": args
+                        })),
+                    },
+                )
+                .await
+                .ok_or_else(|| anyhow::anyhow!("missing call response"))?;
+            assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
+        }
+
+        let calls = backend.recorded_calls();
+        assert_eq!(calls.len(), 3);
+        assert!(
+            calls[0].2.get("icon").is_none(),
+            "omitted icon stays absent: {:?}",
+            calls[0].2
+        );
+        assert_eq!(calls[1].2.get("icon"), Some(&json!(null)));
+        assert_eq!(calls[2].2.get("icon"), Some(&json!("rocket")));
         Ok(())
     }
 }

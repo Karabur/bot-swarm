@@ -5,8 +5,9 @@ use anyhow::Result;
 use base64::Engine as _;
 use bs_desktop::chat_attachments::ChatAttachmentUpload;
 use bs_desktop::ipc_commands::{
-    chat_attachment_get_impl, chat_history_impl, chat_send_message_impl,
-    chat_send_message_with_attachments_impl,
+    chat_attachment_get_impl, chat_history_impl, chat_image_get_impl, chat_send_message_impl,
+    chat_send_message_with_attachments_impl, open_external_url_impl, validate_external_url,
+    MAIN_SKIN_WINDOW_LABEL,
 };
 use bs_desktop::state::{AckTestExecutor, DesktopHostState};
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
@@ -154,5 +155,113 @@ async fn refused_uploads_leave_no_session_and_no_file() -> Result<()> {
     .await
     .expect_err("an empty message must be refused");
     assert!(matches!(err, DesktopError::InvalidArgument(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_image_get_resolves_local_images_and_blocks_denied_or_non_image_files() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = host(&tmp).await?;
+
+    // Relative image inside default_workdir succeeds for main-skin.
+    let workdir = state.paths.default_workdir();
+    std::fs::create_dir_all(&workdir)?;
+    let rel_png = workdir.join("chart.png");
+    std::fs::write(&rel_png, PNG)?;
+
+    let got = chat_image_get_impl(
+        &state,
+        MAIN_SKIN_WINDOW_LABEL,
+        "./chart.png".to_owned(),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(got.mime, "image/png");
+    assert!(got.data_url.starts_with("data:image/png;base64,"));
+    assert_eq!(got.size, PNG.len() as u64);
+
+    // file:// URL to an absolute PNG succeeds.
+    let abs_tmp = TempDir::new()?;
+    let shot = abs_tmp.path().join("shot.png");
+    std::fs::write(&shot, PNG)?;
+    let file_url = url::Url::from_file_path(&shot).unwrap().to_string();
+    let got_url = chat_image_get_impl(&state, MAIN_SKIN_WINDOW_LABEL, file_url, None, None).await?;
+    assert_eq!(got_url.mime, "image/png");
+
+    // Unknown window caller is refused.
+    let err = chat_image_get_impl(
+        &state,
+        "evil-popup",
+        shot.to_string_lossy().into_owned(),
+        None,
+        None,
+    )
+    .await
+    .expect_err("unknown window must be refused");
+    assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
+
+    // Non-image file (even with .png extension) is refused.
+    let fake_png = abs_tmp.path().join("fake.png");
+    std::fs::write(&fake_png, b"secret=123")?;
+    let err = chat_image_get_impl(
+        &state,
+        MAIN_SKIN_WINDOW_LABEL,
+        fake_png.to_string_lossy().into_owned(),
+        None,
+        None,
+    )
+    .await
+    .expect_err("non-image file must be refused");
+    assert!(matches!(err, DesktopError::InvalidArgument(_)));
+
+    // File inside denied Bot Swarm vault directory (even with valid PNG bytes) is refused.
+    let vault_dir = state.paths.vault_dir();
+    std::fs::create_dir_all(&vault_dir)?;
+    let vault_png = vault_dir.join("leak.png");
+    std::fs::write(&vault_png, PNG)?;
+    let err = chat_image_get_impl(
+        &state,
+        MAIN_SKIN_WINDOW_LABEL,
+        vault_png.to_string_lossy().into_owned(),
+        None,
+        None,
+    )
+    .await
+    .expect_err("vault path must be denied");
+    assert!(matches!(err, DesktopError::ForbiddenPath(_)));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_url_validation_and_caller_checks() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = host(&tmp).await?;
+
+    assert!(validate_external_url("https://example.com/docs?q=1").is_ok());
+    assert!(validate_external_url("http://localhost:3000/app").is_ok());
+    assert!(validate_external_url("mailto:team@example.com").is_ok());
+
+    for bad in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "data:text/html,<h1>hi</h1>",
+        "skin://active/index.html",
+        "http://skin.localhost/active/index.html",
+        "http://ipc.localhost/invoke",
+        "https://example.com/\nfoo",
+        "mailto:",
+    ] {
+        assert!(
+            validate_external_url(bad).is_err(),
+            "{bad} must be rejected"
+        );
+    }
+
+    let err = open_external_url_impl(&state, "untrusted-window", "https://example.com/")
+        .expect_err("untrusted window must be refused");
+    assert!(matches!(err, DesktopError::UntrustedWindowCaller { .. }));
+
     Ok(())
 }

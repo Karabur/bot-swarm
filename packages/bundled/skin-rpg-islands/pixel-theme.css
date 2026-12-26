@@ -39,7 +39,8 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 14px;
+  min-height: 38px;
+  padding: 6px 14px 6px 80px;
   background: var(--bs-surface);
   border-bottom: 3px solid var(--bs-border);
 }

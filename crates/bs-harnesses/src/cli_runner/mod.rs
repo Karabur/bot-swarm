@@ -70,7 +70,7 @@ pub fn prompt_with_attachments(
 }
 
 /// Supported external CLI harness adapters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CliHarnessKind {
     Claude,
     Codex,

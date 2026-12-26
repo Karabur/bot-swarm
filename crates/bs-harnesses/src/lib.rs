@@ -19,8 +19,10 @@ pub use cli_runner::{
 };
 pub use error::{HarnessError, Result};
 pub use models::{
-    cli_model_args, cli_models, default_cli_effort, default_cli_model, find_cli_model,
-    validate_model_id, CliModel, CliModelArgs, MAX_MODEL_ID_LEN,
+    active_cli_models, builtin_cli_models, clear_live_cli_models, cli_model_args,
+    cli_model_args_in, cli_models, default_cli_effort, default_cli_effort_in, default_cli_model,
+    find_cli_model, find_cli_model_in, set_live_cli_models, validate_model_id, CliModel,
+    CliModelArgs, CliModelEntry, LOW_TO_MAX, MAX_MODEL_ID_LEN,
 };
 pub use runner::{
     activity_kind_for_tool, AgentRunner, BoxFuture, CancellationToken, ChatMessage, ChatRole,

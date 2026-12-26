@@ -11,7 +11,8 @@ use bs_mcp::{
     TOOL_BROWSER_CLOSE_TAB, TOOL_BROWSER_CREATE_AND_FILL_LOGIN, TOOL_BROWSER_FILL_CREDENTIAL,
     TOOL_BROWSER_LIST_CREDENTIALS, TOOL_BROWSER_LIST_DOWNLOADS, TOOL_BROWSER_NAVIGATE,
     TOOL_BROWSER_OPEN, TOOL_BROWSER_REQUEST_TAKEOVER, TOOL_BROWSER_SAVE_DOWNLOAD,
-    TOOL_BROWSER_SCREENSHOT, TOOL_BROWSER_SNAPSHOT, TOOL_BROWSER_TABS, TOOL_BROWSER_UPLOAD_FILE,
+    TOOL_BROWSER_SCREENSHOT, TOOL_BROWSER_SNAPSHOT, TOOL_BROWSER_STOP, TOOL_BROWSER_TABS,
+    TOOL_BROWSER_UPLOAD_FILE,
 };
 use bs_proto::{PolicyAction, PolicyDecision};
 use bs_sandbox::canonicalize_best_effort;
@@ -116,6 +117,7 @@ pub(crate) async fn handle_browser_tool(
             json_result(&json!({ "tabs": tabs }))
         }
         TOOL_BROWSER_CLOSE_TAB => tool_close_tab(&browser, caller, arguments).await,
+        TOOL_BROWSER_STOP => tool_stop(&browser, caller).await,
         TOOL_BROWSER_UPLOAD_FILE => {
             tool_upload_file(shared, &browser, principal, &ctx, arguments).await
         }
@@ -161,7 +163,11 @@ async fn load_expanded_user_denies(
         .sandbox_policy()
         .list_denies()
         .await
-        .map_err(|e| fail(format!("browser blocked: could not load sandbox deny list ({e})")))?;
+        .map_err(|e| {
+            fail(format!(
+                "browser blocked: could not load sandbox deny list ({e})"
+            ))
+        })?;
     let user_home = shared.config.user_home.as_deref();
     Ok(user_denies
         .into_iter()
@@ -290,10 +296,7 @@ async fn tool_open(
         principal,
         PolicyAction::BrowserNavigate {
             profile_id,
-            url: args
-                .url
-                .clone()
-                .unwrap_or_else(|| "about:blank".to_owned()),
+            url: args.url.clone().unwrap_or_else(|| "about:blank".to_owned()),
         },
     )?;
     let summary = browser
@@ -369,10 +372,7 @@ async fn tool_screenshot(
         .join(principal.session_id.as_str())
         .join("browser-screenshots");
     std::fs::create_dir_all(&dir).map_err(fail)?;
-    let filename = format!(
-        "shot_{}.png",
-        ulid::Ulid::new().to_string().to_lowercase()
-    );
+    let filename = format!("shot_{}.png", ulid::Ulid::new().to_string().to_lowercase());
     let path = dir.join(filename);
     std::fs::write(&path, &png).map_err(fail)?;
     json_result(&json!({
@@ -432,7 +432,10 @@ async fn tool_act(
         "reload" => BrowserAction::Reload,
         other => return Err(fail(format!("unknown browser action `{other}`"))),
     };
-    browser.act(caller, &args.tab_id, action).await.map_err(fail)?;
+    browser
+        .act(caller, &args.tab_id, action)
+        .await
+        .map_err(fail)?;
     json_result(&json!({ "ok": true, "tab_id": args.tab_id }))
 }
 
@@ -442,8 +445,19 @@ async fn tool_close_tab(
     arguments: Value,
 ) -> std::result::Result<CallToolResult, CallToolResult> {
     let args: TabIdArgs = parse_args(arguments)?;
-    browser.close_tab(caller, &args.tab_id).await.map_err(fail)?;
+    browser
+        .close_tab(caller, &args.tab_id)
+        .await
+        .map_err(fail)?;
     json_result(&json!({ "closed": true, "tab_id": args.tab_id }))
+}
+
+async fn tool_stop(
+    browser: &BrowserManager,
+    caller: &BrowserCaller,
+) -> std::result::Result<CallToolResult, CallToolResult> {
+    let closed_tabs = browser.stop_for_caller(caller).await.map_err(fail)?;
+    json_result(&json!({ "stopped": true, "closed_tabs": closed_tabs }))
 }
 
 #[derive(Deserialize)]
@@ -461,14 +475,9 @@ async fn tool_upload_file(
     arguments: Value,
 ) -> std::result::Result<CallToolResult, CallToolResult> {
     let args: UploadArgs = parse_args(arguments)?;
-    let verified = resolve_verified_bot_path(
-        shared,
-        principal,
-        &ctx.bot_denied_paths,
-        &args.path,
-        false,
-    )
-    .await?;
+    let verified =
+        resolve_verified_bot_path(shared, principal, &ctx.bot_denied_paths, &args.path, false)
+            .await?;
     let caller = &ctx.caller;
     let actor = caller.bot_id.as_deref().unwrap_or(&caller.session_id);
     match browser
@@ -940,7 +949,11 @@ async fn resolve_verified_bot_path(
     Ok(canonical)
 }
 
-fn scrub_result(mut res: CallToolResult, scrubber: &SecretScrubber, session_id: &str) -> CallToolResult {
+fn scrub_result(
+    mut res: CallToolResult,
+    scrubber: &SecretScrubber,
+    session_id: &str,
+) -> CallToolResult {
     let dynamic_secrets: Vec<Zeroizing<String>> = session_browser_secrets()
         .lock()
         .unwrap_or_else(|p| p.into_inner())

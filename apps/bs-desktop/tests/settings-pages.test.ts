@@ -66,6 +66,16 @@ describe("Settings window pages", () => {
     }
   });
 
+  it("renders the Core-owned window indicator in the integrated draggable title bar", () => {
+    mountNav("providers.html");
+    const titlebar = document.querySelector(".settings-titlebar");
+    expect(titlebar).toBeTruthy();
+    expect(titlebar?.getAttribute("data-tauri-drag-region")).toBe("deep");
+    const pill = titlebar?.querySelector(".trust-pill");
+    expect(pill?.textContent?.trim()).toBe("Core-owned window");
+    expect(document.querySelector(".settings-nav .trust-pill")).toBeNull();
+  });
+
   it("the sidebar links to every page once", () => {
     mountNav("providers.html");
     const hrefs = Array.from(document.querySelectorAll(".settings-nav a")).map((a) =>

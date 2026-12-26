@@ -166,6 +166,16 @@ export interface ChatAttachmentGetArgs {
   attachment_id: string;
 }
 
+/** Arguments of `chat_image_get`. */
+export interface ChatImageGetArgs {
+  /** Local file path, `file://` URL, `~/…`, or path relative to the Project / default workdir. */
+  path: string;
+  /** Active Project id, used to resolve relative paths against Project mounts/repo. */
+  project_id?: ProjectId | null;
+  /** Active session id, used to resolve session-scoped images (e.g. browser screenshots). */
+  session_id?: SessionId | null;
+}
+
 /** Result of `chat_attachment_get`. */
 export interface ChatAttachmentData {
   mime: string;
@@ -507,6 +517,16 @@ export class SkinSdkClient {
   /** An image attached to a message of a direct chat session, as a `data:` URL. */
   chat_attachment_get(args: ChatAttachmentGetArgs): Promise<ChatAttachmentData> {
     return this.transport.invoke<ChatAttachmentData>("chat_attachment_get", { ...args });
+  }
+
+  /** A local image file referenced in a chat message, returned as a `data:` URL. */
+  chat_image_get(args: ChatImageGetArgs): Promise<ChatAttachmentData> {
+    return this.transport.invoke<ChatAttachmentData>("chat_image_get", { ...args });
+  }
+
+  /** Opens an external `http://`, `https://`, or `mailto:` link in the OS default browser. */
+  open_external_url(args: { url: string }): Promise<void> {
+    return this.transport.invoke<void>("open_external_url", { ...args });
   }
 
   /** The slash commands of a chat (`/new`, …). A group chat has none yet. */
@@ -1040,6 +1060,11 @@ export class SkinSdkClient {
     return this.transport.invoke<void>("browser_live_input", args);
   }
 
+  /** Wakes a suspended browser tab (user clicked the grayed-out minimized icon). */
+  browser_live_resume(args: { tab_id: string }): Promise<BrowserLiveState> {
+    return this.transport.invoke<BrowserLiveState>("browser_live_resume", args);
+  }
+
   /** Stops the running browser profile (or all running browsers when `profile_id` is omitted). */
   browser_live_stop(args?: { profile_id?: string | null }): Promise<BrowserLiveState> {
     return this.transport.invoke<BrowserLiveState>("browser_live_stop", { ...(args ?? {}) });
@@ -1080,6 +1105,11 @@ export class SkinSdkClient {
 
   onSkinReload(cb: (ev: SkinReloadEvent) => void): Promise<() => void> {
     return this.transport.listen<SkinReloadEvent>("bs://skin-reload", cb);
+  }
+
+  /** Fires when Core reloads the available model catalog (on startup or from Settings). */
+  onModelsUpdated(cb: () => void): Promise<() => void> {
+    return this.transport.listen<unknown>("bs://models-updated", () => cb());
   }
 }
 

@@ -18,7 +18,7 @@ use bs_storage::AppPaths;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The longest base64 text that can decode to at most [`MAX_CHAT_ATTACHMENT_BYTES`].
 const MAX_BASE64_CHARS: usize = MAX_CHAT_ATTACHMENT_BYTES.div_ceil(3) * 4;
@@ -259,6 +259,69 @@ pub fn read_chat_attachment(
     Err(invalid("attachment not found in this chat session"))
 }
 
+/// Parses a local image reference from Markdown (`file:///abs/path.png`, `~/pic.png`,
+/// `/abs/path.png`, or a relative path such as `./chart.png`). Rejects control characters,
+/// null bytes, and non-local `file://` hosts.
+pub fn parse_local_image_path(raw: &str, user_home: Option<&Path>) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains('\0') {
+        return Err(invalid("invalid local image path"));
+    }
+    if trimmed.starts_with("file://") || trimmed.starts_with("FILE://") {
+        let parsed =
+            url::Url::parse(trimmed).map_err(|e| invalid(format!("invalid file URL: {e}")))?;
+        if parsed.scheme() != "file" {
+            return Err(invalid("expected a file:// URL"));
+        }
+        if let Some(host) = parsed.host_str() {
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                return Err(invalid("remote file:// URLs are not supported"));
+            }
+        }
+        let path = parsed
+            .to_file_path()
+            .map_err(|()| invalid("file:// URL could not be converted to a local path"))?;
+        return Ok(path);
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = user_home.ok_or_else(|| invalid("home directory is not known"))?;
+        return Ok(home.join(rest));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+/// Reads an already-canonicalized local image file for chat display. Only raster images
+/// (`PNG`, `JPEG`, `GIF`, `WebP`) confirmed by magic bytes and at most
+/// [`MAX_CHAT_ATTACHMENT_BYTES`] are returned. Blocking: call from `spawn_blocking`.
+pub fn read_local_chat_image(canonical_path: &Path) -> Result<ChatAttachmentData> {
+    let meta = std::fs::metadata(canonical_path)?;
+    if !meta.is_file() {
+        return Err(invalid("path is not a regular file"));
+    }
+    if meta.len() == 0 {
+        return Err(invalid("image file is empty"));
+    }
+    if meta.len() > MAX_CHAT_ATTACHMENT_BYTES as u64 {
+        return Err(invalid(format!(
+            "image is larger than {} MiB",
+            MAX_CHAT_ATTACHMENT_BYTES / (1024 * 1024)
+        )));
+    }
+    let bytes = std::fs::read(canonical_path)?;
+    if bytes.is_empty() || bytes.len() > MAX_CHAT_ATTACHMENT_BYTES {
+        return Err(invalid("image is not a readable size"));
+    }
+    let Some(mime) = sniff_image_mime(&bytes) else {
+        return Err(invalid("file is not a PNG, JPEG, GIF or WebP image"));
+    };
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(ChatAttachmentData {
+        mime: mime.to_owned(),
+        data_url: format!("data:{mime};base64,{data}"),
+        size: bytes.len() as u64,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +481,39 @@ mod tests {
 
         remove_stored_attachments(&paths, &mine, &stored);
         assert!(!file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn local_image_path_parsing_and_reading_enforces_image_magic_bytes() -> anyhow::Result<()> {
+        let home = Path::new("/Users/tester");
+        assert_eq!(
+            parse_local_image_path("~/Desktop/shot.png", Some(home))?,
+            PathBuf::from("/Users/tester/Desktop/shot.png")
+        );
+        assert_eq!(
+            parse_local_image_path("file:///tmp/my%20shot.png", Some(home))?,
+            PathBuf::from("/tmp/my shot.png")
+        );
+        assert_eq!(
+            parse_local_image_path("./charts/fig.png", Some(home))?,
+            PathBuf::from("./charts/fig.png")
+        );
+        assert!(parse_local_image_path("", Some(home)).is_err());
+        assert!(parse_local_image_path("file://evil.example/etc/passwd", Some(home)).is_err());
+        assert!(parse_local_image_path("/tmp/a\0b.png", Some(home)).is_err());
+
+        let tmp = tempfile::tempdir()?;
+        let png_path = tmp.path().join("ok.png");
+        std::fs::write(&png_path, PNG)?;
+        let img = read_local_chat_image(&png_path)?;
+        assert_eq!(img.mime, "image/png");
+        assert!(img.data_url.starts_with("data:image/png;base64,"));
+        assert_eq!(img.size, PNG.len() as u64);
+
+        let txt_path = tmp.path().join("fake.png");
+        std::fs::write(&txt_path, b"not actually a png")?;
+        assert!(read_local_chat_image(&txt_path).is_err());
         Ok(())
     }
 }

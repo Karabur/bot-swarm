@@ -81,6 +81,10 @@ pub struct BrowserLiveTab {
     pub takeover_reason: Option<String>,
     /// `"pending"` or `"active"` when a Bot takeover request is open, else `None`.
     pub takeover_status: Option<String>,
+    /// `true` when the browser process is suspended (resources freed, session state saved on disk)
+    /// because the Bot finished browsing; `false` while Chromium is actively running.
+    #[serde(default)]
+    pub suspended: bool,
 }
 
 /// Snapshot of all currently running sandboxed browser tabs.
@@ -107,15 +111,44 @@ pub struct BrowserLiveFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TakeoverInput {
-    MouseMove { x: f64, y: f64 },
-    MouseDown { x: f64, y: f64, button: String },
-    MouseUp { x: f64, y: f64, button: String },
-    Wheel { x: f64, y: f64, delta_x: f64, delta_y: f64 },
-    KeyDown { key: String, code: String, text: Option<String>, modifiers: u32 },
-    KeyUp { key: String, code: String, modifiers: u32 },
+    MouseMove {
+        x: f64,
+        y: f64,
+    },
+    MouseDown {
+        x: f64,
+        y: f64,
+        button: String,
+    },
+    MouseUp {
+        x: f64,
+        y: f64,
+        button: String,
+    },
+    Wheel {
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    },
+    KeyDown {
+        key: String,
+        code: String,
+        text: Option<String>,
+        modifiers: u32,
+    },
+    KeyUp {
+        key: String,
+        code: String,
+        modifiers: u32,
+    },
     /// Explicit user paste (Cmd+V in the trusted takeover window; Chromium never gets ambient clipboard).
-    InsertText { text: String },
-    Navigate { url: String },
+    InsertText {
+        text: String,
+    },
+    Navigate {
+        url: String,
+    },
     Back,
     Forward,
     Reload,
@@ -167,10 +200,21 @@ pub struct TabSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum BrowserAction {
-    Click { ref_id: String },
-    Type { ref_id: String, text: String, clear_first: bool },
-    Press { key: String },
-    Scroll { delta_x: f64, delta_y: f64 },
+    Click {
+        ref_id: String,
+    },
+    Type {
+        ref_id: String,
+        text: String,
+        clear_first: bool,
+    },
+    Press {
+        key: String,
+    },
+    Scroll {
+        delta_x: f64,
+        delta_y: f64,
+    },
     Back,
     Forward,
     Reload,
@@ -200,6 +244,38 @@ struct RunningProfile {
     downloads_dir: PathBuf,
     cdp: Arc<CdpPipeClient>,
     proxy: BrowserEgressProxy,
+    /// Most recent caller sandbox/proxy context, kept so a suspended tab can be woken safely.
+    last_caller: Mutex<BrowserCaller>,
+}
+
+/// Saved metadata for a tab whose browser process was suspended after the Bot finished browsing.
+#[derive(Clone)]
+struct SuspendedTab {
+    tab_id: String,
+    profile_id: String,
+    scope: BrowserProfileScope,
+    owner_session_id: String,
+    bot_id: Option<String>,
+    project_id: Option<String>,
+    url: String,
+    title: String,
+    created_order: u64,
+    last_activity_order: u64,
+    caller: BrowserCaller,
+}
+
+/// What [`BrowserManager::live_state`] copies from a running tab, so that it does not hold the
+/// tabs lock while it waits for the live metadata.
+struct RunningTabSnapshot {
+    created_order: u64,
+    activity_order: u64,
+    tab_id: String,
+    profile_id: String,
+    session_id: String,
+    bot_id: Option<String>,
+    project_id: Option<String>,
+    is_user: bool,
+    meta: Arc<Mutex<TabLiveMeta>>,
 }
 
 struct TabLiveMeta {
@@ -222,6 +298,8 @@ struct ManagedTab {
     bot_id: Option<String>,
     project_id: Option<String>,
     created_order: u64,
+    /// Monotonic counter bumped whenever this tab is opened or interacted with.
+    last_activity_order: u64,
     control: TabControlOwner,
     /// Shared metadata + latest frame updated by the tab's live screencast task.
     live_meta: Arc<Mutex<TabLiveMeta>>,
@@ -255,6 +333,9 @@ pub struct BrowserManager {
     /// Serializes concurrent `ensure_profile` launches per `profile_id` to avoid double-spawn races.
     profile_init_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     tabs: Mutex<HashMap<String, ManagedTab>>,
+    /// Tabs saved when a profile is suspended after a Bot turn finishes (resources freed,
+    /// session cookies/storage sealed on disk). Re-hydrated transparently on next browse/resume.
+    suspended_tabs: Mutex<HashMap<String, SuspendedTab>>,
     takeovers: Mutex<HashMap<String, ActiveTakeover>>,
     next_tab_order: std::sync::atomic::AtomicU64,
     frames_tx: broadcast::Sender<TakeoverFrame>,
@@ -280,6 +361,7 @@ impl BrowserManager {
             profiles: Mutex::new(HashMap::new()),
             profile_init_locks: Mutex::new(HashMap::new()),
             tabs: Mutex::new(HashMap::new()),
+            suspended_tabs: Mutex::new(HashMap::new()),
             takeovers: Mutex::new(HashMap::new()),
             next_tab_order: std::sync::atomic::AtomicU64::new(1),
             frames_tx,
@@ -300,6 +382,8 @@ impl BrowserManager {
             tracing::warn!(error = %err, "failed to cancel orphaned browser takeovers on startup");
         }
         let active_root = self.browsers_root.join("active");
+        let profiles_root = self.browsers_root.join("profiles");
+        let envelope = self.envelope.clone();
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(entries) = fs::read_dir(&active_root) {
                 for entry in entries.flatten() {
@@ -311,6 +395,21 @@ impl BrowserManager {
                             let _ = fs::remove_dir_all(&path);
                         }
                     }
+                }
+            }
+            // Also sweep any stale suspended ephemeral profiles left behind by a crash.
+            if let Ok(entries) = fs::read_dir(&profiles_root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(name_str) = name.to_str() else {
+                        continue;
+                    };
+                    if !name_str.starts_with("prof_ephem_") {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let _ = envelope.delete_profile_state(name_str, &path);
+                    let _ = fs::remove_dir_all(&path);
                 }
             }
         })
@@ -338,41 +437,50 @@ impl BrowserManager {
             let guard = self.takeovers.lock().await;
             guard
                 .values()
-                .map(|t| (t.tab_id.clone(), (t.request_id.clone(), t.reason.clone(), t.is_active)))
-                .collect()
-        };
-        let snapshot: Vec<(
-            u64,
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            bool,
-            Arc<Mutex<TabLiveMeta>>,
-        )> = {
-            let guard = self.tabs.lock().await;
-            guard
-                .values()
                 .map(|t| {
                     (
-                        t.created_order,
                         t.tab_id.clone(),
-                        t.profile_id.clone(),
-                        t.owner_session_id.clone(),
-                        t.bot_id.clone(),
-                        t.project_id.clone(),
-                        matches!(t.control, TabControlOwner::User { .. }),
-                        Arc::clone(&t.live_meta),
+                        (t.request_id.clone(), t.reason.clone(), t.is_active),
                     )
                 })
                 .collect()
         };
+        let running_snapshot: Vec<RunningTabSnapshot> = {
+            let guard = self.tabs.lock().await;
+            guard
+                .values()
+                .map(|t| RunningTabSnapshot {
+                    created_order: t.created_order,
+                    activity_order: t.last_activity_order,
+                    tab_id: t.tab_id.clone(),
+                    profile_id: t.profile_id.clone(),
+                    session_id: t.owner_session_id.clone(),
+                    bot_id: t.bot_id.clone(),
+                    project_id: t.project_id.clone(),
+                    is_user: matches!(t.control, TabControlOwner::User { .. }),
+                    meta: Arc::clone(&t.live_meta),
+                })
+                .collect()
+        };
+        let suspended_snapshot: Vec<SuspendedTab> = {
+            let guard = self.suspended_tabs.lock().await;
+            guard.values().cloned().collect()
+        };
 
-        let mut ordered = snapshot;
-        ordered.sort_by_key(|item| item.0);
-        let mut tabs = Vec::with_capacity(ordered.len());
-        for (_, tab_id, profile_id, session_id, bot_id, project_id, is_user, meta) in ordered {
+        let mut entries: Vec<(u64, u64, BrowserLiveTab)> =
+            Vec::with_capacity(running_snapshot.len() + suspended_snapshot.len());
+        for RunningTabSnapshot {
+            created_order,
+            activity_order,
+            tab_id,
+            profile_id,
+            session_id,
+            bot_id,
+            project_id,
+            is_user,
+            meta,
+        } in running_snapshot
+        {
             let (url, title) = {
                 let m = meta.lock().await;
                 (m.url.clone(), m.title.clone())
@@ -389,27 +497,62 @@ impl BrowserManager {
                     None => (None, None, None, false),
                 };
             let user_has_control = is_user && !takeover_pending;
-            tabs.push(BrowserLiveTab {
-                tab_id,
-                profile_id,
-                session_id,
-                bot_id,
-                project_id,
-                url,
-                title,
-                control: if user_has_control { "user" } else { "bot" }.to_owned(),
-                takeover_request_id,
-                takeover_reason,
-                takeover_status,
-            });
+            entries.push((
+                created_order,
+                activity_order,
+                BrowserLiveTab {
+                    tab_id,
+                    profile_id,
+                    session_id,
+                    bot_id,
+                    project_id,
+                    url,
+                    title,
+                    control: if user_has_control { "user" } else { "bot" }.to_owned(),
+                    takeover_request_id,
+                    takeover_reason,
+                    takeover_status,
+                    suspended: false,
+                },
+            ));
         }
-        // Prefer any tab actively controlled by the user, else the most recently opened tab.
-        let active_tab_id = tabs
+        for s in suspended_snapshot {
+            entries.push((
+                s.created_order,
+                s.last_activity_order,
+                BrowserLiveTab {
+                    tab_id: s.tab_id,
+                    profile_id: s.profile_id,
+                    session_id: s.owner_session_id,
+                    bot_id: s.bot_id,
+                    project_id: s.project_id,
+                    url: s.url,
+                    title: s.title,
+                    control: "bot".to_owned(),
+                    takeover_request_id: None,
+                    takeover_reason: None,
+                    takeover_status: None,
+                    suspended: true,
+                },
+            ));
+        }
+
+        entries.sort_by_key(|item| item.0);
+        // Prefer any running tab actively controlled by the user, else the most recently active
+        // running tab, else the most recently active suspended tab.
+        let active_tab_id = entries
             .iter()
-            .rev()
-            .find(|t| t.control == "user")
-            .or_else(|| tabs.last())
-            .map(|t| t.tab_id.clone());
+            .filter(|(_, _, t)| !t.suspended && t.control == "user")
+            .max_by_key(|(_, act, _)| *act)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .filter(|(_, _, t)| !t.suspended)
+                    .max_by_key(|(_, act, _)| *act)
+            })
+            .or_else(|| entries.iter().max_by_key(|(_, act, _)| *act))
+            .map(|(_, _, t)| t.tab_id.clone());
+        let tabs = entries.into_iter().map(|(_, _, t)| t).collect();
         BrowserLiveState {
             tabs,
             active_tab_id,
@@ -443,7 +586,8 @@ impl BrowserManager {
             return Ok(existing);
         }
         let profile = self.get_running_profile(&profile_id).await?;
-        let frame = capture_live_frame(&profile.cdp, &cdp_sid, tab_id, &profile_id, &control).await?;
+        let frame =
+            capture_live_frame(&profile.cdp, &cdp_sid, tab_id, &profile_id, &control).await?;
         {
             let mut m = meta.lock().await;
             m.url = frame.url.clone();
@@ -454,8 +598,12 @@ impl BrowserManager {
     }
 
     /// Gives the user interactive control of `tab_id` (activating a pending Bot takeover request
-    /// if one exists on that tab, or starting a proactive user control session).
+    /// if one exists on that tab, or starting a proactive user control session). Wakes the tab
+    /// first if its browser profile was suspended.
     pub async fn take_control(&self, tab_id: &str, actor: &str) -> Result<BrowserLiveTab> {
+        if self.suspended_tabs.lock().await.contains_key(tab_id) {
+            let _ = self.wake_suspended_tab(tab_id, None, false).await?;
+        }
         // If this tab already has a Bot-requested takeover, activate it via `start_takeover`.
         let pending_req_id = {
             let guard = self.takeovers.lock().await;
@@ -467,19 +615,39 @@ impl BrowserManager {
         if let Some(req_id) = pending_req_id {
             let _ = self.start_takeover(&req_id, actor).await?;
         } else {
-            let meta = {
+            let (meta, profile_id, target_id) = {
                 let mut guard = self.tabs.lock().await;
                 let tab = guard
                     .get_mut(tab_id)
                     .ok_or_else(|| BrowserError::TargetNotFound(tab_id.to_owned()))?;
+                tab.last_activity_order = self
+                    .next_tab_order
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if !matches!(tab.control, TabControlOwner::User { .. }) {
                     tab.control = TabControlOwner::User {
-                        request_id: format!("manual_{}", ulid::Ulid::new().to_string().to_lowercase()),
+                        request_id: format!(
+                            "manual_{}",
+                            ulid::Ulid::new().to_string().to_lowercase()
+                        ),
                     };
                 }
-                Arc::clone(&tab.live_meta)
+                (
+                    Arc::clone(&tab.live_meta),
+                    tab.profile_id.clone(),
+                    tab.target_id.clone(),
+                )
             };
             meta.lock().await.control = "user".to_owned();
+            if let Ok(profile) = self.get_running_profile(&profile_id).await {
+                let _ = profile
+                    .cdp
+                    .send(
+                        "Target.activateTarget",
+                        json!({ "targetId": target_id }),
+                        None,
+                    )
+                    .await;
+            }
             self.emit_live_state().await;
         }
         let state = self.live_state().await;
@@ -571,6 +739,277 @@ impl BrowserManager {
         Ok(())
     }
 
+    /// Wakes a suspended browser tab (triggered when the user clicks the grayed-out minimized
+    /// browser icon), restoring its saved encrypted session state and live preview stream.
+    pub async fn resume_tab(&self, tab_id: &str) -> Result<BrowserLiveState> {
+        if self.suspended_tabs.lock().await.contains_key(tab_id) {
+            let _ = self.wake_suspended_tab(tab_id, None, false).await?;
+            return Ok(self.live_state().await);
+        }
+        let target_opt = {
+            let mut guard = self.tabs.lock().await;
+            guard.get_mut(tab_id).map(|tab| {
+                tab.last_activity_order = self
+                    .next_tab_order
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    tab.profile_id.clone(),
+                    tab.target_id.clone(),
+                    Arc::clone(&tab.live_meta),
+                )
+            })
+        };
+        if let Some((profile_id, target_id, meta)) = target_opt {
+            if let Ok(profile) = self.get_running_profile(&profile_id).await {
+                let _ = profile
+                    .cdp
+                    .send(
+                        "Target.activateTarget",
+                        json!({ "targetId": target_id }),
+                        None,
+                    )
+                    .await;
+            }
+            meta.lock().await.refresh_notify.notify_one();
+            self.emit_live_state().await;
+            return Ok(self.live_state().await);
+        }
+        Err(BrowserError::TargetNotFound(tab_id.to_owned()))
+    }
+
+    /// Suspends all browser tabs owned by `session_id` when its Bot turn completes:
+    /// saves tab metadata in memory, seals the Chromium profile's cookies & web storage into
+    /// encrypted `state.enc`, and shuts down Chromium + the egress proxy to free resources.
+    ///
+    /// Profiles with an active/pending user takeover or another session still actively running
+    /// are left running so user interaction and concurrent Bot turns are never interrupted.
+    pub async fn suspend_session(&self, session_id: &str) {
+        let profile_ids: Vec<String> = {
+            let guard = self.tabs.lock().await;
+            let mut set = BTreeSet::new();
+            for tab in guard.values() {
+                if tab.owner_session_id == session_id {
+                    set.insert(tab.profile_id.clone());
+                }
+            }
+            set.into_iter().collect()
+        };
+        if profile_ids.is_empty() {
+            return;
+        }
+
+        let mut changed = false;
+        for profile_id in profile_ids {
+            let lock = self.profile_lock(&profile_id).await;
+            let _guard = lock.lock().await;
+
+            // Never suspend a profile while the user holds control or has a pending takeover.
+            let has_takeover = {
+                let takeovers = self.takeovers.lock().await;
+                takeovers.values().any(|t| t.profile_id == profile_id)
+            };
+            let has_user_control = {
+                let tabs = self.tabs.lock().await;
+                tabs.values().any(|t| {
+                    t.profile_id == profile_id && matches!(t.control, TabControlOwner::User { .. })
+                })
+            };
+            if has_takeover || has_user_control {
+                continue;
+            }
+
+            let other_session_active = {
+                let tabs = self.tabs.lock().await;
+                tabs.values()
+                    .any(|t| t.profile_id == profile_id && t.owner_session_id != session_id)
+            };
+
+            let running_opt = if other_session_active {
+                self.profiles.lock().await.get(&profile_id).cloned()
+            } else {
+                self.profiles.lock().await.remove(&profile_id)
+            };
+            let Some(running) = running_opt else {
+                continue;
+            };
+            let saved_caller = running.last_caller.lock().await.clone();
+
+            let removed_tabs: Vec<ManagedTab> = {
+                let mut tabs = self.tabs.lock().await;
+                let ids: Vec<String> = tabs
+                    .iter()
+                    .filter(|(_, t)| {
+                        t.profile_id == profile_id
+                            && (!other_session_active || t.owner_session_id == session_id)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                ids.into_iter().filter_map(|id| tabs.remove(&id)).collect()
+            };
+            if removed_tabs.is_empty() {
+                if !other_session_active {
+                    self.profiles.lock().await.insert(profile_id, running);
+                }
+                continue;
+            }
+
+            let mut suspended_batch = Vec::with_capacity(removed_tabs.len());
+            for tab in removed_tabs {
+                if let Some(task) = tab.live_screencast_task {
+                    task.abort();
+                }
+                let (url, title) = {
+                    let m = tab.live_meta.lock().await;
+                    (m.url.clone(), m.title.clone())
+                };
+                if other_session_active {
+                    let _ = running
+                        .cdp
+                        .send("Page.stopScreencast", json!({}), Some(&tab.cdp_session_id))
+                        .await;
+                    let _ = running
+                        .cdp
+                        .send(
+                            "Target.closeTarget",
+                            json!({ "targetId": tab.target_id }),
+                            None,
+                        )
+                        .await;
+                }
+                suspended_batch.push(SuspendedTab {
+                    tab_id: tab.tab_id,
+                    profile_id: tab.profile_id,
+                    scope: running.scope,
+                    owner_session_id: tab.owner_session_id,
+                    bot_id: tab.bot_id,
+                    project_id: tab.project_id,
+                    url,
+                    title,
+                    created_order: tab.created_order,
+                    last_activity_order: tab.last_activity_order,
+                    caller: saved_caller.clone(),
+                });
+            }
+
+            if !other_session_active {
+                // Gracefully close Chromium so SQLite Cookies & LocalStorage flush before sealing.
+                running.cdp.shutdown().await;
+                let env = self.envelope.clone();
+                let pid = running.profile_id.clone();
+                let udir = running.user_data_dir.clone();
+                let pdir = running.profile_dir.clone();
+                if let Err(err) =
+                    tokio::task::spawn_blocking(move || env.seal_from(&pid, &udir, &pdir))
+                        .await
+                        .map_err(|e| BrowserError::Envelope(format!("seal join error: {e}")))
+                        .and_then(|r| r)
+                {
+                    tracing::warn!(
+                        profile_id = %running.profile_id,
+                        error = %err,
+                        "failed to seal browser session state on suspend"
+                    );
+                }
+                let _ = fs::remove_dir_all(&running.active_dir);
+            }
+
+            {
+                let mut susp = self.suspended_tabs.lock().await;
+                for s in suspended_batch {
+                    susp.insert(s.tab_id.clone(), s);
+                }
+            }
+            changed = true;
+        }
+
+        if changed {
+            self.emit_live_state().await;
+        }
+    }
+
+    /// Stops and closes all browser tabs owned by `caller.session_id` (both running and
+    /// suspended). If no other session uses a touched profile, shuts down that profile completely
+    /// (saving persistent cookies/storage or wiping ephemeral state) and dismisses its UI state.
+    pub async fn stop_for_caller(&self, caller: &BrowserCaller) -> Result<usize> {
+        // Identify every profile touched by this caller's running or suspended tabs.
+        let mut touched_profiles = BTreeSet::new();
+        {
+            let tabs = self.tabs.lock().await;
+            for tab in tabs.values() {
+                if tab.owner_session_id == caller.session_id {
+                    touched_profiles.insert(tab.profile_id.clone());
+                }
+            }
+        }
+        {
+            let susp = self.suspended_tabs.lock().await;
+            for tab in susp.values() {
+                if tab.owner_session_id == caller.session_id {
+                    touched_profiles.insert(tab.profile_id.clone());
+                }
+            }
+        }
+        // Refuse to stop a profile that is currently locked in user takeover.
+        for pid in &touched_profiles {
+            self.require_profile_not_in_takeover(pid).await?;
+        }
+
+        let removed_running: Vec<ManagedTab> = {
+            let mut tabs = self.tabs.lock().await;
+            let ids: Vec<String> = tabs
+                .iter()
+                .filter(|(_, t)| t.owner_session_id == caller.session_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            ids.into_iter().filter_map(|id| tabs.remove(&id)).collect()
+        };
+        let removed_suspended: Vec<SuspendedTab> = {
+            let mut susp = self.suspended_tabs.lock().await;
+            let ids: Vec<String> = susp
+                .iter()
+                .filter(|(_, t)| t.owner_session_id == caller.session_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            ids.into_iter().filter_map(|id| susp.remove(&id)).collect()
+        };
+        let closed_count = removed_running.len() + removed_suspended.len();
+
+        for tab in removed_running {
+            if let Some(task) = tab.live_screencast_task {
+                task.abort();
+            }
+            if let Ok(profile) = self.get_running_profile(&tab.profile_id).await {
+                let _ = profile
+                    .cdp
+                    .send("Page.stopScreencast", json!({}), Some(&tab.cdp_session_id))
+                    .await;
+                let _ = fs::remove_dir_all(profile.uploads_dir.join(&tab.tab_id));
+                let _ = profile
+                    .cdp
+                    .send(
+                        "Target.closeTarget",
+                        json!({ "targetId": tab.target_id }),
+                        None,
+                    )
+                    .await;
+            }
+        }
+
+        for pid in touched_profiles {
+            let still_used = {
+                let tabs = self.tabs.lock().await;
+                let susp = self.suspended_tabs.lock().await;
+                tabs.values().any(|t| t.profile_id == pid)
+                    || susp.values().any(|t| t.profile_id == pid)
+            };
+            if !still_used {
+                let _ = self.shutdown_profile(&pid).await;
+            }
+        }
+        self.emit_live_state().await;
+        Ok(closed_count)
+    }
+
     /// Stops one running browser profile (or all running profiles when `profile_id` is `None`),
     /// sealing persistent profiles and notifying live stream subscribers.
     pub async fn stop_browser(&self, profile_id: Option<&str>) -> Result<BrowserLiveState> {
@@ -619,25 +1058,26 @@ impl BrowserManager {
             let mut last_emitted_url = String::new();
             let mut last_emitted_control = String::new();
 
-            let emit_frame = |frame: BrowserLiveFrame,
-                              active_takeover: Option<(String, Arc<Mutex<Option<TakeoverFrame>>>)>,
-                              last_b64: &mut String,
-                              last_url: &mut String,
-                              last_ctl: &mut String,
-                              force: bool| {
-                let changed = force
-                    || frame.jpeg_b64 != *last_b64
-                    || frame.url != *last_url
-                    || frame.control != *last_ctl;
-                if !changed {
-                    return None;
-                }
-                *last_b64 = frame.jpeg_b64.clone();
-                *last_url = frame.url.clone();
-                *last_ctl = frame.control.clone();
-                let _ = live_frames_tx.send(frame.clone());
-                Some((frame, active_takeover))
-            };
+            let emit_frame =
+                |frame: BrowserLiveFrame,
+                 active_takeover: Option<(String, Arc<Mutex<Option<TakeoverFrame>>>)>,
+                 last_b64: &mut String,
+                 last_url: &mut String,
+                 last_ctl: &mut String,
+                 force: bool| {
+                    let changed = force
+                        || frame.jpeg_b64 != *last_b64
+                        || frame.url != *last_url
+                        || frame.control != *last_ctl;
+                    if !changed {
+                        return None;
+                    }
+                    *last_b64 = frame.jpeg_b64.clone();
+                    *last_url = frame.url.clone();
+                    *last_ctl = frame.control.clone();
+                    let _ = live_frames_tx.send(frame.clone());
+                    Some((frame, active_takeover))
+                };
 
             let mut poll_interval = tokio::time::interval(Duration::from_millis(250));
             poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -899,11 +1339,26 @@ impl BrowserManager {
         caller: &BrowserCaller,
         tab_id: &str,
     ) -> Result<(String, String)> {
+        if let Some(susp) = self.suspended_tabs.lock().await.get(tab_id).cloned() {
+            if susp.owner_session_id == caller.session_id {
+                return Ok((susp.profile_id, susp.url));
+            }
+            return Err(BrowserError::TargetNotFound(tab_id.to_owned()));
+        }
         let (profile, cdp_sid) = self.require_bot_tab(caller, tab_id).await?;
         let (url, _) = committed_url_and_title(&profile.cdp, &cdp_sid)
             .await
             .unwrap_or_default();
         Ok((profile.profile_id.clone(), url))
+    }
+
+    async fn profile_lock(&self, profile_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.profile_init_locks.lock().await;
+        Arc::clone(
+            locks
+                .entry(profile_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     /// Resolves effective [`BrowserConfig`] and ensures the sandboxed Chromium process for the
@@ -930,14 +1385,7 @@ impl BrowserManager {
         // Never open a new tab or attach to a profile that is currently locked in user takeover.
         self.require_profile_not_in_takeover(&profile_id).await?;
 
-        let init_lock = {
-            let mut locks = self.profile_init_locks.lock().await;
-            Arc::clone(
-                locks
-                    .entry(profile_id.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
-        };
+        let init_lock = self.profile_lock(&profile_id).await;
         let _init_guard = init_lock.lock().await;
 
         {
@@ -953,9 +1401,15 @@ impl BrowserManager {
                         authorizer: None,
                     })
                     .await;
+                *existing.last_caller.lock().await = caller.clone();
                 return Ok(Arc::clone(existing));
             }
         }
+
+        let has_suspended_for_profile = {
+            let susp = self.suspended_tabs.lock().await;
+            susp.values().any(|t| t.profile_id == profile_id)
+        };
 
         let runtimes_dir = self.browsers_root.join("runtimes");
         let runtime = BrowserRuntime::discover(Some(&runtimes_dir))?;
@@ -977,7 +1431,13 @@ impl BrowserManager {
                 let _ = fs::remove_dir_all(&active_dir);
             }
         }
-        for dir in [&active_dir, &user_data_dir, &tmp_dir, &uploads_dir, &downloads_dir] {
+        for dir in [
+            &active_dir,
+            &user_data_dir,
+            &tmp_dir,
+            &uploads_dir,
+            &downloads_dir,
+        ] {
             create_private_dir_tree(&self.browsers_root, dir)?;
         }
         // Write hardened managed Chromium policy JSON (read-only bound on Linux into
@@ -986,8 +1446,9 @@ impl BrowserManager {
             .map_err(|e| BrowserError::Sandbox(format!("policy JSON encode failed: {e}")))?;
         fs::write(active_dir.join("policies.json"), policy_bytes)?;
 
-        // Unseal persistent profile state into active_dir/user-data (skipped for Ephemeral).
-        if cfg.profile_scope != BrowserProfileScope::Ephemeral {
+        // Unseal saved profile state into active_dir/user-data (for persistent profiles, or when
+        // resuming a suspended ephemeral session).
+        if cfg.profile_scope != BrowserProfileScope::Ephemeral || has_suspended_for_profile {
             let env = self.envelope.clone();
             let pid = profile_id.clone();
             let pdir = profile_dir.clone();
@@ -1071,6 +1532,7 @@ impl BrowserManager {
             downloads_dir,
             cdp,
             proxy,
+            last_caller: Mutex::new(caller.clone()),
         });
 
         let mut guard = self.profiles.lock().await;
@@ -1078,13 +1540,14 @@ impl BrowserManager {
         Ok(running)
     }
 
-    /// Opens a new tab owned by `caller.session_id` and optionally navigates to `url`.
-    pub async fn open_tab(&self, caller: &BrowserCaller, url: Option<&str>) -> Result<TabSummary> {
-        let target_url = match url {
-            Some(u) if !u.trim().is_empty() => Some(validate_navigation_url(u)?.to_string()),
-            _ => None,
-        };
-        let profile = self.ensure_profile(caller).await?;
+    /// Creates a new Chromium target on `profile`, enables CDP domains, sets the standard
+    /// desktop viewport, activates the target so Chromium composites it live, and optionally
+    /// navigates to `target_url`.
+    async fn create_and_attach_tab(
+        &self,
+        profile: &Arc<RunningProfile>,
+        target_url: Option<&str>,
+    ) -> Result<(String, String, String)> {
         let created = profile
             .cdp
             .send("Target.createTarget", json!({ "url": "about:blank" }), None)
@@ -1144,15 +1607,113 @@ impl BrowserManager {
                 Some(&cdp_session_id),
             )
             .await;
+        // Foreground the target so Chromium's compositor actively renders screencast frames.
+        let _ = profile
+            .cdp
+            .send(
+                "Target.activateTarget",
+                json!({ "targetId": target_id }),
+                None,
+            )
+            .await;
 
         let mut final_url = "about:blank".to_owned();
         if let Some(u) = target_url {
-            let _ = profile
-                .cdp
-                .send("Page.navigate", json!({ "url": u }), Some(&cdp_session_id))
-                .await?;
-            final_url = u;
+            if !u.is_empty() && u != "about:blank" {
+                let _ = profile
+                    .cdp
+                    .send("Page.navigate", json!({ "url": u }), Some(&cdp_session_id))
+                    .await?;
+                final_url = u.to_owned();
+            }
         }
+        Ok((target_id, cdp_session_id, final_url))
+    }
+
+    /// Wakes a suspended tab by relaunching its profile (unsealing saved cookies/storage),
+    /// recreating the tab under its original `tab_id`, and starting a fresh live screencast.
+    async fn wake_suspended_tab(
+        &self,
+        tab_id: &str,
+        caller_override: Option<&BrowserCaller>,
+        skip_initial_navigate: bool,
+    ) -> Result<(Arc<RunningProfile>, String)> {
+        let suspended = self
+            .suspended_tabs
+            .lock()
+            .await
+            .get(tab_id)
+            .cloned()
+            .ok_or_else(|| BrowserError::TargetNotFound(tab_id.to_owned()))?;
+
+        let effective_caller = caller_override.unwrap_or(&suspended.caller);
+        let profile = self.ensure_profile(effective_caller).await?;
+
+        let restore_url = if skip_initial_navigate
+            || suspended.url.is_empty()
+            || suspended.url == "about:blank"
+        {
+            None
+        } else {
+            validate_navigation_url(&suspended.url)
+                .ok()
+                .map(|u| u.to_string())
+        };
+        let (target_id, cdp_session_id, final_url) = self
+            .create_and_attach_tab(&profile, restore_url.as_deref())
+            .await?;
+        if restore_url.is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+
+        let activity_order = self
+            .next_tab_order
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let live_meta = Arc::new(Mutex::new(TabLiveMeta {
+            url: final_url,
+            title: suspended.title.clone(),
+            control: "bot".to_owned(),
+            latest_frame: None,
+            active_takeover: None,
+            refresh_notify: Arc::new(tokio::sync::Notify::new()),
+        }));
+        let managed = ManagedTab {
+            tab_id: suspended.tab_id.clone(),
+            profile_id: profile.profile_id.clone(),
+            target_id,
+            cdp_session_id: cdp_session_id.clone(),
+            owner_session_id: suspended.owner_session_id,
+            bot_id: suspended.bot_id,
+            project_id: suspended.project_id,
+            created_order: suspended.created_order,
+            last_activity_order: activity_order,
+            control: TabControlOwner::Bot,
+            live_meta: Arc::clone(&live_meta),
+            live_screencast_task: None,
+            refs: HashMap::new(),
+            tainted_password_nodes: BTreeSet::new(),
+        };
+        self.suspended_tabs.lock().await.remove(tab_id);
+        self.tabs.lock().await.insert(tab_id.to_owned(), managed);
+
+        self.start_tab_live_screencast(&profile, tab_id, &cdp_session_id, &live_meta)
+            .await;
+        self.emit_live_state().await;
+        live_meta.lock().await.refresh_notify.notify_one();
+
+        Ok((profile, cdp_session_id))
+    }
+
+    /// Opens a new tab owned by `caller.session_id` and optionally navigates to `url`.
+    pub async fn open_tab(&self, caller: &BrowserCaller, url: Option<&str>) -> Result<TabSummary> {
+        let target_url = match url {
+            Some(u) if !u.trim().is_empty() => Some(validate_navigation_url(u)?.to_string()),
+            _ => None,
+        };
+        let profile = self.ensure_profile(caller).await?;
+        let (target_id, cdp_session_id, final_url) = self
+            .create_and_attach_tab(&profile, target_url.as_deref())
+            .await?;
 
         let tab_id = format!("tab_{}", ulid::Ulid::new().to_string().to_lowercase());
         let created_order = self
@@ -1175,6 +1736,7 @@ impl BrowserManager {
             bot_id: caller.bot_id.clone(),
             project_id: caller.project_id.clone(),
             created_order,
+            last_activity_order: created_order,
             control: TabControlOwner::Bot,
             live_meta: Arc::clone(&live_meta),
             live_screencast_task: None,
@@ -1197,7 +1759,7 @@ impl BrowserManager {
         })
     }
 
-    /// Lists all active tabs owned by `caller.session_id`.
+    /// Lists all active and suspended tabs owned by `caller.session_id`.
     /// Tabs currently handed over to the user have their live URL and title redacted so Bots
     /// cannot shoulder-surf OAuth/SSO callback tokens or magic links.
     pub async fn list_tabs(&self, caller: &BrowserCaller) -> Result<Vec<TabSummary>> {
@@ -1216,7 +1778,15 @@ impl BrowserManager {
                 })
                 .collect()
         };
-        let mut out = Vec::with_capacity(owned.len());
+        let suspended: Vec<SuspendedTab> = {
+            let guard = self.suspended_tabs.lock().await;
+            guard
+                .values()
+                .filter(|t| t.owner_session_id == caller.session_id)
+                .cloned()
+                .collect()
+        };
+        let mut out = Vec::with_capacity(owned.len() + suspended.len());
         for (tab_id, profile_id, cdp_sid, waiting) in owned {
             let (url, title) = if waiting {
                 (
@@ -1238,13 +1808,27 @@ impl BrowserManager {
                 waiting_for_user: waiting,
             });
         }
+        for s in suspended {
+            out.push(TabSummary {
+                tab_id: s.tab_id,
+                profile_id: s.profile_id,
+                url: s.url,
+                title: s.title,
+                waiting_for_user: false,
+            });
+        }
         Ok(out)
     }
 
     /// Navigates an owned tab to `url` (validated scheme; blocked during user takeover).
-    pub async fn navigate(&self, caller: &BrowserCaller, tab_id: &str, url: &str) -> Result<String> {
+    pub async fn navigate(
+        &self,
+        caller: &BrowserCaller,
+        tab_id: &str,
+        url: &str,
+    ) -> Result<String> {
         let valid = validate_navigation_url(url)?.to_string();
-        let (profile, cdp_sid) = self.require_bot_tab(caller, tab_id).await?;
+        let (profile, cdp_sid) = self.require_bot_tab_opts(caller, tab_id, true).await?;
         {
             let mut guard = self.tabs.lock().await;
             if let Some(tab) = guard.get_mut(tab_id) {
@@ -1288,7 +1872,11 @@ impl BrowserManager {
         let (url, title) = committed_url_and_title(&profile.cdp, &cdp_sid).await?;
         let ax = profile
             .cdp
-            .send("Accessibility.getFullAXTree", json!({ "max_depth": 12 }), Some(&cdp_sid))
+            .send(
+                "Accessibility.getFullAXTree",
+                json!({ "max_depth": 12 }),
+                Some(&cdp_sid),
+            )
             .await?;
 
         let mut nodes = Vec::new();
@@ -1296,7 +1884,11 @@ impl BrowserManager {
         if let Some(arr) = ax.get("nodes").and_then(Value::as_array) {
             let mut idx = 1usize;
             for node in arr {
-                if node.get("ignored").and_then(Value::as_bool).unwrap_or(false) {
+                if node
+                    .get("ignored")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
                     continue;
                 }
                 let Some(backend_id) = node.get("backendDOMNodeId").and_then(Value::as_i64) else {
@@ -1308,7 +1900,8 @@ impl BrowserManager {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                if role.is_empty() || matches!(role.as_str(), "none" | "generic" | "InlineTextBox") {
+                if role.is_empty() || matches!(role.as_str(), "none" | "generic" | "InlineTextBox")
+                {
                     continue;
                 }
                 let name = node
@@ -1481,8 +2074,37 @@ impl BrowserManager {
         Ok(())
     }
 
-    /// Closes a Bot-owned tab (blocked while the tab or its profile is in user takeover).
+    /// Closes a Bot-owned tab (running or suspended; blocked while the tab or its profile is in
+    /// user takeover). If that was the last tab on its profile, shuts down the idle profile too.
     pub async fn close_tab(&self, caller: &BrowserCaller, tab_id: &str) -> Result<()> {
+        // Check suspended tabs first so closing a suspended tab does not relaunch Chromium.
+        let suspended_removed = {
+            let mut susp = self.suspended_tabs.lock().await;
+            if let Some(s) = susp.get(tab_id) {
+                if s.owner_session_id != caller.session_id {
+                    return Err(BrowserError::TargetNotFound(tab_id.to_owned()));
+                }
+                susp.remove(tab_id)
+            } else {
+                None
+            }
+        };
+        if let Some(s) = suspended_removed {
+            let still_used = {
+                let tabs = self.tabs.lock().await;
+                let susp = self.suspended_tabs.lock().await;
+                tabs.values().any(|t| t.profile_id == s.profile_id)
+                    || susp.values().any(|t| t.profile_id == s.profile_id)
+            };
+            if !still_used && s.scope == BrowserProfileScope::Ephemeral {
+                let pdir = self.browsers_root.join("profiles").join(&s.profile_id);
+                let _ = self.envelope.delete_profile_state(&s.profile_id, &pdir);
+                let _ = fs::remove_dir_all(&pdir);
+            }
+            self.emit_live_state().await;
+            return Ok(());
+        }
+
         let tab = {
             let mut guard = self.tabs.lock().await;
             let Some(t) = guard.get(tab_id) else {
@@ -1510,10 +2132,11 @@ impl BrowserManager {
             guard.remove(tab_id)
         };
         if let Some(tab) = tab {
+            let pid = tab.profile_id.clone();
             if let Some(task) = tab.live_screencast_task {
                 task.abort();
             }
-            if let Ok(profile) = self.get_running_profile(&tab.profile_id).await {
+            if let Ok(profile) = self.get_running_profile(&pid).await {
                 let _ = profile
                     .cdp
                     .send("Page.stopScreencast", json!({}), Some(&tab.cdp_session_id))
@@ -1521,10 +2144,24 @@ impl BrowserManager {
                 let _ = fs::remove_dir_all(profile.uploads_dir.join(&tab.tab_id));
                 let _ = profile
                     .cdp
-                    .send("Target.closeTarget", json!({ "targetId": tab.target_id }), None)
+                    .send(
+                        "Target.closeTarget",
+                        json!({ "targetId": tab.target_id }),
+                        None,
+                    )
                     .await;
             }
-            self.emit_live_state().await;
+            let still_used = {
+                let tabs = self.tabs.lock().await;
+                let susp = self.suspended_tabs.lock().await;
+                tabs.values().any(|t| t.profile_id == pid)
+                    || susp.values().any(|t| t.profile_id == pid)
+            };
+            if !still_used {
+                let _ = self.shutdown_profile(&pid).await;
+            } else {
+                self.emit_live_state().await;
+            }
         }
         Ok(())
     }
@@ -1581,7 +2218,11 @@ impl BrowserManager {
     }
 
     /// Lists downloaded regular non-symlink filenames inside `exchange/downloads/`.
-    pub async fn list_downloads(&self, caller: &BrowserCaller, tab_id: &str) -> Result<Vec<String>> {
+    pub async fn list_downloads(
+        &self,
+        caller: &BrowserCaller,
+        tab_id: &str,
+    ) -> Result<Vec<String>> {
         let (profile, _) = self.require_bot_tab(caller, tab_id).await?;
         let mut files = Vec::new();
         if let Ok(entries) = fs::read_dir(&profile.downloads_dir) {
@@ -1615,7 +2256,9 @@ impl BrowserManager {
             || download_name == "."
             || download_name == ".."
         {
-            return Err(BrowserError::PolicyDenied("invalid download name".to_owned()));
+            return Err(BrowserError::PolicyDenied(
+                "invalid download name".to_owned(),
+            ));
         }
         let (profile, _) = self.require_bot_tab(caller, tab_id).await?;
         let src = profile.downloads_dir.join(download_name);
@@ -1641,7 +2284,9 @@ impl BrowserManager {
             for comp in parent.components() {
                 cur.push(comp);
                 if let Ok(m) = fs::symlink_metadata(&cur) {
-                    if m.file_type().is_symlink() && !matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+                    if m.file_type().is_symlink()
+                        && !matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc"))
+                    {
                         return Err(BrowserError::PolicyDenied(format!(
                             "refusing download destination containing symlink `{}`",
                             cur.display()
@@ -1852,7 +2497,8 @@ impl BrowserManager {
             }
         }
         if let (Some(bid), Some(code)) = (totp_node, totp_code.as_ref()) {
-            inject_input_value_atomically(&profile.cdp, &cdp_sid, bid, code.as_str(), false).await?;
+            inject_input_value_atomically(&profile.cdp, &cdp_sid, bid, code.as_str(), false)
+                .await?;
         }
         if submit {
             if let Some(bid) = totp_node.or(password_node).or(username_node) {
@@ -2094,8 +2740,9 @@ impl BrowserManager {
                 Some(&cdp_sid),
             )
             .await?;
-        let cookies_json = serde_json::to_string(&cookies.get("cookies").cloned().unwrap_or(json!([])))
-            .map_err(|e| BrowserError::Cdp(format!("cookie encode failed: {e}")))?;
+        let cookies_json =
+            serde_json::to_string(&cookies.get("cookies").cloned().unwrap_or(json!([])))
+                .map_err(|e| BrowserError::Cdp(format!("cookie encode failed: {e}")))?;
 
         let mut meta = self
             .providers
@@ -2250,7 +2897,10 @@ impl BrowserManager {
                         "tab `{tab_id}` is not locked for takeover `{request_id}`"
                     )));
                 }
-                (Arc::clone(&tab.live_meta), tab.live_screencast_task.is_none())
+                (
+                    Arc::clone(&tab.live_meta),
+                    tab.live_screencast_task.is_none(),
+                )
             };
 
             let (profile, cdp_sid) = self.tab_profile_and_cdp(&tab_id).await?;
@@ -2467,9 +3117,13 @@ impl BrowserManager {
         Ok(resolution)
     }
 
-    /// Gracefully shuts down one running browser profile, cancelling any active takeovers on it,
-    /// re-sealing its encrypted envelope at rest, and wiping `active/<profile_id>`.
+    /// Gracefully shuts down one running or suspended browser profile, cancelling any active
+    /// takeovers on it, re-sealing persistent profiles (or wiping ephemeral profiles), and
+    /// removing `active/<profile_id>` plus any saved suspended tabs.
     pub async fn shutdown_profile(&self, profile_id: &str) -> Result<()> {
+        let lock = self.profile_lock(profile_id).await;
+        let _guard = lock.lock().await;
+
         // Cancel and abort any active takeovers belonging to this profile.
         let orphan_takeovers: Vec<ActiveTakeover> = {
             let mut guard = self.takeovers.lock().await;
@@ -2519,7 +3173,29 @@ impl BrowserManager {
                 task.abort();
             }
         }
+        let removed_suspended: Vec<SuspendedTab> = {
+            let mut susp = self.suspended_tabs.lock().await;
+            let ids: Vec<String> = susp
+                .iter()
+                .filter(|(_, tab)| tab.profile_id == profile_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            ids.into_iter().filter_map(|id| susp.remove(&id)).collect()
+        };
+        let is_ephemeral = running
+            .as_ref()
+            .is_some_and(|r| r.scope == BrowserProfileScope::Ephemeral)
+            || removed_suspended
+                .iter()
+                .any(|s| s.scope == BrowserProfileScope::Ephemeral)
+            || profile_id.starts_with("prof_ephem_");
+
         let Some(running) = running else {
+            if is_ephemeral {
+                let pdir = self.browsers_root.join("profiles").join(profile_id);
+                let _ = self.envelope.delete_profile_state(profile_id, &pdir);
+                let _ = fs::remove_dir_all(&pdir);
+            }
             self.emit_live_state().await;
             return Ok(());
         };
@@ -2533,15 +3209,23 @@ impl BrowserManager {
             tokio::task::spawn_blocking(move || env.seal_from(&pid, &udir, &pdir))
                 .await
                 .map_err(|e| BrowserError::Envelope(format!("seal join error: {e}")))??;
+        } else {
+            let _ = self
+                .envelope
+                .delete_profile_state(&running.profile_id, &running.profile_dir);
+            let _ = fs::remove_dir_all(&running.profile_dir);
         }
         let _ = fs::remove_dir_all(&running.active_dir);
         self.emit_live_state().await;
         Ok(())
     }
 
-    /// Shuts down and seals every running browser profile (called on daemon exit).
+    /// Shuts down and seals every running or suspended browser profile (called on daemon exit).
     pub async fn shutdown_all(&self) {
-        let ids: Vec<String> = self.profiles.lock().await.keys().cloned().collect();
+        let mut ids: BTreeSet<String> = self.profiles.lock().await.keys().cloned().collect();
+        for tab in self.suspended_tabs.lock().await.values() {
+            ids.insert(tab.profile_id.clone());
+        }
         for id in ids {
             let _ = self.shutdown_profile(&id).await;
         }
@@ -2570,7 +3254,9 @@ impl BrowserManager {
             .await
             .get(profile_id)
             .cloned()
-            .ok_or_else(|| BrowserError::TargetNotFound(format!("profile `{profile_id}` not active")))
+            .ok_or_else(|| {
+                BrowserError::TargetNotFound(format!("profile `{profile_id}` not active"))
+            })
     }
 
     async fn tab_profile_and_cdp(&self, tab_id: &str) -> Result<(Arc<RunningProfile>, String)> {
@@ -2590,6 +3276,15 @@ impl BrowserManager {
         caller: &BrowserCaller,
         tab_id: &str,
     ) -> Result<(Arc<RunningProfile>, String)> {
+        self.require_bot_tab_opts(caller, tab_id, false).await
+    }
+
+    async fn require_bot_tab_opts(
+        &self,
+        caller: &BrowserCaller,
+        tab_id: &str,
+        skip_initial_navigate: bool,
+    ) -> Result<(Arc<RunningProfile>, String)> {
         let cfg = self
             .db
             .browser()
@@ -2600,36 +3295,80 @@ impl BrowserManager {
                 "sandboxed browser is disabled in Settings for this Bot/Project".to_owned(),
             ));
         }
-        let (profile_id, cdp_sid) = {
-            let guard = self.tabs.lock().await;
-            let tab = guard
-                .get(tab_id)
-                .ok_or_else(|| BrowserError::TargetNotFound(tab_id.to_owned()))?;
-            if tab.owner_session_id != caller.session_id {
-                return Err(BrowserError::TargetNotFound(tab_id.to_owned()));
+
+        // Fast path: tab is already running in Chromium.
+        let running_hit = {
+            let mut guard = self.tabs.lock().await;
+            if let Some(tab) = guard.get(tab_id) {
+                if tab.owner_session_id != caller.session_id {
+                    return Err(BrowserError::TargetNotFound(tab_id.to_owned()));
+                }
+                if let TabControlOwner::User { request_id } = &tab.control {
+                    return Err(BrowserError::PausedForUserTakeover {
+                        request_id: request_id.clone(),
+                    });
+                }
+                let pid = tab.profile_id.clone();
+                // Profile-wide anti-shoulder-surfing lock: block sibling tabs on the same profile
+                // while any tab is handed over to the user.
+                if let Some(req_id) = guard.values().find_map(|other| {
+                    (other.profile_id == pid)
+                        .then(|| match &other.control {
+                            TabControlOwner::User { request_id } => Some(request_id.clone()),
+                            TabControlOwner::Bot => None,
+                        })
+                        .flatten()
+                }) {
+                    return Err(BrowserError::PausedForUserTakeover { request_id: req_id });
+                }
+                let cur_order = tab.last_activity_order;
+                let was_active = guard
+                    .values()
+                    .all(|other| other.tab_id == tab_id || other.last_activity_order <= cur_order);
+                let cdp_sid = tab.cdp_session_id.clone();
+                let target_id = tab.target_id.clone();
+                let next_order = self
+                    .next_tab_order
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(tab_mut) = guard.get_mut(tab_id) {
+                    tab_mut.last_activity_order = next_order;
+                }
+                Some((pid, cdp_sid, target_id, was_active))
+            } else {
+                None
             }
-            if let TabControlOwner::User { request_id } = &tab.control {
-                return Err(BrowserError::PausedForUserTakeover {
-                    request_id: request_id.clone(),
-                });
-            }
-            let pid = tab.profile_id.clone();
-            // Profile-wide anti-shoulder-surfing lock: block sibling tabs on the same profile
-            // while any tab is handed over to the user.
-            if let Some(req_id) = guard.values().find_map(|other| {
-                (other.profile_id == pid)
-                    .then(|| match &other.control {
-                        TabControlOwner::User { request_id } => Some(request_id.clone()),
-                        TabControlOwner::Bot => None,
-                    })
-                    .flatten()
-            }) {
-                return Err(BrowserError::PausedForUserTakeover { request_id: req_id });
-            }
-            (pid, tab.cdp_session_id.clone())
         };
-        let profile = self.get_running_profile(&profile_id).await?;
-        Ok((profile, cdp_sid))
+
+        if let Some((profile_id, cdp_sid, target_id, was_active)) = running_hit {
+            let profile = self.get_running_profile(&profile_id).await?;
+            if !was_active {
+                let _ = profile
+                    .cdp
+                    .send(
+                        "Target.activateTarget",
+                        json!({ "targetId": target_id }),
+                        None,
+                    )
+                    .await;
+                self.emit_live_state().await;
+            }
+            return Ok((profile, cdp_sid));
+        }
+
+        // Otherwise check if the tab was suspended when the previous turn ended and wake it.
+        let suspended_profile_id = {
+            let susp = self.suspended_tabs.lock().await;
+            match susp.get(tab_id) {
+                Some(s) if s.owner_session_id == caller.session_id => Some(s.profile_id.clone()),
+                _ => None,
+            }
+        };
+        let Some(profile_id) = suspended_profile_id else {
+            return Err(BrowserError::TargetNotFound(tab_id.to_owned()));
+        };
+        self.require_profile_not_in_takeover(&profile_id).await?;
+        self.wake_suspended_tab(tab_id, Some(caller), skip_initial_navigate)
+            .await
     }
 
     async fn resolve_ref(&self, tab_id: &str, ref_id: &str) -> Result<i64> {
@@ -2681,7 +3420,10 @@ fn policy_allows_caller(
 fn find_frame_url_in_tree(frame_tree: &Value, target_frame_id: &str) -> Option<String> {
     if let Some(frame) = frame_tree.get("frame") {
         if frame.get("id").and_then(Value::as_str) == Some(target_frame_id) {
-            return frame.get("url").and_then(Value::as_str).map(ToOwned::to_owned);
+            return frame
+                .get("url")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
         }
     }
     if let Some(children) = frame_tree.get("childFrames").and_then(Value::as_array) {
@@ -2705,7 +3447,9 @@ async fn verify_target_nodes_and_origin(
     password_node: Option<i64>,
     totp_node: Option<i64>,
 ) -> Result<()> {
-    let tree = cdp.send("Page.getFrameTree", json!({}), Some(cdp_sid)).await?;
+    let tree = cdp
+        .send("Page.getFrameTree", json!({}), Some(cdp_sid))
+        .await?;
     let root_ft = tree
         .get("frameTree")
         .ok_or_else(|| BrowserError::Cdp("Page.getFrameTree missing frameTree".to_owned()))?;
@@ -2864,7 +3608,9 @@ async fn inject_input_value_atomically(
 }
 
 async fn committed_url_and_title(cdp: &CdpPipeClient, cdp_sid: &str) -> Result<(String, String)> {
-    let tree = cdp.send("Page.getFrameTree", json!({}), Some(cdp_sid)).await?;
+    let tree = cdp
+        .send("Page.getFrameTree", json!({}), Some(cdp_sid))
+        .await?;
     let frame = tree.get("frameTree").and_then(|ft| ft.get("frame"));
     let url = frame
         .and_then(|f| f.get("url"))
@@ -2894,13 +3640,13 @@ fn is_ax_password_node(node: &Value, role: &str) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|props| {
             props.iter().any(|p| {
-                p.get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|n| n.eq_ignore_ascii_case("protected") || n.eq_ignore_ascii_case("password"))
-                    && p.get("value")
-                        .and_then(|v| v.get("value"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
+                p.get("name").and_then(Value::as_str).is_some_and(|n| {
+                    n.eq_ignore_ascii_case("protected") || n.eq_ignore_ascii_case("password")
+                }) && p
+                    .get("value")
+                    .and_then(|v| v.get("value"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
             })
         })
 }
@@ -3003,7 +3749,10 @@ async fn navigate_history(cdp: &CdpPipeClient, cdp_sid: &str, delta: i64) -> Res
     let hist = cdp
         .send("Page.getNavigationHistory", json!({}), Some(cdp_sid))
         .await?;
-    let cur = hist.get("currentIndex").and_then(Value::as_i64).unwrap_or(0);
+    let cur = hist
+        .get("currentIndex")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     let target_idx = cur + delta;
     if target_idx < 0 {
         return Ok(());
@@ -3059,7 +3808,12 @@ async fn dispatch_cdp_input(
                 )
                 .await?;
         }
-        TakeoverInput::Wheel { x, y, delta_x, delta_y } => {
+        TakeoverInput::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => {
             let _ = cdp
                 .send(
                     "Input.dispatchMouseEvent",
@@ -3068,7 +3822,12 @@ async fn dispatch_cdp_input(
                 )
                 .await?;
         }
-        TakeoverInput::KeyDown { key, code, text, modifiers } => {
+        TakeoverInput::KeyDown {
+            key,
+            code,
+            text,
+            modifiers,
+        } => {
             let effective_text = text.or_else(|| (key == "Enter").then(|| "\r".to_owned()));
             let mut params = json!({
                 "type": "keyDown",
@@ -3088,7 +3847,11 @@ async fn dispatch_cdp_input(
                 .send("Input.dispatchKeyEvent", params, Some(cdp_sid))
                 .await?;
         }
-        TakeoverInput::KeyUp { key, code, modifiers } => {
+        TakeoverInput::KeyUp {
+            key,
+            code,
+            modifiers,
+        } => {
             let mut params = json!({
                 "type": "keyUp",
                 "key": key,
@@ -3117,9 +3880,7 @@ async fn dispatch_cdp_input(
         TakeoverInput::Back => navigate_history(cdp, cdp_sid, -1).await?,
         TakeoverInput::Forward => navigate_history(cdp, cdp_sid, 1).await?,
         TakeoverInput::Reload => {
-            let _ = cdp
-                .send("Page.reload", json!({}), Some(cdp_sid))
-                .await?;
+            let _ = cdp.send("Page.reload", json!({}), Some(cdp_sid)).await?;
         }
     }
     Ok(())
@@ -3143,7 +3904,10 @@ async fn capture_live_frame(
         .get("data")
         .and_then(Value::as_str)
         .ok_or_else(|| BrowserError::Cdp("Page.captureScreenshot missing data".to_owned()))?;
-    let (width, height) = match cdp.send("Page.getLayoutMetrics", json!({}), Some(cdp_sid)).await {
+    let (width, height) = match cdp
+        .send("Page.getLayoutMetrics", json!({}), Some(cdp_sid))
+        .await
+    {
         Ok(metrics) => {
             let vp = metrics
                 .get("cssLayoutViewport")
@@ -3194,7 +3958,10 @@ async fn capture_takeover_frame(
         .get("data")
         .and_then(Value::as_str)
         .ok_or_else(|| BrowserError::Cdp("Page.captureScreenshot missing data".to_owned()))?;
-    let (width, height) = match cdp.send("Page.getLayoutMetrics", json!({}), Some(cdp_sid)).await {
+    let (width, height) = match cdp
+        .send("Page.getLayoutMetrics", json!({}), Some(cdp_sid))
+        .await
+    {
         Ok(metrics) => {
             let vp = metrics
                 .get("cssLayoutViewport")

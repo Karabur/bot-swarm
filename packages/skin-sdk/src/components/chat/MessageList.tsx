@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import type { ChatMessage, SessionId } from "../../types.js";
+import type { ChatMessage, ProjectId, SessionId } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import type { WorkingStatus } from "./chat-status.js";
 import type { ChatMode, Conversation, FocusMessage } from "./conversation.js";
@@ -10,6 +10,7 @@ import type { FollowLatest } from "./useFollowLatest.js";
 
 export interface MessageListProps {
   mode: ChatMode;
+  projectId?: ProjectId;
   conversation: Conversation;
   working: WorkingStatus;
   scroll: FollowLatest;
@@ -56,6 +57,7 @@ export function MessageList(props: MessageListProps): ReactNode {
                 key={message.msg_id}
                 message={message}
                 mode={props.mode}
+                projectId={props.projectId}
                 found={message.msg_id === focus?.msgId}
                 delivery={how === "queue" && !working.botWorking ? undefined : how}
                 sessionId={conversation.sessionId}
