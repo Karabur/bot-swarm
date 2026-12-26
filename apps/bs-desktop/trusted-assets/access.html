@@ -972,7 +972,7 @@
           return;
         }
         save.disabled = true;
-        await runToken(row, "Token stored. Bots use it from their next turn.",
+        await runToken(row, "Token stored. Each Bot uses it from its next turn.",
           () => invoke("github_token_set", { scope: row.scope, token }));
       });
 

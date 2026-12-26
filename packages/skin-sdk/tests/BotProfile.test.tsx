@@ -66,7 +66,7 @@ describe("<BotProfile>", () => {
   it("reads like a page about a person, in plain words", async () => {
     const page = await renderProfile();
     const text = page.container.textContent ?? "";
-    for (const part of ["Who they are", "How they work", "Projects", "What they remember", "What they may do"]) {
+    for (const part of ["Character", "Working rules", "Projects", "Memory", "Permissions"]) {
       expect(text).toContain(part);
     }
     expect(text).toContain("Every weekday at 9:00");
@@ -77,8 +77,8 @@ describe("<BotProfile>", () => {
 
   it("changes a text in place, keeps the rest of the workspace, and keeps a text that is not saved", async () => {
     const page = await renderProfile();
-    page.click('[aria-label="Edit: Who they are"]');
-    const area = () => need<HTMLTextAreaElement>(page.container, 'textarea[aria-label="Who they are"]');
+    page.click('[aria-label="Edit: Character"]');
+    const area = () => need<HTMLTextAreaElement>(page.container, 'textarea[aria-label="Character"]');
     expect(area().value).toBe("Kind and short.");
     fireEvent.change(area(), { target: { value: "Kind, short and exact." } });
 

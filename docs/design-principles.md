@@ -155,14 +155,17 @@ button. Settings no longer opens by itself, so the UX rules need no exception.
 | --- | --- |
 | acting, running cli, waiting input, idle | Working: running tests · Needs you · Free |
 | Session, New chat | Topic, New topic |
-| Steer / Queue | Tell them now / Tell them after this |
+| Steer / Queue | Send now / Queue message |
 | Chat without a Project | General |
 | `#workspace`, group channel | Everyone |
 | Attach a Bot to a Project | Add to the Project |
-| Capabilities, `allowed_secrets`, SSH hosts | What they may do |
-| `SOUL.md`, `AGENTS.md` | Who they are, How they work |
+| Capabilities, `allowed_secrets`, SSH hosts | Permissions |
+| `SOUL.md`, `AGENTS.md` | Character, Working rules |
 | Schedules, triggers | Routines: "Every Monday at 9:00" |
 | Worktree, Merge, Discard | Changes, Keep changes, Throw away |
+
+**No "they" for a Bot.** The app calls a Bot by its name, or "it", or leaves the word out: "Queue message",
+not "Tell them after this"; "Developer asks you when it needs more". Never "they", "them", "he" or "she".
 
 Ids, branches, file names and tool names show only under **Details**. A button says what happens
 ("Keep changes"), not how it is done ("Merge worktree").
@@ -179,8 +182,8 @@ Ids, branches, file names and tool names show only under **Details**. A button s
   on what, and what was finished since the last visit. It shows signs, not content: a click goes to
   the conversation, and the user answers there. The box at the bottom writes to Crewmate, or to anyone
   with `@`.
-- **The Bot profile** opens from the face. It reads like a page about a person: what they do, the
-  Projects they are on, what they remember, what they may do, their routines. The user corrects a
+- **The Bot profile** opens from the face. It reads like a page about a person: role, character,
+  working rules, Projects, memory, permissions, routines. The user corrects a
   sentence directly, or tells the Bot: "Always write to me in short lists."
 - Tasks live in the conversation where the user asked, as one card that updates in place.
 - The left and right sides can be resized and closed (⌘B and ⌥⌘B). The app remembers this. In a narrow window the

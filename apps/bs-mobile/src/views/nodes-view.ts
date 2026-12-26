@@ -166,7 +166,7 @@ export function renderNodesView(
                   confirming
                     ? `
                       <div class="card card-warning" style="margin:10px 0 0" data-role="confirm-pause" data-node-id="${escapeHtml(node.id)}">
-                        <p style="margin:0 0 8px">Pause every Bot on <strong>${escapeHtml(node.name)}</strong>? They stop taking turns until you resume them.</p>
+                        <p style="margin:0 0 8px">Pause every Bot on <strong>${escapeHtml(node.name)}</strong>? No Bot takes a turn until you choose Resume Bots.</p>
                         <div class="row-between">
                           <button type="button" class="btn btn-sm" data-action="cancel-pause" data-node-id="${escapeHtml(node.id)}" ${pausePending ? "disabled" : ""}>Keep Running</button>
                           <button type="button" class="btn btn-danger btn-sm" data-action="confirm-pause" data-node-id="${escapeHtml(node.id)}" ${pausePending ? "disabled" : ""}>${pausePending ? "Pausing…" : "Pause All Bots"}</button>

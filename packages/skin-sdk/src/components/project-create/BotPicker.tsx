@@ -14,7 +14,7 @@ export function BotPicker({ bots, chosen, onToggle }: BotPickerProps): ReactNode
     <div className="bs-pc-field">
       <span className="bs-pc-label">Bots</span>
       {bots.length === 0 ? (
-        <p className="bs-pc-hint">No Bots yet. You can add them later.</p>
+        <p className="bs-pc-hint">No Bots yet. You can add one later.</p>
       ) : (
         <div className="bs-pc-bots">
           {bots.map((bot) => (

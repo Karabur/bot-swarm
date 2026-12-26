@@ -36,9 +36,8 @@ export interface BotProfileProps {
 }
 
 /**
- * A page about a person: their face, name and job, who they are and how they work, the Projects
- * they are on, what they remember, what they may do, and their routines. The user corrects each
- * part in place.
+ * A page about one Bot: face, name and role, character, working rules, Projects, memory,
+ * permissions and routines. The user corrects each part in place.
  */
 export function BotProfile(props: BotProfileProps): ReactNode {
   const world = useWorld();
@@ -82,17 +81,17 @@ function Profile({ bot, topics, onOpenDetails }: BotProfileProps & { bot: WorldB
       {data && (
         <>
           <TextPart
-            title="Who they are"
+            title="Character"
             draftKey={`profile:${bot.id}:soul`}
             text={data.soul_md}
-            empty="Nothing yet. Write what kind of person they are."
+            empty={`Nothing yet. Describe the character of ${bot.name}.`}
             onSave={(soul_md) => save({ soul_md })}
           />
           <TextPart
-            title="How they work"
+            title="Working rules"
             draftKey={`profile:${bot.id}:agents`}
             text={data.agents_md}
-            empty="Nothing yet. Write how you want them to work."
+            empty={`Nothing yet. Write how ${bot.name} should work.`}
             onSave={(agents_md) => save({ agents_md })}
           />
         </>
@@ -231,8 +230,8 @@ function ProfileHead({
           <input
             className="bs-input"
             data-field="bot-role"
-            aria-label="What they do"
-            placeholder="What they do"
+            aria-label="Role"
+            placeholder="Role"
             value={edit.role}
             onChange={(ev) => setEdit({ ...edit, role: ev.target.value })}
           />
@@ -374,7 +373,7 @@ function ProjectsPart({ bot }: { bot: WorldBot }): ReactNode {
         )
       }
     >
-      {on.length === 0 && <p className="bs-profile-empty">On no Project. You can still ask them anything.</p>}
+      {on.length === 0 && <p className="bs-profile-empty">On no Project. You can still ask {bot.name} anything.</p>}
       {on.map((project) => (
         <div key={project.id} className="bs-profile-item" data-on-project={project.id}>
           <ProjectMark projectId={project.id} />
@@ -453,8 +452,8 @@ function MemoryPart({
     setConfirming(null);
   };
   return (
-    <Part title="What they remember">
-      {entries.length === 0 && <p className="bs-profile-empty">Nothing yet. They write down what they learn.</p>}
+    <Part title="Memory">
+      {entries.length === 0 && <p className="bs-profile-empty">Nothing yet. {bot.name} writes down what it learns.</p>}
       {shown.map((entry) => {
         const { title, body } = memoryParts(entry);
         const sure = confirming === entry.file_name;
@@ -525,10 +524,10 @@ function GrantsPart({ bot, topics }: { bot: WorldBot; topics: Topic[] }): ReactN
   };
   const list = Array.isArray(grants.data) ? grants.data : [];
   return (
-    <Part title="What they may do">
+    <Part title="Permissions">
       {grants.error && <div className="bs-error">{grants.error}</div>}
       {grants.data !== undefined && list.length === 0 && (
-        <p className="bs-profile-empty">Nothing extra. They ask you when they need more.</p>
+        <p className="bs-profile-empty">Nothing extra. {bot.name} asks you when it needs more.</p>
       )}
       {list.map((grant) => (
         <div key={grant.id} className="bs-profile-item" data-grant={grant.id}>

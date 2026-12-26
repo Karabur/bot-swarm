@@ -114,8 +114,8 @@ export function Message(props: MessageProps): ReactNode {
         delivery && (
           <div className="bs-msg-delivery" data-delivery={delivery}>
             {delivery === "steer"
-              ? "Told at once"
-              : "They read it after the current reply"}
+              ? "Sent at once"
+              : "Queued after the current reply"}
           </div>
         )
       )}

@@ -180,7 +180,7 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
     if ((!body && attached.length === 0) || conversation.sending) return;
     const steer = steerable && delivery === "steer";
     if (attached.length > 0 && steer) {
-      draft.setImageError("Images cannot go into the current reply. Choose “Tell them after this”.");
+      draft.setImageError("Images cannot go into the current reply. Choose “Queue message”.");
       return;
     }
     draft.setText("");

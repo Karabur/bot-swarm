@@ -141,7 +141,7 @@
         <dt>Projects</dt>
         <dd>What you work on: a repository or folders, plus other context sources. You start with one Project, "Bot Swarm Workspace".</dd>
         <dt>Bots</dt>
-        <dd>Persistent agents with their own workspace (SOUL.md, AGENTS.md, memory, triggers). You start with "Main Coordinator" and "Code Reviewer".</dd>
+        <dd>Persistent agents, each with its own workspace (SOUL.md, AGENTS.md, memory, triggers). You start with "Main Coordinator" and "Code Reviewer".</dd>
         <dt>Sessions</dt>
         <dd>What a Bot runs: a chat with you, a task it works on in the background, or an automation started by a trigger. Bots also talk with each other in the Project's group chat.</dd>
         <dt>Harness</dt>
@@ -443,7 +443,7 @@
       list.appendChild(el("div", {
         className: "meta",
         text: current
-          ? `The starter Bots use "${current}". You can switch them:`
+          ? `The starter Bots use "${current}". You can choose another one:`
           : "No agent CLI was found, so the starter Bots were not created yet. Install one (for example Claude Code), sign in below, then pick it:",
       }));
       for (const h of onboarding.harnesses || []) {

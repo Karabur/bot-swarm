@@ -64,8 +64,8 @@ export interface ComposerProps {
 const MENTION_AT_END = /(^|\s)@([a-zA-Z0-9_-]*)$/;
 
 const DELIVERY_CHOICES: Array<{ value: ChatDelivery; label: string; title: string }> = [
-  { value: "queue", label: "Tell them after this", title: "They read it after the current reply" },
-  { value: "steer", label: "Tell them now", title: "They stop the current reply and read it" },
+  { value: "queue", label: "Queue message", title: "Sends the message after the current reply" },
+  { value: "steer", label: "Send now", title: "Stops the current reply and sends the message" },
 ];
 
 /** The name of a Bot after `@`. */
@@ -268,10 +268,10 @@ export function Composer(props: ComposerProps): ReactNode {
 
   let placeholder = props.placeholder ?? `Write to ${recipient}…`;
   if (mode === "group" && !props.placeholder) placeholder = `Write to ${recipient} (@ asks one Bot)…`;
-  else if (steering) placeholder = `Tell ${recipient} now: they stop the current reply and read it…`;
-  else if (steerable) placeholder = `Tell ${recipient} after this: they read it after the current reply…`;
+  else if (steering) placeholder = `Message ${recipient} now: this stops the current reply…`;
+  else if (steerable) placeholder = `Queue a message for ${recipient}…`;
 
-  const sendLabel = steering ? "Tell them now" : steerable ? "Tell them after this" : "Send message";
+  const sendLabel = steering ? "Send now" : steerable ? "Queue message" : "Send message";
 
   let hints: ReactNode = <span className="bs-muted bs-composer-hint">↵ send · ⌘↵ background task</span>;
   if (props.leading !== undefined) hints = props.leading;
