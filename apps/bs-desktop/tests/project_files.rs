@@ -54,7 +54,10 @@ async fn project_files_browses_multiple_mounts_reads_formats_and_tracks_recent()
     )?;
     std::fs::write(docs_dir.join("diagram.png"), TINY_PNG)?;
     std::fs::write(docs_dir.join("archive.bin"), [0x00, 0x01, 0x02, 0xff])?;
-    std::fs::write(code_dir.join("src/lib.rs"), "pub fn billing() -> u64 { 42 }\n")?;
+    std::fs::write(
+        code_dir.join("src/lib.rs"),
+        "pub fn billing() -> u64 { 42 }\n",
+    )?;
 
     project_save_manifest_impl(
         &state,
@@ -102,7 +105,12 @@ async fn project_files_browses_multiple_mounts_reads_formats_and_tracks_recent()
     let labels: Vec<&str> = mounts.mounts.iter().map(|m| m.label.as_str()).collect();
     assert_eq!(
         labels,
-        vec!["Product Docs", "billing-app", "Google Drive", "Shared Notes"]
+        vec![
+            "Product Docs",
+            "billing-app",
+            "Google Drive",
+            "Shared Notes"
+        ]
     );
     assert!(mounts.mounts[0].root_path.is_some());
     assert!(!mounts.mounts[0].remote);
@@ -111,9 +119,13 @@ async fn project_files_browses_multiple_mounts_reads_formats_and_tracks_recent()
     assert!(mounts.mounts[3].root_path.is_none());
 
     // 2. Listing a folder returns sorted directories first, then files, with real insert_paths.
-    let root_list =
-        project_files_list_impl(&state, "proj_alpha".to_owned(), "local_dir".to_owned(), None)
-            .await?;
+    let root_list = project_files_list_impl(
+        &state,
+        "proj_alpha".to_owned(),
+        "local_dir".to_owned(),
+        None,
+    )
+    .await?;
     assert!(root_list.items[0].is_dir);
     assert_eq!(root_list.items[0].name, "specs");
 
@@ -198,7 +210,10 @@ async fn project_files_browses_multiple_mounts_reads_formats_and_tracks_recent()
     .await?;
     assert_eq!(note.content_kind, FileContentKind::Markdown);
     assert!(note.writable);
-    assert_eq!(note.insert_path, "local://project_context/decisions/adr-01.md");
+    assert_eq!(
+        note.insert_path,
+        "local://project_context/decisions/adr-01.md"
+    );
 
     // 6. Recent files support both per-project and global queries.
     project_files_record_recent_impl(
@@ -222,6 +237,8 @@ async fn project_files_browses_multiple_mounts_reads_formats_and_tracks_recent()
 
     let global_recent = project_files_recent_impl(&state, None, Some(10)).await?;
     assert_eq!(global_recent.len(), 4);
-    assert!(global_recent.iter().any(|r| r.project_id == ProjectId::new("proj_beta")));
+    assert!(global_recent
+        .iter()
+        .any(|r| r.project_id == ProjectId::new("proj_beta")));
     Ok(())
 }

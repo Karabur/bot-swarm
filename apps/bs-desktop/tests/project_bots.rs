@@ -588,10 +588,7 @@ async fn project_delete_cleans_cloud_project_keeps_global_bots_and_local_mounts(
 
     // Deleting again returns NotFound.
     let again = project_delete_impl(&state, proj_a.to_string()).await;
-    assert!(
-        matches!(again, Err(DesktopError::NotFound(_))),
-        "{again:?}"
-    );
+    assert!(matches!(again, Err(DesktopError::NotFound(_))), "{again:?}");
     Ok(())
 }
 

@@ -130,7 +130,10 @@ fn build_scrubber(store: &dyn SecretStore) -> SecretScrubber {
                                 for (idx, inner) in
                                     payload.sensitive_values().into_iter().enumerate()
                                 {
-                                    entries.push((format!("{name}#inner{idx}"), Zeroizing::new(inner)));
+                                    entries.push((
+                                        format!("{name}#inner{idx}"),
+                                        Zeroizing::new(inner),
+                                    ));
                                 }
                             }
                         }

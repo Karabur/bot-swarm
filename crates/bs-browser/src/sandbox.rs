@@ -115,7 +115,13 @@ fn validate_paths_against_denies(input: &BrowserSandboxInput) -> Result<()> {
         .map(|p| canonicalize_best_effort(p))
         .collect();
 
-    for path in [&user_data_dir, &tmp_dir, &downloads_dir, &uploads_dir, &active_dir] {
+    for path in [
+        &user_data_dir,
+        &tmp_dir,
+        &downloads_dir,
+        &uploads_dir,
+        &active_dir,
+    ] {
         if let Some(d) = denied_canon.iter().find(|d| paths_overlap(path, d)) {
             return Err(BrowserError::Sandbox(format!(
                 "browser sandbox path `{}` overlaps denied path `{}`",
@@ -265,7 +271,10 @@ pub fn generate_browser_seatbelt_profile(input: &BrowserSandboxInput) -> Result<
         "/private/var/db/timezone",
         "/private/etc",
     ] {
-        lines.push(format!("(allow file-read* (subpath \"{}\"))", escape_sbpl(sys)?));
+        lines.push(format!(
+            "(allow file-read* (subpath \"{}\"))",
+            escape_sbpl(sys)?
+        ));
     }
     lines.push(format!("(allow file-read* (subpath \"{rt_esc}\"))"));
     lines.push(format!(
@@ -300,7 +309,10 @@ pub fn generate_browser_seatbelt_profile(input: &BrowserSandboxInput) -> Result<
     }
     lines.push(String::new());
 
-    lines.push(";; Network: TCP to Core's localhost BrowserEgressProxy port ONLY (no UDP, no external)".to_owned());
+    lines.push(
+        ";; Network: TCP to Core's localhost BrowserEgressProxy port ONLY (no UDP, no external)"
+            .to_owned(),
+    );
     lines.push("(deny network*)".to_owned());
     lines.push(format!(
         "(allow network-outbound (remote tcp \"localhost:{}\"))",
@@ -363,7 +375,10 @@ pub fn generate_browser_seatbelt_profile(input: &BrowserSandboxInput) -> Result<
     if let Some(active_parent) = active_dir.parent() {
         if let Some(browsers_root) = active_parent.parent() {
             let profiles_sibling = canonicalize_best_effort(&browsers_root.join("profiles"));
-            if !writable_roots.iter().any(|w| w.starts_with(&profiles_sibling)) {
+            if !writable_roots
+                .iter()
+                .any(|w| w.starts_with(&profiles_sibling))
+            {
                 denied_set.insert(profiles_sibling);
             }
         }
@@ -633,9 +648,9 @@ fn escape_sbpl(raw: &str) -> Result<String> {
 
 #[cfg(target_os = "macos")]
 fn escape_sbpl_path(path: &Path) -> Result<String> {
-    let text = path.to_str().ok_or_else(|| {
-        BrowserError::Sandbox(format!("non-UTF-8 path: {}", path.display()))
-    })?;
+    let text = path
+        .to_str()
+        .ok_or_else(|| BrowserError::Sandbox(format!("non-UTF-8 path: {}", path.display())))?;
     escape_sbpl(text)
 }
 
@@ -644,11 +659,26 @@ fn escape_sbpl_regex_literal(raw: &str) -> Result<String> {
     let mut out = String::with_capacity(raw.len() + 8);
     for ch in raw.chars() {
         if ch == '\0' {
-            return Err(BrowserError::Sandbox("NUL byte in sandbox regex".to_owned()));
+            return Err(BrowserError::Sandbox(
+                "NUL byte in sandbox regex".to_owned(),
+            ));
         }
         if matches!(
             ch,
-            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\' | '"'
+            '.' | '^'
+                | '$'
+                | '*'
+                | '+'
+                | '?'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '|'
+                | '\\'
+                | '"'
         ) {
             out.push('\\');
         }
@@ -694,7 +724,8 @@ mod tests {
     }
 
     #[test]
-    fn linux_bwrap_uses_unshare_all_netns_bridge_managed_policies_and_no_resolv_conf() -> anyhow::Result<()> {
+    fn linux_bwrap_uses_unshare_all_netns_bridge_managed_policies_and_no_resolv_conf(
+    ) -> anyhow::Result<()> {
         let tmp = TempDir::new()?;
         let input = sample_input(&tmp);
         let bridge = tmp.path().join("bot-swarm-daemon");
@@ -713,12 +744,15 @@ mod tests {
         // Proxy UDS socket + internal-browser-bridge + placeholder wired cleanly.
         assert!(args.contains(&"/run/bs-proxy/egress.sock".to_owned()));
         assert!(args.contains(&"internal-browser-bridge".to_owned()));
-        assert!(args.iter().any(|a| a == &format!("--proxy-server={NETNS_PROXY_URL_PLACEHOLDER}")));
+        assert!(args
+            .iter()
+            .any(|a| a == &format!("--proxy-server={NETNS_PROXY_URL_PLACEHOLDER}")));
         Ok(())
     }
 
     #[test]
-    fn linux_bwrap_rejects_missing_uds_denied_overlap_and_broad_runtime_root() -> anyhow::Result<()> {
+    fn linux_bwrap_rejects_missing_uds_denied_overlap_and_broad_runtime_root() -> anyhow::Result<()>
+    {
         let tmp = TempDir::new()?;
         let bridge = tmp.path().join("bot-swarm-daemon");
         std::fs::write(&bridge, b"elf")?;
@@ -741,7 +775,8 @@ mod tests {
     }
 
     #[test]
-    fn default_browser_denies_allow_managed_runtime_and_active_profile_while_user_deny_blocks() -> anyhow::Result<()> {
+    fn default_browser_denies_allow_managed_runtime_and_active_profile_while_user_deny_blocks(
+    ) -> anyhow::Result<()> {
         let tmp = TempDir::new()?;
         let home = tmp.path().join("home");
         let bs_home = home.join(".bot-swarm");

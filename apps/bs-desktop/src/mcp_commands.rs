@@ -297,7 +297,9 @@ pub async fn mcp_request_start_oauth_impl(
         .await?
         .ok_or_else(|| DesktopError::NotFound(format!("MCP request `{request_id}` not found")))?;
     let server_id = req.server_id.ok_or_else(|| {
-        DesktopError::InvalidArgument("MCP request does not reference an existing server".to_owned())
+        DesktopError::InvalidArgument(
+            "MCP request does not reference an existing server".to_owned(),
+        )
     })?;
     let payload: serde_json::Value = serde_json::from_str(&req.payload_json).unwrap_or_default();
     let scopes = payload
@@ -387,8 +389,14 @@ pub async fn mcp_server_start_oauth(
     server_id: String,
     scopes: Option<Vec<String>>,
 ) -> Result<OAuthStartResult> {
-    mcp_server_start_oauth_impl(state.inner(), &caller_label(&window), &server_id, scopes, true)
-        .await
+    mcp_server_start_oauth_impl(
+        state.inner(),
+        &caller_label(&window),
+        &server_id,
+        scopes,
+        true,
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]

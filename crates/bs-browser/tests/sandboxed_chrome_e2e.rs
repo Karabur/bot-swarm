@@ -168,33 +168,32 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
     assert_eq!(tab.profile_id, "prof_bot_bot_qa"); // default scope = bot!
 
     // Opening a tab immediately announces live state and streams a JPEG render frame.
-    let live_state = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        live_state_rx.recv(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out waiting for initial live state"))??;
+    let live_state = tokio::time::timeout(std::time::Duration::from_secs(5), live_state_rx.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for initial live state"))??;
     assert_eq!(live_state.tabs.len(), 1);
     assert_eq!(live_state.tabs[0].tab_id, tab.tab_id);
     assert_eq!(live_state.tabs[0].control, "bot");
 
-    let initial_live_frame = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        live_frames_rx.recv(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out waiting for initial live render frame"))??;
+    let initial_live_frame =
+        tokio::time::timeout(std::time::Duration::from_secs(5), live_frames_rx.recv())
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out waiting for initial live render frame"))??;
     assert_eq!(initial_live_frame.tab_id, tab.tab_id);
     assert!(!initial_live_frame.jpeg_b64.is_empty());
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
     // 1b. Adversarial navigation checks: internal `about:*` and `file://` must be blocked.
     assert!(matches!(
-        manager.navigate(&caller, &tab.tab_id, "about:version").await,
+        manager
+            .navigate(&caller, &tab.tab_id, "about:version")
+            .await,
         Err(BrowserError::PolicyDenied(_))
     ));
     assert!(matches!(
-        manager.navigate(&caller, &tab.tab_id, "file:///etc/passwd").await,
+        manager
+            .navigate(&caller, &tab.tab_id, "file:///etc/passwd")
+            .await,
         Err(BrowserError::PolicyDenied(_))
     ));
 
@@ -260,7 +259,9 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
             false,
         )
         .await?;
-    assert!(scrub_nosubmit.iter().any(|s| s == "UltraSecretPassword!987"));
+    assert!(scrub_nosubmit
+        .iter()
+        .any(|s| s == "UltraSecretPassword!987"));
     assert!(
         matches!(
             manager.screenshot(&caller, &tab.tab_id).await,
@@ -343,16 +344,15 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
     ));
 
     let mut frames_rx = manager.subscribe_takeover_frames();
-    let _ = manager.start_takeover(&takeover_rec.request_id, "user").await?;
+    let _ = manager
+        .start_takeover(&takeover_rec.request_id, "user")
+        .await?;
 
     // Static page must immediately produce a valid JPEG takeover frame via both broadcast and
     // `current_takeover_frame` without needing user/page activity first.
-    let first_frame = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        frames_rx.recv(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out waiting for initial takeover frame"))??;
+    let first_frame = tokio::time::timeout(std::time::Duration::from_secs(5), frames_rx.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for initial takeover frame"))??;
     assert_eq!(first_frame.request_id, takeover_rec.request_id);
     assert!(!first_frame.jpeg_b64.is_empty());
     assert!(first_frame.width > 0 && first_frame.height > 0);
@@ -368,12 +368,11 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
         .await?;
     // Verify live CDP `Page.screencastFrame` delivery actually fires on page activity (not just
     // the initial `capture_takeover_frame` fallback).
-    let live_frame = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        frames_rx.recv(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out waiting for live screencast frame after Reload"))??;
+    let live_frame = tokio::time::timeout(std::time::Duration::from_secs(5), frames_rx.recv())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("timed out waiting for live screencast frame after Reload")
+        })??;
     assert_eq!(live_frame.request_id, takeover_rec.request_id);
     assert!(!live_frame.jpeg_b64.is_empty());
     let res = manager
@@ -392,7 +391,9 @@ async fn sandboxed_chrome_blind_autofill_takeover_and_envelope_seal() -> Result<
     let manual = manager.take_control(&tab.tab_id, "user").await?;
     assert_eq!(manual.control, "user");
     assert!(matches!(
-        manager.act(&caller, &tab.tab_id, BrowserAction::Reload).await,
+        manager
+            .act(&caller, &tab.tab_id, BrowserAction::Reload)
+            .await,
         Err(BrowserError::PausedForUserTakeover { .. })
     ));
     manager

@@ -645,16 +645,14 @@ mod tests {
         assert!(browser_paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/vault")));
         assert!(browser_paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/state.db")));
         assert!(browser_paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/bots")));
-        assert!(browser_paths.contains(&PathBuf::from(
-            "/Users/tester/.bot-swarm/browsers/profiles"
-        )));
+        assert!(
+            browser_paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/browsers/profiles"))
+        );
         assert!(!browser_paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/browsers")));
-        assert!(!browser_paths.contains(&PathBuf::from(
-            "/Users/tester/.bot-swarm/browsers/active"
-        )));
-        assert!(!browser_paths.contains(&PathBuf::from(
-            "/Users/tester/.bot-swarm/browsers/runtimes"
-        )));
+        assert!(!browser_paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/browsers/active")));
+        assert!(
+            !browser_paths.contains(&PathBuf::from("/Users/tester/.bot-swarm/browsers/runtimes"))
+        );
 
         let spec = SandboxSpec::new("/tmp/workspace");
         let json = spec.to_json_pretty()?;

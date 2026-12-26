@@ -3131,8 +3131,8 @@ async fn a_bot_in_a_project_reaches_its_context_and_no_other_project() -> Result
 /// A cloud-anchored Project whose `local_dir` mount uses `~/...` runs turns with that
 /// expanded folder as its workspace root, rather than falling back to the Bot workspace.
 #[tokio::test]
-async fn a_bot_in_a_cloud_project_with_home_relative_mount_runs_in_the_expanded_folder()
--> Result<()> {
+async fn a_bot_in_a_cloud_project_with_home_relative_mount_runs_in_the_expanded_folder(
+) -> Result<()> {
     let runner = streaming_runner();
     let env = start_env(EnvOptions {
         runner: Some(runner.clone() as Arc<dyn AgentRunner>),

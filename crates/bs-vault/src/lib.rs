@@ -25,9 +25,9 @@ pub use browser_secrets::{
     generate_totp_code, normalize_origin_pattern, onepassword_token_vault_key, origin_matches_url,
     validate_onepassword_item_id, validate_onepassword_vault_name, validate_provider_id,
     verify_onepassword_single_vault_whitelist, BrowserSecretDraft, BrowserSecretKind,
-    BrowserSecretMeta, BrowserSecretPayload, BrowserSecretProvider,
-    BrowserSecretProviderRegistry, BuiltinVaultProvider, OnePasswordConfig, OnePasswordProvider,
-    ProviderFuture, SecretProviderCapabilities, SecretProviderStatus, BROWSER_PROFILE_KEY_PREFIX,
+    BrowserSecretMeta, BrowserSecretPayload, BrowserSecretProvider, BrowserSecretProviderRegistry,
+    BuiltinVaultProvider, OnePasswordConfig, OnePasswordProvider, ProviderFuture,
+    SecretProviderCapabilities, SecretProviderStatus, BROWSER_PROFILE_KEY_PREFIX,
     BROWSER_SECRET_VAULT_PREFIX, BUILTIN_BROWSER_PROVIDER_ID, DEFAULT_ONEPASSWORD_VAULT,
     ONEPASSWORD_PROVIDER_KIND, ONEPASSWORD_TOKEN_VAULT_PREFIX,
 };

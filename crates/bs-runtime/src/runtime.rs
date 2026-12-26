@@ -654,9 +654,7 @@ impl AgentRuntime {
     }
 
     /// Extendable browser secret provider registry (native vault + 1Password).
-    pub fn browser_secret_providers(
-        &self,
-    ) -> Option<Arc<bs_vault::BrowserSecretProviderRegistry>> {
+    pub fn browser_secret_providers(&self) -> Option<Arc<bs_vault::BrowserSecretProviderRegistry>> {
         self.shared.browser_secret_providers.clone()
     }
 

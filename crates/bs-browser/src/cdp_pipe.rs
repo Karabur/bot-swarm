@@ -40,7 +40,8 @@ impl ReservedLowFds {
             let is_open = unsafe { libc::fcntl(target, libc::F_GETFD) } >= 0;
             if !is_open {
                 let null_path = c"/dev/null";
-                let fd = unsafe { libc::open(null_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                let fd =
+                    unsafe { libc::open(null_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
                 if fd < 0 {
                     return Err(BrowserError::Io(std::io::Error::last_os_error()));
                 }
@@ -391,7 +392,10 @@ fn set_nonblocking(fd: libc::c_int) -> Result<()> {
     Ok(())
 }
 
-async fn write_all_async_fd(fd: &mut AsyncFd<std::fs::File>, mut data: &[u8]) -> std::io::Result<()> {
+async fn write_all_async_fd(
+    fd: &mut AsyncFd<std::fs::File>,
+    mut data: &[u8],
+) -> std::io::Result<()> {
     while !data.is_empty() {
         let mut guard = fd.writable_mut().await?;
         match guard.try_io(|inner| inner.get_mut().write(data)) {

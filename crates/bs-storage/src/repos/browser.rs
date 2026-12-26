@@ -430,7 +430,14 @@ impl BrowserRepo {
                     params![profile_id],
                 )?;
                 if n > 0 {
-                    write_audit(conn, &actor, "browser.profile_delete", &profile_id, "allow", now)?;
+                    write_audit(
+                        conn,
+                        &actor,
+                        "browser.profile_delete",
+                        &profile_id,
+                        "allow",
+                        now,
+                    )?;
                 }
                 Ok(n > 0)
             })
@@ -1049,11 +1056,26 @@ mod tests {
         );
         // Delimiter collision freedom: ("a_b", "c") != ("a", "b_c")
         assert_ne!(
-            canonical_profile_id(BrowserProfileScope::BotProject, Some("a_b"), Some("c"), "s1")?,
-            canonical_profile_id(BrowserProfileScope::BotProject, Some("a"), Some("b_c"), "s1")?,
+            canonical_profile_id(
+                BrowserProfileScope::BotProject,
+                Some("a_b"),
+                Some("c"),
+                "s1"
+            )?,
+            canonical_profile_id(
+                BrowserProfileScope::BotProject,
+                Some("a"),
+                Some("b_c"),
+                "s1"
+            )?,
         );
         assert_eq!(
-            canonical_profile_id(BrowserProfileScope::Ephemeral, Some("bot_qa"), None, "sess_1")?,
+            canonical_profile_id(
+                BrowserProfileScope::Ephemeral,
+                Some("bot_qa"),
+                None,
+                "sess_1"
+            )?,
             "prof_eph_sess_1"
         );
         Ok(())

@@ -407,7 +407,10 @@ pub async fn start_oauth_loopback_flow(
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
     let (client_id, client_secret) = match existing_client_id.filter(|id| !id.trim().is_empty()) {
-        Some(id) => (id.trim().to_owned(), existing_client_secret.map(ToOwned::to_owned)),
+        Some(id) => (
+            id.trim().to_owned(),
+            existing_client_secret.map(ToOwned::to_owned),
+        ),
         None => {
             let reg_ep = registration_endpoint.ok_or_else(|| {
                 "OAuth server requires a `client_id` (no dynamic client registration endpoint advertised)".to_owned()

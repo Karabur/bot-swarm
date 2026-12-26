@@ -219,9 +219,7 @@ impl BrowserEgressProxy {
                     let io = TokioIo::new(stream);
                     let svc = service_fn(move |req| {
                         let shared = Arc::clone(&shared);
-                        async move {
-                            Ok::<_, std::convert::Infallible>(handle_req(shared, req).await)
-                        }
+                        async move { Ok::<_, std::convert::Infallible>(handle_req(shared, req).await) }
                     });
                     let conn = hyper::server::conn::http1::Builder::new()
                         .preserve_header_case(true)
@@ -344,11 +342,12 @@ async fn handle_req(shared: Arc<ProxyShared>, req: Request<Incoming>) -> Respons
     handle_plain_http(shared, req).await
 }
 
-async fn handle_connect(
-    shared: Arc<ProxyShared>,
-    req: Request<Incoming>,
-) -> Response<Full<Bytes>> {
-    let authority = req.uri().authority().map(|a| a.as_str()).unwrap_or_default();
+async fn handle_connect(shared: Arc<ProxyShared>, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    let authority = req
+        .uri()
+        .authority()
+        .map(|a| a.as_str())
+        .unwrap_or_default();
     let Some((host, port)) = split_host_port(authority, 443) else {
         return text_response(StatusCode::BAD_REQUEST, "invalid CONNECT authority");
     };
@@ -434,8 +433,7 @@ async fn handle_plain_http(
         Err((status, msg)) => return text_response(status, &msg),
     };
 
-    let Ok(Ok(stream)) =
-        tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(resolved)).await
+    let Ok(Ok(stream)) = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(resolved)).await
     else {
         return text_response(StatusCode::BAD_GATEWAY, "upstream connect failed");
     };
@@ -451,10 +449,7 @@ async fn handle_plain_http(
         }
     });
 
-    let path_and_query = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
+    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let req_hop = hop_by_hop_names(req.headers());
     let canonical_host = if raw_host.starts_with('[') || host.contains(':') {
         if port == 80 {
@@ -494,18 +489,19 @@ async fn handle_plain_http(
         Err(_) => return text_response(StatusCode::REQUEST_TIMEOUT, "request body timed out"),
     };
     let Ok(upstream_req) = builder.body(Full::new(body_bytes)) else {
-        return text_response(StatusCode::INTERNAL_SERVER_ERROR, "failed building upstream req");
+        return text_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed building upstream req",
+        );
     };
-    let upstream_resp = match tokio::time::timeout(
-        HTTP_REQUEST_TIMEOUT,
-        sender.send_request(upstream_req),
-    )
-    .await
-    {
-        Ok(Ok(r)) => r,
-        Ok(Err(_)) => return text_response(StatusCode::BAD_GATEWAY, "upstream request failed"),
-        Err(_) => return text_response(StatusCode::GATEWAY_TIMEOUT, "upstream response timed out"),
-    };
+    let upstream_resp =
+        match tokio::time::timeout(HTTP_REQUEST_TIMEOUT, sender.send_request(upstream_req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => return text_response(StatusCode::BAD_GATEWAY, "upstream request failed"),
+            Err(_) => {
+                return text_response(StatusCode::GATEWAY_TIMEOUT, "upstream response timed out")
+            }
+        };
     let status = upstream_resp.status();
     let headers = upstream_resp.headers().clone();
     let resp_hop = hop_by_hop_names(&headers);
@@ -523,7 +519,10 @@ async fn handle_plain_http(
             );
         }
         Err(_) => {
-            return text_response(StatusCode::GATEWAY_TIMEOUT, "upstream response body timed out");
+            return text_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream response body timed out",
+            );
         }
     };
     let mut out = Response::builder().status(status);
@@ -533,8 +532,9 @@ async fn handle_plain_http(
             out = out.header(k, v);
         }
     }
-    out.body(Full::new(resp_bytes))
-        .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
+    out.body(Full::new(resp_bytes)).unwrap_or_else(|_| {
+        text_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
+    })
 }
 
 /// Checks domain policy + resolves DNS in Core + enforces SSRF / private-IP blocking.
@@ -597,7 +597,10 @@ async fn authorize_and_resolve(
         if is_link_local_metadata(addr.ip()) {
             return Err((
                 StatusCode::FORBIDDEN,
-                format!("blocked connection to link-local / metadata address {}", addr.ip()),
+                format!(
+                    "blocked connection to link-local / metadata address {}",
+                    addr.ip()
+                ),
             ));
         }
         if is_private_or_special_ip(addr.ip()) && !explicitly_granted_local {
@@ -724,7 +727,12 @@ mod tests {
             let ip: IpAddr = blocked.parse().expect("valid ip literal");
             assert!(is_private_or_special_ip(ip), "{blocked} must be blocked");
         }
-        for allowed in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"] {
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        ] {
             let ip: IpAddr = allowed.parse().expect("valid ip literal");
             assert!(!is_private_or_special_ip(ip), "{allowed} must be allowed");
         }
@@ -742,7 +750,10 @@ mod tests {
             "file:///etc/passwd",
             "javascript:alert(1)",
         ] {
-            assert!(validate_navigation_url(bad).is_err(), "{bad} must be blocked");
+            assert!(
+                validate_navigation_url(bad).is_err(),
+                "{bad} must be blocked"
+            );
         }
     }
 
@@ -794,7 +805,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uds_proxy_with_loopback_bridge_enforces_ssrf_and_forwards_granted_http() -> anyhow::Result<()> {
+    async fn uds_proxy_with_loopback_bridge_enforces_ssrf_and_forwards_granted_http(
+    ) -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         // Start a local test HTTP server.
@@ -816,7 +828,9 @@ mod tests {
         let uds_path = tmp.path().join("egress.sock");
 
         // Start proxy over UDS with NO local grants first -> must reject 127.0.0.1 with 403.
-        let proxy = BrowserEgressProxy::start_with_uds(BrowserProxyConfig::default(), Some(&uds_path)).await?;
+        let proxy =
+            BrowserEgressProxy::start_with_uds(BrowserProxyConfig::default(), Some(&uds_path))
+                .await?;
         let relay = crate::netns_bridge::LoopbackToUdsRelay::start(&uds_path)?;
 
         let mut c1 = TcpStream::connect(("127.0.0.1", relay.port())).await?;
@@ -827,7 +841,10 @@ mod tests {
         .await?;
         let mut resp1 = String::new();
         c1.read_to_string(&mut resp1).await?;
-        assert!(resp1.starts_with("HTTP/1.1 403"), "expected 403 via UDS bridge, got: {resp1}");
+        assert!(
+            resp1.starts_with("HTTP/1.1 403"),
+            "expected 403 via UDS bridge, got: {resp1}"
+        );
 
         // Dynamically grant `127.0.0.1:<target_port>` -> now must return 200 BRIDGED!
         let mut granted = BTreeSet::new();
@@ -849,7 +866,10 @@ mod tests {
         .await?;
         let mut resp2 = String::new();
         c2.read_to_string(&mut resp2).await?;
-        assert!(resp2.starts_with("HTTP/1.1 200"), "expected 200 via UDS bridge, got: {resp2}");
+        assert!(
+            resp2.starts_with("HTTP/1.1 200"),
+            "expected 200 via UDS bridge, got: {resp2}"
+        );
         assert!(resp2.ends_with("BRIDGED"), "unexpected body: {resp2}");
 
         relay.stop();

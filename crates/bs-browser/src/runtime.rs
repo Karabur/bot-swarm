@@ -153,7 +153,12 @@ impl BrowserRuntime {
             .and_then(|arr| {
                 arr.iter().find_map(|entry| {
                     (entry.get("platform").and_then(|p| p.as_str()) == Some(platform))
-                        .then(|| entry.get("url").and_then(|u| u.as_str()).map(ToOwned::to_owned))
+                        .then(|| {
+                            entry
+                                .get("url")
+                                .and_then(|u| u.as_str())
+                                .map(ToOwned::to_owned)
+                        })
                         .flatten()
                 })
             })

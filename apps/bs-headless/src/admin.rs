@@ -698,21 +698,19 @@ pub async fn dispatch_admin_request(
                         .to_owned(),
                 };
             };
-            let (verified_id, verified_name) = match bs_vault::verify_onepassword_single_vault_whitelist(
-                &op_bin,
-                &trimmed,
-                None,
-                &vault,
-            )
-            .await
-            {
-                Ok(pair) => pair,
-                Err(err) => {
-                    return AdminResponse::Error {
-                        message: err.to_string(),
-                    };
-                }
-            };
+            let (verified_id, verified_name) =
+                match bs_vault::verify_onepassword_single_vault_whitelist(
+                    &op_bin, &trimmed, None, &vault,
+                )
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        return AdminResponse::Error {
+                            message: err.to_string(),
+                        };
+                    }
+                };
             let cfg = bs_vault::OnePasswordConfig {
                 provider_id: bs_vault::ONEPASSWORD_PROVIDER_KIND.to_owned(),
                 display_name: format!("1Password ({verified_name})"),

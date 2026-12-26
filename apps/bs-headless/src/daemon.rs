@@ -1892,11 +1892,8 @@ impl HeadlessNodeRuntime {
         )
         .await;
         if let Some(browser) = &self.browser {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(6),
-                browser.shutdown_all(),
-            )
-            .await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(6), browser.shutdown_all())
+                .await;
         }
 
         // Drain: running turns are cancelled and get a bounded time to stop; then every agent

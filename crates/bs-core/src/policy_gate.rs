@@ -145,10 +145,9 @@ fn build_audit_entry(
             "policy.secret_lease_request",
             format!("{secret_name}:{sink_kind}"),
         ),
-        PolicyAction::BrowserNavigate { profile_id, url } => (
-            "policy.browser_navigate",
-            format!("{profile_id}:{url}"),
-        ),
+        PolicyAction::BrowserNavigate { profile_id, url } => {
+            ("policy.browser_navigate", format!("{profile_id}:{url}"))
+        }
         PolicyAction::BrowserFillSecret {
             secret_id,
             provider_id,

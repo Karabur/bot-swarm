@@ -312,7 +312,9 @@ fn validate_wildcard_suffix(suffix: &str) -> bool {
 pub fn normalize_origin_pattern(raw: &str) -> Result<String, VaultError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(VaultError::InvalidHttpUrl("origin cannot be empty".to_owned()));
+        return Err(VaultError::InvalidHttpUrl(
+            "origin cannot be empty".to_owned(),
+        ));
     }
     let with_scheme = if trimmed.contains("://") {
         trimmed.to_owned()
@@ -350,10 +352,7 @@ pub fn normalize_origin_pattern(raw: &str) -> Result<String, VaultError> {
             return Err(VaultError::InsecureScheme(other.to_owned()));
         }
     }
-    let port_part = parsed
-        .port()
-        .map(|p| format!(":{p}"))
-        .unwrap_or_default();
+    let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
     Ok(format!("{scheme}://{host}{port_part}"))
 }
 
@@ -368,7 +367,8 @@ pub fn origin_matches_url(allowed_origins: &[String], committed_url: &str) -> bo
         return false;
     };
     let target_scheme = target.scheme();
-    if target_scheme != "https" && !(target_scheme == "http" && is_loopback_url_host(&target_host)) {
+    if target_scheme != "https" && !(target_scheme == "http" && is_loopback_url_host(&target_host))
+    {
         return false;
     }
     let target_port = target.port_or_known_default();
@@ -411,8 +411,7 @@ pub fn origin_matches_url(allowed_origins: &[String], committed_url: &str) -> bo
 
 /// Generates a strong random password using OS entropy (for `browser.create_and_fill_login`).
 pub fn generate_strong_password(len: usize) -> Result<Zeroizing<String>, VaultError> {
-    const CHARSET: &[u8] =
-        b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+";
+    const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+";
     let len = len.clamp(16, 128);
     let mut out = Zeroizing::new(String::with_capacity(len));
     let mut buf = [0u8; 64];
@@ -695,11 +694,10 @@ impl BrowserSecretProvider for BuiltinVaultProvider {
                         continue;
                     };
                     let raw = store.get_secret(&name)?;
-                    let item: Zeroizing<StoredBuiltinBrowserItem> = Zeroizing::new(
-                        serde_json::from_str(&raw).map_err(|e| {
+                    let item: Zeroizing<StoredBuiltinBrowserItem> =
+                        Zeroizing::new(serde_json::from_str(&raw).map_err(|e| {
                             VaultError::Backend(format!("corrupt browser secret `{name}`: {e}"))
-                        })?,
-                    );
+                        })?);
                     out.push(Self::meta_from_item(&item));
                 }
                 out.sort_by(|a, b| a.label.cmp(&b.label));
@@ -719,11 +717,10 @@ impl BrowserSecretProvider for BuiltinVaultProvider {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let raw = store.get_secret(&key)?;
-                let item: Zeroizing<StoredBuiltinBrowserItem> = Zeroizing::new(
-                    serde_json::from_str(&raw).map_err(|e| {
+                let item: Zeroizing<StoredBuiltinBrowserItem> =
+                    Zeroizing::new(serde_json::from_str(&raw).map_err(|e| {
                         VaultError::Backend(format!("corrupt browser secret `{key}`: {e}"))
-                    })?,
-                );
+                    })?);
                 Ok(Zeroizing::new(item.payload.clone()))
             })
             .await
@@ -746,9 +743,9 @@ impl BrowserSecretProvider for BuiltinVaultProvider {
                     "at least one allowed origin is required".to_owned(),
                 ));
             }
-            let item_id = draft
-                .external_item_id
-                .unwrap_or_else(|| format!("bssec_{}", ulid::Ulid::new().to_string().to_lowercase()));
+            let item_id = draft.external_item_id.unwrap_or_else(|| {
+                format!("bssec_{}", ulid::Ulid::new().to_string().to_lowercase())
+            });
             let key = Self::vault_key(&item_id);
             let item = Zeroizing::new(StoredBuiltinBrowserItem {
                 id: item_id,
@@ -933,10 +930,10 @@ pub async fn verify_onepassword_single_vault_whitelist(
     expected_vault_id: Option<&str>,
     expected_vault_name: &str,
 ) -> Result<(String, String), VaultError> {
-    let raw = run_op_with_token(op_bin, token, &["vault", "list", "--format", "json"], None).await?;
-    let vaults: Vec<OpVaultInfo> = serde_json::from_str(&raw).map_err(|e| {
-        VaultError::Backend(format!("invalid JSON from `op vault list`: {e}"))
-    })?;
+    let raw =
+        run_op_with_token(op_bin, token, &["vault", "list", "--format", "json"], None).await?;
+    let vaults: Vec<OpVaultInfo> = serde_json::from_str(&raw)
+        .map_err(|e| VaultError::Backend(format!("invalid JSON from `op vault list`: {e}")))?;
     if vaults.is_empty() {
         return Err(VaultError::SinkNotAllowed {
             secret_name: expected_vault_name.to_owned(),
@@ -981,7 +978,8 @@ pub async fn verify_onepassword_single_vault_whitelist(
                 ),
             });
         }
-    } else if !only.name.eq_ignore_ascii_case(expected_vault_name) && only.id != expected_vault_name {
+    } else if !only.name.eq_ignore_ascii_case(expected_vault_name) && only.id != expected_vault_name
+    {
         return Err(VaultError::SinkNotAllowed {
             secret_name: only.name.clone(),
             sink: format!(
@@ -1120,9 +1118,8 @@ pub async fn bootstrap_onepassword_service_account(
     .map_err(|e| VaultError::Backend(format!("failed to run `op vault get`: {e}")))?;
 
     let vault_info: OpVaultInfo = if vault_check.status.success() {
-        let info: OpVaultInfo = serde_json::from_slice(&vault_check.stdout).map_err(|e| {
-            VaultError::Backend(format!("invalid JSON from `op vault get`: {e}"))
-        })?;
+        let info: OpVaultInfo = serde_json::from_slice(&vault_check.stdout)
+            .map_err(|e| VaultError::Backend(format!("invalid JSON from `op vault get`: {e}")))?;
         if let Some(vt) = info.vault_type.as_deref() {
             if !vt.eq_ignore_ascii_case("USER_CREATED") {
                 return Err(VaultError::SinkNotAllowed {
@@ -1165,9 +1162,8 @@ pub async fn bootstrap_onepassword_service_account(
                 err.trim()
             )));
         }
-        serde_json::from_slice(&create.stdout).map_err(|e| {
-            VaultError::Backend(format!("invalid JSON from `op vault create`: {e}"))
-        })?
+        serde_json::from_slice(&create.stdout)
+            .map_err(|e| VaultError::Backend(format!("invalid JSON from `op vault create`: {e}")))?
     };
     let _ = validate_onepassword_item_id(&vault_info.id)?;
 
@@ -1198,9 +1194,7 @@ pub async fn bootstrap_onepassword_service_account(
     )
     .await
     .map_err(|_| VaultError::Backend("`op service-account create` timed out".to_owned()))?
-    .map_err(|e| {
-        VaultError::Backend(format!("failed to run `op service-account create`: {e}"))
-    })?;
+    .map_err(|e| VaultError::Backend(format!("failed to run `op service-account create`: {e}")))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(VaultError::Backend(format!(
@@ -1368,7 +1362,9 @@ impl OnePasswordProvider {
                         fields.iter().find_map(|f| {
                             let purpose = f.get("purpose").and_then(|v| v.as_str());
                             if purpose == Some("USERNAME") {
-                                f.get("value").and_then(|v| v.as_str()).map(ToOwned::to_owned)
+                                f.get("value")
+                                    .and_then(|v| v.as_str())
+                                    .map(ToOwned::to_owned)
                             } else {
                                 None
                             }
@@ -1539,9 +1535,10 @@ impl BrowserSecretProvider for OnePasswordProvider {
                 fields: Vec<OpItemField>,
             }
 
-            let val: Zeroizing<OpItemGet> = Zeroizing::new(serde_json::from_str(&raw).map_err(|e| {
-                VaultError::Backend(format!("invalid JSON from `op item get`: {e}"))
-            })?);
+            let val: Zeroizing<OpItemGet> =
+                Zeroizing::new(serde_json::from_str(&raw).map_err(|e| {
+                    VaultError::Backend(format!("invalid JSON from `op item get`: {e}"))
+                })?);
             if !val.category.eq_ignore_ascii_case("LOGIN") {
                 return Err(VaultError::SinkNotAllowed {
                     secret_name: item_id.to_owned(),
@@ -1583,7 +1580,10 @@ impl BrowserSecretProvider for OnePasswordProvider {
             if self.config.read_only {
                 return Err(VaultError::SinkNotAllowed {
                     secret_name: draft.label,
-                    sink: format!("1Password provider `{}` is read-only", self.config.provider_id),
+                    sink: format!(
+                        "1Password provider `{}` is read-only",
+                        self.config.provider_id
+                    ),
                 });
             }
             let BrowserSecretPayload::Login {
@@ -1720,7 +1720,10 @@ impl BrowserSecretProvider for OnePasswordProvider {
             if self.config.read_only {
                 return Err(VaultError::SinkNotAllowed {
                     secret_name: external_item_id.to_owned(),
-                    sink: format!("1Password provider `{}` is read-only", self.config.provider_id),
+                    sink: format!(
+                        "1Password provider `{}` is read-only",
+                        self.config.provider_id
+                    ),
                 });
             }
             let item_id = validate_onepassword_item_id(external_item_id)?;
@@ -1771,10 +1774,7 @@ impl BrowserSecretProviderRegistry {
 
     /// Registers or replaces a secret provider.
     pub fn register(&self, provider: Arc<dyn BrowserSecretProvider>) {
-        let mut guard = self
-            .providers
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.providers.write().unwrap_or_else(|p| p.into_inner());
         guard.insert(provider.id().to_owned(), provider);
     }
 
@@ -1783,28 +1783,19 @@ impl BrowserSecretProviderRegistry {
         if provider_id == BUILTIN_BROWSER_PROVIDER_ID {
             return false;
         }
-        let mut guard = self
-            .providers
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.providers.write().unwrap_or_else(|p| p.into_inner());
         guard.remove(provider_id).is_some()
     }
 
     /// Looks up a provider by ID.
     pub fn get(&self, provider_id: &str) -> Option<Arc<dyn BrowserSecretProvider>> {
-        let guard = self
-            .providers
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
+        let guard = self.providers.read().unwrap_or_else(|p| p.into_inner());
         guard.get(provider_id).cloned()
     }
 
     /// Returns all registered providers sorted by ID.
     pub fn list(&self) -> Vec<Arc<dyn BrowserSecretProvider>> {
-        let guard = self
-            .providers
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
+        let guard = self.providers.read().unwrap_or_else(|p| p.into_inner());
         guard.values().cloned().collect()
     }
 
@@ -1841,21 +1832,42 @@ mod tests {
             normalize_origin_pattern("http://[::1]:4000")?,
             normalize_origin_pattern("http://localhost")?,
         ];
-        assert!(origin_matches_url(&origins, "https://staging.acme.com/login"));
-        assert!(origin_matches_url(&origins, "https://staging.acme.com:443/login"));
-        assert!(origin_matches_url(&origins, "https://app.internal.acme.com/dash"));
+        assert!(origin_matches_url(
+            &origins,
+            "https://staging.acme.com/login"
+        ));
+        assert!(origin_matches_url(
+            &origins,
+            "https://staging.acme.com:443/login"
+        ));
+        assert!(origin_matches_url(
+            &origins,
+            "https://app.internal.acme.com/dash"
+        ));
         assert!(origin_matches_url(&origins, "http://localhost:3000/auth"));
         assert!(origin_matches_url(&origins, "http://[::1]:4000/auth"));
         assert!(origin_matches_url(&origins, "http://localhost/auth"));
 
         // Strict port matching: default port 443 must NEVER match :8443, and localhost:80 must NEVER match :8080.
-        assert!(!origin_matches_url(&origins, "https://staging.acme.com:8443/login"));
+        assert!(!origin_matches_url(
+            &origins,
+            "https://staging.acme.com:8443/login"
+        ));
         assert!(!origin_matches_url(&origins, "http://localhost:8080/auth"));
         assert!(!origin_matches_url(&origins, "http://[::1]:9000/auth"));
         // Reject downgrade, subdomain mismatch, non-http(s) schemes.
-        assert!(!origin_matches_url(&origins, "http://staging.acme.com/login"));
-        assert!(!origin_matches_url(&origins, "https://evil-staging.acme.com/login"));
-        assert!(!origin_matches_url(&origins, "https://internal.acme.com/login"));
+        assert!(!origin_matches_url(
+            &origins,
+            "http://staging.acme.com/login"
+        ));
+        assert!(!origin_matches_url(
+            &origins,
+            "https://evil-staging.acme.com/login"
+        ));
+        assert!(!origin_matches_url(
+            &origins,
+            "https://internal.acme.com/login"
+        ));
         assert!(!origin_matches_url(&origins, "javascript:alert(1)"));
         assert!(!origin_matches_url(&origins, "file:///etc/passwd"));
 
@@ -1930,10 +1942,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn onepassword_enforces_syntax_single_vault_whitelist_and_no_sessions() -> anyhow::Result<()> {
+    async fn onepassword_enforces_syntax_single_vault_whitelist_and_no_sessions(
+    ) -> anyhow::Result<()> {
         let store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         // Vault name validation rejects injection chars (`-`, `:`, `,`, `/`) rather than a name blocklist.
-        for bad in ["", "-evil", "Bot:read_items,write_items", "Vault,Other", "a/b"] {
+        for bad in [
+            "",
+            "-evil",
+            "Bot:read_items,write_items",
+            "Vault,Other",
+            "a/b",
+        ] {
             assert!(validate_onepassword_vault_name(bad).is_err(), "{bad}");
         }
         assert_eq!(validate_onepassword_vault_name("Bot Swarm")?, "Bot Swarm");
@@ -1974,13 +1993,9 @@ mod tests {
                 "#!/bin/sh\necho '[{\"id\":\"v1\",\"name\":\"Bot Swarm\",\"type\":\"USER_CREATED\"},{\"id\":\"v2\",\"name\":\"My Secrets\",\"type\":\"USER_CREATED\"}]'\n",
             )?;
             std::fs::set_permissions(&mock_op, std::fs::Permissions::from_mode(0o755))?;
-            let multi = verify_onepassword_single_vault_whitelist(
-                &mock_op,
-                "ops_test",
-                None,
-                "Bot Swarm",
-            )
-            .await;
+            let multi =
+                verify_onepassword_single_vault_whitelist(&mock_op, "ops_test", None, "Bot Swarm")
+                    .await;
             assert!(matches!(multi, Err(VaultError::SinkNotAllowed { .. })));
 
             // Case 2: token sees 1 built-in PERSONAL vault (even if renamed) -> REJECTED!
@@ -1988,27 +2003,22 @@ mod tests {
                 &mock_op,
                 "#!/bin/sh\necho '[{\"id\":\"v1\",\"name\":\"Bot Swarm\",\"type\":\"PERSONAL\"}]'\n",
             )?;
-            let builtin_vault = verify_onepassword_single_vault_whitelist(
-                &mock_op,
-                "ops_test",
-                None,
-                "Bot Swarm",
-            )
-            .await;
-            assert!(matches!(builtin_vault, Err(VaultError::SinkNotAllowed { .. })));
+            let builtin_vault =
+                verify_onepassword_single_vault_whitelist(&mock_op, "ops_test", None, "Bot Swarm")
+                    .await;
+            assert!(matches!(
+                builtin_vault,
+                Err(VaultError::SinkNotAllowed { .. })
+            ));
 
             // Case 3: token sees ONLY 1 USER_CREATED whitelisted vault -> ACCEPTED!
             std::fs::write(
                 &mock_op,
                 "#!/bin/sh\necho '[{\"id\":\"v_botswarm_123\",\"name\":\"Bot Swarm\",\"type\":\"USER_CREATED\"}]'\n",
             )?;
-            let ok = verify_onepassword_single_vault_whitelist(
-                &mock_op,
-                "ops_test",
-                None,
-                "Bot Swarm",
-            )
-            .await?;
+            let ok =
+                verify_onepassword_single_vault_whitelist(&mock_op, "ops_test", None, "Bot Swarm")
+                    .await?;
             assert_eq!(ok, ("v_botswarm_123".to_owned(), "Bot Swarm".to_owned()));
         }
         Ok(())

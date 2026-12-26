@@ -189,10 +189,10 @@ impl ProfileEnvelope {
             if let Some(parent) = dest.parent() {
                 create_private_dir_tree(user_data_dir, parent)?;
             }
-            let bytes = Zeroizing::new(
-                B64.decode(b64_data)
-                    .map_err(|e| BrowserError::Envelope(format!("bad file payload for {rel}: {e}")))?,
-            );
+            let bytes =
+                Zeroizing::new(B64.decode(b64_data).map_err(|e| {
+                    BrowserError::Envelope(format!("bad file payload for {rel}: {e}"))
+                })?);
             total_written = total_written.saturating_add(bytes.len() as u64);
             if total_written > MAX_ARCHIVE_RAW_BYTES {
                 return Err(BrowserError::Envelope(
@@ -518,7 +518,9 @@ mod tests {
         assert!(!disk_bytes.contains("JWT_TOKEN_VALUE"));
 
         // Different profile_id cannot decrypt another profile's state.enc (AAD bound).
-        assert!(env.unseal_into("prof_bot_other", &profile_dir, &run2).is_err());
+        assert!(env
+            .unseal_into("prof_bot_other", &profile_dir, &run2)
+            .is_err());
 
         // Unseal into a clean second runtime directory.
         let restored = env.unseal_into("prof_bot_qa", &profile_dir, &run2)?;

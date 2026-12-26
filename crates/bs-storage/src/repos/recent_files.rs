@@ -155,8 +155,10 @@ impl RecentFilesRepo {
         let pid = project_id.as_str().to_owned();
         self.db
             .write(move |conn| {
-                let changed =
-                    conn.execute("DELETE FROM recent_files WHERE project_id = ?1", params![pid])?;
+                let changed = conn.execute(
+                    "DELETE FROM recent_files WHERE project_id = ?1",
+                    params![pid],
+                )?;
                 Ok(changed)
             })
             .await

@@ -432,7 +432,13 @@ mod tests {
             })
         ));
         assert!(matches!(
-            parse(&["provider", "connect-1password", "--vault", "Bot Swarm", "--read-only"])?,
+            parse(&[
+                "provider",
+                "connect-1password",
+                "--vault",
+                "Bot Swarm",
+                "--read-only"
+            ])?,
             BrowserCommand::Provider(BrowserProviderCommand::Connect1password {
                 read_only: true,
                 ..

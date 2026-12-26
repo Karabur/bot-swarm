@@ -683,10 +683,8 @@ impl McpServersRepo {
         let id = server_id.to_owned();
         self.db
             .write(move |conn| {
-                let changed = conn.execute(
-                    "DELETE FROM mcp_servers WHERE server_id = ?1",
-                    params![id],
-                )?;
+                let changed =
+                    conn.execute("DELETE FROM mcp_servers WHERE server_id = ?1", params![id])?;
                 Ok(changed > 0)
             })
             .await
@@ -973,13 +971,20 @@ mod tests {
         assert_eq!(repo.list_pending_requests().await?.len(), 1);
 
         let changed = repo
-            .resolve_request(&req.request_id, MCP_REQ_STATUS_APPROVED, Some("mcp_123"), None)
+            .resolve_request(
+                &req.request_id,
+                MCP_REQ_STATUS_APPROVED,
+                Some("mcp_123"),
+                None,
+            )
             .await?;
         assert!(changed);
         // Resolving a second time is a no-op
-        assert!(!repo
-            .resolve_request(&req.request_id, MCP_REQ_STATUS_DENIED, None, None)
-            .await?);
+        assert!(
+            !repo
+                .resolve_request(&req.request_id, MCP_REQ_STATUS_DENIED, None, None)
+                .await?
+        );
         assert!(repo.list_pending_requests().await?.is_empty());
         let fetched = repo
             .get_request(&req.request_id)

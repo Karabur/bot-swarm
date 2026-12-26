@@ -119,9 +119,7 @@ pub fn core_deny_entries(paths: &SandboxPolicyPaths) -> Vec<CoreDenyEntry> {
             (_, Some("node.json")) => "This node's identity key",
             (_, Some("run/admin.sock")) => "Admin socket of this node",
             (_, Some("bots")) => "Other Bots' workspaces (each Bot can reach only its own)",
-            (_, Some("browsers")) => {
-                "Sandboxed browser profiles and runtimes (managed by Core)"
-            }
+            (_, Some("browsers")) => "Sandboxed browser profiles and runtimes (managed by Core)",
             (Some(".ssh"), _) => "SSH private keys",
             (Some(".aws"), _) => "AWS credentials",
             (Some(".gnupg"), _) => "GPG private keys",

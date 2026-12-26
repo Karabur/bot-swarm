@@ -19,9 +19,7 @@ use bs_browser::BrowserRuntime;
 use bs_core::{AllowAllV1PolicyGate, ApprovalGate, SessionScheduler, WorldHub};
 use bs_mcp::{dispatch_tool_call, CallToolParams, CallToolResult, McpContent, McpSessionPrincipal};
 use bs_plugins::OverlayResolver;
-use bs_proto::{
-    BotId, BotManifest, NodeId, SessionId, SessionKind, TriggerProvenance,
-};
+use bs_proto::{BotId, BotManifest, NodeId, SessionId, SessionKind, TriggerProvenance};
 use bs_runtime::providers::{ProviderAuth, ProviderAuthConfig};
 use bs_runtime::{AgentRuntime, RuntimeConfig, RuntimeDeps, SandboxChoice};
 use bs_sandbox::DirectUnsandboxedTestRunner;
@@ -78,7 +76,9 @@ async fn call_mcp(
 async fn production_mcp_browser_open_separates_bot_denies_from_browser_sandbox_and_respects_user_denies(
 ) -> Result<()> {
     if BrowserRuntime::discover(None).is_err() {
-        eprintln!("skipping production MCP browser launch test: no chrome-headless-shell installed");
+        eprintln!(
+            "skipping production MCP browser launch test: no chrome-headless-shell installed"
+        );
         return Ok(());
     }
 
@@ -175,8 +175,7 @@ async fn production_mcp_browser_open_separates_bot_denies_from_browser_sandbox_a
         .to_owned();
 
     // 2. The Bot itself is STILL blocked from accessing `<bot_swarm_home>/browsers` via file exchange.
-    let probe_file = bs_home
-        .join("browsers/active/prof_bot_bot_main/user-data/probe.txt");
+    let probe_file = bs_home.join("browsers/active/prof_bot_bot_main/user-data/probe.txt");
     std::fs::write(&probe_file, b"secret-cookie-data")?;
     let upload_res = call_mcp(
         &runtime,

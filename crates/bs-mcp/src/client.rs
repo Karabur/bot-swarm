@@ -112,8 +112,9 @@ pub fn parse_www_authenticate_resource_metadata(header: &str) -> Option<String> 
 
 /// Validates an external MCP server URL (only `http` and `https` schemes).
 pub fn validate_http_mcp_url(raw: &str) -> ClientResult<url::Url> {
-    let parsed = url::Url::parse(raw.trim())
-        .map_err(|err| McpClientError::Protocol(format!("invalid MCP server URL `{raw}`: {err}")))?;
+    let parsed = url::Url::parse(raw.trim()).map_err(|err| {
+        McpClientError::Protocol(format!("invalid MCP server URL `{raw}`: {err}"))
+    })?;
     match parsed.scheme() {
         "http" | "https" => Ok(parsed),
         other => Err(McpClientError::Protocol(format!(
@@ -461,7 +462,10 @@ impl StdioMcpClient {
                     .remove(&id_num);
                 if let Some(tx) = tx {
                     let outcome = if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
-                        let code = err_val.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+                        let code = err_val
+                            .get("code")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(-32603);
                         let message = err_val
                             .get("message")
                             .and_then(Value::as_str)
@@ -1088,7 +1092,10 @@ impl Drop for HttpMcpClient {
 
 fn parse_jsonrpc_value(val: &Value) -> ClientResult<Value> {
     if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
-        let code = err_val.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+        let code = err_val
+            .get("code")
+            .and_then(Value::as_i64)
+            .unwrap_or(-32603);
         let message = err_val
             .get("message")
             .and_then(Value::as_str)
