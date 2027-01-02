@@ -392,11 +392,35 @@
   background: var(--bs-bg);
   border: 1px solid var(--bs-border);
   border-radius: var(--bs-radius-sm);
-  padding: var(--bs-space-8);
-  overflow-x: auto;
+  padding: var(--bs-space-8) var(--bs-space-8) var(--bs-space-2);
+  /* `scroll` with a slim transparent-track scrollbar works around a macOS WebKit
+     layout bug where `overflow-x: auto` adds a horizontal scrollbar after sibling
+     layout, overlapping the following paragraph. */
+  overflow-x: scroll;
+  overflow-y: hidden;
   font-family: var(--bs-font-mono);
   font-size: var(--bs-font-size-md);
   margin: var(--bs-space-6) 0;
+}
+.bs-md-pre::-webkit-scrollbar,
+.bs-md-table::-webkit-scrollbar {
+  height: 8px;
+}
+.bs-md-pre::-webkit-scrollbar-track,
+.bs-md-table::-webkit-scrollbar-track {
+  background: transparent;
+}
+.bs-md-pre::-webkit-scrollbar-thumb,
+.bs-md-table::-webkit-scrollbar-thumb {
+  background: var(--bs-scrollbar-thumb);
+  border-radius: var(--bs-radius-full);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+.bs-md-pre::-webkit-scrollbar-thumb:hover,
+.bs-md-table::-webkit-scrollbar-thumb:hover {
+  background: var(--bs-scrollbar-thumb-hover);
+  background-clip: content-box;
 }
 .bs-md-inline-code {
   background: var(--bs-bg);
@@ -404,6 +428,43 @@
   border-radius: var(--bs-radius-xs);
   font-family: var(--bs-font-mono);
   font-size: var(--bs-font-size-sm);
+}
+.bs-md-file-ref {
+  appearance: none;
+  display: inline;
+  border: none;
+  color: var(--bs-accent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--bs-accent) 45%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: color var(--bs-motion), text-decoration-color var(--bs-motion);
+}
+.bs-md-file-ref:hover {
+  color: var(--bs-accent-hover);
+  text-decoration-color: currentColor;
+}
+.bs-md-code-file-ref {
+  appearance: none;
+  display: inline;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: var(--bs-accent);
+  font: inherit;
+  line-height: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--bs-accent) 45%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+  transition: color var(--bs-motion), text-decoration-color var(--bs-motion);
+}
+.bs-md-code-file-ref:hover {
+  color: var(--bs-accent-hover);
+  text-decoration-color: currentColor;
 }
 .bs-md-ul, .bs-md-ol { margin: var(--bs-space-4) 0; padding-left: var(--bs-space-20); }
 .bs-md-h { margin: var(--bs-space-8) 0 var(--bs-space-4); font-weight: 600; line-height: 1.3; }
@@ -418,7 +479,8 @@ h4.bs-md-h, h5.bs-md-h, h6.bs-md-h { font-size: 1em; }
   font-size: 0.95em;
   display: block;
   max-width: 100%;
-  overflow-x: auto;
+  overflow-x: scroll;
+  overflow-y: hidden;
 }
 .bs-md-table th, .bs-md-table td {
   border: 1px solid var(--bs-divider);
@@ -462,13 +524,14 @@ h4.bs-md-h, h5.bs-md-h, h6.bs-md-h { font-size: 1em; }
   border-radius: var(--bs-radius-md);
   background: var(--bs-fill-subtle);
   overflow: hidden;
-  cursor: zoom-in;
+  cursor: pointer;
   max-width: 100%;
   vertical-align: middle;
-  transition: border-color var(--bs-motion);
+  transition: border-color var(--bs-motion), opacity var(--bs-motion);
 }
 .bs-md-img-btn:hover {
-  border-color: var(--bs-border-strong);
+  border-color: var(--bs-focus-border);
+  opacity: 0.9;
 }
 .bs-md-img {
   display: block;
@@ -492,6 +555,24 @@ h4.bs-md-h, h5.bs-md-h, h6.bs-md-h { font-size: 1em; }
   background: var(--bs-fill-subtle);
   color: var(--bs-text-muted);
   font-size: var(--bs-font-size-sm);
+}
+
+/* Inline image reference (`image 1`) in composer text and sent messages. */
+.bs-image-ref {
+  appearance: none;
+  display: inline;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: var(--bs-accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color var(--bs-motion);
+}
+.bs-image-ref:hover {
+  color: var(--bs-accent-hover);
 }
 
 /* Full-size image lightbox shared by chat attachments and Markdown images. */

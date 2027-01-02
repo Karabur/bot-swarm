@@ -1,4 +1,11 @@
-import type { BotId, ChatMessage, ProjectId, SessionId, SessionTurnView } from "../../types.js";
+import type {
+  BotId,
+  ChatMessage,
+  ProjectId,
+  SessionId,
+  SessionToolCallView,
+  SessionTurnView,
+} from "../../types.js";
 import {
   PROJECT_WORKSPACE_TOPIC,
   canonicalChannelId,
@@ -122,6 +129,30 @@ export interface TurnAuthor {
   name: string;
 }
 
+function toolCallsEqual(
+  a: SessionToolCallView[] | undefined,
+  b: SessionToolCallView[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.call_id !== y.call_id ||
+      x.summary !== y.summary ||
+      x.detail !== y.detail ||
+      x.output !== y.output ||
+      x.finished_at_ms !== y.finished_at_ms ||
+      x.is_error !== y.is_error ||
+      x.activity_kind !== y.activity_kind
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function turnMessage(turn: SessionTurnView, bot: TurnAuthor): ChatMessage {
   const failed = turn.final_state === "failed" || turn.final_state === "cancelled";
   const body =
@@ -134,6 +165,7 @@ function turnMessage(turn: SessionTurnView, bot: TurnAuthor): ChatMessage {
     body,
     created_at_ms: turn.started_at_ms,
     streaming: !turn.finished,
+    ...(turn.tool_calls.length > 0 ? { tool_calls: turn.tool_calls } : {}),
   };
 }
 
@@ -155,7 +187,8 @@ export function mirrorTurns(
     } else if (
       shown.body !== msg.body ||
       shown.streaming !== msg.streaming ||
-      shown.sender_name !== msg.sender_name
+      shown.sender_name !== msg.sender_name ||
+      !toolCallsEqual(shown.tool_calls, msg.tool_calls)
     ) {
       next = next.map((m, i) => (i === index ? msg : m));
     }

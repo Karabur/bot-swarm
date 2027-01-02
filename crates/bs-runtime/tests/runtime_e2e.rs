@@ -326,6 +326,7 @@ fn streaming_runner() -> Arc<ScriptedRunner> {
                     tool_name: "Edit".to_owned(),
                     activity_kind: ActivityKind::Editing,
                     summary: "Edit(x)".to_owned(),
+                    detail: None,
                 })
                 .await;
             let _ = tx
@@ -349,6 +350,7 @@ fn streaming_runner() -> Arc<ScriptedRunner> {
                     call_id: "c1".to_owned(),
                     tool_name: "Edit".to_owned(),
                     is_error: false,
+                    output: None,
                 })
                 .await;
             let _ = tx
@@ -1790,6 +1792,9 @@ async fn group_chat_read_pages_from_the_cursor_without_skipping() -> Result<()> 
                 mentions: Vec::new(),
                 reply_to_msg_id: None,
                 created_at_ms: 1,
+                source: bs_storage::GROUP_MESSAGE_SOURCE_LOCAL.to_owned(),
+                source_meta: None,
+                attachments: Vec::new(),
             })
             .await?;
     }

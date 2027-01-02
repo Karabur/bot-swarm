@@ -160,6 +160,7 @@ describe("<ActiveSessionsRail>", () => {
       { id: "sess_api", harness: "api:openrouter", state: "waiting_input" },
       { id: "sess_failed", harness: "codex", state: "failed" },
       { id: "sess_cancelled", harness: "agy", state: "cancelled" },
+      { id: "sess_grok", harness: "grok", state: "acting" },
     );
     const { container } = renderWithSdk(<ActiveSessionsRail projectId="proj_acme" />, sdk);
     fireEvent.click(container.querySelector(TOGGLE)!);
@@ -178,6 +179,8 @@ describe("<ActiveSessionsRail>", () => {
     expect(agent("sess_failed")?.getAttribute("data-state")).toBe("failed");
     expect(agent("sess_cancelled")?.getAttribute("aria-label")).toBe("Antigravity · Stopped");
     expect(agent("sess_cancelled")?.getAttribute("data-state")).toBe("cancelled");
+    expect(agent("sess_grok")?.getAttribute("aria-label")).toBe("Grok · Working");
+    expect(agent("sess_grok")?.querySelector("svg")?.getAttribute("data-provider")).toBe("grok");
 
     // No known agent: the state dot stays.
     expect(agent("sess_task_1")).toBeNull();

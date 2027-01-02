@@ -358,6 +358,8 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
         mentions: Vec::new(),
         task_callback: None,
         attachments: Vec::new(),
+        source: None,
+        source_label: None,
     };
     r.insert(
         "chat_history",
@@ -482,10 +484,19 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
     );
     r.insert(
         "group_chat_history",
-        wire(vec![ChatHistoryMessage {
-            mentions: vec!["reviewer".to_owned()],
-            ..history_msg("bot", "Looks good @reviewer")
-        }])?,
+        wire(vec![
+            ChatHistoryMessage {
+                mentions: vec!["reviewer".to_owned()],
+                ..history_msg("bot", "Looks good @reviewer")
+            },
+            ChatHistoryMessage {
+                sender_id: "telegram:42001".to_owned(),
+                sender_name: Some("Alice (@alice)".to_owned()),
+                source: Some("telegram".to_owned()),
+                source_label: Some("Telegram".to_owned()),
+                ..history_msg("user", "From Telegram")
+            },
+        ])?,
     );
     r.insert(
         "chat_attachment_get",
@@ -1063,6 +1074,18 @@ fn host_response_fixtures_are_current() -> anyhow::Result<()> {
                 display_path: "docs/architecture.md".to_owned(),
                 insert_path: "/tmp/repo/docs/architecture.md".to_owned(),
                 opened_at_ms: 1_700_000_000_000,
+            }])?,
+        );
+        r.insert(
+            "project_files_resolve",
+            wire(vec![ResolvedProjectFile {
+                query: "docs/architecture.md:12".to_owned(),
+                mount_id: "local_dir".to_owned(),
+                uri: "local://local_dir/docs/architecture.md".to_owned(),
+                name: "architecture.md".to_owned(),
+                display_path: "docs/architecture.md".to_owned(),
+                insert_path: "/tmp/repo/docs/architecture.md".to_owned(),
+                line: Some(12),
             }])?,
         );
     }

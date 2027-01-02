@@ -344,7 +344,7 @@ pub(crate) fn preamble(secrets: &TurnSecrets) -> Option<String> {
 
 /// Whether `name` is the vault name of an `api:` provider key.
 pub(crate) fn is_provider_key(name: &str) -> bool {
-    matches!(name, "anthropic" | "openai" | "gemini")
+    matches!(name, "anthropic" | "openai" | "gemini" | "xai")
 }
 
 #[cfg(test)]

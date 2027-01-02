@@ -1,8 +1,9 @@
-//! External CLI harness runner (`claude`, `codex`, `agy`) inside OS sandbox (`T3.7`).
+//! External CLI harness runner (`claude`, `codex`, `agy`, `grok`) inside OS sandbox (`T3.7`).
 
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod grok;
 
 use crate::api_runner::builtin_tools::ChunkStream;
 use crate::error::{HarnessError, Result};
@@ -76,15 +77,18 @@ pub enum CliHarnessKind {
     Codex,
     /// Google Antigravity CLI (`agy`).
     Agy,
+    /// xAI Grok Build CLI (`grok`).
+    Grok,
 }
 
-/// Parses `"cli:claude"`, `"cli:codex"`, `"cli:agy"` (or bare `"claude"`, `"codex"`, `"agy"`).
+/// Parses `"cli:claude"`, `"cli:codex"`, `"cli:agy"`, `"cli:grok"` (or bare names).
 pub fn parse_cli_harness_spec(spec: &str) -> Result<CliHarnessKind> {
     let normalized = spec.strip_prefix("cli:").unwrap_or(spec);
     match normalized {
         "claude" => Ok(CliHarnessKind::Claude),
         "codex" => Ok(CliHarnessKind::Codex),
         "agy" => Ok(CliHarnessKind::Agy),
+        "grok" => Ok(CliHarnessKind::Grok),
         other => Err(HarnessError::InvalidHarnessSpec(format!(
             "unsupported CLI harness `{other}` in `{spec}`"
         ))),
@@ -98,11 +102,16 @@ pub struct CliHarnessConfig {
     pub claude_bin: PathBuf,
     pub codex_bin: PathBuf,
     pub agy_bin: PathBuf,
+    pub grok_bin: PathBuf,
     pub mcp_config_dir: PathBuf,
     /// App-owned `HOME` of `agy`. The Core MCP server is registered in its global
     /// `mcp_config.json` before each agy turn (agy has no per-run MCP flag). `None` leaves agy's
     /// config alone, so a personal `~/.gemini` is never written.
     pub agy_home: Option<PathBuf>,
+    /// App-owned `GROK_HOME` of `grok`. The Core MCP server is registered in its `config.toml`
+    /// before each grok turn (grok has no per-run MCP flag). `None` leaves grok's config alone,
+    /// so a personal `~/.grok` is never written.
+    pub grok_home: Option<PathBuf>,
 }
 
 impl Default for CliHarnessConfig {
@@ -113,8 +122,10 @@ impl Default for CliHarnessConfig {
             claude_bin: PathBuf::from("claude"),
             codex_bin: PathBuf::from("codex"),
             agy_bin: PathBuf::from("agy"),
+            grok_bin: PathBuf::from("grok"),
             mcp_config_dir: std::env::temp_dir(),
             agy_home: None,
+            grok_home: None,
         }
     }
 }
@@ -301,6 +312,7 @@ impl CliHarnessRunner {
             CliHarnessKind::Claude => &self.config.claude_bin,
             CliHarnessKind::Codex => &self.config.codex_bin,
             CliHarnessKind::Agy => &self.config.agy_bin,
+            CliHarnessKind::Grok => &self.config.grok_bin,
         }
     }
 }
@@ -351,6 +363,7 @@ impl AgentRunner for CliHarnessRunner {
                 CliHarnessKind::Claude => claude::build_claude_args(&req, mcp_file.path()),
                 CliHarnessKind::Codex => codex::build_codex_args(&req, &self.config.bot_swarm_bin),
                 CliHarnessKind::Agy => agy::build_agy_args(&req, mcp_file.path()),
+                CliHarnessKind::Grok => grok::build_grok_args(&req, mcp_file.path()),
             };
             if kind == CliHarnessKind::Agy {
                 if let Some(home) = &self.config.agy_home {
@@ -363,6 +376,18 @@ impl AgentRunner for CliHarnessRunner {
                     {
                         // The turn still runs, only without the Core MCP tools.
                         tracing::warn!(error = %err, "could not register the Core MCP server for agy");
+                    }
+                }
+            } else if kind == CliHarnessKind::Grok {
+                if let Some(home) = &self.config.grok_home {
+                    let sock = req
+                        .mcp_sock_path
+                        .as_deref()
+                        .filter(|_| req.mcp_token.is_some());
+                    if let Err(err) =
+                        grok::write_grok_mcp_config(home, &self.config.bot_swarm_bin, sock)
+                    {
+                        tracing::warn!(error = %err, "could not register the Core MCP server for grok");
                     }
                 }
             }
@@ -447,6 +472,9 @@ impl AgentRunner for CliHarnessRunner {
                                 }
                                 CliHarnessKind::Agy => {
                                     agy::parse_ndjson_line(&line, &mut parse_state)?
+                                }
+                                CliHarnessKind::Grok => {
+                                    grok::parse_ndjson_line(&line, &req, &mut parse_state)?
                                 }
                             };
                             for ev in events {

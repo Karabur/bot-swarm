@@ -11,9 +11,7 @@ use crate::ipc_commands::{classify_ipc_caller, now_ms_i64};
 use crate::state::DesktopHostState;
 use base64::Engine as _;
 use bs_core::{ContextMountSummary, MAX_CONTEXT_ITEM_BYTES};
-use bs_proto::{
-    sniff_image_mime, PolicyCheckContext, ProjectId, TriggerProvenance, MAX_CHAT_ATTACHMENT_BYTES,
-};
+use bs_proto::{sniff_image_mime, PolicyCheckContext, ProjectId, TriggerProvenance};
 use bs_runtime::NOTES_MOUNT_ID;
 use bs_storage::{RecentFileRecord, StoredTrustStatus};
 use serde::{Deserialize, Serialize};
@@ -25,6 +23,9 @@ const DEFAULT_RECENT_LIMIT: usize = 20;
 const MAX_RECENT_LIMIT: usize = 100;
 const DEFAULT_SEARCH_LIMIT: usize = 30;
 const BINARY_SNIFF_BYTES: usize = 8192;
+const MAX_PREVIEW_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RESOLVE_PATHS: usize = 128;
+const MAX_RESOLVE_PATH_LEN: usize = 1024;
 
 /// One connected resource (context mount) of a Project, ready for the Files UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +151,24 @@ pub struct RecentFileView {
     pub display_path: String,
     pub insert_path: String,
     pub opened_at_ms: i64,
+}
+
+/// One candidate path from chat/Markdown that matched a real file inside the Project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedProjectFile {
+    /// The exact candidate string passed in `paths`.
+    pub query: String,
+    pub mount_id: String,
+    /// Canonical context URI (`local://<mount_id>/<rel_path>`).
+    pub uri: String,
+    /// File basename.
+    pub name: String,
+    /// Relative path inside the mount.
+    pub display_path: String,
+    /// Path or URI to reference this file in chat.
+    pub insert_path: String,
+    /// 1-based line number parsed from `:42`, `:42:10`, or `#L42` when present.
+    pub line: Option<u32>,
 }
 
 impl From<RecentFileRecord> for RecentFileView {
@@ -479,7 +498,7 @@ pub async fn project_files_read_impl(
     let ctx = interactive_policy_ctx(state, pid.clone());
     let view = if let Some(raw) = state
         .project_context
-        .read_raw(&ctx, &uri, &mount_id, MAX_CHAT_ATTACHMENT_BYTES + 1)
+        .read_raw(&ctx, &uri, &mount_id, MAX_PREVIEW_IMAGE_BYTES + 1)
         .await
         .map_err(DesktopError::InvalidArgument)?
     {
@@ -499,7 +518,7 @@ pub async fn project_files_read_impl(
         let insert_path = insert_path_for(&mount, &canonical_uri, &rel_path);
 
         if let Some(sniffed) = sniff_image_mime(&bytes) {
-            if file_size <= MAX_CHAT_ATTACHMENT_BYTES as u64 {
+            if file_size <= MAX_PREVIEW_IMAGE_BYTES as u64 {
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 ProjectFileContentView {
                     project_id: pid.clone(),
@@ -834,6 +853,353 @@ pub async fn project_files_write_note_impl(
     .await
 }
 
+struct LocalMountRoot {
+    mount_id: String,
+    label: String,
+    canonical_root: PathBuf,
+    insert_root: Option<String>,
+    folder_name: Option<String>,
+}
+
+/// Splits an optional `:line`, `:line:col`, `#Lline`, `#Lline-Lend`, or `#anchor` suffix from
+/// a candidate file path. Returns `(base, line)` only when a suffix was stripped.
+fn split_path_and_line(raw: &str) -> Option<(&str, Option<u32>)> {
+    if let Some((base, frag)) = raw.rsplit_once('#') {
+        if !base.is_empty() && !frag.is_empty() && !frag.contains('/') {
+            let line = parse_hash_line(frag);
+            return Some((base, line));
+        }
+    }
+    if let Some((prefix, last)) = raw.rsplit_once(':') {
+        if !prefix.is_empty() && !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(first_num) = last.parse::<u32>() {
+                if let Some((before_line, line_part)) = prefix.rsplit_once(':') {
+                    if !before_line.is_empty()
+                        && !line_part.is_empty()
+                        && line_part.bytes().all(|b| b.is_ascii_digit())
+                        && !before_line.ends_with('/')
+                        && before_line.len() > 1
+                    {
+                        if let Ok(line) = line_part.parse::<u32>() {
+                            if line > 0 {
+                                return Some((before_line, Some(line)));
+                            }
+                        }
+                    }
+                }
+                if first_num > 0 && !prefix.ends_with('/') && prefix.len() > 1 {
+                    return Some((prefix, Some(first_num)));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_hash_line(fragment: &str) -> Option<u32> {
+    let rest = fragment
+        .strip_prefix('L')
+        .or_else(|| fragment.strip_prefix('l'))?;
+    let digits = rest.split('-').next()?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn percent_decode_path(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let val = u8::from_str_radix(hex, 16).ok()?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn build_resolved(
+    query: &str,
+    mount: &LocalMountRoot,
+    canonical: &Path,
+    line: Option<u32>,
+) -> Option<ResolvedProjectFile> {
+    let rel = canonical.strip_prefix(&mount.canonical_root).ok()?;
+    let rel_str = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if rel_str.is_empty() {
+        return None;
+    }
+    let uri = format!("local://{}/{rel_str}", mount.mount_id);
+    let name = file_name_from_path(&rel_str);
+    let insert_path = match &mount.insert_root {
+        Some(root) => PathBuf::from(root)
+            .join(&rel_str)
+            .to_string_lossy()
+            .into_owned(),
+        None => uri.clone(),
+    };
+    Some(ResolvedProjectFile {
+        query: query.to_owned(),
+        mount_id: mount.mount_id.clone(),
+        uri,
+        name,
+        display_path: rel_str,
+        insert_path,
+        line,
+    })
+}
+
+fn resolve_rel_in_mount(
+    query: &str,
+    mount: &LocalMountRoot,
+    rel: &str,
+    line: Option<u32>,
+) -> Option<ResolvedProjectFile> {
+    let mut clean = rel.trim();
+    while let Some(rest) = clean.strip_prefix("./") {
+        clean = rest;
+    }
+    if clean.is_empty() || clean.starts_with('/') {
+        return None;
+    }
+    let rel_path = Path::new(clean);
+    let mut has_normal = false;
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if !has_normal {
+        return None;
+    }
+    let candidate = mount.canonical_root.join(rel_path);
+    let canonical = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical.is_file() || !canonical.starts_with(&mount.canonical_root) {
+        return None;
+    }
+    build_resolved(query, mount, &canonical, line)
+}
+
+fn resolve_candidate_once(
+    query: &str,
+    candidate: &str,
+    line: Option<u32>,
+    mounts: &[LocalMountRoot],
+    user_home: Option<&Path>,
+) -> Option<ResolvedProjectFile> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains('\0') {
+        return None;
+    }
+
+    // 1. Canonical context URI (`local://<mount_id>/<rel_path>`).
+    if let Some(rest) = trimmed.strip_prefix("local://") {
+        let (mount_id, rel) = rest.split_once('/')?;
+        let mount = mounts.iter().find(|m| m.mount_id == mount_id)?;
+        return resolve_rel_in_mount(query, mount, rel, line);
+    }
+
+    // 2. Absolute path, `~/...`, or `file://...` URL — must fall inside a local Project mount.
+    if trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("file://")
+        || trimmed.starts_with("FILE://")
+    {
+        let parsed = crate::chat_attachments::parse_local_image_path(trimmed, user_home).ok()?;
+        if !parsed.is_absolute() {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(&parsed).ok()?;
+        if !canonical.is_file() {
+            return None;
+        }
+        // Prefer the most specific mount (longest canonical_root) if mounts are nested.
+        let mount = mounts
+            .iter()
+            .filter(|m| canonical.starts_with(&m.canonical_root))
+            .max_by_key(|m| m.canonical_root.as_os_str().len())?;
+        return build_resolved(query, mount, &canonical, line);
+    }
+
+    // Reject other URI schemes (e.g. `https://`, `mailto:`, `ssh://`).
+    if trimmed.contains("://") {
+        return None;
+    }
+
+    // 3. Relative path inside any local mount (configured folders first, then Shared Notes).
+    for mount in mounts {
+        if let Some(hit) = resolve_rel_in_mount(query, mount, trimmed, line) {
+            return Some(hit);
+        }
+    }
+
+    // 4. Fallback for multi-folder projects where a path starts with `<mount_folder>/...`.
+    if let Some((first, rest)) = trimmed.split_once('/') {
+        for mount in mounts {
+            if mount.folder_name.as_deref() == Some(first) || mount.label == first {
+                if let Some(hit) = resolve_rel_in_mount(query, mount, rest, line) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_candidate_path(
+    query: &str,
+    mounts: &[LocalMountRoot],
+    user_home: Option<&Path>,
+) -> Option<ResolvedProjectFile> {
+    if let Some(hit) = resolve_candidate_once(query, query, None, mounts, user_home) {
+        return Some(hit);
+    }
+    if let Some(decoded) = percent_decode_path(query) {
+        if let Some(hit) = resolve_candidate_once(query, &decoded, None, mounts, user_home) {
+            return Some(hit);
+        }
+    }
+    if let Some((base, line)) = split_path_and_line(query) {
+        if let Some(hit) = resolve_candidate_once(query, base, line, mounts, user_home) {
+            return Some(hit);
+        }
+        if let Some(decoded) = percent_decode_path(base) {
+            if let Some(hit) = resolve_candidate_once(query, &decoded, line, mounts, user_home) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a batch of candidate file paths against real files inside `project_id`'s trusted
+/// local mounts (configured folders and Shared Notes). Paths that do not match an existing file
+/// inside the Project, or projects pending config trust, are silently omitted.
+pub async fn project_files_resolve_impl(
+    state: &DesktopHostState,
+    project_id: String,
+    paths: Vec<String>,
+) -> Result<Vec<ResolvedProjectFile>> {
+    let pid = project_id.parse::<ProjectId>()?;
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(record) = state.db.projects().get_project(&pid).await? else {
+        return Ok(Vec::new());
+    };
+    if record.trust_status != StoredTrustStatus::Trusted {
+        return Ok(Vec::new());
+    }
+
+    let ctx = interactive_policy_ctx(state, pid);
+    let view = match state.project_context.list_mounts(&ctx).await {
+        Ok(view) => view,
+        Err(msg) if msg.contains("approve") => return Ok(Vec::new()),
+        Err(err) => return Err(DesktopError::InvalidArgument(err)),
+    };
+
+    let mut raw_configured = Vec::new();
+    let mut raw_notes = Vec::new();
+    for summary in view.mounts {
+        if summary.kind != "local_dir" {
+            continue;
+        }
+        let Some(root_str) = summary.details.strip_prefix("root=") else {
+            continue;
+        };
+        let is_notes = summary.mount_id == NOTES_MOUNT_ID;
+        let view_mount = mount_view_from_summary(summary.clone());
+        let entry = (
+            summary.mount_id,
+            view_mount.label,
+            PathBuf::from(root_str),
+            if is_notes { None } else { view_mount.root_path },
+        );
+        if is_notes {
+            raw_notes.push(entry);
+        } else {
+            raw_configured.push(entry);
+        }
+    }
+    raw_configured.extend(raw_notes);
+    if raw_configured.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut unique_paths = Vec::with_capacity(paths.len().min(MAX_RESOLVE_PATHS));
+    let mut seen = std::collections::HashSet::new();
+    for raw in paths {
+        if raw.is_empty() || raw.len() > MAX_RESOLVE_PATH_LEN {
+            continue;
+        }
+        if seen.insert(raw.clone()) {
+            unique_paths.push(raw);
+            if unique_paths.len() >= MAX_RESOLVE_PATHS {
+                break;
+            }
+        }
+    }
+    if unique_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let user_home = bs_storage::os_user_home();
+    tokio::task::spawn_blocking(move || {
+        let mounts: Vec<LocalMountRoot> = raw_configured
+            .into_iter()
+            .filter_map(|(mount_id, label, root, insert_root)| {
+                let canonical_root = std::fs::canonicalize(&root).ok()?;
+                if !canonical_root.is_dir() {
+                    return None;
+                }
+                let folder_name = canonical_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                Some(LocalMountRoot {
+                    mount_id,
+                    label,
+                    canonical_root,
+                    insert_root,
+                    folder_name,
+                })
+            })
+            .collect();
+        if mounts.is_empty() {
+            return Vec::new();
+        }
+        unique_paths
+            .iter()
+            .filter_map(|query| resolve_candidate_path(query, &mounts, user_home.as_deref()))
+            .collect()
+    })
+    .await
+    .map_err(|e| DesktopError::InvalidArgument(format!("could not resolve project files: {e}")))
+}
+
 // ============================================================================
 // Tauri IPC commands (`#[tauri::command(rename_all = "snake_case")]`)
 // ============================================================================
@@ -952,4 +1318,15 @@ pub async fn project_files_write_note(
 ) -> Result<ProjectFileContentView> {
     ensure_own_ui_caller(state.inner(), window.label())?;
     project_files_write_note_impl(state.inner(), project_id, relative_path, content).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn project_files_resolve(
+    window: WebviewWindow,
+    state: State<'_, DesktopHostState>,
+    project_id: String,
+    paths: Vec<String>,
+) -> Result<Vec<ResolvedProjectFile>> {
+    ensure_own_ui_caller(state.inner(), window.label())?;
+    project_files_resolve_impl(state.inner(), project_id, paths).await
 }

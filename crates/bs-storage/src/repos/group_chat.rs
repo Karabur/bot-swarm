@@ -2,10 +2,15 @@
 
 use crate::db::StorageDb;
 use crate::error::Result;
-use bs_proto::{HlcTimestamp, NodeId, ProjectId};
+use bs_proto::{ChatAttachment, HlcTimestamp, NodeId, ProjectId};
 use rusqlite::{params, OptionalExtension, Row};
 use std::collections::HashMap;
 use std::str::FromStr;
+
+/// Default message origin: written directly in Bot Swarm (desktop, mobile, or bot).
+pub const GROUP_MESSAGE_SOURCE_LOCAL: &str = "local";
+/// Message originated from a linked Telegram group chat.
+pub const GROUP_MESSAGE_SOURCE_TELEGRAM: &str = "telegram";
 
 /// Persisted row in the `group_messages` causal log table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +26,13 @@ pub struct GroupMessageRecord {
     pub mentions: Vec<String>,
     pub reply_to_msg_id: Option<String>,
     pub created_at_ms: i64,
+    /// Origin platform of this message (`"local"` or `"telegram"`).
+    pub source: String,
+    /// Optional structured origin metadata (e.g. Telegram chat_id, message_id, user_id,
+    /// username, display_name).
+    pub source_meta: Option<serde_json::Value>,
+    /// Files attached to this group message (e.g. downloaded Telegram images).
+    pub attachments: Vec<ChatAttachment>,
 }
 
 /// Hold reason: the message's HLC is too far ahead of the local wall clock.
@@ -88,14 +100,26 @@ impl GroupChatRepo {
         let mentions_json = serde_json::to_string(&msg.mentions)?;
         let reply_to_msg_id = msg.reply_to_msg_id.clone();
         let created_at_ms = msg.created_at_ms;
+        let source = if msg.source.trim().is_empty() {
+            GROUP_MESSAGE_SOURCE_LOCAL.to_owned()
+        } else {
+            msg.source.clone()
+        };
+        let source_meta_json = msg
+            .source_meta
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let attachments_json = serde_json::to_string(&msg.attachments)?;
 
         self.db
             .write(move |conn| {
                 let inserted = conn.execute(
                     "INSERT OR IGNORE INTO group_messages (
                         msg_id, channel_id, project_id, hlc, origin_node_id,
-                        sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms,
+                        source, source_meta_json, attachments_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         msg_id,
                         channel_id,
@@ -107,7 +131,10 @@ impl GroupChatRepo {
                         body,
                         mentions_json,
                         reply_to_msg_id,
-                        created_at_ms
+                        created_at_ms,
+                        source,
+                        source_meta_json,
+                        attachments_json
                     ],
                 )?;
                 Ok(inserted > 0)
@@ -123,7 +150,8 @@ impl GroupChatRepo {
                 let row = conn
                     .query_row(
                         "SELECT msg_id, channel_id, project_id, hlc, origin_node_id,
-                                sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms
+                                sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms,
+                                source, source_meta_json, attachments_json
                          FROM group_messages
                          WHERE msg_id = ?1",
                         params![id],
@@ -153,7 +181,8 @@ impl GroupChatRepo {
             .read(move |conn| {
                 let mut stmt = conn.prepare(
                     "SELECT msg_id, channel_id, project_id, hlc, origin_node_id,
-                            sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms
+                            sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms,
+                            source, source_meta_json, attachments_json
                      FROM group_messages
                      WHERE channel_id = ?1
                        AND (?2 IS NULL OR hlc > ?2)
@@ -189,7 +218,8 @@ impl GroupChatRepo {
             .read(move |conn| {
                 let mut stmt = conn.prepare(
                     "SELECT msg_id, channel_id, project_id, hlc, origin_node_id,
-                            sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms
+                            sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms,
+                            source, source_meta_json, attachments_json
                      FROM group_messages
                      WHERE channel_id = ?1
                        AND (?2 IS NULL OR hlc <= ?2)
@@ -274,7 +304,8 @@ impl GroupChatRepo {
                 };
                 let mut stmt = conn.prepare(
                     "SELECT msg_id, channel_id, project_id, hlc, origin_node_id,
-                            sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms
+                            sender_kind, sender_id, body, mentions_json, reply_to_msg_id, created_at_ms,
+                            source, source_meta_json, attachments_json
                      FROM group_messages
                      WHERE channel_id = ?1 AND origin_node_id = ?2 AND hlc > ?3
                      ORDER BY hlc ASC
@@ -589,6 +620,19 @@ impl GroupChatRepo {
                      WHERE channel_id >= ?1 AND channel_id < ?2",
                     params![&chan_start, &chan_end],
                 )?;
+                tx.execute(
+                    "DELETE FROM telegram_project_chats WHERE project_id = ?1",
+                    params![&pid],
+                )?;
+                tx.execute(
+                    "DELETE FROM telegram_user_project_access WHERE project_id = ?1",
+                    params![&pid],
+                )?;
+                tx.execute(
+                    "DELETE FROM telegram_message_links
+                     WHERE channel_id >= ?1 AND channel_id < ?2",
+                    params![&chan_start, &chan_end],
+                )?;
                 tx.commit()?;
                 Ok(deleted_msgs)
             })
@@ -737,6 +781,9 @@ struct RawGroupMessageRow {
     mentions_json: String,
     reply_to_msg_id: Option<String>,
     created_at_ms: i64,
+    source: String,
+    source_meta_json: Option<String>,
+    attachments_json: String,
 }
 
 impl RawGroupMessageRow {
@@ -753,10 +800,20 @@ impl RawGroupMessageRow {
             mentions_json: row.get(8)?,
             reply_to_msg_id: row.get(9)?,
             created_at_ms: row.get(10)?,
+            source: row.get(11)?,
+            source_meta_json: row.get(12)?,
+            attachments_json: row.get(13)?,
         })
     }
 
     fn into_record(self) -> Result<GroupMessageRecord> {
+        let source_meta = self
+            .source_meta_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str)
+            .transpose()?;
+        let attachments = serde_json::from_str(&self.attachments_json).unwrap_or_default();
         Ok(GroupMessageRecord {
             msg_id: self.msg_id,
             channel_id: self.channel_id,
@@ -773,6 +830,13 @@ impl RawGroupMessageRow {
             mentions: serde_json::from_str(&self.mentions_json)?,
             reply_to_msg_id: self.reply_to_msg_id,
             created_at_ms: self.created_at_ms,
+            source: if self.source.trim().is_empty() {
+                GROUP_MESSAGE_SOURCE_LOCAL.to_owned()
+            } else {
+                self.source
+            },
+            source_meta,
+            attachments,
         })
     }
 }

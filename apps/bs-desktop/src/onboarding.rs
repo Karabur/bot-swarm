@@ -65,7 +65,12 @@ const STARTER_BOTS: [StarterBot; 2] = [
 ];
 
 /// Agent CLIs the welcome view offers, in order of preference.
-const CLI_PROVIDERS: [ProviderId; 3] = [ProviderId::Claude, ProviderId::Codex, ProviderId::Agy];
+const CLI_PROVIDERS: [ProviderId; 4] = [
+    ProviderId::Claude,
+    ProviderId::Codex,
+    ProviderId::Agy,
+    ProviderId::Grok,
+];
 
 /// One harness the user can pick in the welcome view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

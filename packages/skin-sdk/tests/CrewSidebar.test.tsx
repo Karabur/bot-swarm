@@ -36,6 +36,42 @@ const WRITER = '[data-bot-group="bot_writer"]';
 const ACME = '[data-project-group="proj_acme"]';
 
 describe("<CrewSidebar>", () => {
+  it("switches between Bots and Projects views with two icons, keyboard arrows, and remembers the view", async () => {
+    const sdk = crewSdk();
+    const onOpen = vi.fn();
+    const side = await renderSide(sdk, { onOpen });
+    const botsTab = () => need<HTMLButtonElement>(side.container, '[data-sidebar-view="bot"]');
+    const projectsTab = () => need<HTMLButtonElement>(side.container, '[data-sidebar-view="project"]');
+
+    expect(botsTab().getAttribute("aria-selected")).toBe("true");
+    expect(projectsTab().getAttribute("aria-selected")).toBe("false");
+    expect(side.row(MAIN)).not.toBeNull();
+    expect(side.row(ACME)).toBeNull();
+
+    // Clicking the Projects icon shows Projects and hides Bots without changing the open place.
+    fireEvent.click(projectsTab());
+    expect(projectsTab().getAttribute("aria-selected")).toBe("true");
+    expect(botsTab().getAttribute("aria-selected")).toBe("false");
+    expect(side.row(ACME)).not.toBeNull();
+    expect(side.row(MAIN)).toBeNull();
+    expect(onOpen).not.toHaveBeenCalled();
+
+    // Remembers the chosen view across remount.
+    side.unmount();
+    const again = renderWithSdk(<Side onOpen={onOpen} />, sdk);
+    await waitFor(() => expect(again.container.querySelector(ACME)).not.toBeNull());
+    expect(again.container.querySelector(MAIN)).toBeNull();
+
+    // Arrow keys switch between the two icons and move focus.
+    const againProjects = need<HTMLButtonElement>(again.container, '[data-sidebar-view="project"]');
+    const againBots = need<HTMLButtonElement>(again.container, '[data-sidebar-view="bot"]');
+    fireEvent.keyDown(againProjects, { key: "ArrowLeft" });
+    expect(againBots.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(againBots);
+    expect(again.container.querySelector(MAIN)).not.toBeNull();
+    expect(again.container.querySelector(ACME)).toBeNull();
+  });
+
   it("lists the open topics of each Bot: together by Project, General last, with the Project's mark", async () => {
     const side = await renderSide(crewSdk());
     // General is newer, but it is last. The finished topic is not here.
@@ -53,6 +89,7 @@ describe("<CrewSidebar>", () => {
     const sdk = crewSdk();
     const onOpen = vi.fn();
     const side = await renderSide(sdk, { onOpen });
+    side.click('[data-sidebar-view="project"]');
     expect(side.topics(ACME)).toEqual([]);
     expect(side.projectBots(ACME)).toEqual([]);
     expect(need(side.container, `${ACME} .bs-crew-count`).textContent).toBe("3");
@@ -94,6 +131,7 @@ describe("<CrewSidebar>", () => {
     const sdk = crewSdk();
     const onOpen = vi.fn();
     const side = await renderSide(sdk, { onOpen });
+    side.click('[data-sidebar-view="project"]');
     side.click('[data-toggle-list="project:proj_acme"]');
     side.click('[data-toggle-group="project:proj_acme/bot_main"]');
     expect(side.topics(ACME)).toEqual(["sess_doc"]);
@@ -167,6 +205,7 @@ describe("<CrewSidebar>", () => {
     // It does not open or close by itself.
     side.rerender(<Side />);
     expect(side.topics(ACME)).toEqual([]);
+    side.click('[data-sidebar-view="bot"]');
     expect(side.topics(MAIN)).toHaveLength(3);
   });
 
@@ -181,10 +220,74 @@ describe("<CrewSidebar>", () => {
     );
     expect(side.row('[data-chat-session-id="sess_tax"] [data-sign="needs"]')).not.toBeNull();
     expect(side.row('[data-chat-session-id="sess_sdk"] [data-sign]')).toBeNull();
+    side.click('[data-sidebar-view="project"]');
     expect(side.row(`${ACME} [data-sign="needs"]`)).not.toBeNull();
     // Expanding the Project marks the 0-topic Bot whose approval is waiting there.
     side.click('[data-toggle-list="project:proj_acme"]');
     expect(side.row(`${ACME} [data-project-bot="bot_reviewer"] [data-sign="needs"]`)).not.toBeNull();
+  });
+
+  it("starts a new topic from a Bot row, choosing a Project in Bots view or opening directly under a Project", async () => {
+    const sdk = crewSdk();
+    const onOpen = vi.fn();
+    const side = await renderSide(sdk, { onOpen });
+
+    // In Bots view, clicking the Bot row's new-topic button opens the Project chooser.
+    const newTopicBtn = need<HTMLButtonElement>(side.container, '[data-new-topic="bot_main"]');
+    expect(newTopicBtn.getAttribute("aria-label")).toBe("New topic with Main");
+    fireEvent.click(newTopicBtn);
+    const menu = side.getByRole("dialog", { name: "Choose a Project" });
+    fireEvent.click(need(menu, '[data-target-project="proj_acme"]'));
+    expect(onOpen).toHaveBeenLastCalledWith({
+      kind: "page",
+      door: "bot",
+      botId: "bot_main",
+      projectId: "proj_acme",
+    });
+
+    // Picking General opens the Bot's General page.
+    fireEvent.click(newTopicBtn);
+    const generalMenu = side.getByRole("dialog", { name: "Choose a Project" });
+    fireEvent.click(need(generalMenu, '[data-target-project=""]'));
+    expect(onOpen).toHaveBeenLastCalledWith({
+      kind: "page",
+      door: "bot",
+      botId: "bot_main",
+      projectId: null,
+    });
+
+    // Under a Project, the Bot row's new-topic button opens that Bot in the Project directly.
+    side.click('[data-sidebar-view="project"]');
+    side.click('[data-toggle-list="project:proj_acme"]');
+    const projectBotBtn = need<HTMLButtonElement>(
+      side.container,
+      '[data-new-topic="proj_acme:bot_writer"]',
+    );
+    expect(projectBotBtn.getAttribute("aria-label")).toBe("New topic with Writer in Acme Billing");
+    fireEvent.click(projectBotBtn);
+    expect(onOpen).toHaveBeenLastCalledWith({
+      kind: "page",
+      door: "project",
+      botId: "bot_writer",
+      projectId: "proj_acme",
+    });
+  });
+
+  it("opens General directly from a Bot row's new-topic button when there are no Projects", async () => {
+    const sdk = crewSdk();
+    const snapshot = sdk.store.getSnapshot();
+    sdk.store.loadSnapshot({ ...snapshot, projects: [] });
+    const onOpen = vi.fn();
+    const view = renderWithSdk(<Side onOpen={onOpen} />, sdk);
+    await waitFor(() => expect(view.container.querySelector('[data-new-topic="bot_main"]')).not.toBeNull());
+    fireEvent.click(need(view.container, '[data-new-topic="bot_main"]'));
+    expect(view.queryByRole("dialog")).toBeNull();
+    expect(onOpen).toHaveBeenLastCalledWith({
+      kind: "page",
+      door: "bot",
+      botId: "bot_main",
+      projectId: null,
+    });
   });
 
   it("finishes a topic from its row", async () => {
@@ -264,6 +367,7 @@ describe("the user's order", () => {
   it("moves a Project with the keyboard, and shows Core's order again when it is not saved", async () => {
     const sdk = crewSdk();
     const side = await renderSide(sdk);
+    side.click('[data-sidebar-view="project"]');
     const projects = () =>
       Array.from(side.container.querySelectorAll("[data-project-group]")).map((el) =>
         el.getAttribute("data-project-group"),

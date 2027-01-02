@@ -6,8 +6,8 @@ use anyhow::Result;
 use bs_desktop::ipc_commands::project_save_manifest_impl;
 use bs_desktop::project_files_commands::{
     project_files_list_impl, project_files_mounts_impl, project_files_read_impl,
-    project_files_recent_impl, project_files_record_recent_impl, project_files_search_impl,
-    project_files_write_note_impl, FileContentKind,
+    project_files_recent_impl, project_files_record_recent_impl, project_files_resolve_impl,
+    project_files_search_impl, project_files_write_note_impl, FileContentKind,
 };
 use bs_desktop::state::AckTestExecutor;
 use bs_desktop::trusted_ui::touchid_macos::MockBiometricVerifier;
@@ -240,5 +240,90 @@ async fn project_files_browses_multiple_mounts_reads_formats_and_tracks_recent()
     assert!(global_recent
         .iter()
         .any(|r| r.project_id == ProjectId::new("proj_beta")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_files_resolve_matches_real_project_files_and_rejects_escapes() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = test_state(&tmp).await?;
+
+    let game_dir = tmp.path().join("my-game");
+    std::fs::create_dir_all(game_dir.join("docs/concept"))?;
+    std::fs::create_dir_all(game_dir.join("src"))?;
+    let png1 = game_dir.join("docs/concept/demo1_plain_forest_key_v2.png");
+    let png2 = game_dir.join("docs/concept/demo2_cliff_fortress_key_v2.png");
+    let main_rs = game_dir.join("src/main.rs");
+    std::fs::write(&png1, TINY_PNG)?;
+    std::fs::write(&png2, TINY_PNG)?;
+    std::fs::write(&main_rs, "fn main() {\n    println!(\"hi\");\n}\n")?;
+
+    // File outside the project + symlink escaping the mount must never resolve.
+    let outside = tmp.path().join("outside.png");
+    std::fs::write(&outside, TINY_PNG)?;
+    std::os::unix::fs::symlink(&outside, game_dir.join("docs/escape.png"))?;
+
+    project_save_manifest_impl(
+        &state,
+        None,
+        ProjectManifest {
+            project_id: ProjectId::new("proj_game"),
+            name: "Game".to_owned(),
+            icon: None,
+            bots: Vec::new(),
+            context: vec![ContextMountSpec::LocalDir {
+                path: game_dir.clone(),
+                label: None,
+            }],
+        },
+    )
+    .await?;
+
+    let abs_png1 = std::fs::canonicalize(&png1)?.to_string_lossy().into_owned();
+    let abs_outside = std::fs::canonicalize(&outside)?
+        .to_string_lossy()
+        .into_owned();
+
+    let resolved = project_files_resolve_impl(
+        &state,
+        "proj_game".to_owned(),
+        vec![
+            "docs/concept/demo1_plain_forest_key_v2.png".to_owned(),
+            "./docs/concept/demo2_cliff_fortress_key_v2.png".to_owned(),
+            "src/main.rs:2".to_owned(),
+            "src/main.rs#L2-L3".to_owned(),
+            abs_png1.clone(),
+            "local://local_dir/src/main.rs".to_owned(),
+            // Non-existent, directory, traversal, symlink escape, and outside paths must not match.
+            "docs/concept/missing.png".to_owned(),
+            "docs/concept".to_owned(),
+            "../outside.png".to_owned(),
+            "docs/escape.png".to_owned(),
+            abs_outside,
+        ],
+    )
+    .await?;
+
+    let queries: Vec<&str> = resolved.iter().map(|r| r.query.as_str()).collect();
+    assert_eq!(
+        queries,
+        vec![
+            "docs/concept/demo1_plain_forest_key_v2.png",
+            "./docs/concept/demo2_cliff_fortress_key_v2.png",
+            "src/main.rs:2",
+            "src/main.rs#L2-L3",
+            abs_png1.as_str(),
+            "local://local_dir/src/main.rs",
+        ]
+    );
+    assert_eq!(
+        resolved[0].uri,
+        "local://local_dir/docs/concept/demo1_plain_forest_key_v2.png"
+    );
+    assert_eq!(resolved[0].name, "demo1_plain_forest_key_v2.png");
+    assert_eq!(resolved[0].line, None);
+    assert_eq!(resolved[2].line, Some(2));
+    assert_eq!(resolved[3].line, Some(2));
+    assert_eq!(resolved[4].display_path, "docs/concept/demo1_plain_forest_key_v2.png");
     Ok(())
 }

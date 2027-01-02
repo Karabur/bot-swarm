@@ -13,7 +13,7 @@
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: var(--bs-space-12);
+  gap: var(--bs-space-20);
   flex: 1;
 }
 
@@ -106,8 +106,28 @@
   font-size: var(--bs-font-size-md);
   color: var(--bs-text);
 }
-.bs-msg[data-sender-kind="user"] .bs-msg-head {
+.bs-msg[data-sender-kind="user"]:not([data-source]) .bs-msg-head {
   display: none;
+}
+.bs-msg[data-source="telegram"] {
+  align-self: flex-start;
+  max-width: 88%;
+}
+.bs-msg-source-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--bs-space-4);
+  padding: var(--bs-space-2) var(--bs-space-8);
+  border-radius: var(--bs-radius-full);
+  background: var(--bs-accent-soft);
+  color: var(--bs-accent);
+  font-size: var(--bs-font-size-xs);
+  font-weight: 600;
+  line-height: 1.2;
+}
+.bs-msg-source-icon {
+  width: 11px;
+  height: 11px;
 }
 .bs-msg-body {
   font-size: var(--bs-font-size-lg);
@@ -118,6 +138,28 @@
   font-size: var(--bs-font-size-xs);
   text-align: right;
   color: var(--bs-text-muted);
+}
+/* Date and time appear below a message on hover/focus without shifting surrounding layout. */
+.bs-msg-time {
+  position: absolute;
+  top: calc(100% + var(--bs-space-2));
+  left: var(--bs-text-box-padding-x);
+  font-size: var(--bs-font-size-xs);
+  line-height: 1.2;
+  color: var(--bs-text-muted);
+  opacity: 0;
+  pointer-events: none;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  transition: opacity var(--bs-motion);
+}
+.bs-msg[data-sender-kind="user"] .bs-msg-time {
+  left: auto;
+  right: var(--bs-text-box-padding-x);
+}
+.bs-msg:hover .bs-msg-time,
+.bs-msg:focus-visible .bs-msg-time {
+  opacity: 0.85;
 }
 /* The message that the search found: a quiet fill that goes away. */
 .bs-msg[data-found] {
@@ -179,14 +221,27 @@
   outline: none;
 }
 
-/* "Bot is working" row below the last message. */
+/* "Bot is working" row and live tool calls below the last message. */
+.bs-working-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-4);
+  padding: var(--bs-space-4) var(--bs-text-box-padding-x);
+}
 .bs-working {
   display: flex;
   align-items: center;
   gap: var(--bs-space-8);
-  padding: var(--bs-space-4) var(--bs-text-box-padding-x);
   font-size: var(--bs-font-size-md);
   color: var(--bs-text-muted);
+}
+.bs-working-time {
+  font-size: var(--bs-font-size-xs);
+  color: var(--bs-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.bs-working[data-phase="waiting_human"] {
+  color: var(--bs-warning);
 }
 /* A brain that pulses gently while the Bot thinks. */
 .bs-working-icon {
@@ -196,12 +251,242 @@
   color: var(--bs-accent);
   animation: bs-working-think 1.4s infinite ease-in-out;
 }
+/* Waiting uses a calm clock breathe so it looks distinct from active thinking. */
+.bs-working[data-phase="waiting"] .bs-working-icon {
+  color: var(--bs-text-muted);
+  animation: bs-working-wait 2.4s infinite ease-in-out;
+}
+.bs-working[data-phase="waiting_human"] .bs-working-icon {
+  color: var(--bs-warning);
+  animation: none;
+}
 @keyframes bs-working-think {
   0%, 100% { opacity: 0.45; transform: scale(0.92); }
   50% { opacity: 1; transform: scale(1.06); }
 }
+@keyframes bs-working-wait {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
 @media (prefers-reduced-motion: reduce) {
-  .bs-working-icon { animation: none; opacity: 0.8; }
+  .bs-working-icon,
+  .bs-working[data-phase="waiting"] .bs-working-icon {
+    animation: none;
+    opacity: 0.8;
+  }
+}
+
+/* Live and finished tool calls: quiet rows without heavy frames, expandable on click. */
+.bs-tool-calls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-2);
+  padding-left: calc(var(--bs-icon-size) + var(--bs-space-8));
+}
+.bs-tool-item {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.bs-tool-row {
+  appearance: none;
+  box-sizing: border-box;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--bs-space-6);
+  min-width: 0;
+  padding: var(--bs-space-2) var(--bs-space-4);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  font-family: inherit;
+  font-size: var(--bs-font-size-sm);
+  text-align: left;
+  color: var(--bs-text-muted);
+  cursor: pointer;
+  transition: background var(--bs-motion);
+}
+.bs-tool-row:hover {
+  background: var(--bs-fill-subtle);
+}
+.bs-tool-row:focus-visible {
+  outline: 2px solid var(--bs-accent);
+  outline-offset: 1px;
+}
+.bs-tool-item[data-expanded="true"] .bs-tool-row {
+  align-items: flex-start;
+}
+.bs-tool-item[data-tool-state="running"] .bs-tool-row,
+.bs-tool-item[data-tool-state="waiting"] .bs-tool-row {
+  color: var(--bs-text);
+}
+.bs-tool-item[data-tool-state="waiting_human"] .bs-tool-row {
+  color: var(--bs-warning);
+}
+.bs-tool-item[data-tool-state="error"] .bs-tool-row {
+  color: var(--bs-danger);
+}
+.bs-tool-icon {
+  flex: none;
+  width: var(--bs-font-size-sm);
+  height: var(--bs-font-size-sm);
+  color: var(--bs-text-muted);
+}
+.bs-tool-item[data-expanded="true"] .bs-tool-icon {
+  margin-top: var(--bs-space-2);
+}
+.bs-tool-item[data-tool-state="running"] .bs-tool-icon {
+  color: var(--bs-accent);
+}
+.bs-tool-item[data-tool-state="waiting"] .bs-tool-icon {
+  color: var(--bs-text-muted);
+}
+.bs-tool-item[data-tool-state="waiting_human"] .bs-tool-icon {
+  color: var(--bs-warning);
+}
+.bs-tool-item[data-tool-state="done"] .bs-tool-icon {
+  color: var(--bs-success);
+}
+.bs-tool-item[data-tool-state="error"] .bs-tool-icon {
+  color: var(--bs-danger);
+}
+.bs-tool-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--bs-font-mono);
+  font-size: var(--bs-font-size-sm);
+}
+.bs-tool-item[data-expanded="true"] .bs-tool-summary {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.bs-tool-row-end {
+  flex: none;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--bs-space-4);
+}
+.bs-tool-time {
+  font-size: var(--bs-font-size-xs);
+  color: var(--bs-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.bs-tool-expand-icon {
+  flex: none;
+  width: var(--bs-font-size-xs);
+  height: var(--bs-font-size-xs);
+  color: var(--bs-text-muted);
+}
+.bs-tool-detail {
+  margin: var(--bs-space-2) 0 var(--bs-space-6) calc(var(--bs-font-size-sm) + var(--bs-space-10));
+  padding: var(--bs-space-8) var(--bs-space-10);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-fill-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-6);
+  user-select: text;
+}
+.bs-tool-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--bs-space-4);
+  font-size: var(--bs-font-size-xs);
+  color: var(--bs-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.bs-tool-detail-name {
+  font-family: var(--bs-font-mono);
+}
+.bs-tool-detail-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-2);
+}
+.bs-tool-detail-label {
+  font-size: var(--bs-font-size-xs);
+  font-weight: 600;
+  color: var(--bs-text-muted);
+}
+.bs-tool-detail-pre {
+  margin: 0;
+  font-family: var(--bs-font-mono);
+  font-size: var(--bs-font-size-xs);
+  line-height: 1.45;
+  color: var(--bs-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.bs-tool-detail-pre[data-error="true"] {
+  color: var(--bs-danger);
+}
+.bs-tool-history {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-4);
+}
+.bs-tool-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--bs-space-4);
+  align-self: flex-start;
+  max-width: 100%;
+  min-height: var(--bs-control-height-sm);
+  padding: var(--bs-space-2) var(--bs-space-6) var(--bs-space-2) var(--bs-space-2);
+  border: none;
+  border-radius: var(--bs-radius-sm);
+  background: transparent;
+  color: var(--bs-text-muted);
+  font-family: inherit;
+  font-size: var(--bs-font-size-sm);
+  cursor: pointer;
+  transition: background var(--bs-motion), color var(--bs-motion);
+}
+.bs-tool-toggle:hover {
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text);
+}
+.bs-tool-toggle:focus-visible {
+  outline: 2px solid var(--bs-accent);
+  outline-offset: 1px;
+}
+.bs-tool-chevron {
+  flex: none;
+  width: var(--bs-font-size-sm);
+  height: var(--bs-font-size-sm);
+}
+.bs-tool-toggle-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bs-tool-failed-count {
+  flex: none;
+  color: var(--bs-danger);
+}
+.bs-tool-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-2);
+  padding-left: var(--bs-space-12);
+}
+.bs-msg-tools {
+  margin-top: var(--bs-space-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--bs-space-4);
 }
 
 /* A small action button under a message. */
@@ -247,10 +532,15 @@
   border: 1px solid var(--bs-border-strong);
   border-radius: var(--bs-radius-md);
   background: var(--bs-fill-subtle);
-  cursor: zoom-in;
+  cursor: pointer;
   overflow: hidden;
   max-width: 220px;
   max-height: 160px;
+  transition: border-color var(--bs-motion), opacity var(--bs-motion);
+}
+.bs-msg-attachment:hover:not(:disabled) {
+  border-color: var(--bs-focus-border);
+  opacity: 0.9;
 }
 .bs-msg-attachment:disabled {
   cursor: default;

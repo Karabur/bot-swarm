@@ -381,6 +381,9 @@ async fn put_message(env: &Env, id: &str, channel: &str, project: Option<&str>) 
             mentions: Vec::new(),
             reply_to_msg_id: None,
             created_at_ms: 1,
+            source: bs_storage::GROUP_MESSAGE_SOURCE_LOCAL.to_owned(),
+            source_meta: None,
+            attachments: Vec::new(),
         })
         .await?;
     Ok(())

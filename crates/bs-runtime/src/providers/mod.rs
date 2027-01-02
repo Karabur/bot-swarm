@@ -12,8 +12,10 @@
 //! - **agy** — Google sign-in with the paste-code (out-of-band) flow under an app-owned
 //!   `HOME` and file token storage (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE`), or a Gemini API key
 //!   injected as `GEMINI_API_KEY`.
-//! - **anthropic / openai / gemini** — API keys for `api:*` harnesses, stored under the
-//!   existing vault names `anthropic` / `openai` / `gemini`.
+//! - **grok** — `grok login --oauth` (browser), `grok login --device-auth`, or an xAI API key
+//!   injected as `XAI_API_KEY`, all with an app-owned `GROK_HOME` (`auth.json` stored on disk).
+//! - **anthropic / openai / gemini / xai** — API keys for `api:*` harnesses, stored under the
+//!   existing vault names `anthropic` / `openai` / `gemini` / `xai`.
 //!
 //! App-owned state lives in `~/.bot-swarm/providers/<provider>/`. Agents never get the user's
 //! personal CLI state (`~/.claude`, `~/.codex`, `~/.gemini`, …) or the Keychain.
@@ -54,34 +56,42 @@ pub enum ProviderId {
     Codex,
     /// `agy` CLI (Google Antigravity).
     Agy,
+    /// `grok` CLI (xAI Grok Build).
+    Grok,
     /// Anthropic API key for `api:anthropic/*`.
     Anthropic,
     /// OpenAI API key for `api:openai/*`.
     Openai,
     /// Gemini API key for `api:gemini/*`.
     Gemini,
+    /// xAI API key for `api:xai/*` (Grok).
+    Xai,
 }
 
 impl ProviderId {
     /// Every managed provider, CLIs first.
-    pub const ALL: [ProviderId; 6] = [
+    pub const ALL: [ProviderId; 8] = [
         ProviderId::Claude,
         ProviderId::Codex,
         ProviderId::Agy,
+        ProviderId::Grok,
         ProviderId::Anthropic,
         ProviderId::Openai,
         ProviderId::Gemini,
+        ProviderId::Xai,
     ];
 
-    /// Stable identifier (`claude`, `codex`, `agy`, `anthropic`, `openai`, `gemini`).
+    /// Stable identifier (`claude`, `codex`, `agy`, `grok`, `anthropic`, `openai`, `gemini`, `xai`).
     pub const fn as_str(self) -> &'static str {
         match self {
             ProviderId::Claude => "claude",
             ProviderId::Codex => "codex",
             ProviderId::Agy => "agy",
+            ProviderId::Grok => "grok",
             ProviderId::Anthropic => "anthropic",
             ProviderId::Openai => "openai",
             ProviderId::Gemini => "gemini",
+            ProviderId::Xai => "xai",
         }
     }
 
@@ -98,9 +108,11 @@ impl ProviderId {
             ProviderId::Claude => "Claude Code (claude)",
             ProviderId::Codex => "OpenAI Codex (codex)",
             ProviderId::Agy => "Google Antigravity (agy)",
+            ProviderId::Grok => "Grok Build (grok)",
             ProviderId::Anthropic => "Anthropic API",
             ProviderId::Openai => "OpenAI API",
             ProviderId::Gemini => "Gemini API",
+            ProviderId::Xai => "xAI API (Grok)",
         }
     }
 
@@ -110,6 +122,7 @@ impl ProviderId {
             ProviderId::Claude => Some("claude"),
             ProviderId::Codex => Some("codex"),
             ProviderId::Agy => Some("agy"),
+            ProviderId::Grok => Some("grok"),
             _ => None,
         }
     }
@@ -120,6 +133,7 @@ impl ProviderId {
             CliHarnessKind::Claude => ProviderId::Claude,
             CliHarnessKind::Codex => ProviderId::Codex,
             CliHarnessKind::Agy => ProviderId::Agy,
+            CliHarnessKind::Grok => ProviderId::Grok,
         }
     }
 
@@ -131,13 +145,13 @@ impl ProviderId {
                 SignInMethod::PasteToken,
                 SignInMethod::ApiKey,
             ],
-            ProviderId::Codex => &[
+            ProviderId::Codex | ProviderId::Grok => &[
                 SignInMethod::Browser,
                 SignInMethod::DeviceCode,
                 SignInMethod::ApiKey,
             ],
             ProviderId::Agy => &[SignInMethod::GoogleOauth, SignInMethod::ApiKey],
-            ProviderId::Anthropic | ProviderId::Openai | ProviderId::Gemini => {
+            ProviderId::Anthropic | ProviderId::Openai | ProviderId::Gemini | ProviderId::Xai => {
                 &[SignInMethod::ApiKey]
             }
         }
@@ -149,9 +163,11 @@ impl ProviderId {
             ProviderId::Claude => &[SECRET_CLAUDE_OAUTH, SECRET_CLAUDE_API_KEY],
             ProviderId::Codex => &[],
             ProviderId::Agy => &[SECRET_AGY_API_KEY],
+            ProviderId::Grok => &[SECRET_GROK_API_KEY],
             ProviderId::Anthropic => &["anthropic"],
             ProviderId::Openai => &["openai"],
             ProviderId::Gemini => &["gemini"],
+            ProviderId::Xai => &["xai"],
         }
     }
 }
@@ -168,6 +184,8 @@ pub const SECRET_CLAUDE_OAUTH: &str = "cli.claude.oauth_token";
 pub const SECRET_CLAUDE_API_KEY: &str = "cli.claude.api_key";
 /// Vault secret holding a Gemini API key used by the `agy` CLI.
 pub const SECRET_AGY_API_KEY: &str = "cli.agy.api_key";
+/// Vault secret holding an xAI API key used by the `grok` CLI.
+pub const SECRET_GROK_API_KEY: &str = "cli.grok.api_key";
 
 /// How a user signs in to a provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -225,6 +243,15 @@ impl SignInMethod {
             SignInMethod::Browser => "Sign in with ChatGPT (browser)",
             SignInMethod::DeviceCode => "Sign in with ChatGPT (device code)",
             SignInMethod::GoogleOauth => "Sign in with Google",
+        }
+    }
+
+    /// Provider-aware label for a method picker.
+    pub const fn label_for(self, provider: ProviderId) -> &'static str {
+        match (provider, self) {
+            (ProviderId::Grok, SignInMethod::Browser) => "Sign in with xAI (browser)",
+            (ProviderId::Grok, SignInMethod::DeviceCode) => "Sign in with xAI (device code)",
+            _ => self.label(),
         }
     }
 }
@@ -368,6 +395,11 @@ impl ProviderAuthConfig {
         self.provider_dir(ProviderId::Agy).join("home")
     }
 
+    /// `GROK_HOME` for `grok` (holds `auth.json` and `config.toml`).
+    pub fn grok_home(&self) -> PathBuf {
+        self.provider_dir(ProviderId::Grok).join("home")
+    }
+
     fn metadata_path(&self, provider: ProviderId) -> PathBuf {
         self.provider_dir(provider).join("signin.json")
     }
@@ -432,6 +464,7 @@ const AGY_ENV_CREDENTIALS: &[&str] = &[
     "GOOGLE_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
 ];
+const GROK_ENV_CREDENTIALS: &[&str] = &["XAI_API_KEY", "GROK_API_KEY", "GROK_HOME"];
 
 struct FlowHandle {
     provider: ProviderId,
@@ -494,6 +527,7 @@ impl ProviderAuth {
             self.config.claude_login_home(),
             self.config.codex_home(),
             self.config.agy_home(),
+            self.config.grok_home(),
         ];
         for dir in dirs {
             create_private_dir(&dir)?;
@@ -502,6 +536,10 @@ impl ProviderAuth {
         let codex_config = self.config.codex_home().join("config.toml");
         if !codex_config.exists() {
             std::fs::write(&codex_config, "cli_auth_credentials_store = \"file\"\n")?;
+        }
+        let grok_config = self.config.grok_home().join("config.toml");
+        if !grok_config.exists() {
+            std::fs::write(&grok_config, "[cli]\nauto_update = false\n")?;
         }
         Ok(())
     }
@@ -558,7 +596,7 @@ impl ProviderAuth {
                 .iter()
                 .map(|m| MethodInfo {
                     id: *m,
-                    label: m.label().to_owned(),
+                    label: m.label_for(provider).to_owned(),
                 })
                 .collect(),
             detail: None,
@@ -604,6 +642,26 @@ impl ProviderAuth {
                 .join("auth.json")
                 .is_file()
                 .then(|| record.map_or(SignInMethod::Browser, |r| r.method));
+        }
+        if provider == ProviderId::Grok {
+            if let Some(record) = record.filter(|r| provider.methods().contains(&r.method)) {
+                return match record.method {
+                    SignInMethod::Browser | SignInMethod::DeviceCode => self
+                        .config
+                        .grok_home()
+                        .join("auth.json")
+                        .is_file()
+                        .then_some(record.method),
+                    SignInMethod::ApiKey => Some(SignInMethod::ApiKey),
+                    _ => None,
+                };
+            }
+            if self.config.grok_home().join("auth.json").is_file() {
+                return Some(SignInMethod::Browser);
+            }
+            return self
+                .secret_exists(SECRET_GROK_API_KEY)
+                .then_some(SignInMethod::ApiKey);
         }
         if let Some(record) = record.filter(|r| provider.methods().contains(&r.method)) {
             return Some(record.method);
@@ -804,6 +862,7 @@ impl ProviderAuth {
                 }
                 create_private_dir(&home)?;
             }
+            ProviderId::Grok => remove_if_exists(&self.config.grok_home().join("auth.json"))?,
             _ => {}
         }
         let method = self.read_record(provider).map(|r| r.method);
@@ -893,6 +952,11 @@ impl ProviderAuth {
                             tracing::warn!(%provider, error = %err, "could not remove the previous credential")
                         }
                     }
+                }
+                // Grok prefers `auth.json` over `XAI_API_KEY`, so clear any prior OAuth session
+                // when switching to an API key.
+                if provider == ProviderId::Grok {
+                    let _ = remove_if_exists(&self.config.grok_home().join("auth.json"));
                 }
                 account
             }
@@ -1059,6 +1123,23 @@ impl ProviderAuth {
                 } else if self.read_record(ProviderId::Agy).map(|r| r.method)
                     != Some(SignInMethod::GoogleOauth)
                 {
+                    return Err(not_signed_in());
+                }
+            }
+            CliHarnessKind::Grok => {
+                let home = self.config.grok_home();
+                cred.env_remove = GROK_ENV_CREDENTIALS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect();
+                cred.env
+                    .insert("GROK_HOME".to_owned(), home.to_string_lossy().into_owned());
+                cred.writable.push(home.clone());
+                if let Some(key) = read(SECRET_GROK_API_KEY)? {
+                    cred.env.insert("XAI_API_KEY".to_owned(), key.to_string());
+                    cred.scrub
+                        .push((SECRET_GROK_API_KEY.to_owned(), key.to_string()));
+                } else if !home.join("auth.json").is_file() {
                     return Err(not_signed_in());
                 }
             }

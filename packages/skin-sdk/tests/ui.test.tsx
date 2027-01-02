@@ -14,6 +14,10 @@ describe("<ProviderLogo>", () => {
     const claude = render(<ProviderLogo providerId="claude" />).container.querySelector("svg")!;
     expect(claude.getAttribute("data-provider")).toBe("claude");
     expect(claude.getAttribute("fill")).toBe("currentColor");
+
+    const grok = render(<ProviderLogo providerId="grok" />).container.querySelector("svg")!;
+    expect(grok.getAttribute("data-provider")).toBe("grok");
+    expect(grok.getAttribute("fill")).toBe("currentColor");
   });
 });
 
@@ -167,5 +171,184 @@ describe("<Markdown>", () => {
     expect(fallbackLink.getAttribute("href")).toBe("https://example.com/chart.png");
     fireEvent.click(fallbackLink);
     expect(onExternal).toHaveBeenCalledWith("https://example.com/chart.png");
+  });
+
+  it("makes project file paths clickable only when they resolve to real project files", async () => {
+    const sdk = createTestSdk();
+    sdk.transport.onInvoke("project_files_resolve", (args) => {
+      const paths = (args?.paths as string[]) ?? [];
+      return paths.flatMap((query): Array<{
+        query: string;
+        mount_id: string;
+        uri: string;
+        name: string;
+        display_path: string;
+        insert_path: string;
+        line: number | null;
+      }> => {
+        if (query === "docs/concept/demo1_plain_forest_key_v2.png") {
+          return [
+            {
+              query,
+              mount_id: "local_dir",
+              uri: "local://local_dir/docs/concept/demo1_plain_forest_key_v2.png",
+              name: "demo1_plain_forest_key_v2.png",
+              display_path: "docs/concept/demo1_plain_forest_key_v2.png",
+              insert_path: "/repo/docs/concept/demo1_plain_forest_key_v2.png",
+              line: null,
+            },
+          ];
+        }
+        if (query === "docs/concept/demo2_cliff_fortress_key_v2.png") {
+          return [
+            {
+              query,
+              mount_id: "local_dir",
+              uri: "local://local_dir/docs/concept/demo2_cliff_fortress_key_v2.png",
+              name: "demo2_cliff_fortress_key_v2.png",
+              display_path: "docs/concept/demo2_cliff_fortress_key_v2.png",
+              insert_path: "/repo/docs/concept/demo2_cliff_fortress_key_v2.png",
+              line: null,
+            },
+          ];
+        }
+        if (query === "src/main.rs:42") {
+          return [
+            {
+              query,
+              mount_id: "local_dir",
+              uri: "local://local_dir/src/main.rs",
+              name: "main.rs",
+              display_path: "src/main.rs",
+              insert_path: "/repo/src/main.rs",
+              line: 42,
+            },
+          ];
+        }
+        return [];
+      });
+    });
+
+    const onOpenFile = vi.fn();
+    const text = [
+      "1. **Равнина и лес:** `docs/concept/demo1_plain_forest_key_v2.png`",
+      "2. **Обрыв:** `docs/concept/demo2_cliff_fortress_key_v2.png`",
+      "Missing `docs/missing.png` stays code, and bare src/main.rs:42 opens at line 42.",
+    ].join("\n");
+
+    const host = renderWithSdk(
+      <Markdown text={text} projectId="proj_acme" onOpenFile={onOpenFile} />,
+      sdk,
+    ).container;
+
+    await waitFor(() =>
+      expect(host.querySelectorAll("button[data-file-path]").length).toBe(3),
+    );
+
+    const png1 = host.querySelector(
+      'button[data-file-path="docs/concept/demo1_plain_forest_key_v2.png"]',
+    )!;
+    const png2 = host.querySelector(
+      'button[data-file-path="docs/concept/demo2_cliff_fortress_key_v2.png"]',
+    )!;
+    const mainRs = host.querySelector('button[data-file-path="src/main.rs"]')!;
+
+    fireEvent.click(png1);
+    fireEvent.click(png2);
+    fireEvent.click(mainRs);
+
+    expect(onOpenFile).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        uri: "local://local_dir/docs/concept/demo1_plain_forest_key_v2.png",
+        line: null,
+      }),
+    );
+    expect(onOpenFile).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        uri: "local://local_dir/docs/concept/demo2_cliff_fortress_key_v2.png",
+        line: null,
+      }),
+    );
+    expect(onOpenFile).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({
+        uri: "local://local_dir/src/main.rs",
+        line: 42,
+      }),
+    );
+
+    // Non-matching inline code remains a regular <code> element, never a button.
+    expect(host.querySelector('button[data-file-path="docs/missing.png"]')).toBeNull();
+    expect(Array.from(host.querySelectorAll("code")).map((el) => el.textContent)).toContain(
+      "docs/missing.png",
+    );
+  });
+
+  it("makes real project file paths inside fenced code blocks clickable while leaving globs plain", async () => {
+    const sdk = createTestSdk();
+    const realFiles = new Set([
+      "/Users/ant/work/super-game/docs/concept/demo1_plain_start_godot_v1.jpg",
+      "/Users/ant/work/super-game/docs/concept/demo1_plain_road_godot_v1.jpg",
+    ]);
+    sdk.transport.onInvoke("project_files_resolve", (args) => {
+      const paths = (args?.paths as string[]) ?? [];
+      return paths.flatMap((query) =>
+        realFiles.has(query)
+          ? [
+              {
+                query,
+                mount_id: "local_dir",
+                uri: `local://local_dir/${query.replace("/Users/ant/work/super-game/", "")}`,
+                name: query.split("/").at(-1) ?? query,
+                display_path: query.replace("/Users/ant/work/super-game/", ""),
+                insert_path: query,
+                line: null,
+              },
+            ]
+          : [],
+      );
+    });
+
+    const onOpenFile = vi.fn();
+    const text = [
+      "```",
+      "/Users/ant/work/super-game/docs/concept/demo1_plain_start_godot_v1.jpg",
+      "/Users/ant/work/super-game/docs/concept/demo1_plain_road_godot_v1.jpg",
+      "```",
+      "",
+      "```",
+      "open /Users/ant/work/super-game/docs/concept/demo*_godot_v1.jpg",
+      "```",
+    ].join("\n");
+
+    const host = renderWithSdk(
+      <Markdown text={text} projectId="proj_acme" onOpenFile={onOpenFile} />,
+      sdk,
+    ).container;
+
+    await waitFor(() =>
+      expect(host.querySelectorAll("pre button[data-file-path]").length).toBe(2),
+    );
+    const buttons = Array.from(host.querySelectorAll("pre button[data-file-path]"));
+    expect(buttons.map((b) => b.getAttribute("data-file-path"))).toEqual([
+      "docs/concept/demo1_plain_start_godot_v1.jpg",
+      "docs/concept/demo1_plain_road_godot_v1.jpg",
+    ]);
+
+    fireEvent.click(buttons[0]!);
+    expect(onOpenFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        uri: "local://local_dir/docs/concept/demo1_plain_start_godot_v1.jpg",
+      }),
+    );
+
+    // The glob command stays plain text inside its code block.
+    const pres = host.querySelectorAll("pre");
+    expect(pres[1]?.querySelectorAll("button").length).toBe(0);
+    expect(pres[1]?.textContent).toBe(
+      "open /Users/ant/work/super-game/docs/concept/demo*_godot_v1.jpg",
+    );
   });
 });

@@ -52,13 +52,13 @@ describe("<ChatPane>", () => {
     // @bot autocomplete inserts slug and returns focus to input.
     chat.type("Hey @rev");
     fireEvent.click(container.querySelector('[data-mention-bot="bot_reviewer"]')!);
-    expect(chat.input().value).toBe("Hey @reviewer ");
+    expect(chat.value()).toBe("Hey @reviewer ");
     expect(container.querySelector('[data-testid="mention-autocomplete"]')).toBeNull();
     expect(document.activeElement).toBe(chat.input());
 
     // Send message.
     fireEvent.click(container.querySelector('[data-action="send-chat"]')!);
-    expect(chat.input().value).toBe("");
+    expect(chat.value()).toBe("");
     await waitFor(() => expect(chat.messageIds().length).toBeGreaterThanOrEqual(2));
     expect(chat.callsOf("chat_send_message")[0]).toEqual({
       bot_id: "bot_main",
@@ -172,9 +172,9 @@ describe("<ChatPane>", () => {
     chat.input().blur();
     chat.setProps({ ...DM, botId: "bot_reviewer" });
     expect(document.activeElement).toBe(chat.input());
-    expect(chat.input().value).toBe("");
+    expect(chat.value()).toBe("");
     chat.setProps(DM);
-    expect(chat.input().value).toBe("half a thought");
+    expect(chat.value()).toBe("half a thought");
   });
 
   it("posts to group chat channels, supports mention pills, and follows Project switches", async () => {
@@ -194,7 +194,7 @@ describe("<ChatPane>", () => {
 
     chat.type("Check");
     fireEvent.click(chat.container.querySelector('[title="Mention Reviewer"]')!);
-    expect(chat.input().value).toBe("Check @reviewer ");
+    expect(chat.value()).toBe("Check @reviewer ");
 
     // Switching Project redirects the workspace channel to the new Project.
     chat.setProps({

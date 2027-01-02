@@ -868,7 +868,7 @@ async fn check_bot_toml_on_disk(
     )))
 }
 
-/// Accepts `claude`/`codex`/`agy`, `cli:<name>`, and `api:<provider>/<model>`.
+/// Accepts `claude`/`codex`/`agy`/`grok`, `cli:<name>`, and `api:<provider>/<model>`.
 fn normalize_harness(raw: &str) -> std::result::Result<String, Blocked> {
     let trimmed = raw.trim();
     if trimmed.starts_with("api:") {
@@ -877,8 +877,8 @@ fn normalize_harness(raw: &str) -> std::result::Result<String, Blocked> {
     }
     let kind = parse_cli_harness_spec(trimmed).map_err(|_| {
         Blocked(format!(
-            "Unsupported harness `{trimmed}` (expected cli:claude, cli:codex, cli:agy, or \
-             api:<provider>/<model>)"
+            "Unsupported harness `{trimmed}` (expected cli:claude, cli:codex, cli:agy, cli:grok, \
+             or api:<provider>/<model>)"
         ))
     })?;
     Ok(format!("cli:{}", cli_name(kind)))
@@ -889,6 +889,7 @@ fn cli_name(kind: CliHarnessKind) -> &'static str {
         CliHarnessKind::Claude => "claude",
         CliHarnessKind::Codex => "codex",
         CliHarnessKind::Agy => "agy",
+        CliHarnessKind::Grok => "grok",
     }
 }
 
@@ -1066,17 +1067,22 @@ async fn plan_cli(
         let mut cli_config = CliHarnessConfig {
             bot_swarm_bin: config.bot_swarm_bin.clone(),
             mcp_config_dir: config.mcp_config_dir.clone(),
-            // agy reads MCP servers only from its global config in its app-owned HOME.
+            // agy and grok read MCP servers from their app-owned home configs.
             agy_home: shared
                 .providers
                 .as_ref()
                 .map(|providers| providers.config().agy_home()),
+            grok_home: shared
+                .providers
+                .as_ref()
+                .map(|providers| providers.config().grok_home()),
             ..CliHarnessConfig::default()
         };
         match kind {
             CliHarnessKind::Claude => cli_config.claude_bin = binary,
             CliHarnessKind::Codex => cli_config.codex_bin = binary,
             CliHarnessKind::Agy => cli_config.agy_bin = binary,
+            CliHarnessKind::Grok => cli_config.grok_bin = binary,
         }
         let mut runner = CliHarnessRunner::new(
             cli_config,
@@ -1247,6 +1253,7 @@ fn provider_secret(provider: &ApiProviderKind) -> Option<(&'static str, &'static
         ApiProviderKind::Anthropic { .. } => Some(("anthropic", "api.anthropic.com")),
         ApiProviderKind::OpenAi { .. } => Some(("openai", "api.openai.com")),
         ApiProviderKind::Gemini { .. } => Some(("gemini", "generativelanguage.googleapis.com")),
+        ApiProviderKind::Xai { .. } => Some(("xai", "api.x.ai")),
         ApiProviderKind::Ollama { .. } => None,
     }
 }
@@ -1430,6 +1437,7 @@ async fn forward_events(
     // Assistant text streamed as deltas since the current streamed message began.
     let mut streamed_text: Option<String> = None;
     let mut thinking_open = false;
+    let mut active_tools: Vec<(String, ActivityKind)> = Vec::new();
     let mut usage_by_model: Vec<(Option<String>, TokenUsage)> = Vec::new();
     while let Some(event) = rx.recv().await {
         match event {
@@ -1467,8 +1475,39 @@ async fn forward_events(
                 }
             }
             HarnessEvent::ThinkingDelta(text) => sink.thinking(&text),
-            HarnessEvent::ToolStarted { activity_kind, .. } => sink.tool_started(activity_kind),
-            HarnessEvent::ToolFinished { .. } => sink.tool_finished(),
+            HarnessEvent::ToolStarted {
+                call_id,
+                tool_name,
+                activity_kind,
+                summary,
+                detail,
+            } => {
+                if let Some(existing) = active_tools.iter_mut().find(|(id, _)| id == &call_id) {
+                    existing.1 = activity_kind;
+                } else {
+                    active_tools.push((call_id.clone(), activity_kind));
+                }
+                let effective =
+                    dominant_active_tool_activity(&active_tools).unwrap_or(activity_kind);
+                sink.tool_call_started(
+                    &call_id,
+                    &tool_name,
+                    activity_kind,
+                    &summary,
+                    detail,
+                    effective,
+                );
+            }
+            HarnessEvent::ToolFinished {
+                call_id,
+                tool_name,
+                is_error,
+                output,
+            } => {
+                active_tools.retain(|(id, _)| id != &call_id);
+                let remaining = dominant_active_tool_activity(&active_tools);
+                sink.tool_call_finished(&call_id, &tool_name, is_error, output, remaining);
+            }
             HarnessEvent::SubagentSpawned(sub) => sink.subagent_spawned(sub),
             HarnessEvent::SubagentUpdated(sub) => sink.subagent_updated(sub),
             HarnessEvent::SubagentFinished {
@@ -1483,6 +1522,24 @@ async fn forward_events(
     }
     record_token_usage(&shared, &sink, &scope, usage_by_model).await;
     external_id
+}
+
+/// Picks the activity to display while one or more tool calls are in flight:
+/// `WaitingHuman` wins, then `Waiting`, otherwise the most recently started active tool.
+fn dominant_active_tool_activity(active_tools: &[(String, ActivityKind)]) -> Option<ActivityKind> {
+    if active_tools
+        .iter()
+        .any(|(_, a)| *a == ActivityKind::WaitingHuman)
+    {
+        return Some(ActivityKind::WaitingHuman);
+    }
+    if active_tools
+        .iter()
+        .any(|(_, a)| *a == ActivityKind::Waiting)
+    {
+        return Some(ActivityKind::Waiting);
+    }
+    active_tools.last().map(|(_, a)| *a)
 }
 
 async fn record_token_usage(
@@ -1577,5 +1634,125 @@ impl Drop for McpTokenGuard {
         if let Some((server, _)) = self.shared.mcp_server() {
             server.revoke_session_token(&self.session_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tool_activity_tests {
+    use super::*;
+    use bs_core::WorldHub;
+    use bs_proto::{NodeId, SessionState, WorldDelta, WorldSession};
+
+    #[test]
+    fn parallel_tool_finish_keeps_remaining_wait_activity_until_all_tools_end() {
+        let node = NodeId::new("node_local");
+        let hub = Arc::new(WorldHub::with_local_node_id(node.clone()));
+        let sid = SessionId::new("sess_parallel_tools");
+        hub.upsert_session(WorldSession {
+            id: sid.clone(),
+            kind: SessionKind::Chat,
+            node_id: node,
+            project_id: None,
+            bot_id: None,
+            origin_session_id: None,
+            title: "Chat".to_owned(),
+            state: SessionState::Thinking,
+            activity: ActivityKind::Thinking,
+            worktree_branch: None,
+            harness: None,
+            progress: None,
+            complexity: None,
+            dag_steps: Vec::new(),
+            token_usage: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+        let mut rx = hub.subscribe();
+        let sink = SessionEventSink::new(Arc::clone(&hub), sid.clone());
+
+        let mut active = vec![
+            ("c1".to_owned(), ActivityKind::Reading),
+            ("c2".to_owned(), ActivityKind::Waiting),
+        ];
+        let eff = dominant_active_tool_activity(&active).unwrap_or(ActivityKind::Reading);
+        assert_eq!(eff, ActivityKind::Waiting);
+        sink.tool_call_started(
+            "c1",
+            "Read",
+            ActivityKind::Reading,
+            "Read(a.png)",
+            Some("a.png".to_owned()),
+            eff,
+        );
+        sink.tool_call_started(
+            "c2",
+            "Bash",
+            ActivityKind::Waiting,
+            "Bash(sleep 420)",
+            Some("sleep 420".to_owned()),
+            eff,
+        );
+
+        // Quick tool finishes while sleep is still running: session must stay Acting + Waiting.
+        active.retain(|(id, _)| id != "c1");
+        sink.tool_call_finished(
+            "c1",
+            "Read",
+            false,
+            Some("ok".to_owned()),
+            dominant_active_tool_activity(&active),
+        );
+        let mid = hub.session(&sid).expect("session exists");
+        assert_eq!(mid.state, SessionState::Acting);
+        assert_eq!(mid.activity, ActivityKind::Waiting);
+
+        // Last tool finishes: session returns to Thinking.
+        active.retain(|(id, _)| id != "c2");
+        sink.tool_call_finished(
+            "c2",
+            "Bash",
+            false,
+            None,
+            dominant_active_tool_activity(&active),
+        );
+        let after = hub.session(&sid).expect("session exists");
+        assert_eq!(after.state, SessionState::Thinking);
+        assert_eq!(after.activity, ActivityKind::Thinking);
+
+        let mut saw_started = Vec::new();
+        let mut saw_finished = Vec::new();
+        while let Ok(delta) = rx.try_recv() {
+            match delta {
+                WorldDelta::SessionToolStarted {
+                    call_id,
+                    summary,
+                    activity_kind,
+                    ..
+                } => saw_started.push((call_id, summary, activity_kind)),
+                WorldDelta::SessionToolFinished {
+                    call_id, is_error, ..
+                } => saw_finished.push((call_id, is_error)),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            saw_started,
+            vec![
+                (
+                    "c1".to_owned(),
+                    "Read(a.png)".to_owned(),
+                    ActivityKind::Reading
+                ),
+                (
+                    "c2".to_owned(),
+                    "Bash(sleep 420)".to_owned(),
+                    ActivityKind::Waiting
+                ),
+            ]
+        );
+        assert_eq!(
+            saw_finished,
+            vec![("c1".to_owned(), false), ("c2".to_owned(), false)]
+        );
     }
 }

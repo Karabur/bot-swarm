@@ -232,6 +232,9 @@ async fn restarted_node_keeps_its_hlc() -> Result<()> {
             mentions: Vec::new(),
             reply_to_msg_id: None,
             created_at_ms: 1,
+            source: bs_storage::GROUP_MESSAGE_SOURCE_LOCAL.to_owned(),
+            source_meta: None,
+            attachments: Vec::new(),
         })
         .await?;
     assert_eq!(pull(&a, &b).await?.inserted_count, 1);
@@ -286,6 +289,9 @@ async fn clock_skewed_peer_does_not_wedge_the_channel() -> Result<()> {
             mentions: Vec::new(),
             reply_to_msg_id: None,
             created_at_ms: 1,
+            source: bs_storage::GROUP_MESSAGE_SOURCE_LOCAL.to_owned(),
+            source_meta: None,
+            attachments: Vec::new(),
         })
         .await?;
     // B's clock is right, so B holds it and relays nothing of it.

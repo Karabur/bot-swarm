@@ -662,8 +662,10 @@ fn request_exit(app: &AppHandle, kind: ExitKind) {
         .collect();
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
+        crate::ui_state::save_ui_state_on_exit(&app_handle);
         let host = app_handle.state::<DesktopHostState>();
         stop_sessions_for_exit(&host.scheduler, &sessions).await;
+        crate::ui_state::save_ui_state_on_exit(&app_handle);
         app_handle.exit(0);
     });
 }
@@ -684,8 +686,10 @@ pub fn exit_for_self_update(app: &AppHandle) {
         .collect();
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
+        crate::ui_state::save_ui_state_on_exit(&app_handle);
         let host = app_handle.state::<DesktopHostState>();
         stop_sessions_for_exit(&host.scheduler, &sessions).await;
+        crate::ui_state::save_ui_state_on_exit(&app_handle);
         app_handle.exit(0);
     });
 }

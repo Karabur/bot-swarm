@@ -1,14 +1,21 @@
-import type { BotId, SessionId, WorldBot } from "../../types.js";
+import type {
+  ActivityKind,
+  BotId,
+  SessionId,
+  SessionToolCallView,
+  WorldBot,
+} from "../../types.js";
 import { EVERYONE_LABEL, PROJECT_WORKSPACE_TOPIC, channelDisplayName } from "../../utils/channels.js";
 import type { WorldStore } from "../../world-store.js";
 import type { ChatTarget, Conversation } from "./conversation.js";
 
 /** Session states in which a Bot is still working on a chat turn. */
-const BUSY_STATES = new Set(["queued", "thinking", "acting"]);
+const BUSY_STATES = new Set(["queued", "thinking", "acting", "waiting_subagents"]);
 
 /** Words for the "working" row, by the Bot's current activity. */
 const ACTIVITY_LABELS: Record<string, string> = {
   thinking: "Thinking",
+  waiting: "Waiting",
   reading: "Reading files",
   editing: "Editing files",
   running_cli: "Running commands",
@@ -17,6 +24,15 @@ const ACTIVITY_LABELS: Record<string, string> = {
   chatting: "Writing",
   waiting_human: "Waiting for you",
 };
+
+/** Visual phase of the working indicator so thinking, tool execution, and waiting look distinct. */
+export type WorkingPhase =
+  | "idle"
+  | "sending"
+  | "thinking"
+  | "working"
+  | "waiting"
+  | "waiting_human";
 
 /** The Bot that a direct chat talks to: the chosen Bot, or the first Bot of the Project. */
 export function targetBotId(world: WorldStore, target: ChatTarget): BotId | undefined {
@@ -60,11 +76,92 @@ export interface WorkingStatus {
   botWorking: boolean;
   /** The text of the "working" row. Empty when nobody works. */
   label: string;
+  /** Distinct phase (`thinking` vs `waiting` vs `working` vs `waiting_human`). */
+  phase: WorkingPhase;
+  /** Fine-grained activity driving icon choice. */
+  activity: ActivityKind;
+  /** Tool calls currently in flight during the active turn. */
+  activeTools: SessionToolCallView[];
+  /** Every tool call observed in the active turn (completed and in flight), oldest first. */
+  turnTools: SessionToolCallView[];
+  /** Epoch ms when the active turn started, when known from telemetry. */
+  startedAtMs?: number;
 }
 
-const IDLE: WorkingStatus = { busy: false, botWorking: false, label: "" };
+const EMPTY_TOOLS: SessionToolCallView[] = [];
+
+const IDLE: WorkingStatus = {
+  busy: false,
+  botWorking: false,
+  label: "",
+  phase: "idle",
+  activity: "idle",
+  activeTools: EMPTY_TOOLS,
+  turnTools: EMPTY_TOOLS,
+};
+
 /** The pane's message is on its way and the Bot has not started on it. */
-const SENDING: WorkingStatus = { busy: true, botWorking: false, label: "Sending…" };
+const SENDING: WorkingStatus = {
+  busy: true,
+  botWorking: false,
+  label: "Sending…",
+  phase: "sending",
+  activity: "thinking",
+  activeTools: EMPTY_TOOLS,
+  turnTools: EMPTY_TOOLS,
+};
+
+function phaseForActivity(activity: ActivityKind): WorkingPhase {
+  switch (activity) {
+    case "waiting_human":
+      return "waiting_human";
+    case "waiting":
+      return "waiting";
+    case "reading":
+    case "editing":
+    case "running_cli":
+    case "testing":
+    case "committing":
+      return "working";
+    case "thinking":
+    case "chatting":
+    case "idle":
+      return "thinking";
+  }
+}
+
+/** Plausible Unix epoch ms (after 2001); ignores synthetic small timestamps in test fixtures. */
+const MIN_EPOCH_MS = 1_000_000_000_000;
+
+function validEpochMs(ms: number | undefined): number | undefined {
+  return ms !== undefined && ms >= MIN_EPOCH_MS ? ms : undefined;
+}
+
+function turnStartMs(
+  busySinceMs: number | undefined,
+  turnTools: SessionToolCallView[],
+  turnStartedAtMs: number | undefined,
+  sessionUpdatedAtMs: number | undefined,
+): number | undefined {
+  let earliest = validEpochMs(busySinceMs);
+  const consider = (ms: number | undefined): void => {
+    const valid = validEpochMs(ms);
+    if (valid !== undefined && (earliest === undefined || valid < earliest)) {
+      earliest = valid;
+    }
+  };
+  consider(turnStartedAtMs);
+  for (const tool of turnTools) {
+    consider(tool.started_at_ms);
+  }
+  return earliest ?? validEpochMs(sessionUpdatedAtMs);
+}
+
+function dominantToolActivity(activeTools: SessionToolCallView[]): ActivityKind | undefined {
+  if (activeTools.some((t) => t.activity_kind === "waiting_human")) return "waiting_human";
+  if (activeTools.some((t) => t.activity_kind === "waiting")) return "waiting";
+  return activeTools.at(-1)?.activity_kind;
+}
 
 /**
  * Whether the Bot (DM) or any Bot of the Project (group) is working now, and what to show.
@@ -76,23 +173,62 @@ export function workingStatus(
   conversation: Conversation,
 ): WorkingStatus {
   if (target.mode === "group") {
-    const names = world
-      .getBots(target.projectId)
-      .filter((b) => b.state === "working")
-      .map((b) => b.name);
-    if (names.length === 0) return IDLE;
+    const workingBots = world.getBots(target.projectId).filter((b) => b.state === "working");
+    if (workingBots.length === 0) return IDLE;
+    const names = workingBots.map((b) => b.name);
     const who = names.length <= 2 ? names.join(" and ") : `${names.length} Bots`;
-    const label = `${who} ${names.length === 1 ? "is" : "are"} working`;
-    return { busy: true, botWorking: true, label };
+    const allWaiting = workingBots.every((b) => b.activity === "waiting");
+    const verb = allWaiting ? "waiting" : "working";
+    const label = `${who} ${names.length === 1 ? "is" : "are"} ${verb}`;
+    return {
+      busy: true,
+      botWorking: true,
+      label,
+      phase: allWaiting ? "waiting" : "thinking",
+      activity: allWaiting ? "waiting" : "thinking",
+      activeTools: EMPTY_TOOLS,
+      turnTools: EMPTY_TOOLS,
+    };
   }
   const { sessionId } = conversation;
   const session = sessionId ? world.getSession(sessionId) : undefined;
-  const turnOpen = sessionId ? world.getSessionTurns(sessionId).some((t) => !t.finished) : false;
+  const turns = sessionId ? world.getSessionTurns(sessionId) : [];
+  let openTurn = undefined;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (!turns[i].finished) {
+      openTurn = turns[i];
+      break;
+    }
+  }
+  const turnOpen = openTurn !== undefined;
   if (!(sessionId && botWorksIn(world, sessionId))) return conversation.sending ? SENDING : IDLE;
-  const activity = session?.activity ?? "thinking";
+
+  const turnTools = openTurn?.tool_calls ?? EMPTY_TOOLS;
+  const activeTools = turnTools.filter((t) => t.finished_at_ms === undefined);
+  const activity: ActivityKind =
+    session?.state === "waiting_subagents"
+      ? "waiting"
+      : (dominantToolActivity(activeTools) ?? session?.activity ?? "thinking");
+  const phase = phaseForActivity(activity);
   const what =
     session?.state === "queued" && !turnOpen
       ? "Starting"
-      : (ACTIVITY_LABELS[activity] ?? "Working");
-  return { busy: true, botWorking: true, label: `${what}…` };
+      : session?.state === "waiting_subagents"
+        ? "Waiting for subagents"
+        : (ACTIVITY_LABELS[activity] ?? "Working");
+  return {
+    busy: true,
+    botWorking: true,
+    label: `${what}…`,
+    phase,
+    activity,
+    activeTools,
+    turnTools,
+    startedAtMs: turnStartMs(
+      world.getSessionBusySince(sessionId),
+      turnTools,
+      openTurn?.started_at_ms,
+      session && BUSY_STATES.has(session.state) ? session.updated_at_ms : undefined,
+    ),
+  };
 }

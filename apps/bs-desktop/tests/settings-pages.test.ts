@@ -13,6 +13,7 @@ const PAGES = [
   "settings.html",
   "browser.html",
   "mcp.html",
+  "telegram.html",
   "ssh-keys.html",
   "audit.html",
 ];

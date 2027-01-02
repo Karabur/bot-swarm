@@ -118,6 +118,9 @@ For a visual change, check the affected screens with representative data.
   waiting and failed states? Can they complete the task with the keyboard?
 - [ ] At normal and narrow widths, do long names, dense lists and empty states leave
   the main action accessible? Check that controls do not overlap or shift on hover.
+- [ ] Are blocks, frames and hover backgrounds kept to a minimum — each justified by
+  better UX rather than added by default — preferring changes to the element's own
+  color, view or state?
 - [ ] Does background activity leave the user's selection, focus and draft intact?
 
 Further reading includes [Refactoring UI](https://refactoringui.com/) on spacing and

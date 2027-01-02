@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import type { ChatMessage, ProjectId, SessionId } from "../../types.js";
+import type { ChatMessage, ProjectId, ResolvedProjectFile, SessionId } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
 import type { WorkingStatus } from "./chat-status.js";
 import type { ChatMode, Conversation, FocusMessage } from "./conversation.js";
 import { Message } from "./Message.js";
 import "./MessageList.css";
 import { MessageMenu } from "./MessageMenu.js";
+import { LiveToolCalls, formatDuration, iconForActivity, useNowTick } from "./ToolCalls.js";
 import type { FollowLatest } from "./useFollowLatest.js";
 
 export interface MessageListProps {
@@ -21,6 +22,7 @@ export interface MessageListProps {
   onRetry: (message: ChatMessage) => void;
   onSpinOff: (message: ChatMessage) => void;
   onInspectSession?: (sessionId: SessionId) => void;
+  onOpenFile?: (file: ResolvedProjectFile) => void;
 }
 
 /** The transcript of a conversation: its messages, oldest first, in a list that scrolls. */
@@ -65,13 +67,14 @@ export function MessageList(props: MessageListProps): ReactNode {
                 onRetry={props.onRetry}
                 onOpenMenu={(opened, x, y) => setMenu({ message: opened, x, y })}
                 onInspectSession={props.onInspectSession}
+                onOpenFile={props.onOpenFile}
               />
             );
           })}
           {working.busy && (
-            <div className="bs-working" role="status" aria-live="polite" data-testid="bot-working">
-              <Icon name="brain" className="bs-working-icon" />
-              <span>{working.label}</span>
+            <div className="bs-working-block">
+              <WorkingIndicator key={conversation.sessionId ?? props.mode} working={working} />
+              <LiveToolCalls tools={working.turnTools} />
             </div>
           )}
         </div>
@@ -86,5 +89,45 @@ export function MessageList(props: MessageListProps): ReactNode {
         />
       )}
     </>
+  );
+}
+
+/** Show total elapsed time beside the active working row once the turn lasts longer than 30 seconds. */
+const LONG_TURN_THRESHOLD_MS = 30_000;
+
+function WorkingIndicator({ working }: { working: WorkingStatus }): ReactNode {
+  const trackElapsed = working.botWorking;
+  const [fallbackStartedAt, setFallbackStartedAt] = useState<number | undefined>(() =>
+    trackElapsed ? Date.now() : undefined,
+  );
+  useEffect(() => {
+    setFallbackStartedAt((prev) => (trackElapsed ? (prev ?? Date.now()) : undefined));
+  }, [trackElapsed]);
+
+  const now = useNowTick(trackElapsed);
+  const startedAt = working.startedAtMs ?? fallbackStartedAt ?? now;
+  const elapsedMs = trackElapsed ? now - startedAt : 0;
+  const elapsed =
+    trackElapsed && elapsedMs > LONG_TURN_THRESHOLD_MS ? formatDuration(elapsedMs, false) : "";
+
+  return (
+    <div
+      className="bs-working"
+      role="status"
+      aria-live="polite"
+      data-testid="bot-working"
+      data-phase={working.phase}
+    >
+      <Icon
+        name={working.phase === "sending" ? "brain" : iconForActivity(working.activity)}
+        className="bs-working-icon"
+      />
+      <span>{working.label}</span>
+      {elapsed && (
+        <span className="bs-working-time" data-testid="bot-working-time">
+          {elapsed}
+        </span>
+      )}
+    </div>
   );
 }

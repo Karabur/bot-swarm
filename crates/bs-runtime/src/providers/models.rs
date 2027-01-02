@@ -9,7 +9,8 @@
 use super::text;
 use super::{
     ProviderAuth, ProviderId, AGY_ENV_CREDENTIALS, CLAUDE_ENV_CREDENTIALS, CODEX_ENV_CREDENTIALS,
-    SECRET_AGY_API_KEY, SECRET_CLAUDE_API_KEY, SECRET_CLAUDE_OAUTH,
+    GROK_ENV_CREDENTIALS, SECRET_AGY_API_KEY, SECRET_CLAUDE_API_KEY, SECRET_CLAUDE_OAUTH,
+    SECRET_GROK_API_KEY,
 };
 use bs_harnesses::{
     builtin_cli_models, set_live_cli_models, validate_model_id, CliHarnessKind, CliModelEntry,
@@ -36,11 +37,14 @@ const MAX_CLI_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum stderr captured from a CLI probe.
 const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
 
-const CLI_KINDS: [CliHarnessKind; 3] = [
+const CLI_KINDS: [CliHarnessKind; 4] = [
     CliHarnessKind::Claude,
     CliHarnessKind::Codex,
     CliHarnessKind::Agy,
+    CliHarnessKind::Grok,
 ];
+
+const API_PROVIDERS: [&str; 4] = ["anthropic", "openai", "gemini", "xai"];
 
 /// Where a provider's currently loaded model list came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +124,7 @@ fn cli_key(kind: CliHarnessKind) -> &'static str {
         CliHarnessKind::Claude => "claude",
         CliHarnessKind::Codex => "codex",
         CliHarnessKind::Agy => "agy",
+        CliHarnessKind::Grok => "grok",
     }
 }
 
@@ -128,6 +133,7 @@ fn cli_label(kind: CliHarnessKind) -> &'static str {
         CliHarnessKind::Claude => "Claude Code (claude)",
         CliHarnessKind::Codex => "OpenAI Codex (codex)",
         CliHarnessKind::Agy => "Google Antigravity (agy)",
+        CliHarnessKind::Grok => "Grok Build (grok)",
     }
 }
 
@@ -136,6 +142,7 @@ fn api_label(provider: &str) -> String {
         "anthropic" => "Anthropic API".to_owned(),
         "openai" => "OpenAI API".to_owned(),
         "gemini" => "Gemini API".to_owned(),
+        "xai" => "xAI API (Grok)".to_owned(),
         other => format!("{other} API"),
     }
 }
@@ -230,7 +237,7 @@ impl ModelCatalog {
         }
 
         if let Some(persisted) = persisted {
-            for api_name in ["anthropic", "openai", "gemini"] {
+            for api_name in API_PROVIDERS {
                 let key = format!("api:{api_name}");
                 if let Some(entry) = persisted.providers.get(&key) {
                     let models = sanitize_entries(entry.models.clone());
@@ -331,7 +338,7 @@ impl ModelCatalog {
                 providers.push(entry.clone());
             }
         }
-        for api_name in ["anthropic", "openai", "gemini"] {
+        for api_name in API_PROVIDERS {
             if let Some(entry) = guard.api.get(api_name) {
                 providers.push(entry.clone());
             }
@@ -353,13 +360,24 @@ impl ModelCatalog {
         let _guard = self.refresh_lock.lock().await;
         self.refreshing.store(true, Ordering::SeqCst);
 
-        let (claude_res, codex_res, agy_res, anthropic_api, openai_api, gemini_api) = tokio::join!(
+        let (
+            claude_res,
+            codex_res,
+            agy_res,
+            grok_res,
+            anthropic_api,
+            openai_api,
+            gemini_api,
+            xai_api,
+        ) = tokio::join!(
             discover_claude_models(providers),
             discover_codex_models(providers),
             discover_agy_models(providers),
+            discover_grok_models(providers),
             discover_anthropic_api_models(providers),
             discover_openai_api_models(providers),
             discover_gemini_api_models(providers),
+            discover_xai_api_models(providers),
         );
 
         let refreshed_at = now_ms();
@@ -368,9 +386,11 @@ impl ModelCatalog {
             apply_cli_probe(&mut inner, CliHarnessKind::Claude, claude_res, refreshed_at);
             apply_cli_probe(&mut inner, CliHarnessKind::Codex, codex_res, refreshed_at);
             apply_cli_probe(&mut inner, CliHarnessKind::Agy, agy_res, refreshed_at);
+            apply_cli_probe(&mut inner, CliHarnessKind::Grok, grok_res, refreshed_at);
             apply_api_probe(&mut inner, "anthropic", anthropic_api, refreshed_at);
             apply_api_probe(&mut inner, "openai", openai_api, refreshed_at);
             apply_api_probe(&mut inner, "gemini", gemini_api, refreshed_at);
+            apply_api_probe(&mut inner, "xai", xai_api, refreshed_at);
             inner.refreshed_at_ms = Some(refreshed_at);
             build_persisted(&inner)
         };
@@ -838,6 +858,117 @@ async fn discover_agy_models(providers: &Arc<ProviderAuth>) -> ProbeOutcome {
             }
         }
         Err(err) => ProbeOutcome::Note(err),
+    }
+}
+
+async fn discover_grok_models(providers: &Arc<ProviderAuth>) -> ProbeOutcome {
+    let Some(binary) = crate::config::find_executable("grok", &providers.config().search_path)
+    else {
+        return ProbeOutcome::Skipped;
+    };
+    let _ = providers.ensure_dirs();
+
+    let mut env = HashMap::new();
+    env.insert(
+        "GROK_HOME".to_owned(),
+        providers
+            .config()
+            .grok_home()
+            .to_string_lossy()
+            .into_owned(),
+    );
+    env.insert("NO_COLOR".to_owned(), "1".to_owned());
+
+    let p = Arc::clone(providers);
+    let api_key = tokio::task::spawn_blocking(move || {
+        if !p.has_signin_record(ProviderId::Grok) {
+            return None;
+        }
+        p.store()
+            .get_secret(SECRET_GROK_API_KEY)
+            .ok()
+            .map(|v| v.to_string())
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(key) = api_key {
+        env.insert("XAI_API_KEY".to_owned(), key);
+    }
+
+    match run_cli_capture(
+        &binary,
+        &["models"],
+        providers.config().grok_home(),
+        &env,
+        GROK_ENV_CREDENTIALS,
+        1024 * 1024,
+    )
+    .await
+    {
+        Ok((success, stdout, stderr)) => {
+            if !success {
+                let tail = text::tail_lines(&text::strip_ansi(&stderr), 2, &[]);
+                let msg = if tail.is_empty() {
+                    "`grok models` failed.".to_owned()
+                } else {
+                    format!("`grok models` failed: {tail}")
+                };
+                return ProbeOutcome::Note(msg);
+            }
+            let models = parse_grok_models_output(&stdout);
+            if models.is_empty() {
+                ProbeOutcome::Note("`grok models` returned no models.".to_owned())
+            } else {
+                ProbeOutcome::Models(models)
+            }
+        }
+        Err(err) => ProbeOutcome::Note(err),
+    }
+}
+
+async fn discover_xai_api_models(providers: &Arc<ProviderAuth>) -> ProbeOutcome {
+    let p = Arc::clone(providers);
+    let key = tokio::task::spawn_blocking(move || {
+        if !p.has_signin_record(ProviderId::Xai) {
+            return None;
+        }
+        p.store().get_secret("xai").ok().map(|v| v.to_string())
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(key) = key else {
+        return ProbeOutcome::Skipped;
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(API_PROBE_TIMEOUT)
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => return ProbeOutcome::Note(format!("HTTP client error: {err}")),
+    };
+    let resp = match client
+        .get("https://api.x.ai/v1/models")
+        .bearer_auth(&key)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return ProbeOutcome::Note(format!("Could not reach xAI API: {err}")),
+    };
+    if !resp.status().is_success() {
+        return ProbeOutcome::Note(format!("xAI API returned HTTP {}", resp.status()));
+    }
+    let body = match resp.text().await {
+        Ok(t) => t,
+        Err(err) => return ProbeOutcome::Note(format!("Could not read xAI response: {err}")),
+    };
+    let models = parse_xai_api_models_json(&body);
+    if models.is_empty() {
+        ProbeOutcome::Skipped
+    } else {
+        ProbeOutcome::Models(models)
     }
 }
 
@@ -1782,6 +1913,173 @@ fn looks_like_model_slug(token: &str) -> bool {
         })
 }
 
+/// Parses `grok models` output (verified with `grok 1.0.70`, which prints `Default model: <id>`
+/// and `Available models:\n  * <id> (default)\n  - <id>`).
+pub fn parse_grok_models_output(raw: &str) -> Vec<CliModelEntry> {
+    let stripped = text::strip_ansi(raw);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut default_id: Option<String> = None;
+    let mut entries: Vec<CliModelEntry> = Vec::new();
+
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            let list = val
+                .as_array()
+                .or_else(|| val.get("models").and_then(Value::as_array))
+                .or_else(|| val.get("data").and_then(Value::as_array));
+            if let Some(items) = list {
+                for item in items {
+                    if let Some(id) = item
+                        .get("id")
+                        .or_else(|| item.get("slug"))
+                        .or_else(|| item.get("name"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Ok(id) = validate_model_id(id) {
+                            let label = item
+                                .get("label")
+                                .or_else(|| item.get("displayName"))
+                                .or_else(|| item.get("display_name"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| humanize_model_id(id));
+                            entries.push(CliModelEntry {
+                                id: id.to_owned(),
+                                label,
+                                efforts: LOW_TO_MAX.to_vec(),
+                                effort_in_id: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        for line in stripped.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let lower = line.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("default model:") {
+                let offset = line.len() - rest.len();
+                let cand = line[offset..].trim();
+                if let Ok(id) = validate_model_id(cand) {
+                    default_id = Some(id.to_owned());
+                }
+                continue;
+            }
+            if lower.starts_with("available models")
+                || lower.starts_with("you are not authenticated")
+                || lower.starts_with("error:")
+                || lower.starts_with("usage:")
+            {
+                continue;
+            }
+            let is_bullet = line.starts_with('*')
+                || line.starts_with('-')
+                || line.starts_with('•')
+                || line.starts_with('▸')
+                || line.starts_with('→');
+            if !is_bullet {
+                continue;
+            }
+            let is_star = line.starts_with('*');
+            let body = line.trim_start_matches(['*', '-', '•', '▸', '→']).trim();
+            if body.is_empty() {
+                continue;
+            }
+            let mut parts = body.splitn(2, char::is_whitespace);
+            let first = parts.next().unwrap_or_default().trim();
+            let rest = parts.next().unwrap_or_default().trim();
+            let Ok(id) = validate_model_id(first) else {
+                continue;
+            };
+            let is_default_line = is_star || rest.to_ascii_lowercase().contains("(default)");
+            if is_default_line && default_id.is_none() {
+                default_id = Some(id.to_owned());
+            }
+            let cleaned = clean_agy_label(rest);
+            let label = if cleaned.is_empty() {
+                humanize_model_id(id)
+            } else {
+                cleaned
+            };
+            entries.push(CliModelEntry {
+                id: id.to_owned(),
+                label,
+                efforts: LOW_TO_MAX.to_vec(),
+                effort_in_id: None,
+            });
+        }
+    }
+
+    if let Some(def) = default_id {
+        if let Some(pos) = entries.iter().position(|e| e.id == def) {
+            if pos > 0 {
+                let first = entries.remove(pos);
+                entries.insert(0, first);
+            }
+        }
+    }
+
+    sanitize_entries(entries)
+}
+
+/// Parses xAI `/v1/models` JSON into chat-capable Grok model entries, newest first.
+pub fn parse_xai_api_models_json(raw: &str) -> Vec<CliModelEntry> {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(data) = val.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(i64, CliModelEntry)> = Vec::new();
+    for item in data {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(id) = validate_model_id(id) else {
+            continue;
+        };
+        let lower = id.to_ascii_lowercase();
+        let is_non_chat = [
+            "image",
+            "imagine",
+            "video",
+            "embedding",
+            "audio",
+            "tts",
+            "whisper",
+        ]
+        .iter()
+        .any(|skip| lower.contains(skip));
+        if is_non_chat {
+            continue;
+        }
+        let created = item.get("created").and_then(Value::as_i64).unwrap_or(0);
+        ranked.push((
+            created,
+            CliModelEntry {
+                id: id.to_owned(),
+                label: humanize_model_id(id),
+                efforts: Vec::new(),
+                effort_in_id: None,
+            },
+        ));
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    sanitize_entries(ranked.into_iter().map(|(_, e)| e).collect())
+}
+
 /// Parses OpenAI `/v1/models` JSON into chat-capable model entries, newest first.
 pub fn parse_openai_api_models_json(raw: &str) -> Vec<CliModelEntry> {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
@@ -2140,6 +2438,10 @@ printf '%s\n' '{"type":"control_response","response":{"subtype":"success","reque
             "agy",
             r#"printf 'Available models:\n  gemini-5-neon-high  Gemini 5 Neon (High)\n  gemini-5-neon-medium  Gemini 5 Neon (Medium)\n'"#,
         )?;
+        write_script(
+            "grok",
+            r#"printf 'Default model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n  - grok-4.6\n'"#,
+        )?;
 
         let config = crate::ProviderAuthConfig::new(dir.path(), vec![bin_dir]);
         let store: Arc<dyn bs_vault::SecretStore> = Arc::new(bs_vault::InMemorySecretStore::new());
@@ -2163,6 +2465,11 @@ printf '%s\n' '{"type":"control_response","response":{"subtype":"success","reque
         assert_eq!(agy[0].effort_in_id, Some(Medium));
         assert_eq!(agy[0].efforts, vec![Medium, High]);
 
+        let grok = catalog.models_for_cli(CliHarnessKind::Grok);
+        assert_eq!(grok[0].id, "grok-4.7");
+        assert_eq!(grok[0].label, "Grok 4.7");
+        assert_eq!(grok[1].id, "grok-4.6");
+
         // Reloading from disk cache restores the refreshed models immediately.
         let reloaded = ModelCatalog::load(cache_path);
         assert_eq!(
@@ -2177,6 +2484,45 @@ printf '%s\n' '{"type":"control_response","response":{"subtype":"success","reque
             reloaded.models_for_cli(CliHarnessKind::Agy)[0].id,
             "gemini-5-neon"
         );
+        assert_eq!(
+            reloaded.models_for_cli(CliHarnessKind::Grok)[0].id,
+            "grok-4.7"
+        );
         Ok(())
+    }
+
+    #[test]
+    fn parses_grok_cli_and_xai_api_models() {
+        let cli_out = "\
+You are not authenticated.
+
+Default model: grok-4.6
+
+Available models:
+  - grok-4.5
+  * grok-4.6 (default)
+";
+        let cli_models = parse_grok_models_output(cli_out);
+        assert_eq!(
+            cli_models
+                .iter()
+                .map(|m| (m.id.as_str(), m.label.as_str()))
+                .collect::<Vec<_>>(),
+            [("grok-4.6", "Grok 4.6"), ("grok-4.5", "Grok 4.5")]
+        );
+        assert_eq!(cli_models[0].efforts, LOW_TO_MAX);
+
+        let api_json = r#"{
+            "data": [
+                {"id": "grok-4.5", "created": 1700000001},
+                {"id": "grok-4.6", "created": 1700000005},
+                {"id": "grok-2-image-1212", "created": 1700000009}
+            ]
+        }"#;
+        let api_models = parse_xai_api_models_json(api_json);
+        assert_eq!(
+            api_models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["grok-4.6", "grok-4.5"]
+        );
     }
 }

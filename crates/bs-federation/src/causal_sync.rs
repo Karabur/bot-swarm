@@ -164,6 +164,9 @@ impl From<WireGroupMessage> for GroupMessageRecord {
             mentions: msg.mentions,
             reply_to_msg_id: msg.reply_to_msg_id,
             created_at_ms: msg.created_at_ms,
+            source: bs_storage::GROUP_MESSAGE_SOURCE_LOCAL.to_owned(),
+            source_meta: None,
+            attachments: Vec::new(),
         }
     }
 }

@@ -141,13 +141,14 @@ pub enum ProviderCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Sign in to a provider (claude, codex, agy, anthropic, openai, gemini).
+    /// Sign in to a provider (claude, codex, agy, grok, anthropic, openai, gemini, xai).
     Login {
         /// Provider to sign in to.
         provider: String,
         /// Sign-in method: claude `setup-token` (default) | `paste-token` | `api-key`; codex
         /// `browser` (default) | `device-code` | `api-key`; agy `google-oauth` (default) |
-        /// `api-key`; anthropic/openai/gemini `api-key`.
+        /// `api-key`; grok `browser` (default) | `device-code` | `api-key`;
+        /// anthropic/openai/gemini/xai `api-key`.
         #[arg(long)]
         method: Option<String>,
         /// Override Bot Swarm home directory.

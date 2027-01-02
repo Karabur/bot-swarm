@@ -85,6 +85,7 @@ pub fn default_search_path(user_home: Option<&Path>) -> Vec<PathBuf> {
         for rel in [
             ".local/bin",
             ".claude/local",
+            ".grok/bin",
             ".npm-global/bin",
             ".bun/bin",
             ".volta/bin",

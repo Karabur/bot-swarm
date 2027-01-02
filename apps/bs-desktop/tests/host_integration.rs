@@ -479,6 +479,9 @@ async fn chat_and_group_history_reload_stored_messages() -> Result<()> {
             mentions: Vec::new(),
             reply_to_msg_id: None,
             created_at_ms: 1,
+            source: bs_storage::GROUP_MESSAGE_SOURCE_LOCAL.to_owned(),
+            source_meta: None,
+            attachments: Vec::new(),
         })
         .await?;
     group_chat_post_impl(

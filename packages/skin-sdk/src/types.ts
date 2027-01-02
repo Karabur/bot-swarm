@@ -35,6 +35,7 @@ export type BotState =
 export type ActivityKind =
   | "idle"
   | "thinking"
+  | "waiting"
   | "reading"
   | "editing"
   | "running_cli"
@@ -115,7 +116,7 @@ export interface WorldSession {
   activity: ActivityKind;
   worktree_branch?: string | null;
   /**
-   * Provider of the agent that runs the session: `claude`, `codex`, `agy`, or `api:<provider>`
+   * Provider of the agent that runs the session: `claude`, `codex`, `agy`, `grok`, or `api:<provider>`
    * (a `ProviderLogo` id). Absent until it is known, and from older hosts.
    */
   harness?: string | null;
@@ -220,6 +221,29 @@ export type WorldDelta =
       continuation?: boolean;
     }
   | {
+      /** Live tool call started within the agent turn. */
+      type: "session_tool_started";
+      session_id: SessionId;
+      turn_id: string;
+      call_id: string;
+      tool_name: string;
+      activity_kind: ActivityKind;
+      summary: string;
+      detail?: string | null;
+      started_at_ms: number;
+    }
+  | {
+      /** Live tool call finished within the agent turn. */
+      type: "session_tool_finished";
+      session_id: SessionId;
+      turn_id: string;
+      call_id: string;
+      tool_name: string;
+      is_error: boolean;
+      output?: string | null;
+      finished_at_ms: number;
+    }
+  | {
       /** Turn ended; `output_text` is authoritative (error text when `failed`). */
       type: "session_turn_finished";
       session_id: SessionId;
@@ -231,6 +255,21 @@ export type WorldDelta =
 /** Stream a `session_output_delta` chunk belongs to. */
 export type SessionOutputChannel = "assistant" | "thinking";
 
+/** Client-side view of one tool call within a live agent turn. */
+export interface SessionToolCallView {
+  call_id: string;
+  tool_name: string;
+  activity_kind: ActivityKind;
+  summary: string;
+  /** Full formatted tool call arguments for expanded inspection. */
+  detail?: string;
+  /** Tool output or error text, when available. */
+  output?: string;
+  started_at_ms: number;
+  finished_at_ms?: number;
+  is_error?: boolean;
+}
+
 /** Client-side view of one agent turn assembled from streaming deltas. */
 export interface SessionTurnView {
   session_id: SessionId;
@@ -238,6 +277,8 @@ export interface SessionTurnView {
   /** Assistant text streamed so far (replaced by the final output when finished). */
   assistant_text: string;
   thinking_text: string;
+  /** Tool calls observed in this turn, oldest first. */
+  tool_calls: SessionToolCallView[];
   finished: boolean;
   final_state?: SessionState;
   /** Local receive time of the first delta (for ordering). */
@@ -399,7 +440,7 @@ export interface ModelChoice {
 
 /** One provider in the model selector: an agent CLI, or the API provider the Bot is on. */
 export interface ModelProvider {
-  /** `claude`, `codex`, `agy`, or `api:<provider>`. */
+  /** `claude`, `codex`, `agy`, `grok`, or `api:<provider>`. */
   id: string;
   label: string;
   /** A CLI provider: the CLI is installed. */
@@ -704,7 +745,13 @@ export interface ChatMessage {
   task_callback?: TaskCallbackEvent | null;
   /** Files attached to a user message of a direct chat. */
   attachments?: ChatAttachment[];
+  /** Origin platform of this message (e.g. `"telegram"`). Omitted for local messages. */
+  source?: string | null;
+  /** Human-readable origin tag shown in the chat transcript (e.g. `"Telegram"`). */
+  source_label?: string | null;
   streaming?: boolean;
+  /** Client-side only: tool calls observed during this streamed turn. */
+  tool_calls?: SessionToolCallView[];
   /** Client-side only: the host did not accept this message; the pane offers Retry. */
   failed?: boolean;
 }
@@ -1147,6 +1194,17 @@ export interface RecentFileView {
   display_path: string;
   insert_path: string;
   opened_at_ms: number;
+}
+
+/** One candidate path that matched a real file inside a Project (`project_files_resolve`). */
+export interface ResolvedProjectFile {
+  query: string;
+  mount_id: string;
+  uri: string;
+  name: string;
+  display_path: string;
+  insert_path: string;
+  line: number | null;
 }
 
 /** A Bot's request for the user to take temporary interactive control of a sandboxed browser tab. */

@@ -128,6 +128,8 @@
   --bs-fill-subtle: color-mix(in srgb, var(--bs-text) 4%, transparent);
   --bs-fill: color-mix(in srgb, var(--bs-text) 7%, transparent);
   --bs-fill-strong: color-mix(in srgb, var(--bs-text) 10%, transparent);
+  --bs-scrollbar-thumb: color-mix(in srgb, var(--bs-text) 22%, transparent);
+  --bs-scrollbar-thumb-hover: color-mix(in srgb, var(--bs-text) 38%, transparent);
 
   /* Selection, focus and the user's own message are neutral. The accent is only for
      actions (send, primary buttons, progress) and small markers. */
@@ -139,6 +141,7 @@
   --bs-user-message-bg: light-dark(#eeece8, #302e2c);
 
   /* Tints of the status colors: markers, banners. */
+  --bs-accent-hover: color-mix(in srgb, var(--bs-accent) 68%, var(--bs-text));
   --bs-accent-soft: color-mix(in srgb, var(--bs-accent) 14%, transparent);
   --bs-accent-strong: color-mix(in srgb, var(--bs-accent) 28%, transparent);
   --bs-success-soft: color-mix(in srgb, var(--bs-success) 16%, transparent);

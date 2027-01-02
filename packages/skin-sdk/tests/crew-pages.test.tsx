@@ -11,6 +11,7 @@ import type { CrewPlace, OpenPlace } from "../src/components/crew/topics.js";
 import { useCrewTopics } from "../src/components/crew/useCrewTopics.js";
 import type { ProjectSaveResult } from "../src/ipc.js";
 import type { BotId, BotModelOptions, ModelProvider, ReasoningEffort } from "../src/types.js";
+import { composerValue, typeComposer } from "./chat-fixture.js";
 import { announceWaiting, crewSdk } from "./crew-fixture.js";
 import { callsOf, createTestSdk, hostResult, need, renderWithSdk, type TestSdk } from "./harness.js";
 
@@ -33,10 +34,10 @@ function OverviewOf({ onOpen, draft }: { onOpen: OpenPlace; draft?: string }): R
 
 const listed = (root: ParentNode): Array<string | null> =>
   Array.from(root.querySelectorAll("[data-topic]")).map((el) => el.getAttribute("data-topic"));
-const box = (root: ParentNode) => need<HTMLTextAreaElement>(root, '[data-field="chat-input"]');
+const box = (root: ParentNode) => need<HTMLElement>(root, '[data-field="chat-input"]');
 
 function write(root: ParentNode, text: string): void {
-  fireEvent.change(box(root), { target: { value: text } });
+  typeComposer(box(root), text);
   fireEvent.keyDown(box(root), { key: "Enter" });
 }
 
@@ -190,7 +191,9 @@ describe("<TopicPage>", () => {
     });
     expect(listed(page.container)).toEqual(["sess_tax", "sess_sdk", "sess_old"]);
     expect(page.container.querySelector('[data-action="choose-target"]')).toBeNull();
-    expect(box(page.container).placeholder).toBe("Start a new topic with Main about Acme Billing…");
+    expect(box(page.container).getAttribute("data-placeholder")).toBe(
+      "Start a new topic with Main about Acme Billing…",
+    );
 
     write(page.container, "Check the invoices");
     await waitFor(() => expect(page.onOpen).toHaveBeenCalledTimes(1));
@@ -218,7 +221,7 @@ describe("<TopicPage>", () => {
     const page = await renderPage(sdk, { kind: "page", door: "bot", botId: "bot_main", projectId: null });
     write(page.container, "Plan the week");
     await waitFor(() => expect(page.container.textContent).toContain("no connection"));
-    expect(box(page.container).value).toBe("Plan the week");
+    expect(composerValue(box(page.container))).toBe("Plan the week");
     expect(page.onOpen).not.toHaveBeenCalled();
   });
 
@@ -360,7 +363,7 @@ describe("<Overview>", () => {
     const view = renderWithSdk(<OverviewOf onOpen={onOpen} />, sdk);
     const target = need(view.container, '[data-action="choose-target"]');
     expect(target.textContent).toBe("To: Main");
-    fireEvent.change(box(view.container), { target: { value: "@writer draft a post" } });
+    typeComposer(box(view.container), "@writer draft a post");
     expect(target.textContent).toBe("To: Writer");
     fireEvent.keyDown(box(view.container), { key: "Enter" });
     await waitFor(() => expect(onOpen).toHaveBeenCalledTimes(1));
@@ -377,12 +380,14 @@ describe("<Overview>", () => {
     const view = renderWithSdk(<OverviewOf onOpen={() => {}} />, sdk);
     expect(need(view.container, "h2").textContent).toBe("Hello. What do you need?");
     fireEvent.click(need(view.container, '[data-action="use-example"]'));
-    await waitFor(() => expect(box(view.container).value).toBe("What needs my attention this week?"));
+    await waitFor(() =>
+      expect(composerValue(box(view.container))).toBe("What needs my attention this week?"),
+    );
   });
 
   it("puts the question of the search in the box", async () => {
     const view = renderWithSdk(<OverviewOf onOpen={() => {}} draft="find a film" />, crewSdk());
-    await waitFor(() => expect(box(view.container).value).toBe("find a film"));
+    await waitFor(() => expect(composerValue(box(view.container))).toBe("find a film"));
   });
 
   it("shows and switches the model selector as the target Bot changes", async () => {
@@ -398,7 +403,7 @@ describe("<Overview>", () => {
     );
     expect(indicator.textContent).toContain("Fable 5.2");
 
-    fireEvent.change(box(view.container), { target: { value: "@writer draft notes" } });
+    typeComposer(box(view.container), "@writer draft notes");
     await waitFor(() =>
       expect(need(view.container, '[data-action="open-model-menu"]').textContent).toContain("Gemini 4 Carbon"),
     );

@@ -231,6 +231,8 @@ impl FederatedWorldAggregator {
             WorldDelta::ApprovalRequested { .. }
             | WorldDelta::ApprovalResolved { .. }
             | WorldDelta::SessionOutputDelta { .. }
+            | WorldDelta::SessionToolStarted { .. }
+            | WorldDelta::SessionToolFinished { .. }
             | WorldDelta::SessionTurnFinished { .. } => {}
         }
 

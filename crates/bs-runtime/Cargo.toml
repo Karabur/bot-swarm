@@ -22,6 +22,7 @@ bs-storage.workspace = true
 bs-vault.workspace = true
 axum.workspace = true
 chrono.workspace = true
+hex.workspace = true
 notify.workspace = true
 libc.workspace = true
 rand.workspace = true

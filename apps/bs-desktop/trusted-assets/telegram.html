@@ -1,0 +1,781 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bot Swarm — Telegram</title>
+  <!-- settings-shell:style -->
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f6f8;
+      --panel: #ffffff;
+      --border: #d9dee7;
+      --text: #1b2230;
+      --muted: #5d6b82;
+      --accent: #2f6fe4;
+      --danger: #d93545;
+      --warn: #b7791f;
+      --ok: #1f9d57;
+      --input-bg: #ffffff;
+      --control: #eef1f5;
+      --code-bg: #f3f5f8;
+      --chip: #eef1f5;
+      --primary-bg: #2f6fe4;
+      --accent-soft: rgba(47, 111, 228, 0.10);
+      --accent-line: rgba(47, 111, 228, 0.35);
+      --accent-text: #1f56c0;
+      --danger-text: #b4232f;
+      --danger-soft: rgba(217, 53, 69, 0.08);
+      --danger-line: rgba(217, 53, 69, 0.45);
+      --warn-text: #8a5a00;
+      --warn-soft: rgba(183, 121, 31, 0.10);
+      --ok-text: #157a43;
+      --ok-soft: rgba(31, 157, 87, 0.10);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0f16;
+        --panel: #141925;
+        --border: #273043;
+        --text: #edf2f8;
+        --muted: #93a1b8;
+        --accent: #4f8cff;
+        --danger: #ff5c6c;
+        --warn: #f5a623;
+        --ok: #38c976;
+        --input-bg: #0c1018;
+        --control: #1d2536;
+        --code-bg: #090c12;
+        --chip: #1a2130;
+        --primary-bg: #1f3c78;
+        --accent-soft: rgba(79, 140, 255, 0.16);
+        --accent-line: rgba(79, 140, 255, 0.35);
+        --accent-text: #8bb4ff;
+        --danger-text: #ff9ba5;
+        --danger-soft: rgba(255, 92, 108, 0.14);
+        --danger-line: rgba(255, 92, 108, 0.5);
+        --warn-text: #ffd084;
+        --warn-soft: rgba(245, 166, 35, 0.14);
+        --ok-text: #8ae7b0;
+        --ok-soft: rgba(56, 201, 118, 0.12);
+      }
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+    .row-between { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-top: 10px; }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .field input, .field select { width: 100%; box-sizing: border-box; }
+    .item-row { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 12px; }
+    .item-row:first-child { border-top: none; padding-top: 0; margin-top: 0; }
+    .name { font-weight: 600; }
+    .mono { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); word-break: break-all; }
+    .notice { margin-top: 8px; padding: 8px 10px; border-radius: 8px; font-size: 12px; background: var(--warn-soft); color: var(--warn-text); }
+    .link-box { margin-top: 10px; padding: 10px; border-radius: 8px; background: var(--code-bg); border: 1px solid var(--border); font-size: 12px; }
+    .access-block { margin-top: 10px; }
+    .access-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; display: flex; align-items: center; gap: 8px; }
+    .pill-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+    .access-pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      border: 1px solid var(--border);
+      background: var(--control);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .access-pill[aria-pressed="true"] {
+      background: var(--ok-soft);
+      color: var(--ok-text);
+      border-color: var(--ok);
+      font-weight: 600;
+    }
+    .check-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+    details summary { cursor: pointer; font-size: 12px; color: var(--muted); margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <!-- settings-shell:nav -->
+  <main class="page">
+    <header>
+      <div class="row-between">
+        <div>
+          <h1>Telegram</h1>
+          <p class="sub">Connect each Bot to its own Telegram bot account, link Project group chats to private Telegram groups, and control which human Telegram users have access to your Bots and Projects.</p>
+        </div>
+        <div class="row" style="margin-top:0;">
+          <label class="check-label">
+            <input type="checkbox" id="tg-global-enabled" />
+            <span>Telegram adapter enabled</span>
+          </label>
+          <button type="button" id="btn-refresh">Refresh</button>
+        </div>
+      </div>
+      <div id="global-status" class="status"></div>
+    </header>
+
+    <section class="group">
+      <div class="row-between">
+        <h2>1. Bot Telegram Accounts</h2>
+        <button type="button" id="btn-open-botfather">Open @BotFather in Telegram</button>
+      </div>
+      <p class="hint">Each Bot needs its own Telegram bot token from @BotFather. Tokens are stored encrypted in Bot Swarm's vault and are never shown to Bots.</p>
+      <div class="card pad" id="bots-list"></div>
+    </section>
+
+    <section class="group">
+      <h2>2. Project Group Chats</h2>
+      <p class="hint">Link each Project's Everyone group chat to a private Telegram group. Use one-click setup to pick an existing group or create a new one directly in Telegram.</p>
+      <div class="card pad" id="projects-list"></div>
+    </section>
+
+    <section class="group" id="seen-users-section" hidden>
+      <h2>Recently Seen Telegram Users</h2>
+      <p class="hint">Human Telegram users who messaged a Bot or wrote in a group, not yet allowed. Approve with one click.</p>
+      <div class="card pad" id="seen-users-list"></div>
+    </section>
+
+    <section class="group">
+      <div class="row-between">
+        <h2>3. Allowed Telegram Users &amp; Access</h2>
+        <button type="button" id="btn-pair-user" class="primary">One-Click Pair User in Telegram</button>
+      </div>
+      <p class="hint">Only listed human Telegram users (never bot accounts) are accepted in group chats or allowed to write to Bots. Toggle Yes/No access per Project and per Bot.</p>
+      <div id="pair-link-box" class="link-box" hidden></div>
+      <div class="card pad" id="users-list"></div>
+
+      <details>
+        <summary>Add a Telegram user manually by numeric ID</summary>
+        <div class="card pad" style="margin-top:8px;">
+          <div class="grid">
+            <div class="field">
+              <label for="u-id">Telegram User ID</label>
+              <input id="u-id" type="number" placeholder="e.g. 123456789" />
+            </div>
+            <div class="field">
+              <label for="u-name">Display Name</label>
+              <input id="u-name" type="text" placeholder="e.g. Alice" />
+            </div>
+            <div class="field">
+              <label for="u-username">Username (optional)</label>
+              <input id="u-username" type="text" placeholder="alice" />
+            </div>
+          </div>
+          <div class="row">
+            <label class="check-label"><input type="checkbox" id="u-dm" checked /><span>Allowed to write Bots (DM)</span></label>
+            <label class="check-label"><input type="checkbox" id="u-group" checked /><span>Accepted in Group Chats</span></label>
+            <button type="button" id="btn-add-user" class="primary">Add User</button>
+            <span id="add-user-status" class="status"></span>
+          </div>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args || {});
+      const el = (tag, attrs, text) => {
+        const node = document.createElement(tag);
+        if (attrs) {
+          for (const [k, v] of Object.entries(attrs)) {
+            if (v === undefined || v === null || v === false) continue;
+            if (k === "class") node.className = v;
+            else if (k === "text") node.textContent = v;
+            else node.setAttribute(k, v === true ? "" : String(v));
+          }
+        }
+        if (text !== undefined) node.textContent = text;
+        return node;
+      };
+      const clear = (node) => { while (node.firstChild) node.removeChild(node.firstChild); };
+      const tgDeepLink = (path) => ["https", "://t.me/", path].join("");
+
+      const globalStatus = document.getElementById("global-status");
+      const globalEnabled = document.getElementById("tg-global-enabled");
+      const botsList = document.getElementById("bots-list");
+      const projectsList = document.getElementById("projects-list");
+      const seenSection = document.getElementById("seen-users-section");
+      const seenList = document.getElementById("seen-users-list");
+      const usersList = document.getElementById("users-list");
+      const pairLinkBox = document.getElementById("pair-link-box");
+
+      let currentView = null;
+      const projectSetupLinks = new Map();
+
+      const setStatus = (msg, isError) => {
+        globalStatus.textContent = msg || "";
+        globalStatus.className = isError ? "status err" : "status";
+      };
+
+      const errText = (err) => (typeof err === "string" ? err : (err?.message || String(err)));
+
+      const statusBadgeClass = (state) => {
+        if (state === "connected") return "badge ok";
+        if (state === "connecting") return "badge warn";
+        if (state === "error") return "badge danger";
+        return "badge";
+      };
+
+      const copyText = async (text, feedbackEl) => {
+        try {
+          await navigator.clipboard.writeText(text);
+          if (feedbackEl) feedbackEl.textContent = "Copied link to clipboard.";
+        } catch {
+          if (feedbackEl) feedbackEl.textContent = "Copy manually from the box above.";
+        }
+      };
+
+      const renderBots = () => {
+        clear(botsList);
+        const bots = currentView?.bots || [];
+        const accounts = new Map((currentView?.bot_accounts || []).map((a) => [a.account.bot_id, a]));
+        if (bots.length === 0) {
+          botsList.appendChild(el("p", { class: "hint" }, "No Bots exist yet. Create a Bot in the main window first."));
+          return;
+        }
+        for (const [botId, botName] of bots) {
+          const item = el("div", { class: "item-row" });
+          const linked = accounts.get(botId);
+
+          const head = el("div", { class: "row-between" });
+          const titleWrap = el("div");
+          titleWrap.appendChild(el("span", { class: "name" }, botName));
+          titleWrap.appendChild(el("span", { class: "mono", style: "margin-left:8px;" }, botId));
+          if (linked) {
+            titleWrap.appendChild(el("span", { class: "mono", style: "margin-left:8px;" }, "@" + linked.account.username));
+          }
+          head.appendChild(titleWrap);
+
+          if (linked) {
+            const state = linked.live_status?.state || "off";
+            head.appendChild(el("span", { class: statusBadgeClass(state) }, state));
+          } else {
+            head.appendChild(el("span", { class: "badge" }, "Not linked"));
+          }
+          item.appendChild(head);
+
+          if (linked) {
+            if (linked.live_status?.detail) {
+              item.appendChild(el("div", { class: "notice" }, linked.live_status.detail));
+            }
+            if (!linked.account.can_read_all_group_messages) {
+              const warn = el("div", { class: "notice" });
+              warn.appendChild(el("span", null, "Group Privacy Mode is enabled on @" + linked.account.username + ". To let it read unmentioned group messages, disable Group Privacy in @BotFather (/setprivacy) or make it a group admin. "));
+              const bfBtn = el("button", { type: "button", style: "margin-left:6px;" }, "Open @BotFather");
+              bfBtn.addEventListener("click", () => {
+                invoke("telegram_open_url", { url: tgDeepLink("BotFather") }).catch((e) => setStatus(errText(e), true));
+              });
+              warn.appendChild(bfBtn);
+              item.appendChild(warn);
+            }
+            const actions = el("div", { class: "row" });
+            const openBtn = el("button", { type: "button" }, "Open @" + linked.account.username);
+            openBtn.addEventListener("click", () => {
+              invoke("telegram_open_url", { url: tgDeepLink(linked.account.username) }).catch((e) => setStatus(errText(e), true));
+            });
+            const toggleBtn = el("button", { type: "button" }, linked.account.enabled ? "Pause Bot" : "Enable Bot");
+            toggleBtn.addEventListener("click", async () => {
+              try {
+                currentView = await invoke("telegram_bot_set_enabled", { bot_id: botId, enabled: !linked.account.enabled });
+                setStatus("", false);
+                renderAll();
+              } catch (e) { setStatus(errText(e), true); }
+            });
+            const discBtn = el("button", { type: "button", class: "danger" }, "Disconnect");
+            discBtn.addEventListener("click", async () => {
+              try {
+                currentView = await invoke("telegram_bot_disconnect", { bot_id: botId });
+                setStatus("Disconnected " + botName + " from Telegram.", false);
+                renderAll();
+              } catch (e) { setStatus(errText(e), true); }
+            });
+            actions.appendChild(openBtn);
+            actions.appendChild(toggleBtn);
+            actions.appendChild(discBtn);
+            item.appendChild(actions);
+          } else {
+            const row = el("div", { class: "row" });
+            const tokenInput = el("input", {
+              type: "password",
+              placeholder: "Paste bot token from @BotFather (123456:ABC...)",
+              style: "flex:1; min-width:240px;"
+            });
+            const connectBtn = el("button", { type: "button", class: "primary" }, "Connect");
+            connectBtn.addEventListener("click", async () => {
+              const token = tokenInput.value.trim();
+              if (!token) { setStatus("Paste a Telegram bot token first.", true); return; }
+              connectBtn.disabled = true;
+              try {
+                currentView = await invoke("telegram_bot_connect", { payload: { bot_id: botId, token } });
+                setStatus("Connected " + botName + " to Telegram.", false);
+                renderAll();
+              } catch (e) {
+                setStatus(errText(e), true);
+              } finally {
+                connectBtn.disabled = false;
+              }
+            });
+            const pasteBtn = el("button", { type: "button" }, "Paste & Connect");
+            pasteBtn.addEventListener("click", async () => {
+              try {
+                const clip = (await navigator.clipboard.readText()).trim();
+                if (!clip) { setStatus("Clipboard is empty.", true); return; }
+                tokenInput.value = clip;
+                connectBtn.click();
+              } catch {
+                setStatus("Paste the token into the box and click Connect.", true);
+              }
+            });
+            row.appendChild(tokenInput);
+            row.appendChild(connectBtn);
+            row.appendChild(pasteBtn);
+            item.appendChild(row);
+          }
+
+          botsList.appendChild(item);
+        }
+      };
+
+      const renderProjects = () => {
+        clear(projectsList);
+        const projects = currentView?.projects || [];
+        const links = new Map((currentView?.project_chats || []).map((c) => [c.project_id, c]));
+        const knownChats = currentView?.known_chats || [];
+        const enabledBots = (currentView?.bot_accounts || []).filter((a) => a.account.enabled);
+
+        if (projects.length === 0) {
+          projectsList.appendChild(el("p", { class: "hint" }, "No Projects exist yet."));
+          return;
+        }
+
+        for (const [projectId, projectName] of projects) {
+          const item = el("div", { class: "item-row" });
+          const linked = links.get(projectId);
+
+          const head = el("div", { class: "row-between" });
+          const titleWrap = el("div");
+          titleWrap.appendChild(el("span", { class: "name" }, projectName));
+          titleWrap.appendChild(el("span", { class: "mono", style: "margin-left:8px;" }, projectId));
+          head.appendChild(titleWrap);
+          if (linked) {
+            head.appendChild(el("span", { class: linked.enabled ? "badge ok" : "badge" }, linked.chat_title + " (" + linked.telegram_chat_id + ")"));
+          } else {
+            head.appendChild(el("span", { class: "badge" }, "Not linked"));
+          }
+          item.appendChild(head);
+
+          const actions = el("div", { class: "row" });
+          const pickBtn = el("button", { type: "button", class: linked ? "" : "primary" }, linked ? "Change Group in Telegram" : "Pick or Create Group in Telegram");
+          pickBtn.disabled = enabledBots.length === 0;
+          pickBtn.title = enabledBots.length === 0 ? "Connect at least one Bot first" : "Opens Telegram to select an existing private group or create a new one";
+          pickBtn.addEventListener("click", async () => {
+            try {
+              const link = await invoke("telegram_start_group_link", {
+                payload: { project_id: projectId, open_in_telegram: true }
+              });
+              projectSetupLinks.set(projectId, link);
+              setStatus("Opened Telegram group picker via @" + link.bot_username + ". Pick or create a private group, then click Refresh.", false);
+              renderProjects();
+            } catch (e) { setStatus(errText(e), true); }
+          });
+          actions.appendChild(pickBtn);
+
+          if (knownChats.length > 0) {
+            const select = el("select", { style: "max-width:260px;" });
+            select.appendChild(el("option", { value: "" }, "Select a discovered group..."));
+            for (const chat of knownChats) {
+              select.appendChild(el("option", { value: String(chat.telegram_chat_id) }, chat.chat_title + " (" + chat.telegram_chat_id + ")"));
+            }
+            const linkSelBtn = el("button", { type: "button" }, "Link Selected");
+            linkSelBtn.addEventListener("click", async () => {
+              const raw = select.value;
+              if (!raw) return;
+              const chat = knownChats.find((c) => String(c.telegram_chat_id) === raw);
+              try {
+                currentView = await invoke("telegram_project_link_group", {
+                  payload: {
+                    project_id: projectId,
+                    telegram_chat_id: Number(raw),
+                    chat_title: chat?.chat_title || null,
+                    chat_type: chat?.chat_type || null
+                  }
+                });
+                setStatus("Linked " + projectName + " to " + (chat?.chat_title || raw) + ".", false);
+                renderAll();
+              } catch (e) { setStatus(errText(e), true); }
+            });
+            actions.appendChild(select);
+            actions.appendChild(linkSelBtn);
+          }
+
+          if (linked) {
+            const relayWrap = el("label", { class: "check-label" });
+            const relayChk = el("input", { type: "checkbox" });
+            relayChk.checked = !!linked.relay_local_user_messages;
+            relayChk.addEventListener("change", async () => {
+              try {
+                currentView = await invoke("telegram_project_set_options", {
+                  payload: {
+                    project_id: projectId,
+                    enabled: linked.enabled,
+                    relay_local_user_messages: relayChk.checked
+                  }
+                });
+                renderAll();
+              } catch (e) { setStatus(errText(e), true); }
+            });
+            relayWrap.appendChild(relayChk);
+            relayWrap.appendChild(el("span", null, "Mirror Bot Swarm messages to Telegram"));
+            actions.appendChild(relayWrap);
+
+            const inviteBtn = el("button", { type: "button" }, "Copy Group Invite");
+            inviteBtn.addEventListener("click", async () => {
+              try {
+                const inv = await invoke("telegram_export_project_invite", { project_id: projectId });
+                await copyText(inv, globalStatus);
+                setStatus("Copied Telegram group invite link.", false);
+              } catch (e) { setStatus(errText(e), true); }
+            });
+            actions.appendChild(inviteBtn);
+
+            const unlinkBtn = el("button", { type: "button", class: "danger" }, "Unlink");
+            unlinkBtn.addEventListener("click", async () => {
+              try {
+                currentView = await invoke("telegram_project_unlink_group", { project_id: projectId });
+                projectSetupLinks.delete(projectId);
+                setStatus("Unlinked " + projectName + " from Telegram.", false);
+                renderAll();
+              } catch (e) { setStatus(errText(e), true); }
+            });
+            actions.appendChild(unlinkBtn);
+          }
+          item.appendChild(actions);
+
+          // One-click buttons to add each linked Bot into the project's Telegram group.
+          if (linked && enabledBots.length > 1) {
+            const botAddRow = el("div", { class: "row" });
+            botAddRow.appendChild(el("span", { class: "hint", style: "margin:0;" }, "Add other Bots to this group:"));
+            for (const b of enabledBots) {
+              const addBotBtn = el("button", { type: "button" }, "Add @" + b.account.username);
+              addBotBtn.addEventListener("click", () => {
+                invoke("telegram_open_url", { url: tgDeepLink(b.account.username + "?startgroup=true") })
+                  .catch((e) => setStatus(errText(e), true));
+              });
+              botAddRow.appendChild(addBotBtn);
+            }
+            item.appendChild(botAddRow);
+          }
+
+          const pendingLink = projectSetupLinks.get(projectId);
+          if (pendingLink) {
+            const box = el("div", { class: "link-box" });
+            box.appendChild(el("div", null, "One-click setup link (valid 15 min) via @" + pendingLink.bot_username + ":"));
+            box.appendChild(el("div", { class: "mono", style: "margin-top:4px;" }, pendingLink.url));
+            const copyRow = el("div", { class: "row" });
+            const cpBtn = el("button", { type: "button" }, "Copy Link");
+            cpBtn.addEventListener("click", () => copyText(pendingLink.url, globalStatus));
+            const openAgainBtn = el("button", { type: "button" }, "Open in Telegram");
+            openAgainBtn.addEventListener("click", () => invoke("telegram_open_url", { url: pendingLink.url }).catch((e) => setStatus(errText(e), true)));
+            copyRow.appendChild(cpBtn);
+            copyRow.appendChild(openAgainBtn);
+            box.appendChild(copyRow);
+            item.appendChild(box);
+          }
+
+          const manual = el("details");
+          manual.appendChild(el("summary", null, "Link by manual Telegram Chat ID"));
+          const manualRow = el("div", { class: "row" });
+          const chatIdInput = el("input", { type: "number", placeholder: "-1001234567890", style: "width:180px;" });
+          const chatTitleInput = el("input", { type: "text", placeholder: "Group title (optional)", style: "flex:1;" });
+          const manualBtn = el("button", { type: "button" }, "Link Chat ID");
+          manualBtn.addEventListener("click", async () => {
+            const val = Number(chatIdInput.value.trim());
+            if (!Number.isFinite(val) || val >= 0) {
+              setStatus("Enter a negative Telegram group chat ID (e.g. -1001234567890).", true);
+              return;
+            }
+            try {
+              currentView = await invoke("telegram_project_link_group", {
+                payload: {
+                  project_id: projectId,
+                  telegram_chat_id: val,
+                  chat_title: chatTitleInput.value.trim() || null,
+                  chat_type: "supergroup"
+                }
+              });
+              setStatus("Linked " + projectName + ".", false);
+              renderAll();
+            } catch (e) { setStatus(errText(e), true); }
+          });
+          manualRow.appendChild(chatIdInput);
+          manualRow.appendChild(chatTitleInput);
+          manualRow.appendChild(manualBtn);
+          manual.appendChild(manualRow);
+          item.appendChild(manual);
+
+          projectsList.appendChild(item);
+        }
+      };
+
+      const renderSeenUsers = () => {
+        const seen = currentView?.seen_users || [];
+        seenSection.hidden = seen.length === 0;
+        clear(seenList);
+        for (const u of seen) {
+          const row = el("div", { class: "item-row row-between" });
+          const info = el("div");
+          info.appendChild(el("span", { class: "name" }, u.display_name));
+          if (u.username) info.appendChild(el("span", { class: "mono", style: "margin-left:8px;" }, "@" + u.username));
+          info.appendChild(el("span", { class: "mono", style: "margin-left:8px;" }, "ID " + u.telegram_user_id));
+          if (u.last_chat_title) info.appendChild(el("div", { class: "hint", style: "margin-top:2px;" }, "Last seen in: " + u.last_chat_title));
+          row.appendChild(info);
+
+          const btns = el("div", { class: "row", style: "margin-top:0;" });
+          const approveBtn = el("button", { type: "button", class: "primary" }, "Approve User");
+          approveBtn.addEventListener("click", async () => {
+            try {
+              currentView = await invoke("telegram_approve_seen_user", {
+                telegram_user_id: u.telegram_user_id,
+                grant_all_projects: false,
+                grant_all_bots: false
+              });
+              setStatus("Approved " + u.display_name + ". Toggle Project and Bot access below.", false);
+              renderAll();
+            } catch (e) { setStatus(errText(e), true); }
+          });
+          const approveAllBtn = el("button", { type: "button" }, "Approve with All Access");
+          approveAllBtn.addEventListener("click", async () => {
+            try {
+              currentView = await invoke("telegram_approve_seen_user", {
+                telegram_user_id: u.telegram_user_id,
+                grant_all_projects: true,
+                grant_all_bots: true
+              });
+              setStatus("Approved " + u.display_name + " with full Project & Bot access.", false);
+              renderAll();
+            } catch (e) { setStatus(errText(e), true); }
+          });
+          btns.appendChild(approveBtn);
+          btns.appendChild(approveAllBtn);
+          row.appendChild(btns);
+          seenList.appendChild(row);
+        }
+      };
+
+      const renderUsers = () => {
+        clear(usersList);
+        const users = currentView?.users || [];
+        const projects = currentView?.projects || [];
+        const bots = currentView?.bots || [];
+        if (users.length === 0) {
+          usersList.appendChild(el("p", { class: "hint" }, "No Telegram users allowed yet. Click “One-Click Pair User in Telegram” or add a Telegram user ID below."));
+          return;
+        }
+
+        for (const entry of users) {
+          const u = entry.user;
+          const projSet = new Set(entry.project_ids || []);
+          const botSet = new Set(entry.bot_ids || []);
+
+          const item = el("div", { class: "item-row" });
+          const head = el("div", { class: "row-between" });
+          const who = el("div");
+          who.appendChild(el("span", { class: "name" }, u.display_name));
+          if (u.username) who.appendChild(el("span", { class: "mono", style: "margin-left:8px;" }, "@" + u.username));
+          who.appendChild(el("span", { class: "mono", style: "margin-left:8px;" }, "ID " + u.telegram_user_id));
+          head.appendChild(who);
+
+          const delBtn = el("button", { type: "button", class: "danger" }, "Remove");
+          delBtn.addEventListener("click", async () => {
+            try {
+              currentView = await invoke("telegram_user_delete", { telegram_user_id: u.telegram_user_id });
+              setStatus("Removed " + u.display_name + ".", false);
+              renderAll();
+            } catch (e) { setStatus(errText(e), true); }
+          });
+          head.appendChild(delBtn);
+          item.appendChild(head);
+
+          const flags = el("div", { class: "row" });
+          const mkCheck = (label, checked, onChange) => {
+            const wrap = el("label", { class: "check-label" });
+            const inp = el("input", { type: "checkbox" });
+            inp.checked = !!checked;
+            inp.addEventListener("change", () => onChange(inp.checked));
+            wrap.appendChild(inp);
+            wrap.appendChild(el("span", null, label));
+            return wrap;
+          };
+          const saveUserFlags = async (patch) => {
+            try {
+              currentView = await invoke("telegram_user_upsert", {
+                input: {
+                  telegram_user_id: u.telegram_user_id,
+                  username: u.username,
+                  display_name: u.display_name,
+                  allowed: patch.allowed ?? u.allowed,
+                  allow_direct_messages: patch.allow_direct_messages ?? u.allow_direct_messages,
+                  allow_group_chats: patch.allow_group_chats ?? u.allow_group_chats
+                }
+              });
+              renderAll();
+            } catch (e) { setStatus(errText(e), true); }
+          };
+          flags.appendChild(mkCheck("Allowed", u.allowed, (v) => saveUserFlags({ allowed: v })));
+          flags.appendChild(mkCheck("Can write Bots (DM)", u.allow_direct_messages, (v) => saveUserFlags({ allow_direct_messages: v })));
+          flags.appendChild(mkCheck("Accepted in Group Chats", u.allow_group_chats, (v) => saveUserFlags({ allow_group_chats: v })));
+          item.appendChild(flags);
+
+          // Project Yes/No access pills
+          if (projects.length > 0) {
+            const pBlock = el("div", { class: "access-block" });
+            pBlock.appendChild(el("div", { class: "access-label" }, "Project Access (Yes / No):"));
+            const pGrid = el("div", { class: "pill-grid" });
+            for (const [pid, pname] of projects) {
+              const on = projSet.has(pid);
+              const pill = el("button", {
+                type: "button",
+                class: "access-pill",
+                "aria-pressed": on ? "true" : "false"
+              }, pname + ": " + (on ? "Yes" : "No"));
+              pill.addEventListener("click", async () => {
+                try {
+                  currentView = await invoke("telegram_user_set_project_access", {
+                    telegram_user_id: u.telegram_user_id,
+                    project_id: pid,
+                    allowed: !on
+                  });
+                  renderAll();
+                } catch (e) { setStatus(errText(e), true); }
+              });
+              pGrid.appendChild(pill);
+            }
+            pBlock.appendChild(pGrid);
+            item.appendChild(pBlock);
+          }
+
+          // Bot DM Yes/No access pills
+          if (bots.length > 0) {
+            const bBlock = el("div", { class: "access-block" });
+            bBlock.appendChild(el("div", { class: "access-label" }, "Direct Bot Access (Yes / No):"));
+            const bGrid = el("div", { class: "pill-grid" });
+            for (const [bid, bname] of bots) {
+              const on = botSet.has(bid);
+              const pill = el("button", {
+                type: "button",
+                class: "access-pill",
+                "aria-pressed": on ? "true" : "false"
+              }, bname + ": " + (on ? "Yes" : "No"));
+              pill.addEventListener("click", async () => {
+                try {
+                  currentView = await invoke("telegram_user_set_bot_access", {
+                    telegram_user_id: u.telegram_user_id,
+                    bot_id: bid,
+                    allowed: !on
+                  });
+                  renderAll();
+                } catch (e) { setStatus(errText(e), true); }
+              });
+              bGrid.appendChild(pill);
+            }
+            bBlock.appendChild(bGrid);
+            item.appendChild(bBlock);
+          }
+
+          usersList.appendChild(item);
+        }
+      };
+
+      const renderAll = () => {
+        if (!currentView) return;
+        globalEnabled.checked = !!currentView.settings?.enabled;
+        renderBots();
+        renderProjects();
+        renderSeenUsers();
+        renderUsers();
+      };
+
+      const load = async () => {
+        try {
+          currentView = await invoke("telegram_settings_view");
+          renderAll();
+        } catch (e) {
+          setStatus(errText(e), true);
+        }
+      };
+
+      globalEnabled.addEventListener("change", async () => {
+        try {
+          currentView = await invoke("telegram_set_enabled", { enabled: globalEnabled.checked });
+          setStatus(globalEnabled.checked ? "Telegram adapter enabled." : "Telegram adapter paused.", false);
+          renderAll();
+        } catch (e) { setStatus(errText(e), true); }
+      });
+
+      document.getElementById("btn-refresh").addEventListener("click", () => load());
+
+      document.getElementById("btn-open-botfather").addEventListener("click", () => {
+        invoke("telegram_open_url", { url: tgDeepLink("BotFather") }).catch((e) => setStatus(errText(e), true));
+      });
+
+      document.getElementById("btn-pair-user").addEventListener("click", async () => {
+        try {
+          const link = await invoke("telegram_start_user_pair", {
+            payload: { open_in_telegram: true }
+          });
+          clear(pairLinkBox);
+          pairLinkBox.hidden = false;
+          pairLinkBox.appendChild(el("div", null, "One-click pairing link via @" + link.bot_username + " (valid 15 min). Share with a teammate or tap Start in Telegram:"));
+          pairLinkBox.appendChild(el("div", { class: "mono", style: "margin-top:4px;" }, link.url));
+          const r = el("div", { class: "row" });
+          const cp = el("button", { type: "button" }, "Copy Pairing Link");
+          cp.addEventListener("click", () => copyText(link.url, globalStatus));
+          const openBtn = el("button", { type: "button" }, "Open in Telegram");
+          openBtn.addEventListener("click", () => invoke("telegram_open_url", { url: link.url }).catch((e) => setStatus(errText(e), true)));
+          r.appendChild(cp);
+          r.appendChild(openBtn);
+          pairLinkBox.appendChild(r);
+          setStatus("Opened Telegram pairing link. Click Refresh after tapping Start.", false);
+        } catch (e) { setStatus(errText(e), true); }
+      });
+
+      document.getElementById("btn-add-user").addEventListener("click", async () => {
+        const rawId = Number(document.getElementById("u-id").value.trim());
+        const name = document.getElementById("u-name").value.trim();
+        const username = document.getElementById("u-username").value.trim();
+        const allowDm = document.getElementById("u-dm").checked;
+        const allowGroup = document.getElementById("u-group").checked;
+        const st = document.getElementById("add-user-status");
+        if (!Number.isFinite(rawId) || rawId <= 0) {
+          st.textContent = "Enter a positive numeric Telegram user ID.";
+          st.className = "status err";
+          return;
+        }
+        try {
+          currentView = await invoke("telegram_user_upsert", {
+            input: {
+              telegram_user_id: rawId,
+              username: username || null,
+              display_name: name || (username ? "@" + username : "User " + rawId),
+              allowed: true,
+              allow_direct_messages: allowDm,
+              allow_group_chats: allowGroup
+            }
+          });
+          document.getElementById("u-id").value = "";
+          document.getElementById("u-name").value = "";
+          document.getElementById("u-username").value = "";
+          st.textContent = "User added.";
+          st.className = "status";
+          renderAll();
+        } catch (e) {
+          st.textContent = errText(e);
+          st.className = "status err";
+        }
+      });
+
+      load();
+    })();
+  </script>
+</body>
+</html>

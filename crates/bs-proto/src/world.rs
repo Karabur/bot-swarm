@@ -116,6 +116,8 @@ pub enum ActivityKind {
     #[default]
     Idle,
     Thinking,
+    /// Waiting on a timed sleep, external MCP/remote call, or background operation.
+    Waiting,
     Reading,
     Editing,
     RunningCli,
@@ -343,6 +345,31 @@ pub enum WorldDelta {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         continuation: bool,
     },
+    /// A tool call started within the live agent turn.
+    SessionToolStarted {
+        session_id: SessionId,
+        turn_id: String,
+        call_id: String,
+        tool_name: String,
+        activity_kind: ActivityKind,
+        summary: String,
+        /// Full formatted input/arguments of the tool call for expanded inspection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        started_at_ms: u64,
+    },
+    /// A tool call finished within the live agent turn.
+    SessionToolFinished {
+        session_id: SessionId,
+        turn_id: String,
+        call_id: String,
+        tool_name: String,
+        is_error: bool,
+        /// Tool output or error text, when available from the harness.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        finished_at_ms: u64,
+    },
     /// The agent turn identified by `turn_id` ended.
     ///
     /// `output_text` is the authoritative final reply (or the error text when
@@ -380,8 +407,8 @@ pub enum WorldDelta {
     },
 }
 
-/// The provider id of a harness spec, as the UI names providers: `claude`, `codex` or `agy`
-/// for a CLI harness (with or without `cli:`), and `api:<provider>` for an
+/// The provider id of a harness spec, as the UI names providers: `claude`, `codex`, `agy` or
+/// `grok` for a CLI harness (with or without `cli:`), and `api:<provider>` for an
 /// `api:<provider>/<model>` harness. `None` for a spec that names no known provider.
 pub fn harness_provider_id(harness: &str) -> Option<String> {
     let spec = harness.trim();
@@ -390,7 +417,7 @@ pub fn harness_provider_id(harness: &str) -> Option<String> {
         return (!provider.is_empty()).then(|| format!("api:{provider}"));
     }
     match spec.strip_prefix("cli:").unwrap_or(spec) {
-        cli @ ("claude" | "codex" | "agy") => Some(cli.to_owned()),
+        cli @ ("claude" | "codex" | "agy" | "grok") => Some(cli.to_owned()),
         _ => None,
     }
 }
@@ -405,9 +432,15 @@ mod tests {
         assert_eq!(harness_provider_id("claude").as_deref(), Some("claude"));
         assert_eq!(harness_provider_id("cli:codex").as_deref(), Some("codex"));
         assert_eq!(harness_provider_id(" cli:agy ").as_deref(), Some("agy"));
+        assert_eq!(harness_provider_id("grok").as_deref(), Some("grok"));
+        assert_eq!(harness_provider_id("cli:grok").as_deref(), Some("grok"));
         assert_eq!(
             harness_provider_id("api:anthropic/claude-sonnet-4-5").as_deref(),
             Some("api:anthropic")
+        );
+        assert_eq!(
+            harness_provider_id("api:xai/grok-4.6").as_deref(),
+            Some("api:xai")
         );
         assert_eq!(
             harness_provider_id("api:openrouter").as_deref(),

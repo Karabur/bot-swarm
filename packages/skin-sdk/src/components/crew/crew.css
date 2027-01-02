@@ -113,6 +113,43 @@
   font-family: var(--bs-font-mono);
   font-size: var(--bs-font-size-sm);
 }
+.bs-crew-views {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--bs-space-2);
+  margin-top: var(--bs-space-6);
+  padding: var(--bs-space-2);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-fill-subtle);
+}
+.bs-crew-view-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--bs-control-height);
+  padding: 0 var(--bs-space-8);
+  border: none;
+  border-radius: var(--bs-radius-xs);
+  background: transparent;
+  color: var(--bs-text-muted);
+  cursor: pointer;
+  transition: background var(--bs-motion), color var(--bs-motion);
+}
+.bs-crew-view-btn > .bs-icon {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.75;
+}
+.bs-crew-view-btn:hover:not([aria-selected="true"]) {
+  background: var(--bs-fill-subtle);
+  color: var(--bs-text);
+}
+.bs-crew-view-btn[aria-selected="true"] {
+  background: var(--bs-surface);
+  color: var(--bs-text);
+  box-shadow: var(--bs-shadow-sm);
+}
 .bs-crew-label {
   display: flex;
   align-items: center;
@@ -272,21 +309,46 @@
   background: var(--bs-fill);
   color: var(--bs-text);
 }
-/* Finish: on the row under the pointer or the focus. It is always visible in the topic. */
-.bs-crew-finish {
+/* Finish and New topic: on the row under the pointer or the focus. */
+.bs-crew-finish,
+.bs-crew-new-topic {
   position: absolute;
   right: 22px;
   opacity: 0;
+  transition: opacity var(--bs-motion), background var(--bs-motion), color var(--bs-motion);
 }
 .bs-crew-finish:hover {
   background: transparent;
 }
-.bs-crew-line:hover > .bs-crew-finish,
-.bs-crew-finish:focus-visible {
+.bs-crew-line:hover > :is(.bs-crew-finish, .bs-crew-new-topic),
+.bs-crew-finish:focus-visible,
+.bs-crew-new-topic:focus-visible,
+.bs-crew-new-topic[aria-expanded="true"] {
   opacity: 1;
 }
-.bs-crew-line:has(> .bs-crew-finish):hover > .bs-crew-line-btn {
+.bs-crew-line:has(> :is(.bs-crew-finish, .bs-crew-new-topic)):hover > .bs-crew-line-btn,
+.bs-crew-line:has(
+    > :is(.bs-crew-finish, .bs-crew-new-topic):focus-visible,
+    > .bs-crew-new-topic[aria-expanded="true"]
+  )
+  > .bs-crew-line-btn {
   padding-right: 26px;
+}
+.bs-crew-line:has(
+    > :is(.bs-crew-finish, .bs-crew-new-topic):hover,
+    > .bs-crew-new-topic[aria-expanded="true"]
+  )
+  > .bs-crew-line-btn:not([data-selected="true"]) {
+  background: var(--bs-fill-subtle);
+}
+@media (hover: none) {
+  .bs-crew-finish,
+  .bs-crew-new-topic {
+    opacity: 1;
+  }
+  .bs-crew-line:has(> :is(.bs-crew-finish, .bs-crew-new-topic)) > .bs-crew-line-btn {
+    padding-right: 26px;
+  }
 }
 
 /* ---------- Rows of a page, the Overview and the search ---------- */

@@ -5,6 +5,7 @@ import {
   useLoad,
   usePrefersReducedMotion,
   useSkinClient,
+  useStoredState,
   useWorld,
 } from "@bot-swarm/skin-sdk";
 import {
@@ -36,7 +37,7 @@ export function IronHud(): ReactNode {
     [client],
   );
   const [savedColor, setSavedColor] = useState<string | null>(null);
-  const [toolbarOpen, setToolbarOpen] = useState(true);
+  const [toolbarOpen, setToolbarOpen] = useStoredState("bs-iron-hud-toolbar", true);
 
   const eyeLeftRef = useRef<SVGPolygonElement>(null);
   const eyeRightRef = useRef<SVGPolygonElement>(null);

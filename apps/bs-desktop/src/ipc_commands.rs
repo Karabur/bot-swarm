@@ -224,6 +224,12 @@ pub struct ChatHistoryMessage {
     /// Files attached to a user message (metadata; `chat_attachment_get` reads one).
     #[serde(default)]
     pub attachments: Vec<bs_proto::ChatAttachment>,
+    /// Origin platform of this message (e.g. `"telegram"`). Omitted for local Bot Swarm messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Human-readable origin tag shown in the chat transcript (e.g. `"Telegram"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
 }
 
 /// Result of `chat_history`.
@@ -912,17 +918,37 @@ fn chat_messages_from_events(
     for ev in events {
         let msg_id = format!("ev_{}", ev.id);
         match ev.role.as_str() {
-            "user" => out.push(ChatHistoryMessage {
-                msg_id,
-                sender_kind: "user".to_owned(),
-                sender_id: "user".to_owned(),
-                sender_name: Some("You".to_owned()),
-                body: text_of(&ev.payload),
-                created_at_ms: ev.created_at_ms,
-                mentions: Vec::new(),
-                task_callback: None,
-                attachments: bs_proto::attachments_from_payload(&ev.payload),
-            }),
+            "user" => {
+                let raw_body = text_of(&ev.payload);
+                let (source, source_label, sender_name, body) =
+                    if let Some(rest) = raw_body.strip_prefix("[via Telegram, from ") {
+                        if let Some((who, after)) = rest.split_once("]\n") {
+                            (
+                                Some("telegram".to_owned()),
+                                Some("Telegram".to_owned()),
+                                Some(who.to_owned()),
+                                after.to_owned(),
+                            )
+                        } else {
+                            (None, None, Some("You".to_owned()), raw_body)
+                        }
+                    } else {
+                        (None, None, Some("You".to_owned()), raw_body)
+                    };
+                out.push(ChatHistoryMessage {
+                    msg_id,
+                    sender_kind: "user".to_owned(),
+                    sender_id: "user".to_owned(),
+                    sender_name,
+                    body,
+                    created_at_ms: ev.created_at_ms,
+                    mentions: Vec::new(),
+                    task_callback: None,
+                    attachments: bs_proto::attachments_from_payload(&ev.payload),
+                    source,
+                    source_label,
+                });
+            }
             "assistant" => {
                 let final_state = ev
                     .payload
@@ -946,6 +972,8 @@ fn chat_messages_from_events(
                     mentions: Vec::new(),
                     task_callback: None,
                     attachments: Vec::new(),
+                    source: None,
+                    source_label: None,
                 });
             }
             "system_task_callback" => {
@@ -960,6 +988,8 @@ fn chat_messages_from_events(
                         mentions: Vec::new(),
                         task_callback: Some(cb),
                         attachments: Vec::new(),
+                        source: None,
+                        source_label: None,
                     });
                 }
             }
@@ -974,6 +1004,8 @@ fn chat_messages_from_events(
                 mentions: Vec::new(),
                 task_callback: None,
                 attachments: Vec::new(),
+                source: None,
+                source_label: None,
             }),
             _ => {}
         }
@@ -1229,6 +1261,7 @@ pub async fn chat_image_get_impl(
         let mut allowed_carveouts = vec![
             bs_sandbox::canonicalize_best_effort(&state.paths.default_workdir()),
             bs_sandbox::canonicalize_best_effort(&state.paths.worktrees_dir()),
+            bs_sandbox::canonicalize_best_effort(&state.paths.telegram_attachments_dir()),
         ];
         if let Some(pid) = &parsed_project {
             if let Ok(project_dir) = state.paths.project_dir(pid) {
@@ -1308,7 +1341,32 @@ pub async fn group_chat_history_impl(
         .into_iter()
         .filter(|m| m.project_id == effective_proj)
         .map(|m| {
+            let from_telegram = m.source == bs_storage::GROUP_MESSAGE_SOURCE_TELEGRAM;
             let sender_name = match m.sender_kind.as_str() {
+                "user" if from_telegram => {
+                    let display = m
+                        .source_meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("display_name"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let username = m
+                        .source_meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("username"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match (display, username) {
+                        (Some(d), Some(u)) if !d.eq_ignore_ascii_case(&format!("@{u}")) => {
+                            Some(format!("{d} (@{u})"))
+                        }
+                        (Some(d), _) => Some(d.to_owned()),
+                        (None, Some(u)) => Some(format!("@{u}")),
+                        (None, None) => Some("Telegram User".to_owned()),
+                    }
+                }
                 "user" => Some("You".to_owned()),
                 _ => bot_names.get(&m.sender_id).cloned(),
             };
@@ -1326,7 +1384,9 @@ pub async fn group_chat_history_impl(
                 created_at_ms: m.created_at_ms,
                 mentions: m.mentions,
                 task_callback: None,
-                attachments: Vec::new(),
+                attachments: m.attachments,
+                source: from_telegram.then(|| bs_storage::GROUP_MESSAGE_SOURCE_TELEGRAM.to_owned()),
+                source_label: from_telegram.then(|| "Telegram".to_owned()),
             }
         })
         .collect();
@@ -4061,13 +4121,7 @@ pub async fn skin_activate(
 ) -> Result<SkinDescriptor> {
     let desc = skin_activate_impl(state.inner(), &skin_id)?;
     let manifest = state.resolve_skin_manifest(&skin_id)?;
-    let saved_pos = state
-        .window_positions
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&skin_id)
-        .copied();
-    open_or_recreate_main_skin_window(&app, manifest.as_ref(), &state.hit_test_state, saved_pos)?;
+    open_or_recreate_main_skin_window(&app, manifest.as_ref(), &state.hit_test_state, None)?;
     // The tray marks the active skin.
     crate::tray::refresh_tray(&app);
     Ok(desc)

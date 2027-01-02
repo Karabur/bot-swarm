@@ -10,7 +10,10 @@
 use crate::cli_runner::{prompt_with_attachments, CliHarnessKind, CliParseState};
 use crate::error::Result;
 use crate::models::cli_model_args;
-use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
+use crate::runner::{
+    activity_kind_for_tool, extract_tool_result_text, format_tool_call_detail, summarize_tool_call,
+    HarnessEvent, TurnRequest,
+};
 use bs_mcp::ENV_MCP_SOCK;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -233,20 +236,28 @@ pub fn parse_ndjson_line(line: &str, state: &mut CliParseState) -> Result<Vec<Ha
                             call_id: call_id.clone(),
                             tool_name: name.clone(),
                             activity_kind: activity_kind_for_tool(&name, params),
-                            summary: name.clone(),
+                            summary: summarize_tool_call(&name, params),
+                            detail: format_tool_call_detail(params),
                         });
                     }
                     if finished {
                         let tool_name = state.active_tools.remove(&call_id).unwrap_or(name);
+                        let tool_info = step.get("tool_info");
                         let is_error = is_failed_state(step_state)
-                            || step
-                                .get("tool_info")
+                            || tool_info
                                 .and_then(|t| t.get("error"))
                                 .is_some_and(|e| !e.is_null());
+                        let output = extract_tool_result_text(tool_info.and_then(|t| {
+                            t.get("error")
+                                .filter(|e| !e.is_null())
+                                .or_else(|| t.get("result"))
+                                .or_else(|| t.get("output"))
+                        }));
                         events.push(HarnessEvent::ToolFinished {
                             call_id,
                             tool_name,
                             is_error,
+                            output,
                         });
                     }
                 }

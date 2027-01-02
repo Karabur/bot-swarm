@@ -2,6 +2,7 @@
 import { act, fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { ClassicDashboard } from "../../bundled/skin-classic-dashboard/ClassicDashboard.js";
+import { composerValue, typeComposer } from "./chat-fixture.js";
 import { crewSdk } from "./crew-fixture.js";
 import { callsOf, createTestSdk, need, renderWithSdk, type TestSdk } from "./harness.js";
 import { createSampleSnapshot } from "./mock-ipc.js";
@@ -72,6 +73,7 @@ describe("skin-classic-dashboard", () => {
     view.click('.dash-side-panel [data-session-id="sess_task_1"]');
     expect(view.drawerKind()).toBe("session_inspector");
 
+    view.click('[data-sidebar-view="project"]');
     view.click('[data-action="toggle-create"]');
     expect(view.drawerKind()).toBe("project_create");
   });
@@ -95,7 +97,9 @@ describe("skin-classic-dashboard", () => {
     view.click('.dash-stage [data-topic="sess_post"]');
     // The same topic, now from the Project: only its row there is selected.
     expect(view.isSelected('[data-project-group="proj_beta"] [data-chat-session-id="sess_post"]')).toBe(true);
+    view.click('[data-sidebar-view="bot"]');
     expect(view.isSelected('[data-bot-group="bot_writer"] [data-chat-session-id="sess_post"]')).toBe(false);
+    view.click('[data-sidebar-view="project"]');
     view.click('.dash-stage [data-action="open-bot-page"]');
     expect(view.isSelected('[data-bot-id="bot_writer"]')).toBe(true);
   });
@@ -104,8 +108,8 @@ describe("skin-classic-dashboard", () => {
     const view = mountDashboard(crewSdk());
     await waitFor(() => expect(view.container.querySelector('[data-chat-session-id="sess_tax"]')).not.toBeNull());
     view.click('[data-bot-id="bot_main"]');
-    const input = need(view.container, '[data-field="chat-input"]');
-    fireEvent.change(input, { target: { value: "Check the invoices" } });
+    const input = need<HTMLElement>(view.container, '[data-field="chat-input"]');
+    typeComposer(input, "Check the invoices");
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(view.isSelected('[data-chat-session-id="sess_new"]')).toBe(true));
     expect(callsOf(view.sdk, "chat_send_message")).toEqual([
@@ -124,12 +128,15 @@ describe("skin-classic-dashboard", () => {
   it("asks a Bot in a Project directly from the Project sidebar without opening the Project page first", async () => {
     const view = mountDashboard(crewSdk());
     await waitFor(() => expect(view.container.querySelector('[data-chat-session-id="sess_tax"]')).not.toBeNull());
+    view.click('[data-sidebar-view="project"]');
     view.click('[data-toggle-list="project:proj_acme"]');
     view.click('[data-project-group="proj_acme"] [data-project-bot="bot_reviewer"]');
     expect(view.isSelected('[data-project-group="proj_acme"] [data-project-bot="bot_reviewer"]')).toBe(true);
-    const input = need<HTMLTextAreaElement>(view.container, '[data-field="chat-input"]');
-    expect(input.placeholder).toBe("Start a new topic with Reviewer about Acme Billing…");
-    fireEvent.change(input, { target: { value: "Audit the billing changes" } });
+    const input = need<HTMLElement>(view.container, '[data-field="chat-input"]');
+    expect(input.getAttribute("data-placeholder")).toBe(
+      "Start a new topic with Reviewer about Acme Billing…",
+    );
+    typeComposer(input, "Audit the billing changes");
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
       expect(view.isSelected('[data-project-group="proj_acme"] [data-chat-session-id="sess_new"]')).toBe(true),
@@ -154,6 +161,7 @@ describe("skin-classic-dashboard", () => {
 
   it("shows the Project and the Tasks of the open place in the side panel", async () => {
     const view = mountDashboard();
+    view.click('[data-sidebar-view="project"]');
     view.click('[data-project-id="proj_acme"]');
     const toggle = need(view.container, '[data-action="toggle-side-panel"]');
     const panel = need(view.container, ".dash-side-panel");
@@ -289,8 +297,8 @@ describe("skin-classic-dashboard", () => {
     const view = mountDashboard(sdk);
     await waitFor(() => expect(view.container.querySelector('[data-chat-session-id="sess_tax"]')).not.toBeNull());
     view.click('[data-chat-session-id="sess_tax"]');
-    const input = () => need<HTMLTextAreaElement>(view.container, '[data-field="chat-input"]');
-    fireEvent.change(input(), { target: { value: "Please review" } });
+    const input = () => need<HTMLElement>(view.container, '[data-field="chat-input"]');
+    typeComposer(input(), "Please review");
 
     fireEvent.keyDown(window, { key: "p", metaKey: true });
     await waitFor(() =>
@@ -299,8 +307,9 @@ describe("skin-classic-dashboard", () => {
     fireEvent.click(need(document.body, '[data-action="insert-file-path"]'));
     // Still in the topic; the path has a space before it.
     expect(view.topic()).toBe("Fix the tax rounding");
-    expect(input().value).toBe("Please review /repo/docs/spec.md");
+    expect(composerValue(input())).toBe("Please review /repo/docs/spec.md");
 
+    view.click('[data-sidebar-view="project"]');
     view.click('[data-project-id="proj_acme"]');
     view.click('[data-project-files="proj_acme"]');
     expect(view.isSelected('[data-project-id="proj_acme"]')).toBe(true);
@@ -309,8 +318,9 @@ describe("skin-classic-dashboard", () => {
     );
 
     // The draft of the topic is still there.
+    view.click('[data-sidebar-view="bot"]');
     view.click('[data-bot-group="bot_main"] [data-chat-session-id="sess_tax"]');
-    expect(input().value).toBe("Please review /repo/docs/spec.md");
+    expect(composerValue(input())).toBe("Please review /repo/docs/spec.md");
   });
 
   it("deletes a Project from the side panel and goes to the Overview", async () => {
@@ -328,6 +338,7 @@ describe("skin-classic-dashboard", () => {
       };
     });
     const view = mountDashboard(sdk);
+    view.click('[data-sidebar-view="project"]');
     view.click('[data-project-id="proj_beta"]');
     view.click('[data-action="about-project"]');
     view.click('.dash-side-panel [data-action="delete-project"]');
@@ -341,5 +352,112 @@ describe("skin-classic-dashboard", () => {
     expect(callsOf(sdk, "project_delete")).toEqual([{ project_id: "proj_beta" }]);
     expect(view.container.querySelector('[data-project-id="proj_beta"]')).toBeNull();
     expect(view.container.querySelector('[data-testid="overview"]')).not.toBeNull();
+  });
+
+  it("opens clicked project file paths in the right-side FilePreview and jumps to Files", async () => {
+    const sdk = crewSdk();
+    sdk.transport.onInvoke("chat_history", () => ({
+      session_id: "sess_post",
+      messages: [
+        {
+          msg_id: "ev_files",
+          sender_kind: "bot",
+          sender_id: "bot_dev",
+          sender_name: "Developer",
+          body: [
+            "1. **Plain:** `docs/concept/demo1_plain_forest_key_v2.png`",
+            "2. **Cliff:** `docs/concept/demo2_cliff_fortress_key_v2.png`",
+          ].join("\n"),
+          created_at_ms: 100,
+        },
+      ],
+    }));
+    sdk.transport.onInvoke("project_files_resolve", (args) => {
+      const paths = (args?.paths as string[]) ?? [];
+      return paths.map((query) => ({
+        query,
+        mount_id: "local_dir",
+        uri: `local://local_dir/${query}`,
+        name: query.split("/").at(-1) ?? query,
+        display_path: query,
+        insert_path: `/repo/${query}`,
+        line: null,
+      }));
+    });
+    sdk.transport.onInvoke("project_files_read", (args) => {
+      const uri = String(args?.uri ?? "");
+      const isSecond = uri.includes("demo2");
+      return {
+        project_id: "proj_beta",
+        mount_id: "local_dir",
+        mount_kind: "local_dir",
+        mount_label: "repo",
+        uri,
+        name: isSecond ? "demo2_cliff_fortress_key_v2.png" : "demo1_plain_forest_key_v2.png",
+        display_path: isSecond
+          ? "docs/concept/demo2_cliff_fortress_key_v2.png"
+          : "docs/concept/demo1_plain_forest_key_v2.png",
+        insert_path: isSecond
+          ? "/repo/docs/concept/demo2_cliff_fortress_key_v2.png"
+          : "/repo/docs/concept/demo1_plain_forest_key_v2.png",
+        writable: false,
+        mime_type: "image/png",
+        content_kind: "image",
+        content: "",
+        data_url: isSecond ? "data:image/png;base64,DDD2" : "data:image/png;base64,DDD1",
+        size_bytes: 2048,
+        total_lines: 0,
+        truncated: false,
+      };
+    });
+    sdk.transport.onInvoke("project_files_mounts", () => ({
+      project_id: "proj_beta",
+      mounts: [],
+      notices: [],
+      pending_config_trust: false,
+    }));
+    sdk.transport.onInvoke("project_files_recent", () => []);
+
+    const view = mountDashboard(sdk);
+    await waitFor(() =>
+      expect(view.container.querySelector('[data-chat-session-id="sess_post"]')).not.toBeNull(),
+    );
+    view.click('[data-chat-session-id="sess_post"]');
+
+    const firstFileBtn = await waitFor(() => {
+      const btn = view.container.querySelector(
+        'button[data-file-path="docs/concept/demo1_plain_forest_key_v2.png"]',
+      );
+      expect(btn).not.toBeNull();
+      return btn!;
+    });
+
+    fireEvent.click(firstFileBtn);
+    await waitFor(() => {
+      const side = view.container.querySelector(".dash-side-panel");
+      expect(side?.getAttribute("data-collapsed")).toBe("false");
+      expect(side?.getAttribute("data-view")).toBe("file");
+      expect(
+        side?.querySelector('[data-testid="files-image-preview"] img')?.getAttribute("src"),
+      ).toBe("data:image/png;base64,DDD1");
+    });
+
+    // Clicking the second file switches the right-side preview in place.
+    fireEvent.click(
+      need(view.container, 'button[data-file-path="docs/concept/demo2_cliff_fortress_key_v2.png"]'),
+    );
+    await waitFor(() =>
+      expect(
+        view.container
+          .querySelector('.dash-side-panel [data-testid="files-image-preview"] img')
+          ?.getAttribute("src"),
+      ).toBe("data:image/png;base64,DDD2"),
+    );
+
+    // Clicking "Open in Files" navigates to ProjectFilesView with that file selected.
+    fireEvent.click(need(view.container, '.dash-side-panel [data-action="open-in-files"]'));
+    await waitFor(() =>
+      expect(view.container.querySelector('.bs-files-view [data-testid="files-image-preview"]')).not.toBeNull(),
+    );
   });
 });

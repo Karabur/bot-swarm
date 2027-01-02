@@ -113,6 +113,34 @@ impl SessionEventSink {
         }
     }
 
+    /// Emits a live tool call start event and updates the session's active state/activity.
+    pub fn tool_call_started(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        activity: ActivityKind,
+        summary: &str,
+        detail: Option<String>,
+        effective_activity: ActivityKind,
+    ) {
+        if let Some(hub) = &self.world_hub {
+            hub.emit_session_tool_started(
+                &self.session_id,
+                &self.turn_id,
+                call_id,
+                tool_name,
+                activity,
+                summary.to_owned(),
+                detail,
+            );
+            hub.update_session_activity(
+                &self.session_id,
+                effective_activity,
+                Some(SessionState::Acting),
+            );
+        }
+    }
+
     /// Marks the session as thinking again after a tool finished.
     pub fn tool_finished(&self) {
         if let Some(hub) = &self.world_hub {
@@ -121,6 +149,44 @@ impl SessionEventSink {
                 ActivityKind::Thinking,
                 Some(SessionState::Thinking),
             );
+        }
+    }
+
+    /// Emits a live tool call finish event and transitions the session either to the next still-running
+    /// tool's activity (keeping `Acting`) or back to `Thinking` when no tool calls remain.
+    pub fn tool_call_finished(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        is_error: bool,
+        output: Option<String>,
+        remaining_activity: Option<ActivityKind>,
+    ) {
+        if let Some(hub) = &self.world_hub {
+            hub.emit_session_tool_finished(
+                &self.session_id,
+                &self.turn_id,
+                call_id,
+                tool_name,
+                is_error,
+                output,
+            );
+            match remaining_activity {
+                Some(activity) => {
+                    hub.update_session_activity(
+                        &self.session_id,
+                        activity,
+                        Some(SessionState::Acting),
+                    );
+                }
+                None => {
+                    hub.update_session_activity(
+                        &self.session_id,
+                        ActivityKind::Thinking,
+                        Some(SessionState::Thinking),
+                    );
+                }
+            }
         }
     }
 

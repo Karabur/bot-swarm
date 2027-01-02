@@ -11,6 +11,7 @@ import {
   ApprovalBadge,
   useDrawer,
   usePrefersReducedMotion,
+  useStoredState,
   useWorld,
   type BotId,
   type ContextMountSpec,
@@ -88,7 +89,10 @@ export function RpgIslands({ mountsByProject }: RpgIslandsProps): ReactNode {
   const world = useWorld();
   const drawer = useDrawer();
   const reducedMotion = usePrefersReducedMotion();
-  const [pickedProjectId, setPickedProjectId] = useState<ProjectId>();
+  const [pickedProjectId, setPickedProjectId] = useStoredState<ProjectId | null>(
+    "bs-rpg-project",
+    null,
+  );
   const [tooltip, setTooltip] = useState<Tooltip | null>(null);
   const [announcement, setAnnouncement] = useState("");
   const canvasRef = useRef<HTMLCanvasElement>(null);

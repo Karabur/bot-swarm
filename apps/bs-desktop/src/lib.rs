@@ -25,8 +25,10 @@ pub mod settings_commands;
 pub mod skin_protocol;
 pub mod ssh_keys_commands;
 pub mod state;
+pub mod telegram_commands;
 pub mod tray;
 pub mod trusted_ui;
+pub mod ui_state;
 pub mod upstream_pr_commands;
 pub mod window_manager;
 pub mod workflow_approval_commands;
@@ -275,6 +277,7 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             project_files_commands::project_files_recent,
             project_files_commands::project_files_record_recent,
             project_files_commands::project_files_write_note,
+            project_files_commands::project_files_resolve,
             ipc_commands::bot_list_all,
             ipc_commands::plugin_get_settings,
             ipc_commands::plugin_save_settings,
@@ -283,6 +286,8 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             ipc_commands::skin_window_hide,
             ipc_commands::skin_list_available,
             ipc_commands::skin_activate,
+            ui_state::ui_state_get,
+            ui_state::ui_state_set,
             ipc_commands::package_list_all,
             ipc_commands::package_import_zip,
             ipc_commands::package_review,
@@ -379,6 +384,23 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
             mcp_commands::mcp_requests_pending,
             mcp_commands::mcp_request_resolve,
             mcp_commands::mcp_request_start_oauth,
+            telegram_commands::telegram_settings_view,
+            telegram_commands::telegram_set_enabled,
+            telegram_commands::telegram_bot_connect,
+            telegram_commands::telegram_bot_disconnect,
+            telegram_commands::telegram_bot_set_enabled,
+            telegram_commands::telegram_project_link_group,
+            telegram_commands::telegram_project_unlink_group,
+            telegram_commands::telegram_project_set_options,
+            telegram_commands::telegram_start_group_link,
+            telegram_commands::telegram_start_user_pair,
+            telegram_commands::telegram_open_url,
+            telegram_commands::telegram_export_project_invite,
+            telegram_commands::telegram_user_upsert,
+            telegram_commands::telegram_user_delete,
+            telegram_commands::telegram_user_set_project_access,
+            telegram_commands::telegram_user_set_bot_access,
+            telegram_commands::telegram_approve_seen_user,
             onboarding::onboarding_status,
             onboarding::onboarding_choose_harness,
             onboarding::onboarding_dismiss,
@@ -428,21 +450,139 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
                         // Keep Rust daemon & tray alive when closing the main skin window (`FR-U1`).
+                        let app = window.app_handle();
+                        if let (Some(wv), Some(state)) = (
+                            app.get_webview_window("main-skin"),
+                            app.try_state::<DesktopHostState>(),
+                        ) {
+                            let skin_id = state.active_skin_id();
+                            let prev = state.window_geometry(&skin_id);
+                            if let Some(geom) =
+                                ui_state::capture_window_geometry(&wv, prev.as_ref())
+                            {
+                                state.set_window_geometry_in_memory(&skin_id, geom);
+                            }
+                            let _ = state.flush_ui_state();
+                        }
                         api.prevent_close();
                         let _ = window.hide();
                     }
                     WindowEvent::Moved(position) => {
-                        let scale = window.scale_factor().unwrap_or(1.0);
-                        let logical = position.to_logical::<f64>(scale);
+                        if window.is_minimized().unwrap_or(false) {
+                            return;
+                        }
                         let app = window.app_handle();
                         if let Some(state) = app.try_state::<DesktopHostState>() {
                             let skin_id = state.active_skin_id();
-                            state.remember_window_position(&skin_id, [logical.x, logical.y]);
+                            if window.is_maximized().unwrap_or(false) {
+                                state.remember_window_maximized(&skin_id, true);
+                            } else {
+                                let scale = window.scale_factor().unwrap_or(1.0);
+                                let logical = position.to_logical::<f64>(scale);
+                                state.remember_window_position(&skin_id, [logical.x, logical.y]);
+                            }
+                        }
+                    }
+                    WindowEvent::Resized(size) => {
+                        if window.is_minimized().unwrap_or(false)
+                            || size.width == 0
+                            || size.height == 0
+                        {
+                            return;
+                        }
+                        let app = window.app_handle();
+                        if let Some(state) = app.try_state::<DesktopHostState>() {
+                            let skin_id = state.active_skin_id();
+                            if window.is_maximized().unwrap_or(false) {
+                                state.remember_window_maximized(&skin_id, true);
+                            } else {
+                                let scale = window.scale_factor().unwrap_or(1.0);
+                                let logical = size.to_logical::<f64>(scale);
+                                state.remember_window_size(
+                                    &skin_id,
+                                    [logical.width, logical.height],
+                                );
+                            }
                         }
                     }
                     WindowEvent::ScaleFactorChanged { .. } => {
                         if let Some(wv) = window.app_handle().get_webview_window("main-skin") {
                             clamp_main_window_if_needed(&wv);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if window.label() == trusted_ui::TRUSTED_WINDOW_SETTINGS {
+                let app = window.app_handle();
+                match event {
+                    WindowEvent::Moved(position) => {
+                        if window.is_minimized().unwrap_or(false) {
+                            return;
+                        }
+                        if let Some(state) = app.try_state::<DesktopHostState>() {
+                            if window.is_maximized().unwrap_or(false) {
+                                state.remember_window_maximized(
+                                    trusted_ui::TRUSTED_WINDOW_SETTINGS,
+                                    true,
+                                );
+                            } else {
+                                let scale = window.scale_factor().unwrap_or(1.0);
+                                let logical = position.to_logical::<f64>(scale);
+                                state.remember_window_position(
+                                    trusted_ui::TRUSTED_WINDOW_SETTINGS,
+                                    [logical.x, logical.y],
+                                );
+                            }
+                        }
+                    }
+                    WindowEvent::Resized(size) => {
+                        if window.is_minimized().unwrap_or(false)
+                            || size.width == 0
+                            || size.height == 0
+                        {
+                            return;
+                        }
+                        if let Some(state) = app.try_state::<DesktopHostState>() {
+                            if window.is_maximized().unwrap_or(false) {
+                                state.remember_window_maximized(
+                                    trusted_ui::TRUSTED_WINDOW_SETTINGS,
+                                    true,
+                                );
+                            } else {
+                                let scale = window.scale_factor().unwrap_or(1.0);
+                                let logical = size.to_logical::<f64>(scale);
+                                state.remember_window_size(
+                                    trusted_ui::TRUSTED_WINDOW_SETTINGS,
+                                    [logical.width, logical.height],
+                                );
+                            }
+                        }
+                    }
+                    WindowEvent::CloseRequested { .. } => {
+                        if let (Some(wv), Some(state)) = (
+                            app.get_webview_window(trusted_ui::TRUSTED_WINDOW_SETTINGS),
+                            app.try_state::<DesktopHostState>(),
+                        ) {
+                            let prev = state.window_geometry(trusted_ui::TRUSTED_WINDOW_SETTINGS);
+                            if let Some(geom) =
+                                ui_state::capture_window_geometry(&wv, prev.as_ref())
+                            {
+                                state.set_window_geometry_in_memory(
+                                    trusted_ui::TRUSTED_WINDOW_SETTINGS,
+                                    geom,
+                                );
+                            }
+                            if let Some(section) = wv
+                                .url()
+                                .ok()
+                                .as_ref()
+                                .and_then(trusted_ui::SettingsSection::from_url)
+                            {
+                                state.set_settings_section_in_memory(section);
+                            }
+                            let _ = state.flush_ui_state();
                         }
                     }
                     _ => {}
@@ -640,13 +780,22 @@ pub fn run_desktop_app() -> anyhow::Result<()> {
         })
         .build(tauri::generate_context!())?
         .run(|app, event| match event {
-            // Every exit path (Quit, restart to update, the app menu) ends here. Seal and shut
-            // down running sandboxed browser profiles before killing remaining process groups.
+            // Save live window bounds and skin UI state before Tauri tears windows down (Cmd+Q,
+            // Dock Quit, app menu Quit, tray Quit).
+            tauri::RunEvent::ExitRequested { .. } => {
+                ui_state::save_ui_state_on_exit(app);
+            }
+            // Every exit path (Quit, restart to update, the app menu) ends here. Flush UI state
+            // and seal/shut down running sandboxed browser profiles before killing remaining
+            // process groups.
             tauri::RunEvent::Exit => {
+                ui_state::save_ui_state_on_exit(app);
                 if let Some(state) = app.try_state::<DesktopHostState>() {
                     let mcp_servers = std::sync::Arc::clone(&state.mcp_servers);
+                    let telegram = std::sync::Arc::clone(&state.telegram);
                     let browser = state.browser.clone();
                     tauri::async_runtime::block_on(async move {
+                        telegram.shutdown().await;
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(4),
                             mcp_servers.shutdown_all(),

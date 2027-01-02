@@ -138,9 +138,9 @@ impl ProviderStream {
     pub fn for_provider(provider: &ApiProviderKind) -> Self {
         match provider {
             ApiProviderKind::Anthropic { .. } => Self::Anthropic(Default::default()),
-            ApiProviderKind::OpenAi { .. } | ApiProviderKind::Ollama { .. } => {
-                Self::OpenAi(Default::default())
-            }
+            ApiProviderKind::OpenAi { .. }
+            | ApiProviderKind::Xai { .. }
+            | ApiProviderKind::Ollama { .. } => Self::OpenAi(Default::default()),
             ApiProviderKind::Gemini { .. } => Self::Gemini(Default::default()),
         }
     }
@@ -314,9 +314,9 @@ pub async fn read_provider_response(
         }
         let parsed = match provider {
             ApiProviderKind::Anthropic { .. } => anthropic::parse_response(&body)?,
-            ApiProviderKind::OpenAi { .. } | ApiProviderKind::Ollama { .. } => {
-                openai_compat::parse_response(&body)?
-            }
+            ApiProviderKind::OpenAi { .. }
+            | ApiProviderKind::Xai { .. }
+            | ApiProviderKind::Ollama { .. } => openai_compat::parse_response(&body)?,
             ApiProviderKind::Gemini { .. } => gemini::parse_response(&body)?,
         };
         for thought in &parsed.thinking {

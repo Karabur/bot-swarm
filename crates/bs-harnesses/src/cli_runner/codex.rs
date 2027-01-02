@@ -3,7 +3,10 @@
 use crate::cli_runner::{prompt_with_attachments, CliHarnessKind, CliParseState};
 use crate::error::Result;
 use crate::models::cli_model_args;
-use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
+use crate::runner::{
+    activity_kind_for_tool, extract_tool_result_text, format_tool_call_detail, summarize_tool_call,
+    HarnessEvent, TurnRequest,
+};
 use bs_mcp::{ENV_MCP_SOCK, ENV_MCP_TOKEN};
 use bs_proto::{ActivityKind, TokenUsage};
 use serde_json::Value;
@@ -168,6 +171,8 @@ pub fn parse_ndjson_line(line: &str, state: &mut CliParseState) -> Result<Vec<Ha
                             .unwrap_or("command");
                         let args_val = serde_json::json!({ "command": cmd });
                         let activity = activity_kind_for_tool("command_execution", Some(&args_val));
+                        let summary = summarize_tool_call("exec", Some(&args_val));
+                        let detail = format_tool_call_detail(Some(&args_val));
                         state.tool_calls_executed += 1;
                         state
                             .active_tools
@@ -176,10 +181,12 @@ pub fn parse_ndjson_line(line: &str, state: &mut CliParseState) -> Result<Vec<Ha
                             call_id: item_id,
                             tool_name: "command_execution".to_owned(),
                             activity_kind: activity,
-                            summary: format!("exec({cmd})"),
+                            summary,
+                            detail,
                         });
                     }
                     "file_change" => {
+                        let detail = format_tool_call_detail(item.get("changes"));
                         state.tool_calls_executed += 1;
                         state
                             .active_tools
@@ -189,6 +196,7 @@ pub fn parse_ndjson_line(line: &str, state: &mut CliParseState) -> Result<Vec<Ha
                             tool_name: "file_change".to_owned(),
                             activity_kind: ActivityKind::Editing,
                             summary: "file_change".to_owned(),
+                            detail,
                         });
                     }
                     "mcp_tool_call" => {
@@ -197,16 +205,20 @@ pub fn parse_ndjson_line(line: &str, state: &mut CliParseState) -> Result<Vec<Ha
                             .and_then(|v| v.as_str())
                             .unwrap_or("mcp_tool")
                             .to_owned();
-                        let activity = activity_kind_for_tool(&tool_name, item.get("arguments"));
+                        let args = item.get("arguments");
+                        let activity = activity_kind_for_tool(&tool_name, args);
+                        let summary = summarize_tool_call(&tool_name, args);
+                        let detail = format_tool_call_detail(args);
                         state.tool_calls_executed += 1;
                         state
                             .active_tools
                             .insert(item_id.clone(), tool_name.clone());
                         events.push(HarnessEvent::ToolStarted {
                             call_id: item_id,
-                            tool_name: tool_name.clone(),
+                            tool_name,
                             activity_kind: activity,
-                            summary: tool_name,
+                            summary,
+                            detail,
                         });
                     }
                     _ => {}
@@ -246,10 +258,23 @@ pub fn parse_ndjson_line(line: &str, state: &mut CliParseState) -> Result<Vec<Ha
                             .and_then(|v| v.as_i64())
                             .is_some_and(|code| code != 0)
                             || item.get("status").and_then(|v| v.as_str()) == Some("failed");
+                        let output = match item_type {
+                            "command_execution" => extract_tool_result_text(
+                                item.get("aggregated_output").or_else(|| item.get("output")),
+                            ),
+                            "file_change" => extract_tool_result_text(item.get("changes")),
+                            "mcp_tool_call" => extract_tool_result_text(
+                                item.get("error")
+                                    .filter(|e| !e.is_null())
+                                    .or_else(|| item.get("result")),
+                            ),
+                            _ => None,
+                        };
                         events.push(HarnessEvent::ToolFinished {
                             call_id: item_id,
                             tool_name,
                             is_error,
+                            output,
                         });
                     }
                     _ => {}

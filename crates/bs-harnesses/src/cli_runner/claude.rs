@@ -3,7 +3,10 @@
 use crate::cli_runner::{prompt_with_attachments, CliHarnessKind, CliParseState};
 use crate::error::Result;
 use crate::models::cli_model_args;
-use crate::runner::{activity_kind_for_tool, HarnessEvent, TurnRequest};
+use crate::runner::{
+    activity_kind_for_tool, extract_tool_result_text, format_tool_call_detail, summarize_tool_call,
+    HarnessEvent, TurnRequest,
+};
 use bs_proto::{ActivityKind, SessionState, SubagentId, TokenUsage, WorldSubagent};
 use serde_json::Value;
 use std::path::Path;
@@ -132,10 +135,13 @@ pub fn parse_ndjson_line(
                             .remove(&call_id)
                             .unwrap_or_else(|| "unknown".to_owned());
 
+                        let output = extract_tool_result_text(block.get("content"));
+
                         events.push(HarnessEvent::ToolFinished {
                             call_id: call_id.clone(),
                             tool_name,
                             is_error,
+                            output,
                         });
 
                         if let Some(sub_id) = state.active_subagents.remove(&call_id) {
@@ -300,6 +306,7 @@ fn parse_assistant_block(
                     state: SessionState::Acting,
                     activity: ActivityKind::Thinking,
                 };
+                let detail = format_tool_call_detail(input);
                 state.active_subagents.insert(call_id.clone(), subagent_id);
                 events.push(HarnessEvent::SubagentSpawned(world_sub));
                 events.push(HarnessEvent::ToolStarted {
@@ -307,32 +314,21 @@ fn parse_assistant_block(
                     tool_name: name,
                     activity_kind: ActivityKind::Thinking,
                     summary: format!("Task({role})"),
+                    detail,
                 });
             } else {
                 let activity_kind = activity_kind_for_tool(&name, input);
-                let summary = summarize_claude_tool(&name, input);
+                let summary = summarize_tool_call(&name, input);
+                let detail = format_tool_call_detail(input);
                 events.push(HarnessEvent::ToolStarted {
                     call_id,
                     tool_name: name,
                     activity_kind,
                     summary,
+                    detail,
                 });
             }
         }
         _ => {}
-    }
-}
-
-fn summarize_claude_tool(name: &str, input: Option<&Value>) -> String {
-    let target = input.and_then(|i| {
-        i.get("file_path")
-            .or_else(|| i.get("path"))
-            .or_else(|| i.get("command"))
-            .or_else(|| i.get("pattern"))
-            .and_then(|v| v.as_str())
-    });
-    match target {
-        Some(t) => format!("{name}({t})"),
-        None => name.to_owned(),
     }
 }

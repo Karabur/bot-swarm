@@ -39,6 +39,9 @@ pub const TRUSTED_WINDOW_BROWSER: &str = "core-browser";
 /// Caller label of the Settings page "MCP Servers". No window has this label.
 pub const TRUSTED_WINDOW_MCP: &str = "core-mcp";
 
+/// Caller label of the Settings page "Telegram". No window has this label.
+pub const TRUSTED_WINDOW_TELEGRAM: &str = "core-telegram";
+
 /// Trusted window label for the Core-owned interactive Browser Takeover window.
 pub const TRUSTED_WINDOW_BROWSER_TAKEOVER: &str = "core-browser-takeover";
 
@@ -72,6 +75,9 @@ pub const BROWSER_HTML: &str = include_str!("../../trusted-assets/browser.html")
 /// Compiled-in MCP Servers Settings HTML (never overridable by `packages/local/`).
 pub const MCP_HTML: &str = include_str!("../../trusted-assets/mcp.html");
 
+/// Compiled-in Telegram Settings HTML (never overridable by `packages/local/`).
+pub const TELEGRAM_HTML: &str = include_str!("../../trusted-assets/telegram.html");
+
 /// Compiled-in Core Browser Takeover Window HTML (never overridable by `packages/local/`).
 pub const BROWSER_TAKEOVER_HTML: &str = include_str!("../../trusted-assets/browser-takeover.html");
 
@@ -103,6 +109,8 @@ pub enum SettingsSection {
     Browser,
     /// Managed external MCP servers (global, per-project, per-bot) and auth.
     Mcp,
+    /// Telegram team adapter: per-bot tokens, project private groups, allowed users & access.
+    Telegram,
     /// Bot Swarm-owned SSH keys.
     SshKeys,
     /// Read-only audit log.
@@ -111,12 +119,13 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every page, in sidebar order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Providers,
         Self::Access,
         Self::Sandbox,
         Self::Browser,
         Self::Mcp,
+        Self::Telegram,
         Self::SshKeys,
         Self::Audit,
     ];
@@ -132,6 +141,7 @@ impl SettingsSection {
             Self::Sandbox => "settings.html",
             Self::Browser => "browser.html",
             Self::Mcp => "mcp.html",
+            Self::Telegram => "telegram.html",
             Self::SshKeys => "ssh-keys.html",
             Self::Audit => "audit.html",
         }
@@ -145,6 +155,7 @@ impl SettingsSection {
             Self::Sandbox => TRUSTED_WINDOW_SETTINGS,
             Self::Browser => TRUSTED_WINDOW_BROWSER,
             Self::Mcp => TRUSTED_WINDOW_MCP,
+            Self::Telegram => TRUSTED_WINDOW_TELEGRAM,
             Self::SshKeys => TRUSTED_WINDOW_SSH_KEYS,
             Self::Audit => TRUSTED_WINDOW_AUDIT,
         }
@@ -183,6 +194,7 @@ impl SettingsSection {
             Self::Sandbox => SETTINGS_HTML,
             Self::Browser => BROWSER_HTML,
             Self::Mcp => MCP_HTML,
+            Self::Telegram => TELEGRAM_HTML,
             Self::SshKeys => SSH_KEYS_HTML,
             Self::Audit => AUDIT_HTML,
         }
@@ -245,6 +257,7 @@ pub fn is_trusted_window_label(label: &str) -> bool {
             | TRUSTED_WINDOW_ACCESS
             | TRUSTED_WINDOW_BROWSER
             | TRUSTED_WINDOW_MCP
+            | TRUSTED_WINDOW_TELEGRAM
             | TRUSTED_WINDOW_BROWSER_TAKEOVER
     )
 }
@@ -415,6 +428,30 @@ mod tests {
             assert!(mcp_html.contains(command), "{command}");
         }
         assert!(!mcp_html.contains("innerHTML"));
+
+        let telegram_html = settings_page(SettingsSection::Telegram);
+        for command in [
+            "telegram_settings_view",
+            "telegram_set_enabled",
+            "telegram_bot_connect",
+            "telegram_bot_disconnect",
+            "telegram_bot_set_enabled",
+            "telegram_project_link_group",
+            "telegram_project_unlink_group",
+            "telegram_project_set_options",
+            "telegram_start_group_link",
+            "telegram_start_user_pair",
+            "telegram_open_url",
+            "telegram_export_project_invite",
+            "telegram_user_upsert",
+            "telegram_user_delete",
+            "telegram_user_set_project_access",
+            "telegram_user_set_bot_access",
+            "telegram_approve_seen_user",
+        ] {
+            assert!(telegram_html.contains(command), "{command}");
+        }
+        assert!(!telegram_html.contains("innerHTML"));
 
         let takeover =
             resolve_trusted_asset("browser-takeover.html", TRUSTED_WINDOW_BROWSER_TAKEOVER)

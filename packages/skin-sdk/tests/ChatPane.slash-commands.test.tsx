@@ -221,17 +221,17 @@ describe("<ChatPane> slash commands", () => {
     const chat = await mounted();
     chat.type("/sch");
     key(chat, "Tab");
-    expect(chat.input().value).toBe("/schedule ");
+    expect(chat.value()).toBe("/schedule ");
     expect(menu(chat)).toBeNull();
 
     chat.type("/ne");
     key(chat, "Tab");
-    expect(chat.input().value).toBe("/new");
+    expect(chat.value()).toBe("/new");
     expect(menu(chat)).toBeTruthy();
 
     chat.type("/sched");
     key(chat, "Enter");
-    expect(chat.input().value).toBe("/schedule ");
+    expect(chat.value()).toBe("/schedule ");
     expect(chat.callsOf("chat_command_run")).toEqual([]);
     expect(chat.callsOf("chat_send_message")).toEqual([]);
   });
@@ -241,7 +241,7 @@ describe("<ChatPane> slash commands", () => {
     chat.type("/ne");
     key(chat, "Escape");
     expect(menu(chat)).toBeNull();
-    expect(chat.input().value).toBe("/ne");
+    expect(chat.value()).toBe("/ne");
     chat.type("/new");
     expect(menu(chat)).toBeTruthy();
     // A blur closes it too.
@@ -273,7 +273,7 @@ describe("<ChatPane> slash commands", () => {
     await waitFor(() => expect(opened).toEqual(["sess_old_1", "sess_new_2"]));
     await waitFor(() => expect(chat.container.querySelector(".bs-empty-stage")).toBeTruthy());
     expect(chat.container.textContent).not.toContain("Earlier hello");
-    expect(chat.input().value).toBe("");
+    expect(chat.value()).toBe("");
     expect(chat.callsOf("chat_history").at(-1)).toMatchObject({ session_id: "sess_new_2" });
 
     // The next message goes to the new chat.
@@ -310,7 +310,7 @@ describe("<ChatPane> slash commands", () => {
     const chat = await mounted(sdk);
     chat.send("/new please");
     await waitFor(() => expect(chat.container.textContent).toContain("/new takes no arguments"));
-    expect(chat.input().value).toBe("/new please");
+    expect(chat.value()).toBe("/new please");
     expect(chat.callsOf("chat_send_message")).toEqual([]);
   });
 
@@ -335,8 +335,7 @@ describe("<ChatPane> slash commands", () => {
   it("⌘Enter keeps starting a background Task while the popup is open", async () => {
     const chat = await mounted();
     chat.type("/help me plan");
-    chat.input().setSelectionRange(2, 2);
-    fireEvent.select(chat.input());
+    chat.select(2, 2);
     expect(menu(chat)).toBeTruthy();
     key(chat, "Enter", { metaKey: true });
     await waitFor(() => expect(chat.callsOf("session_spawn_task")).toHaveLength(1));
@@ -376,7 +375,8 @@ describe("<ChatPane> slash commands", () => {
     const thumbs = () =>
       chat.container.querySelectorAll('[data-testid="composer-attachments"] [data-attachment-label]');
     expect(thumbs()).toHaveLength(1);
-    expect(chat.input().value).toBe("[image 1]");
+    expect(chat.value()).toBe("[image 1]");
+    expect(chat.text()).toBe("image 1");
 
     chat.type("/ne");
     expect(menu(chat)).toBeTruthy();
@@ -385,6 +385,6 @@ describe("<ChatPane> slash commands", () => {
     await waitFor(() => expect(chat.callsOf("chat_command_run")).toHaveLength(1));
     expect(chat.callsOf("chat_send_message")).toEqual([]);
     await waitFor(() => expect(thumbs()).toHaveLength(0));
-    expect(chat.input().value).toBe("");
+    expect(chat.value()).toBe("");
   });
 });

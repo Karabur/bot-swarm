@@ -358,4 +358,118 @@ describe("WorldStore", () => {
     });
     store.disconnect();
   });
+
+  it("tracks live tool calls per turn and closes running calls when the turn ends", () => {
+    const store = new WorldStore(new SkinSdkClient(new MockIpcTransport()));
+
+    store.applyDelta({
+      type: "session_tool_started",
+      session_id: "sess_tools",
+      turn_id: "turn_t",
+      call_id: "call_1",
+      tool_name: "mcp.call",
+      activity_kind: "waiting",
+      summary: "higgsfield:sandbox_exec",
+      started_at_ms: 1000,
+    });
+    store.applyDelta({
+      type: "session_tool_started",
+      session_id: "sess_tools",
+      turn_id: "turn_t",
+      call_id: "call_2",
+      tool_name: "Bash",
+      activity_kind: "waiting",
+      summary: "Bash(sleep 420)",
+      started_at_ms: 1500,
+    });
+    store.applyDelta({
+      type: "session_tool_finished",
+      session_id: "sess_tools",
+      turn_id: "turn_t",
+      call_id: "call_1",
+      tool_name: "mcp.call",
+      is_error: false,
+      finished_at_ms: 3000,
+    });
+
+    const activeTurn = store.getLatestTurn("sess_tools");
+    expect(activeTurn?.tool_calls).toHaveLength(2);
+    expect(activeTurn?.tool_calls[0]).toMatchObject({
+      call_id: "call_1",
+      summary: "higgsfield:sandbox_exec",
+      finished_at_ms: 3000,
+      is_error: false,
+    });
+    expect(activeTurn?.tool_calls[1].finished_at_ms).toBeUndefined();
+
+    store.applyDelta({
+      type: "session_turn_finished",
+      session_id: "sess_tools",
+      turn_id: "turn_t",
+      final_state: "completed",
+      output_text: "All done",
+    });
+
+    const ended = store.getLatestTurn("sess_tools");
+    expect(ended?.finished).toBe(true);
+    expect(ended?.tool_calls[1].finished_at_ms).toBeTypeOf("number");
+  });
+
+  it("tracks sessionBusySince across busy updates and resyncs, clearing when the turn ends", () => {
+    const store = new WorldStore(new SkinSdkClient(new MockIpcTransport()));
+    const t0 = 1_750_000_000_000;
+    const baseSession = {
+      entity_kind: "session" as const,
+      id: "sess_busy",
+      kind: "chat" as const,
+      node_id: "node_local",
+      project_id: "proj_acme",
+      bot_id: "bot_main",
+      title: "Busy",
+      activity: "thinking" as const,
+      dag_steps: [],
+      created_at_ms: t0,
+    };
+
+    store.applyDelta({
+      type: "entity_upserted",
+      entity: { ...baseSession, state: "thinking", updated_at_ms: t0 },
+    });
+    expect(store.getSessionBusySince("sess_busy")).toBe(t0);
+
+    // Subsequent activity updates during the same turn do not advance busySince.
+    store.applyDelta({
+      type: "entity_upserted",
+      entity: { ...baseSession, state: "acting", activity: "waiting", updated_at_ms: t0 + 90_000 },
+    });
+    expect(store.getSessionBusySince("sess_busy")).toBe(t0);
+
+    // Resync preserves busySince while the session remains busy.
+    const snap = createSampleSnapshot();
+    snap.sessions.push({
+      id: "sess_busy",
+      kind: "chat",
+      node_id: "node_local",
+      project_id: "proj_acme",
+      bot_id: "bot_main",
+      title: "Busy",
+      state: "acting",
+      activity: "waiting",
+      dag_steps: [],
+      created_at_ms: t0,
+      updated_at_ms: t0 + 120_000,
+    });
+    store.loadSnapshot(snap);
+    expect(store.getSessionBusySince("sess_busy")).toBe(t0);
+
+    // Ending the turn clears busySince.
+    store.applyDelta({
+      type: "session_turn_finished",
+      session_id: "sess_busy",
+      turn_id: "turn_1",
+      final_state: "completed",
+      output_text: "Done",
+    });
+    expect(store.getSessionBusySince("sess_busy")).toBeUndefined();
+  });
 });

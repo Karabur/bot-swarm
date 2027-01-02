@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-/// Parses a provider name (`claude`, `codex`, `agy`, `anthropic`, `openai`, `gemini`).
+/// Parses a provider name (`claude`, `codex`, `agy`, `grok`, `anthropic`, `openai`, `gemini`, `xai`).
 pub fn parse_provider_arg(raw: &str) -> Result<ProviderId> {
     ProviderId::parse(raw).with_context(|| {
         format!(
@@ -164,7 +164,7 @@ pub async fn provider_login(home: &Path, provider: &str, method: Option<&str>) -
     println!(
         "Signing in to {} ({})…",
         provider.display_name(),
-        method.label()
+        method.label_for(provider)
     );
     let flow = auth.begin_sign_in(provider, method, sink)?;
     let account = loop {
@@ -288,6 +288,9 @@ mod tests {
     #[test]
     fn parses_providers_and_methods() -> Result<()> {
         assert_eq!(parse_provider_arg("cli:claude")?, ProviderId::Claude);
+        assert_eq!(parse_provider_arg("grok")?, ProviderId::Grok);
+        assert_eq!(parse_provider_arg("cli:grok")?, ProviderId::Grok);
+        assert_eq!(parse_provider_arg("xai")?, ProviderId::Xai);
         assert!(parse_provider_arg("cursor").is_err());
         assert_eq!(
             resolve_method(ProviderId::Claude, None)?,
@@ -297,6 +300,15 @@ mod tests {
             resolve_method(ProviderId::Codex, Some("device-code"))?,
             SignInMethod::DeviceCode
         );
+        assert_eq!(
+            resolve_method(ProviderId::Grok, None)?,
+            SignInMethod::Browser
+        );
+        assert_eq!(
+            resolve_method(ProviderId::Grok, Some("device-code"))?,
+            SignInMethod::DeviceCode
+        );
+        assert_eq!(resolve_method(ProviderId::Xai, None)?, SignInMethod::ApiKey);
         assert!(resolve_method(ProviderId::Openai, Some("setup-token")).is_err());
         Ok(())
     }

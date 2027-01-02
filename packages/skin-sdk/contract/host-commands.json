@@ -1418,6 +1418,20 @@
       "file": "project_files_commands.rs",
       "returns": "Result<()>"
     },
+    "project_files_resolve": {
+      "args": {
+        "paths": {
+          "optional": false,
+          "type": "Vec<String>"
+        },
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "project_files_commands.rs",
+      "returns": "Result<Vec<ResolvedProjectFile>>"
+    },
     "project_files_search": {
       "args": {
         "include_remote": {
@@ -1801,6 +1815,218 @@
       "args": {},
       "file": "ssh_keys_commands.rs",
       "returns": "Result<SshKeysView>"
+    },
+    "telegram_approve_seen_user": {
+      "args": {
+        "grant_all_bots": {
+          "optional": false,
+          "type": "bool"
+        },
+        "grant_all_projects": {
+          "optional": false,
+          "type": "bool"
+        },
+        "telegram_user_id": {
+          "optional": false,
+          "type": "i64"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "telegram_bot_connect": {
+      "args": {
+        "payload": {
+          "optional": false,
+          "type": "TelegramBotConnectPayload"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "telegram_bot_disconnect": {
+      "args": {
+        "bot_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "telegram_bot_set_enabled": {
+      "args": {
+        "bot_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "enabled": {
+          "optional": false,
+          "type": "bool"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "telegram_export_project_invite": {
+      "args": {
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<String>"
+    },
+    "telegram_open_url": {
+      "args": {
+        "url": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<()>"
+    },
+    "telegram_project_link_group": {
+      "args": {
+        "payload": {
+          "optional": false,
+          "type": "TelegramProjectLinkPayload"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "telegram_project_set_options": {
+      "args": {
+        "payload": {
+          "optional": false,
+          "type": "TelegramProjectOptionsPayload"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "telegram_project_unlink_group": {
+      "args": {
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "telegram_set_enabled": {
+      "args": {
+        "enabled": {
+          "optional": false,
+          "type": "bool"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "telegram_settings_view": {
+      "args": {},
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "telegram_start_group_link": {
+      "args": {
+        "payload": {
+          "optional": false,
+          "type": "TelegramStartGroupLinkPayload"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSetupLink>"
+    },
+    "telegram_start_user_pair": {
+      "args": {
+        "payload": {
+          "optional": false,
+          "type": "TelegramStartUserPairPayload"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSetupLink>"
+    },
+    "telegram_user_delete": {
+      "args": {
+        "telegram_user_id": {
+          "optional": false,
+          "type": "i64"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "telegram_user_set_bot_access": {
+      "args": {
+        "allowed": {
+          "optional": false,
+          "type": "bool"
+        },
+        "bot_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "telegram_user_id": {
+          "optional": false,
+          "type": "i64"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "telegram_user_set_project_access": {
+      "args": {
+        "allowed": {
+          "optional": false,
+          "type": "bool"
+        },
+        "project_id": {
+          "optional": false,
+          "type": "String"
+        },
+        "telegram_user_id": {
+          "optional": false,
+          "type": "i64"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "telegram_user_upsert": {
+      "args": {
+        "input": {
+          "optional": false,
+          "type": "UpsertTelegramUserInput"
+        }
+      },
+      "file": "telegram_commands.rs",
+      "returns": "Result<TelegramSettingsView>"
+    },
+    "ui_state_get": {
+      "args": {},
+      "file": "ui_state.rs",
+      "returns": "Result<BTreeMap<String, serde_json::Value>>"
+    },
+    "ui_state_set": {
+      "args": {
+        "entries": {
+          "optional": false,
+          "type": "BTreeMap<String, serde_json::Value>"
+        },
+        "remove": {
+          "optional": true,
+          "type": "Option<Vec<String>>"
+        }
+      },
+      "file": "ui_state.rs",
+      "returns": "Result<()>"
     },
     "upstream_pr_resolve": {
       "args": {

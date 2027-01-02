@@ -1,7 +1,14 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useBotChats } from "../../hooks/useBotChats.js";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
-import type { BotId, ChatMessage, ProjectId, SessionId } from "../../types.js";
+import type {
+  BotId,
+  ChatMessage,
+  ProjectId,
+  ResolvedProjectFile,
+  SelectedProjectFile,
+  SessionId,
+} from "../../types.js";
 import { BotFace, EveryoneFace } from "../../ui/BotFace.js";
 import { Icon } from "../../ui/Icon.js";
 import { StatusDot } from "../../ui/StatusDot.js";
@@ -24,6 +31,7 @@ import { ModelPicker } from "./ModelPicker.js";
 import { parseSlashCommand } from "./slash-commands.js";
 import { ApprovalPanel, type DecisionRef } from "../approvals/ApprovalPanel.js";
 import { BrowserMinimizedDock } from "../browser/BrowserLiveOverlay.js";
+import { FilePreviewDialog } from "../files/FilePreview.js";
 import { MentionScopeProvider, type OpenBotChat } from "./BotMention.js";
 import { useChatActions } from "./useChatActions.js";
 import { useChatCommands } from "./useChatCommands.js";
@@ -76,6 +84,11 @@ export interface ChatPaneProps {
   focusMessage?: FocusMessage;
   /** "Review" of a large decision (see `ApprovalPanelProps.onReview`). */
   onReviewDecision?: (decision: DecisionRef) => void;
+  /**
+   * Called when the user clicks a file path in a message that matches a real file in the
+   * conversation's Project. When omitted, `ChatPane` opens an in-app preview dialog itself.
+   */
+  onOpenFile?: (file: SelectedProjectFile, line?: number | null) => void;
 }
 
 /**
@@ -104,14 +117,14 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
   const steerable = !group && !!conversation.sessionId && working.botWorking;
   const dmBotId = group ? undefined : targetBotId(world, target);
   const lastMsg = conversation.messages.at(-1);
-  const scrollSignal = `${conversation.messages.length}:${lastMsg?.msg_id ?? ""}:${lastMsg?.body.length ?? 0}:${working.busy}`;
+  const scrollSignal = `${conversation.messages.length}:${lastMsg?.msg_id ?? ""}:${lastMsg?.body.length ?? 0}:${working.busy}:${working.turnTools.length}:${working.activeTools.length}`;
   const scroll = useFollowLatest(chat.viewKey, scrollSignal);
 
   // The draft belongs to the chat that the skin opened. Images go only into a direct chat.
   const draft = useDraft(props.sessionId ?? paneKey(target));
   const [delivery, setDelivery] = useState<ChatDelivery>("queue");
   const paneRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const inputRef = useRef<HTMLDivElement>(null);
   const commands = useChatCommands(mode, dmBotId, projectId, conversation.sessionId);
   const commandRunning = useRef(false);
   const client = useSkinClient();
@@ -122,9 +135,34 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
     chats?.find((c) => c.session_id === conversation.sessionId)?.finished_at_ms != null;
   const [resumeError, setResumeError] = useState<string | null>(null);
   const resuming = useRef(false);
+  const [previewFile, setPreviewFile] = useState<{
+    projectId: ProjectId;
+    file: SelectedProjectFile;
+    line?: number | null;
+  } | null>(null);
 
   useEffect(() => inputRef.current?.focus(), [chat.viewKey, finished]);
   useEffect(() => setResumeError(null), [chat.viewKey]);
+  useEffect(() => setPreviewFile(null), [chat.viewKey]);
+
+  const onOpenFileProp = props.onOpenFile;
+  const openResolvedFile = useCallback(
+    (resolved: ResolvedProjectFile): void => {
+      const selected: SelectedProjectFile = {
+        mount_id: resolved.mount_id,
+        uri: resolved.uri,
+        name: resolved.name,
+      };
+      if (onOpenFileProp) {
+        onOpenFileProp(selected, resolved.line);
+        return;
+      }
+      if (projectId) {
+        setPreviewFile({ projectId, file: selected, line: resolved.line });
+      }
+    },
+    [onOpenFileProp, projectId],
+  );
 
   function removeImage(key: string): void {
     draft.removeImage(key);
@@ -289,8 +327,20 @@ export function ChatPane(props: ChatPaneProps): ReactNode {
             onRetry={retry}
             onSpinOff={spinOffTask}
             onInspectSession={props.onInspectSession}
+            onOpenFile={projectId ? openResolvedFile : undefined}
           />
         </MentionScopeProvider>
+        {previewFile && (
+          <FilePreviewDialog
+            projectId={previewFile.projectId}
+            file={previewFile.file}
+            line={previewFile.line}
+            onOpenFile={(file, line) =>
+              setPreviewFile({ projectId: previewFile.projectId, file, line })
+            }
+            onClose={() => setPreviewFile(null)}
+          />
+        )}
         {/* The approvals that wait in this chat. */}
         <ApprovalPanel botId={dmBotId} projectId={projectId} onReview={props.onReviewDecision} />
         {finished ? (

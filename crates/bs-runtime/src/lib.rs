@@ -56,6 +56,7 @@ mod session_security;
 pub mod session_tmp;
 pub mod ssh_broker;
 mod subagents;
+pub mod telegram;
 pub mod trigger_host;
 mod turn_attachments;
 mod workflow_tools;
@@ -94,6 +95,11 @@ pub use providers::{
 pub use runtime::{
     agent_process_journal, shutdown_agents, AgentRuntime, ApiHarnessDeps, RuntimeDeps,
     SandboxChoice, ScrubberProvider,
+};
+pub use telegram::{
+    telegram_bot_secret_name, TelegramAdapterSettings, TelegramApiClient, TelegramBotAccountView,
+    TelegramBotLiveStatus, TelegramService, TelegramSettingsView, TelegramSetupLink,
+    UpsertTelegramUserInput, AUDIT_TELEGRAM, TELEGRAM_BOT_SECRET_PREFIX, TELEGRAM_SETTINGS_KEY,
 };
 pub use workflows::{
     list_waiting_approvals, resolve_workflow_approval, start_workflow_run, StartedWorkflowRun,

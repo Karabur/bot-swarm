@@ -8,8 +8,8 @@ use super::process::{LoginCommand, LoginProcess};
 use super::text;
 use super::{
     FlowOutcome, ProviderAuthConfig, ProviderId, SignInMethod, SignInStep, AGY_ENV_CREDENTIALS,
-    CLAUDE_ENV_CREDENTIALS, CODEX_ENV_CREDENTIALS, SECRET_AGY_API_KEY, SECRET_CLAUDE_API_KEY,
-    SECRET_CLAUDE_OAUTH,
+    CLAUDE_ENV_CREDENTIALS, CODEX_ENV_CREDENTIALS, GROK_ENV_CREDENTIALS, SECRET_AGY_API_KEY,
+    SECRET_CLAUDE_API_KEY, SECRET_CLAUDE_OAUTH, SECRET_GROK_API_KEY,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,10 @@ pub(crate) fn needs_binary(provider: ProviderId, method: SignInMethod) -> bool {
         (ProviderId::Claude, SignInMethod::SetupToken)
             | (ProviderId::Codex, _)
             | (ProviderId::Agy, SignInMethod::GoogleOauth)
+            | (
+                ProviderId::Grok,
+                SignInMethod::Browser | SignInMethod::DeviceCode
+            )
     )
 }
 
@@ -208,6 +212,29 @@ pub(crate) async fn run(
                 );
             }
             Ok(secret("openai", key))
+        }
+        (ProviderId::Grok, SignInMethod::Browser) => {
+            grok_login(config, &binary()?, &["--oauth"], false, &mut ctx).await
+        }
+        (ProviderId::Grok, SignInMethod::DeviceCode) => {
+            grok_login(config, &binary()?, &["--device-auth"], true, &mut ctx).await
+        }
+        (ProviderId::Grok, SignInMethod::ApiKey) | (ProviderId::Xai, _) => {
+            let key = ctx
+                .ask("Paste your xAI API key (starts with xai-)", true)
+                .await?;
+            if !key.starts_with("xai-") || key.len() < 20 || key.chars().any(char::is_whitespace) {
+                return Err(
+                    "That does not look like an xAI API key (it should start with `xai-`)."
+                        .to_owned(),
+                );
+            }
+            let name = if provider == ProviderId::Grok {
+                SECRET_GROK_API_KEY
+            } else {
+                "xai"
+            };
+            Ok(secret(name, key))
         }
         (provider, method) => Err(format!("`{provider}` does not support `{method}`.")),
     }
@@ -565,6 +592,74 @@ async fn codex_result(
         return Ok(FlowOutcome::AppDirCredential { account: None });
     }
     Err(s.failure("`codex login`", ctx))
+}
+
+fn grok_env(config: &ProviderAuthConfig) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    env.insert(
+        "GROK_HOME".to_owned(),
+        config.grok_home().to_string_lossy().into_owned(),
+    );
+    env.insert("NO_COLOR".to_owned(), "1".to_owned());
+    env
+}
+
+/// `grok login --oauth` (browser + localhost callback) or `grok login --device-auth`.
+async fn grok_login(
+    config: &ProviderAuthConfig,
+    binary: &Path,
+    extra: &[&str],
+    device: bool,
+    ctx: &mut FlowCtx,
+) -> Result<FlowOutcome, String> {
+    let mut args = vec!["login".to_owned()];
+    args.extend(extra.iter().map(|a| (*a).to_owned()));
+    let cmd = LoginCommand {
+        program: binary.to_path_buf(),
+        args,
+        cwd: config.grok_home(),
+        env: grok_env(config),
+        env_remove: strings(GROK_ENV_CREDENTIALS),
+    };
+    let mut proc = LoginProcess::spawn_piped(&cmd)
+        .map_err(|e| format!("Could not start `grok login`: {e}"))?;
+    proc.close_stdin();
+    let mut s = Session::new(proc);
+    ctx.progress("Started `grok login`. Waiting for the sign-in link…");
+    let hosts = ["x.ai", "grok.com"];
+    let mut shown = false;
+    loop {
+        if !shown {
+            if let Some(url) = text::find_url(&s.text, 0, &hosts, s.exited) {
+                if device {
+                    if let Some(code) = text::find_device_code(&s.text, 0) {
+                        shown = true;
+                        ctx.emit(SignInStep::ShowDeviceCode { code, url });
+                    }
+                } else {
+                    shown = true;
+                    ctx.emit(SignInStep::OpenUrl { url });
+                }
+            }
+        }
+        if s.exited {
+            return grok_result(config, &mut s, ctx).await;
+        }
+        s.next_event(ctx, false, None).await?;
+    }
+}
+
+async fn grok_result(
+    config: &ProviderAuthConfig,
+    s: &mut Session,
+    ctx: &FlowCtx,
+) -> Result<FlowOutcome, String> {
+    let ok = s.proc.wait().await.is_ok_and(|st| st.success());
+    if ok && config.grok_home().join("auth.json").is_file() {
+        let account = text::find_email(&s.text, 0);
+        return Ok(FlowOutcome::AppDirCredential { account });
+    }
+    Err(s.failure("`grok login`", ctx))
 }
 
 /// `agy` Google sign-in with the paste-code (out-of-band) flow, under an app-owned `HOME` and

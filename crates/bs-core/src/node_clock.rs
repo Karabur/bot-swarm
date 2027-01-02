@@ -196,6 +196,9 @@ mod tests {
                 mentions: Vec::new(),
                 reply_to_msg_id: None,
                 created_at_ms: 1,
+                source: bs_storage::GROUP_MESSAGE_SOURCE_LOCAL.to_owned(),
+                source_meta: None,
+                attachments: Vec::new(),
             })
             .await?;
         let clock = NodeClock::new(node, db.clone());

@@ -69,6 +69,7 @@ import type {
   ProjectManifestView,
   ProjectSaveResult,
   RecentFileView,
+  ResolvedProjectFile,
   SelfUpdateRequest,
   SelfUpdateView,
   SessionSpawnTaskResult,
@@ -268,6 +269,12 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
       content: "# Overview\n",
     },
   ],
+  project_files_resolve: [
+    {
+      project_id: "proj_a",
+      paths: ["docs/architecture.md:12"],
+    },
+  ],
   bot_list_all: [],
   plugin_get_settings: [{ plugin_id: "p" }],
   plugin_save_settings: [{ plugin_id: "p", values: {} }],
@@ -276,6 +283,8 @@ const SDK_CALLS: { [M in RpcMethod]: FullArgs<Parameters<SkinSdkClient[M]>> } = 
   skin_window_hide: [],
   skin_list_available: [],
   skin_activate: [{ skin_id: "skin-classic-dashboard" }],
+  ui_state_get: [],
+  ui_state_set: [{ entries: { "bs-dash-sides": { left: 256, leftOpen: true, right: 320 } }, remove: ["old-key"] }],
   package_list_all: [],
   package_import_zip: [{ filename: "a.zip", bytes_base64: "UEs=" }],
   package_import_git: [{ url: "https://example.com/a.git", git_ref: "main" }],
@@ -524,8 +533,11 @@ const CHAT_MESSAGE_SPEC: Spec<ChatMessage> = {
   mentions: "optional",
   task_callback: "optional",
   attachments: "optional",
+  source: "optional",
+  source_label: "optional",
   // Client-side only.
   streaming: "optional",
+  tool_calls: "optional",
   failed: "optional",
 };
 const SKIN_SPEC: Spec<SkinInfo> = {
@@ -1207,6 +1219,18 @@ const RESULT_SPECS: Record<
       insert_path: "required",
       opened_at_ms: "required",
     } satisfies Spec<RecentFileView>,
+  },
+  project_files_resolve: {
+    many: true,
+    spec: {
+      query: "required",
+      mount_id: "required",
+      uri: "required",
+      name: "required",
+      display_path: "required",
+      insert_path: "required",
+      line: "required",
+    } satisfies Spec<ResolvedProjectFile>,
   },
 };
 // `worktree_discard` returns the same type as `worktree_merge`.

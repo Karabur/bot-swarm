@@ -30,6 +30,11 @@ enum OnOtherPage {
     Mark,
 }
 
+const SETTINGS_DEFAULT_WIDTH: f64 = 1040.0;
+const SETTINGS_DEFAULT_HEIGHT: f64 = 720.0;
+const SETTINGS_MIN_WIDTH: f64 = 760.0;
+const SETTINGS_MIN_HEIGHT: f64 = 480.0;
+
 fn open(app: &AppHandle, section: Option<SettingsSection>, on_other: OnOtherPage) -> Result<()> {
     if let Some(existing) = app.get_webview_window(TRUSTED_WINDOW_SETTINGS) {
         if let Some(section) = section {
@@ -40,7 +45,12 @@ fn open(app: &AppHandle, section: Option<SettingsSection>, on_other: OnOtherPage
                 .and_then(SettingsSection::from_url);
             if current != Some(section) {
                 match on_other {
-                    OnOtherPage::Navigate => existing.navigate(section.url()?)?,
+                    OnOtherPage::Navigate => {
+                        if let Some(state) = app.try_state::<crate::state::DesktopHostState>() {
+                            state.remember_settings_section(section);
+                        }
+                        existing.navigate(section.url()?)?;
+                    }
                     OnOtherPage::Mark => {
                         let _ = app.emit_to(
                             EventTarget::webview_window(TRUSTED_WINDOW_SETTINGS),
@@ -58,15 +68,38 @@ fn open(app: &AppHandle, section: Option<SettingsSection>, on_other: OnOtherPage
         return Ok(());
     }
 
-    let url = section.unwrap_or(SettingsSection::DEFAULT).url()?;
+    let host_state = app.try_state::<crate::state::DesktopHostState>();
+    let target_section = section
+        .or_else(|| host_state.as_ref().and_then(|s| s.settings_section()))
+        .unwrap_or(SettingsSection::DEFAULT);
+    if let Some(state) = &host_state {
+        state.remember_settings_section(target_section);
+    }
+    let saved_geom = host_state
+        .as_ref()
+        .and_then(|s| s.window_geometry(TRUSTED_WINDOW_SETTINGS));
+    let [width, height] = match saved_geom.as_ref().and_then(|g| g.size()) {
+        Some([w, h]) => [w.max(SETTINGS_MIN_WIDTH), h.max(SETTINGS_MIN_HEIGHT)],
+        None => [SETTINGS_DEFAULT_WIDTH, SETTINGS_DEFAULT_HEIGHT],
+    };
+    let saved_pos = saved_geom.as_ref().and_then(|g| g.position());
+    let restore_maximized = saved_geom.as_ref().is_some_and(|g| g.maximized);
+
+    let url = target_section.url()?;
+    let nav_app = app.clone();
     let mut builder =
         WebviewWindowBuilder::new(app, TRUSTED_WINDOW_SETTINGS, WebviewUrl::External(url))
             .title("Bot Swarm — Settings")
-            .inner_size(1040.0, 720.0)
-            .min_inner_size(760.0, 480.0)
-            .center()
-            .on_navigation(|target_url| {
+            .inner_size(width, height)
+            .min_inner_size(SETTINGS_MIN_WIDTH, SETTINGS_MIN_HEIGHT)
+            .on_navigation(move |target_url| {
                 if crate::window_manager::should_allow_webview_navigation(target_url) {
+                    if let (Some(sec), Some(state)) = (
+                        SettingsSection::from_url(target_url),
+                        nav_app.try_state::<crate::state::DesktopHostState>(),
+                    ) {
+                        state.remember_settings_section(sec);
+                    }
                     return true;
                 }
                 crate::window_manager::handle_webview_external_url(target_url);
@@ -76,6 +109,11 @@ fn open(app: &AppHandle, section: Option<SettingsSection>, on_other: OnOtherPage
                 crate::window_manager::handle_webview_external_url(&target_url);
                 tauri::webview::NewWindowResponse::Deny
             });
+    if let Some([x, y]) = saved_pos {
+        builder = builder.position(x, y);
+    } else {
+        builder = builder.center();
+    }
     #[cfg(target_os = "macos")]
     {
         let (x, y) = crate::window_manager::MACOS_TRAFFIC_LIGHT_INSET;
@@ -84,7 +122,14 @@ fn open(app: &AppHandle, section: Option<SettingsSection>, on_other: OnOtherPage
             .hidden_title(true)
             .traffic_light_position(tauri::LogicalPosition::new(x, y));
     }
-    builder.build()?;
+    let window = builder.build()?;
+    crate::window_manager::clamp_window_if_needed(
+        &window,
+        [SETTINGS_MIN_WIDTH, SETTINGS_MIN_HEIGHT],
+    );
+    if restore_maximized {
+        let _ = window.maximize();
+    }
     Ok(())
 }
 

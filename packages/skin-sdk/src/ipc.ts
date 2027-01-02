@@ -42,6 +42,7 @@ import type {
   ProjectId,
   ReasoningEffort,
   RecentFileView,
+  ResolvedProjectFile,
   ProjectManifest,
   PackageExportResult,
   PackageImportOutcome,
@@ -773,6 +774,17 @@ export class SkinSdkClient {
     return this.transport.invoke<ProjectFileContentView>("project_files_write_note", { ...args });
   }
 
+  /**
+   * Resolves candidate file paths against real files inside a Project's trusted local mounts.
+   * Only paths matching an existing file in the Project are returned.
+   */
+  project_files_resolve(args: {
+    project_id: ProjectId;
+    paths: string[];
+  }): Promise<ResolvedProjectFile[]> {
+    return this.transport.invoke<ResolvedProjectFile[]>("project_files_resolve", { ...args });
+  }
+
   /** Every Bot of the host, whatever Projects it is attached to. */
   bot_list_all(): Promise<BotListItem[]> {
     return this.transport.invoke<BotListItem[]>("bot_list_all");
@@ -820,6 +832,19 @@ export class SkinSdkClient {
 
   skin_activate(args: { skin_id: string }): Promise<SkinInfo> {
     return this.transport.invoke<SkinInfo>("skin_activate", args);
+  }
+
+  /** Stored skin UI state entries from Core (`<home>/ui-state.json`). */
+  ui_state_get(): Promise<Record<string, unknown>> {
+    return this.transport.invoke<Record<string, unknown>>("ui_state_get");
+  }
+
+  /** Merges UI state entries into Core and removes any keys listed in `remove`. */
+  ui_state_set(args: {
+    entries: Record<string, unknown>;
+    remove?: string[] | null;
+  }): Promise<void> {
+    return this.transport.invoke<void>("ui_state_set", { ...args });
   }
 
   package_list_all(): Promise<PackageSummary[]> {
@@ -1110,6 +1135,11 @@ export class SkinSdkClient {
   /** Fires when Core reloads the available model catalog (on startup or from Settings). */
   onModelsUpdated(cb: () => void): Promise<() => void> {
     return this.transport.listen<unknown>("bs://models-updated", () => cb());
+  }
+
+  /** Fires during shutdown so the main skin flushes any debounced UI state immediately. */
+  onUiStateFlush(cb: () => void): Promise<() => void> {
+    return this.transport.listen<unknown>("bs://ui-state-flush", () => cb());
   }
 }
 

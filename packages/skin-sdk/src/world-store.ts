@@ -1,4 +1,5 @@
 import { getDefaultSkinClient, type SkinSdkClient } from "./ipc.js";
+import { getUiStateStore } from "./ui-state.js";
 import type {
   ApprovalRequestState,
   BotAggregateState,
@@ -13,6 +14,7 @@ import type {
   ProjectId,
   SessionId,
   SessionKind,
+  SessionToolCallView,
   SessionTurnView,
   SubagentTreeNode,
   WorldBot,
@@ -25,10 +27,25 @@ import type {
 } from "./types.js";
 
 const MAX_RECENT_FLOWS = 250;
+/** Session states in which a session is actively working on a turn. */
+const BUSY_SESSION_STATES: ReadonlySet<string> = new Set([
+  "queued",
+  "thinking",
+  "acting",
+  "waiting_subagents",
+]);
 /** Session states after which no turn of the session runs: its open turns are stale. */
 const ENDED_SESSION_STATES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
+/** Plausible Unix epoch ms (after 2001); ignores synthetic small timestamps in test fixtures. */
+const MIN_EPOCH_MS = 1_000_000_000_000;
 /** Live turns retained per session for streaming chat rendering. */
 const MAX_TURNS_PER_SESSION = 50;
+/** Tool calls retained per live turn. */
+const MAX_TOOL_CALLS_PER_TURN = 100;
+
+function validEpochMs(ms: number | undefined): number | undefined {
+  return ms !== undefined && ms >= MIN_EPOCH_MS ? ms : undefined;
+}
 
 export interface SessionFilter {
   projectId?: ProjectId;
@@ -76,6 +93,7 @@ export class WorldStore {
   private recentFlows: FlowEdge[] = [];
   private approvals = new Map<string, ApprovalRequestState>();
   private turns = new Map<SessionId, SessionTurnView[]>();
+  private sessionBusySince = new Map<SessionId, number>();
   private crew = NO_CREW_SETTINGS;
   private powerThrottle: PowerThrottleEvent = { target_fps: 60 };
   private generatedAtMs = 0;
@@ -109,12 +127,13 @@ export class WorldStore {
     }
   }
 
-  /** Fetches a fresh `WorldSnapshot` and the crew settings from Core and replaces the state. */
+  /** Fetches a fresh `WorldSnapshot`, crew settings, and persisted UI state from Core. */
   async hydrate(): Promise<WorldSnapshot> {
     const [snapshot, crew] = await Promise.all([
       this.client.world_get_snapshot(),
       // The crew shows without them too: in the order it arrived, with drawn faces.
       this.client.crew_settings_get().catch(() => undefined),
+      getUiStateStore(this.client).hydrate(),
     ]);
     if (crew) this.crew = crew;
     this.loadSnapshot(snapshot);
@@ -174,6 +193,24 @@ export class WorldStore {
     // A snapshot replaces lost deltas, but it holds no turns: a turn whose "finished" delta
     // was lost would show as running for ever. Its session's state says whether it still runs.
     for (const sessionId of this.turns.keys()) this.closeStaleTurns(sessionId);
+    const nextBusySince = new Map<SessionId, number>();
+    for (const session of snapshot.sessions) {
+      if (!BUSY_SESSION_STATES.has(session.state)) continue;
+      let earliest = this.sessionBusySince.get(session.id);
+      const snapTs = validEpochMs(session.updated_at_ms);
+      if (snapTs !== undefined) {
+        earliest = earliest === undefined ? snapTs : Math.min(earliest, snapTs);
+      }
+      for (const turn of this.turns.get(session.id) ?? []) {
+        if (turn.finished) continue;
+        const turnTs = validEpochMs(turn.started_at_ms);
+        if (turnTs !== undefined) {
+          earliest = earliest === undefined ? turnTs : Math.min(earliest, turnTs);
+        }
+      }
+      nextBusySince.set(session.id, earliest ?? Date.now());
+    }
+    this.sessionBusySince = nextBusySince;
     this.subagents = new Map(snapshot.subagents.map((sub) => [sub.id, sub]));
     this.recentFlows = [...snapshot.recent_flows]
       .sort((a, b) => b.timestamp_ms - a.timestamp_ms)
@@ -190,15 +227,16 @@ export class WorldStore {
       return;
     }
     this.connected = true;
-    const [unsubDelta, unsubResync, unsubThrottle, unsubReload] = await Promise.all([
+    const [unsubDelta, unsubResync, unsubThrottle, unsubReload, unsubUiState] = await Promise.all([
       this.client.onWorldDelta((delta) => this.applyDelta(delta)),
       this.client.onWorldResync((snapshot) => this.loadSnapshot(snapshot)),
       this.client.onPowerThrottle((ev) => this.applyPowerThrottle(ev)),
       this.client.onSkinReload(() => {
         void this.hydrate();
       }),
+      getUiStateStore(this.client).connect(),
     ]);
-    this.unsubs = [unsubDelta, unsubResync, unsubThrottle, unsubReload];
+    this.unsubs = [unsubDelta, unsubResync, unsubThrottle, unsubReload, unsubUiState];
     await this.hydrate();
   }
 
@@ -246,6 +284,11 @@ export class WorldStore {
           case "session": {
             const { entity_kind: _k, ...session } = entity;
             this.sessions.set(session.id, session);
+            if (BUSY_SESSION_STATES.has(session.state)) {
+              this.recordBusySince(session.id, session.updated_at_ms);
+            } else {
+              this.sessionBusySince.delete(session.id);
+            }
             this.closeStaleTurns(session.id);
             break;
           }
@@ -270,6 +313,7 @@ export class WorldStore {
             break;
           case "session":
             this.sessions.delete(delta.id);
+            this.sessionBusySince.delete(delta.id);
             break;
           case "subagent":
             this.subagents.delete(delta.id);
@@ -297,6 +341,9 @@ export class WorldStore {
       }
       case "session_output_delta": {
         const turn = this.ensureTurn(delta.session_id, delta.turn_id);
+        if (!turn.finished) {
+          this.recordBusySince(delta.session_id, turn.started_at_ms);
+        }
         // A continuation chunk is a streamed token delta of the current message; any other
         // chunk is a new whole harness message, separated from earlier ones.
         if (delta.channel === "assistant") {
@@ -314,11 +361,75 @@ export class WorldStore {
         }
         break;
       }
+      case "session_tool_started": {
+        const turn = this.ensureTurn(delta.session_id, delta.turn_id);
+        const toolStart = validEpochMs(delta.started_at_ms);
+        if (toolStart !== undefined && toolStart < turn.started_at_ms) {
+          turn.started_at_ms = toolStart;
+        }
+        if (!turn.finished) {
+          this.recordBusySince(delta.session_id, toolStart ?? turn.started_at_ms);
+        }
+        const existing = turn.tool_calls.find((c) => c.call_id === delta.call_id);
+        const detail = delta.detail ?? undefined;
+        if (existing) {
+          existing.tool_name = delta.tool_name;
+          existing.activity_kind = delta.activity_kind;
+          existing.summary = delta.summary;
+          if (detail !== undefined) existing.detail = detail;
+        } else {
+          turn.tool_calls.push({
+            call_id: delta.call_id,
+            tool_name: delta.tool_name,
+            activity_kind: delta.activity_kind,
+            summary: delta.summary,
+            ...(detail !== undefined ? { detail } : {}),
+            started_at_ms: delta.started_at_ms,
+          });
+          this.trimTurnTools(turn);
+        }
+        break;
+      }
+      case "session_tool_finished": {
+        const turn = this.ensureTurn(delta.session_id, delta.turn_id);
+        const existing = turn.tool_calls.find((c) => c.call_id === delta.call_id);
+        const output = delta.output ?? undefined;
+        if (existing) {
+          existing.finished_at_ms = delta.finished_at_ms;
+          existing.is_error = delta.is_error;
+          if (output !== undefined) existing.output = output;
+        } else {
+          const toolEnd = validEpochMs(delta.finished_at_ms);
+          if (toolEnd !== undefined && toolEnd < turn.started_at_ms) {
+            turn.started_at_ms = toolEnd;
+          }
+          if (!turn.finished) {
+            this.recordBusySince(delta.session_id, toolEnd ?? turn.started_at_ms);
+          }
+          turn.tool_calls.push({
+            call_id: delta.call_id,
+            tool_name: delta.tool_name,
+            activity_kind: "running_cli",
+            summary: delta.tool_name,
+            ...(output !== undefined ? { output } : {}),
+            started_at_ms: delta.finished_at_ms,
+            finished_at_ms: delta.finished_at_ms,
+            is_error: delta.is_error,
+          });
+          this.trimTurnTools(turn);
+        }
+        break;
+      }
       case "session_turn_finished": {
         const turn = this.ensureTurn(delta.session_id, delta.turn_id);
         turn.finished = true;
         turn.final_state = delta.final_state;
         turn.assistant_text = delta.output_text;
+        const now = Date.now();
+        for (const call of turn.tool_calls) {
+          if (call.finished_at_ms === undefined) call.finished_at_ms = now;
+        }
+        this.sessionBusySince.delete(delta.session_id);
         break;
       }
       case "approval_resolved": {
@@ -353,7 +464,22 @@ export class WorldStore {
   private closeStaleTurns(sessionId: SessionId): void {
     const session = this.sessions.get(sessionId);
     if (session && !ENDED_SESSION_STATES.has(session.state)) return;
-    for (const turn of this.turns.get(sessionId) ?? []) turn.finished = true;
+    const now = Date.now();
+    for (const turn of this.turns.get(sessionId) ?? []) {
+      turn.finished = true;
+      for (const call of turn.tool_calls) {
+        if (call.finished_at_ms === undefined) call.finished_at_ms = now;
+      }
+    }
+  }
+
+  private trimTurnTools(turn: SessionTurnView): void {
+    if (turn.tool_calls.length <= MAX_TOOL_CALLS_PER_TURN) return;
+    // Drop oldest finished tool calls first so running tools always stay visible.
+    while (turn.tool_calls.length > MAX_TOOL_CALLS_PER_TURN) {
+      const doneIdx = turn.tool_calls.findIndex((c) => c.finished_at_ms !== undefined);
+      turn.tool_calls.splice(doneIdx >= 0 ? doneIdx : 0, 1);
+    }
   }
 
   private ensureTurn(sessionId: SessionId, turnId: string): SessionTurnView {
@@ -365,6 +491,7 @@ export class WorldStore {
         turn_id: turnId,
         assistant_text: "",
         thinking_text: "",
+        tool_calls: [],
         finished: false,
         started_at_ms: Date.now(),
       };
@@ -377,16 +504,41 @@ export class WorldStore {
     return turn;
   }
 
+  private cloneTurn(turn: SessionTurnView): SessionTurnView {
+    return {
+      ...turn,
+      tool_calls: turn.tool_calls.map((c): SessionToolCallView => ({ ...c })),
+    };
+  }
+
+  private recordBusySince(sessionId: SessionId, timestampMs: number | undefined): void {
+    const candidate = validEpochMs(timestampMs);
+    const existing = this.sessionBusySince.get(sessionId);
+    if (candidate !== undefined) {
+      this.sessionBusySince.set(
+        sessionId,
+        existing === undefined ? candidate : Math.min(existing, candidate),
+      );
+    } else if (existing === undefined) {
+      this.sessionBusySince.set(sessionId, Date.now());
+    }
+  }
+
+  /** Epoch ms when `sessionId`'s current active turn began, or `undefined` when idle. */
+  getSessionBusySince(sessionId: SessionId): number | undefined {
+    return this.sessionBusySince.get(sessionId);
+  }
+
   /** Live and finished agent turns of `sessionId`, oldest first (streamed via deltas). */
   getSessionTurns(sessionId: SessionId): SessionTurnView[] {
-    return (this.turns.get(sessionId) ?? []).map((t) => ({ ...t }));
+    return (this.turns.get(sessionId) ?? []).map((t) => this.cloneTurn(t));
   }
 
   /** The most recent turn of `sessionId`, if any delta has been received for it. */
   getLatestTurn(sessionId: SessionId): SessionTurnView | undefined {
     const list = this.turns.get(sessionId);
     const last = list?.[list.length - 1];
-    return last ? { ...last } : undefined;
+    return last ? this.cloneTurn(last) : undefined;
   }
 
   getSnapshot(): WorldSnapshot {

@@ -134,6 +134,11 @@ impl AppPaths {
         self.home_dir.join("attachments")
     }
 
+    /// Files downloaded from Telegram messages (`<home>/attachments/telegram/`).
+    pub fn telegram_attachments_dir(&self) -> PathBuf {
+        self.attachments_dir().join("telegram")
+    }
+
     /// The attachment folder of one session (`<home>/attachments/<session_id>/`). Only an id of
     /// the form `sess_<letters and digits>` becomes a path.
     pub fn session_attachments_dir(&self, session_id: &SessionId) -> Result<PathBuf> {

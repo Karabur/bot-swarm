@@ -372,6 +372,32 @@ fn openai_request_sends_tool_calls_as_function_json_strings() -> Result<()> {
     let ollama = openai_compat::build_request("llama3", None, true, None, "", &[], &[])?;
     assert_eq!(ollama.url, "http://localhost:11434/v1/chat/completions");
     assert_eq!(header_of(&ollama, "authorization"), None);
+
+    // xAI (Grok): api.x.ai default endpoint with Bearer auth.
+    let xai = openai_compat::build_request_with_default_base(
+        "grok-4.6",
+        None,
+        openai_compat::DEFAULT_XAI_BASE,
+        Some("{{LEASE}}"),
+        "Be brief.",
+        &conversation(),
+        &[read_tool()],
+    )?;
+    assert_eq!(xai.url, "https://api.x.ai/v1/chat/completions");
+    assert_eq!(header_of(&xai, "authorization"), Some("Bearer {{LEASE}}"));
+    assert_eq!(body_of(&xai)?["model"], "grok-4.6");
+    assert_eq!(
+        super::parse_api_harness_spec("api:xai/grok-4.6")?,
+        super::ApiProviderKind::Xai {
+            model: "grok-4.6".to_owned()
+        }
+    );
+    assert_eq!(
+        super::parse_api_harness_spec("api:grok/grok-4.6")?,
+        super::ApiProviderKind::Xai {
+            model: "grok-4.6".to_owned()
+        }
+    );
     Ok(())
 }
 

@@ -4,8 +4,8 @@ use crate::error::{Result, StorageError};
 use crate::fs_perms;
 use crate::repos::{
     AccessRepo, AuditRepo, BotsRepo, BrowserRepo, GroupChatRepo, McpServersRepo, PackagesRepo,
-    ProjectsRepo, RecentFilesRepo, SandboxPolicyRepo, SessionsRepo, TokenUsageRepo, TriggersRepo,
-    VaultSecretsRepo, WorkflowsRepo,
+    ProjectsRepo, RecentFilesRepo, SandboxPolicyRepo, SessionsRepo, TelegramRepo, TokenUsageRepo,
+    TriggersRepo, VaultSecretsRepo, WorkflowsRepo,
 };
 use rusqlite::{Connection, OpenFlags};
 use std::any::Any;
@@ -275,6 +275,11 @@ impl StorageDb {
     /// Returns a handle to the managed external MCP servers & approval requests repository.
     pub fn mcp_servers(&self) -> McpServersRepo {
         McpServersRepo::new(self.clone())
+    }
+
+    /// Returns a handle to the Telegram adapter repository.
+    pub fn telegram(&self) -> TelegramRepo {
+        TelegramRepo::new(self.clone())
     }
 }
 

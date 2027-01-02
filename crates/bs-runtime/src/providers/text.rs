@@ -46,7 +46,7 @@ fn secret_like_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     cached(
         &RE,
-        r"sk-ant-[0-9A-Za-z_\-]{8,}|sk-[0-9A-Za-z_\-]{20,}|AIza[0-9A-Za-z_\-]{20,}|ya29\.[0-9A-Za-z_\-.]{20,}|1//[0-9A-Za-z_\-]{20,}",
+        r"sk-ant-[0-9A-Za-z_\-]{8,}|sk-[0-9A-Za-z_\-]{20,}|xai-[0-9A-Za-z_\-]{20,}|AIza[0-9A-Za-z_\-]{20,}|ya29\.[0-9A-Za-z_\-.]{20,}|1//[0-9A-Za-z_\-]{20,}",
     )
 }
 
@@ -200,12 +200,13 @@ mod tests {
     #[test]
     fn redacts_tokens_keys_and_extra_values() {
         let text = "token sk-ant-oat01-abcdefghijkl key sk-proj-aaaaaaaaaaaaaaaaaaaaaaaa \
-                    g AIzaSyA1234567890abcdefghijk code 4/0AbCd";
+                    x xai-aaaaaaaaaaaaaaaaaaaaaaaa g AIzaSyA1234567890abcdefghijk code 4/0AbCd";
         let out = redact(text, &["4/0AbCd".to_owned()]);
         assert!(!out.contains("sk-ant-oat01"));
         assert!(!out.contains("sk-proj"));
+        assert!(!out.contains("xai-aaa"));
         assert!(!out.contains("AIzaSy"));
         assert!(!out.contains("4/0AbCd"));
-        assert_eq!(out.matches("<REDACTED>").count(), 4);
+        assert_eq!(out.matches("<REDACTED>").count(), 5);
     }
 }

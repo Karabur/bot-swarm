@@ -23,6 +23,7 @@ export type BotState =
 export type ActivityKind =
   | "idle"
   | "thinking"
+  | "waiting"
   | "reading"
   | "editing"
   | "running_cli"
@@ -169,6 +170,27 @@ export type WorldDelta =
       text: string;
       /** `true` for a streamed token delta that continues the previous chunk. */
       continuation?: boolean;
+    }
+  | {
+      type: "session_tool_started";
+      session_id: string;
+      turn_id: string;
+      call_id: string;
+      tool_name: string;
+      activity_kind: ActivityKind;
+      summary: string;
+      detail?: string | null;
+      started_at_ms: number;
+    }
+  | {
+      type: "session_tool_finished";
+      session_id: string;
+      turn_id: string;
+      call_id: string;
+      tool_name: string;
+      is_error: boolean;
+      output?: string | null;
+      finished_at_ms: number;
     }
   | {
       type: "session_turn_finished";

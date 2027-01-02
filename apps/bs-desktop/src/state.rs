@@ -120,13 +120,16 @@ pub struct DesktopHostState {
     pub upstream_prs: crate::upstream_pr_commands::UpstreamPrQueue,
     /// Signed webhooks and Slack Socket Mode (`T4.3`); off until the user turns them on.
     pub integrations: Arc<bs_runtime::integrations::IntegrationService>,
+    /// Telegram team adapter: per-bot accounts, Project private group chats, and user access.
+    pub telegram: Arc<bs_runtime::TelegramService>,
     pub active_skin_id: Arc<RwLock<String>>,
     /// The Skin SDK in the app bundle (or the workspace build), served as `skin://sdk/`.
     pub sdk_dist_dir: PathBuf,
     pub hit_test_state: Arc<RwLock<HitTestState>>,
-    /// Logical position of the main window per skin, saved in `window-positions.json`.
-    pub window_positions: Arc<RwLock<HashMap<String, [f64; 2]>>>,
-    window_positions_dirty: Arc<AtomicBool>,
+    /// Persisted UI state (active skin, window geometries, settings page, skin state),
+    /// saved in `ui-state.json`.
+    pub ui_state: Arc<RwLock<crate::ui_state::PersistedUiState>>,
+    ui_state_dirty: Arc<AtomicBool>,
     pub worktree_manager: Arc<WorktreeManager>,
     pub biometric_verifier: Arc<dyn BiometricVerifier>,
     /// Scrubs every secret in the app's secret store, including ones added while the app runs.
@@ -443,6 +446,13 @@ impl DesktopHostState {
                 .as_ref()
                 .and_then(|runtime| runtime.vault_http()),
         );
+        let telegram = bs_runtime::TelegramService::new(
+            db.clone(),
+            paths.clone(),
+            Arc::clone(providers.store()),
+            Arc::clone(&group_chat),
+            Arc::clone(&scheduler),
+        );
         // After recovery: loads the triggers of every trusted Bot and starts the timer loop.
         triggers
             .start(bs_runtime::trigger_host::TriggerHostOptions {
@@ -452,8 +462,32 @@ impl DesktopHostState {
             })
             .await;
         integrations.apply().await;
+        telegram.apply().await;
 
-        let saved_positions = load_window_positions(&paths.home_dir().join(WINDOW_POSITIONS_FILE));
+        let saved_ui = crate::ui_state::load_ui_state(paths.home_dir());
+        let initial_skin_id = saved_ui
+            .active_skin_id
+            .as_deref()
+            .filter(|id| {
+                let reviews = approval_gate.package_reviews();
+                [
+                    bs_plugins::PackageLayer::Installed,
+                    bs_plugins::PackageLayer::Bundled,
+                ]
+                .into_iter()
+                .any(|layer| {
+                    overlay
+                        .resolve_in_layer(layer, id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|pkg| {
+                            pkg.manifest.kind == bs_plugins::ExtensionKind::Skin
+                                && reviews.allows(&pkg)
+                        })
+                })
+            })
+            .unwrap_or(DEFAULT_SKIN_ID)
+            .to_owned();
         let model_catalog = Arc::new(bs_runtime::ModelCatalog::load(
             paths.home_dir().join("models-cache.json"),
         ));
@@ -477,11 +511,12 @@ impl DesktopHostState {
             upstream_prs: crate::upstream_pr_commands::UpstreamPrQueue::default(),
             triggers,
             integrations,
-            active_skin_id: Arc::new(RwLock::new(DEFAULT_SKIN_ID.to_owned())),
+            telegram,
+            active_skin_id: Arc::new(RwLock::new(initial_skin_id)),
             sdk_dist_dir,
             hit_test_state: Arc::new(RwLock::new(HitTestState::default())),
-            window_positions: Arc::new(RwLock::new(saved_positions)),
-            window_positions_dirty: Arc::new(AtomicBool::new(false)),
+            ui_state: Arc::new(RwLock::new(saved_ui)),
+            ui_state_dirty: Arc::new(AtomicBool::new(false)),
             worktree_manager,
             biometric_verifier,
             scrubber,
@@ -505,13 +540,20 @@ impl DesktopHostState {
             .clone()
     }
 
-    /// Updates the active skin package ID.
+    /// Updates the active skin package ID and schedules persistence of `ui-state.json`.
     pub fn set_active_skin_id(&self, skin_id: String) {
-        let mut guard = self
-            .active_skin_id
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = skin_id;
+        {
+            let mut guard = self
+                .active_skin_id
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = skin_id.clone();
+        }
+        {
+            let mut ui = self.ui_state.write().unwrap_or_else(|p| p.into_inner());
+            ui.active_skin_id = Some(skin_id);
+        }
+        self.schedule_ui_state_save();
     }
 
     /// The directory of the active skin: its trusted copy ([`Self::resolve_trusted_skin`]),
@@ -552,37 +594,151 @@ impl DesktopHostState {
         Ok(self.overlay.resolve(skin_id)?.map(|pkg| pkg.manifest))
     }
 
-    /// The saved logical position of `skin_id`'s main window, if any.
-    pub fn window_position(&self, skin_id: &str) -> Option<[f64; 2]> {
-        self.window_positions
+    /// The saved logical geometry of `key`'s window (a skin ID or trusted window label), if any.
+    pub fn window_geometry(&self, key: &str) -> Option<crate::ui_state::WindowGeometry> {
+        self.ui_state
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .get(skin_id)
-            .copied()
+            .windows
+            .get(key)
+            .cloned()
     }
 
-    /// Remembers where the user moved the active skin's window and saves it (debounced, so a
-    /// drag writes the file once).
-    pub fn remember_window_position(&self, skin_id: &str, position: [f64; 2]) {
+    /// The saved logical position of `skin_id`'s main window, if any.
+    pub fn window_position(&self, skin_id: &str) -> Option<[f64; 2]> {
+        self.window_geometry(skin_id)?.position()
+    }
+
+    /// Remembers where the user moved `key`'s window and schedules a debounced save.
+    pub fn remember_window_position(&self, key: &str, position: [f64; 2]) {
         if !position.iter().all(|v| v.is_finite()) {
             return;
         }
-        self.window_positions
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(skin_id.to_owned(), position);
-        if self.window_positions_dirty.swap(true, Ordering::SeqCst) {
+        {
+            let mut ui = self.ui_state.write().unwrap_or_else(|p| p.into_inner());
+            let entry = ui.windows.entry(key.to_owned()).or_default();
+            entry.x = Some(position[0]);
+            entry.y = Some(position[1]);
+            entry.maximized = false;
+        }
+        self.schedule_ui_state_save();
+    }
+
+    /// Remembers the size of `key`'s window and schedules a debounced save.
+    pub fn remember_window_size(&self, key: &str, size: [f64; 2]) {
+        if !size.iter().all(|v| v.is_finite() && *v >= 50.0) {
             return;
         }
-        let positions = Arc::clone(&self.window_positions);
-        let dirty = Arc::clone(&self.window_positions_dirty);
-        let path = self.paths.home_dir().join(WINDOW_POSITIONS_FILE);
+        {
+            let mut ui = self.ui_state.write().unwrap_or_else(|p| p.into_inner());
+            let entry = ui.windows.entry(key.to_owned()).or_default();
+            entry.width = Some(size[0]);
+            entry.height = Some(size[1]);
+            entry.maximized = false;
+        }
+        self.schedule_ui_state_save();
+    }
+
+    /// Remembers whether `key`'s window is maximized without overwriting its unmaximized bounds.
+    pub fn remember_window_maximized(&self, key: &str, maximized: bool) {
+        {
+            let mut ui = self.ui_state.write().unwrap_or_else(|p| p.into_inner());
+            let entry = ui.windows.entry(key.to_owned()).or_default();
+            entry.maximized = maximized;
+        }
+        self.schedule_ui_state_save();
+    }
+
+    /// Replaces `key`'s window geometry in memory without spawning a debounced task (used on exit
+    /// immediately before [`Self::flush_ui_state`]).
+    pub fn set_window_geometry_in_memory(
+        &self,
+        key: &str,
+        mut geom: crate::ui_state::WindowGeometry,
+    ) {
+        geom.sanitize();
+        if geom.is_empty() {
+            return;
+        }
+        self.ui_state
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .windows
+            .insert(key.to_owned(), geom);
+    }
+
+    /// The last Settings page viewed in `"core-settings"`, if any.
+    pub fn settings_section(&self) -> Option<crate::trusted_ui::SettingsSection> {
+        self.ui_state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .settings_section
+            .as_deref()
+            .and_then(crate::trusted_ui::SettingsSection::from_page)
+    }
+
+    /// Remembers the current Settings page and schedules a debounced save.
+    pub fn remember_settings_section(&self, section: crate::trusted_ui::SettingsSection) {
+        self.set_settings_section_in_memory(section);
+        self.schedule_ui_state_save();
+    }
+
+    /// Sets the remembered Settings page in memory without scheduling a debounced save.
+    pub fn set_settings_section_in_memory(&self, section: crate::trusted_ui::SettingsSection) {
+        self.ui_state
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .settings_section = Some(section.page().to_owned());
+    }
+
+    /// Returns a snapshot of all skin-owned UI state entries.
+    pub fn skin_state_snapshot(&self) -> std::collections::BTreeMap<String, serde_json::Value> {
+        self.ui_state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .skin_state
+            .clone()
+    }
+
+    /// Merges `entries` into skin-owned UI state, removes keys in `remove`, and schedules a save.
+    pub fn update_skin_state(
+        &self,
+        entries: std::collections::BTreeMap<String, serde_json::Value>,
+        remove: Option<Vec<String>>,
+    ) -> Result<()> {
+        {
+            let mut ui = self.ui_state.write().unwrap_or_else(|p| p.into_inner());
+            crate::ui_state::apply_skin_state_patch(&mut ui.skin_state, entries, remove)?;
+        }
+        self.schedule_ui_state_save();
+        Ok(())
+    }
+
+    /// Writes `<home>/ui-state.json` synchronously and atomically right now.
+    pub fn flush_ui_state(&self) -> Result<()> {
+        self.ui_state_dirty.store(false, Ordering::SeqCst);
+        let snapshot = {
+            let mut ui = self.ui_state.write().unwrap_or_else(|p| p.into_inner());
+            ui.active_skin_id = Some(self.active_skin_id());
+            ui.clone()
+        };
+        let path = self.paths.home_dir().join(crate::ui_state::UI_STATE_FILE);
+        crate::ui_state::save_ui_state(&path, &snapshot)
+    }
+
+    fn schedule_ui_state_save(&self) {
+        if self.ui_state_dirty.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let ui_state = Arc::clone(&self.ui_state);
+        let dirty = Arc::clone(&self.ui_state_dirty);
+        let path = self.paths.home_dir().join(crate::ui_state::UI_STATE_FILE);
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             dirty.store(false, Ordering::SeqCst);
-            let snapshot = positions.read().unwrap_or_else(|p| p.into_inner()).clone();
-            if let Err(err) = save_window_positions(&path, &snapshot) {
-                tracing::warn!(error = %err, "could not save window positions");
+            let snapshot = ui_state.read().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Err(err) = crate::ui_state::save_ui_state(&path, &snapshot) {
+                tracing::warn!(error = %err, "could not save UI state");
             }
         });
     }

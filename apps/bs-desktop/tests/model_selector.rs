@@ -101,7 +101,7 @@ async fn options_show_the_bot_choice_and_every_cli_provider() -> Result<()> {
     assert_eq!(view.effort, Some(ReasoningEffort::Medium));
     assert!(!view.pending_config_trust);
     let ids: Vec<&str> = view.providers.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["claude", "codex", "agy"]);
+    assert_eq!(ids, ["claude", "codex", "agy", "grok"]);
     let installed_ids: Vec<&str> = view
         .providers
         .iter()
@@ -387,7 +387,46 @@ async fn an_api_bot_keeps_its_provider_and_names_the_model_in_the_harness() -> R
     )
     .await?;
     assert_eq!(view.provider, "claude");
-    assert_eq!(view.providers.len(), 3);
+    assert_eq!(view.providers.len(), 4);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grok_cli_and_xai_api_work_in_the_model_selector() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = new_state(&tmp).await?;
+    seed_bot(&state, "grok").await?;
+    let clis = installed(&["grok"]);
+
+    let view = bot_model_options_impl(&state, BOT, None, &clis).await?;
+    assert_eq!(view.provider, "grok");
+    assert_eq!(view.model.as_deref(), Some("grok-4.6"));
+    assert_eq!(view.effort, Some(ReasoningEffort::Medium));
+
+    let view = bot_set_model_impl(
+        &state,
+        &first_party(),
+        BOT,
+        None,
+        "grok",
+        Some("grok-4.5"),
+        Some(ReasoningEffort::High),
+        &clis,
+    )
+    .await?;
+    assert_eq!(view.provider, "grok");
+    assert_eq!(view.model.as_deref(), Some("grok-4.5"));
+    assert_eq!(view.effort, Some(ReasoningEffort::High));
+
+    seed_bot(&state, "api:xai/grok-4.6").await?;
+    let view = bot_model_options_impl(&state, BOT, None, &clis).await?;
+    assert_eq!(view.provider, "api:xai");
+    assert_eq!(view.model.as_deref(), Some("grok-4.6"));
+    let api = view.providers.last().expect("xai api provider");
+    assert_eq!(
+        (api.id.as_str(), api.label.as_str()),
+        ("api:xai", "xAI API")
+    );
     Ok(())
 }
 

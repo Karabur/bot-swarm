@@ -7,6 +7,7 @@
   --bs-text: light-dark(#232931, #e6e9ed);
   --bs-text-muted: light-dark(#565f6b, #adb6c2);
   --bs-accent: light-dark(#405f81, #a4bfdd);
+  --bs-accent-hover: light-dark(#26548a, #c5dcf5);
   --bs-success: light-dark(#386358, #98c1b3);
   --bs-danger: light-dark(#8c414c, #e1a2ac);
   --bs-warning: light-dark(#795721, #dcc08c);
@@ -236,11 +237,11 @@ body {
   color: var(--bs-text);
 }
 
-/* The right side: the Project and its Tasks, the profile of a Bot, or a decision. */
+/* The right side: the Project and its Tasks, the profile of a Bot, a decision, or a file preview. */
 .dash-side-panel {
   box-sizing: border-box;
   position: relative;
-  width: clamp(240px, var(--dash-right), 42vw);
+  width: clamp(240px, var(--dash-right), 50vw);
   background: var(--bs-bg);
   padding: var(--bs-space-10) var(--bs-space-12) var(--bs-space-12);
   min-height: 0;
@@ -284,6 +285,11 @@ body {
 
 .dash-side-content > .bs-rail {
   flex: 1;
+}
+
+.dash-side-content > .bs-file-preview {
+  flex: 1;
+  min-height: 0;
 }
 
 /* In a narrow window the right side covers the center, below the title bar. */
@@ -368,7 +374,7 @@ body {
 }
 
 .bs-md-pre {
-  padding: var(--bs-space-12);
+  padding: var(--bs-space-12) var(--bs-space-12) var(--bs-space-4);
 }
 
 /* Secondary actions use a change of fill on hover. Keep field and focus outlines. */

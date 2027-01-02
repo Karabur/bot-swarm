@@ -144,11 +144,11 @@ describe("<ChatPane> conversations", () => {
     // Immediate failure restores draft and offers Retry.
     chat.send("Important text");
     await waitFor(() => expect(failed()).toBeTruthy());
-    expect(chat.input().value).toBe("Important text");
+    expect(chat.value()).toBe("Important text");
 
     mode = "ok";
     fireEvent.click(container.querySelector('[data-action="retry-send"]')!);
-    expect(chat.input().value).toBe("");
+    expect(chat.value()).toBe("");
     await waitFor(() => expect(failed()).toBeNull());
     expect(chat.messageIds().length).toBe(1);
 
@@ -159,7 +159,7 @@ describe("<ChatPane> conversations", () => {
     chat.type("Second thought");
     await act(async () => refuse(new Error("boom")));
     await waitFor(() => expect(failed()).toBeTruthy());
-    expect(chat.input().value).toBe("Second thought");
+    expect(chat.value()).toBe("Second thought");
 
     // If the user switched Bot while in-flight, failure does not leak into the other Bot's draft.
     chat.type("");
@@ -167,7 +167,7 @@ describe("<ChatPane> conversations", () => {
     await waitFor(() => expect(chat.callsOf("chat_send_message").length).toBe(4));
     chat.setProps({ ...DM, botId: "bot_reviewer" });
     await act(async () => refuse(new Error("boom")));
-    expect(chat.input().value).toBe("");
+    expect(chat.value()).toBe("");
     expect(container.querySelector(".bs-error")).toBeNull();
   });
 
@@ -302,12 +302,12 @@ describe("<ChatPane> conversations", () => {
     const resume = () => container.querySelector<HTMLButtonElement>('[data-action="resume-chat"]');
     await waitFor(() => expect(resume()).toBeTruthy());
     expect(chat.messageIds()).toEqual(["ev_done"]);
-    expect(container.querySelector("textarea")).toBeNull();
+    expect(container.querySelector('[data-field="chat-input"]')).toBeNull();
     expect(container.textContent).toContain("This topic is finished.");
 
     fireEvent.click(resume() as HTMLButtonElement);
     expect(chat.callsOf("chat_resume")).toEqual([{ session_id: "sess_done" }]);
-    await waitFor(() => expect(container.querySelector("textarea")).toBeTruthy());
+    await waitFor(() => expect(container.querySelector('[data-field="chat-input"]')).toBeTruthy());
     expect(resume()).toBeNull();
   });
 

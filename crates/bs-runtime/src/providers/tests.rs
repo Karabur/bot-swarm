@@ -541,10 +541,16 @@ async fn api_providers_store_under_existing_vault_names() -> anyhow::Result<()> 
         ),
         (ProviderId::Openai, "sk-proj-0123456789abcdefgh", "openai"),
         (ProviderId::Gemini, "AIzaSyA0123456789abcdefghij", "gemini"),
+        (ProviderId::Xai, "xai-0123456789abcdefghijklmnop", "xai"),
         (
             ProviderId::Agy,
             "AIzaSyB0123456789abcdefghij",
             SECRET_AGY_API_KEY,
+        ),
+        (
+            ProviderId::Grok,
+            "xai-9876543210zyxwvutsrqponmlk",
+            SECRET_GROK_API_KEY,
         ),
     ] {
         let flow = h
@@ -569,11 +575,75 @@ async fn api_providers_store_under_existing_vault_names() -> anyhow::Result<()> 
         cred.env.get("GEMINI_API_KEY").map(String::as_str),
         Some("AIzaSyB0123456789abcdefghij")
     );
+    let grok_cred = h
+        .auth
+        .cli_credential(CliHarnessKind::Grok)
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        grok_cred.env.get("XAI_API_KEY").map(String::as_str),
+        Some("xai-9876543210zyxwvutsrqponmlk")
+    );
+    assert_eq!(
+        grok_cred.env.get("GROK_HOME").map(PathBuf::from),
+        Some(h.auth.config().grok_home())
+    );
     assert!(matches!(
         h.auth
             .begin_sign_in(ProviderId::Openai, SignInMethod::SetupToken, sink),
         Err(ProviderError::UnsupportedMethod { .. })
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn grok_device_auth_writes_app_owned_auth_json_and_signs_out() -> anyhow::Result<()> {
+    let h = harness()?;
+    write_script(
+        &h.bin,
+        "grok",
+        r#"if [ "$1" = "--version" ]; then echo "grok 1.0.70"; exit 0; fi
+printf '\nTo sign in, open this URL in your browser:\n\n  https://accounts.x.ai/oauth2/device?user_code=KR39-YA6D\n\nConfirm this code in your browser:\n\n  KR39-YA6D\n' >&2
+mkdir -p "$GROK_HOME"
+printf '{"access_token":"tok"}\n' > "$GROK_HOME/auth.json"
+exit 0
+"#,
+    )?;
+
+    let (sink, mut rx) = sink();
+    let _flow = h
+        .auth
+        .begin_sign_in(ProviderId::Grok, SignInMethod::DeviceCode, sink)?;
+    assert_eq!(
+        next_real_step(&mut rx).await?,
+        SignInStep::ShowDeviceCode {
+            code: "KR39-YA6D".to_owned(),
+            url: "https://accounts.x.ai/oauth2/device?user_code=KR39-YA6D".to_owned(),
+        }
+    );
+    assert!(matches!(
+        next_real_step(&mut rx).await?,
+        SignInStep::Done { .. }
+    ));
+
+    let status = h.auth.status(ProviderId::Grok).await;
+    assert!(status.installed);
+    assert!(status.signed_in);
+    assert_eq!(status.method, Some(SignInMethod::DeviceCode));
+    assert_eq!(status.methods[0].label, "Sign in with xAI (browser)");
+
+    let cred = h
+        .auth
+        .cli_credential(CliHarnessKind::Grok)
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        cred.env.get("GROK_HOME").map(PathBuf::from),
+        Some(h.auth.config().grok_home())
+    );
+    assert!(!cred.env.contains_key("XAI_API_KEY"));
+
+    h.auth.sign_out(ProviderId::Grok).await?;
+    assert!(!h.auth.config().grok_home().join("auth.json").exists());
+    assert!(!h.auth.status(ProviderId::Grok).await.signed_in);
     Ok(())
 }
 

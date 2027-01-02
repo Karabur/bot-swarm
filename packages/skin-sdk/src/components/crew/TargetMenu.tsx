@@ -15,6 +15,8 @@ export function TargetMenu(props: {
   anchorRef: RefObject<HTMLElement | null>;
   /** An optional context-specific title for the choices. */
   label?: string;
+  /** Where the menu opens relative to the anchor (`below` by default). */
+  placement?: "beside" | "below";
   onPick: (target: TopicTarget) => void;
   onClose: () => void;
 }): ReactNode {
@@ -72,7 +74,12 @@ export function TargetMenu(props: {
   }
 
   return (
-    <AnchoredPopover anchorRef={props.anchorRef} label={label} placement="below" onClose={props.onClose}>
+    <AnchoredPopover
+      anchorRef={props.anchorRef}
+      label={label}
+      placement={props.placement ?? "below"}
+      onClose={props.onClose}
+    >
       <div className="bs-popover-head">
         <input
           ref={searchRef}

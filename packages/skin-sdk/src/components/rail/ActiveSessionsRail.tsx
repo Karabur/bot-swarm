@@ -56,7 +56,12 @@ function stateText(state: SessionState): string {
   return STATE_TEXT[state] ?? state.replace(/_/g, " ");
 }
 
-const CLI_LABEL: Record<string, string> = { claude: "Claude", codex: "Codex", agy: "Antigravity" };
+const CLI_LABEL: Record<string, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  agy: "Antigravity",
+  grok: "Grok",
+};
 
 /** `Claude` for `claude`, and `anthropic API` for `api:anthropic`. */
 function agentLabel(providerId: string): string {

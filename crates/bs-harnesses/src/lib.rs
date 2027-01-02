@@ -25,8 +25,10 @@ pub use models::{
     CliModelArgs, CliModelEntry, LOW_TO_MAX, MAX_MODEL_ID_LEN,
 };
 pub use runner::{
-    activity_kind_for_tool, AgentRunner, BoxFuture, CancellationToken, ChatMessage, ChatRole,
-    HarnessEvent, TurnAttachment, TurnOutcome, TurnRequest,
+    activity_kind_for_tool, extract_tool_result_text, format_tool_call_detail,
+    format_tool_call_output, normalize_tool_name, summarize_tool_call, AgentRunner, BoxFuture,
+    CancellationToken, ChatMessage, ChatRole, HarnessEvent, TurnAttachment, TurnOutcome,
+    TurnRequest,
 };
 pub use subagents::{
     SpawnedSubagent, SubagentCancel, SubagentExecutor, SubagentManager, SubagentSnapshot,
@@ -1736,8 +1738,10 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
             claude_bin: fake_claude,
             codex_bin: dir.path().join("fake-codex"),
             agy_bin: dir.path().join("fake-agy"),
+            grok_bin: dir.path().join("fake-grok"),
             mcp_config_dir: mcp_dir.clone(),
             agy_home: None,
+            grok_home: None,
         };
 
         let runner = CliHarnessRunner::new(
@@ -1909,11 +1913,13 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
                     tool_name: "read_file".to_owned(),
                     activity_kind: ActivityKind::Reading,
                     summary: "read_file".to_owned(),
+                    detail: Some("/w/a.txt".to_owned()),
                 },
                 HarnessEvent::ToolFinished {
                     call_id: "agy_step_2".to_owned(),
                     tool_name: "read_file".to_owned(),
                     is_error: false,
+                    output: Some("1 lines, 6 bytes".to_owned()),
                 },
                 HarnessEvent::AssistantMessage("hel".to_owned()),
                 HarnessEvent::AssistantMessage("lo".to_owned()),
@@ -1965,5 +1971,88 @@ printf '%s\n' '{{"type":"result","session_id":"claude_sess_xyz","result":"Comple
         );
         let _ = cli_runner::codex::build_codex_args(&req, std::path::Path::new("/tmp/m.json"));
         Ok(())
+    }
+
+    #[test]
+    fn classifies_wait_tools_and_formats_mcp_and_shell_summaries() {
+        assert_eq!(
+            activity_kind_for_tool("Bash", Some(&json!({ "command": "sleep 420" }))),
+            ActivityKind::Waiting
+        );
+        assert_eq!(
+            activity_kind_for_tool("exec", Some(&json!({ "command": "wait $PID" }))),
+            ActivityKind::Waiting
+        );
+        assert_eq!(
+            activity_kind_for_tool(
+                "mcp__bot-swarm__mcp_call",
+                Some(&json!({ "server": "higgsfield", "action": "sandbox_exec" }))
+            ),
+            ActivityKind::Waiting
+        );
+        assert_eq!(
+            activity_kind_for_tool("mcp__bot-swarm__context_write_project_note", None),
+            ActivityKind::Editing
+        );
+        assert_eq!(
+            activity_kind_for_tool("mcp__bot-swarm__context_read", None),
+            ActivityKind::Reading
+        );
+        assert_eq!(
+            activity_kind_for_tool("mcp__bot-swarm__access_request", None),
+            ActivityKind::WaitingHuman
+        );
+        assert_eq!(
+            activity_kind_for_tool("mcp__bot-swarm__browser_request_takeover", None),
+            ActivityKind::WaitingHuman
+        );
+        assert_eq!(
+            summarize_tool_call(
+                "mcp__bot-swarm__mcp_call",
+                Some(&json!({ "server": "higgsfield", "action": "sandbox_exec" }))
+            ),
+            "higgsfield:sandbox_exec"
+        );
+        assert_eq!(
+            summarize_tool_call("Bash", Some(&json!({ "command": "sleep 420" }))),
+            "Bash(sleep 420)"
+        );
+        assert_eq!(
+            summarize_tool_call(
+                "mcp__bot-swarm__context_write_project_note",
+                Some(&json!({ "relative_path": "art/crash-site-style-test.md" }))
+            ),
+            "context.write_project_note(art/crash-site-style-test.md)"
+        );
+    }
+
+    #[test]
+    fn formats_full_tool_call_detail_and_output_without_truncating_normal_commands() {
+        let long_cmd = "export TMPPREFIX=$TMPDIR/zsh; cd /Users/ant/work/super-game; mkdir -p $TMPDIR/scene && sed -n '/\\[display\\]/,/^\\[[a-ce-z]/p' project.godot";
+        assert_eq!(
+            format_tool_call_detail(Some(&json!({ "command": long_cmd }))),
+            Some(long_cmd.to_owned())
+        );
+
+        let mcp_args = json!({
+            "server": "higgsfield",
+            "action": "media_upload",
+            "arguments": { "path": "/tmp/render.png" }
+        });
+        let detail = format_tool_call_detail(Some(&mcp_args)).expect("detail present");
+        assert!(detail.contains("server: higgsfield"));
+        assert!(detail.contains("action: media_upload"));
+        assert!(detail.contains("\"/tmp/render.png\""));
+
+        let blocks = json!([
+            { "type": "text", "text": "line 1" },
+            { "type": "text", "text": "line 2" }
+        ]);
+        assert_eq!(
+            extract_tool_result_text(Some(&blocks)),
+            Some("line 1\nline 2".to_owned())
+        );
+        assert_eq!(format_tool_call_detail(Some(&json!({}))), None);
+        assert_eq!(format_tool_call_output("   \n"), None);
     }
 }

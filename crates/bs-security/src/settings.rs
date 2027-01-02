@@ -28,6 +28,9 @@ pub const DEFAULT_EGRESS_ALLOWLIST: &[&str] = &[
     "*.chatgpt.com",
     "*.googleapis.com",
     "accounts.google.com",
+    "*.x.ai",
+    "grok.com",
+    "*.grok.com",
     // Code hosts
     "github.com",
     "*.github.com",

@@ -74,8 +74,14 @@ pub use repos::{
 };
 pub use repos::{FencedWrite, TriggersRepo, WorkflowLeaseAcquire, WorkflowRunUpdate};
 pub use repos::{
-    GroupMessageHoldRecord, HOLD_REASON_CLOCK_SKEW, HOLD_REASON_INVALID_PROJECT,
-    HOLD_REASON_UNVERIFIED_ORIGIN,
+    GroupMessageHoldRecord, GROUP_MESSAGE_SOURCE_LOCAL, GROUP_MESSAGE_SOURCE_TELEGRAM,
+    HOLD_REASON_CLOCK_SKEW, HOLD_REASON_INVALID_PROJECT, HOLD_REASON_UNVERIFIED_ORIGIN,
+};
+pub use repos::{
+    TelegramBotAccountRecord, TelegramKnownChatRecord, TelegramMessageLinkRecord,
+    TelegramProjectChatRecord, TelegramRepo, TelegramSeenUserRecord, TelegramSetupTokenRecord,
+    TelegramUserRecord, TelegramUserWithAccess, TELEGRAM_MSG_INBOUND, TELEGRAM_MSG_OUTBOUND,
+    TELEGRAM_TOKEN_LINK_PROJECT_GROUP, TELEGRAM_TOKEN_PAIR_USER,
 };
 pub use repos::{
     NewTokenUsage, TokenUsageQuery, TokenUsageRecord, TokenUsageRepo, TokenUsageTotal,

@@ -7,6 +7,7 @@ import {
   ChatPane,
   CrewSidebar,
   DecisionReview,
+  FilePreview,
   Icon,
   NoProjectDetails,
   Overview,
@@ -30,6 +31,91 @@ import {
   type WorldStore,
 } from "@bot-swarm/skin-sdk";
 
+import type { FocusMessage } from "@bot-swarm/skin-sdk";
+
+const OVERVIEW_PLACE: CrewPlace = { kind: "overview" };
+
+function isDoor(value: unknown): value is "bot" | "project" {
+  return value === "bot" || value === "project";
+}
+
+function sanitizeStoredFile(raw: unknown): SelectedProjectFile | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.mount_id !== "string" || typeof obj.uri !== "string") return null;
+  return typeof obj.name === "string"
+    ? { mount_id: obj.mount_id, uri: obj.uri, name: obj.name }
+    : { mount_id: obj.mount_id, uri: obj.uri };
+}
+
+/** Strips one-shot search fields (`draft`, `message`) so a relaunch opens the clean place. */
+function persistablePlace(place: CrewPlace): CrewPlace {
+  switch (place.kind) {
+    case "overview":
+      return OVERVIEW_PLACE;
+    case "page":
+      return place;
+    case "topic":
+      return {
+        kind: "topic",
+        door: place.door,
+        botId: place.botId,
+        projectId: place.projectId,
+        sessionId: place.sessionId,
+      };
+    case "everyone":
+      return { kind: "everyone", projectId: place.projectId };
+    case "files":
+      return { kind: "files", projectId: place.projectId, file: place.file ?? null };
+  }
+}
+
+/** Validates a stored `CrewPlace`, falling back to Overview if malformed. */
+function sanitizeStoredPlace(raw: unknown): CrewPlace {
+  if (!raw || typeof raw !== "object") return OVERVIEW_PLACE;
+  const obj = raw as Record<string, unknown>;
+  switch (obj.kind) {
+    case "overview":
+      return OVERVIEW_PLACE;
+    case "page":
+      if (!isDoor(obj.door)) return OVERVIEW_PLACE;
+      if (obj.botId !== undefined && typeof obj.botId !== "string") return OVERVIEW_PLACE;
+      if (obj.projectId !== undefined && obj.projectId !== null && typeof obj.projectId !== "string") {
+        return OVERVIEW_PLACE;
+      }
+      return {
+        kind: "page",
+        door: obj.door,
+        ...(obj.botId !== undefined ? { botId: obj.botId } : {}),
+        ...(obj.projectId !== undefined ? { projectId: obj.projectId as ProjectId | null } : {}),
+      };
+    case "topic":
+      if (
+        !isDoor(obj.door) ||
+        typeof obj.botId !== "string" ||
+        typeof obj.sessionId !== "string" ||
+        (obj.projectId !== null && typeof obj.projectId !== "string")
+      ) {
+        return OVERVIEW_PLACE;
+      }
+      return {
+        kind: "topic",
+        door: obj.door,
+        botId: obj.botId,
+        projectId: obj.projectId,
+        sessionId: obj.sessionId,
+      };
+    case "everyone":
+      if (typeof obj.projectId !== "string") return OVERVIEW_PLACE;
+      return { kind: "everyone", projectId: obj.projectId };
+    case "files":
+      if (typeof obj.projectId !== "string") return OVERVIEW_PLACE;
+      return { kind: "files", projectId: obj.projectId, file: sanitizeStoredFile(obj.file) };
+    default:
+      return OVERVIEW_PLACE;
+  }
+}
+
 /** The place the user opened while its Bot and Project still exist; else the Overview. */
 function currentPlace(world: WorldStore, picked: CrewPlace): CrewPlace {
   const botId = "botId" in picked ? picked.botId : undefined;
@@ -37,15 +123,33 @@ function currentPlace(world: WorldStore, picked: CrewPlace): CrewPlace {
   const exists =
     (!botId || world.getBots().some((b) => b.id === botId)) &&
     (!projectId || world.getProjects().some((p) => p.id === projectId));
-  return exists ? picked : { kind: "overview" };
+  return exists ? picked : OVERVIEW_PLACE;
 }
 
-/** What the right side shows. The user opens it, and it stays until the user closes it. */
-type SideView =
+/** Right-side views that survive a restart (decisions are transient and not restored). */
+type StoredSideView =
   /** The Project of the open place, and the Tasks. */
   | { kind: "work" }
-  | { kind: "bot"; botId: BotId }
-  | { kind: "decision"; decision: DecisionRef };
+  | { kind: "bot"; botId: BotId };
+
+/** What the right side shows. The user opens it, and it stays until the user closes it. */
+type TransientSideView =
+  | { kind: "decision"; decision: DecisionRef }
+  | { kind: "file"; projectId: ProjectId; file: SelectedProjectFile; line?: number | null };
+
+type SideView = StoredSideView | TransientSideView;
+
+function resolveStoredSide(world: WorldStore, raw: unknown): StoredSideView | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.kind === "work") return { kind: "work" };
+  if (obj.kind === "bot" && typeof obj.botId === "string") {
+    return world.getBots().some((b) => b.id === obj.botId)
+      ? { kind: "bot", botId: obj.botId }
+      : null;
+  }
+  return null;
+}
 
 /** The sides, as the app remembers them. style.css also keeps room for the center. */
 interface Sides {
@@ -54,8 +158,23 @@ interface Sides {
   right: number;
 }
 const LEFT = { min: 200, max: 420, initial: 256 };
-const RIGHT = { min: 240, max: 640, initial: 320 };
+const RIGHT = { min: 240, max: 820, initial: 320 };
 const FIRST_SIDES: Sides = { left: LEFT.initial, leftOpen: true, right: RIGHT.initial };
+
+function clampWidth(value: unknown, bounds: { min: number; max: number; initial: number }): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return bounds.initial;
+  return Math.min(bounds.max, Math.max(bounds.min, value));
+}
+
+function sanitizeSides(raw: unknown): Sides {
+  if (!raw || typeof raw !== "object") return FIRST_SIDES;
+  const obj = raw as Record<string, unknown>;
+  return {
+    left: clampWidth(obj.left, LEFT),
+    leftOpen: typeof obj.leftOpen === "boolean" ? obj.leftOpen : true,
+    right: clampWidth(obj.right, RIGHT),
+  };
+}
 
 /**
  * The default skin: a native split view built only from Skin SDK components. Left: the crew and
@@ -68,15 +187,51 @@ export function ClassicDashboard(): ReactNode {
   const client = useSkinClient();
   const drawer = useDrawer();
   const topics = useCrewTopics();
-  const [picked, setPicked] = useState<CrewPlace>({ kind: "overview" });
+  const [rawPicked, setRawPicked] = useStoredState<CrewPlace>("bs-dash-place", OVERVIEW_PLACE);
+  const [transient, setTransient] = useState<{ draft?: string; message?: FocusMessage } | null>(null);
   /** The place before Files: "Insert in chat" returns to it. */
-  const [beforeFiles, setBeforeFiles] = useState<CrewPlace>({ kind: "overview" });
+  const [rawBeforeFiles, setRawBeforeFiles] = useStoredState<CrewPlace>(
+    "bs-dash-before-files",
+    OVERVIEW_PLACE,
+  );
   const [pendingInsert, setPendingInsert] = useState<{ id: number; text: string } | null>(null);
   const insertCount = useRef(0);
   const [quickFiles, setQuickFiles] = useState<{ id: number; projectId: ProjectId } | null>(null);
-  const [side, setSide] = useState<SideView | null>(null);
-  const [sides, setSides] = useStoredState<Sides>("bs-dash-sides", FIRST_SIDES);
+  const [rawSide, setStoredSide] = useStoredState<StoredSideView | null>("bs-dash-side", null);
+  const [transientSide, setTransientSide] = useState<TransientSideView | null>(null);
+  const [rawSides, setSides] = useStoredState<Sides>("bs-dash-sides", FIRST_SIDES, {
+    debounceMs: 150,
+  });
   const leftRef = useRef<HTMLElement>(null);
+
+  const pickedBase = sanitizeStoredPlace(rawPicked);
+  const picked: CrewPlace =
+    pickedBase.kind === "overview" && transient?.draft
+      ? { ...pickedBase, draft: transient.draft }
+      : (pickedBase.kind === "topic" || pickedBase.kind === "everyone") && transient?.message
+        ? { ...pickedBase, message: transient.message }
+        : pickedBase;
+  const beforeFiles = sanitizeStoredPlace(rawBeforeFiles);
+  const setPicked = (next: CrewPlace): void => {
+    setRawPicked(persistablePlace(next));
+    if (next.kind === "overview" && next.draft) setTransient({ draft: next.draft });
+    else if ((next.kind === "topic" || next.kind === "everyone") && next.message) {
+      setTransient({ message: next.message });
+    } else {
+      setTransient(null);
+    }
+  };
+  const setBeforeFiles = (next: CrewPlace): void => setRawBeforeFiles(persistablePlace(next));
+  const side: SideView | null = transientSide ?? resolveStoredSide(world, rawSide);
+  const setSide = (next: SideView | null): void => {
+    if (next?.kind === "decision" || next?.kind === "file") {
+      setTransientSide(next);
+    } else {
+      setTransientSide(null);
+      setStoredSide(next);
+    }
+  };
+  const sides = sanitizeSides(rawSides);
 
   const place = currentPlace(world, picked);
   const projectId = "projectId" in place ? (place.projectId ?? undefined) : undefined;
@@ -246,6 +401,14 @@ export function ClassicDashboard(): ReactNode {
           }}
           onTaskSpawned={() => setSide({ kind: "work" })}
           onInspectSession={inspectSession}
+          onOpenFile={
+            place.projectId
+              ? (file, line) => {
+                  const pid = place.projectId;
+                  if (pid) setSide({ kind: "file", projectId: pid, file, line });
+                }
+              : undefined
+          }
           onOpenBotChat={(id, chatProject) =>
             open({ kind: "page", door: "bot", botId: id, projectId: chatProject })
           }
@@ -289,6 +452,23 @@ export function ClassicDashboard(): ReactNode {
           onDone={() => setSide(null)}
         />
       );
+      break;
+    }
+    case "file": {
+      const previewProjectId = side.projectId;
+      sideTitle = side.file.name ?? "File preview";
+      sideContent = (
+        <FilePreview
+          projectId={previewProjectId}
+          file={side.file}
+          line={side.line}
+          onOpenFile={(nextFile, nextLine) =>
+            setSide({ kind: "file", projectId: previewProjectId, file: nextFile, line: nextLine })
+          }
+          onOpenInFiles={(selected) => openFiles(previewProjectId, selected)}
+        />
+      );
+      break;
     }
   }
   const widths = { "--dash-left": `${sides.left}px`, "--dash-right": `${sides.right}px` } as CSSProperties;

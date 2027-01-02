@@ -48,11 +48,15 @@ pub enum HarnessEvent {
         tool_name: String,
         activity_kind: ActivityKind,
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     ToolFinished {
         call_id: String,
         tool_name: String,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     SubagentSpawned(WorldSubagent),
     /// A running subagent changed state (for example to `waiting_subagents`).
@@ -232,17 +236,220 @@ pub trait AgentRunner: Send + Sync {
     ) -> BoxFuture<'a, Result<TurnOutcome>>;
 }
 
+/// Strips the Claude CLI MCP prefix (`mcp__bot-swarm__`) and maps known Core MCP namespaces
+/// whose `.` separator was sanitized to `_` by an external CLI (`mcp_call` -> `mcp.call`,
+/// `context_read` -> `context.read`, `group_chat_post` -> `group_chat.post`).
+pub fn normalize_tool_name(tool_name: &str) -> std::borrow::Cow<'_, str> {
+    let stripped = tool_name
+        .strip_prefix("mcp__bot-swarm__")
+        .unwrap_or(tool_name);
+    if stripped.contains('.') {
+        return std::borrow::Cow::Borrowed(stripped);
+    }
+    const NAMESPACES: &[&str] = &[
+        "group_chat",
+        "swarm",
+        "project",
+        "session",
+        "subagent",
+        "memory",
+        "context",
+        "workflow",
+        "package",
+        "access",
+        "browser",
+        "mcp",
+        "bot",
+        "app",
+    ];
+    for ns in NAMESPACES {
+        if let Some(rest) = stripped
+            .strip_prefix(ns)
+            .and_then(|s| s.strip_prefix('_'))
+            .filter(|s| !s.is_empty())
+        {
+            return std::borrow::Cow::Owned(format!("{ns}.{rest}"));
+        }
+    }
+    std::borrow::Cow::Borrowed(stripped)
+}
+
+/// Builds a concise single-line summary for a tool call, suitable for live UI telemetry.
+pub fn summarize_tool_call(tool_name: &str, arguments: Option<&serde_json::Value>) -> String {
+    let normalized = normalize_tool_name(tool_name);
+    let display_name = normalized.as_ref();
+
+    if display_name == "mcp.call" {
+        if let Some(args) = arguments {
+            let server = args.get("server").and_then(|v| v.as_str());
+            let action = args.get("action").and_then(|v| v.as_str());
+            match (server, action) {
+                (Some(s), Some(a)) if !s.is_empty() && !a.is_empty() => {
+                    return truncate_single_line(&format!("{s}:{a}"), 96);
+                }
+                (_, Some(a)) if !a.is_empty() => {
+                    return truncate_single_line(&format!("mcp:{a}"), 96);
+                }
+                (Some(s), None) if !s.is_empty() => {
+                    return truncate_single_line(&format!("mcp:{s}"), 96);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let detail = arguments.and_then(|args| {
+        args.get("file_path")
+            .or_else(|| args.get("path"))
+            .or_else(|| args.get("relative_path"))
+            .or_else(|| args.get("command"))
+            .or_else(|| args.get("cmd"))
+            .or_else(|| args.get("program"))
+            .or_else(|| args.get("pattern"))
+            .or_else(|| args.get("query"))
+            .or_else(|| args.get("url"))
+            .or_else(|| args.get("channel_id"))
+            .or_else(|| args.get("description"))
+            .and_then(|v| v.as_str())
+    });
+    match detail {
+        Some(raw) if !raw.trim().is_empty() => {
+            let clean = truncate_single_line(raw, 80);
+            format!("{display_name}({clean})")
+        }
+        _ => display_name.to_owned(),
+    }
+}
+
+fn truncate_single_line(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Maximum number of characters retained in a tool call's expanded `detail` or `output`.
+const MAX_TOOL_DETAIL_CHARS: usize = 16_384;
+
+fn truncate_multiline(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}\n… (truncated)")
+    } else {
+        head
+    }
+}
+
+/// Formats full tool call arguments for expandable inspection in the UI.
+///
+/// Single-string arguments are rendered raw (preserving newlines without JSON escaping),
+/// multi-key objects are rendered as readable `key: value` sections (pretty-printing nested
+/// structures), and oversized payloads are safely capped.
+pub fn format_tool_call_detail(arguments: Option<&serde_json::Value>) -> Option<String> {
+    let args = arguments?;
+    let formatted = match args {
+        serde_json::Value::Null => return None,
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            s.clone()
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return None;
+            }
+            if map.len() == 1 {
+                if let Some((_, serde_json::Value::String(s))) = map.iter().next() {
+                    if s.trim().is_empty() {
+                        return None;
+                    }
+                    return Some(truncate_multiline(s, MAX_TOOL_DETAIL_CHARS));
+                }
+            }
+            let mut parts = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                match v {
+                    serde_json::Value::String(s) => {
+                        if s.contains('\n') {
+                            parts.push(format!("{k}:\n{s}"));
+                        } else {
+                            parts.push(format!("{k}: {s}"));
+                        }
+                    }
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                        let pretty =
+                            serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
+                        parts.push(format!("{k}:\n{pretty}"));
+                    }
+                    other => parts.push(format!("{k}: {other}")),
+                }
+            }
+            parts.join("\n")
+        }
+        serde_json::Value::Array(arr) if arr.is_empty() => return None,
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    };
+    if formatted.trim().is_empty() {
+        return None;
+    }
+    Some(truncate_multiline(&formatted, MAX_TOOL_DETAIL_CHARS))
+}
+
+/// Formats a raw tool output or error string for expandable inspection in the UI.
+pub fn format_tool_call_output(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end();
+    if trimmed.trim().is_empty() {
+        return None;
+    }
+    Some(truncate_multiline(trimmed, MAX_TOOL_DETAIL_CHARS))
+}
+
+/// Extracts readable text from a JSON tool result payload (plain string, Claude-style content
+/// block array, or arbitrary JSON) for expandable inspection in the UI.
+pub fn extract_tool_result_text(value: Option<&serde_json::Value>) -> Option<String> {
+    let val = value?;
+    match val {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => format_tool_call_output(s),
+        serde_json::Value::Array(items) => {
+            let texts: Vec<&str> = items
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("text").and_then(|t| t.as_str()))
+                })
+                .collect();
+            if !texts.is_empty() {
+                format_tool_call_output(&texts.join("\n"))
+            } else if items.is_empty() {
+                None
+            } else {
+                let pretty = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+                format_tool_call_output(&pretty)
+            }
+        }
+        other => {
+            let pretty = serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string());
+            format_tool_call_output(&pretty)
+        }
+    }
+}
+
 /// Maps built-in, Core MCP, and external CLI tool names to [`ActivityKind`] for spatial skins.
 pub fn activity_kind_for_tool(
     tool_name: &str,
     arguments: Option<&serde_json::Value>,
 ) -> ActivityKind {
-    // Strip Claude MCP prefix if present (e.g. `mcp__bot-swarm__group_chat.post`).
-    let normalized = tool_name
-        .strip_prefix("mcp__bot-swarm__")
-        .unwrap_or(tool_name);
+    let normalized = normalize_tool_name(tool_name);
 
-    match normalized {
+    match normalized.as_ref() {
         "fs_read"
         | "glob"
         | "grep"
@@ -270,14 +477,26 @@ pub fn activity_kind_for_tool(
         | "mcp.list_servers"
         | "mcp.list_actions"
         | "mcp.request_status"
-        // Antigravity `agy` built-in tools.
+        | "browser.open"
+        | "browser.navigate"
+        | "browser.snapshot"
+        | "browser.screenshot"
+        | "browser.tabs"
+        | "browser.list_downloads"
+        | "browser.list_credentials"
+        // Antigravity `agy` and Grok `grok` built-in tools.
         | "read_file"
         | "view_file"
         | "list_dir"
         | "find_by_name"
         | "grep_search"
         | "read_url_content"
-        | "search_web" => ActivityKind::Reading,
+        | "search_web"
+        | "web_search"
+        | "web_fetch"
+        | "search_tool"
+        | "lsp"
+        | "get_task_output" => ActivityKind::Reading,
 
         "fs_edit"
         | "Edit"
@@ -293,6 +512,10 @@ pub fn activity_kind_for_tool(
         | "project.update_settings"
         | "app.request_change"
         | "write_to_file"
+        | "write_file"
+        | "edit_file"
+        | "search_replace"
+        | "todo_write"
         | "replace_file_content"
         | "multi_replace_file_content"
         | "sed_file"
@@ -303,9 +526,10 @@ pub fn activity_kind_for_tool(
         | "group_chat.ack_no_reply"
         | "group_chat.list_channels" => ActivityKind::Chatting,
 
-        // The agent waits for the user's answer in the trusted approval panel.
+        // The agent waits for the user's answer in the trusted approval panel or browser takeover.
         "access.request"
         | "access.status"
+        | "browser.request_takeover"
         | "mcp.create_server"
         | "mcp.update_server"
         | "mcp.set_enabled"
@@ -313,15 +537,25 @@ pub fn activity_kind_for_tool(
         | "mcp.authorize"
         | "mcp.revoke_auth" => ActivityKind::WaitingHuman,
 
-        "session.spawn_task" | "session.steer" | "session.cancel" | "subagent.spawn"
-        | "subagent.cancel" | "workflow.run" | "Task" | "invoke_subagent" | "browser_subagent" => {
-            ActivityKind::Thinking
-        }
+        // External MCP server calls wait on a remote tool/service response.
+        "mcp.call" | "subagent.wait" | "use_tool" => ActivityKind::Waiting,
 
-        "exec" | "Bash" | "command_execution" | "run_command" => classify_exec_activity(arguments),
+        "session.spawn_task" | "session.steer" | "session.cancel" | "subagent.spawn"
+        | "subagent.cancel" | "workflow.run" | "Task" | "task" | "kill_task"
+        | "invoke_subagent" | "browser_subagent" => ActivityKind::Thinking,
+
+        "exec" | "Bash" | "bash" | "command_execution" | "run_command" => {
+            classify_exec_activity(arguments)
+        }
 
         _ => ActivityKind::RunningCli,
     }
+}
+
+fn is_wait_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    let first_word = trimmed.split_whitespace().next().unwrap_or("");
+    matches!(first_word, "sleep" | "wait" | "watch")
 }
 
 fn classify_exec_activity(arguments: Option<&serde_json::Value>) -> ActivityKind {
@@ -346,6 +580,8 @@ fn classify_exec_activity(arguments: Option<&serde_json::Value>) -> ActivityKind
         || lower.contains("jest")
     {
         ActivityKind::Testing
+    } else if is_wait_command(&lower) {
+        ActivityKind::Waiting
     } else {
         ActivityKind::RunningCli
     }

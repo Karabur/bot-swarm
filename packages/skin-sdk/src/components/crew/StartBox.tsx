@@ -44,7 +44,7 @@ export function StartBox(props: StartBoxProps): ReactNode {
   const { botId, projectId } = props;
   const world = useWorld();
   const client = useSkinClient();
-  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const inputRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLButtonElement>(null);
   const draft = useDraft(`start:${botId ?? ""}|${projectId === null ? "general" : (projectId ?? "")}`);
   const [choice, setChoice] = useState<TopicTarget | null>(null);

@@ -54,7 +54,7 @@ export function TopicPage(props: TopicPageProps): ReactNode {
     // A new Project mounts a fresh start box, which focuses itself. Keep the same box focused
     // when the user picks the Project of the page they are already on.
     if (nextProjectId === projectId) {
-      pageRef.current?.querySelector<HTMLTextAreaElement>('[data-field="chat-input"]')?.focus();
+      pageRef.current?.querySelector<HTMLElement>('[data-field="chat-input"]')?.focus();
     }
   };
   const pair = botId !== undefined && projectId !== undefined;

@@ -816,6 +816,51 @@ impl WorldHub {
         true
     }
 
+    /// Broadcasts a transient [`WorldDelta::SessionToolStarted`] event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_session_tool_started(
+        &self,
+        session_id: &SessionId,
+        turn_id: &str,
+        call_id: &str,
+        tool_name: &str,
+        activity_kind: ActivityKind,
+        summary: String,
+        detail: Option<String>,
+    ) {
+        let _ = self.deltas_tx.send(WorldDelta::SessionToolStarted {
+            session_id: session_id.clone(),
+            turn_id: turn_id.to_owned(),
+            call_id: call_id.to_owned(),
+            tool_name: tool_name.to_owned(),
+            activity_kind,
+            summary,
+            detail,
+            started_at_ms: now_ms_u64(),
+        });
+    }
+
+    /// Broadcasts a transient [`WorldDelta::SessionToolFinished`] event.
+    pub fn emit_session_tool_finished(
+        &self,
+        session_id: &SessionId,
+        turn_id: &str,
+        call_id: &str,
+        tool_name: &str,
+        is_error: bool,
+        output: Option<String>,
+    ) {
+        let _ = self.deltas_tx.send(WorldDelta::SessionToolFinished {
+            session_id: session_id.clone(),
+            turn_id: turn_id.to_owned(),
+            call_id: call_id.to_owned(),
+            tool_name: tool_name.to_owned(),
+            is_error,
+            output,
+            finished_at_ms: now_ms_u64(),
+        });
+    }
+
     /// Broadcasts a transient [`WorldDelta::SessionTurnFinished`] event.
     pub fn emit_session_turn_finished(
         &self,
@@ -1036,13 +1081,13 @@ fn state_priority(state: SessionState) -> u8 {
 fn default_activity_for_session(kind: SessionKind, state: SessionState) -> ActivityKind {
     match state {
         SessionState::WaitingInput => ActivityKind::WaitingHuman,
+        SessionState::WaitingSubagents => ActivityKind::Waiting,
         SessionState::Thinking => ActivityKind::Thinking,
         SessionState::Acting => match kind {
             SessionKind::Chat => ActivityKind::Chatting,
             SessionKind::Task | SessionKind::Automation => ActivityKind::Editing,
         },
         SessionState::Queued
-        | SessionState::WaitingSubagents
         | SessionState::Completed
         | SessionState::Failed
         | SessionState::Cancelled => ActivityKind::Idle,
@@ -1166,6 +1211,8 @@ mod tests {
             WorldDelta::ApprovalRequested { .. }
             | WorldDelta::ApprovalResolved { .. }
             | WorldDelta::SessionOutputDelta { .. }
+            | WorldDelta::SessionToolStarted { .. }
+            | WorldDelta::SessionToolFinished { .. }
             | WorldDelta::SessionTurnFinished { .. } => {}
         }
     }

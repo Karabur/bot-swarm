@@ -14,6 +14,8 @@ use serde_json::{json, Value};
 
 const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com";
 const DEFAULT_OLLAMA_BASE: &str = "http://localhost:11434";
+/// Default base URL for the xAI (Grok) OpenAI-compatible Chat Completions API.
+pub const DEFAULT_XAI_BASE: &str = "https://api.x.ai";
 
 /// Builds an [`OutgoingHttpRequest`] for OpenAI or Ollama `/v1/chat/completions`.
 pub fn build_request(
@@ -30,6 +32,28 @@ pub fn build_request(
     } else {
         DEFAULT_OPENAI_BASE
     };
+    build_request_with_default_base(
+        model,
+        base_url,
+        default_base,
+        secret_lease,
+        system_preamble,
+        messages,
+        tools,
+    )
+}
+
+/// Builds an [`OutgoingHttpRequest`] for any OpenAI-compatible `/v1/chat/completions` endpoint
+/// (OpenAI, Ollama, xAI Grok) using `default_base` when `base_url` is `None`.
+pub fn build_request_with_default_base(
+    model: &str,
+    base_url: Option<&str>,
+    default_base: &str,
+    secret_lease: Option<&str>,
+    system_preamble: &str,
+    messages: &[ApiTurnMessage],
+    tools: &[McpToolDefinition],
+) -> Result<OutgoingHttpRequest> {
     let base = base_url.unwrap_or(default_base).trim_end_matches('/');
     let url = format!("{base}/v1/chat/completions");
 

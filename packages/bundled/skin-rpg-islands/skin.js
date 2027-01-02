@@ -12,6 +12,7 @@ import {
   ApprovalBadge,
   useDrawer,
   usePrefersReducedMotion,
+  useStoredState,
   useWorld
 } from "skin://sdk/index.js";
 
@@ -384,7 +385,10 @@ function RpgIslands({ mountsByProject }) {
   const world = useWorld();
   const drawer = useDrawer();
   const reducedMotion = usePrefersReducedMotion();
-  const [pickedProjectId, setPickedProjectId] = useState();
+  const [pickedProjectId, setPickedProjectId] = useStoredState(
+    "bs-rpg-project",
+    null
+  );
   const [tooltip, setTooltip] = useState(null);
   const [announcement, setAnnouncement] = useState("");
   const canvasRef = useRef(null);

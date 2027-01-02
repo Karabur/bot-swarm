@@ -215,7 +215,14 @@ side needs no filter buttons.
 
 ## 9. Surfaces, cards and borders
 
-**Fewer frames.** Space makes groups. A frame must mean something.
+**Fewer frames and blocks.** Space makes groups. Keep the number of blocks, boxes and frames in the
+app low: every added frame or background block must be justified by clearly better UX/UI, never
+added as a default.
+
+**Show hover and state on the element itself.** Prefer changing an element's own view, state or
+color (for example, changing text color on hover for an inline reference, or subtly shifting an
+image's own appearance) rather than drawing a frame or gray background block around it. Add a fill
+or frame only when it meaningfully improves clarity or click-target recognition.
 
 | Element | Treatment |
 | --- | --- |

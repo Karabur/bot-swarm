@@ -281,8 +281,36 @@ pub fn collect_monitor_work_areas(win: &WebviewWindow) -> Vec<MonitorWorkArea> {
         .collect()
 }
 
-/// Clamps `"main-skin"` position against active monitors if stranded off-screen.
-pub fn clamp_main_window_if_needed(win: &WebviewWindow) {
+/// Clamps a saved logical `[width, height]` to fit within the monitor containing `pos` (or the
+/// primary monitor), while respecting `[min_width, min_height]`.
+pub fn clamp_window_size_to_monitors(
+    size: [f64; 2],
+    min_size: [f64; 2],
+    monitors: &[MonitorWorkArea],
+    pos: Option<[f64; 2]>,
+) -> [f64; 2] {
+    let min_w = min_size[0].max(0.0);
+    let min_h = min_size[1].max(0.0);
+    let mut w = size[0].max(min_w);
+    let mut h = size[1].max(min_h);
+    if monitors.is_empty() {
+        return [w, h];
+    }
+    let target = pos
+        .and_then(|[x, y]| {
+            monitors
+                .iter()
+                .find(|m| x >= m.x && x < m.x + m.width && y >= m.y && y < m.y + m.height)
+        })
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .unwrap_or(&monitors[0]);
+    w = w.min(target.width.max(min_w));
+    h = h.min(target.height.max(min_h));
+    [w, h]
+}
+
+/// Clamps `win`'s size and position against active monitors if too large or stranded off-screen.
+pub fn clamp_window_if_needed(win: &WebviewWindow, min_size: [f64; 2]) {
     let monitors = collect_monitor_work_areas(win);
     if monitors.is_empty() {
         return;
@@ -293,16 +321,26 @@ pub fn clamp_main_window_if_needed(win: &WebviewWindow) {
         return;
     };
     let scale = if scale > 0.0 { scale } else { 1.0 };
-    let rect = Rect::new(
-        f64::from(pos.x) / scale,
-        f64::from(pos.y) / scale,
+    let cur_pos = [f64::from(pos.x) / scale, f64::from(pos.y) / scale];
+    let cur_size = [
         f64::from(size.width) / scale,
         f64::from(size.height) / scale,
-    );
+    ];
+    let [clamped_w, clamped_h] =
+        clamp_window_size_to_monitors(cur_size, min_size, &monitors, Some(cur_pos));
+    if (clamped_w - cur_size[0]).abs() > 1.0 || (clamped_h - cur_size[1]).abs() > 1.0 {
+        let _ = win.set_size(LogicalSize::new(clamped_w, clamped_h));
+    }
+    let rect = Rect::new(cur_pos[0], cur_pos[1], clamped_w, clamped_h);
     let [clamped_x, clamped_y] = clamp_window_to_monitors(rect, &monitors, MIN_VISIBLE_WINDOW_PX);
     if (clamped_x - rect.x).abs() > 1.0 || (clamped_y - rect.y).abs() > 1.0 {
         let _ = win.set_position(LogicalPosition::new(clamped_x, clamped_y));
     }
+}
+
+/// Clamps `"main-skin"` position and size against active monitors if stranded off-screen.
+pub fn clamp_main_window_if_needed(win: &WebviewWindow) {
+    clamp_window_if_needed(win, [0.0, 0.0]);
 }
 
 /// Effective window decoration, transparency, and click-through behavior (`NFR-S5`).
@@ -418,25 +456,52 @@ pub fn open_or_recreate_main_skin_window(
     hit_test_state: &Arc<RwLock<HitTestState>>,
     saved_pos: Option<[f64; 2]>,
 ) -> Result<()> {
-    // Without an explicit position, use the one saved for this skin (if any).
-    let saved_pos = saved_pos.or_else(|| {
-        let state = app.try_state::<crate::state::DesktopHostState>()?;
-        let skin_id = manifest.map(|m| m.id.clone())?;
-        state.window_position(&skin_id)
+    // `skin://active/` serves the active skin: that is what the window shows after this call.
+    let loading_skin = manifest.map(|m| m.id.clone()).or_else(|| {
+        app.try_state::<crate::state::DesktopHostState>()
+            .map(|state| state.active_skin_id())
     });
+    let previous_skin = loaded_main_skin();
+
+    // Before switching away from another skin in an existing window, capture its live geometry.
+    if let (Some(existing), Some(prev_id), Some(state)) = (
+        app.get_webview_window("main-skin"),
+        previous_skin.as_deref(),
+        app.try_state::<crate::state::DesktopHostState>(),
+    ) {
+        if loading_skin.as_deref() != Some(prev_id) {
+            let prev_geom = state.window_geometry(prev_id);
+            if let Some(geom) =
+                crate::ui_state::capture_window_geometry(&existing, prev_geom.as_ref())
+            {
+                state.set_window_geometry_in_memory(prev_id, geom);
+            }
+        }
+    }
+
+    let saved_geom = loading_skin.as_deref().and_then(|skin_id| {
+        app.try_state::<crate::state::DesktopHostState>()
+            .and_then(|state| state.window_geometry(skin_id))
+    });
+    // Without an explicit position, use the one saved for this skin (if any).
+    let saved_pos = saved_pos.or_else(|| saved_geom.as_ref().and_then(|g| g.position()));
     let win_cfg = manifest
         .and_then(|m| m.window.as_ref())
         .cloned()
         .unwrap_or_default();
     let behavior = resolve_host_window_behavior(&win_cfg);
     let title = resolve_main_window_title(&win_cfg);
-    let width = f64::from(win_cfg.width.unwrap_or(1180));
-    let height = f64::from(win_cfg.height.unwrap_or(780));
-    // `skin://active/` serves the active skin: that is what the window shows after this call.
-    let loading_skin = manifest.map(|m| m.id.clone()).or_else(|| {
-        app.try_state::<crate::state::DesktopHostState>()
-            .map(|state| state.active_skin_id())
-    });
+    let min_w = f64::from(win_cfg.min_width.unwrap_or(0));
+    let min_h = f64::from(win_cfg.min_height.unwrap_or(0));
+    let [width, height] = match saved_geom.as_ref().and_then(|g| g.size()) {
+        Some([w, h]) => [w.max(min_w), h.max(min_h)],
+        None => [
+            f64::from(win_cfg.width.unwrap_or(1180)),
+            f64::from(win_cfg.height.unwrap_or(780)),
+        ],
+    };
+    let restore_maximized =
+        behavior.decorations && saved_geom.as_ref().is_some_and(|g| g.maximized);
     *MAIN_WINDOW_SKIN.lock().unwrap_or_else(|p| p.into_inner()) = loading_skin;
 
     {
@@ -451,6 +516,9 @@ pub fn open_or_recreate_main_skin_window(
     }
 
     if let Some(existing) = app.get_webview_window("main-skin") {
+        if existing.is_maximized().unwrap_or(false) {
+            let _ = existing.unmaximize();
+        }
         let _ = existing.set_title(&title);
         let _ = existing.set_decorations(behavior.decorations);
         #[cfg(target_os = "macos")]
@@ -459,6 +527,9 @@ pub fn open_or_recreate_main_skin_window(
         }
         let _ = existing.set_always_on_top(win_cfg.always_on_top);
         let _ = existing.set_size(LogicalSize::new(width, height));
+        if let Some([x, y]) = saved_pos {
+            let _ = existing.set_position(LogicalPosition::new(x, y));
+        }
         if !behavior.click_through_enabled {
             let _ = existing.set_ignore_cursor_events(false);
         }
@@ -468,7 +539,10 @@ pub fn open_or_recreate_main_skin_window(
         let _ = existing.navigate(target_url);
         let _ = existing.show();
         let _ = existing.set_focus();
-        clamp_main_window_if_needed(&existing);
+        clamp_window_if_needed(&existing, [min_w, min_h]);
+        if restore_maximized {
+            let _ = existing.maximize();
+        }
         return Ok(());
     }
 
@@ -513,7 +587,10 @@ pub fn open_or_recreate_main_skin_window(
     }
 
     let window = builder.build()?;
-    clamp_main_window_if_needed(&window);
+    clamp_window_if_needed(&window, [min_w, min_h]);
+    if restore_maximized {
+        let _ = window.maximize();
+    }
     Ok(())
 }
 
@@ -597,6 +674,26 @@ mod tests {
         assert_eq!(
             clamp_window_to_monitors(stranded, &[primary, external], MIN_VISIBLE_WINDOW_PX),
             [2200.0, 100.0]
+        );
+    }
+
+    #[test]
+    fn saved_window_size_clamps_to_smaller_monitor_while_respecting_minimum() {
+        let laptop = MonitorWorkArea::from_physical(0, 0, 2880, 1800, 2.0, true);
+        // Oversized window saved on a 4K display shrinks to fit the 1440x900 laptop.
+        assert_eq!(
+            clamp_window_size_to_monitors([2400.0, 1400.0], [760.0, 480.0], &[laptop], None),
+            [1440.0, 900.0]
+        );
+        // Too-small saved size grows up to the manifest minimum.
+        assert_eq!(
+            clamp_window_size_to_monitors([300.0, 200.0], [760.0, 480.0], &[laptop], None),
+            [760.0, 480.0]
+        );
+        // Normal size stays unchanged.
+        assert_eq!(
+            clamp_window_size_to_monitors([1200.0, 800.0], [760.0, 480.0], &[laptop], None),
+            [1200.0, 800.0]
         );
     }
 

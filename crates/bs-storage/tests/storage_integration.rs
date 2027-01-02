@@ -400,6 +400,9 @@ async fn crud_round_trips_for_all_repositories() -> Result<()> {
         mentions: vec!["bot_main".to_owned()],
         reply_to_msg_id: None,
         created_at_ms: 4000,
+        source: bs_storage::GROUP_MESSAGE_SOURCE_LOCAL.to_owned(),
+        source_meta: None,
+        attachments: Vec::new(),
     };
     let msg2 = GroupMessageRecord {
         msg_id: "msg_02".to_owned(),
@@ -413,6 +416,9 @@ async fn crud_round_trips_for_all_repositories() -> Result<()> {
         mentions: vec![],
         reply_to_msg_id: Some("msg_01".to_owned()),
         created_at_ms: 4100,
+        source: bs_storage::GROUP_MESSAGE_SOURCE_LOCAL.to_owned(),
+        source_meta: None,
+        attachments: Vec::new(),
     };
 
     assert!(
@@ -1443,6 +1449,9 @@ async fn retention_deletes_old_rows_but_keeps_resume_and_sync_anchors() -> Resul
         mentions: Vec::new(),
         reply_to_msg_id: None,
         created_at_ms: old,
+        source: bs_storage::GROUP_MESSAGE_SOURCE_LOCAL.to_owned(),
+        source_meta: None,
+        attachments: Vec::new(),
     };
     for m in [
         msg("a1", "node_a", 10),
@@ -1616,6 +1625,9 @@ async fn tail_queries_return_the_newest_rows_oldest_first() -> Result<()> {
                 mentions: Vec::new(),
                 reply_to_msg_id: None,
                 created_at_ms: 1,
+                source: bs_storage::GROUP_MESSAGE_SOURCE_LOCAL.to_owned(),
+                source_meta: None,
+                attachments: Vec::new(),
             })
             .await?;
     }

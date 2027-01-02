@@ -9,6 +9,7 @@ import {
   useLoad,
   usePrefersReducedMotion,
   useSkinClient,
+  useStoredState,
   useWorld
 } from "skin://sdk/index.js";
 
@@ -83,7 +84,7 @@ function IronHud() {
     [client]
   );
   const [savedColor, setSavedColor] = useState(null);
-  const [toolbarOpen, setToolbarOpen] = useState(true);
+  const [toolbarOpen, setToolbarOpen] = useStoredState("bs-iron-hud-toolbar", true);
   const eyeLeftRef = useRef(null);
   const eyeRightRef = useRef(null);
   const toolbarRef = useRef(null);

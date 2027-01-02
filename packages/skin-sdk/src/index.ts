@@ -5,6 +5,7 @@ import "./styles/base.css";
 export * from "./types.js";
 export * from "./ipc.js";
 export * from "./world-store.js";
+export { UiStateStore, getUiStateStore, type UiStateSetOptions } from "./ui-state.js";
 export * from "./utils/channels.js";
 export { errorMessage } from "./utils/errors.js";
 export { projectIdFromName } from "./utils/project-id.js";
@@ -19,7 +20,7 @@ export type { DrawerKind, DrawerRequest } from "./drawer/drawer-request.js";
 export { useLoad, type LoadState } from "./hooks/useLoad.js";
 export { useDismiss } from "./hooks/useDismiss.js";
 export { useBotChats, type BotChats } from "./hooks/useBotChats.js";
-export { useStoredState } from "./hooks/useStoredState.js";
+export { useStoredState, type StoredStateOptions } from "./hooks/useStoredState.js";
 export { usePrefersReducedMotion } from "./hooks/usePrefersReducedMotion.js";
 export { Icon, IconNodeSvg, ProviderLogo } from "./ui/Icon.js";
 export {
@@ -31,7 +32,12 @@ export {
 } from "./ui/ProjectIcon.js";
 export { BotFace, EveryoneFace } from "./ui/BotFace.js";
 export { AnchoredPopover } from "./ui/AnchoredPopover.js";
-export { Markdown, type MarkdownProps, type RenderMention } from "./ui/Markdown.js";
+export {
+  Markdown,
+  type MarkdownProps,
+  type RenderImageRef,
+  type RenderMention,
+} from "./ui/Markdown.js";
 export { ResizeHandle } from "./ui/ResizeHandle.js";
 export { StatusDot } from "./ui/StatusDot.js";
 export { ICONS, PROVIDER_LOGOS, type IconName, type IconNode } from "./utils/icons.js";
@@ -88,6 +94,14 @@ export {
   ProjectFilesView,
   type ProjectFilesViewProps,
 } from "./components/files/ProjectFilesView.js";
+export {
+  FilePreview,
+  FilePreviewContent,
+  FilePreviewDialog,
+  type FilePreviewContentProps,
+  type FilePreviewDialogProps,
+  type FilePreviewProps,
+} from "./components/files/FilePreview.js";
 export {
   ProjectFilesPopover,
   type ProjectFilesPopoverProps,

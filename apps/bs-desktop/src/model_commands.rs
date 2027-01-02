@@ -32,10 +32,11 @@ use tauri::{AppHandle, Emitter, EventTarget, State, WebviewWindow};
 pub const EVENT_MODELS_UPDATED: &str = "bs://models-updated";
 
 /// The CLI providers the selector offers, in the order of its row of providers.
-const CLI_KINDS: [CliHarnessKind; 3] = [
+const CLI_KINDS: [CliHarnessKind; 4] = [
     CliHarnessKind::Claude,
     CliHarnessKind::Codex,
     CliHarnessKind::Agy,
+    CliHarnessKind::Grok,
 ];
 
 /// One model of a provider.
@@ -87,6 +88,7 @@ const fn cli_id(kind: CliHarnessKind) -> &'static str {
         CliHarnessKind::Claude => "claude",
         CliHarnessKind::Codex => "codex",
         CliHarnessKind::Agy => "agy",
+        CliHarnessKind::Grok => "grok",
     }
 }
 
@@ -95,6 +97,7 @@ const fn cli_label(kind: CliHarnessKind) -> &'static str {
         CliHarnessKind::Claude => "Claude",
         CliHarnessKind::Codex => "Codex",
         CliHarnessKind::Agy => "Antigravity",
+        CliHarnessKind::Grok => "Grok",
     }
 }
 
@@ -103,12 +106,13 @@ fn api_label(provider: &str) -> String {
         "anthropic" => "Anthropic API".to_owned(),
         "openai" => "OpenAI API".to_owned(),
         "gemini" => "Gemini API".to_owned(),
+        "xai" | "grok" => "xAI API".to_owned(),
         "ollama" => "Ollama".to_owned(),
         other => format!("{other} API"),
     }
 }
 
-/// The agent CLIs found on the search path (`claude`, `codex`, `agy`).
+/// The agent CLIs found on the search path (`claude`, `codex`, `agy`, `grok`).
 pub fn installed_clis() -> Vec<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let search_path = bs_runtime::default_search_path(home.as_deref());
@@ -135,14 +139,12 @@ enum BotProvider {
 impl BotProvider {
     fn of(manifest: &BotManifest) -> Self {
         let harness = manifest.harness.trim();
-        if let Some(rest) = harness.strip_prefix("api:") {
-            if let Some((provider, model)) = rest.split_once('/') {
-                if parse_api_harness_spec(harness).is_ok() {
-                    return Self::Api {
-                        provider: provider.to_owned(),
-                        model: model.to_owned(),
-                    };
-                }
+        if harness.starts_with("api:") {
+            if let Ok(parsed) = parse_api_harness_spec(harness) {
+                return Self::Api {
+                    provider: parsed.provider_name().to_owned(),
+                    model: parsed.model().to_owned(),
+                };
             }
             return Self::Other(harness.to_owned());
         }

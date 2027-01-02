@@ -9,7 +9,9 @@ use bs_proto::{
     ActivityKind, BotId, FlowEdge, FlowKind, NodeId, PolicyAction, PolicyCheckContext, PolicyGate,
     ProjectId, SessionId, SessionKind, SessionState, TriggerProvenance, WorldSession,
 };
-use bs_storage::{GroupMessageRecord, StorageDb};
+use bs_storage::{
+    GroupMessageRecord, StorageDb, GROUP_MESSAGE_SOURCE_LOCAL, GROUP_MESSAGE_SOURCE_TELEGRAM,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -149,6 +151,12 @@ pub struct PostOptions {
     /// The session that posts (a Bot calling `group_chat.post`). Its pending wake turn then
     /// does not post its final answer again.
     pub from_session: Option<SessionId>,
+    /// Origin platform of this message (`"local"` when omitted, `"telegram"` for Telegram).
+    pub source: Option<String>,
+    /// Optional structured origin metadata (e.g. Telegram sender/chat IDs and names).
+    pub source_meta: Option<serde_json::Value>,
+    /// Attached image metadata stored with the group message.
+    pub attachments: Vec<bs_proto::ChatAttachment>,
 }
 
 /// Routing result returned by [`GroupChatRouter::post_message`].
@@ -257,6 +265,7 @@ pub struct GroupChatRouter {
     participants: RwLock<Vec<GroupChatParticipant>>,
     channel_states: Mutex<HashMap<String, ChannelRoutingState>>,
     banner_tx: broadcast::Sender<GroupChatPauseBanner>,
+    message_tx: broadcast::Sender<GroupMessageRecord>,
     wake: RwLock<Option<WakeLink>>,
     pending_wakes: Mutex<HashMap<SessionId, PendingWake>>,
 }
@@ -296,6 +305,7 @@ impl GroupChatRouter {
         max_autonomous_turns: u32,
     ) -> Self {
         let (banner_tx, _) = broadcast::channel(BANNER_CHANNEL_CAPACITY);
+        let (message_tx, _) = broadcast::channel(BANNER_CHANNEL_CAPACITY * 2);
         let clock = Arc::new(NodeClock::new(node_id.clone(), db.clone()));
         Self {
             node_id,
@@ -307,6 +317,7 @@ impl GroupChatRouter {
             participants: RwLock::new(Vec::new()),
             channel_states: Mutex::new(HashMap::new()),
             banner_tx,
+            message_tx,
             wake: RwLock::new(None),
             pending_wakes: Mutex::new(HashMap::new()),
         }
@@ -408,6 +419,12 @@ impl GroupChatRouter {
     /// Subscribes to pause-banner events emitted when `max_autonomous_turns` is reached.
     pub fn subscribe_pause_banners(&self) -> broadcast::Receiver<GroupChatPauseBanner> {
         self.banner_tx.subscribe()
+    }
+
+    /// Subscribes to every stored group chat message (local posts, bot replies, and external
+    /// adapters). External adapters such as Telegram mirror outbound messages from this feed.
+    pub fn subscribe_messages(&self) -> broadcast::Receiver<GroupMessageRecord> {
+        self.message_tx.subscribe()
     }
 
     /// Loads the stored anti-loop state of `channel_id` into memory, once per channel, so a
@@ -601,6 +618,13 @@ impl GroupChatRouter {
 
         // Stamp and store under the clock lock, so this node's messages reach the log in HLC
         // order and a peer that pulls in between never sees a later stamp before an earlier one.
+        let source = options
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(GROUP_MESSAGE_SOURCE_LOCAL)
+            .to_owned();
         let record = {
             let mut clock = self.clock.lock().await?;
             let record = GroupMessageRecord {
@@ -615,6 +639,9 @@ impl GroupChatRouter {
                 mentions: mentions.clone(),
                 reply_to_msg_id: post.reply_to_msg_id.clone(),
                 created_at_ms: now_ms,
+                source,
+                source_meta: options.source_meta,
+                attachments: options.attachments,
             };
             self.db
                 .group_chat()
@@ -623,6 +650,8 @@ impl GroupChatRouter {
             clock.persist().await?;
             record
         };
+
+        let _ = self.message_tx.send(record.clone());
 
         self.world_hub.emit_flow(FlowEdge {
             id: format!("flow_{}", Ulid::new().to_string().to_lowercase()),
@@ -789,6 +818,7 @@ impl GroupChatRouter {
 
         let mut message = record.clone();
         message.project_id = project_id;
+        let _ = self.message_tx.send(message.clone());
         let woken_sessions = self.wake_bots(&message, &woken_bots).await;
 
         Ok(GroupChatRouteOutcome {
@@ -1261,9 +1291,20 @@ pub fn wake_prompt(
         "Recent messages (oldest first):".to_owned(),
     ];
     for msg in recent.into_iter().skip(skip) {
+        let source_tag = if msg.source == GROUP_MESSAGE_SOURCE_TELEGRAM {
+            let name = msg
+                .source_meta
+                .as_ref()
+                .and_then(|m| m.get("display_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&msg.sender_id);
+            format!(" [via Telegram, from {name}]")
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "- [{}] {} `{}`: {}",
-            msg.msg_id, msg.sender_kind, msg.sender_id, msg.body
+            "- [{}] {} `{}`{}: {}",
+            msg.msg_id, msg.sender_kind, msg.sender_id, source_tag, msg.body
         ));
     }
     lines.push(String::new());
@@ -2157,6 +2198,9 @@ mod tests {
                 mentions: Vec::new(),
                 reply_to_msg_id: None,
                 created_at_ms: 1_000 + i64::from(i),
+                source: GROUP_MESSAGE_SOURCE_LOCAL.to_owned(),
+                source_meta: None,
+                attachments: Vec::new(),
             })
             .collect();
         let trigger = &msgs[25];

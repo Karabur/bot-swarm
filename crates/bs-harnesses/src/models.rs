@@ -172,6 +172,14 @@ const AGY_MODELS: &[CliModel] = &[
     suffix_model("gemini-4-hydrogen", "Gemini 4 Hydrogen", LOW_TO_XHIGH),
     plain_model("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
     plain_model("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+    plain_model("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
+    suffix_model("claude-opus-5-5", "Claude Opus 5.5", LOW_TO_HIGH),
+    suffix_model("claude-sonnet-5-5", "Claude Sonnet 5.5", LOW_TO_HIGH),
+];
+
+const GROK_MODELS: &[CliModel] = &[
+    flag_model("grok-4.6", "Grok 4.6"),
+    flag_model("grok-4.5", "Grok 4.5"),
 ];
 
 /// The models the selector lists for a CLI harness, best first.
@@ -180,6 +188,7 @@ pub const fn cli_models(kind: CliHarnessKind) -> &'static [CliModel] {
         CliHarnessKind::Claude => CLAUDE_MODELS,
         CliHarnessKind::Codex => CODEX_MODELS,
         CliHarnessKind::Agy => AGY_MODELS,
+        CliHarnessKind::Grok => GROK_MODELS,
     }
 }
 
@@ -319,10 +328,11 @@ pub fn cli_model_args(
 mod tests {
     use super::*;
 
-    const KINDS: [CliHarnessKind; 3] = [
+    const KINDS: [CliHarnessKind; 4] = [
         CliHarnessKind::Claude,
         CliHarnessKind::Codex,
         CliHarnessKind::Agy,
+        CliHarnessKind::Grok,
     ];
 
     #[test]
@@ -485,7 +495,7 @@ mod tests {
 
     #[test]
     fn every_cli_gets_the_model_and_the_level_in_its_own_form() {
-        use crate::cli_runner::{agy, claude, codex};
+        use crate::cli_runner::{agy, claude, codex, grok};
         let path = std::path::Path::new("/tmp/m.json");
 
         let args = claude::build_claude_args(&request(Some("claude-fable-5-2"), Some(High)), path);
@@ -504,11 +514,16 @@ mod tests {
         let args = agy::build_agy_args(&request(Some("gemini-4-neon"), Some(High)), path);
         assert!(has_pair(&args, "--model", "gemini-4-neon-high"));
         assert!(!args.iter().any(|a| a == "--effort"));
+
+        let args = grok::build_grok_args(&request(Some("grok-4.6"), Some(High)), path);
+        assert!(has_pair(&args, "--model", "grok-4.6"));
+        assert!(has_pair(&args, "--reasoning-effort", "high"));
+        assert_eq!(args.last().map(String::as_str), Some("hello"));
     }
 
     #[test]
     fn a_bot_without_settings_runs_the_concrete_defaults() {
-        use crate::cli_runner::{agy, claude, codex};
+        use crate::cli_runner::{agy, claude, codex, grok};
         let path = std::path::Path::new("/tmp/m.json");
         let req = request(None, None);
 
@@ -527,6 +542,10 @@ mod tests {
         let agy_args = agy::build_agy_args(&req, path);
         assert!(has_pair(&agy_args, "--model", "gemini-4-neon-medium"));
         assert!(!agy_args.iter().any(|a| a == "--effort"));
+
+        let grok_args = grok::build_grok_args(&req, path);
+        assert!(has_pair(&grok_args, "--model", "grok-4.6"));
+        assert!(has_pair(&grok_args, "--reasoning-effort", "medium"));
     }
 
     #[test]

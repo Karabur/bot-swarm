@@ -2,13 +2,18 @@ import { useEffect, useState, type ReactNode } from "react";
 import type { SkinSdkClient } from "../../ipc.js";
 import { useSkinClient } from "../../sdk-context.js";
 import type { ChatAttachment, SessionId } from "../../types.js";
+import { ImageOverlay } from "../../ui/ImageOverlay.js";
 import { formatSize } from "./attachments.js";
 
 /** Stored images already read, as `data:` URLs, newest last (a small cache per window). */
 const loaded = new Map<string, Promise<string>>();
 const MAX_CACHED = 24;
 
-function loadImage(client: SkinSdkClient, sessionId: SessionId, id: string): Promise<string> {
+export function loadAttachmentImage(
+  client: SkinSdkClient,
+  sessionId: SessionId,
+  id: string,
+): Promise<string> {
   const key = `${sessionId}:${id}`;
   const cached = loaded.get(key);
   if (cached) return cached;
@@ -25,9 +30,9 @@ function loadImage(client: SkinSdkClient, sessionId: SessionId, id: string): Pro
   return request;
 }
 
-function describe(attachment: ChatAttachment): string {
+export function describeAttachment(attachment: ChatAttachment): string {
   const name = attachment.name ? `${attachment.name}, ` : "";
-  return `[${attachment.label}] ${name}${formatSize(attachment.size)}`;
+  return `${attachment.label} · ${name}${formatSize(attachment.size)}`;
 }
 
 function Thumbnail({
@@ -51,7 +56,7 @@ function Thumbnail({
     }
     if (!id || !sessionId) return;
     let live = true;
-    loadImage(client, sessionId, id).then(
+    loadAttachmentImage(client, sessionId, id).then(
       (url) => live && setSrc(url),
       () => live && setFailed(true),
     );
@@ -60,7 +65,7 @@ function Thumbnail({
     };
   }, [client, sessionId, id, attachment.preview_url]);
 
-  const label = describe(attachment);
+  const label = describeAttachment(attachment);
   return (
     <button
       type="button"
@@ -72,9 +77,9 @@ function Thumbnail({
       onClick={() => src && onOpen(src, attachment)}
     >
       {src ? (
-        <img src={src} alt={`[${attachment.label}]`} />
+        <img src={src} alt={attachment.label} />
       ) : (
-        <span className="bs-msg-attachment-placeholder">[{attachment.label}]</span>
+        <span className="bs-msg-attachment-placeholder">{attachment.label}</span>
       )}
     </button>
   );
@@ -84,20 +89,21 @@ function Thumbnail({
 export function MessageAttachments({
   attachments,
   sessionId,
+  onOpen,
 }: {
   attachments: ChatAttachment[];
   sessionId?: SessionId;
+  onOpen?: (src: string, attachment: ChatAttachment) => void;
 }): ReactNode {
   const [open, setOpen] = useState<{ src: string; attachment: ChatAttachment } | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (ev: KeyboardEvent): void => {
-      if (ev.key === "Escape") setOpen(null);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open]);
+  function handleOpen(src: string, attachment: ChatAttachment): void {
+    if (onOpen) {
+      onOpen(src, attachment);
+      return;
+    }
+    setOpen({ src, attachment });
+  }
 
   return (
     <>
@@ -107,22 +113,17 @@ export function MessageAttachments({
             key={attachment.id ?? `${attachment.label}:${index}`}
             attachment={attachment}
             sessionId={sessionId}
-            onOpen={(src, opened) => setOpen({ src, attachment: opened })}
+            onOpen={handleOpen}
           />
         ))}
       </div>
       {open && (
-        <div
-          className="bs-image-overlay"
-          role="dialog"
-          aria-modal="true"
-          aria-label={describe(open.attachment)}
-          data-testid="image-overlay"
-          onClick={() => setOpen(null)}
-        >
-          <img src={open.src} alt={`[${open.attachment.label}]`} />
-          <span className="bs-image-overlay-caption">{describe(open.attachment)}</span>
-        </div>
+        <ImageOverlay
+          src={open.src}
+          alt={open.attachment.label}
+          caption={describeAttachment(open.attachment)}
+          onClose={() => setOpen(null)}
+        />
       )}
     </>
   );

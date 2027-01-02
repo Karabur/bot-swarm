@@ -11,6 +11,7 @@ pub mod projects;
 pub mod recent_files;
 pub mod sandbox_policy;
 pub mod sessions;
+pub mod telegram;
 pub mod token_usage;
 pub mod triggers;
 pub mod vault_secrets;
@@ -33,7 +34,14 @@ pub use browser::{
 };
 pub use group_chat::{
     GroupChatRepo, GroupMessageHoldRecord, GroupMessageRecord, PeerSyncCursorRecord,
-    HOLD_REASON_CLOCK_SKEW, HOLD_REASON_INVALID_PROJECT, HOLD_REASON_UNVERIFIED_ORIGIN,
+    GROUP_MESSAGE_SOURCE_LOCAL, GROUP_MESSAGE_SOURCE_TELEGRAM, HOLD_REASON_CLOCK_SKEW,
+    HOLD_REASON_INVALID_PROJECT, HOLD_REASON_UNVERIFIED_ORIGIN,
+};
+pub use telegram::{
+    TelegramBotAccountRecord, TelegramKnownChatRecord, TelegramMessageLinkRecord,
+    TelegramProjectChatRecord, TelegramRepo, TelegramSeenUserRecord, TelegramSetupTokenRecord,
+    TelegramUserRecord, TelegramUserWithAccess, TELEGRAM_MSG_INBOUND, TELEGRAM_MSG_OUTBOUND,
+    TELEGRAM_TOKEN_LINK_PROJECT_GROUP, TELEGRAM_TOKEN_PAIR_USER,
 };
 pub use mcp_servers::{
     is_reserved_swarm_mcp_name, new_mcp_request_id, new_mcp_server_id, validate_mcp_auth_kind,

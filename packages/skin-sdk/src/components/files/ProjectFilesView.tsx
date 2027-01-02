@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { useStoredState } from "../../hooks/useStoredState.js";
 import { useSkinClient, useWorld } from "../../sdk-context.js";
 import type {
   ProjectFileContentView,
@@ -19,15 +20,13 @@ import type {
   SelectedProjectFile,
 } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
-import { Markdown } from "../../ui/Markdown.js";
 import { ProjectIcon, ProjectMark } from "../../ui/ProjectIcon.js";
 import { errorMessage } from "../../utils/errors.js";
+import { FilePreviewContent } from "./FilePreview.js";
 import {
   PROJECT_NOTES_MOUNT_ID,
   entryIcon,
-  formatFileSize,
   formatRecentTime,
-  languageLabel,
   mountIcon,
   mountKindLabel,
   normalizeNewNotePath,
@@ -71,21 +70,46 @@ export function ProjectFilesView(props: ProjectFilesViewProps): ReactNode {
   return <ProjectFilesInner key={props.projectId} {...props} />;
 }
 
+interface FilesPrefs {
+  navOpen: boolean;
+  recentScope: "project" | "all";
+  recentOpen: boolean;
+  wrapLines: boolean;
+}
+const DEFAULT_FILES_PREFS: FilesPrefs = {
+  navOpen: true,
+  recentScope: "project",
+  recentOpen: true,
+  wrapLines: false,
+};
+
 function ProjectFilesInner(props: ProjectFilesViewProps): ReactNode {
   const { projectId, selectedFile, initialMountId } = props;
   const client = useSkinClient();
   const world = useWorld();
   const project = world.getProjects().find((p) => p.id === projectId);
 
-  const [navOpen, setNavOpen] = useState(true);
+  const [prefs, setPrefs] = useStoredState<FilesPrefs>("bs-files-prefs", DEFAULT_FILES_PREFS);
+  const navOpen = prefs.navOpen ?? true;
+  const recentScope = prefs.recentScope === "all" ? "all" : "project";
+  const recentOpen = prefs.recentOpen ?? true;
+  const wrapLines = prefs.wrapLines ?? false;
+  const setNavOpen = (next: boolean): void => setPrefs((p) => ({ ...p, navOpen: next }));
+  const setRecentScope = (next: "project" | "all"): void =>
+    setPrefs((p) => ({ ...p, recentScope: next }));
+  const setRecentOpen = (next: boolean): void => setPrefs((p) => ({ ...p, recentOpen: next }));
+  const setWrapLines = (next: boolean | ((prev: boolean) => boolean)): void =>
+    setPrefs((p) => ({
+      ...p,
+      wrapLines: typeof next === "function" ? next(p.wrapLines ?? false) : next,
+    }));
+
   const [mounts, setMounts] = useState<ProjectFileMount[]>([]);
   const [notices, setNotices] = useState<string[]>([]);
   const [pendingTrust, setPendingTrust] = useState(false);
   const [mountsLoading, setMountsLoading] = useState(true);
   const [mountsError, setMountsError] = useState<string | null>(null);
 
-  const [recentScope, setRecentScope] = useState<"project" | "all">("project");
-  const [recentOpen, setRecentOpen] = useState(true);
   const [recent, setRecent] = useState<RecentFileView[]>([]);
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -107,7 +131,6 @@ function ProjectFilesInner(props: ProjectFilesViewProps): ReactNode {
   const [readNonce, setReadNonce] = useState(0);
 
   const [mdMode, setMdMode] = useState<"preview" | "source">("preview");
-  const [wrapLines, setWrapLines] = useState(false);
   const [copied, setCopied] = useState(false);
 
   // Inline creation / editing for writable Shared Notes (`project_context`).
@@ -1053,110 +1076,24 @@ function ProjectFilesInner(props: ProjectFilesViewProps): ReactNode {
           )}
 
           {!fileLoading && !fileError && fileView && !editing && (
-            <>
-              {fileView.truncated && (
-                <div className="bs-files-truncation" role="status">
-                  Showing the first 2 MB of this file ({formatFileSize(fileView.size_bytes)} total).
-                </div>
-              )}
-
-              {fileView.content_kind === "markdown" && mdMode === "preview" && (
-                <article className="bs-files-prose" data-testid="files-markdown-preview">
-                  <Markdown
-                    text={fileView.content}
-                    onOpenLink={handleRelativeLink}
-                    projectId={projectId}
-                  />
-                </article>
-              )}
-
-              {(fileView.content_kind === "text" ||
-                (fileView.content_kind === "markdown" && mdMode === "source")) && (
-                <CodeViewer
-                  file={fileView}
-                  wrapLines={wrapLines}
-                  onToggleWrap={() => setWrapLines((w) => !w)}
-                />
-              )}
-
-              {fileView.content_kind === "image" && fileView.data_url && (
-                <div className="bs-files-image-stage" data-testid="files-image-preview">
-                  <img
-                    className="bs-files-image"
-                    src={fileView.data_url}
-                    alt={fileView.name}
-                  />
-                  <div className="bs-files-meta-strip">
-                    <span>{fileView.name}</span>
-                    <span>{fileView.mime_type}</span>
-                    {fileView.size_bytes != null && (
-                      <span>{formatFileSize(fileView.size_bytes)}</span>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {fileView.content_kind === "binary" && (
-                <div className="bs-files-binary-stage" data-testid="files-binary-preview">
-                  <Icon name={entryIcon(fileView.name, false, fileView.mime_type)} className="bs-icon bs-files-binary-icon" />
-                  <h3 className="bs-files-binary-name">{fileView.name}</h3>
-                  <p className="bs-muted">
-                    Binary file ({fileView.mime_type}
-                    {fileView.size_bytes != null ? ` · ${formatFileSize(fileView.size_bytes)}` : ""}
-                    ) cannot be displayed as text.
-                  </p>
-                  <code className="bs-files-binary-path">{fileView.insert_path}</code>
-                </div>
-              )}
-            </>
+            <FilePreviewContent
+              projectId={projectId}
+              file={fileView}
+              mdMode={mdMode}
+              wrapLines={wrapLines}
+              onToggleWrap={() => setWrapLines((w) => !w)}
+              onOpenRelativeLink={handleRelativeLink}
+              onOpenFile={(resolved) =>
+                selectFile({
+                  mount_id: resolved.mount_id,
+                  uri: resolved.uri,
+                  name: resolved.name,
+                })
+              }
+            />
           )}
         </div>
       </section>
-    </div>
-  );
-}
-
-function CodeViewer(props: {
-  file: ProjectFileContentView;
-  wrapLines: boolean;
-  onToggleWrap: () => void;
-}): ReactNode {
-  const { file, wrapLines } = props;
-  const lines = useMemo(() => file.content.split(/\r?\n/), [file.content]);
-  return (
-    <div className="bs-files-code-wrap" data-testid="files-code-viewer">
-      <div className="bs-files-code-bar">
-        <span className="bs-files-meta-strip">
-          <span>{languageLabel(file.name, file.mime_type)}</span>
-          <span>
-            {lines.length} {lines.length === 1 ? "line" : "lines"}
-          </span>
-          {file.size_bytes != null && <span>{formatFileSize(file.size_bytes)}</span>}
-        </span>
-        <button
-          type="button"
-          className="bs-files-mode-btn"
-          data-action="toggle-wrap"
-          aria-pressed={wrapLines}
-          onClick={props.onToggleWrap}
-        >
-          Wrap
-        </button>
-      </div>
-      <div className="bs-files-code-scroll" data-wrap={wrapLines}>
-        <table className="bs-files-code-table">
-          <tbody>
-            {lines.map((line, index) => (
-              <tr key={index} className="bs-files-code-row">
-                <td className="bs-files-code-ln" aria-hidden="true">
-                  {index + 1}
-                </td>
-                <td className="bs-files-code-text">{line || "\n"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
     </div>
   );
 }

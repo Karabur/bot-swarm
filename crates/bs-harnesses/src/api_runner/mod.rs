@@ -14,8 +14,8 @@ use crate::api_runner::builtin_tools::{
 };
 use crate::error::{HarnessError, Result};
 use crate::runner::{
-    activity_kind_for_tool, AgentRunner, BoxFuture, CancellationToken, ChatRole, HarnessEvent,
-    TurnOutcome, TurnRequest,
+    activity_kind_for_tool, format_tool_call_detail, format_tool_call_output, summarize_tool_call,
+    AgentRunner, BoxFuture, CancellationToken, ChatRole, HarnessEvent, TurnOutcome, TurnRequest,
 };
 use crate::subagents::SubagentManager;
 use bs_mcp::{
@@ -37,10 +37,12 @@ pub enum ApiProviderKind {
     Anthropic { model: String },
     OpenAi { model: String },
     Gemini { model: String },
+    Xai { model: String },
     Ollama { model: String },
 }
 
-/// Parses `"api:anthropic/<model>"`, `"api:openai/<model>"`, `"api:gemini/<model>"`, or `"api:ollama/<model>"`.
+/// Parses `"api:anthropic/<model>"`, `"api:openai/<model>"`, `"api:gemini/<model>"`,
+/// `"api:xai/<model>"` (or `"api:grok/<model>"`), or `"api:ollama/<model>"`.
 pub fn parse_api_harness_spec(spec: &str) -> Result<ApiProviderKind> {
     let rest = spec.strip_prefix("api:").ok_or_else(|| {
         HarnessError::InvalidHarnessSpec(format!(
@@ -65,6 +67,9 @@ pub fn parse_api_harness_spec(spec: &str) -> Result<ApiProviderKind> {
             model: model.to_owned(),
         }),
         "gemini" => Ok(ApiProviderKind::Gemini {
+            model: model.to_owned(),
+        }),
+        "xai" | "grok" => Ok(ApiProviderKind::Xai {
             model: model.to_owned(),
         }),
         "ollama" => Ok(ApiProviderKind::Ollama {
@@ -176,7 +181,19 @@ impl ApiProviderKind {
             Self::Anthropic { model }
             | Self::OpenAi { model }
             | Self::Gemini { model }
+            | Self::Xai { model }
             | Self::Ollama { model } => model,
+        }
+    }
+
+    /// Canonical API provider identifier (`anthropic`, `openai`, `gemini`, `xai`, `ollama`).
+    pub const fn provider_name(&self) -> &'static str {
+        match self {
+            Self::Anthropic { .. } => "anthropic",
+            Self::OpenAi { .. } => "openai",
+            Self::Gemini { .. } => "gemini",
+            Self::Xai { .. } => "xai",
+            Self::Ollama { .. } => "ollama",
         }
     }
 }
@@ -423,6 +440,17 @@ impl AgentRunner for ApiAgentRunner {
                         &messages,
                         &tools,
                     )?,
+                    ApiProviderKind::Xai { model } => {
+                        openai_compat::build_request_with_default_base(
+                            model,
+                            req.api_base_url.as_deref(),
+                            openai_compat::DEFAULT_XAI_BASE,
+                            req.api_secret_lease.as_deref(),
+                            &req.system_preamble,
+                            &messages,
+                            &tools,
+                        )?
+                    }
                 };
 
                 let resp = tokio::select! {
@@ -487,13 +515,16 @@ impl AgentRunner for ApiAgentRunner {
                     }
 
                     let activity_kind = activity_kind_for_tool(&call.name, Some(&call.arguments));
-                    let summary = format_tool_summary(&call.name, &call.arguments);
+                    let summary = summarize_tool_call(&call.name, Some(&call.arguments));
+                    let detail = format_tool_call_detail(Some(&call.arguments))
+                        .map(|d| self.scrubber.scrub_str(&d));
                     let _ = events_tx
                         .send(HarnessEvent::ToolStarted {
                             call_id: call.id.clone(),
                             tool_name: call.name.clone(),
                             activity_kind,
                             summary,
+                            detail,
                         })
                         .await;
 
@@ -516,11 +547,13 @@ impl AgentRunner for ApiAgentRunner {
                         Err(err) => (self.scrubber.scrub_str(&err.to_string()), true),
                     };
 
+                    let output = format_tool_call_output(&content);
                     let _ = events_tx
                         .send(HarnessEvent::ToolFinished {
                             call_id: call.id.clone(),
                             tool_name: call.name.clone(),
                             is_error,
+                            output,
                         })
                         .await;
 
@@ -537,19 +570,6 @@ impl AgentRunner for ApiAgentRunner {
                 "exceeded max_tool_turns ({max_turns}) without final assistant response"
             )))
         })
-    }
-}
-
-fn format_tool_summary(name: &str, args: &Value) -> String {
-    let detail = args
-        .get("path")
-        .or_else(|| args.get("program"))
-        .or_else(|| args.get("pattern"))
-        .or_else(|| args.get("channel_id"))
-        .and_then(|v| v.as_str());
-    match detail {
-        Some(d) => format!("{name}({d})"),
-        None => name.to_owned(),
     }
 }
 

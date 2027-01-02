@@ -511,6 +511,19 @@
         "sender_kind": "bot",
         "sender_name": "Main",
         "task_callback": null
+      },
+      {
+        "attachments": [],
+        "body": "From Telegram",
+        "created_at_ms": 1,
+        "mentions": [],
+        "msg_id": "ev_user",
+        "sender_id": "telegram:42001",
+        "sender_kind": "user",
+        "sender_name": "Alice (@alice)",
+        "source": "telegram",
+        "source_label": "Telegram",
+        "task_callback": null
       }
     ],
     "group_chat_post": {
@@ -742,6 +755,17 @@
         "name": "architecture.md",
         "opened_at_ms": 1700000000000,
         "project_id": "proj_contract",
+        "uri": "local://local_dir/docs/architecture.md"
+      }
+    ],
+    "project_files_resolve": [
+      {
+        "display_path": "docs/architecture.md",
+        "insert_path": "/tmp/repo/docs/architecture.md",
+        "line": 12,
+        "mount_id": "local_dir",
+        "name": "architecture.md",
+        "query": "docs/architecture.md:12",
         "uri": "local://local_dir/docs/architecture.md"
       }
     ],

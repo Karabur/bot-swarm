@@ -2,10 +2,12 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -13,8 +15,16 @@ import type { ChatCommandSpec } from "../../ipc.js";
 import { useWorld } from "../../sdk-context.js";
 import type { ProjectId, WorldBot } from "../../types.js";
 import { Icon } from "../../ui/Icon.js";
+import { ImageOverlay } from "../../ui/ImageOverlay.js";
 import { BrowserMinimizedDock } from "../browser/BrowserLiveOverlay.js";
-import { imageFilesOf, insertAtSelection, type DraftImage } from "./attachments.js";
+import {
+  describeDraftImage,
+  imageFilesOf,
+  insertAtSelection,
+  readAsDataUrl,
+  tokenizeImageRefs,
+  type DraftImage,
+} from "./attachments.js";
 import "./Composer.css";
 import type { ChatDelivery, ChatMode } from "./conversation.js";
 import { completedDraft, rankCommands, slashQuery } from "./slash-commands.js";
@@ -26,7 +36,7 @@ export interface ComposerProps {
   recipient: string;
   draft: string;
   onDraftChange: (draft: string) => void;
-  inputRef: RefObject<HTMLTextAreaElement | null>;
+  inputRef: RefObject<HTMLDivElement | null>;
   steerable: boolean;
   delivery: ChatDelivery;
   onDeliveryChange: (delivery: ChatDelivery) => void;
@@ -63,6 +73,7 @@ export interface ComposerProps {
 }
 
 const MENTION_AT_END = /(^|\s)@([a-zA-Z0-9_-]*)$/;
+const ZWSP = "\u200B";
 
 const DELIVERY_CHOICES: Array<{ value: ChatDelivery; label: string; title: string }> = [
   { value: "queue", label: "Queue message", title: "Sends the message after the current reply" },
@@ -93,9 +104,211 @@ function insertMention(draft: string, bot: WorldBot): string {
   return `${draft}${separator}${mention}`;
 }
 
+function stripZwsp(value: string): string {
+  return value.includes(ZWSP) ? value.replaceAll(ZWSP, "") : value;
+}
+
+function countCleanChars(data: string, upTo: number): number {
+  let count = 0;
+  const limit = Math.min(upTo, data.length);
+  for (let i = 0; i < limit; i += 1) {
+    if (data[i] !== ZWSP) count += 1;
+  }
+  return count;
+}
+
+function rawIndexForCleanOffset(data: string, cleanOffset: number): number {
+  if (cleanOffset <= 0) {
+    let i = 0;
+    while (i < data.length && data[i] === ZWSP) i += 1;
+    return i;
+  }
+  let seen = 0;
+  for (let i = 0; i < data.length; i += 1) {
+    if (data[i] !== ZWSP) {
+      seen += 1;
+      if (seen === cleanOffset) return i + 1;
+    }
+  }
+  return data.length;
+}
+
+function isBlockTag(tagName: string): boolean {
+  return tagName === "DIV" || tagName === "P" || tagName === "LI";
+}
+
+interface EditorState {
+  text: string;
+  start: number;
+  end: number;
+  hasSelection: boolean;
+  chipSig: string;
+}
+
+/**
+ * Serializes the contenteditable composer DOM back to the canonical draft string (with `[image N]`
+ * tokens) and maps the active DOM selection into character offsets of that string.
+ */
+function readEditorState(root: HTMLElement): EditorState {
+  const sel = typeof window !== "undefined" ? window.getSelection() : null;
+  const anchorNode = sel && sel.rangeCount > 0 && sel.anchorNode && root.contains(sel.anchorNode)
+    ? sel.anchorNode
+    : null;
+  const focusNode = sel && sel.rangeCount > 0 && sel.focusNode && root.contains(sel.focusNode)
+    ? sel.focusNode
+    : null;
+  const anchorRaw = sel?.anchorOffset ?? 0;
+  const focusRaw = sel?.focusOffset ?? 0;
+
+  let text = "";
+  const chips: string[] = [];
+  let anchorOffset: number | null = null;
+  let focusOffset: number | null = null;
+
+  function walk(node: Node): void {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const data = node.textContent ?? "";
+      if (node === anchorNode) anchorOffset = text.length + countCleanChars(data, anchorRaw);
+      if (node === focusNode) focusOffset = text.length + countCleanChars(data, focusRaw);
+      text += stripZwsp(data);
+      return;
+    }
+    if (!(node instanceof HTMLElement)) return;
+
+    const imageRef = node.dataset.imageRef;
+    if (imageRef) {
+      const raw = `[${imageRef}]`;
+      chips.push(imageRef);
+      if (anchorNode && node.contains(anchorNode)) anchorOffset = text.length + raw.length;
+      if (focusNode && node.contains(focusNode)) focusOffset = text.length + raw.length;
+      text += raw;
+      return;
+    }
+
+    if (node.tagName === "BR") {
+      const isTrailingSentinel =
+        node === root.lastChild && (text.length === 0 || text.endsWith("\n"));
+      if (!isTrailingSentinel) text += "\n";
+      return;
+    }
+
+    if (node !== root && isBlockTag(node.tagName) && text.length > 0 && !text.endsWith("\n")) {
+      text += "\n";
+    }
+
+    const children = node.childNodes;
+    for (let i = 0; i < children.length; i += 1) {
+      if (node === anchorNode && anchorRaw === i) anchorOffset = text.length;
+      if (node === focusNode && focusRaw === i) focusOffset = text.length;
+      const child = children[i];
+      if (child) walk(child);
+    }
+    if (node === anchorNode && anchorRaw === children.length) anchorOffset = text.length;
+    if (node === focusNode && focusRaw === children.length) focusOffset = text.length;
+  }
+
+  walk(root);
+
+  const anchor: number | null = anchorOffset;
+  const focus: number | null = focusOffset;
+  const hasSelection = anchor !== null && focus !== null;
+  const start = hasSelection ? Math.min(anchor, focus) : text.length;
+  const end = hasSelection ? Math.max(anchor, focus) : text.length;
+  return { text, start, end, hasSelection, chipSig: chips.join("\0") };
+}
+
+/** Rebuilds the contenteditable composer DOM with inline non-editable image reference chips. */
+function renderEditorDom(
+  root: HTMLElement,
+  draft: string,
+  attachedLabels: ReadonlySet<string>,
+): void {
+  const tokens = tokenizeImageRefs(draft, attachedLabels);
+  const fragment = document.createDocumentFragment();
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token) continue;
+    if (token.kind === "text") {
+      fragment.appendChild(document.createTextNode(token.text));
+      continue;
+    }
+    const chip = document.createElement("span");
+    chip.className = "bs-image-ref";
+    chip.contentEditable = "false";
+    chip.dataset.imageRef = token.label;
+    chip.setAttribute("role", "button");
+    chip.title = `Preview ${token.label}`;
+    chip.textContent = token.label;
+    fragment.appendChild(chip);
+
+    // Keep an editable text node after a trailing chip or between adjacent chips so WebKit
+    // always lets the user place the caret and type immediately after the chip.
+    const next = tokens[i + 1];
+    if (!next || next.kind === "image") {
+      fragment.appendChild(document.createTextNode(ZWSP));
+    }
+  }
+
+  if (draft.endsWith("\n")) {
+    fragment.appendChild(document.createElement("br"));
+  }
+
+  root.replaceChildren(fragment);
+}
+
+function resolveDomPoint(root: HTMLElement, target: number): { node: Node; offset: number } {
+  let pos = 0;
+  const children = Array.from(root.childNodes);
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (!child) continue;
+    if (child.nodeType === Node.TEXT_NODE) {
+      const data = child.textContent ?? "";
+      const cleanLen = stripZwsp(data).length;
+      if (cleanLen === 0 && data === ZWSP) {
+        if (target <= pos) return { node: child, offset: 1 };
+        continue;
+      }
+      if (target <= pos + cleanLen) {
+        return { node: child, offset: rawIndexForCleanOffset(data, target - pos) };
+      }
+      pos += cleanLen;
+    } else if (child instanceof HTMLElement && child.dataset.imageRef) {
+      const rawLen = child.dataset.imageRef.length + 2;
+      if (target <= pos) return { node: root, offset: i };
+      if (target <= pos + rawLen) {
+        const next = children[i + 1];
+        if (next && next.nodeType === Node.TEXT_NODE) {
+          const nextData = next.textContent ?? "";
+          return { node: next, offset: nextData.startsWith(ZWSP) ? 1 : 0 };
+        }
+        return { node: root, offset: i + 1 };
+      }
+      pos += rawLen;
+    } else if (child instanceof HTMLElement && child.tagName === "BR") {
+      if (target <= pos) return { node: root, offset: i };
+      pos += 1;
+    }
+  }
+  return { node: root, offset: children.length };
+}
+
+function restoreEditorSelection(root: HTMLElement, start: number, end: number): void {
+  const sel = typeof window !== "undefined" ? window.getSelection() : null;
+  if (!sel) return;
+  const from = resolveDomPoint(root, start);
+  const to = end === start ? from : resolveDomPoint(root, end);
+  const range = document.createRange();
+  range.setStart(from.node, from.offset);
+  range.setEnd(to.node, to.offset);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
 /**
  * The message box at the bottom of the chat pane, with `@bot` autocomplete, the `/` command
- * popup and its buttons.
+ * popup, pasted image thumbnails, and inline clickable image references.
  */
 export function Composer(props: ComposerProps): ReactNode {
   const { mode, recipient, draft, inputRef, steerable, delivery } = props;
@@ -103,13 +316,68 @@ export function Composer(props: ComposerProps): ReactNode {
   const steering = steerable && delivery === "steer";
   const mentions = mentionSuggestions(bots, draft);
   const images = props.images ?? [];
-  // Where the caret goes after the `[image N]` tokens or external path inserts are inserted.
+  const attachedLabels = useMemo(() => new Set(images.map((image) => image.label)), [images]);
+
+  // Where the caret goes after `[image N]` tokens, newlines, completions, or external path inserts.
   const pendingCaret = useRef<number | null>(null);
+  const selectionRef = useRef<{ start: number; end: number }>({
+    start: draft.length,
+    end: draft.length,
+  });
+  const composingRef = useRef(false);
   const lastInsertId = useRef<number | null>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const onDraftChangeRef = useRef(props.onDraftChange);
   onDraftChangeRef.current = props.onDraftChange;
+
+  // Lightbox preview for a pasted image (opened from its thumbnail or its inline text reference).
+  const [preview, setPreview] = useState<{ image: DraftImage; src: string } | null>(null);
+  const previewReqRef = useRef(0);
+
+  useEffect(() => {
+    if (!preview) return;
+    if (!images.some((image) => image.key === preview.image.key)) {
+      setPreview(null);
+    }
+  }, [images, preview]);
+
+  function openImagePreview(image: DraftImage): void {
+    const req = ++previewReqRef.current;
+    if (image.url) {
+      setPreview({ image, src: image.url });
+      return;
+    }
+    void readAsDataUrl(image.file).then(
+      (src) => {
+        if (previewReqRef.current === req && src) {
+          setPreview({ image, src });
+        }
+      },
+      () => {},
+    );
+  }
+
+  function closeImagePreview(): void {
+    previewReqRef.current += 1;
+    setPreview(null);
+  }
+
+  function currentSelection(): { start: number; end: number } {
+    const input = inputRef.current;
+    if (input) {
+      const state = readEditorState(input);
+      if (state.hasSelection) {
+        selectionRef.current = { start: state.start, end: state.end };
+        return selectionRef.current;
+      }
+    }
+    const len = draftRef.current.length;
+    return {
+      start: Math.min(selectionRef.current.start, len),
+      end: Math.min(selectionRef.current.end, len),
+    };
+  }
 
   useEffect(() => {
     const insert = props.pendingInsert;
@@ -117,10 +385,10 @@ export function Composer(props: ComposerProps): ReactNode {
     lastInsertId.current = insert.id;
     const input = inputRef.current;
     const current = draftRef.current;
-    const start = input?.selectionStart ?? current.length;
-    const end = input?.selectionEnd ?? start;
+    const { start, end } = currentSelection();
     const next = insertAtSelection(current, start, end, insert.text);
     pendingCaret.current = next.caret;
+    selectionRef.current = { start: next.caret, end: next.caret };
     setCaret(next.caret);
     setBlurred(false);
     onDraftChangeRef.current(next.text);
@@ -148,42 +416,84 @@ export function Composer(props: ComposerProps): ReactNode {
 
   useLayoutEffect(() => {
     const input = inputRef.current;
-    if (!input) return;
-    input.style.height = "auto";
-    input.style.height = `${Math.min(150, Math.max(22, input.scrollHeight))}px`;
-    if (pendingCaret.current !== null) {
-      input.setSelectionRange(pendingCaret.current, pendingCaret.current);
+    if (!input || composingRef.current) return;
+    const domState = readEditorState(input);
+    const desiredChipSig = tokenizeImageRefs(draft, attachedLabels)
+      .filter((t): t is Extract<typeof t, { kind: "image" }> => t.kind === "image")
+      .map((t) => t.label)
+      .join("\0");
+
+    const needsRebuild = domState.text !== draft || domState.chipSig !== desiredChipSig;
+    if (needsRebuild) {
+      const targetStart = pendingCaret.current ?? (domState.hasSelection ? domState.start : draft.length);
+      const targetEnd = pendingCaret.current ?? (domState.hasSelection ? domState.end : draft.length);
+      renderEditorDom(input, draft, attachedLabels);
+      const clampedStart = Math.max(0, Math.min(targetStart, draft.length));
+      const clampedEnd = Math.max(clampedStart, Math.min(targetEnd, draft.length));
+      selectionRef.current = { start: clampedStart, end: clampedEnd };
+      if (pendingCaret.current !== null || document.activeElement === input) {
+        restoreEditorSelection(input, clampedStart, clampedEnd);
+      }
+      pendingCaret.current = null;
+    } else if (pendingCaret.current !== null) {
+      const clamped = Math.max(0, Math.min(pendingCaret.current, draft.length));
+      selectionRef.current = { start: clamped, end: clamped };
+      restoreEditorSelection(input, clamped, clamped);
       pendingCaret.current = null;
     }
-  }, [draft, inputRef]);
+  }, [draft, attachedLabels, inputRef]);
 
   /** Attaches `files` and puts their `[image N]` tokens in place of the selection. */
   function attach(files: File[]): void {
     const labels = props.onAddImages?.(files) ?? [];
     if (labels.length === 0) return;
     const input = inputRef.current;
-    const start = input?.selectionStart ?? draft.length;
-    const end = input?.selectionEnd ?? start;
+    const { start, end } = currentSelection();
     const tokens = labels.map((label) => `[${label}]`).join(" ");
     const next = insertAtSelection(draft, start, end, tokens);
     pendingCaret.current = next.caret;
+    selectionRef.current = { start: next.caret, end: next.caret };
     setCaret(next.caret);
     props.onDraftChange(next.text);
     input?.focus();
   }
 
-  function onPaste(ev: ClipboardEvent<HTMLTextAreaElement>): void {
+  function onPaste(ev: ClipboardEvent<HTMLDivElement>): void {
+    const plainText = ev.clipboardData.getData("text/plain");
+    // Text wins: an app that copies text often adds a picture of it. Insert as plain text so
+    // rich HTML formatting never enters the composer.
+    if (plainText) {
+      ev.preventDefault();
+      const normalized = plainText.replace(/\r\n?/g, "\n");
+      const { start, end } = currentSelection();
+      const next = `${draft.slice(0, start)}${normalized}${draft.slice(end)}`;
+      const nextCaret = start + normalized.length;
+      pendingCaret.current = nextCaret;
+      selectionRef.current = { start: nextCaret, end: nextCaret };
+      onDraftInput(next, nextCaret);
+      return;
+    }
     if (!props.onAddImages) return;
-    // Text wins: an app that copies text often adds a picture of it (a text paste is unchanged).
-    if (ev.clipboardData.getData("text/plain")) return;
     const files = imageFilesOf(ev.clipboardData);
     if (files.length === 0) return;
     ev.preventDefault();
     attach(files);
   }
 
+  function onCopy(ev: ClipboardEvent<HTMLDivElement>): void {
+    const sel = typeof window !== "undefined" ? window.getSelection() : null;
+    const selected = sel?.toString() ?? "";
+    if (!selected.includes(ZWSP)) return;
+    ev.preventDefault();
+    ev.clipboardData.setData("text/plain", stripZwsp(selected));
+  }
+
   function mention(bot: WorldBot): void {
-    props.onDraftChange(insertMention(draft, bot));
+    const next = insertMention(draft, bot);
+    pendingCaret.current = next.length;
+    selectionRef.current = { start: next.length, end: next.length };
+    setCaret(next.length);
+    props.onDraftChange(next);
     inputRef.current?.focus();
   }
 
@@ -196,9 +506,48 @@ export function Composer(props: ComposerProps): ReactNode {
     props.onDraftChange(value);
   }
 
+  function onEditorInput(): void {
+    if (composingRef.current) return;
+    const input = inputRef.current;
+    if (!input) return;
+    const state = readEditorState(input);
+    const nextCaret = state.hasSelection ? state.start : state.text.length;
+    selectionRef.current = { start: nextCaret, end: state.hasSelection ? state.end : nextCaret };
+    onDraftInput(state.text, nextCaret);
+  }
+
+  function syncSelectionFromDom(): void {
+    const input = inputRef.current;
+    if (!input || pendingCaret.current !== null) return;
+    const state = readEditorState(input);
+    if (!state.hasSelection) return;
+    selectionRef.current = { start: state.start, end: state.end };
+    setCaret(state.start);
+  }
+
+  function onEditorMouseDown(ev: MouseEvent<HTMLDivElement>): void {
+    const target = ev.target instanceof HTMLElement ? ev.target.closest<HTMLElement>("[data-image-ref]") : null;
+    if (target) {
+      ev.preventDefault();
+    }
+  }
+
+  function onEditorClick(ev: MouseEvent<HTMLDivElement>): void {
+    const target = ev.target instanceof HTMLElement ? ev.target.closest<HTMLElement>("[data-image-ref]") : null;
+    if (target?.dataset.imageRef) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const image = images.find((item) => item.label === target.dataset.imageRef);
+      if (image) openImagePreview(image);
+      return;
+    }
+    syncSelectionFromDom();
+  }
+
   /** Puts `value` in the draft with the caret at its end. */
   function replaceDraft(value: string): void {
     pendingCaret.current = value.length;
+    selectionRef.current = { start: value.length, end: value.length };
     setCaret(value.length);
     props.onDraftChange(value);
   }
@@ -219,7 +568,7 @@ export function Composer(props: ComposerProps): ReactNode {
   }
 
   /** Keys of the open `/` popup. Returns `true` when the key was used. */
-  function onMenuKey(ev: KeyboardEvent<HTMLTextAreaElement>): boolean {
+  function onMenuKey(ev: KeyboardEvent<HTMLDivElement>): boolean {
     const count = commandMatches.length;
     const move = (index: number): void => setHighlight({ query: query ?? "", index });
     const plain = !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey;
@@ -249,19 +598,75 @@ export function Composer(props: ComposerProps): ReactNode {
     }
   }
 
-  function onKeyDown(ev: KeyboardEvent<HTMLTextAreaElement>): void {
-    if (ev.nativeEvent.isComposing) return;
+  function onKeyDown(ev: KeyboardEvent<HTMLDivElement>): void {
+    if (ev.nativeEvent.isComposing || composingRef.current) return;
     if (menuOpen && onMenuKey(ev)) {
       ev.preventDefault();
       // Esc closes the popup only, not a drawer or dialog around the pane.
       ev.stopPropagation();
       return;
     }
+
+    const plain = !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey;
+    if (plain && (ev.key === "Backspace" || ev.key === "Delete" || ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
+      const { start, end } = currentSelection();
+      if (start === end && attachedLabels.size > 0) {
+        const tokens = tokenizeImageRefs(draft, attachedLabels);
+        if (ev.key === "Backspace") {
+          const prevChip = tokens.find((t) => t.kind === "image" && t.end === start);
+          if (prevChip) {
+            ev.preventDefault();
+            const next = `${draft.slice(0, prevChip.start)}${draft.slice(prevChip.end)}`;
+            pendingCaret.current = prevChip.start;
+            selectionRef.current = { start: prevChip.start, end: prevChip.start };
+            onDraftInput(next, prevChip.start);
+            return;
+          }
+        } else if (ev.key === "Delete") {
+          const nextChip = tokens.find((t) => t.kind === "image" && t.start === start);
+          if (nextChip) {
+            ev.preventDefault();
+            const next = `${draft.slice(0, nextChip.start)}${draft.slice(nextChip.end)}`;
+            pendingCaret.current = nextChip.start;
+            selectionRef.current = { start: nextChip.start, end: nextChip.start };
+            onDraftInput(next, nextChip.start);
+            return;
+          }
+        } else if (ev.key === "ArrowLeft") {
+          const prevChip = tokens.find((t) => t.kind === "image" && t.end === start);
+          if (prevChip && inputRef.current) {
+            ev.preventDefault();
+            selectionRef.current = { start: prevChip.start, end: prevChip.start };
+            setCaret(prevChip.start);
+            restoreEditorSelection(inputRef.current, prevChip.start, prevChip.start);
+            return;
+          }
+        } else if (ev.key === "ArrowRight") {
+          const nextChip = tokens.find((t) => t.kind === "image" && t.start === start);
+          if (nextChip && inputRef.current) {
+            ev.preventDefault();
+            selectionRef.current = { start: nextChip.end, end: nextChip.end };
+            setCaret(nextChip.end);
+            restoreEditorSelection(inputRef.current, nextChip.end, nextChip.end);
+            return;
+          }
+        }
+      }
+    }
+
     if (ev.key !== "Enter") return;
     if (ev.metaKey || ev.ctrlKey) {
       ev.preventDefault();
       props.onSpawnTask?.();
-    } else if (!ev.shiftKey) {
+    } else if (ev.shiftKey) {
+      ev.preventDefault();
+      const { start, end } = currentSelection();
+      const next = `${draft.slice(0, start)}\n${draft.slice(end)}`;
+      const nextCaret = start + 1;
+      pendingCaret.current = nextCaret;
+      selectionRef.current = { start: nextCaret, end: nextCaret };
+      onDraftInput(next, nextCaret);
+    } else {
       ev.preventDefault();
       props.onSend();
     }
@@ -351,54 +756,84 @@ export function Composer(props: ComposerProps): ReactNode {
         <div className="bs-composer-box">
           {images.length > 0 && (
             <div className="bs-composer-attachments" data-testid="composer-attachments">
-              {images.map((image) => (
-                <div
-                  key={image.key}
-                  className="bs-composer-thumb"
-                  data-attachment-label={image.label}
-                  title={image.file.name || `[${image.label}]`}
-                >
-                  {image.url ? (
-                    <img src={image.url} alt={`[${image.label}]`} />
-                  ) : (
-                    <span className="bs-composer-thumb-fallback" aria-hidden="true" />
-                  )}
-                  <span className="bs-composer-thumb-label">[{image.label}]</span>
-                  <button
-                    type="button"
-                    className="bs-composer-thumb-remove"
-                    data-action="remove-attachment"
-                    aria-label={`Remove [${image.label}]`}
-                    title={`Remove [${image.label}]`}
-                    onClick={() => props.onRemoveImage?.(image.key)}
+              {images.map((image) => {
+                const desc = describeDraftImage(image);
+                return (
+                  <div
+                    key={image.key}
+                    className="bs-composer-thumb"
+                    data-attachment-label={image.label}
                   >
-                    ✕
-                  </button>
-                </div>
-              ))}
+                    <button
+                      type="button"
+                      className="bs-composer-thumb-preview"
+                      data-action="preview-attachment"
+                      aria-label={`Preview ${desc}`}
+                      title={desc}
+                      onClick={() => openImagePreview(image)}
+                    >
+                      {image.url ? (
+                        <img src={image.url} alt={image.label} />
+                      ) : (
+                        <span className="bs-composer-thumb-fallback" aria-hidden="true" />
+                      )}
+                      <span className="bs-composer-thumb-label">{image.label}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="bs-composer-thumb-remove"
+                      data-action="remove-attachment"
+                      aria-label={`Remove ${image.label}`}
+                      title={`Remove ${image.label}`}
+                      onClick={() => props.onRemoveImage?.(image.key)}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
-          <textarea
-            ref={inputRef}
-            className="bs-composer-input"
-            rows={1}
-            placeholder={placeholder}
-            data-field="chat-input"
-            value={draft}
-            aria-autocomplete={commands.length > 0 ? "list" : undefined}
-            aria-controls={menuOpen ? menuId : undefined}
-            aria-activedescendant={menuOpen ? slashOptionId(menuId, active) : undefined}
-            onChange={(ev) => onDraftInput(ev.target.value, ev.target.selectionStart)}
-            onSelect={(ev) => {
-              // React reports a key's selection after its keydown handler ran; a caret that
-              // the composer is about to move (a completion) wins over that old one.
-              if (pendingCaret.current === null) setCaret(ev.currentTarget.selectionStart ?? 0);
-            }}
-            onFocus={() => setBlurred(false)}
-            onBlur={() => setBlurred(true)}
-            onKeyDown={onKeyDown}
-            onPaste={onPaste}
-          />
+          <div className="bs-composer-input-wrap">
+            {draft.length === 0 && (
+              <span className="bs-composer-placeholder" aria-hidden="true">
+                {placeholder}
+              </span>
+            )}
+            <div
+              ref={inputRef}
+              className="bs-composer-input"
+              contentEditable
+              suppressContentEditableWarning
+              role="textbox"
+              aria-multiline="true"
+              aria-label={placeholder}
+              aria-autocomplete={commands.length > 0 ? "list" : undefined}
+              aria-controls={menuOpen ? menuId : undefined}
+              aria-activedescendant={menuOpen ? slashOptionId(menuId, active) : undefined}
+              data-field="chat-input"
+              data-placeholder={placeholder}
+              onInput={onEditorInput}
+              onCompositionStart={() => {
+                composingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                composingRef.current = false;
+                onEditorInput();
+              }}
+              onKeyDown={onKeyDown}
+              onKeyUp={syncSelectionFromDom}
+              onMouseDown={onEditorMouseDown}
+              onClick={onEditorClick}
+              onFocus={() => {
+                setBlurred(false);
+                syncSelectionFromDom();
+              }}
+              onBlur={() => setBlurred(true)}
+              onPaste={onPaste}
+              onCopy={onCopy}
+            />
+          </div>
           <div className="bs-composer-bar">
             <div className="bs-composer-hints">{hints}</div>
             <div className="bs-composer-actions">
@@ -441,6 +876,14 @@ export function Composer(props: ComposerProps): ReactNode {
           </div>
         )}
       </div>
+      {preview && (
+        <ImageOverlay
+          src={preview.src}
+          alt={preview.image.label}
+          caption={describeDraftImage(preview.image)}
+          onClose={closeImagePreview}
+        />
+      )}
     </div>
   );
 }

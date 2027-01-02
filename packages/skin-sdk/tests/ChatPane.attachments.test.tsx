@@ -1,11 +1,12 @@
-// Images in a direct chat: paste into the composer, thumbnails, `[image N]` tokens,
-// limits, sending, Retry, and thumbnails of stored messages.
+// Images in a direct chat: paste into the composer, thumbnails, inline `image N` refs,
+// click-to-preview on refs and thumbnails, limits, sending, Retry, and stored messages.
 import { fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import {
   MAX_IMAGE_BYTES,
   insertAtSelection,
   removeToken,
+  tokenizeImageRefs,
 } from "../src/components/chat/attachments.js";
 import type { ChatMessage } from "../src/types.js";
 import { mountChat, settle, type MountedChat } from "./chat-fixture.js";
@@ -67,29 +68,94 @@ describe("attachment helpers", () => {
     expect(removeToken("[image 3]", "image 3")).toBe("");
     expect(removeToken("no token", "image 1")).toBe("no token");
   });
+
+  it("tokenizes only attached image references", () => {
+    expect(tokenizeImageRefs("check [image 1] and [image 2]", new Set(["image 1"]))).toEqual([
+      { kind: "text", text: "check ", start: 0, end: 6 },
+      { kind: "image", label: "image 1", raw: "[image 1]", start: 6, end: 15 },
+      { kind: "text", text: " and [image 2]", start: 15, end: 29 },
+    ]);
+  });
 });
 
 describe("<ChatPane> images", () => {
-  it("a pasted image gets a thumbnail and a token at the caret, replacing the selection", async () => {
+  it("a pasted image gets a thumbnail and an inline ref without braces at the caret, replacing selection", async () => {
     const chat = mountChat(acceptingHost(), DM);
     chat.type("compare this with that");
-    chat.input().setSelectionRange(8, 12); // "this"
+    chat.select(8, 12); // "this"
     paste(chat, [png()]);
-    expect(chat.input().value).toBe("compare [image 1] with that");
-    expect(chat.input().selectionStart).toBe(17);
+    expect(chat.value()).toBe("compare [image 1] with that");
+    expect(chat.text()).toBe("compare image 1 with that");
+    const chip1 = chat.input().querySelector<HTMLElement>('[data-image-ref="image 1"]');
+    expect(chip1).not.toBeNull();
+    expect(chip1?.textContent).toBe("image 1");
     expect(thumbLabels(chat)).toEqual(["image 1"]);
+    expect(
+      chat.container.querySelector('[data-testid="composer-attachments"] .bs-composer-thumb-label')
+        ?.textContent,
+    ).toBe("image 1");
 
     // The next image counts up and goes where the caret is now.
-    chat.input().setSelectionRange(chat.input().value.length, chat.input().value.length);
+    chat.select(chat.value().length, chat.value().length);
     paste(chat, [png("b.png")]);
-    expect(chat.input().value).toBe("compare [image 1] with that [image 2]");
+    expect(chat.value()).toBe("compare [image 1] with that [image 2]");
+    expect(chat.text()).toBe("compare image 1 with that image 2");
     expect(thumbLabels(chat)).toEqual(["image 1", "image 2"]);
+  });
+
+  it("clicking the pasted image thumbnail or its inline text ref opens the image preview", async () => {
+    const chat = mountChat(acceptingHost(), DM);
+    chat.type("what is ");
+    paste(chat, [png("screen.png")]);
+
+    const thumbImg = chat.container.querySelector<HTMLImageElement>(
+      '[data-testid="composer-attachments"] img',
+    )!;
+    const expectedSrc = thumbImg.getAttribute("src");
+    expect(expectedSrc).toBeTruthy();
+
+    // Click inline ref in composer text -> opens preview overlay.
+    const ref = chat.input().querySelector<HTMLElement>('[data-image-ref="image 1"]')!;
+    expect(ref.textContent).toBe("image 1");
+    fireEvent.click(ref);
+    await waitFor(() =>
+      expect(document.body.querySelector('[data-testid="image-overlay"] img')?.getAttribute("src")).toBe(
+        expectedSrc,
+      ),
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.body.querySelector('[data-testid="image-overlay"]')).toBeNull();
+
+    // Click pasted image thumbnail -> opens preview overlay; click overlay closes it.
+    const thumbBtn = chat.container.querySelector<HTMLButtonElement>(
+      '[data-testid="composer-attachments"] [data-action="preview-attachment"]',
+    )!;
+    fireEvent.click(thumbBtn);
+    await waitFor(() =>
+      expect(document.body.querySelector('[data-testid="image-overlay"] img')?.getAttribute("src")).toBe(
+        expectedSrc,
+      ),
+    );
+    fireEvent.click(document.body.querySelector('[data-testid="image-overlay"]')!);
+    expect(document.body.querySelector('[data-testid="image-overlay"]')).toBeNull();
+  });
+
+  it("Backspace right after an inline image ref deletes the whole ref while keeping the attachment", () => {
+    const chat = mountChat(acceptingHost(), DM);
+    chat.type("check ");
+    paste(chat, [png("a.png")]);
+    expect(chat.value()).toBe("check [image 1]");
+    fireEvent.keyDown(chat.input(), { key: "Backspace" });
+    expect(chat.value()).toBe("check ");
+    expect(chat.input().querySelector('[data-image-ref]')).toBeNull();
+    expect(thumbLabels(chat)).toEqual(["image 1"]);
   });
 
   it("a text paste stays a text paste, also when the clipboard holds a picture of it", () => {
     const chat = mountChat(acceptingHost(), DM);
     paste(chat, [png()], "copied text");
     expect(thumbLabels(chat)).toEqual([]);
+    expect(chat.value()).toBe("copied text");
     paste(chat, [new File(["x"], "notes.pdf", { type: "application/pdf" })]);
     expect(thumbLabels(chat)).toEqual([]);
     expect(chat.container.querySelector('[data-testid="attachment-error"]')).toBeNull();
@@ -98,10 +164,12 @@ describe("<ChatPane> images", () => {
   it("✕ removes the image and its token; an image whose token was deleted is still sent", async () => {
     const chat = mountChat(acceptingHost(), DM);
     paste(chat, [png("a.png"), png("b.png")]);
-    expect(chat.input().value).toBe("[image 1] [image 2]");
-    fireEvent.click(chat.container.querySelector('[aria-label="Remove [image 1]"]')!);
-    expect(chat.input().value).toBe("[image 2]");
+    expect(chat.value()).toBe("[image 1] [image 2]");
+    fireEvent.click(chat.container.querySelector('[aria-label="Remove image 1"]')!);
+    expect(chat.value()).toBe("[image 2]");
+    expect(chat.text()).toBe("image 2");
     expect(thumbLabels(chat)).toEqual(["image 2"]);
+    expect(document.body.querySelector('[data-testid="image-overlay"]')).toBeNull();
 
     // The user deletes the token by hand: the thumbnail decides, the image goes.
     chat.type("what is this?");
@@ -129,9 +197,9 @@ describe("<ChatPane> images", () => {
 
     // A click shows it full size; Escape closes it.
     fireEvent.click(shown!.closest("button")!);
-    expect(chat.container.querySelector('[data-testid="image-overlay"] img')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="image-overlay"] img')).not.toBeNull();
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(chat.container.querySelector('[data-testid="image-overlay"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="image-overlay"]')).toBeNull();
   });
 
   it("refuses more than 8 images and images over 10 MiB, with a clear message", () => {
@@ -189,14 +257,14 @@ describe("<ChatPane> images", () => {
     expect(thumbLabels(group)).toEqual([]);
   });
 
-  it("stored messages show their images, read from the host for that session", async () => {
+  it("stored messages show clickable image refs without braces and open image preview on click", async () => {
     const sdk = createTestSdk();
     const stored: ChatMessage = {
       msg_id: "ev_7",
       sender_kind: "user",
       sender_id: "user",
       sender_name: "You",
-      body: "what is [image 1]?",
+      body: "what is [image 1]? compare with `[image 1]` and [image 9]",
       created_at_ms: 1,
       attachments: [
         { id: "att_01jz0000000000000000000000", label: "image 1", mime: "image/png", size: 2048, name: "a.png" },
@@ -219,10 +287,24 @@ describe("<ChatPane> images", () => {
       session_id: "sess_chat_9",
       attachment_id: "att_01jz0000000000000000000000",
     });
-    // The token stays text.
-    expect(chat.container.querySelector('[data-msg-id="ev_7"] .bs-msg-body')?.textContent).toContain(
-      "what is [image 1]?",
+
+    // Matched ref is rendered without braces as a clickable button; code and unmatched refs stay literal.
+    const body = chat.container.querySelector('[data-msg-id="ev_7"] .bs-msg-body')!;
+    const refButtons = body.querySelectorAll<HTMLButtonElement>('button[data-image-ref]');
+    expect(refButtons).toHaveLength(1);
+    expect(refButtons[0]?.textContent).toBe("image 1");
+    expect(body.querySelector("code")?.textContent).toBe("[image 1]");
+    expect(body.textContent).toContain("and [image 9]");
+
+    // Clicking the inline ref opens the image preview overlay.
+    fireEvent.click(refButtons[0]!);
+    await waitFor(() =>
+      expect(document.body.querySelector('[data-testid="image-overlay"] img')?.getAttribute("src")).toBe(
+        "data:image/png;base64,AAAA",
+      ),
     );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.body.querySelector('[data-testid="image-overlay"]')).toBeNull();
   });
 
   it("displays Markdown images and opens links in Bot messages", async () => {
@@ -258,5 +340,129 @@ describe("<ChatPane> images", () => {
     const link = chat.container.querySelector('[data-msg-id="ev_8"] a[href="https://example.com/docs"]')!;
     fireEvent.click(link);
     expect(chat.callsOf("open_external_url")).toEqual([{ url: "https://example.com/docs" }]);
+  });
+
+  it("opens an in-app file preview dialog when clicking a resolved project file path in ChatPane", async () => {
+    const sdk = createTestSdk();
+    const botReply: ChatMessage = {
+      msg_id: "ev_9",
+      sender_kind: "bot",
+      sender_id: "bot_main",
+      sender_name: "Developer",
+      body: "Check `docs/concept/demo1_plain_forest_key_v2.png` and `src/lib.rs:2`.",
+      created_at_ms: 3,
+    };
+    sdk.transport.onInvoke("chat_history", () => ({ session_id: "sess_chat_10", messages: [botReply] }));
+    sdk.transport.onInvoke("project_files_resolve", (args) => {
+      const paths = (args?.paths as string[]) ?? [];
+      return paths.flatMap((query): Array<{
+        query: string;
+        mount_id: string;
+        uri: string;
+        name: string;
+        display_path: string;
+        insert_path: string;
+        line: number | null;
+      }> => {
+        if (query === "docs/concept/demo1_plain_forest_key_v2.png") {
+          return [
+            {
+              query,
+              mount_id: "local_dir",
+              uri: "local://local_dir/docs/concept/demo1_plain_forest_key_v2.png",
+              name: "demo1_plain_forest_key_v2.png",
+              display_path: "docs/concept/demo1_plain_forest_key_v2.png",
+              insert_path: "/repo/docs/concept/demo1_plain_forest_key_v2.png",
+              line: null,
+            },
+          ];
+        }
+        if (query === "src/lib.rs:2") {
+          return [
+            {
+              query,
+              mount_id: "local_dir",
+              uri: "local://local_dir/src/lib.rs",
+              name: "lib.rs",
+              display_path: "src/lib.rs",
+              insert_path: "/repo/src/lib.rs",
+              line: 2,
+            },
+          ];
+        }
+        return [];
+      });
+    });
+    sdk.transport.onInvoke("project_files_read", (args) => {
+      if (args?.uri === "local://local_dir/docs/concept/demo1_plain_forest_key_v2.png") {
+        return {
+          project_id: "proj_acme",
+          mount_id: "local_dir",
+          mount_kind: "local_dir",
+          mount_label: "repo",
+          uri: "local://local_dir/docs/concept/demo1_plain_forest_key_v2.png",
+          name: "demo1_plain_forest_key_v2.png",
+          display_path: "docs/concept/demo1_plain_forest_key_v2.png",
+          insert_path: "/repo/docs/concept/demo1_plain_forest_key_v2.png",
+          writable: false,
+          mime_type: "image/png",
+          content_kind: "image",
+          content: "",
+          data_url: "data:image/png;base64,CCCC",
+          size_bytes: 4096,
+          total_lines: 0,
+          truncated: false,
+        };
+      }
+      return {
+        project_id: "proj_acme",
+        mount_id: "local_dir",
+        mount_kind: "local_dir",
+        mount_label: "repo",
+        uri: "local://local_dir/src/lib.rs",
+        name: "lib.rs",
+        display_path: "src/lib.rs",
+        insert_path: "/repo/src/lib.rs",
+        writable: false,
+        mime_type: "text/x-rust",
+        content_kind: "text",
+        content: "fn a() {}\nfn b() {}\n",
+        data_url: null,
+        size_bytes: 20,
+        total_lines: 2,
+        truncated: false,
+      };
+    });
+
+    const chat = mountChat(sdk, DM);
+    await settle();
+
+    const pngBtn = await waitFor(() => {
+      const el = chat.container.querySelector(
+        '[data-msg-id="ev_9"] button[data-file-path="docs/concept/demo1_plain_forest_key_v2.png"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.click(pngBtn);
+    await waitFor(() =>
+      expect(
+        document.body.querySelector('[data-testid="file-preview-dialog"] [data-testid="files-image-preview"] img')?.getAttribute("src"),
+      ).toBe("data:image/png;base64,CCCC"),
+    );
+
+    // Escape closes the modal preview.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.body.querySelector('[data-testid="file-preview-dialog"]')).toBeNull();
+
+    // Clicking a path with `:2` highlights line 2 in the code viewer.
+    const rsBtn = chat.container.querySelector('[data-msg-id="ev_9"] button[data-file-path="src/lib.rs"]')!;
+    fireEvent.click(rsBtn);
+    await waitFor(() =>
+      expect(
+        document.body.querySelector('[data-testid="file-preview-dialog"] tr[data-line="2"]')?.getAttribute("data-highlighted"),
+      ).toBe("true"),
+    );
   });
 });

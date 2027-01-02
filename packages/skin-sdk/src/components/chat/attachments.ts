@@ -56,6 +56,46 @@ function megabytes(bytes: number): string {
   return `${Math.round(bytes / (1024 * 1024))} MB`;
 }
 
+/** Matches `[image 1]` … `[image 999]` (without leading zeros) in message or draft text. */
+export const IMAGE_REF_PATTERN = /\[(image [1-9]\d{0,2})\]/g;
+
+export type DraftToken =
+  | { kind: "text"; text: string; start: number; end: number }
+  | { kind: "image"; label: string; raw: string; start: number; end: number };
+
+/**
+ * Splits `text` into plain text and `[image N]` tokens whose labels are present in
+ * `attachedLabels`. Any `[image N]` that does not match an attached image stays plain text.
+ */
+export function tokenizeImageRefs(text: string, attachedLabels: ReadonlySet<string>): DraftToken[] {
+  if (attachedLabels.size === 0 || !text.includes("[image ")) {
+    return text.length > 0 ? [{ kind: "text", text, start: 0, end: text.length }] : [];
+  }
+  const tokens: DraftToken[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(IMAGE_REF_PATTERN)) {
+    const raw = match[0];
+    const label = match[1];
+    const index = match.index;
+    if (!attachedLabels.has(label)) continue;
+    if (index > cursor) {
+      tokens.push({ kind: "text", text: text.slice(cursor, index), start: cursor, end: index });
+    }
+    tokens.push({ kind: "image", label, raw, start: index, end: index + raw.length });
+    cursor = index + raw.length;
+  }
+  if (cursor < text.length) {
+    tokens.push({ kind: "text", text: text.slice(cursor), start: cursor, end: text.length });
+  }
+  return tokens;
+}
+
+/** `image 1 · shot.png, 2 KB` (or `image 1 · 2 KB` without a file name). */
+export function describeDraftImage(image: DraftImage): string {
+  const name = image.file.name ? `${image.file.name}, ` : "";
+  return `${image.label} · ${name}${formatSize(image.file.size)}`;
+}
+
 /** `123 KB`, `1.4 MB`. */
 export function formatSize(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
